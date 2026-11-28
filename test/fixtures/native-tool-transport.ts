@@ -20,6 +20,20 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(Object.entries(value)) : undefined;
 }
 
+/** Decode JSON from a confirmed native execution, not the shell's timing annotation. */
+export function nativeToolResultJson(result: ToolResultMessage): unknown {
+  const text = result.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n");
+  const details = record(result.details);
+  const wallTimeMs = details?.wallTimeMs;
+  if (result.toolName === "bash" && details?.wallTimeNoticeEmitted === true
+    && typeof wallTimeMs === "number" && Number.isFinite(wallTimeMs)) {
+    // Match the stock Bash rendering against the same execution's timing.
+    const notice = `\n\nWall time: ${(wallTimeMs / 1_000).toFixed(2)} seconds`;
+    if (text.endsWith(notice)) return JSON.parse(text.slice(0, -notice.length));
+  }
+  return JSON.parse(text);
+}
+
 export function nativeToolExchanges(messages: readonly NativeMessage[]): Exchange[] {
   const calls = new Map<string, ToolCall>();
   return messages.flatMap(message => {
