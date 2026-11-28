@@ -27,7 +27,7 @@ export async function stockHostFixture(options: {
   shutdown?: (channel: HostChannel) => Promise<Frame | undefined> | Frame | undefined;
   exit?: () => Promise<void>;
   beforeReady?: () => Promise<void>;
-  activated?: () => Promise<void>;
+  activated?: () => Promise<Frame | undefined | void>;
   connected?: () => void;
 }): Promise<void> {
   const sessionId = options.sessionId ?? await readSessionHeaderId(options.sessionFile);
@@ -73,8 +73,7 @@ export async function stockHostFixture(options: {
             settingsScope: "session", modelSettings: { modelRoles: {}, defaultThinkingLevel: "high" },
             hasOwnedRunningWork: false, mutationHeld: false, admitted: false, postPromptWork: false } });
         } else if (command.type === "activate") {
-          await options.activated?.();
-          respond(channel, command, { data: {} });
+          respond(channel, command, await options.activated?.() ?? { data: {} });
         } else if (command.type === "observe") respond(channel, command, { data: {} });
         else if (command.type === "set_model_preset")
           respond(channel, command, { data: { name: command.name, preset: command.preset, settingsScope: "session" } });

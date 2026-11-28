@@ -1,10 +1,10 @@
-import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync, unlinkSync, type Stats } from "node:fs";
+import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, unlinkSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
 import { Value } from "@sinclair/typebox/value";
 import { HostConnection } from "../omp/host";
 import { NativeJournalFormatError, readNativeSessionId } from "../omp/native-journal";
 import { ownsCheckout, privateWorkerDirectory } from "./worker-checkout";
-import { workerExit, type WorkerIdentity, type WorkerLedger, type WorkerReceipt } from "./worker-ledger";
+import { workerExit, workerReaped, type WorkerIdentity, type WorkerLedger, type WorkerReceipt } from "./worker-ledger";
 import { WorkerRefusal } from "./worker-request";
 import { remoteLanePaths, type WorkerPolicy, type WorkerProbe } from "./worker-wire";
 
@@ -14,7 +14,8 @@ export const WORKER_SESSION_ENV = "OMP_SUPERAGENT_WORKER_EXPECTED_SESSION";
 export function workerPaths(policy: WorkerPolicy, laneId: string) {
   const { socketPath, sessionFile } = remoteLanePaths(policy, laneId);
   if (Buffer.byteLength(socketPath) > 100) throw new WorkerRefusal("Worker socket path exceeds 100 bytes");
-  return { socketPath, sessionFile, exitPath: `${socketPath}.exit.json`, logPath: join(dirname(socketPath), `${laneId}.log`) };
+  return { socketPath, sessionFile, exitPath: `${socketPath}.exit.json`, reapedPath: `${socketPath}.reaped.json`,
+    logPath: join(dirname(socketPath), `${laneId}.log`) };
 }
 type WorkerPaths = ReturnType<typeof workerPaths>;
 type WorkerFiles = Awaited<ReturnType<typeof readWorkerFiles>>;
@@ -37,6 +38,10 @@ function sameFile(expected: Pick<Stats, "dev" | "ino">, observed: Stats | undefi
   return observed !== undefined && expected.dev === observed.dev && expected.ino === observed.ino;
 }
 
+function permissionDenied(error: unknown): boolean {
+  return error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM");
+}
+
 function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; }
   catch (error) {
@@ -57,32 +62,76 @@ export async function readWorkerFiles(paths: WorkerPaths) {
   if (session) {
     try { sessionId = await readNativeSessionId(paths.sessionFile, session) ?? null; }
     catch (error) {
-      if (!(error instanceof NativeJournalFormatError)) throw error;
       // A present but unrecognized journal is not an absent native session.
+      if (error instanceof NativeJournalFormatError) sessionId = null;
+      else if (permissionDenied(error))
+        throw new WorkerRefusal("Worker native journal cannot be read", { cause: error });
+      else throw error;
     }
     if (!sameFile(session, checkedFile(paths.sessionFile))) throw new WorkerRefusal("Worker journal changed while reading its identity");
   }
   return { socket, exit, session, sessionId };
 }
 
-function provenExit(paths: WorkerPaths, files: WorkerFiles, receipt: WorkerReceipt) {
-  if (!files.exit || !files.sessionId || files.exit.size > 4096 || (files.exit.mode & 0o077) !== 0) return null;
-  const fd = openSync(paths.exitPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+function readExitRecord(path: string, expected: Stats | undefined): unknown {
+  if (!expected || expected.size > 4096 || (expected.mode & 0o477) !== 0o400) return null;
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (error) {
+    if (permissionDenied(error)) return null;
+    throw error;
+  }
   try {
     const stat = fstatSync(fd);
-    if (!sameFile(files.exit, stat) || stat.size !== files.exit.size) return null;
-    let exit: unknown;
-    try { exit = JSON.parse(readFileSync(fd, "utf8")); }
+    if (!sameFile(expected, stat) || stat.size !== expected.size || stat.mode !== expected.mode) return null;
+    const bytes = Buffer.alloc(stat.size);
+    if (readSync(fd, bytes) !== bytes.length) return null;
+    const after = fstatSync(fd);
+    if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) return null;
+    try { return JSON.parse(bytes.toString("utf8")); }
     catch (error) {
       if (error instanceof SyntaxError) return null;
       throw error;
     }
-    if (!Value.Check(workerExit, exit) || exit.workerAttempt !== receipt.attempt || exit.sessionFile !== paths.sessionFile
-      || exit.sessionId !== files.sessionId || receipt.sessionId !== null && exit.sessionId !== receipt.sessionId
-      || receipt.phase === "live" && (exit.pid !== receipt.identity.pid || exit.ownerPid !== receipt.identity.ownerPid)
-      || exit.pid === exit.ownerPid) return null;
-    return exit;
   } finally { closeSync(fd); }
+}
+
+function matchesExit(paths: WorkerPaths, receipt: WorkerReceipt, proof: {
+  readonly workerAttempt: string; readonly sessionFile: string; readonly pid: number; readonly ownerPid: number;
+}): boolean {
+  return proof.workerAttempt === receipt.attempt && proof.sessionFile === paths.sessionFile && proof.pid !== proof.ownerPid
+    && (receipt.phase !== "live" || (proof.pid === receipt.identity.pid && proof.ownerPid === receipt.identity.ownerPid));
+}
+
+function readVerifiedExit(paths: WorkerPaths, receipt: WorkerReceipt, stat: Stats | undefined) {
+  const exit = readExitRecord(paths.exitPath, stat);
+  return Value.Check(workerExit, exit) && matchesExit(paths, receipt, exit)
+    && (receipt.sessionId === null || exit.sessionId === receipt.sessionId) ? exit : null;
+}
+
+function journalHeld() {
+  return new WorkerRefusal("Worker checkout was released after verified process exit; the original journal remains unverified and cannot reopen");
+}
+
+/** The private owner's receipt, not the damaged journal, decides checkout-only retirement. */
+function retireWithoutJournal(ledger: WorkerLedger, paths: WorkerPaths, receipt: WorkerReceipt): boolean {
+  if (receipt.phase !== "launching" && receipt.phase !== "live") return false;
+  const proof = () => {
+    if (!privateWorkerDirectory(dirname(paths.socketPath)) || lstatSync(paths.socketPath, { throwIfNoEntry: false })) return null;
+    const reaped = readExitRecord(paths.reapedPath, checkedFile(paths.reapedPath));
+    if (Value.Check(workerReaped, reaped) && matchesExit(paths, receipt, reaped)
+      && (receipt.phase === "launching" || reaped.settledSessionId === receipt.identity.sessionId)) return reaped;
+    // Before attachment, no managed work could have been submitted. An old
+    // exit receipt proves process exit, but not settlement of an attached lane.
+    return receipt.phase === "launching" ? readVerifiedExit(paths, receipt, checkedFile(paths.exitPath)) : null;
+  };
+  const before = proof();
+  if (!before || pidAlive(before.pid) || pidAlive(before.ownerPid)) return false;
+  return ledger.retire(receipt, { journalHeld: true, cleanup: () => {
+    const current = proof();
+    if (!current || JSON.stringify(current) !== JSON.stringify(before) || pidAlive(before.pid) || pidAlive(before.ownerPid))
+      throw new WorkerRefusal("Worker process exit evidence changed before checkout retirement");
+  } });
 }
 
 export function absentWorkerHost(files: WorkerFiles, receipt: WorkerReceipt | null): WorkerProbe {
@@ -111,7 +160,13 @@ export async function attestWorkerHost(paths: WorkerPaths, files: WorkerFiles, r
 }
 
 export async function inspectWorkerHost(ledger: WorkerLedger, paths: WorkerPaths, receipt: WorkerReceipt | null, attest = true): Promise<WorkerProbe> {
-  const files = await readWorkerFiles(paths);
+  if (receipt?.phase === "checkout-released") throw journalHeld();
+  let files: WorkerFiles;
+  try { files = await readWorkerFiles(paths); }
+  catch (error) {
+    if (error instanceof WorkerRefusal && receipt && retireWithoutJournal(ledger, paths, receipt)) throw journalHeld();
+    throw error;
+  }
   if (!receipt || receipt.phase === "released") return absentWorkerHost(files, receipt);
   if (receipt.phase === "reserved") {
     const untouched = absentWorkerHost(files, receipt);
@@ -119,7 +174,8 @@ export async function inspectWorkerHost(ledger: WorkerLedger, paths: WorkerPaths
       return untouched;
     return { ...untouched, uncertain: true };
   }
-  const exit = provenExit(paths, files, receipt);
+  const recorded = readVerifiedExit(paths, receipt, files.exit);
+  const exit = recorded && recorded.sessionId === files.sessionId ? recorded : null;
   const pid = receipt.phase === "live" ? receipt.identity.pid : exit?.pid ?? null;
   const owner = receipt.phase === "live" ? receipt.identity.ownerPid : exit?.ownerPid ?? null;
   const nativeAlive = pid !== null && pidAlive(pid);
@@ -139,6 +195,7 @@ export async function inspectWorkerHost(ledger: WorkerLedger, paths: WorkerPaths
       return { socket: false, sessionFile: true, sessionId: exit.sessionId, pid: null, pidAlive: false, ownerAlive: false,
         uncertain: false, ...(clean ? { exitGeneration: receipt.generation } : {}) };
   }
+  if (!exit && !files.socket && retireWithoutJournal(ledger, paths, receipt)) throw journalHeld();
   if (attest && files.socket && !exit) {
     try {
       const identity = await attestWorkerHost(paths, files, receipt);

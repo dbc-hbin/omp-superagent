@@ -34,7 +34,7 @@ use crate::{
     inventory::InventoryConfig,
     projection::EventFanout,
     transport::{Channel, Error, Link, Packet, Pump, REQUEST_TIMEOUT, Result, new_id},
-    wire,
+    wire, worker_reaped,
 };
 
 const OBSERVATION_BYTES: usize = wire::MAX_REASSEMBLED_BYTES * 2;
@@ -125,6 +125,7 @@ pub(crate) struct State {
     pub(crate) maintenance_active: bool,
     pub(crate) memory_read: Option<bool>,
     pub(crate) unresolved_effect: bool,
+    shutdown_settled: bool,
     child_exited: bool,
     pub(crate) observation_failed: bool,
     queued_observations: u64,
@@ -279,6 +280,18 @@ impl Owner {
         self.control.get().ok_or(Error::Unavailable(
             "Native lifecycle control is unavailable",
         ))
+    }
+
+    pub(crate) fn fence_shutdown(&self, reply: &Value) -> Result<()> {
+        let mut state = self.state()?;
+        state.unresolved_effect = true;
+        state.shutdown_settled = self.identity.get().is_some_and(|identity| {
+            identity.worker_attempt.is_some()
+                && reply["shutdown"] == true
+                && reply["sessionId"].as_str() == Some(&identity.session_id)
+                && reply["sessionFile"].as_str() == Some(&identity.session_file)
+        });
+        Ok(())
     }
 
     pub(crate) fn is_worker(&self) -> bool {
@@ -1048,8 +1061,52 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<ExitCode> {
             .await
     });
 
-    initialize(&owner, &manifest).await?;
-    let (listener, _socket) = BoundSocket::listen(&options.socket_path).await?;
+    let worker_attempt = env::var("OMP_SUPERAGENT_WORKER_ATTEMPT").ok();
+    let publish_reaped = async |settled_session_id: Option<&str>| {
+        if let Some(attempt) = worker_attempt.as_deref()
+            && worker_reaped::publish(
+                &options.socket_path,
+                attempt,
+                &options.session_file,
+                native_pid,
+                settled_session_id,
+            )
+            .await
+            .is_err()
+        {
+            eprintln!("Worker child exit could not be recorded independently of the journal");
+        }
+    };
+    let reap_failed_start = async |child: &mut tokio::process::Child| {
+        if worker_attempt.is_none() {
+            return;
+        }
+        // Worker startup already tears down its child on error. Wait for that
+        // exact child instead of treating kill-on-drop as exit proof.
+        let exit = async {
+            if child.try_wait()?.is_none() {
+                child.kill().await?;
+            }
+            Ok::<(), std::io::Error>(())
+        }
+        .await;
+        match exit {
+            Ok(()) => publish_reaped(None).await,
+            Err(_) => eprintln!("Worker startup could not confirm native process exit"),
+        }
+    };
+    let listener = async {
+        initialize(&owner, &manifest).await?;
+        BoundSocket::listen(&options.socket_path).await
+    }
+    .await;
+    let (listener, _socket) = match listener {
+        Ok(bound) => bound,
+        Err(error) => {
+            reap_failed_start(&mut child).await;
+            return Err(error);
+        }
+    };
     let mut connections = pin!(accept(&owner, &listener));
     let mut activation = pin!(activate(&owner, &manifest));
     let mut activating = true;
@@ -1062,6 +1119,7 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<ExitCode> {
                     if let Some(status) = child.try_wait().context("Could not establish native process exit")? {
                         break status;
                     }
+                    reap_failed_start(&mut child).await;
                     return Err(error);
                 }
                 activating = false;
@@ -1069,7 +1127,17 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<ExitCode> {
             result = &mut connections => return result,
         }
     };
-    owner.state()?.child_exited = true;
+    let shutdown_settled = {
+        let mut state = owner.state()?;
+        state.child_exited = true;
+        state.shutdown_settled
+    };
+    let settled_session_id = owner
+        .identity
+        .get()
+        .filter(|_| shutdown_settled)
+        .map(|identity| identity.session_id.as_str());
+    publish_reaped(settled_session_id).await;
     tokio::select! {
         result = &mut connections => result,
         result = exit(&owner, status, drain, &options.socket_path) => result,
