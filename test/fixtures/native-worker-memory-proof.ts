@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { hostPaths, type Config } from "../../src/config/config";
 import { routeKey, type Lane } from "../../src/contracts";
@@ -143,6 +143,8 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     const lane = laneForRoute();
     assert(lane?.remote && lane.sessionId && lane.pid, "No authenticated remote lane owns the held native turn");
     expect(lane).toMatchObject({ generation: 1, cwd: config.headCwd, remote: { workerId } });
+    const journalMode = (await stat(lane.sessionFile)).mode & 0o777;
+    expect(journalMode & 0o022).toBe(0);
     const registration = await lookupWorker(home, lane.remote);
     const ref = workerRef(lane);
     expect(await workerProbe(registration, ref)).toMatchObject({
@@ -184,6 +186,14 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     const first = await page(worker);
     expect(first.next).toBe(0);
     expect(first.records.map(row => row.content)).toEqual([f.retained, f.learned]);
+    // Ordinary lane resume permits this mode in its owned directory, but
+    // exporting facts still requires the native journal to reject group writes.
+    await chmod(lane.sessionFile, journalMode | 0o020);
+    try {
+      const refused = await worker.request({ type: "get_worker_memory", after: 0 });
+      expect(refused).toMatchObject({ success: false, error: "Worker memory is unavailable" });
+      expect(refused).not.toHaveProperty("data");
+    } finally { await chmod(lane.sessionFile, journalMode); }
     expect(await page(worker)).toEqual(first);
     expect(await page(worker, first.stamp)).toEqual({ after: 0, next: 0, records: [], stamp: first.stamp });
     const initialIds = imported.all().map(row => row.id);

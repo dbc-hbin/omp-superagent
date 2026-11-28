@@ -287,18 +287,6 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
     const invitation = cliJson(head, ...add);
     expect(invitation.status).toBe("pending");
     expect(cliJson(target, "worker", "init", "--head-key", invitation.publicKey, "--repo", checkout)).toMatchObject({ status: "initialized" });
-    if (process.platform === "linux") {
-      // Model a group-sharing umask for the isolated enrolled account. Putting
-      // this after sshd, but before the worker exec, also covers the SDK helper
-      // that creates the journal before stock OMP starts. Keep the generated
-      // key, restrictions and worker command otherwise unchanged.
-      const authorizedKeys = join(target, ".ssh", "authorized_keys");
-      const original = await readFile(authorizedKeys, "utf8");
-      const prefix = 'restrict,command="exec ';
-      expect(original.trimEnd().split("\n")).toHaveLength(1);
-      expect(original.startsWith(prefix)).toBe(true);
-      await writeFile(authorizedKeys, original.replace(prefix, 'restrict,command="umask 0002; exec '));
-    }
     expect(cliJson(head, ...add, "--default", "--local-repo", workspace)).toMatchObject({ status: "verified", default: true });
     process.env.PATH = `${bin}:${path}`;
     const config = await loadConfig(configPath);
@@ -381,10 +369,25 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
       if (Date.now() > deadline) throw new Error("Native worker exit was not confirmed");
       await Bun.sleep(100);
     }
-    await verifyChatLane(config, placement.workerId, path, checkout);
+    // Exercise ordinary lane recovery under a group-sharing Linux umask.
+    // Set it before the worker exec so the SDK journal creator inherits it.
+    // Restore the generated forced command before the separate memory proof.
+    const authorizedKeys = join(target, ".ssh", "authorized_keys");
+    const original = process.platform === "linux" ? await readFile(authorizedKeys, "utf8") : undefined;
+    try {
+      if (original !== undefined) {
+        const prefix = 'restrict,command="exec ';
+        expect(original.trimEnd().split("\n")).toHaveLength(1);
+        expect(original.startsWith(prefix)).toBe(true);
+        await writeFile(authorizedKeys, original.replace(prefix, 'restrict,command="umask 0002; exec '));
+      }
+      await verifyChatLane(config, placement.workerId, path, checkout);
+    } finally {
+      if (original !== undefined) await writeFile(authorizedKeys, original);
+    }
 
-    // Use the same isolated sshd/worker enrollment, but a clean HEAD home for
-    // the live in-process SDK binding provided by the production extension.
+    // Use the same isolated sshd/worker enrollment and its ordinary umask, but
+    // a clean HEAD home for the live in-process native memory binding.
     const memoryHome = join(head, "m");
     const memoryConfigPath = join(memoryHome, "config.json");
     await mkdir(join(memoryHome, "workers"), { recursive: true, mode: 0o700 });
