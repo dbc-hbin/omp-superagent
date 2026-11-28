@@ -23,8 +23,22 @@ the worker launches the stock Host and owns its Unix socket, processes and nativ
 journal. An SSH disconnect is client detach, not cancellation, an exit receipt,
 or authority to reassign work. Open and attachment are separate from sending
 the first input. A pending or ambiguous launch must be reconciled on that
-worker, never retried on another machine. Remote PIDs and session paths do not
-identify local processes or files. See [worker enrollment](../OPERATIONS.en.md#add-a-remote-worker).
+worker, never retried on another machine. If an already attached lane loses
+only its connection, a verified clean exit for that exact generation and
+session clears the connection hold. Reconnection itself never launches a
+Host; new input can reopen the existing session through the ordinary queue.
+The loss of transport and an earlier uncertain input are separate holds.
+A verified exit can clear the transport hold without settling the input or
+releasing its effects. Exact owner resolution then needs no second reconnect
+command; no prior admission or approval is replayed.
+Remote PIDs and session paths do not identify local processes or files.
+See [worker enrollment](../OPERATIONS.en.md#add-a-remote-worker).
+
+New worker journals retain stock OMP file modes in a newly created private
+lane directory. The worker records the directory's identity in its private
+ledger before session preparation and verifies it on attach and across
+generations. An existing directory without that provenance keeps the original
+file-permission checks; old journals are not automatically adopted.
 
 When several workers qualify, placement accounts for both reported free slots
 and head assignments waiting to start. Concurrent admissions reserve their
@@ -45,6 +59,15 @@ held, including an attached worker that crashed without a shutdown acknowledgeme
 An absent socket alone cannot resolve a pending open: an SSH request may
 still arrive. Explicit close or resume can seal that generation on the worker
 before proceeding. A later open for the sealed generation is refused.
+
+A first placement still matches the exact clean commit on both machines.
+An already released lane may reopen the same verified native session in its
+original physical worker checkout even after ordinary file edits there. The
+worker attests the same enrolled root, Git metadata directory, subdirectory,
+origin and revision; checkout leases and startup restrictions still apply.
+Older bindings with no recorded physical identity keep the clean preflight.
+This does not transfer edits, adopt another checkout or substitute a new
+session if the original cannot be verified.
 
 Only an operator-approved head checkout may use a default worker implicitly;
 Git origin and commit identify compatible contents, not permission to send a

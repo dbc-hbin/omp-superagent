@@ -272,6 +272,19 @@ async function* gitRecords(root: string, args: readonly string[]): AsyncGenerato
   }
 }
 
+/** Keep the existing non-submodule boundary without comparing worktree or index contents to HEAD. */
+export async function workerIndexHasOrdinaryFiles(root: string, gitDir: string): Promise<boolean> {
+  const records = gitRecords(root, [`--git-dir=${gitDir}`, `--work-tree=${root}`, "ls-files", "--stage", "-z"]);
+  try {
+    for (;;) {
+      const record = await records.next();
+      if (record.done) return record.value;
+      const tab = record.value.indexOf(9);
+      if (tab < 0 || !/^(100644|100755|120000) [0-9a-f]+ [0-3]$/.test(record.value.toString("latin1", 0, tab))) return false;
+    }
+  } finally { await records.return(false); }
+}
+
 async function matchesCommit(root: string, gitArgs: readonly string[], revision: string): Promise<boolean> {
   const index = gitRecords(root, [...gitArgs, "ls-files", "--stage", "-v", "-z"]);
   const tree = gitRecords(root, [...gitArgs, "ls-tree", "-r", "-z", revision]);

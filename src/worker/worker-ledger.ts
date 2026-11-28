@@ -34,6 +34,9 @@ export const workerReaped = Type.Object({
   pid: workerPid, ownerPid: workerPid, sessionFile: identityFields.sessionFile,
   workerAttempt: Type.String(), settledSessionId: Type.Optional(sessionId),
 });
+
+const journalDirectory = Type.Object({ dev: Type.String({ pattern: "^[0-9]+$" }), ino: Type.String({ pattern: "^[0-9]+$" }) });
+export type WorkerJournalDirectory = Readonly<Static<typeof journalDirectory>>;
 const receiptFields = {
   laneId: Type.String(),
   generation: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
@@ -46,6 +49,8 @@ const receiptFields = {
   attempt: Type.String({ pattern: "^[0-9a-f-]{36}$" }),
   launcherPid: workerPid,
   sessionId: Type.Union([sessionId, Type.Null()]),
+  journalDirectory: Type.Optional(journalDirectory),
+  checkoutIdentity: Type.Optional(Type.String({ pattern: "^[0-9]+:[0-9]+/[0-9]+:[0-9]+/[0-9]+:[0-9]+$" })),
   memory: Type.Optional(workerMemoryBinding),
   privateMemoryPrepared: Type.Optional(Type.Literal(true)),
 };
@@ -172,7 +177,9 @@ export class WorkerLedger {
       const active = this.#db.query<{ count: number }, []>(`SELECT count(*) AS count FROM worker_lanes WHERE ${occupied}`).get();
       if (!active || active.count >= this.#capacity) throw new WorkerRefusal("Worker Host capacity is occupied");
       const value: ReservedReceipt = { ...ref, ...binding, attempt: crypto.randomUUID(), launcherPid: process.pid,
-        phase: "reserved", sessionId: current?.sessionId ?? null };
+        phase: "reserved", sessionId: current?.sessionId ?? null,
+        ...(current?.journalDirectory && { journalDirectory: current.journalDirectory }),
+        ...(current?.checkoutIdentity && { checkoutIdentity: current.checkoutIdentity }) };
       this.#write(value);
       return value;
     }).immediate();
@@ -195,11 +202,13 @@ export class WorkerLedger {
     return this.#replaceCurrent(current, () => {
       exit?.cleanup();
       releaseCheckout(current);
-      const { laneId, generation, repoId, revision, subdir, repoRoot, gitDir, attempt, launcherPid, launchDigest, memory } = current;
+      const { laneId, generation, repoId, revision, subdir, repoRoot, gitDir, attempt, launcherPid, launchDigest,
+        journalDirectory, checkoutIdentity, memory } = current;
       const verified = exit && "sessionId" in exit ? exit : undefined;
       const sessionId = verified?.sessionId ?? current.sessionId;
       const binding = { laneId, generation, repoId, revision, subdir, repoRoot, gitDir, attempt, launcherPid, launchDigest,
-        sessionId, ...(sessionId !== null && memory ? { memory } : {}) };
+        sessionId, ...(journalDirectory && { journalDirectory }), ...(checkoutIdentity && { checkoutIdentity }),
+        ...(sessionId !== null && memory ? { memory } : {}) };
       if (exit && "journalHeld" in exit) return { ...binding, phase: "checkout-released" };
       return { ...binding, phase: "released", ...(verified?.clean && { exitVerified: true }) };
     });

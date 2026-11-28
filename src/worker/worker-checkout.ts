@@ -1,7 +1,8 @@
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
-import { gitWorkerRepository, workerRepositoryHead, workerRepositoryIdentity } from "./worker-repository";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { gitWorkerRepository, workerIndexHasOrdinaryFiles, workerMemoryRepositoryMatches, workerRepositoryHead, workerRepositoryIdentity } from "./worker-repository";
 import { WorkerRefusal } from "./worker-request";
+import { trustedWorkerPath } from "./worker-trust";
 import type { WorkerLaneRef, WorkerPolicy, WorkerRepo } from "./worker-wire";
 
 export function privateWorkerDirectory(directory: string, create = false): boolean {
@@ -37,10 +38,43 @@ export async function enrolledRepo(policy: WorkerPolicy, repo: WorkerRepo): Prom
   return gitPath;
 }
 
-export async function boundWorkspace(repo: WorkerRepo, ref: Pick<WorkerLaneRef, "revision" | "subdir">): Promise<string> {
+/** Durable identity of the enrolled physical checkout, not its mutable documents. */
+export function workerCheckoutIdentity(repoRoot: string, gitDir: string, cwd: string): string | null {
+  const uid = process.getuid?.();
+  if (uid === undefined || !within(repoRoot, cwd)) return null;
+  try {
+    trustedWorkerPath(repoRoot, [], "directory");
+    for (let dir = cwd; dir !== repoRoot; dir = dirname(dir)) {
+      const stat = lstatSync(dir, { throwIfNoEntry: false });
+      if (!stat?.isDirectory() || stat.uid !== uid || (stat.mode & 0o022) !== 0) return null;
+    }
+    const identities = [repoRoot, gitDir, cwd].map(path => {
+      const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      return stat?.isDirectory() && stat.uid === BigInt(uid) && (stat.mode & 0o022n) === 0n
+        && realpathSync(path) === path ? `${stat.dev}:${stat.ino}` : null;
+    });
+    return identities.includes(null) ? null : identities.join("/");
+  } catch (error) {
+    if (error instanceof WorkerRefusal || error instanceof Error && "code" in error
+      && ["ENOENT", "ENOTDIR", "EACCES", "ELOOP"].includes(String(error.code))) return null;
+    throw error;
+  }
+}
+
+export async function boundWorkspace(repo: WorkerRepo, ref: Pick<WorkerLaneRef, "revision" | "subdir">,
+  continuation?: { readonly gitDir: string; readonly checkoutIdentity: string }): Promise<string> {
   const cwd = join(repo.cwd, ref.subdir);
   if (!lstatSync(cwd, { throwIfNoEntry: false })?.isDirectory() || realpathSync(cwd) !== cwd || !within(repo.cwd, cwd))
     throw new WorkerRefusal("Worker subdirectory is not a canonical directory inside its enrolled checkout");
+  if (continuation) {
+    const { gitDir, checkoutIdentity } = continuation;
+    const unchanged = () => workerCheckoutIdentity(repo.cwd, gitDir, cwd) === checkoutIdentity;
+    // Like the clean preflight, check the exact Git binding after the asynchronous index scan.
+    if (!unchanged() || !await workerIndexHasOrdinaryFiles(repo.cwd, gitDir)
+      || !await workerMemoryRepositoryMatches(cwd, { ...ref, repoId: repo.id, repoRoot: repo.cwd, gitDir }) || !unchanged())
+      throw new WorkerRefusal("Worker continuation no longer matches the original checkout and Git revision");
+    return cwd;
+  }
   const observed = await workerRepositoryHead(cwd);
   if (!observed || observed.repoId !== repo.id || observed.revision !== ref.revision || observed.subdir !== ref.subdir)
     throw new WorkerRefusal("Worker checkout must be clean at the exact requested Git revision and subdirectory");
@@ -65,7 +99,7 @@ function readClaim(gitDir: string) {
   } finally { closeSync(fd); }
 }
 
-function syncDirectory(path: string): void {
+export function syncDirectory(path: string): void {
   const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }

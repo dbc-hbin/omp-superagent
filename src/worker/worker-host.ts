@@ -1,11 +1,12 @@
-import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, unlinkSync, type Stats } from "node:fs";
+import { constants, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, unlinkSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
 import { Value } from "@sinclair/typebox/value";
 import { HostConnection } from "../omp/host";
 import { NativeJournalFormatError, readNativeSessionId } from "../omp/native-journal";
-import { ownsCheckout, privateWorkerDirectory } from "./worker-checkout";
-import { workerExit, workerReaped, type WorkerIdentity, type WorkerLedger, type WorkerReceipt } from "./worker-ledger";
+import { ownsCheckout, privateWorkerDirectory, syncDirectory } from "./worker-checkout";
+import { workerExit, workerReaped, type WorkerIdentity, type WorkerJournalDirectory, type WorkerLedger, type WorkerReceipt } from "./worker-ledger";
 import { WorkerRefusal } from "./worker-request";
+import { trustedWorkerPath } from "./worker-trust";
 import { remoteLanePaths, type WorkerPolicy, type WorkerProbe } from "./worker-wire";
 
 export const WORKER_ATTEMPT_ENV = "OMP_SUPERAGENT_WORKER_ATTEMPT";
@@ -20,11 +21,43 @@ export function workerPaths(policy: WorkerPolicy, laneId: string) {
 type WorkerPaths = ReturnType<typeof workerPaths>;
 type WorkerFiles = Awaited<ReturnType<typeof readWorkerFiles>>;
 
-function checkedFile(path: string): Stats | undefined {
+function checkedFile(path: string, privateJournal = false): Stats | undefined {
   const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (stat && (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0))
+  if (stat && (!stat.isFile() || stat.uid !== process.getuid?.()
+    || (privateJournal ? stat.nlink !== 1 || (stat.mode & 0o7111) !== 0 : (stat.mode & 0o022) !== 0)))
     throw new WorkerRefusal("Worker session or exit record is not an owned regular file");
   return stat;
+}
+
+function checkedJournalDirectory(path: string, expected?: WorkerJournalDirectory): WorkerJournalDirectory {
+  if (!privateWorkerDirectory(path)) throw new WorkerRefusal("Private worker journal directory is missing");
+  trustedWorkerPath(path, [], "directory");
+  const { dev, ino } = lstatSync(path, { bigint: true });
+  const actual = { dev: dev.toString(), ino: ino.toString() };
+  if (expected && (actual.dev !== expected.dev || actual.ino !== expected.ino))
+    throw new WorkerRefusal("Private worker journal directory changed");
+  return actual;
+}
+
+/** An existing directory is not proof that the worker exclusively created it. */
+export function prepareWorkerJournalDirectory(paths: WorkerPaths, expected?: WorkerJournalDirectory): WorkerJournalDirectory | undefined {
+  const path = dirname(paths.sessionFile);
+  if (expected) return checkedJournalDirectory(path, expected);
+  trustedWorkerPath(dirname(path), [], "directory");
+  try { mkdirSync(path, { mode: 0o700 }); }
+  catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+    if (!privateWorkerDirectory(path)) throw new WorkerRefusal("Worker journal directory changed during preparation");
+    return undefined; // Keep legacy file-permission checks; never adopt the namespace.
+  }
+  const directory = checkedJournalDirectory(path);
+  syncDirectory(dirname(path)); // Persist the new namespace before the ledger can attest it.
+  return directory;
+}
+
+function checkedJournal(paths: WorkerPaths, directory?: WorkerJournalDirectory): Stats | undefined {
+  if (directory) checkedJournalDirectory(dirname(paths.sessionFile), directory);
+  return checkedFile(paths.sessionFile, directory !== undefined);
 }
 
 function checkedSocket(path: string): Stats | undefined {
@@ -51,13 +84,13 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-export async function readWorkerFiles(paths: WorkerPaths) {
+export async function readWorkerFiles(paths: WorkerPaths, directory?: WorkerJournalDirectory) {
   privateWorkerDirectory(dirname(paths.socketPath));
   privateWorkerDirectory(dirname(dirname(paths.sessionFile)));
   privateWorkerDirectory(dirname(paths.sessionFile));
   const socket = checkedSocket(paths.socketPath);
   const exit = checkedFile(paths.exitPath);
-  const session = checkedFile(paths.sessionFile);
+  const session = checkedJournal(paths, directory);
   let sessionId: string | null = null;
   if (session) {
     try { sessionId = await readNativeSessionId(paths.sessionFile, session) ?? null; }
@@ -68,7 +101,7 @@ export async function readWorkerFiles(paths: WorkerPaths) {
         throw new WorkerRefusal("Worker native journal cannot be read", { cause: error });
       else throw error;
     }
-    if (!sameFile(session, checkedFile(paths.sessionFile))) throw new WorkerRefusal("Worker journal changed while reading its identity");
+    if (!sameFile(session, checkedJournal(paths, directory))) throw new WorkerRefusal("Worker journal changed while reading its identity");
   }
   return { socket, exit, session, sessionId };
 }
@@ -162,7 +195,7 @@ export async function attestWorkerHost(paths: WorkerPaths, files: WorkerFiles, r
 export async function inspectWorkerHost(ledger: WorkerLedger, paths: WorkerPaths, receipt: WorkerReceipt | null, attest = true): Promise<WorkerProbe> {
   if (receipt?.phase === "checkout-released") throw journalHeld();
   let files: WorkerFiles;
-  try { files = await readWorkerFiles(paths); }
+  try { files = await readWorkerFiles(paths, receipt?.journalDirectory); }
   catch (error) {
     if (error instanceof WorkerRefusal && receipt && retireWithoutJournal(ledger, paths, receipt)) throw journalHeld();
     throw error;
@@ -182,7 +215,7 @@ export async function inspectWorkerHost(ledger: WorkerLedger, paths: WorkerPaths
   const ownerAlive = owner !== null && pidAlive(owner);
   if (exit && !nativeAlive && !ownerAlive && (!files.socket || receipt.phase === "live" && sameFile(receipt.identity, files.socket))) {
     const cleanup = () => {
-      if (!files.session || !sameFile(files.session, checkedFile(paths.sessionFile))
+      if (!files.session || !sameFile(files.session, checkedJournal(paths, receipt.journalDirectory))
         || !files.exit || !sameFile(files.exit, checkedFile(paths.exitPath))
         || pidAlive(exit.pid) || pidAlive(exit.ownerPid)) throw new WorkerRefusal("Worker native exit evidence changed");
       const socket = checkedSocket(paths.socketPath);

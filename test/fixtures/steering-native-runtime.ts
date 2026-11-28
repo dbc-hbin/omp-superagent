@@ -297,9 +297,17 @@ export async function nativeSteeringRuntime(): Promise<void> {
     expect(await main.client.getState()).toMatchObject({ isSettled: false, hasPendingAsyncWork: true });
     expect(messenger.sent).toHaveLength(0);
     await fs.writeFile(path.join(headCwd, steeringJobGate), "", { flag: "wx", mode: 0o600 });
-    await wait(() => trace.some(({ frame }) => frame.type === "message_end"
-      && (frame.message as { toolCallId?: string } | undefined)?.toolCallId === "steering-continuation-job"),
+    let continuationLaunch: Trace | undefined;
+    await wait(() => (continuationLaunch = trace.find(({ frame, socketPath }) => socketPath === mainPaths.socketPath
+      && frame.type === "message_end"
+      && (frame.message as { toolCallId?: string } | undefined)?.toolCallId === "steering-continuation-job")) !== undefined,
     "second native Bash job launched from the original request's async continuation");
+    // Keep the second job pending until stock OMP has actually yielded and is
+    // waiting on external work; an early completion can fold into the same loop.
+    await wait(() => trace.some(event => event.socketPath === mainPaths.socketPath && event.sequence > continuationLaunch!.sequence
+      && event.frame.type === "agent_end" && event.frame.isTerminal === false
+      && event.frame.yielded === true && event.frame.awaitingAsyncWork === true),
+    "native continuation yields while awaiting the second Bash job");
     expect(messenger.sent).toHaveLength(0);
     await fs.writeFile(path.join(headCwd, steeringContinuationJobGate), "", { flag: "wx", mode: 0o600 });
     await wait(() => done(first.id, follow.id, secondFollow.id, cross.id)

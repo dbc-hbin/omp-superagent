@@ -57,7 +57,7 @@ export async function verifyWorkerDecisionParity({ runtime, store, messenger, la
 }): Promise<void> {
   const route = lane.route;
   const source: Inbound = {
-    id: "104", messageId: "104", text: "/head Ask for my choice of verification checks.",
+    id: "105", messageId: "105", text: "/head Ask for my choice of verification checks.",
     receivedAt: Date.now(), route, attachments: [],
   };
   await messenger.deliver(source);

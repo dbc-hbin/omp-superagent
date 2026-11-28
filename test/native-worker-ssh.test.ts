@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -94,7 +94,7 @@ async function verifyNativeBridge(options: {
 
 /** Real head controller + stock OMP; only the external messenger and inference
  * provider are fixtures. Head and worker have different homes and checkouts. */
-async function verifyChatLane(config: Config, enrollment: string, path: string) {
+async function verifyChatLane(config: Config, enrollment: string, path: string, workerCwd: string) {
   const model = { provider: "socket-host-smoke", id: "local" };
   const provider = resolve(import.meta.dir, "fixtures/native-extension.ts");
   const agent = join(config.stateDir, ".omp/agent");
@@ -130,27 +130,66 @@ async function verifyChatLane(config: Config, enrollment: string, path: string) 
     messenger.thread = { route, title: "SSH worker QA", archived: false, requiresTag: false, availableTags: [], appliedTags: [] };
     await submit("102", "/head Test on the enrolled worker.");
     const lane = await runtime.startLane({ sourceId: "102", title: "SSH worker QA", cwd: config.headCwd, model,
-      modelReason: "Use the offline native fixture.", kickoff: "Starting the remote check.", placement: { target: "remote" } });
+      modelReason: "Use the offline native fixture.", kickoff: "Starting the remote check." });
     expect(lane.remote?.workerId).toBe(enrollment);
     await wait(() => messenger.sent.some(output => output.sourceId === "report:handoff:102:lane"), "Missing remote result on original thread");
     const first = store.lane(lane.id);
-    expect(first?.sessionId).toBeTruthy();
+    if (!first?.sessionId || !first.pid || !first.remote) throw new Error("Default lane did not reach its native worker");
+    if (process.platform === "linux") {
+      expect(await readFile(`/proc/${first.pid}/status`, "utf8")).toMatch(/^Umask:\s+0002$/m);
+      expect((await stat(first.sessionFile)).mode & 0o777).toBe(0o664);
+    }
     await submit("103", "/head Continue the same remote work.");
     await runtime.messageLane(lane.id, "Follow up in the original checkout.", "103");
     const result = `report:handoff:103:${lane.id}`;
     await wait(() => messenger.sent.some(output => output.sourceId === result), "Missing follow-up result");
     expect(messenger.sent.find(output => output.sourceId === result)).toMatchObject({ route, text: "Socket host smoke response" });
-    expect(store.lane(lane.id)).toMatchObject({ sessionId: first?.sessionId, generation: first?.generation, pid: first?.pid });
+    expect(store.lane(lane.id)).toMatchObject({ sessionId: first.sessionId, generation: first.generation, pid: first.pid });
+
+    const tracked = join(workerCwd, "input.txt");
+    const notes = join(workerCwd, "parallel-notes.txt");
+    const originalContents = await readFile(tracked);
+    await writeFile(tracked, "A collaborator edited this in the worker checkout.\n");
+    await writeFile(notes, "Another ordinary work file.\n");
+
+    // End the original native Host cleanly on its verified connection, without
+    // asking the head controller to schedule a release or resume/replay a prompt.
+    const registration = await lookupWorker(config.stateDir, first.remote);
+    const ref = workerRef(first);
+    await shutdownFixture(await workerConnect(registration, ref));
+    await wait(() => store.lane(lane.id)?.runtimeState === "unloaded", "Head did not verify the disconnected worker exit");
+    expect(await workerProbe(registration, ref)).toMatchObject({
+      exitGeneration: ref.generation, sessionId: first.sessionId, socket: false, pidAlive: false, ownerAlive: false, uncertain: false,
+    });
+    expect(store.lane(lane.id)).toMatchObject({ generation: first.generation, sessionId: first.sessionId, pid: null });
+
+    const resume = "104";
+    await submit(resume, "/head Continue the existing remote session after it stopped.");
+    await runtime.messageLane(lane.id, "New follow-up after the native Host exited.", resume);
+    const reopenedResult = `report:handoff:${resume}:${lane.id}`;
+    await wait(() => messenger.sent.some(output => output.sourceId === reopenedResult), "Missing follow-up after worker reopen");
+    const reopened = store.lane(lane.id);
+    expect(reopened).toMatchObject({ sessionId: first.sessionId, generation: first.generation + 1, remote: first.remote });
+    expect(reopened?.pid).toBeNumber();
+    expect(reopened?.pid).not.toBe(first.pid);
+    expect(await readFile(tracked, "utf8")).toBe("A collaborator edited this in the worker checkout.\n");
+    expect(await readFile(notes, "utf8")).toBe("Another ordinary work file.\n");
+    await writeFile(tracked, originalContents); // The next phase tests a separate clean initial placement.
+    await rm(notes);
+    for (const id of ["report:handoff:102:lane", result, reopenedResult]) {
+      expect(messenger.sent.filter(output => output.sourceId === id)).toHaveLength(1);
+    }
+    if (process.platform === "linux") expect((await stat(first.sessionFile)).mode & 0o777).toBe(0o664);
     await verifyWorkerDecisionParity({ runtime, store, messenger, lane, stateDir: config.stateDir });
 
-    const direct = "105";
+    const direct = "106";
     await submit(direct, "Continue in this worker checkout without a new assignment.");
     const directHandoff = `handoff:${direct}:${lane.id}`;
     const answer = await messenger.output(`${directHandoff}:answer`);
     expect(answer).toMatchObject({ route, sourceId: direct, text: "Socket host smoke response" });
     expect(store.input(direct)?.target).toBeNull();
     expect(store.input(directHandoff)).toMatchObject({
-      target: lane.id, state: "done", generation: first?.generation,
+      target: lane.id, state: "done", generation: first.generation + 1,
     });
   } finally {
     const lanes = store.lanes();
@@ -232,7 +271,9 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
   // Isolate the host-key store. The real client must use the enrolled port.
   await writeFile(join(bin, "ssh"), `#!/bin/sh\nexec "${ssh}" -o UserKnownHostsFile="${known}" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no "$@"\n`,
     { mode: 0o700 });
-  const server = Bun.spawn([sshdPath, "-D", "-e", "-f", serverConfig], { env: env(target), stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+  const server = Bun.spawn([sshdPath, "-D", "-e", "-f", serverConfig], {
+    env: env(target), stdin: "ignore", stdout: "ignore", stderr: "pipe",
+  });
   const logs = createInterface({ input: Readable.fromWeb(server.stderr) });
   const ready = Promise.withResolvers<void>();
   logs.on("line", line => { if (line.includes("Server listening on 127.0.0.1")) ready.resolve(); });
@@ -328,10 +369,25 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
       if (Date.now() > deadline) throw new Error("Native worker exit was not confirmed");
       await Bun.sleep(100);
     }
-    await verifyChatLane(config, placement.workerId, path);
+    // Exercise ordinary lane recovery under a group-sharing Linux umask.
+    // Set it before the worker exec so the SDK journal creator inherits it.
+    // Restore the generated forced command before the separate memory proof.
+    const authorizedKeys = join(target, ".ssh", "authorized_keys");
+    const original = process.platform === "linux" ? await readFile(authorizedKeys, "utf8") : undefined;
+    try {
+      if (original !== undefined) {
+        const prefix = 'restrict,command="exec ';
+        expect(original.trimEnd().split("\n")).toHaveLength(1);
+        expect(original.startsWith(prefix)).toBe(true);
+        await writeFile(authorizedKeys, original.replace(prefix, 'restrict,command="umask 0002; exec '));
+      }
+      await verifyChatLane(config, placement.workerId, path, checkout);
+    } finally {
+      if (original !== undefined) await writeFile(authorizedKeys, original);
+    }
 
-    // Use the same isolated sshd/worker enrollment, but a clean HEAD home for
-    // the live in-process SDK binding provided by the production extension.
+    // Use the same isolated sshd/worker enrollment and its ordinary umask, but
+    // a clean HEAD home for the live in-process native memory binding.
     const memoryHome = join(head, "m");
     const memoryConfigPath = join(memoryHome, "config.json");
     await mkdir(join(memoryHome, "workers"), { recursive: true, mode: 0o700 });

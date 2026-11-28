@@ -829,6 +829,7 @@ describe("remote lane ownership", () => {
           socket: false, sessionFile: true, pidAlive: false, ownerAlive: false, uncertain: firstExit === "uncertain",
           pid: null, sessionId: resident.host.state.sessionId,
           ...(firstExit !== "uncertain" && { sealedGeneration: ref.generation }),
+          ...(firstExit === "exact" && { reopenActive: 0 }),
           ...(firstExit === "unverified" ? {} : { exitGeneration: firstExit === "other-generation" ? ref.generation + 1 : ref.generation }),
         };
         const teardown = options.verifyExit && resident.host.commands.some(command => command.type === "shutdown_host");
@@ -892,6 +893,7 @@ describe("remote lane ownership", () => {
         await resident.host.close();
       },
       confirmWorkspace: () => { workspaceReady = true; },
+      editBoundWorkspace: () => { workspaceReady = false; },
       replaceConnection: async () => {
         if (!resident) throw new Error("Expected an attached worker Host");
         const previous = resident.host;
@@ -1230,6 +1232,77 @@ describe("remote lane ownership", () => {
     expect(f.store.input(`handoff:${next.id}:lane`)?.state).toBe(verifyExit ? "submitted" : "pending");
     expect(f.hosts.get(local.socketPath)?.prompts.length ?? 0).toBe(verifyExit ? 1 : 0);
   });
+
+  test.each(["exact", "unverified", "other-generation", "uncertain", "admitted", "approval", "already queued"] as const)(
+    "an exact remote exit discharges transport independently of prior work (%s)",
+    async condition => {
+      const f = remoteFixture({ stream: condition === "admitted" });
+      await f.runtime.start();
+      const source = headMessage(`worker-detach-${condition}`, route("42"));
+      await admit(f.runtime, source);
+      const lane = await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Remote work", cwd: f.directory,
+        kickoff: "Inspect the remote workspace.", placement: { target: "remote" } });
+      await f.runtime.kick();
+      const first = f.workerHost();
+      const original = `handoff:${source.id}:lane`;
+      expect(f.store.input(original)?.state).toBe(condition === "admitted" ? "submitted" : "done");
+      expect(f.store.lane(lane.id)).toMatchObject({ generation: 1, sessionId: first.state.sessionId, pid: process.pid });
+
+      let approvalId: string | undefined;
+      if (condition === "approval") {
+        const frame = { type: "extension_ui_request", id: "old-remote-approval", method: "confirm", title: "Proceed?" };
+        first.state.pendingUiRequests = [frame];
+        first.emit(frame);
+        await f.messenger.whenApproval();
+        approvalId = Array.from(f.messenger.shown.values())[0]?.id;
+        expect(approvalId).toBeTruthy();
+      }
+      const queued = message("worker-before-detach", lane.route, "Already in the lane queue.");
+      if (condition === "already queued") f.store.receive(queued, lane.id);
+
+      if (condition === "exact") f.editBoundWorkspace(); // Strict initial preflight must not be used to reopen.
+      const proof = condition === "unverified" || condition === "other-generation" || condition === "uncertain" ? condition : "exact";
+      await f.exitFirstHost(proof);
+      await f.runtime.kick();
+      await Bun.sleep(0);
+      expect(f.openedGenerations).toEqual([1]); // Reconnect itself never starts work.
+      expect(f.store.input(original)?.state).toBe(condition === "admitted" ? "uncertain" : "done");
+      if (approvalId) expect(f.store.approval(approvalId)?.state).toBe("pending");
+      if (condition === "already queued") expect(f.store.input(queued.id)?.state).toBe("pending");
+
+      const followup = message("worker-after-detach", lane.route, "Only this new instruction should run.");
+      await delegate(f.runtime, followup);
+      await f.runtime.kick();
+      expect(first.prompts).toHaveLength(1);
+      expect(first.responses).toEqual([]);
+      if (condition === "exact") {
+        expect(f.openedGenerations).toEqual([1, 2]);
+        expect(f.store.lane(lane.id)).toMatchObject({ generation: 2, sessionId: first.state.sessionId });
+        expect(f.workerHost().prompts).toHaveLength(1);
+        expect(f.workerHost().prompts[0]?.command.message).toContain(followup.text);
+        expect(delegated(f.store, followup.id)?.state).toBe("done");
+      } else {
+        expect(f.openedGenerations).toEqual([1]);
+        expect(delegated(f.store, followup.id)?.state).toBe("pending");
+        if (condition === "admitted") {
+          expect(await f.runtime.inspect(lane.id)).toMatchObject({
+            queueHolds: { runtimeBlocked: false, uncertainInputIds: [original] },
+          });
+          await admit(f.runtime, message("resolve-old-remote", lane.route, `/resolve --lane ${original}`));
+          await f.runtime.kick();
+          expect(f.store.input(original)?.state).toBe("cancelled");
+          expect(f.openedGenerations).toEqual([1, 2]);
+          expect(f.workerHost().prompts).toHaveLength(1);
+          expect(f.workerHost().prompts[0]?.command.message).toContain(followup.text);
+          expect(delegated(f.store, followup.id)?.state).toBe("submitted");
+          f.workerHost().complete("Verified new output");
+          await Bun.sleep(0);
+          await f.runtime.kick();
+          expect(delegated(f.store, followup.id)?.state).toBe("done");
+        }
+      }
+    },
+  );
 
   test("a lost remote connection preserves the original approval without replaying either queued or submitted work", async () => {
     const f = remoteFixture({ stream: true });

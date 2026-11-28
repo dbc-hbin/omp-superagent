@@ -3,10 +3,10 @@ import { lstatSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startHost } from "../omp/host";
-import { boundWorkspace, enrolledRepo, privateWorkerDirectory, reserveCheckout } from "./worker-checkout";
-import { absentWorkerHost, attestWorkerHost, inspectWorkerHost, readWorkerFiles,
+import { boundWorkspace, enrolledRepo, privateWorkerDirectory, reserveCheckout, workerCheckoutIdentity } from "./worker-checkout";
+import { absentWorkerHost, attestWorkerHost, inspectWorkerHost, prepareWorkerJournalDirectory, readWorkerFiles,
   WORKER_ATTEMPT_ENV, WORKER_SESSION_ENV, workerPaths } from "./worker-host";
-import { WorkerLedger, type WorkerReceipt } from "./worker-ledger";
+import { WorkerLedger, type WorkerJournalDirectory, type WorkerReceipt } from "./worker-ledger";
 import { WORKER_MEMORY_WIRE_ENV } from "./worker-memory-storage";
 import { assertWorkerGitStartup, requireWorkerStartupFlags, workerLaunchProfile, workerManagedUlwPath } from "./worker-profile";
 import { parseWorkerPolicy, parseWorkerRequest, WorkerRefusal } from "./worker-request";
@@ -25,6 +25,7 @@ type AttachPermit = {
   readonly pid: number; readonly ownerPid: number;
   readonly socket: { readonly dev: string; readonly ino: string };
   readonly journal: { readonly dev: string; readonly ino: string };
+  readonly journalDirectory?: WorkerJournalDirectory;
 };
 type WorkerReply = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: string };
 type WorkerPreparation = { readonly kind: "reply"; readonly reply: WorkerReply } | ({ readonly kind: "attach" } & AttachPermit);
@@ -52,12 +53,18 @@ async function describeWorker(policy: WorkerPolicy, workspace?: Workspace): Prom
   const platform = process.platform;
   if (platform !== "linux" && platform !== "darwin") throw new WorkerRefusal("Unsupported worker platform");
   const { workerId, stateDir, repos, capacity } = policy;
-  // Keep process/Git subprocess counts bounded even when the policy lists many repos.
-  for (const repo of repos) await enrolledRepo(policy, repo);
-  if (workspace) await boundWorkspace(findRepo(policy, workspace.repoId), workspace);
-  if (workspace && lstatSync(join(stateDir, "worker.sqlite"), { throwIfNoEntry: false })) {
-    const service = new WorkerService(policy);
-    try { await service.reap(); } finally { service.close(); }
+  if (workspace) {
+    const repo = findRepo(policy, workspace.repoId);
+    const gitDir = await enrolledRepo(policy, repo);
+    await boundWorkspace(repo, workspace);
+    if (lstatSync(join(stateDir, "worker.sqlite"), { throwIfNoEntry: false })) {
+      const service = new WorkerService(policy);
+      try { await service.reap({ repoId: repo.id, repoRoot: repo.cwd, gitDir }); }
+      finally { service.close(); }
+    }
+  } else {
+    // Enrollment-wide inventory still validates all its registered checkouts.
+    for (const repo of repos) await enrolledRepo(policy, repo);
   }
   return { workerId, platform, stateDir, repos, capacity, active: WorkerLedger.count(policy) };
 }
@@ -86,8 +93,9 @@ class WorkerService {
     return current;
   }
 
-  async reap(): Promise<void> {
+  async reap(scope?: Pick<WorkerReceipt, "repoId" | "repoRoot" | "gitDir">): Promise<void> {
     for (const receipt of this.#ledger.active()) {
+      if (scope && (scope.repoId !== receipt.repoId || scope.repoRoot !== receipt.repoRoot || scope.gitDir !== receipt.gitDir)) continue;
       if (!this.#policy.repos.some(repo => repo.id === receipt.repoId && repo.cwd === receipt.repoRoot)) continue;
       try { await inspectWorkerHost(this.#ledger, workerPaths(this.#policy, receipt.laneId), receipt, false); }
       catch (error) {
@@ -109,9 +117,30 @@ class WorkerService {
       return { ...probe, uncertain: true, pid: null, sessionId: null };
     const absent = !probe.uncertain && !probe.socket && !probe.pidAlive && !probe.ownerAlive && probe.pid === null;
     const sealed = absent && this.#ledger.confirmRelease(ref, lane.repo.cwd, { observed, reconcile });
+    let reopenActive: number | undefined;
+    const released = this.#receipt(lane);
+    // Released with an exact readable session is also valid after an attempt
+    // that reached no Host. It does not manufacture an exitGeneration for it.
+    if (sealed && released?.phase === "released" && released.attempt === observed?.attempt
+      && probe.sessionId && released.sessionId === probe.sessionId
+      && released.checkoutIdentity) {
+      try {
+        if (await enrolledRepo(this.#policy, lane.repo) === released.gitDir) {
+          await boundWorkspace(lane.repo, ref, { gitDir: released.gitDir, checkoutIdentity: released.checkoutIdentity });
+          const current = this.#receipt(lane);
+          const active = this.#ledger.active().length;
+          if (current?.attempt === released.attempt && current.phase === "released" && active < this.#policy.capacity)
+            reopenActive = active;
+        }
+      } catch (error) {
+        if (!(error instanceof WorkerRefusal)) throw error;
+        // Exit is independent of checkout readiness; keep its proof intact.
+      }
+    }
     const memoryLaunch = process.env[WORKER_MEMORY_WIRE_ENV] === "1" && absent && !probe.sessionFile && !sealed;
     return { ...probe, ...(sealed && { sealedGeneration: ref.generation }),
       ...(sealed && exitGeneration === ref.generation && { exitGeneration }),
+      ...(reopenActive !== undefined && { reopenActive }),
       ...(memoryLaunch && { memoryLaunchVersion: 1 }),
       ...(!probe.uncertain && probe.socket && observed?.generation === ref.generation
         && observed.privateMemoryPrepared && observed.memory?.proof && { memoryPreparedVersion: 1 }),
@@ -143,7 +172,7 @@ class WorkerService {
       throw new WorkerRefusal("Worker does not reopen a previous lane generation");
     const gitDir = await enrolledRepo(this.#policy, lane.repo);
     if (previous && previous.gitDir !== gitDir) throw new WorkerRefusal("Worker checkout metadata directory changed");
-    const initial = await readWorkerFiles(lane.paths);
+    const initial = await readWorkerFiles(lane.paths, previous?.journalDirectory);
     if (absentWorkerHost(initial, previous).uncertain) throw new WorkerRefusal("Worker lane has an unverified socket or journal");
     if (launch.memorySync && process.env[WORKER_MEMORY_WIRE_ENV] !== "1")
       throw new WorkerRefusal("Worker memory is not supported by this transport");
@@ -152,23 +181,43 @@ class WorkerService {
     const memoryKey = previous?.memory?.key ?? (launch.memorySync ? crypto.randomUUID() : undefined);
     // Commit admission before reserving the checkout, publishing any session
     // artifacts, or starting the stock OMP process.
-    const reservation = this.#ledger.reserve(ref, { repoRoot: lane.repo.cwd, gitDir, launchDigest,
+    let reservation = this.#ledger.reserve(ref, { repoRoot: lane.repo.cwd, gitDir, launchDigest,
       ...(previous?.memory && { memory: previous.memory }) }, previous);
+    const continuation = previous?.phase === "released" && previous.sessionId && previous.checkoutIdentity
+      ? { gitDir, checkoutIdentity: previous.checkoutIdentity } : undefined;
+    const selected = join(lane.repo.cwd, ref.subdir);
     let cwd: string;
     let target: ReturnType<typeof workerLaunchProfile>;
     let managedUlwPath: string;
     try {
       reserveCheckout(reservation);
-      cwd = await boundWorkspace(lane.repo, ref);
+      const checkoutIdentity = workerCheckoutIdentity(lane.repo.cwd, gitDir, selected);
+      if (previous?.checkoutIdentity && previous.checkoutIdentity !== checkoutIdentity)
+        throw new WorkerRefusal("Worker continuation no longer matches the original checkout directories");
+      cwd = await boundWorkspace(lane.repo, ref, continuation);
       await assertWorkerGitStartup(lane.repo);
       target = workerLaunchProfile(this.#policy, cwd);
       managedUlwPath = await workerManagedUlwPath(this.#policy.repos);
       await requireWorkerStartupFlags(target.executable, this.#policy.stateDir, target.env);
-      if (absentWorkerHost(await readWorkerFiles(lane.paths), reservation).uncertain)
+      if (absentWorkerHost(await readWorkerFiles(lane.paths, reservation.journalDirectory), reservation).uncertain)
         throw new WorkerRefusal("Worker socket or journal changed before launch");
       privateWorkerDirectory(dirname(lane.paths.socketPath), true);
       privateWorkerDirectory(dirname(dirname(lane.paths.sessionFile)), true);
-      privateWorkerDirectory(dirname(lane.paths.sessionFile), true);
+      // Authorize stock-created modes only after establishing custody of a
+      // new private namespace, before either SDK preparation or OMP opens it.
+      const directory = prepareWorkerJournalDirectory(lane.paths, reservation.journalDirectory);
+      if (continuation) {
+        await assertWorkerGitStartup(lane.repo);
+        await boundWorkspace(lane.repo, ref, continuation);
+      }
+      const pin = checkoutIdentity && workerCheckoutIdentity(lane.repo.cwd, gitDir, cwd) === checkoutIdentity ? checkoutIdentity : null;
+      if (previous?.checkoutIdentity && pin !== previous.checkoutIdentity)
+        throw new WorkerRefusal("Worker checkout directories changed before launch");
+      if ((pin && pin !== reservation.checkoutIdentity) || (directory && !reservation.journalDirectory)) {
+        const prepared = { ...reservation, ...(pin && { checkoutIdentity: pin }), ...(directory && { journalDirectory: directory }) };
+        if (!this.#ledger.transition(reservation, prepared)) throw new WorkerRefusal("Worker launch reservation is no longer current");
+        reservation = prepared;
+      }
     } catch (error) {
       this.#ledger.retire(reservation);
       throw error;
@@ -216,7 +265,7 @@ class WorkerService {
     if (receipt?.attempt !== observed.attempt || receipt.phase !== "live" ||
       !probe.socket || !probe.pidAlive || !probe.ownerAlive)
       throw new WorkerRefusal("Worker lane does not have an attachable native Host");
-    const files = await readWorkerFiles(lane.paths);
+    const files = await readWorkerFiles(lane.paths, receipt.journalDirectory);
     if (!files.session) throw new WorkerRefusal("No owned worker socket/journal/checkout");
     const { pid, ownerPid, sessionId, sessionFile, ...identity } = await attestWorkerHost(lane.paths, files, receipt);
     const { socketPath } = lane.paths;
@@ -226,7 +275,8 @@ class WorkerService {
     if (current?.phase !== "live" || current.generation !== ref.generation || current.attempt !== receipt.attempt)
       throw new WorkerRefusal("Worker lane changed before attach");
     return { generation: receipt.generation, workerAttempt: receipt.attempt,
-      socketPath, sessionFile, sessionId, pid, ownerPid, socket, journal };
+      socketPath, sessionFile, sessionId, pid, ownerPid, socket, journal,
+      ...(receipt.journalDirectory && { journalDirectory: receipt.journalDirectory }) };
   }
 }
 

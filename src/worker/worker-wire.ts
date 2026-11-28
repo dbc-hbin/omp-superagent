@@ -39,6 +39,8 @@ export interface WorkerProbe {
   readonly sealedGeneration?: number;
   /** Exact generation whose persisted native exit the worker verified. */
   readonly exitGeneration?: number;
+  /** An exact exited session can reopen in its original checkout; reported occupancy is read-only. */
+  readonly reopenActive?: number;
   /** The wire accepts opt-in on a fresh, absent, unsealed worker lane. */
   readonly memoryLaunchVersion?: 1;
   /** Private storage was prepared for this attempt; readiness can be checked after native init. */
@@ -62,7 +64,7 @@ export const WorkerDescriptionSchema = Type.Object({
 const probe = Type.Object({
   socket: Type.Boolean(), sessionFile: Type.Boolean(), pidAlive: Type.Boolean(), ownerAlive: Type.Boolean(),
   uncertain: Type.Boolean(), pid: Type.Union([positive, Type.Null()]), sessionId: Type.Union([text, Type.Null()]),
-  sealedGeneration: Type.Optional(positive), exitGeneration: Type.Optional(positive),
+  sealedGeneration: Type.Optional(positive), exitGeneration: Type.Optional(positive), reopenActive: Type.Optional(natural),
   memoryLaunchVersion: Type.Optional(Type.Literal(1)), memoryPreparedVersion: Type.Optional(Type.Literal(1)),
   memorySyncVersion: Type.Optional(Type.Literal(1)),
 });
