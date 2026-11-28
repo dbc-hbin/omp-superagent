@@ -45,6 +45,17 @@ and head assignments waiting to start. Concurrent admissions reserve their
 selection before the next admission decides, without serializing SSH probes.
 On the target, a failure before native session preparation releases the slot;
 after preparation begins, an uncertain attempt keeps its reservation.
+Worker inventory with a verified workspace, probes and new opens reconcile
+existing reservations on demand. If the journal cannot be trusted, an attempt
+that never admitted a remote attachment can release its checkout using a
+matching private native exit receipt or the Rust owner's record of reaping
+its own stock child. For a previously attached attempt, that record must also
+confirm the exact session acknowledged guarded shutdown with no native owned
+work outstanding. Both processes must be gone and no public socket may remain.
+Checkout-only retirement restores capacity without granting session or
+clean-exit proof. It fences reopening the original journal and does not repair
+its permissions or delete any work. An attempt without sufficient proof stays
+held, including an attached worker that crashed without a shutdown acknowledgement.
 An absent socket alone cannot resolve a pending open: an SSH request may
 still arrive. Explicit close or resume can seal that generation on the worker
 before proceeding. A later open for the sealed generation is refused.

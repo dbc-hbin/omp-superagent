@@ -2252,6 +2252,13 @@ does not stop that Host. After a verified release, a lane can reopen its same
 session in its recorded worker checkout after ordinary file edits. The original
 Git revision and checkout identity must still match. Earlier lanes without a
 recorded physical checkout identity still need the clean checkout check.
+
+If a worker leaves an untrusted journal, the next scoped probe, placement check,
+or open can release the checkout only after verifying the exact process exits
+and that no public socket remains. For a previously attached lane, this also
+requires proof that guarded shutdown confirmed no native work remained. The old
+lane stays held for inspection; its journal and permissions are unchanged.
+Missing proof is not permission to remove a stale-looking checkout claim.
 Chat replies and approval cards use the original route; messenger file transfer
 is not provided across SSH.
 Remote lanes require the normal stock OMP command without extra head-side flags:

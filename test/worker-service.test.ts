@@ -5,6 +5,9 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync,
 import { createServer, type Socket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
+import { HostConnection } from "../src/omp/host";
+import { requireHostOwner } from "../src/omp/host-owner-path";
 import { boundWorkspace, reserveCheckout, workerCheckoutIdentity } from "../src/worker/worker-checkout";
 import { prepareWorkerJournalDirectory, readWorkerFiles, workerPaths } from "../src/worker/worker-host";
 import { WorkerLedger } from "../src/worker/worker-ledger";
@@ -298,6 +301,193 @@ test.each([0, 1])("the persisted first native exit proves its matching generatio
     const next = { ...ref, generation: ref.generation + 1 };
     expect(await request(policy, { ...probe, ref: next, reconcile: true }))
       .toEqual({ ok: true, value: { ...absent, sealedGeneration: next.generation } });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test.each([
+  [0o664, 0o775],
+  [0o200, 0o700],
+] as const)("worker placement frees a proven dead checkout without trusting or changing journal modes %s/%s", async (fileMode, dirMode) => {
+  const { root, cwd, policy, ref } = await fixture();
+  try {
+    const gitDir = join(cwd, ".git");
+    const lock = join(gitDir, "omp-sa-checkout.lock");
+    const ledger = new WorkerLedger(policy);
+    const reservation = ledger.reserve(ref, { repoRoot: cwd, gitDir, launchDigest: "a".repeat(64) }, null);
+    try {
+      reserveCheckout(reservation);
+      expect(ledger.transition(reservation, { ...reservation, phase: "launching" })).toBe(true);
+    } finally { ledger.close(); }
+
+    const { socketPath, sessionFile } = remoteLanePaths(policy, ref.laneId);
+    mkdirSync(dirname(socketPath), { mode: 0o700 });
+    mkdirSync(dirname(sessionFile), { mode: 0o700, recursive: true });
+    const journal = `${JSON.stringify({ type: "session", version: 3, id: "legacy-worker", cwd })}\n`;
+    writeFileSync(sessionFile, journal, { mode: 0o600 });
+    chmodSync(sessionFile, fileMode);
+    chmodSync(dirname(sessionFile), dirMode);
+    const native = Bun.spawn(["/usr/bin/true"]);
+    const owner = Bun.spawn(["/bin/cat"], { stdin: "pipe", stdout: "ignore" });
+    try {
+      await native.exited;
+      const exit = { sessionId: "legacy-worker", sessionFile, pid: native.pid, ownerPid: owner.pid,
+        workerAttempt: reservation.attempt, code: 0, signal: null, persisted: true, observationsFlushed: true };
+      const exitPath = `${socketPath}.exit.json`;
+      const describe = { op: "describe", workspace: { repoId: ref.repoId, revision: ref.revision, subdir: ref.subdir } };
+      writeFileSync(exitPath, JSON.stringify(exit), { mode: 0o600 });
+      expect(await request(policy, describe)).toMatchObject({ ok: true, value: { active: 1 } });
+      expect(existsSync(lock)).toBe(true);
+      await owner.stdin.end();
+      await owner.exited;
+
+      writeFileSync(exitPath, JSON.stringify({ ...exit, workerAttempt: crypto.randomUUID() }));
+      expect(await request(policy, describe)).toMatchObject({ ok: true, value: { active: 1 } });
+      expect(existsSync(lock)).toBe(true);
+
+      writeFileSync(exitPath, JSON.stringify(exit));
+      const otherCwd = join(root, "other-checkout");
+      execFileSync("git", ["clone", "-q", "--local", "--no-hardlinks", cwd, otherCwd]);
+      execFileSync("git", ["-C", otherCwd, "remote", "set-url", "origin", "https://example.invalid/worker/other.git"]);
+      const otherId = await workerRepositoryIdentity(otherCwd);
+      if (!otherId) throw new Error("Fixture second checkout must have a verifiable identity");
+      const scoped = { ...policy, repos: [...policy.repos, { id: otherId, cwd: otherCwd }] };
+      writeFileSync(join(policy.stateDir, "policy.json"), JSON.stringify({ fingerprint: "a".repeat(64), ...scoped }));
+      const previousOrigin = execFileSync("git", ["-C", cwd, "remote", "get-url", "origin"], { encoding: "utf8" }).trim();
+      const setOrigin = (origin: string) => execFileSync("git", ["-C", cwd, "remote", "set-url", "origin", origin]);
+      setOrigin("https://example.invalid/worker/moved.git");
+      try {
+        expect(await request(scoped, { ...describe, workspace: { ...describe.workspace, repoId: otherId } }))
+          .toMatchObject({ ok: true, value: { active: 1 } });
+        expect(existsSync(lock)).toBe(true);
+      } finally { setOrigin(previousOrigin); }
+
+      expect(await request(scoped, describe)).toMatchObject({ ok: true, value: { active: 0 } });
+      expect(existsSync(lock)).toBe(false);
+      expect(lstatSync(sessionFile).mode & 0o777).toBe(fileMode);
+      expect(lstatSync(dirname(sessionFile)).mode & 0o777).toBe(dirMode);
+      const probe = { op: "probe", workerId: policy.workerId, ref, reconcile: true };
+      expect(await request(policy, probe)).toMatchObject({ ok: false, error: expect.stringContaining("journal remains unverified") });
+      const ledger = new WorkerLedger(policy);
+      try {
+        const next = ledger.reserve({ ...ref, laneId: "lane-other-work" }, { repoRoot: cwd, gitDir, launchDigest: "b".repeat(64) }, null);
+        reserveCheckout(next);
+        expect(ledger.retire(next)).toBe(true);
+      } finally { ledger.close(); }
+      expect(await request(policy, { ...probe, ref: { ...ref, generation: 2 } }))
+        .toMatchObject({ ok: false, error: expect.stringContaining("journal remains unverified") });
+    } finally {
+      if (owner.exitCode === null) owner.kill();
+      await owner.exited;
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+const heldSessionId = "worker-retirement-fixture";
+async function workerExitFixture(options: {
+  readonly root: string; readonly cwd: string; readonly policy: WorkerPolicy; readonly ref: WorkerLaneRef;
+  readonly mode: "startup-error" | "activation-error" | "guarded" | "unsolicited";
+}) {
+  const { root, cwd, policy, ref, mode } = options;
+  const gitDir = join(cwd, ".git");
+  const ledger = new WorkerLedger(policy);
+  const reservation = ledger.reserve(ref, { repoRoot: cwd, gitDir, launchDigest: "a".repeat(64) }, null);
+  const launching = { ...reservation, phase: "launching" } as const;
+  try {
+    reserveCheckout(reservation);
+    expect(ledger.transition(reservation, launching)).toBe(true);
+  } finally { ledger.close(); }
+
+  const { socketPath, sessionFile } = remoteLanePaths(policy, ref.laneId);
+  mkdirSync(dirname(socketPath), { mode: 0o700 });
+  if (mode !== "startup-error") {
+    mkdirSync(dirname(sessionFile), { mode: 0o700, recursive: true });
+    writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: heldSessionId, cwd })}\n`, { mode: 0o600 });
+  }
+  const manifest = join(root, "owner.json");
+  const command = mode === "startup-error" ? ["/usr/bin/false"]
+    : [process.execPath, "--no-env-file", join(import.meta.dir, "fixtures/worker-retirement-peer.ts")];
+  writeFileSync(manifest, JSON.stringify({
+    options: { command, cwd, socketPath, sessionFile, managedUlwPath: root },
+    args: [], configPath: join(root, "config.json"), nativeSocket: join(root, "native.sock"),
+    helperPath: join(root, "unused-helper.ts"), toolsExplicitlySelected: false, noTools: false,
+  }), { mode: 0o600 });
+  const owner = Bun.spawn([await requireHostOwner(), manifest], {
+    cwd: root, env: { PATH: "/usr/bin:/bin", HOME: root, OMP_SUPERAGENT_BUN: process.execPath,
+      OMP_SUPERAGENT_WORKER_ATTEMPT: reservation.attempt, OMP_SUPERAGENT_MANAGED_ULW_PATH: root,
+      FIXTURE_SESSION_ID: heldSessionId, FIXTURE_SESSION_FILE: sessionFile, FIXTURE_CWD: cwd, FIXTURE_EXIT_MODE: mode },
+    stdin: "ignore", stdout: "ignore", stderr: "pipe", timeout: 5_000,
+  });
+  return { socketPath, sessionFile, owner, launching, lock: join(gitDir, "omp-sa-checkout.lock") };
+}
+
+test.each(["startup-error", "activation-error"] as const)("a reaped child on %s frees checkout capacity without granting a resumable exit", async mode => {
+  const { root, cwd, policy, ref } = await fixture();
+  try {
+    const { socketPath, owner, lock } = await workerExitFixture({ root, cwd, policy, ref, mode });
+    const describe = { op: "describe", workspace: { repoId: ref.repoId, revision: ref.revision, subdir: ref.subdir } };
+    expect(await owner.exited).toBe(1);
+    expect(await new Response(owner.stderr).text()).toContain(
+      mode === "startup-error" ? "Native RPC did not become ready" : "Native lifecycle activation failed");
+
+    const exitPath = `${socketPath}.exit.json`;
+    expect(existsSync(exitPath)).toBe(false);
+    if (mode === "activation-error") {
+      // An unreadable older receipt cannot mask the independent record.
+      writeFileSync(exitPath, "{}", { mode: 0o200 });
+    }
+    expect(await request(policy, describe)).toMatchObject({ ok: true, value: { active: 0 } });
+    expect(existsSync(lock)).toBe(false);
+    if (mode === "activation-error") expect(lstatSync(exitPath).mode & 0o777).toBe(0o200);
+    else expect(existsSync(exitPath)).toBe(false);
+    const next = { ...ref, generation: ref.generation + 1 };
+    expect(await request(policy, { op: "open", workerId: policy.workerId, ref: next, launch: { subagentConcurrency: 1 } }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("journal remains unverified") });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test.each(["unsolicited", "guarded"] as const)("a previously attached checkout needs a settled shutdown when its journal is untrusted (%s)", async mode => {
+  const { root, cwd, policy, ref } = await fixture();
+  try {
+    const { socketPath, owner, lock, launching, sessionFile } = await workerExitFixture({ root, cwd, policy, ref, mode });
+    const lines = createInterface({ input: Readable.fromWeb(owner.stderr) });
+    try {
+      let activated = false;
+      for await (const line of lines) {
+        if (line === "Worker fixture activated") {
+          activated = true;
+          break;
+        }
+        if (line.startsWith("Host owner:")) throw new Error(line);
+      }
+      expect(activated).toBe(true);
+      const { connection, identity } = await HostConnection.open(socketPath);
+      try {
+        const ledger = new WorkerLedger(policy);
+        try {
+          expect(ledger.transition(launching, { ...launching, phase: "live", identity, sessionId: identity.sessionId })).toBe(true);
+        } finally { ledger.close(); }
+        if (mode === "guarded") {
+          expect(await connection.request({ type: "shutdown_host" })).toMatchObject({ success: true });
+        } else {
+          // A stock process can exit without the idle/owned-work shutdown fence.
+          process.kill(identity.pid, "SIGTERM");
+        }
+        expect(await owner.exited).toBe(mode === "guarded" ? 0 : 1);
+      } finally { await connection.close(); }
+    } finally {
+      lines.close();
+      if (owner.exitCode === null) owner.kill();
+      await owner.exited;
+    }
+
+    expect(await Bun.file(`${socketPath}.exit.json`).json()).toMatchObject({
+      workerAttempt: launching.attempt, ownerPid: owner.pid, sessionId: heldSessionId,
+    });
+    chmodSync(sessionFile, 0o664);
+    const describe = { op: "describe", workspace: { repoId: ref.repoId, revision: ref.revision, subdir: ref.subdir } };
+    expect(await request(policy, describe)).toMatchObject({ ok: true, value: { active: mode === "guarded" ? 0 : 1 } });
+    expect(existsSync(lock)).toBe(mode === "unsolicited");
+    expect(lstatSync(sessionFile).mode & 0o777).toBe(0o664);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
