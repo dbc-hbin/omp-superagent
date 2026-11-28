@@ -55,6 +55,7 @@ struct Fixture {
     native: Wire,
     control: Wire,
     peer: Wire,
+    native_drain: JoinHandle<bool>,
 }
 
 impl Fixture {
@@ -87,7 +88,7 @@ impl Fixture {
         });
         let (stock, fake_native) = UnixStream::pair().unwrap();
         let (input, output) = stock.into_split();
-        let _native_reader = owner.start_native(pump, input, output);
+        let native_drain = owner.start_native(pump, input, output);
         let (lifecycle, fake_control) = UnixStream::pair().unwrap();
         let (input, output) = lifecycle.into_split();
         let _control_reader = control.start(control_pump, input, output, |_, _| ready(()), ready);
@@ -99,6 +100,7 @@ impl Fixture {
             native: Wire::new(fake_native),
             control: Wire::new(fake_control),
             peer,
+            native_drain,
         }
     }
 

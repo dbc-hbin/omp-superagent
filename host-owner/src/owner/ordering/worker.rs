@@ -17,6 +17,67 @@ fn ordinary_identity(worker: bool) -> OnceLock<Identity> {
     })
 }
 
+#[tokio::test]
+async fn reaped_worker_disconnects_without_promoting_unverified_persistence() {
+    for flushed in [true, false] {
+        let directory = std::env::temp_dir().join(format!("omp-owner-exit-{}", new_id()));
+        fs::create_dir(&directory).await.unwrap();
+        let socket_path = directory.join("worker.sock");
+        let journal = directory.join("session.jsonl");
+        let mut identity = worker_identity();
+        let identity_state = identity.get_mut().unwrap();
+        identity_state.session_file = journal.to_str().unwrap().to_owned();
+        let mut fixture = Fixture::with_identity(identity).await;
+        let start = fixture.owner.identity.get().unwrap();
+        let terminal = json!({
+            "type": "prompt_result", "id": "ordinary-turn", "status": "completed",
+            "agentInvoked": true, "sessionSettled": true,
+        });
+        fixture.native.send(json!({"type": "agent_start"})).await;
+        assert_eq!(fixture.peer.frame().await["type"], "agent_start");
+        fixture.native.send(terminal.clone()).await;
+        let observed = fixture.control.frame().await;
+        assert_eq!(observed["type"], "observe");
+        assert_eq!(observed["frame"], terminal);
+
+        let mut journal_entries = vec![
+            json!({"type": "session", "id": start.session_id}),
+            json!({"type": "custom", "id": "run-start", "customType": "rpc_agent_start",
+                "data": {"hostPid": fixture.owner.native_pid, "runOrdinal": 1}}),
+        ];
+        if flushed {
+            journal_entries.push(json!({
+                "type": "custom", "id": "terminal", "customType": "rpc_prompt_result",
+                "data": {"frame": terminal}
+            }));
+        }
+        let transcript = journal_entries.iter().map(|entry| format!("{entry}\n")).collect::<String>();
+        fs::write(&journal, &transcript).await.unwrap();
+        fixture.control.reply(&observed, json!({
+            "success": true, "data": {"entryId": "terminal"}
+        })).await;
+        assert_eq!(fixture.peer.frame().await, terminal);
+        fixture.owner.state().unwrap().child_exited = true;
+        fixture.native.output.shutdown().await.unwrap();
+
+        let code = timeout(Duration::from_secs(5), exit(
+            &fixture.owner, ExitStatus::from_raw(0), fixture.native_drain, &socket_path,
+        ))
+        .await.expect("a reaped remote worker must not park").unwrap();
+        assert_eq!(code, Termination::Return(if flushed { ExitCode::SUCCESS } else { ExitCode::FAILURE }));
+        assert!(fixture.owner.control().unwrap().is_closed());
+        assert_eq!(fixture.peer.read().await, None);
+        let receipt_bytes = fs::read(directory.join("worker.sock.exit.json")).await.unwrap();
+        let receipt: Value = serde_json::from_slice(&receipt_bytes).unwrap();
+        assert_eq!(receipt["persisted"], true);
+        assert_eq!(receipt["observationsFlushed"], flushed);
+        assert_eq!(receipt["sessionId"], start.session_id);
+        assert_eq!(receipt["workerAttempt"], "worker-attempt");
+        assert_eq!(fs::read_to_string(journal).await.unwrap(), transcript);
+        fs::remove_dir_all(directory).await.unwrap();
+    }
+}
+
 async fn expect_refusal(peer: &mut Wire, frame: Value) {
     let refused = json!({
         "type": "response",

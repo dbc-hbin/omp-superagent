@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { nativeRequestEnvelope } from "./native-request-envelope";
-import { nativeToolExchanges, nativeToolTurn } from "./native-tool-transport";
+import { nativeToolExchanges, nativeToolResultJson, nativeToolTurn } from "./native-tool-transport";
 
 const provider = "gateway-native";
 const model = "local";
@@ -75,7 +75,7 @@ export default function chatObservationModel(pi: ExtensionAPI): void {
     const read = (name: string): unknown => {
       const receipt = result(name);
       assert(receipt, `Missing production ${name} result`);
-      return JSON.parse(toolText(receipt.content));
+      return nativeToolResultJson(receipt);
     };
 
     if (role === "lane") {

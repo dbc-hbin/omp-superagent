@@ -27,10 +27,23 @@ function projectBank(root: string): Promise<string> {
   });
 }
 
+async function readSettledMemory(host: HostConnection, unchanged?: string) {
+  const deadline = performance.now() + 2_000;
+  for (;;) {
+    const id = crypto.randomUUID();
+    const response = await host.request({ type: "get_worker_memory", after: 0, ...(unchanged !== undefined && { unchanged }) }, id);
+    expect(response).toMatchObject({ type: "response", id, command: "get_worker_memory" });
+    // The Host does not expose whether its one-at-a-time memory read is
+    // available. Another reader may still be releasing it after indexing.
+    if (response.success || !("code" in response) || response.code !== "session_busy" || performance.now() >= deadline)
+      return response;
+    await Bun.sleep(50);
+  }
+}
+
 async function page(host: HostConnection, unchanged?: string) {
-  const id = crypto.randomUUID();
-  const response = await host.request({ type: "get_worker_memory", after: 0, ...(unchanged !== undefined && { unchanged }) }, id);
-  expect(response).toMatchObject({ type: "response", id, command: "get_worker_memory", success: true });
+  const response = await readSettledMemory(host, unchanged);
+  expect(response).toMatchObject({ success: true });
   assert(response.success && "data" in response);
   return parseWorkerMemoryPage(response.data, 0);
 }
@@ -190,7 +203,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     // exporting facts still requires the native journal to reject group writes.
     await chmod(lane.sessionFile, journalMode | 0o020);
     try {
-      const refused = await worker.request({ type: "get_worker_memory", after: 0 });
+      const refused = await readSettledMemory(worker);
       expect(refused).toMatchObject({ success: false, error: "Worker memory is unavailable" });
       expect(refused).not.toHaveProperty("data");
     } finally { await chmod(lane.sessionFile, journalMode); }
