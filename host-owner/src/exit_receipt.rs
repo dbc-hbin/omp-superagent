@@ -51,26 +51,43 @@ struct Receipt {
     observations_flushed: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExitProof {
+    Verified,
+    Unconfirmed(&'static str),
+    TimedOut(&'static str),
+}
+
 impl ExitVerification {
-    pub(crate) async fn verify_and_publish(self, socket_path: &Path) -> anyhow::Result<bool> {
+    pub(crate) async fn verify_and_publish(self, socket_path: &Path) -> anyhow::Result<ExitProof> {
         let deadline = Instant::now() + VERIFICATION_TIMEOUT;
-        let receipt = tokio::time::timeout_at(
+        let Ok(scanned) = tokio::time::timeout_at(
             deadline.into(),
             tokio::task::spawn_blocking(move || self.verify(deadline)),
         )
-        .await???;
+        .await
+        else {
+            return Ok(ExitProof::TimedOut("journal scan timed out"));
+        };
+        let (receipt, proof) = scanned.context("journal verification task failed")?
+            .context("journal could not be read or verified")?;
         let socket_path = socket_path.to_owned();
         // A timed-out scanner cannot publish. The writer also checks the
         // deadline after staging and before the publishing rename.
-        let flushed = tokio::time::timeout_at(
+        let Ok(published) = tokio::time::timeout_at(
             deadline.into(),
             tokio::task::spawn_blocking(move || receipt.publish(&socket_path, deadline)),
         )
-        .await???;
-        Ok(flushed)
+        .await
+        else {
+            return Ok(ExitProof::TimedOut("exit receipt publication timed out"));
+        };
+        published.context("exit receipt publication task failed")?
+            .context("exit receipt could not be published")?;
+        Ok(proof)
     }
 
-    fn verify(mut self, deadline: Instant) -> io::Result<Receipt> {
+    fn verify(mut self, deadline: Instant) -> io::Result<(Receipt, ExitProof)> {
         let path = Path::new(&self.host.session_file);
         let mut expected = Observations {
             host_pid: self.host.pid,
@@ -81,12 +98,21 @@ impl ExitVerification {
             duplicate_start: false,
         };
         let persisted = scan(path, &self.host.session_id, deadline, |entry| expected.visit(entry))?;
-        let observations_flushed = persisted
-            && !self.observation_failure
-            && expected.frames.is_empty()
-            && !expected.duplicate_start
-            && u64::try_from(expected.starts.len()).ok() == Some(self.run_ordinal);
-        Ok(Receipt { host: self.host, persisted, observations_flushed })
+        let proof = if !persisted {
+            ExitProof::Unconfirmed("journal snapshot or session identity unconfirmed")
+        } else if self.observation_failure {
+            ExitProof::Unconfirmed("native observation delivery did not complete")
+        } else if !expected.frames.is_empty() {
+            ExitProof::Unconfirmed("journal does not match recorded terminal observations")
+        } else if expected.duplicate_start
+            || u64::try_from(expected.starts.len()).ok() != Some(self.run_ordinal)
+        {
+            ExitProof::Unconfirmed("journal does not match observed native run starts")
+        } else {
+            ExitProof::Verified
+        };
+        let observations_flushed = proof == ExitProof::Verified;
+        Ok((Receipt { host: self.host, persisted, observations_flushed }, proof))
     }
 }
 
@@ -176,7 +202,7 @@ fn equal_json(left: &Value, right: &Value) -> bool {
 }
 
 impl Receipt {
-    fn publish(self, socket_path: &Path, deadline: Instant) -> anyhow::Result<bool> {
+    fn publish(self, socket_path: &Path, deadline: Instant) -> anyhow::Result<()> {
         let mut receipt = socket_path.as_os_str().to_os_string();
         receipt.push(".exit.json");
         let mut staging = receipt.clone();
@@ -201,6 +227,6 @@ impl Receipt {
             }
             return Err(error).context("Could not publish private native exit receipt");
         }
-        Ok(self.observations_flushed)
+        Ok(())
     }
 }

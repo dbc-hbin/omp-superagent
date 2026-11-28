@@ -30,7 +30,7 @@ use tokio::{
 
 use crate::{
     commands,
-    exit_receipt::{ExitVerification, ExitingHost},
+    exit_receipt::{ExitProof, ExitVerification, ExitingHost},
     inventory::InventoryConfig,
     projection::EventFanout,
     transport::{Channel, Error, Link, Packet, Pump, REQUEST_TIMEOUT, Result, new_id},
@@ -925,7 +925,13 @@ pub(crate) fn data(mut frame: Value) -> Result<Value> {
         .unwrap_or(Value::Null))
 }
 
-pub(crate) async fn run(path: PathBuf) -> anyhow::Result<ExitCode> {
+#[derive(Debug, PartialEq)]
+pub(crate) enum Termination {
+    Return(ExitCode),
+    UnverifiedWorkerTimeout,
+}
+
+pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
     let content = fs::read(&path)
         .await
         .context("Could not read owner manifest")?;
@@ -1259,7 +1265,7 @@ async fn initialize(owner: &Arc<Owner>, manifest: &Manifest) -> anyhow::Result<(
     Ok(())
 }
 
-async fn accept(owner: &Arc<Owner>, listener: &UnixListener) -> anyhow::Result<ExitCode> {
+async fn accept(owner: &Arc<Owner>, listener: &UnixListener) -> anyhow::Result<Termination> {
     loop {
         let (stream, _) = listener
             .accept()
@@ -1275,7 +1281,7 @@ async fn exit(
     status: ExitStatus,
     drain: JoinHandle<bool>,
     socket_path: &Path,
-) -> anyhow::Result<ExitCode> {
+) -> anyhow::Result<Termination> {
     // Process exit may arrive ahead of pipe EOF. Consume all remaining frames
     // before sampling the journal expectations.
     if !matches!(timeout(REQUEST_TIMEOUT, drain).await, Ok(Ok(true))) {
@@ -1314,18 +1320,33 @@ async fn exit(
         run_ordinal,
         observation_failure,
     };
-    if !matches!(verification.verify_and_publish(socket_path).await, Ok(true)) {
-        eprintln!("Native exit persistence is unconfirmed; adapter remains fenced");
-        return pending().await;
+    let (failure, timed_out) = match verification.verify_and_publish(socket_path).await {
+        Ok(ExitProof::Verified) => (None, false),
+        Ok(ExitProof::Unconfirmed(reason)) => (Some(reason.into()), false),
+        Ok(ExitProof::TimedOut(reason)) => (Some(reason.into()), true),
+        // Display only the fixed stage context, not the underlying I/O error.
+        Err(error) => (Some(error.to_string()), false),
+    };
+    if let Some(reason) = &failure {
+        if !owner.is_worker() {
+            eprintln!("Native exit persistence is unconfirmed; adapter remains fenced");
+            return pending().await;
+        }
+        // Remote admission independently requires a proven receipt for this
+        // attempt and session. Disconnect the reaped child's peers, but never
+        // make a failed receipt look like permission to restore that session.
+        eprintln!("Native exit persistence is unconfirmed ({reason}); remote adapter is exiting without verified persistence");
     }
     for peer in owner.state()?.peers.values() {
         peer.close();
     }
     owner.control()?.close();
-    Ok(if status.success() {
-        ExitCode::SUCCESS
+    Ok(if timed_out {
+        Termination::UnverifiedWorkerTimeout
+    } else if failure.is_none() && status.success() {
+        Termination::Return(ExitCode::SUCCESS)
     } else {
-        ExitCode::FAILURE
+        Termination::Return(ExitCode::FAILURE)
     })
 }
 
