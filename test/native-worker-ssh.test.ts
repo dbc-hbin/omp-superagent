@@ -163,9 +163,10 @@ async function verifyChatLane(config: Config, enrollment: string, path: string, 
     });
     expect(store.lane(lane.id)).toMatchObject({ generation: first.generation, sessionId: first.sessionId, pid: null });
 
-    await submit("1103", "/head Continue the existing remote session after it stopped.");
-    await runtime.messageLane(lane.id, "New follow-up after the native Host exited.", "1103");
-    const reopenedResult = `report:handoff:1103:${lane.id}`;
+    const resume = "104";
+    await submit(resume, "/head Continue the existing remote session after it stopped.");
+    await runtime.messageLane(lane.id, "New follow-up after the native Host exited.", resume);
+    const reopenedResult = `report:handoff:${resume}:${lane.id}`;
     await wait(() => messenger.sent.some(output => output.sourceId === reopenedResult), "Missing follow-up after worker reopen");
     const reopened = store.lane(lane.id);
     expect(reopened).toMatchObject({ sessionId: first.sessionId, generation: first.generation + 1, remote: first.remote });
@@ -181,7 +182,7 @@ async function verifyChatLane(config: Config, enrollment: string, path: string, 
     if (process.platform === "linux") expect((await stat(first.sessionFile)).mode & 0o777).toBe(0o664);
     await verifyWorkerDecisionParity({ runtime, store, messenger, lane, stateDir: config.stateDir });
 
-    const direct = "105";
+    const direct = "106";
     await submit(direct, "Continue in this worker checkout without a new assignment.");
     const directHandoff = `handoff:${direct}:${lane.id}`;
     const answer = await messenger.output(`${directHandoff}:answer`);
