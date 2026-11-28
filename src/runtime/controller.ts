@@ -2092,6 +2092,14 @@ export class Superagent {
     return !!lane.remote && this.store.getMeta(this.remoteShutdownKey(lane)) === "pending";
   }
 
+  private async workerLaneReady(lane: Lane, { probe, registration }: RemoteInspection): Promise<boolean> {
+    // An authenticated, exact released lane may reuse its original checkout
+    // after ordinary edits. A first placement still requires the clean preflight.
+    return (lane.sessionId !== null && probe.sessionId === lane.sessionId && probe.sealedGeneration === lane.generation
+      && probe.reopenActive !== undefined && probe.reopenActive < registration.description.capacity)
+      || await this.adapters.workerPlacementReady(registration, workerRef(lane));
+  }
+
   private remoteOpenKey(lane: Pick<Lane, "id" | "generation">): string {
     return `worker-open:${lane.id}:${lane.generation}`;
   }
@@ -2280,7 +2288,6 @@ export class Superagent {
       && !this.remoteShutdownPending(lane) && !this.modelHolds.has(lane.id)
       && !this.modelIntent(lane.id) && !this.modelIntent(lane.id, "apply")
       && !this.store.getMeta(`lane-quota-hold:${lane.id}`) && !this.kickoffHeld(lane.id)
-      && !this.store.hasInput(lane.id, "submitted") && !this.store.hasInput(lane.id, "uncertain")
       && !this.store.approvals(lane.id).length
       && ![...this.callbacks].some(id => this.store.approval(id)?.target === lane.id);
   }
@@ -2292,7 +2299,10 @@ export class Superagent {
     const lostAttachment = transportClosed && lane?.remote && !this.blocked.has(live.id)
       && !this.connecting.has(lane.id) && !this.remoteAttaching.has(lane.id)
       && lane.generation === live.generation && lane.sessionId === live.sessionId && lane.pid !== null
-      && !live.input && !live.admitted.size && !live.preparing && !this.store.hasInput(lane.id, "pending")
+      // Already-admitted prompts keep their own durable hold below. Do not
+      // automatically run an older queued prompt that never belonged to this Host.
+      && !live.preparing && !this.store.hasInput(lane.id, "pending")
+      && (!live.input || live.admitted.size > 0)
       && this.remoteExitCanReleaseConnectionHold(lane)
       ? { generation: live.generation, sessionId: live.sessionId, pauseRevision: this.pauseRevisions.get(lane.id) } : undefined;
     live.unsubscribe();
@@ -2363,13 +2373,13 @@ export class Superagent {
             const current = this.requireLane(id);
             const shutdownPending = this.remoteShutdownPending(current);
             const detached = ticket.lostAttachment;
-            const resumeQueue = detached !== undefined && detached.pauseRevision === this.pauseRevisions.get(id)
+            const releaseConnection = detached !== undefined && detached.pauseRevision === this.pauseRevisions.get(id)
               && detached.generation === current.generation && detached.generation === probe.exitGeneration
               && detached.sessionId === current.sessionId && detached.sessionId === probe.sessionId
               && this.remoteExitCanReleaseConnectionHold(current);
             if (this.recordRemoteExit(lane, probe)) {
               if (retry.preflight) {
-                if (!await this.adapters.workerPlacementReady(inspection.registration, workerRef(lane))) return;
+                if (!await this.workerLaneReady(lane, inspection)) return;
                 if (this.stopped || this.restartFence() || this.live.has(id)
                   || this.requireLane(id).generation !== lane.generation || this.remoteReconnect.get(id) !== ticket) return;
                 // Only a read-only preflight failed, so it remains safe for the
@@ -2380,7 +2390,7 @@ export class Superagent {
               this.remoteReconnect.delete(id);
               // Only the lost transport hold is discharged by this exact exit.
               // Any new input uses the ordinary queue; never relaunch or replay here.
-              if (shutdownPending || resumeQueue) this.blocked.delete(id);
+              if (shutdownPending || releaseConnection) this.blocked.delete(id);
               wake = true; // Other lanes can use the newly confirmed capacity.
             }
             return; // Never open a new generation during reconnect.
@@ -4921,7 +4931,7 @@ export class Superagent {
       if (remote ? !this.recordRemoteExit(lane, remote.probe) : !this.recordLocalExit(lane))
         throw new Error(`Lane ${lane.id} process is alive or ownership/transcript is unknown; refusing duplicate launch`);
       if (this.remoteOpenPending(lane) && authorizedResume === undefined) return null;
-      if (remote && !await this.adapters.workerPlacementReady(remote.registration, workerRef(lane)))
+      if (remote && !await this.workerLaneReady(lane, remote))
         throw new Error(`Lane ${lane.id} remains queued: worker workspace or free capacity is not verified`);
       const hasTranscript = remote ? remote.probe.sessionFile : existsSync(lane.sessionFile);
       let pendingModelChange = this.modelIntent(lane.id);
@@ -7582,6 +7592,9 @@ export class Superagent {
             if (input.target !== "main") {
               const lane = this.store.lane(input.target);
               if (!lane || lane.workState !== "open") continue;
+              // A released SSH transport is separate from the old admission's
+              // effect fence. Do not start a replacement for an input still held.
+              if (lane.remote && !live && heldTargets.has(input.target)) continue;
               live = await this.ensureLane(lane) ?? undefined;
             }
             if (!live || live.id === "main" && headWaitingForEvidence) continue;

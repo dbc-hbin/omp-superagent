@@ -94,7 +94,7 @@ async function verifyNativeBridge(options: {
 
 /** Real head controller + stock OMP; only the external messenger and inference
  * provider are fixtures. Head and worker have different homes and checkouts. */
-async function verifyChatLane(config: Config, enrollment: string, path: string) {
+async function verifyChatLane(config: Config, enrollment: string, path: string, workerCwd: string) {
   const model = { provider: "socket-host-smoke", id: "local" };
   const provider = resolve(import.meta.dir, "fixtures/native-extension.ts");
   const agent = join(config.stateDir, ".omp/agent");
@@ -143,6 +143,12 @@ async function verifyChatLane(config: Config, enrollment: string, path: string) 
     expect(messenger.sent.find(output => output.sourceId === result)).toMatchObject({ route, text: "Socket host smoke response" });
     expect(store.lane(lane.id)).toMatchObject({ sessionId: first.sessionId, generation: first.generation, pid: first.pid });
 
+    const tracked = join(workerCwd, "input.txt");
+    const notes = join(workerCwd, "parallel-notes.txt");
+    const originalContents = await readFile(tracked);
+    await writeFile(tracked, "A collaborator edited this in the worker checkout.\n");
+    await writeFile(notes, "Another ordinary work file.\n");
+
     // End the original native Host cleanly on its verified connection, without
     // asking the head controller to schedule a release or resume/replay a prompt.
     const registration = await lookupWorker(config.stateDir, first.remote);
@@ -160,7 +166,12 @@ async function verifyChatLane(config: Config, enrollment: string, path: string) 
     await wait(() => messenger.sent.some(output => output.sourceId === reopenedResult), "Missing follow-up after worker reopen");
     const reopened = store.lane(lane.id);
     expect(reopened).toMatchObject({ sessionId: first.sessionId, generation: first.generation + 1, remote: first.remote });
+    expect(reopened?.pid).toBeNumber();
     expect(reopened?.pid).not.toBe(first.pid);
+    expect(await readFile(tracked, "utf8")).toBe("A collaborator edited this in the worker checkout.\n");
+    expect(await readFile(notes, "utf8")).toBe("Another ordinary work file.\n");
+    await writeFile(tracked, originalContents); // The next phase tests a separate clean initial placement.
+    await rm(notes);
     for (const id of ["report:handoff:102:lane", result, reopenedResult]) {
       expect(messenger.sent.filter(output => output.sourceId === id)).toHaveLength(1);
     }
@@ -349,7 +360,7 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
       if (Date.now() > deadline) throw new Error("Native worker exit was not confirmed");
       await Bun.sleep(100);
     }
-    await verifyChatLane(config, placement.workerId, path);
+    await verifyChatLane(config, placement.workerId, path, checkout);
 
     // Use the same isolated sshd/worker enrollment, but a clean HEAD home for
     // the live in-process SDK binding provided by the production extension.

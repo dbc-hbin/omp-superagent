@@ -829,6 +829,7 @@ describe("remote lane ownership", () => {
           socket: false, sessionFile: true, pidAlive: false, ownerAlive: false, uncertain: firstExit === "uncertain",
           pid: null, sessionId: resident.host.state.sessionId,
           ...(firstExit !== "uncertain" && { sealedGeneration: ref.generation }),
+          ...(firstExit === "exact" && { reopenActive: 0 }),
           ...(firstExit === "unverified" ? {} : { exitGeneration: firstExit === "other-generation" ? ref.generation + 1 : ref.generation }),
         };
         const teardown = options.verifyExit && resident.host.commands.some(command => command.type === "shutdown_host");
@@ -892,6 +893,7 @@ describe("remote lane ownership", () => {
         await resident.host.close();
       },
       confirmWorkspace: () => { workspaceReady = true; },
+      editBoundWorkspace: () => { workspaceReady = false; },
       replaceConnection: async () => {
         if (!resident) throw new Error("Expected an attached worker Host");
         const previous = resident.host;
@@ -1182,7 +1184,7 @@ describe("remote lane ownership", () => {
   });
 
   test.each(["exact", "unverified", "other-generation", "uncertain", "admitted", "approval", "already queued"] as const)(
-    "only a clean exact exit after a pure remote detach unlocks new work (%s)",
+    "an exact remote exit discharges transport independently of prior work (%s)",
     async condition => {
       const f = remoteFixture({ stream: condition === "admitted" });
       await f.runtime.start();
@@ -1208,6 +1210,7 @@ describe("remote lane ownership", () => {
       const queued = message("worker-before-detach", lane.route, "Already in the lane queue.");
       if (condition === "already queued") f.store.receive(queued, lane.id);
 
+      if (condition === "exact") f.editBoundWorkspace(); // Strict initial preflight must not be used to reopen.
       const proof = condition === "unverified" || condition === "other-generation" || condition === "uncertain" ? condition : "exact";
       await f.exitFirstHost(proof);
       await f.runtime.kick();
@@ -1231,6 +1234,22 @@ describe("remote lane ownership", () => {
       } else {
         expect(f.openedGenerations).toEqual([1]);
         expect(delegated(f.store, followup.id)?.state).toBe("pending");
+        if (condition === "admitted") {
+          expect(await f.runtime.inspect(lane.id)).toMatchObject({
+            queueHolds: { runtimeBlocked: false, uncertainInputIds: [original] },
+          });
+          await admit(f.runtime, message("resolve-old-remote", lane.route, `/resolve --lane ${original}`));
+          await f.runtime.kick();
+          expect(f.store.input(original)?.state).toBe("cancelled");
+          expect(f.openedGenerations).toEqual([1, 2]);
+          expect(f.workerHost().prompts).toHaveLength(1);
+          expect(f.workerHost().prompts[0]?.command.message).toContain(followup.text);
+          expect(delegated(f.store, followup.id)?.state).toBe("submitted");
+          f.workerHost().complete("Verified new output");
+          await Bun.sleep(0);
+          await f.runtime.kick();
+          expect(delegated(f.store, followup.id)?.state).toBe("done");
+        }
       }
     },
   );

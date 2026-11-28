@@ -2248,7 +2248,10 @@ the repository by Git origin, not folder name; local edits and ignored files are
 not synchronized. Start with a clean, committed source tree. The worker reserves
 its checkout for one resident lane; it does not fetch, switch branches, or discard
 edits. Follow-ups stay on the same worker and native session; disconnecting SSH
-does not stop that Host. A cold reopen is held if the checkout has changed.
+does not stop that Host. After a verified release, a lane can reopen its same
+session in its recorded worker checkout after ordinary file edits. The original
+Git revision and checkout identity must still match. Earlier lanes without a
+recorded physical checkout identity still need the clean checkout check.
 Chat replies and approval cards use the original route; messenger file transfer
 is not provided across SSH.
 Remote lanes require the normal stock OMP command without extra head-side flags:

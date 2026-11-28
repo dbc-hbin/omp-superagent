@@ -46,6 +46,7 @@ const receiptFields = {
   launcherPid: workerPid,
   sessionId: Type.Union([sessionId, Type.Null()]),
   journalDirectory: Type.Optional(journalDirectory),
+  checkoutIdentity: Type.Optional(Type.String({ pattern: "^[0-9]+:[0-9]+/[0-9]+:[0-9]+/[0-9]+:[0-9]+$" })),
   memory: Type.Optional(workerMemoryBinding),
   privateMemoryPrepared: Type.Optional(Type.Literal(true)),
 };
@@ -169,7 +170,8 @@ export class WorkerLedger {
       if (!active || active.count >= this.#capacity) throw new WorkerRefusal("Worker Host capacity is occupied");
       const value: ReservedReceipt = { ...ref, ...binding, attempt: crypto.randomUUID(), launcherPid: process.pid,
         phase: "reserved", sessionId: current?.sessionId ?? null,
-        ...(current?.journalDirectory && { journalDirectory: current.journalDirectory }) };
+        ...(current?.journalDirectory && { journalDirectory: current.journalDirectory }),
+        ...(current?.checkoutIdentity && { checkoutIdentity: current.checkoutIdentity }) };
       this.#write(value);
       return value;
     }).immediate();
@@ -193,10 +195,11 @@ export class WorkerLedger {
       exit?.cleanup();
       releaseCheckout(current);
       const { laneId, generation, repoId, revision, subdir, repoRoot, gitDir, attempt, launcherPid, launchDigest,
-        journalDirectory, memory } = current;
+        journalDirectory, checkoutIdentity, memory } = current;
       const sessionId = exit?.sessionId ?? current.sessionId;
       return { laneId, generation, repoId, revision, subdir, repoRoot, gitDir, attempt, launcherPid, launchDigest,
         phase: "released", sessionId, ...(journalDirectory && { journalDirectory }),
+        ...(checkoutIdentity && { checkoutIdentity }),
         ...(sessionId !== null && memory ? { memory } : {}),
         ...(exit?.clean && { exitVerified: true }) };
     });

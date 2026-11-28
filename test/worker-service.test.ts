@@ -1,11 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync,
   symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { reserveCheckout } from "../src/worker/worker-checkout";
+import { boundWorkspace, reserveCheckout, workerCheckoutIdentity } from "../src/worker/worker-checkout";
 import { prepareWorkerJournalDirectory, readWorkerFiles, workerPaths } from "../src/worker/worker-host";
 import { WorkerLedger } from "../src/worker/worker-ledger";
 import { workerLaunchProfile } from "../src/worker/worker-profile";
@@ -110,6 +110,90 @@ test("scoped describe verifies the pinned directory without allocating worker st
     expect(await request(policy, { op: "describe", workspace: { repoId, revision, subdir: "alias" } }))
       .toMatchObject({ ok: false, error: expect.stringContaining("canonical directory") });
     expect(existsSync(join(policy.stateDir, "worker.sqlite"))).toBe(false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a scoped describe does not depend on an unrelated enrolled checkout", async () => {
+  const { root, policy, ref: { repoId, revision, subdir } } = await fixture();
+  try {
+    const scoped = { ...policy, repos: [...policy.repos, { id: "b".repeat(64), cwd: join(root, "offline-checkout") }] };
+    const fingerprint = "a".repeat(64);
+    writeFileSync(join(policy.stateDir, "policy.json"), JSON.stringify({ fingerprint, ...scoped }));
+    expect(await request(scoped, { op: "describe", workspace: { repoId, revision, subdir } }))
+      .toMatchObject({ ok: true, value: { workerId: policy.workerId, active: 0 } });
+    expect(await request(scoped, { op: "describe" })).toMatchObject({ ok: false });
+    expect(await request(scoped, { op: "describe", workspace: { repoId: "b".repeat(64), revision, subdir } }))
+      .toMatchObject({ ok: false });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a released lane reopens only its prior physical checkout, preserving ordinary worktree edits", async () => {
+  const { root, cwd, policy, ref } = await fixture();
+  try {
+    const repo = policy.repos[0]!;
+    const gitDir = join(cwd, ".git");
+    const workspace = join(cwd, ref.subdir);
+    const checkoutIdentity = workerCheckoutIdentity(cwd, gitDir, workspace);
+    if (!checkoutIdentity) throw new Error("Fixture checkout must have a verifiable identity");
+    const sessionId = "closed-existing-session";
+    const paths = workerPaths(policy, ref.laneId);
+    mkdirSync(dirname(paths.sessionFile), { mode: 0o700, recursive: true });
+    writeFileSync(paths.sessionFile, JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: workspace }) + "\n", { mode: 0o600 });
+    const ledger = new WorkerLedger(policy);
+    try {
+      const reserved = ledger.reserve(ref, { repoRoot: cwd, gitDir, launchDigest: "a".repeat(64) }, null);
+      const launching = { ...reserved, checkoutIdentity, phase: "launching" } as const;
+      expect(ledger.transition(reserved, launching)).toBe(true);
+      // Synthetic prior release, no stock invocation or real user data.
+      expect(ledger.retire(launching, { sessionId, clean: true, cleanup() {} })).toBe(true);
+    } finally { ledger.close(); }
+
+    writeFileSync(join(workspace, "entry.txt"), "edited by another collaborator\n");
+    writeFileSync(join(workspace, "notes.txt"), "ordinary untracked notes\n");
+    const check = { gitDir, checkoutIdentity };
+    await expect(boundWorkspace(repo, ref)).rejects.toThrow("must be clean");
+    expect(await boundWorkspace(repo, ref, check)).toBe(workspace);
+    const probe = { op: "probe", workerId: policy.workerId, ref };
+    expect(await request(policy, probe)).toMatchObject({ ok: true, value: {
+      sessionId, exitGeneration: ref.generation, reopenActive: 0,
+    } });
+    const unseen = await request(policy, { ...probe, ref: { ...ref, laneId: "lane-unbound" } });
+    expect(unseen).not.toHaveProperty("value.reopenActive");
+
+    renameSync(workspace, join(cwd, "previous-src"));
+    mkdirSync(workspace, { mode: 0o700 });
+    await expect(boundWorkspace(repo, ref, check)).rejects.toThrow("original checkout");
+    const replaced = await request(policy, probe);
+    expect(replaced).toMatchObject({ ok: true, value: { sessionId, exitGeneration: ref.generation } });
+    expect(replaced).not.toHaveProperty("value.reopenActive");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test.serial("a routine checkout commit during the reopen index scan invalidates the exact Git pin", async () => {
+  const { root, cwd, policy, ref } = await fixture();
+  try {
+    const gitDir = join(cwd, ".git");
+    const checkoutIdentity = workerCheckoutIdentity(cwd, gitDir, join(cwd, ref.subdir));
+    if (!checkoutIdentity) throw new Error("Fixture checkout must have a verifiable identity");
+    let committed = false;
+    const spawnProcess = Bun.spawn;
+    const spawn = spyOn(Bun, "spawn").mockImplementation(new Proxy(spawnProcess, {
+      apply(target, receiver, args: readonly unknown[]) {
+        const [command] = args;
+        if (!committed && Array.isArray(command) && command.includes("ls-files") && command.includes("--stage")) {
+          execFileSync("/usr/bin/git", ["-C", cwd, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
+            "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "Next revision"], {
+            env: { PATH: "/usr/bin:/bin", HOME: root, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+          });
+          committed = true;
+        }
+        return Reflect.apply(target, receiver, args);
+      },
+    }));
+    try {
+      await expect(boundWorkspace(policy.repos[0]!, ref, { gitDir, checkoutIdentity })).rejects.toThrow("original checkout");
+      expect(committed).toBe(true);
+    } finally { spawn.mockRestore(); }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

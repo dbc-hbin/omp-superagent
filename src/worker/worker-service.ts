@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { lstatSync, type Stats } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startHost } from "../omp/host";
-import { boundWorkspace, enrolledRepo, privateWorkerDirectory, reserveCheckout } from "./worker-checkout";
+import { boundWorkspace, enrolledRepo, privateWorkerDirectory, reserveCheckout, workerCheckoutIdentity } from "./worker-checkout";
 import { absentWorkerHost, attestWorkerHost, inspectWorkerHost, prepareWorkerJournalDirectory, readWorkerFiles,
   WORKER_ATTEMPT_ENV, WORKER_SESSION_ENV, workerPaths } from "./worker-host";
 import { WorkerLedger, type WorkerJournalDirectory, type WorkerReceipt } from "./worker-ledger";
@@ -53,9 +53,14 @@ async function describeWorker(policy: WorkerPolicy, workspace?: Workspace): Prom
   const platform = process.platform;
   if (platform !== "linux" && platform !== "darwin") throw new WorkerRefusal("Unsupported worker platform");
   const { workerId, stateDir, repos, capacity } = policy;
-  // Keep process/Git subprocess counts bounded even when the policy lists many repos.
-  for (const repo of repos) await enrolledRepo(policy, repo);
-  if (workspace) await boundWorkspace(findRepo(policy, workspace.repoId), workspace);
+  if (workspace) {
+    const repo = findRepo(policy, workspace.repoId);
+    await enrolledRepo(policy, repo);
+    await boundWorkspace(repo, workspace);
+  } else {
+    // Enrollment-wide inventory still validates all its registered checkouts.
+    for (const repo of repos) await enrolledRepo(policy, repo);
+  }
   return { workerId, platform, stateDir, repos, capacity, active: WorkerLedger.count(policy) };
 }
 
@@ -105,9 +110,30 @@ class WorkerService {
       return { ...probe, uncertain: true, pid: null, sessionId: null };
     const absent = !probe.uncertain && !probe.socket && !probe.pidAlive && !probe.ownerAlive && probe.pid === null;
     const sealed = absent && this.#ledger.confirmRelease(ref, lane.repo.cwd, { observed, reconcile });
+    let reopenActive: number | undefined;
+    const released = this.#receipt(lane);
+    // Released with an exact readable session is also valid after an attempt
+    // that reached no Host. It does not manufacture an exitGeneration for it.
+    if (sealed && released?.phase === "released" && released.attempt === observed?.attempt
+      && probe.sessionId && released.sessionId === probe.sessionId
+      && released.checkoutIdentity) {
+      try {
+        if (await enrolledRepo(this.#policy, lane.repo) === released.gitDir) {
+          await boundWorkspace(lane.repo, ref, { gitDir: released.gitDir, checkoutIdentity: released.checkoutIdentity });
+          const current = this.#receipt(lane);
+          const active = this.#ledger.active().length;
+          if (current?.attempt === released.attempt && current.phase === "released" && active < this.#policy.capacity)
+            reopenActive = active;
+        }
+      } catch (error) {
+        if (!(error instanceof WorkerRefusal)) throw error;
+        // Exit is independent of checkout readiness; keep its proof intact.
+      }
+    }
     const memoryLaunch = process.env[WORKER_MEMORY_WIRE_ENV] === "1" && absent && !probe.sessionFile && !sealed;
     return { ...probe, ...(sealed && { sealedGeneration: ref.generation }),
       ...(sealed && exitGeneration === ref.generation && { exitGeneration }),
+      ...(reopenActive !== undefined && { reopenActive }),
       ...(memoryLaunch && { memoryLaunchVersion: 1 }),
       ...(!probe.uncertain && probe.socket && observed?.generation === ref.generation
         && observed.privateMemoryPrepared && observed.memory?.proof && { memoryPreparedVersion: 1 }),
@@ -148,12 +174,18 @@ class WorkerService {
     // artifacts, or starting the stock OMP process.
     let reservation = this.#ledger.reserve(ref, { repoRoot: lane.repo.cwd, gitDir, launchDigest,
       ...(previous?.memory && { memory: previous.memory }) }, previous);
+    const continuation = previous?.phase === "released" && previous.sessionId && previous.checkoutIdentity
+      ? { gitDir, checkoutIdentity: previous.checkoutIdentity } : undefined;
+    const selected = join(lane.repo.cwd, ref.subdir);
     let cwd: string;
     let target: ReturnType<typeof workerLaunchProfile>;
     let managedUlwPath: string;
     try {
       reserveCheckout(reservation);
-      cwd = await boundWorkspace(lane.repo, ref);
+      const checkoutIdentity = workerCheckoutIdentity(lane.repo.cwd, gitDir, selected);
+      if (previous?.checkoutIdentity && previous.checkoutIdentity !== checkoutIdentity)
+        throw new WorkerRefusal("Worker continuation no longer matches the original checkout directories");
+      cwd = await boundWorkspace(lane.repo, ref, continuation);
       await assertWorkerGitStartup(lane.repo);
       target = workerLaunchProfile(this.#policy, cwd);
       managedUlwPath = await workerManagedUlwPath(this.#policy.repos);
@@ -165,8 +197,15 @@ class WorkerService {
       // Authorize stock-created modes only after establishing custody of a
       // new private namespace, before either SDK preparation or OMP opens it.
       const directory = prepareWorkerJournalDirectory(lane.paths, reservation.journalDirectory);
-      if (directory && !reservation.journalDirectory) {
-        const prepared = { ...reservation, journalDirectory: directory };
+      if (continuation) {
+        await assertWorkerGitStartup(lane.repo);
+        await boundWorkspace(lane.repo, ref, continuation);
+      }
+      const pin = checkoutIdentity && workerCheckoutIdentity(lane.repo.cwd, gitDir, cwd) === checkoutIdentity ? checkoutIdentity : null;
+      if (previous?.checkoutIdentity && pin !== previous.checkoutIdentity)
+        throw new WorkerRefusal("Worker checkout directories changed before launch");
+      if ((pin && pin !== reservation.checkoutIdentity) || (directory && !reservation.journalDirectory)) {
+        const prepared = { ...reservation, ...(pin && { checkoutIdentity: pin }), ...(directory && { journalDirectory: directory }) };
         if (!this.#ledger.transition(reservation, prepared)) throw new WorkerRefusal("Worker launch reservation is no longer current");
         reservation = prepared;
       }

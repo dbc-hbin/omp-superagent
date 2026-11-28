@@ -27,7 +27,10 @@ worker, never retried on another machine. If an already attached lane loses
 only its connection, a verified clean exit for that exact generation and
 session clears the connection hold. Reconnection itself never launches a
 Host; new input can reopen the existing session through the ordinary queue.
-Uncertain admissions and approvals are not replayed or released by this exit.
+The loss of transport and an earlier uncertain input are separate holds.
+A verified exit can clear the transport hold without settling the input or
+releasing its effects. Exact owner resolution then needs no second reconnect
+command; no prior admission or approval is replayed.
 Remote PIDs and session paths do not identify local processes or files.
 See [worker enrollment](../OPERATIONS.en.md#add-a-remote-worker).
 
@@ -45,6 +48,15 @@ after preparation begins, an uncertain attempt keeps its reservation.
 An absent socket alone cannot resolve a pending open: an SSH request may
 still arrive. Explicit close or resume can seal that generation on the worker
 before proceeding. A later open for the sealed generation is refused.
+
+A first placement still matches the exact clean commit on both machines.
+An already released lane may reopen the same verified native session in its
+original physical worker checkout even after ordinary file edits there. The
+worker attests the same enrolled root, Git metadata directory, subdirectory,
+origin and revision; checkout leases and startup restrictions still apply.
+Older bindings with no recorded physical identity keep the clean preflight.
+This does not transfer edits, adopt another checkout or substitute a new
+session if the original cannot be verified.
 
 Only an operator-approved head checkout may use a default worker implicitly;
 Git origin and commit identify compatible contents, not permission to send a
