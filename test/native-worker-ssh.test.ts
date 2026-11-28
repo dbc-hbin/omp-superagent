@@ -14,6 +14,7 @@ import { Store } from "../src/storage/store";
 import { DecisionParityMessenger, verifyWorkerDecisionParity } from "./fixtures/native-worker-decision-parity";
 import { waitForFixtureProcessExit } from "./fixtures/host-fixture-processes";
 import { selectWorkerPlacement } from "../src/worker/worker-placement";
+import { shellWord } from "../src/worker/worker-registration";
 import { lookupWorker, remoteLanePaths, workerConnect, workerOpen, workerProbe, workerRef, type WorkerLaneRef,
   type WorkerRegistration } from "../src/worker/worker-wire";
 import { nativeTestArgv } from "./fixtures/native-command";
@@ -135,7 +136,10 @@ async function verifyChatLane(config: Config, enrollment: string, path: string, 
     await wait(() => messenger.sent.some(output => output.sourceId === "report:handoff:102:lane"), "Missing remote result on original thread");
     const first = store.lane(lane.id);
     if (!first?.sessionId || !first.pid || !first.remote) throw new Error("Default lane did not reach its native worker");
-    if (process.platform === "linux") expect((await stat(first.sessionFile)).mode & 0o777).toBe(0o664);
+    if (process.platform === "linux") {
+      expect(await readFile(`/proc/${first.pid}/status`, "utf8")).toMatch(/^Umask:\s+0002$/m);
+      expect((await stat(first.sessionFile)).mode & 0o777).toBe(0o664);
+    }
     await submit("103", "/head Continue the same remote work.");
     await runtime.messageLane(lane.id, "Follow up in the original checkout.", "103");
     const result = `report:handoff:103:${lane.id}`;
@@ -257,14 +261,14 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
   // Isolate the host-key store. The real client must use the enrolled port.
   await writeFile(join(bin, "ssh"), `#!/bin/sh\nexec "${ssh}" -o UserKnownHostsFile="${known}" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no "$@"\n`,
     { mode: 0o700 });
-  const server = (() => {
-    // Emulate ordinary Linux shared-group accounts; production must not
-    // change the child's inherited mode policy or rewrite existing files.
-    const mask = process.platform === "linux" ? process.umask(0o002) : undefined;
-    try {
-      return Bun.spawn([sshdPath, "-D", "-e", "-f", serverConfig], { env: env(target), stdin: "ignore", stdout: "ignore", stderr: "pipe" });
-    } finally { if (mask !== undefined) process.umask(mask); }
-  })();
+  if (process.platform === "linux") {
+    // sshd adds 0022 to its own umask. Model a group-sharing account at the
+    // worker OMP launch instead; exec preserves the real stock process and PID.
+    await writeFile(join(bin, "omp"), `#!/bin/sh\numask 0002\nexec ${shellWord(omp)} "$@"\n`, { mode: 0o700 });
+  }
+  const server = Bun.spawn([sshdPath, "-D", "-e", "-f", serverConfig], {
+    env: env(target), stdin: "ignore", stdout: "ignore", stderr: "pipe",
+  });
   const logs = createInterface({ input: Readable.fromWeb(server.stderr) });
   const ready = Promise.withResolvers<void>();
   logs.on("line", line => { if (line.includes("Server listening on 127.0.0.1")) ready.resolve(); });
