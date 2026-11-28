@@ -53,9 +53,7 @@ pub(crate) async fn publish(
         Err(error) => Err(error),
     };
     if let Err(error) = published {
-        if fs::remove_file(&staging).await.is_err() {
-            eprintln!("Could not remove a staged worker child exit record");
-        }
+        let _ = fs::remove_file(&staging).await;
         return Err(error).context("Could not publish a worker child exit record");
     }
     Ok(())

@@ -12,7 +12,7 @@ mod journal_scan;
 use std::{env, io, path::PathBuf, process::ExitCode, sync::Arc};
 
 use anyhow::{Context as _, bail};
-use exit_receipt::{ExitVerification, ExitingHost};
+use exit_receipt::{ExitProof, ExitVerification, ExitingHost};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -60,7 +60,7 @@ async fn run() -> anyhow::Result<bool> {
                 expected_observations: input.expected_observations.into_iter()
                     .map(|(id, frame)| (id, Arc::new(frame))).collect(),
             };
-            exit.verify_and_publish(&socket_path).await
+            Ok(exit.verify_and_publish(&socket_path).await? == ExitProof::Verified)
         }
         _ => bail!("Unknown fixture operation"),
     }

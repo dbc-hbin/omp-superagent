@@ -37,12 +37,16 @@ const prChat = { ...parent, threadId: "51" };
 const laneChat = { ...parent, threadId: "52" };
 type Receipt = { readonly output: OutputRecord; readonly remoteId: string };
 type Tool = { readonly name: string; readonly action?: string };
+const closeReceiptLimit = 4;
+const failureLabelInputLimit = 2_048;
 
 // Read the journal only after a confirmed output fails the settlement assertion.
-async function nativeReceipt(requestId: string) {
+async function nativeReceipt(requestId: string, sourceId: string) {
   try {
     const entries = parseSessionEntries(await readFile(fixture.sessionFile, "utf8"));
-    for (const entry of entries.toReversed()) {
+    for (let index = entries.length - 1; index >= 0; index--) {
+      const entry = entries[index];
+      if (!entry) continue;
       if (entry.type !== "custom" || entry.customType !== "rpc_prompt_result") continue;
       const data: unknown = entry.data;
       if (!data || typeof data !== "object" || !("frame" in data)) continue;
@@ -55,6 +59,8 @@ async function nativeReceipt(requestId: string) {
       return {
         status: status === "completed" || status === "aborted" || status === "error" ? status : "unknown",
         agentInvoked: "agentInvoked" in frame && typeof frame.agentInvoked === "boolean" ? frame.agentInvoked : null,
+        ...(error && { failureKind: closeFailureKind("message" in error ? error.message : null),
+          ...laneCloseReceipts(entries, index, sourceId) }),
         ...(error && "code" in error && error.code === "cost_cap" ? { errorCode: error.code } : {}),
         ...(error && "httpStatus" in error && typeof error.httpStatus === "number"
           && Number.isInteger(error.httpStatus) && error.httpStatus >= 400 && error.httpStatus <= 599 ? { httpStatus: error.httpStatus } : {}),
@@ -65,6 +71,46 @@ async function nativeReceipt(requestId: string) {
   } catch {
     return { status: "journal-unavailable" };
   }
+}
+
+function laneCloseReceipts(entries: ReturnType<typeof parseSessionEntries>, terminalIndex: number, sourceId: string) {
+  const closeReceipts = [];
+  // The fixture uses the envelope's original source ID, not the hashed native
+  // RPC ID used to find the terminal frame. Never emit either tool args or text.
+  const prefix = `observation-proof:${sourceId}:lane_close:`;
+  let closeReceiptsTruncated = false;
+  for (let index = terminalIndex - 1; index >= 0; index--) {
+    const entry = entries[index];
+    if (entry?.type !== "message" || entry.message?.role !== "toolResult") continue;
+    const tool = entry.message;
+    if (typeof tool.toolCallId !== "string" || tool.toolCallId.length > prefix.length + 16
+      || !tool.toolCallId.startsWith(prefix) || !/^\d+$/.test(tool.toolCallId.slice(prefix.length))) continue;
+    if (closeReceipts.length === closeReceiptLimit) {
+      closeReceiptsTruncated = true;
+      break;
+    }
+    const text = Array.isArray(tool.content) ? tool.content.slice(0, 4).flatMap(part =>
+      part?.type === "text" && typeof part.text === "string" ? [part.text.slice(0, failureLabelInputLimit)] : [],
+    ).join("\n") : "";
+    const transport = tool.toolName === "bash" || tool.toolName === "read" || tool.toolName === "write" || tool.toolName === "lane_close"
+      ? tool.toolName : "other";
+    closeReceipts.push({ transport, isError: typeof tool.isError === "boolean" ? tool.isError : null, reason: closeFailureKind(text) });
+  }
+  return { closeReceipts: closeReceipts.reverse(), closeReceiptsTruncated };
+}
+
+// A closed vocabulary makes the stock provider's failure actionable without
+// putting fixture paths, session contents or unfiltered errors in public CI.
+function closeFailureKind(value: unknown) {
+  if (typeof value !== "string") return "unclassified";
+  const message = value.slice(0, failureLabelInputLimit);
+  if (message.includes("Lane still owns unresolved native work")) return "native-work-unsettled";
+  if (message.includes("Cannot close a lane whose native ownership/state is unresolved")) return "owner-unresolved";
+  if (message.includes("Resolve queued or uncertain lane inputs")) return "pending-inputs";
+  if (message.includes("An actual native tool invocation failed")) return "tool-failed";
+  if (/no terminal receipt|No native (?:device|command) .*receipt/i.test(message)) return "transport-receipt";
+  if (/JSON Parse error|unexpected .* in JSON|Unexpected (?:EOF|end of JSON)/i.test(message)) return "result-not-json";
+  return "unclassified";
 }
 
 try {
@@ -104,7 +150,7 @@ try {
     const source = inputRow.get(output.sourceId);
     if (source?.state !== "done") {
       const requestId = source?.request_id ?? null;
-      const native = requestId ? await nativeReceipt(requestId) : null;
+      const native = requestId ? await nativeReceipt(requestId, output.sourceId) : null;
       assert.equal(source?.state, "done", `Sent observation output did not settle its source: ${JSON.stringify({
         stage: label, outputId: output.id, sourceId: output.sourceId, sourceState: source?.state ?? null, requestId, native,
       })}`);
