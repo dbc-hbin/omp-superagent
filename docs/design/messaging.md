@@ -404,10 +404,12 @@ See the [operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for com
   one placement notice; progress and final work reports use the work thread.
 - `/head <request>` explicitly addresses the shared coordination model (Slack:
   `!head` or `/superagent-head`). Manager handoffs keep HEAD's review path.
-  When HEAD explicitly uses `lane_message` to continue an existing physical
-  Discord work thread from its exact authorized guild parent, the controller
-  records that thread as the handoff's progress and final report route. It
-  does not change the original input or borrow its parent message as a thread
+  When HEAD selects an existing physical Discord work thread from its exact
+  authorized guild parent, that thread is the handoff's progress and final
+  report route. An opening `lane_start` requires its confirmed kickoff in
+  that thread; an explicit `lane_message` pins the route on admission.
+  This applies equally to local and enrolled SSH lanes. It does not
+  change the original input or borrow its parent message as a thread
   reply. Replays preserve the recorded destination and do not send a parent
   copy. Native approvals during HEAD's review still use the original parent
   route, not the report's destination. Other routes, logical topics and
@@ -432,12 +434,14 @@ See the [operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for com
 - Ordinary follow-ups default to native `steer` when their destination has an
   eligible active run: unbound requests and ordinary `/head` text go to HEAD;
   ordinary replies in a bound work thread go to its lane without `lane_message`.
+  This includes a lane on an enrolled SSH worker.
   If a follow-up arrives before the native start event, that event rechecks
-  pending inputs. An idle destination receives a new prompt.
+  pending inputs. An idle destination receives a new prompt in the same native
+  session after its ownership and readiness are verified.
   Match the full route including account, authority, thread and topic. A bound
   reply can join a manager run initiated elsewhere only if its verified delivery
   route is this exact thread. When steering another manager handoff into or from
-  a parent-origin thread follow-up, both source conversations and report routes
+  a parent-origin thread handoff, both source conversations and report routes
   must match. A manager handoff keeps its HEAD review mode, with the verified
   reply route fixed for the joined run, including logical topics backed by native
   threads. Keep each source and native receipt distinct

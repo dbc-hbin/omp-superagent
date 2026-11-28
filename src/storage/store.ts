@@ -1003,7 +1003,7 @@ export class Store implements StorePort {
   }
 
   private laneReportSources(receiptId: string, input: InputRecord, source: InputRecord): Readonly<Record<string, string>> {
-    const approvalSource = this.getMeta(`handoff-reply:${input.id}`) !== null ? source : this.reportApprovalSource(input.id);
+    const approvalSource = this.parentThreadReply(input, source) ? source : this.reportApprovalSource(input.id);
     return {
       [`activity-source:${receiptId}`]: source.id,
       // Redirect the mediated report, not native approvals raised during review.
@@ -1409,21 +1409,33 @@ export class Store implements StorePort {
       if (scoped.sourceId !== source.id) throw new Error(`Invalid scoped Discord reply source: ${input.id}`);
       return input.route;
     }
-    const handoffReply = this.getMeta(`handoff-reply:${input.id}`);
-    if (handoffReply !== null) {
-      const { route } = input;
-      if (!input.target || input.id !== `handoff:${source.id}:${input.target}`
-        || this.getMeta(`handoff-source:${input.id}`) !== source.id
-        || source.target !== "main" || source.pickerSelection || this.getMeta(`user-source:${source.id}`) !== "true"
-        || route.platform !== "discord" || !route.guildId || !route.threadId || route.topicId !== undefined
-        || routeKey(route) !== handoffReply || routeKey({ ...route, threadId: null }) !== routeKey(source.route)
-        || this.laneForRoute(route)?.id !== input.target) {
-        throw new Error(`Invalid existing-thread delivery binding: ${input.id}`);
-      }
-      return route;
-    }
+    const parentReply = this.parentThreadReply(input, source);
+    if (parentReply) return parentReply;
     const pinned = this.getMeta(`steering-topic-reply:${input.id}`);
     return pinned ? JSON.parse(pinned) : this.deliveryRoute(source);
+  }
+
+  parentThreadReply(input: InputRecord, source: InputRecord): Route | null {
+    const handoffReply = this.getMeta(`handoff-reply:${input.id}`);
+    const kickoffId = `${source.id}:kickoff`;
+    // Native thread creation has its own delivery binding; do not reinterpret
+    // its approval routing as existing-thread placement.
+    const opening = input.id === `handoff:${source.id}:lane` && this.getMeta(`kickoff-output:${input.id}`) === kickoffId
+      && this.getMeta(`handoff-native:${source.id}`) !== "true";
+    if (handoffReply === null && !opening) return null;
+    const { route } = input;
+    const fromExactParent = input.target && source.target === "main" && !source.pickerSelection
+      && this.getMeta(`handoff-source:${input.id}`) === source.id && this.getMeta(`user-source:${source.id}`) === "true"
+      && route.platform === "discord" && route.guildId && route.threadId && route.topicId === undefined
+      && routeKey({ ...route, threadId: null }) === routeKey(source.route) && this.laneForRoute(route)?.id === input.target;
+    if (handoffReply !== null) {
+      if (!fromExactParent || input.id !== `handoff:${source.id}:${input.target}` || routeKey(route) !== handoffReply)
+        throw new Error(`Invalid existing-thread delivery binding: ${input.id}`);
+      return route;
+    }
+    if (!fromExactParent) return null;
+    const kickoff = this.output(kickoffId);
+    return kickoff?.state === "sent" && kickoff.sourceId === input.id && routeKey(kickoff.route) === routeKey(route) ? route : null;
   }
 
   private deliveryRoute(source: InputRecord, expectedLane?: string | null): Route {
