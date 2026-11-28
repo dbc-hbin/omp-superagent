@@ -421,7 +421,9 @@ export interface StorePort {
   laneRecoveryScope(reportId: string): LaneRecoveryScope | null;
   /** Original parent route for a redirected report or a handoff derived from that report. */
   reportApprovalSource(id: string): InputRecord | null;
-  /** Manager handoff's verified reply route, pinned for a parent-origin thread follow-up or a joined bound reply. */
+  /** Exact existing Discord reply thread for a handoff by its authorized parent, if verified. */
+  parentThreadReply(input: InputRecord, source: InputRecord): Route | null;
+  /** Manager handoff's verified reply route, pinned for a parent-origin thread handoff or a joined bound reply. */
   laneReplyRoute(input: InputRecord, source: InputRecord): Route;
   /** Exact original owner and authorized delivery route for a topic-owned lane input. */
   topicDelivery(id: string): { readonly source: InputRecord; readonly route: Route; readonly outputSourceId: string } | null;

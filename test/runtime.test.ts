@@ -932,6 +932,56 @@ describe("remote lane ownership", () => {
     expect(existsSync(lane.sessionFile)).toBe(false);
   });
 
+  test("an owner reply steers a running worker lane explicitly placed in the parent's existing thread", async () => {
+    const f = remoteFixture({ stream: true });
+    await f.runtime.start();
+    const source = headMessage("501", route(null));
+    await admit(f.runtime, source);
+    const destination = route("50");
+    const lane = await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Remote work",
+      cwd: f.directory, kickoff: "Starting the remote task here.", destination, placement: { target: "remote" } });
+    await f.runtime.kick();
+    const worker = f.workerHost();
+    expect(worker.state.isStreaming).toBe(true);
+    f.main.complete("");
+
+    const reply = message("502", destination, "Change the task before continuing.");
+    await admit(f.runtime, reply);
+
+    expect(worker.prompts.map(prompt => prompt.command.streamingBehavior)).toEqual([undefined, "steer"]);
+    expect(worker.prompts[1]?.command.message).toContain(reply.text);
+    expect(f.store.input(reply.id)).toMatchObject({ target: null, route: destination, state: "done" });
+    const joined = `handoff:${reply.id}:${lane.id}`;
+    expect(f.store.input(joined)).toMatchObject({ target: lane.id, state: "submitted", generation: 1 });
+    expect(f.main.prompts).toHaveLength(1);
+
+    const reportId = `report:handoff:${source.id}:lane`;
+    worker.complete("Changed the task.", 0);
+    worker.complete("Changed the task.", 1);
+    await f.runtime.kick();
+    expect(f.store.input(joined)?.state).toBe("done");
+    expect(f.store.input(reportId)).toMatchObject({ target: "main", route: destination });
+    expect(f.store.input(`report:${joined}`)).toBeNull();
+
+    await f.main.whenPrompts(2);
+    const frame = { type: "extension_ui_request", id: "review-original-parent", method: "confirm", title: "Confirm the result?" };
+    f.main.state.pendingUiRequests = [frame];
+    f.main.emit(frame);
+    await f.messenger.whenApproval();
+    const [card] = f.messenger.shown.values();
+    if (!card || !f.messenger.handlers) throw new Error("Expected the HEAD review approval");
+    expect(card).toMatchObject({ route: source.route, target: "main" });
+    await expect(f.messenger.handlers.answer(card.id, { confirmed: true }, destination)).rejects.toThrow("Stale or foreign approval");
+    await f.messenger.handlers.answer(card.id, { confirmed: true }, source.route);
+
+    f.main.complete("Reviewed the changed task.");
+    await f.messenger.whenSent(2);
+    expect(f.messenger.sent.map(output => [output.route, output.replyTo, output.text])).toEqual([
+      [destination, undefined, "Starting the remote task here."],
+      [destination, undefined, "Reviewed the changed task."],
+    ]);
+  });
+
   test("remote placement cannot drop native tool restrictions from the operator's launch command", async () => {
     const f = remoteFixture();
     f.config.command.push("--no-tools");

@@ -416,6 +416,40 @@ describe("HEAD and topic steering", () => {
       text: expect.stringContaining("Both parent follow-ups are verified.") });
   });
 
+  test("a thread-origin manager handoff does not steer a parent-origin opening with the same reply thread", async () => {
+    const { runtime, store, main, hosts, select } = fixture(2);
+    const destination = route("11");
+    await runtime.start();
+    await receive(runtime, headInbound("608", route(null)));
+    const lane = await runtime.startLane(select("608", destination));
+    await runtime.kick();
+    const worker = hosts.get(lane.socketPath);
+    if (!worker) throw new Error("Expected the running parent-origin lane");
+    main.yield("The work is assigned.");
+    main.result(0);
+    await drain(runtime);
+
+    await receive(runtime, headInbound("609", destination));
+    const separate = await runtime.messageLane(lane.id, "Check a separate request.", "609");
+    expect(separate.state).toBe("pending");
+    expect(worker.prompts).toHaveLength(1);
+
+    worker.yield("The parent task is complete.");
+    worker.result(0);
+    worker.emit({ type: "session_settled" });
+    await drain(runtime);
+    expect(worker.prompts[1]?.command.streamingBehavior).toBeUndefined();
+    expect(store.input(separate.inputId)).toMatchObject({ state: "submitted", route: destination });
+
+    worker.yield("The separate thread task is complete.");
+    worker.result(1);
+    worker.emit({ type: "session_settled" });
+    await drain(runtime);
+    expect(store.input(`report:${separate.inputId}`)).toMatchObject({
+      route: destination, text: expect.stringContaining("The separate thread task is complete."),
+    });
+  });
+
   test("a bound thread reply cannot join a manager handoff whose answer belongs to another thread", async () => {
     const { runtime, store, hosts, select } = fixture(2);
     await runtime.start();

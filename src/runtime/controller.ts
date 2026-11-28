@@ -7765,7 +7765,7 @@ export class Superagent {
         // A parent handoff and a thread-origin handoff can now report to the
         // same thread without belonging to the same manager conversation.
         return routeKey(activeSource.route) === routeKey(nextSource.route)
-          || this.store.getMeta(`handoff-reply:${owner.id}`) === null && this.store.getMeta(`handoff-reply:${input.id}`) === null;
+          || !this.store.parentThreadReply(owner, activeSource) && !this.store.parentThreadReply(input, nextSource);
       }
       // A verified kickoff can originate in the parent conversation, but its
       // cohort must still answer on the exact thread of the ordinary followup.

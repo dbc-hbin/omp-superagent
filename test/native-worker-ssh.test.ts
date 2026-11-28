@@ -14,7 +14,6 @@ import { Store } from "../src/storage/store";
 import { DecisionParityMessenger, verifyWorkerDecisionParity } from "./fixtures/native-worker-decision-parity";
 import { waitForFixtureProcessExit } from "./fixtures/host-fixture-processes";
 import { selectWorkerPlacement } from "../src/worker/worker-placement";
-import { shellWord } from "../src/worker/worker-registration";
 import { lookupWorker, remoteLanePaths, workerConnect, workerOpen, workerProbe, workerRef, type WorkerLaneRef,
   type WorkerRegistration } from "../src/worker/worker-wire";
 import { nativeTestArgv } from "./fixtures/native-command";
@@ -181,6 +180,16 @@ async function verifyChatLane(config: Config, enrollment: string, path: string, 
     }
     if (process.platform === "linux") expect((await stat(first.sessionFile)).mode & 0o777).toBe(0o664);
     await verifyWorkerDecisionParity({ runtime, store, messenger, lane, stateDir: config.stateDir });
+
+    const direct = "105";
+    await submit(direct, "Continue in this worker checkout without a new assignment.");
+    const directHandoff = `handoff:${direct}:${lane.id}`;
+    const answer = await messenger.output(`${directHandoff}:answer`);
+    expect(answer).toMatchObject({ route, sourceId: direct, text: "Socket host smoke response" });
+    expect(store.input(direct)?.target).toBeNull();
+    expect(store.input(directHandoff)).toMatchObject({
+      target: lane.id, state: "done", generation: first.generation + 1,
+    });
   } finally {
     const lanes = store.lanes();
     try {
@@ -256,16 +265,11 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
     `AuthorizedKeysFile ${target}/.ssh/authorized_keys`, "StrictModes no", "UsePAM no",
     "KbdInteractiveAuthentication no", "PasswordAuthentication no", "AuthenticationMethods publickey",
     `AllowUsers ${userInfo().username}`, "DisableForwarding yes", "PermitTTY no",
-    `SetEnv HOME=${target} PATH=${path} PI_CODING_AGENT_DIR=${agent} OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH=${managedSuper}`,
+    `SetEnv "HOME=${target}" "PATH=${path}" "PI_CODING_AGENT_DIR=${agent}" "OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH=${managedSuper}"`,
   ].join("\n") + "\n");
   // Isolate the host-key store. The real client must use the enrolled port.
   await writeFile(join(bin, "ssh"), `#!/bin/sh\nexec "${ssh}" -o UserKnownHostsFile="${known}" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no "$@"\n`,
     { mode: 0o700 });
-  if (process.platform === "linux") {
-    // sshd adds 0022 to its own umask. Model a group-sharing account at the
-    // worker OMP launch instead; exec preserves the real stock process and PID.
-    await writeFile(join(bin, "omp"), `#!/bin/sh\numask 0002\nexec ${shellWord(omp)} "$@"\n`, { mode: 0o700 });
-  }
   const server = Bun.spawn([sshdPath, "-D", "-e", "-f", serverConfig], {
     env: env(target), stdin: "ignore", stdout: "ignore", stderr: "pipe",
   });
@@ -282,6 +286,18 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
     const invitation = cliJson(head, ...add);
     expect(invitation.status).toBe("pending");
     expect(cliJson(target, "worker", "init", "--head-key", invitation.publicKey, "--repo", checkout)).toMatchObject({ status: "initialized" });
+    if (process.platform === "linux") {
+      // Model a group-sharing umask for the isolated enrolled account. Putting
+      // this after sshd, but before the worker exec, also covers the SDK helper
+      // that creates the journal before stock OMP starts. Keep the generated
+      // key, restrictions and worker command otherwise unchanged.
+      const authorizedKeys = join(target, ".ssh", "authorized_keys");
+      const original = await readFile(authorizedKeys, "utf8");
+      const prefix = 'restrict,command="exec ';
+      expect(original.trimEnd().split("\n")).toHaveLength(1);
+      expect(original.startsWith(prefix)).toBe(true);
+      await writeFile(authorizedKeys, original.replace(prefix, 'restrict,command="umask 0002; exec '));
+    }
     expect(cliJson(head, ...add, "--default", "--local-repo", workspace)).toMatchObject({ status: "verified", default: true });
     process.env.PATH = `${bin}:${path}`;
     const config = await loadConfig(configPath);
