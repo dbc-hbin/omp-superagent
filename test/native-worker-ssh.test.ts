@@ -142,6 +142,16 @@ async function verifyChatLane(config: Config, enrollment: string, path: string) 
     expect(messenger.sent.find(output => output.sourceId === result)).toMatchObject({ route, text: "Socket host smoke response" });
     expect(store.lane(lane.id)).toMatchObject({ sessionId: first?.sessionId, generation: first?.generation, pid: first?.pid });
     await verifyWorkerDecisionParity({ runtime, store, messenger, lane, stateDir: config.stateDir });
+
+    const direct = "105";
+    await submit(direct, "Continue in this worker checkout without a new assignment.");
+    const directHandoff = `handoff:${direct}:${lane.id}`;
+    const answer = await messenger.output(`${directHandoff}:answer`);
+    expect(answer).toMatchObject({ route, sourceId: direct, text: "Socket host smoke response" });
+    expect(store.input(direct)?.target).toBeNull();
+    expect(store.input(directHandoff)).toMatchObject({
+      target: lane.id, state: "done", generation: first?.generation,
+    });
   } finally {
     const lanes = store.lanes();
     try {
@@ -217,7 +227,7 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
     `AuthorizedKeysFile ${target}/.ssh/authorized_keys`, "StrictModes no", "UsePAM no",
     "KbdInteractiveAuthentication no", "PasswordAuthentication no", "AuthenticationMethods publickey",
     `AllowUsers ${userInfo().username}`, "DisableForwarding yes", "PermitTTY no",
-    `SetEnv HOME=${target} PATH=${path} PI_CODING_AGENT_DIR=${agent} OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH=${managedSuper}`,
+    `SetEnv "HOME=${target}" "PATH=${path}" "PI_CODING_AGENT_DIR=${agent}" "OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH=${managedSuper}"`,
   ].join("\n") + "\n");
   // Isolate the host-key store. The real client must use the enrolled port.
   await writeFile(join(bin, "ssh"), `#!/bin/sh\nexec "${ssh}" -o UserKnownHostsFile="${known}" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no "$@"\n`,
