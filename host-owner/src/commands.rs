@@ -536,13 +536,15 @@ async fn maintenance(owner: &Owner, command: &mut Command, peer: &Channel) -> Re
             json!({"success": false, "error": "Native request failed"})
         };
     }
+    let shutdown = success && command.name == "shutdown_host";
+    if shutdown {
+        // Keep the terminal fence even if the peer no longer accepts the ACK.
+        owner.fence_shutdown(&response["data"])?;
+    }
     if command.respond(peer, response).is_err() {
         peer.close();
     }
-    if success && command.name == "shutdown_host" {
-        // This remains fenced even while a native shutdown ACK is awaiting
-        // process exit; only the exit receipt can release the owner.
-        owner.state()?.unresolved_effect = true;
+    if shutdown {
         owner.native.end_input().await?;
     }
     Ok(())

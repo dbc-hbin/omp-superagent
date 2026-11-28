@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstatSync, type Stats } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startHost } from "../omp/host";
 import { boundWorkspace, enrolledRepo, privateWorkerDirectory, reserveCheckout } from "./worker-checkout";
@@ -55,6 +55,10 @@ async function describeWorker(policy: WorkerPolicy, workspace?: Workspace): Prom
   // Keep process/Git subprocess counts bounded even when the policy lists many repos.
   for (const repo of repos) await enrolledRepo(policy, repo);
   if (workspace) await boundWorkspace(findRepo(policy, workspace.repoId), workspace);
+  if (workspace && lstatSync(join(stateDir, "worker.sqlite"), { throwIfNoEntry: false })) {
+    const service = new WorkerService(policy);
+    try { await service.reap(); } finally { service.close(); }
+  }
   return { workerId, platform, stateDir, repos, capacity, active: WorkerLedger.count(policy) };
 }
 
@@ -82,13 +86,14 @@ class WorkerService {
     return current;
   }
 
-  async #reap(): Promise<void> {
+  async reap(): Promise<void> {
     for (const receipt of this.#ledger.active()) {
       if (!this.#policy.repos.some(repo => repo.id === receipt.repoId && repo.cwd === receipt.repoRoot)) continue;
       try { await inspectWorkerHost(this.#ledger, workerPaths(this.#policy, receipt.laneId), receipt, false); }
       catch (error) {
         if (!(error instanceof Error)) throw error;
-        // Damaged or unobservable evidence still consumes capacity.
+        // A refused inspection does not free an unverified reservation.
+        // Checkout-only retirement may already have committed before refusal.
       }
     }
   }
@@ -128,8 +133,10 @@ class WorkerService {
         return { pid: probe.pid };
       throw new WorkerRefusal("Worker lane generation has no verified live Host; it cannot reopen");
     }
-    await this.#reap();
+    await this.reap();
     const previous = this.#receipt(lane);
+    if (previous?.phase === "checkout-released")
+      throw new WorkerRefusal("Worker checkout was released, but the original journal remains unverified and cannot reopen");
     if (observed?.attempt !== previous?.attempt || (previous && previous.phase !== "released"))
       throw new WorkerRefusal("Worker lane has a resident or uncertain launch");
     if (previous && ref.generation <= previous.generation)

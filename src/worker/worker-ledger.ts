@@ -30,6 +30,10 @@ export const workerExit = Type.Object({
   persisted: Type.Literal(true),
   observationsFlushed: Type.Literal(true),
 });
+export const workerReaped = Type.Object({
+  pid: workerPid, ownerPid: workerPid, sessionFile: identityFields.sessionFile,
+  workerAttempt: Type.String(), settledSessionId: Type.Optional(sessionId),
+});
 const receiptFields = {
   laneId: Type.String(),
   generation: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
@@ -50,11 +54,15 @@ const receipt = Type.Union([
   Type.Object({ ...receiptFields, phase: Type.Literal("launching") }),
   Type.Object({ ...receiptFields, phase: Type.Literal("live"), identity }),
   Type.Object({ ...receiptFields, phase: Type.Literal("released"), exitVerified: Type.Optional(Type.Literal(true)) }),
+  Type.Object({ ...receiptFields, phase: Type.Literal("checkout-released") }),
 ]);
 export type WorkerReceipt = Readonly<Static<typeof receipt>>;
 export type WorkerIdentity = Readonly<Static<typeof identity>>;
 type ReservedReceipt = Extract<WorkerReceipt, { phase: "reserved" }>;
+type Retirement = { readonly sessionId: string; readonly clean: boolean; readonly cleanup: () => void }
+  | { readonly journalHeld: true; readonly cleanup: () => void };
 type WorkerSeal = Pick<WorkerLaneRef, "generation" | "repoId" | "revision" | "subdir"> & { readonly repoRoot: string };
+const occupied = "phase NOT IN ('released', 'checkout-released')";
 
 function decode(row: { readonly data: string } | null): WorkerReceipt | null {
   if (!row) return null;
@@ -113,7 +121,7 @@ export class WorkerLedger {
   }
 
   active(): WorkerReceipt[] {
-    return this.#db.query<{ data: string }, []>("SELECT data FROM worker_lanes WHERE phase != 'released'")
+    return this.#db.query<{ data: string }, []>(`SELECT data FROM worker_lanes WHERE ${occupied}`)
       .all().flatMap(row => decode(row) ?? []);
   }
 
@@ -161,7 +169,7 @@ export class WorkerLedger {
       if (current && (current.phase !== "released" || current.generation >= ref.generation)
         || current?.attempt !== previous?.attempt || current?.phase !== previous?.phase)
         throw new WorkerRefusal("Worker lane generation is already reserved or no longer current");
-      const active = this.#db.query<{ count: number }, []>("SELECT count(*) AS count FROM worker_lanes WHERE phase != 'released'").get();
+      const active = this.#db.query<{ count: number }, []>(`SELECT count(*) AS count FROM worker_lanes WHERE ${occupied}`).get();
       if (!active || active.count >= this.#capacity) throw new WorkerRefusal("Worker Host capacity is occupied");
       const value: ReservedReceipt = { ...ref, ...binding, attempt: crypto.randomUUID(), launcherPid: process.pid,
         phase: "reserved", sessionId: current?.sessionId ?? null };
@@ -183,15 +191,17 @@ export class WorkerLedger {
     return this.#replaceCurrent(current, () => next);
   }
 
-  retire(current: WorkerReceipt, exit?: { readonly sessionId: string; readonly clean: boolean; readonly cleanup: () => void }): boolean {
+  retire(current: WorkerReceipt, exit?: Retirement): boolean {
     return this.#replaceCurrent(current, () => {
       exit?.cleanup();
       releaseCheckout(current);
       const { laneId, generation, repoId, revision, subdir, repoRoot, gitDir, attempt, launcherPid, launchDigest, memory } = current;
-      const sessionId = exit?.sessionId ?? current.sessionId;
-      return { laneId, generation, repoId, revision, subdir, repoRoot, gitDir, attempt, launcherPid, launchDigest,
-        phase: "released", sessionId, ...(sessionId !== null && memory ? { memory } : {}),
-        ...(exit?.clean && { exitVerified: true }) };
+      const verified = exit && "sessionId" in exit ? exit : undefined;
+      const sessionId = verified?.sessionId ?? current.sessionId;
+      const binding = { laneId, generation, repoId, revision, subdir, repoRoot, gitDir, attempt, launcherPid, launchDigest,
+        sessionId, ...(sessionId !== null && memory ? { memory } : {}) };
+      if (exit && "journalHeld" in exit) return { ...binding, phase: "checkout-released" };
+      return { ...binding, phase: "released", ...(verified?.clean && { exitVerified: true }) };
     });
   }
 }
