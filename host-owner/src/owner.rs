@@ -3,7 +3,7 @@ use std::{
     env,
     ffi::OsString,
     fs::Metadata,
-    future::{pending, ready},
+    future::{Future, pending, ready},
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
         process::ExitStatusExt,
@@ -34,7 +34,7 @@ use crate::{
     inventory::InventoryConfig,
     projection::EventFanout,
     transport::{Channel, Error, Link, Packet, Pump, REQUEST_TIMEOUT, Result, new_id},
-    wire,
+    wire, worker_reaped,
 };
 
 const OBSERVATION_BYTES: usize = wire::MAX_REASSEMBLED_BYTES * 2;
@@ -125,6 +125,7 @@ pub(crate) struct State {
     pub(crate) maintenance_active: bool,
     pub(crate) memory_read: Option<bool>,
     pub(crate) unresolved_effect: bool,
+    shutdown_settled: bool,
     child_exited: bool,
     pub(crate) observation_failed: bool,
     queued_observations: u64,
@@ -279,6 +280,18 @@ impl Owner {
         self.control.get().ok_or(Error::Unavailable(
             "Native lifecycle control is unavailable",
         ))
+    }
+
+    pub(crate) fn fence_shutdown(&self, reply: &Value) -> Result<()> {
+        let mut state = self.state()?;
+        state.unresolved_effect = true;
+        state.shutdown_settled = self.identity.get().is_some_and(|identity| {
+            identity.worker_attempt.is_some()
+                && reply["shutdown"] == true
+                && reply["sessionId"].as_str() == Some(&identity.session_id)
+                && reply["sessionFile"].as_str() == Some(&identity.session_file)
+        });
+        Ok(())
     }
 
     pub(crate) fn is_worker(&self) -> bool {
@@ -928,7 +941,27 @@ pub(crate) fn data(mut frame: Value) -> Result<Value> {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Termination {
     Return(ExitCode),
-    UnverifiedWorkerTimeout,
+    WorkerCleanupTimedOut,
+}
+
+pub(crate) async fn bound_worker_cleanup<T>(
+    step: impl Future<Output = T>,
+    budget: Duration,
+) -> std::result::Result<T, Termination> {
+    timeout(budget, step)
+        .await
+        .map_err(|_| Termination::WorkerCleanupTimedOut)
+}
+
+pub(crate) async fn report_worker_failure(message: String) -> std::result::Result<(), Termination> {
+    // Worker stderr shares the state filesystem. Only the timed blocking task
+    // may touch it; a timeout must be able to exit without writing anything.
+    let reporter = tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), "{message}");
+    });
+    let _ = bound_worker_cleanup(reporter, REQUEST_TIMEOUT).await?;
+    Ok(())
 }
 
 pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
@@ -1054,8 +1087,53 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
             .await
     });
 
-    initialize(&owner, &manifest).await?;
-    let (listener, _socket) = BoundSocket::listen(&options.socket_path).await?;
+    let worker_attempt = env::var("OMP_SUPERAGENT_WORKER_ATTEMPT").ok();
+    let publish_reaped = async |settled_session_id: Option<&str>| {
+        if let Some(attempt) = worker_attempt.as_deref() {
+            let publication = worker_reaped::publish(
+                &options.socket_path,
+                attempt,
+                &options.session_file,
+                native_pid,
+                settled_session_id,
+            );
+            // On an ordinary publication error, still attempt the independent
+            // journal proof. Missing reaping evidence cannot authorize release.
+            let _ = bound_worker_cleanup(publication, REQUEST_TIMEOUT).await?;
+        }
+        Ok(())
+    };
+    let reap_failed_start = async |child: &mut tokio::process::Child| {
+        if worker_attempt.is_none() {
+            return Ok(false);
+        }
+        // Worker startup already tears down its child on error. Wait for that
+        // exact child instead of treating kill-on-drop as exit proof.
+        let exit = async {
+            if child.try_wait()?.is_none() {
+                child.kill().await?;
+            }
+            Ok::<(), std::io::Error>(())
+        }
+        .await;
+        match exit {
+            Ok(()) => publish_reaped(None).await.map(|()| true),
+            Err(_) => Ok(false),
+        }
+    };
+    let listener = async {
+        initialize(&owner, &manifest).await?;
+        BoundSocket::listen(&options.socket_path).await
+    }
+    .await;
+    let (listener, socket) = match listener {
+        Ok(bound) => bound,
+        Err(error) => {
+            return reap_failed_start(&mut child)
+                .await
+                .map_or_else(Ok, |_| Err(error));
+        }
+    };
     let mut connections = pin!(accept(&owner, &listener));
     let mut activation = pin!(activate(&owner, &manifest));
     let mut activating = true;
@@ -1068,18 +1146,43 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
                     if let Some(status) = child.try_wait().context("Could not establish native process exit")? {
                         break status;
                     }
-                    return Err(error);
+                    let reaped = reap_failed_start(&mut child).await;
+                    if !matches!(reaped, Ok(false))
+                        && let Err(timed_out) = socket.remove_for_reaped_worker().await
+                    {
+                        return Ok(timed_out);
+                    }
+                    return reaped.map_or_else(Ok, |_| Err(error));
                 }
                 activating = false;
             }
             result = &mut connections => return result,
         }
     };
-    owner.state()?.child_exited = true;
-    tokio::select! {
-        result = &mut connections => result,
-        result = exit(&owner, status, drain, &options.socket_path) => result,
+    let shutdown_settled = {
+        let mut state = owner.state()?;
+        state.child_exited = true;
+        state.shutdown_settled
+    };
+    let settled_session_id = owner
+        .identity
+        .get()
+        .filter(|_| shutdown_settled)
+        .map(|identity| identity.session_id.as_str());
+    let result = match publish_reaped(settled_session_id).await {
+        Ok(()) => tokio::select! {
+            result = &mut connections => result,
+            result = exit(&owner, status, drain, &options.socket_path) => result,
+        },
+        // Incomplete reaping evidence is not permission to restore the session.
+        Err(timed_out) => Ok(timed_out),
+    };
+    if worker_attempt.is_some()
+        && let Err(timed_out) = socket.remove_for_reaped_worker().await
+    {
+        return Ok(timed_out);
     }
+    result
 }
 
 async fn activate(owner: &Owner, manifest: &Manifest) -> anyhow::Result<()> {
@@ -1327,27 +1430,32 @@ async fn exit(
         // Display only the fixed stage context, not the underlying I/O error.
         Err(error) => (Some(error.to_string()), false),
     };
-    if let Some(reason) = &failure {
-        if !owner.is_worker() {
-            eprintln!("Native exit persistence is unconfirmed; adapter remains fenced");
-            return pending().await;
-        }
-        // Remote admission independently requires a proven receipt for this
-        // attempt and session. Disconnect the reaped child's peers, but never
-        // make a failed receipt look like permission to restore that session.
-        eprintln!("Native exit persistence is unconfirmed ({reason}); remote adapter is exiting without verified persistence");
+    if failure.is_some() && !owner.is_worker() {
+        eprintln!("Native exit persistence is unconfirmed; adapter remains fenced");
+        return pending().await;
     }
     for peer in owner.state()?.peers.values() {
         peer.close();
     }
     owner.control()?.close();
-    Ok(if timed_out {
-        Termination::UnverifiedWorkerTimeout
-    } else if failure.is_none() && status.success() {
-        Termination::Return(ExitCode::SUCCESS)
+    if timed_out {
+        return Ok(Termination::WorkerCleanupTimedOut);
+    }
+    // A failed receipt is never permission to restore the session. Report
+    // ordinary remote failures only through the bounded stderr writer.
+    if let Some(reason) = &failure
+        && let Err(timed_out) = report_worker_failure(format!(
+            "Native exit persistence is unconfirmed ({reason}); remote adapter is exiting without verified persistence"
+        ))
+        .await
+    {
+        return Ok(timed_out);
+    }
+    Ok(Termination::Return(if status.success() && failure.is_none() {
+        ExitCode::SUCCESS
     } else {
-        Termination::Return(ExitCode::FAILURE)
-    })
+        ExitCode::FAILURE
+    }))
 }
 
 fn signal(status: ExitStatus) -> Option<&'static str> {
@@ -1423,7 +1531,7 @@ const fn platform_signal(signal: i32) -> &'static str {
 
 struct BoundSocket<'a> {
     path: &'a Path,
-    identity: Metadata,
+    identity: Option<Metadata>,
 }
 
 impl<'a> BoundSocket<'a> {
@@ -1432,24 +1540,68 @@ impl<'a> BoundSocket<'a> {
         let identity = fs::symlink_metadata(path)
             .await
             .context("Host socket identity is unavailable")?;
-        let bound = Self { path, identity };
+        let bound = Self {
+            path,
+            identity: Some(identity),
+        };
         fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .await
             .context("Could not restrict Host socket permissions")?;
         Ok((listener, bound))
     }
-}
+    async fn remove_for_reaped_worker(mut self) -> std::result::Result<(), Termination> {
+        // Disarm synchronous Drop: this state directory may be stalled too.
+        let Some(identity) = self.identity.take() else {
+            return Ok(());
+        };
+        let path = self.path.to_owned();
+        let removal = tokio::task::spawn_blocking(move || Self::remove_owned(&path, &identity));
+        let _ = bound_worker_cleanup(removal, REQUEST_TIMEOUT).await?;
+        Ok(())
+    }
 
-impl Drop for BoundSocket<'_> {
-    fn drop(&mut self) {
-        let current = std::fs::symlink_metadata(self.path);
-        if current.is_ok_and(|stat| {
-            stat.dev() == self.identity.dev() && stat.ino() == self.identity.ino()
-        }) && std::fs::remove_file(self.path).is_err()
+    fn remove_owned(path: &Path, identity: &Metadata) {
+        let current = std::fs::symlink_metadata(path);
+        if current.is_ok_and(|stat| stat.dev() == identity.dev() && stat.ino() == identity.ino())
+            && std::fs::remove_file(path).is_err()
         {
             eprintln!("Host socket cleanup failed");
         }
     }
+}
+
+impl Drop for BoundSocket<'_> {
+    fn drop(&mut self) {
+        if let Some(identity) = self.identity.as_ref() {
+            Self::remove_owned(self.path, identity);
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn reaped_worker_socket_cleanup_keeps_a_replaced_path() {
+    let root = std::env::temp_dir().join(format!("omp-reaped-socket-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    // Exercise the inode guard without requiring permission to bind AF_UNIX.
+    let path = root.join("owner");
+    std::fs::write(&path, b"original").unwrap();
+    let owned = BoundSocket {
+        path: &path,
+        identity: Some(std::fs::symlink_metadata(&path).unwrap()),
+    };
+    std::fs::rename(&path, root.join("original")).unwrap();
+    std::fs::write(&path, b"replacement").unwrap();
+    owned.remove_for_reaped_worker().await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+
+    let owned = BoundSocket {
+        path: &path,
+        identity: Some(std::fs::symlink_metadata(&path).unwrap()),
+    };
+    owned.remove_for_reaped_worker().await.unwrap();
+    assert!(!path.exists());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(test)]

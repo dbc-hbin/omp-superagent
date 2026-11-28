@@ -2249,6 +2249,12 @@ not synchronized. Start with a clean, committed source tree. The worker reserves
 its checkout for one resident lane; it does not fetch, switch branches, or discard
 edits. Follow-ups stay on the same worker and native session; disconnecting SSH
 does not stop that Host. A cold reopen is held if the checkout has changed.
+If a worker leaves an untrusted journal, the next scoped probe, placement check,
+or open can release the checkout only after verifying the exact process exits
+and that no public socket remains. For a previously attached lane, this also
+requires proof that guarded shutdown confirmed no native work remained. The old
+lane stays held for inspection; its journal and permissions are unchanged.
+Missing proof is not permission to remove a stale-looking checkout claim.
 Chat replies and approval cards use the original route; messenger file transfer
 is not provided across SSH.
 Remote lanes require the normal stock OMP command without extra head-side flags:
