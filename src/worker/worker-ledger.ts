@@ -30,6 +30,9 @@ export const workerExit = Type.Object({
   persisted: Type.Literal(true),
   observationsFlushed: Type.Literal(true),
 });
+const journalDirectory = Type.Object({ dev: Type.String({ pattern: "^[0-9]+$" }), ino: Type.String({ pattern: "^[0-9]+$" }) });
+export type WorkerJournalDirectory = Readonly<Static<typeof journalDirectory>>;
+
 const receiptFields = {
   laneId: Type.String(),
   generation: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
@@ -42,6 +45,7 @@ const receiptFields = {
   attempt: Type.String({ pattern: "^[0-9a-f-]{36}$" }),
   launcherPid: workerPid,
   sessionId: Type.Union([sessionId, Type.Null()]),
+  journalDirectory: Type.Optional(journalDirectory),
   memory: Type.Optional(workerMemoryBinding),
   privateMemoryPrepared: Type.Optional(Type.Literal(true)),
 };
@@ -164,7 +168,8 @@ export class WorkerLedger {
       const active = this.#db.query<{ count: number }, []>("SELECT count(*) AS count FROM worker_lanes WHERE phase != 'released'").get();
       if (!active || active.count >= this.#capacity) throw new WorkerRefusal("Worker Host capacity is occupied");
       const value: ReservedReceipt = { ...ref, ...binding, attempt: crypto.randomUUID(), launcherPid: process.pid,
-        phase: "reserved", sessionId: current?.sessionId ?? null };
+        phase: "reserved", sessionId: current?.sessionId ?? null,
+        ...(current?.journalDirectory && { journalDirectory: current.journalDirectory }) };
       this.#write(value);
       return value;
     }).immediate();
@@ -187,10 +192,12 @@ export class WorkerLedger {
     return this.#replaceCurrent(current, () => {
       exit?.cleanup();
       releaseCheckout(current);
-      const { laneId, generation, repoId, revision, subdir, repoRoot, gitDir, attempt, launcherPid, launchDigest, memory } = current;
+      const { laneId, generation, repoId, revision, subdir, repoRoot, gitDir, attempt, launcherPid, launchDigest,
+        journalDirectory, memory } = current;
       const sessionId = exit?.sessionId ?? current.sessionId;
       return { laneId, generation, repoId, revision, subdir, repoRoot, gitDir, attempt, launcherPid, launchDigest,
-        phase: "released", sessionId, ...(sessionId !== null && memory ? { memory } : {}),
+        phase: "released", sessionId, ...(journalDirectory && { journalDirectory }),
+        ...(sessionId !== null && memory ? { memory } : {}),
         ...(exit?.clean && { exitVerified: true }) };
     });
   }

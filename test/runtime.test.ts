@@ -1181,6 +1181,60 @@ describe("remote lane ownership", () => {
     expect(f.hosts.get(local.socketPath)?.prompts.length ?? 0).toBe(verifyExit ? 1 : 0);
   });
 
+  test.each(["exact", "unverified", "other-generation", "uncertain", "admitted", "approval", "already queued"] as const)(
+    "only a clean exact exit after a pure remote detach unlocks new work (%s)",
+    async condition => {
+      const f = remoteFixture({ stream: condition === "admitted" });
+      await f.runtime.start();
+      const source = headMessage(`worker-detach-${condition}`, route("42"));
+      await admit(f.runtime, source);
+      const lane = await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Remote work", cwd: f.directory,
+        kickoff: "Inspect the remote workspace.", placement: { target: "remote" } });
+      await f.runtime.kick();
+      const first = f.workerHost();
+      const original = `handoff:${source.id}:lane`;
+      expect(f.store.input(original)?.state).toBe(condition === "admitted" ? "submitted" : "done");
+      expect(f.store.lane(lane.id)).toMatchObject({ generation: 1, sessionId: first.state.sessionId, pid: process.pid });
+
+      let approvalId: string | undefined;
+      if (condition === "approval") {
+        const frame = { type: "extension_ui_request", id: "old-remote-approval", method: "confirm", title: "Proceed?" };
+        first.state.pendingUiRequests = [frame];
+        first.emit(frame);
+        await f.messenger.whenApproval();
+        approvalId = Array.from(f.messenger.shown.values())[0]?.id;
+        expect(approvalId).toBeTruthy();
+      }
+      const queued = message("worker-before-detach", lane.route, "Already in the lane queue.");
+      if (condition === "already queued") f.store.receive(queued, lane.id);
+
+      const proof = condition === "unverified" || condition === "other-generation" || condition === "uncertain" ? condition : "exact";
+      await f.exitFirstHost(proof);
+      await f.runtime.kick();
+      await Bun.sleep(0);
+      expect(f.openedGenerations).toEqual([1]); // Reconnect itself never starts work.
+      expect(f.store.input(original)?.state).toBe(condition === "admitted" ? "uncertain" : "done");
+      if (approvalId) expect(f.store.approval(approvalId)?.state).toBe("pending");
+      if (condition === "already queued") expect(f.store.input(queued.id)?.state).toBe("pending");
+
+      const followup = message("worker-after-detach", lane.route, "Only this new instruction should run.");
+      await delegate(f.runtime, followup);
+      await f.runtime.kick();
+      expect(first.prompts).toHaveLength(1);
+      expect(first.responses).toEqual([]);
+      if (condition === "exact") {
+        expect(f.openedGenerations).toEqual([1, 2]);
+        expect(f.store.lane(lane.id)).toMatchObject({ generation: 2, sessionId: first.state.sessionId });
+        expect(f.workerHost().prompts).toHaveLength(1);
+        expect(f.workerHost().prompts[0]?.command.message).toContain(followup.text);
+        expect(delegated(f.store, followup.id)?.state).toBe("done");
+      } else {
+        expect(f.openedGenerations).toEqual([1]);
+        expect(delegated(f.store, followup.id)?.state).toBe("pending");
+      }
+    },
+  );
+
   test("a lost remote connection preserves the original approval without replaying either queued or submitted work", async () => {
     const f = remoteFixture({ stream: true });
     await f.runtime.start();

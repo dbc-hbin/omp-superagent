@@ -238,6 +238,7 @@ interface RemoteInspection {
 interface RemoteRetry {
   readonly after: number;
   readonly preflight?: boolean;
+  readonly lostAttachment?: { readonly generation: number; readonly sessionId: string; readonly pauseRevision?: number };
 }
 
 interface LanePlacementReceipt {
@@ -2264,7 +2265,7 @@ export class Superagent {
       for (const frame of buffered) this.observe(live, frame);
       if (recovery || live.headJobOwners?.size && state.isSettled) this.background(this.finish(live));
       const attached = live;
-      void connection.exited.then(() => this.disconnected(attached), () => this.disconnected(attached));
+      void connection.exited.then(() => this.disconnected(attached, true), () => this.disconnected(attached, true));
       return live;
     } catch (error) {
       if (live && this.live.get(id) === live) this.live.delete(id);
@@ -2274,9 +2275,26 @@ export class Superagent {
     }
   }
 
-  private disconnected(live: Live): void {
+  private remoteExitCanReleaseConnectionHold(lane: Lane): boolean {
+    return lane.workState === "open" && this.store.getMeta(this.remoteOpenKey(lane)) === "attached"
+      && !this.remoteShutdownPending(lane) && !this.modelHolds.has(lane.id)
+      && !this.modelIntent(lane.id) && !this.modelIntent(lane.id, "apply")
+      && !this.store.getMeta(`lane-quota-hold:${lane.id}`) && !this.kickoffHeld(lane.id)
+      && !this.store.hasInput(lane.id, "submitted") && !this.store.hasInput(lane.id, "uncertain")
+      && !this.store.approvals(lane.id).length
+      && ![...this.callbacks].some(id => this.store.approval(id)?.target === lane.id);
+  }
+
+  private disconnected(live: Live, transportClosed = false): void {
     if (!this.current(live)) return;
     if (live.releasing) { live.lostDuringRelease = true; return; }
+    const lane = live.id === "main" ? null : this.requireLane(live.id);
+    const lostAttachment = transportClosed && lane?.remote && !this.blocked.has(live.id)
+      && !this.connecting.has(lane.id) && !this.remoteAttaching.has(lane.id)
+      && lane.generation === live.generation && lane.sessionId === live.sessionId && lane.pid !== null
+      && !live.input && !live.admitted.size && !live.preparing && !this.store.hasInput(lane.id, "pending")
+      && this.remoteExitCanReleaseConnectionHold(lane)
+      ? { generation: live.generation, sessionId: live.sessionId, pauseRevision: this.pauseRevisions.get(lane.id) } : undefined;
     live.unsubscribe();
     this.live.delete(live.id);
     this.blocked.add(live.id);
@@ -2296,8 +2314,8 @@ export class Superagent {
     }
     if (live.id !== "main") this.store.updateLane(live.id, live.generation, { runtimeState: "interrupted" });
     // Reconnect only, never launch or replay a prompt from a lost connection.
-    if (live.id !== "main" && this.requireLane(live.id).remote) {
-      this.remoteReconnect.set(live.id, { after: 0 });
+    if (lane?.remote) {
+      this.remoteReconnect.set(live.id, { after: 0, ...(lostAttachment && { lostAttachment }) });
       this.reconnectRemoteLane();
       return;
     }
@@ -2332,27 +2350,37 @@ export class Superagent {
         this.remoteReconnect.delete(id);
         continue;
       }
-      this.remoteReconnect.set(id, { ...retry, after: Date.now() + remoteReconnectIntervalMs });
+      const ticket = { ...retry, after: Date.now() + remoteReconnectIntervalMs };
+      this.remoteReconnect.set(id, ticket);
       this.connecting.add(id);
       this.background((async () => {
         let wake = false;
         try {
           const inspection = await this.inspectRemote(lane);
-          if (this.stopped || this.restartFence() || this.live.has(id)) return;
+          if (this.stopped || this.restartFence() || this.live.has(id) || this.remoteReconnect.get(id) !== ticket) return;
           if (!inspection.probe.socket) {
-            const shutdownPending = this.remoteShutdownPending(lane);
-            if (this.recordRemoteExit(lane, inspection.probe)) {
+            const { probe } = inspection;
+            const current = this.requireLane(id);
+            const shutdownPending = this.remoteShutdownPending(current);
+            const detached = ticket.lostAttachment;
+            const resumeQueue = detached !== undefined && detached.pauseRevision === this.pauseRevisions.get(id)
+              && detached.generation === current.generation && detached.generation === probe.exitGeneration
+              && detached.sessionId === current.sessionId && detached.sessionId === probe.sessionId
+              && this.remoteExitCanReleaseConnectionHold(current);
+            if (this.recordRemoteExit(lane, probe)) {
               if (retry.preflight) {
                 if (!await this.adapters.workerPlacementReady(inspection.registration, workerRef(lane))) return;
                 if (this.stopped || this.restartFence() || this.live.has(id)
-                  || this.requireLane(id).generation !== lane.generation) return;
+                  || this.requireLane(id).generation !== lane.generation || this.remoteReconnect.get(id) !== ticket) return;
                 // Only a read-only preflight failed, so it remains safe for the
                 // normal queue (not this reconciler) to authorize the first open.
                 this.modelHolds.delete(id);
                 this.blocked.delete(id);
               }
               this.remoteReconnect.delete(id);
-              if (shutdownPending) this.blocked.delete(id);
+              // Only the lost transport hold is discharged by this exact exit.
+              // Any new input uses the ordinary queue; never relaunch or replay here.
+              if (shutdownPending || resumeQueue) this.blocked.delete(id);
               wake = true; // Other lanes can use the newly confirmed capacity.
             }
             return; // Never open a new generation during reconnect.

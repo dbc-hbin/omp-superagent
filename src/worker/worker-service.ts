@@ -4,9 +4,9 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startHost } from "../omp/host";
 import { boundWorkspace, enrolledRepo, privateWorkerDirectory, reserveCheckout } from "./worker-checkout";
-import { absentWorkerHost, attestWorkerHost, inspectWorkerHost, readWorkerFiles,
+import { absentWorkerHost, attestWorkerHost, inspectWorkerHost, prepareWorkerJournalDirectory, readWorkerFiles,
   WORKER_ATTEMPT_ENV, WORKER_SESSION_ENV, workerPaths } from "./worker-host";
-import { WorkerLedger, type WorkerReceipt } from "./worker-ledger";
+import { WorkerLedger, type WorkerJournalDirectory, type WorkerReceipt } from "./worker-ledger";
 import { WORKER_MEMORY_WIRE_ENV } from "./worker-memory-storage";
 import { assertWorkerGitStartup, requireWorkerStartupFlags, workerLaunchProfile, workerManagedUlwPath } from "./worker-profile";
 import { parseWorkerPolicy, parseWorkerRequest, WorkerRefusal } from "./worker-request";
@@ -25,6 +25,7 @@ type AttachPermit = {
   readonly pid: number; readonly ownerPid: number;
   readonly socket: { readonly dev: string; readonly ino: string };
   readonly journal: { readonly dev: string; readonly ino: string };
+  readonly journalDirectory?: WorkerJournalDirectory;
 };
 type WorkerReply = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: string };
 type WorkerPreparation = { readonly kind: "reply"; readonly reply: WorkerReply } | ({ readonly kind: "attach" } & AttachPermit);
@@ -136,7 +137,7 @@ class WorkerService {
       throw new WorkerRefusal("Worker does not reopen a previous lane generation");
     const gitDir = await enrolledRepo(this.#policy, lane.repo);
     if (previous && previous.gitDir !== gitDir) throw new WorkerRefusal("Worker checkout metadata directory changed");
-    const initial = await readWorkerFiles(lane.paths);
+    const initial = await readWorkerFiles(lane.paths, previous?.journalDirectory);
     if (absentWorkerHost(initial, previous).uncertain) throw new WorkerRefusal("Worker lane has an unverified socket or journal");
     if (launch.memorySync && process.env[WORKER_MEMORY_WIRE_ENV] !== "1")
       throw new WorkerRefusal("Worker memory is not supported by this transport");
@@ -145,7 +146,7 @@ class WorkerService {
     const memoryKey = previous?.memory?.key ?? (launch.memorySync ? crypto.randomUUID() : undefined);
     // Commit admission before reserving the checkout, publishing any session
     // artifacts, or starting the stock OMP process.
-    const reservation = this.#ledger.reserve(ref, { repoRoot: lane.repo.cwd, gitDir, launchDigest,
+    let reservation = this.#ledger.reserve(ref, { repoRoot: lane.repo.cwd, gitDir, launchDigest,
       ...(previous?.memory && { memory: previous.memory }) }, previous);
     let cwd: string;
     let target: ReturnType<typeof workerLaunchProfile>;
@@ -157,11 +158,18 @@ class WorkerService {
       target = workerLaunchProfile(this.#policy, cwd);
       managedUlwPath = await workerManagedUlwPath(this.#policy.repos);
       await requireWorkerStartupFlags(target.executable, this.#policy.stateDir, target.env);
-      if (absentWorkerHost(await readWorkerFiles(lane.paths), reservation).uncertain)
+      if (absentWorkerHost(await readWorkerFiles(lane.paths, reservation.journalDirectory), reservation).uncertain)
         throw new WorkerRefusal("Worker socket or journal changed before launch");
       privateWorkerDirectory(dirname(lane.paths.socketPath), true);
       privateWorkerDirectory(dirname(dirname(lane.paths.sessionFile)), true);
-      privateWorkerDirectory(dirname(lane.paths.sessionFile), true);
+      // Authorize stock-created modes only after establishing custody of a
+      // new private namespace, before either SDK preparation or OMP opens it.
+      const directory = prepareWorkerJournalDirectory(lane.paths, reservation.journalDirectory);
+      if (directory && !reservation.journalDirectory) {
+        const prepared = { ...reservation, journalDirectory: directory };
+        if (!this.#ledger.transition(reservation, prepared)) throw new WorkerRefusal("Worker launch reservation is no longer current");
+        reservation = prepared;
+      }
     } catch (error) {
       this.#ledger.retire(reservation);
       throw error;
@@ -209,7 +217,7 @@ class WorkerService {
     if (receipt?.attempt !== observed.attempt || receipt.phase !== "live" ||
       !probe.socket || !probe.pidAlive || !probe.ownerAlive)
       throw new WorkerRefusal("Worker lane does not have an attachable native Host");
-    const files = await readWorkerFiles(lane.paths);
+    const files = await readWorkerFiles(lane.paths, receipt.journalDirectory);
     if (!files.session) throw new WorkerRefusal("No owned worker socket/journal/checkout");
     const { pid, ownerPid, sessionId, sessionFile, ...identity } = await attestWorkerHost(lane.paths, files, receipt);
     const { socketPath } = lane.paths;
@@ -219,7 +227,8 @@ class WorkerService {
     if (current?.phase !== "live" || current.generation !== ref.generation || current.attempt !== receipt.attempt)
       throw new WorkerRefusal("Worker lane changed before attach");
     return { generation: receipt.generation, workerAttempt: receipt.attempt,
-      socketPath, sessionFile, sessionId, pid, ownerPid, socket, journal };
+      socketPath, sessionFile, sessionId, pid, ownerPid, socket, journal,
+      ...(receipt.journalDirectory && { journalDirectory: receipt.journalDirectory }) };
   }
 }
 

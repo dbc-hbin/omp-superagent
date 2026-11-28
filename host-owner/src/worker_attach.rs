@@ -28,6 +28,7 @@ pub(crate) struct AttachPermit {
     owner_pid: u32,
     socket: Inode,
     journal: Inode,
+    journal_directory: Option<Inode>,
 }
 
 #[derive(Deserialize)]
@@ -81,10 +82,22 @@ impl AttachPermit {
         let socket = fs::symlink_metadata(&self.socket_path).await.context("Worker socket is unavailable")?;
         let journal = fs::symlink_metadata(&self.session_file).await.context("Worker journal is unavailable")?;
         let uid = rustix::process::getuid().as_raw();
+        let safe_mode = if let Some(expected) = &self.journal_directory {
+            let directory = self.session_file.parent().context("Missing worker journal directory")?;
+            let info = fs::symlink_metadata(directory).await.context("Worker journal directory is unavailable")?;
+            ensure!(
+                info.is_dir() && info.uid() == uid && info.mode() & 0o777 == 0o700
+                    && expected.matches(&info) && fs::canonicalize(directory).await? == directory,
+                "Private worker journal directory changed during attach"
+            );
+            journal.nlink() == 1 && journal.mode() & 0o7111 == 0
+        } else {
+            journal.mode() & 0o022 == 0
+        };
         ensure!(
             socket.file_type().is_socket() && socket.uid() == uid && socket.mode() & 0o777 == 0o600
                 && self.socket.matches(&socket)
-                && journal.is_file() && journal.uid() == uid && journal.mode() & 0o022 == 0
+                && journal.is_file() && journal.uid() == uid && safe_mode
                 && self.journal.matches(&journal),
             "Worker socket or journal changed during attach"
         );

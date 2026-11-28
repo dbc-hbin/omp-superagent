@@ -6,6 +6,7 @@ import { createServer, type Socket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { reserveCheckout } from "../src/worker/worker-checkout";
+import { prepareWorkerJournalDirectory, readWorkerFiles, workerPaths } from "../src/worker/worker-host";
 import { WorkerLedger } from "../src/worker/worker-ledger";
 import { workerLaunchProfile } from "../src/worker/worker-profile";
 import { workerRepositoryIdentity } from "../src/worker/worker-repository";
@@ -60,6 +61,31 @@ async function request(policy: WorkerPolicy, payload: object, extra = ""): Promi
   if (status !== 0) throw new Error(`Fixture worker forced command exited ${status}: ${error}`);
   return JSON.parse(output);
 }
+
+test("stock journal modes require provenance for a freshly created private lane directory", async () => {
+  const { root, cwd, policy, ref } = await fixture();
+  try {
+    const paths = workerPaths(policy, ref.laneId);
+    mkdirSync(dirname(dirname(paths.sessionFile)), { mode: 0o700 });
+    const directory = prepareWorkerJournalDirectory(paths);
+    if (!directory) throw new Error("Fresh worker journal directory was not recorded");
+    expect(prepareWorkerJournalDirectory(paths)).toBeUndefined(); // Do not infer provenance later.
+    expect(prepareWorkerJournalDirectory(paths, directory)).toEqual(directory);
+    const previousMask = process.umask(0o002);
+    try {
+      writeFileSync(paths.sessionFile, JSON.stringify({ type: "session", version: 3, id: "owned-session", cwd }) + "\n");
+    } finally { process.umask(previousMask); }
+    expect(lstatSync(paths.sessionFile).mode & 0o777).toBe(0o664);
+    await expect(readWorkerFiles(paths)).rejects.toThrow("not an owned regular file");
+    expect(await readWorkerFiles(paths, directory)).toMatchObject({ sessionId: "owned-session" });
+
+    // A different newly created directory, with the same owner and mode, is not the recorded one.
+    const other = workerPaths(policy, "lane-other-owned");
+    const otherDirectory = prepareWorkerJournalDirectory(other);
+    if (!otherDirectory) throw new Error("Second fixture journal directory was not recorded");
+    await expect(readWorkerFiles(paths, otherDirectory)).rejects.toThrow("journal directory changed");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 test("worker requests use data schemas even under the native OMP extension loader", () => {
   // The stock extension loader remaps the TypeBox package root to callable

@@ -23,8 +23,19 @@ the worker launches the stock Host and owns its Unix socket, processes and nativ
 journal. An SSH disconnect is client detach, not cancellation, an exit receipt,
 or authority to reassign work. Open and attachment are separate from sending
 the first input. A pending or ambiguous launch must be reconciled on that
-worker, never retried on another machine. Remote PIDs and session paths do not
-identify local processes or files. See [worker enrollment](../OPERATIONS.en.md#add-a-remote-worker).
+worker, never retried on another machine. If an already attached lane loses
+only its connection, a verified clean exit for that exact generation and
+session clears the connection hold. Reconnection itself never launches a
+Host; new input can reopen the existing session through the ordinary queue.
+Uncertain admissions and approvals are not replayed or released by this exit.
+Remote PIDs and session paths do not identify local processes or files.
+See [worker enrollment](../OPERATIONS.en.md#add-a-remote-worker).
+
+New worker journals retain stock OMP file modes in a newly created private
+lane directory. The worker records the directory's identity in its private
+ledger before session preparation and verifies it on attach and across
+generations. An existing directory without that provenance keeps the original
+file-permission checks; old journals are not automatically adopted.
 
 When several workers qualify, placement accounts for both reported free slots
 and head assignments waiting to start. Concurrent admissions reserve their
