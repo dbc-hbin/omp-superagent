@@ -210,8 +210,8 @@ SUPER 스킬 조회·추가 레인·goal·모델 변경·workflow artifact가 �
 현재 소스는 Git, **Bun >= 1.4.4**(`packageManager: bun@1.4.4`)와 로컬 Unix socket을
 사용한다. OMP 없이 패키지를 설치할 수 있다. Host 실행에는 별도로 설치한 stock OMP가
 필요하며, 버전 번호로 차단하지 않고 `rpc-ui`, 세션 재개, 확장, 모델 선택과 프로세스 관측
-인터페이스를 확인한다. OMP 18은 수동 호환성 검사 대상이며 자동 CI의 SDK 기준선은
-[OMP 19.1.1](https://github.com/can1357/oh-my-pi/commit/31ffee513f27a01bba7d4dfbe12bae239cdc646a)이다.
+인터페이스를 확인한다. 자동 CI는 최신 OMP 정식 릴리스를 검사하며, OMP 18 등 이전 버전은
+태그를 지정해 수동으로 검사할 수 있다.
 `doctor`는 `command`가 고른 실행 파일 경로, 버전, 서비스 백엔드를 보여주며 로그인이나
 런타임 호환성을 보증하지 않는다. Host는 실제 RPC 초기화와 소유권 검사를 거친다.
 18에서 19로 올리기 전에 기존 Host가 맡은 백그라운드 서비스를 확인한다. OMP 19의 사용자별
@@ -220,7 +220,7 @@ SUPER 스킬 조회·추가 레인·goal·모델 변경·workflow artifact가 �
 
 기본 `command: ["omp"]`는 PATH에서 찾는다. 다른 설치를 쓰려면 `command`의 첫 항목에
 그 OMP 경로를 넣는다. 상대 경로는 설정 파일의 디렉터리 기준이며 모든 레인이 같은 경로를
-사용한다. 이 저장소는 OMP를 다운로드하거나 소스에서 빌드하지 않는다.
+사용한다. 제품 설치나 실행 시 OMP를 다운로드하거나 소스에서 빌드하지 않는다.
 
 ### 기존 설치 업데이트
 
@@ -1977,29 +1977,32 @@ standalone CLI를 찾는다. Bun이 앞에 넣은 `node_modules/.bin`은 건너�
 `OMP_TEST_NATIVES_DIR`에 신뢰하는 절대 경로를 직접 지정하면 임시 캐시 대신 사용하며, 이 경로는 실행 후 삭제하지 않는다.
 
 PR, `main`, 수동 실행과 `v*` 릴리즈 태그의 GitHub Actions는 Ubuntu 24.04와 macOS 15 ARM64에서
-실행한다. 두 러너는 SDK 기준판만 검사하며, 원본 oracle 재생은 macOS에서 실행한다.
+실행한다. 한 번 조회한 최신 OMP 정식 릴리스 태그를 두 러너에서 함께 검사한다.
+전체 재실행 시에는 다시 조회하므로 같은 Actions 실행 ID라도 태그가 달라질 수 있다.
+검증 결과를 기록할 때는 실행 ID와 시도 번호, `Testing stock OMP` 로그 줄의 OMP 태그를 함께 남긴다.
+원본 oracle 재생은 macOS에서 실행한다.
 릴리즈 게시는 양쪽의 테스트와 macOS Intel을 포함한 네 플랫폼의 패키지 설치 검증이 모두 통과해야 진행된다.
-각 러너는 `bun run test:baseline`으로 SDK와 같은 공식 CLI를 임시 디렉터리에 받아
+각 러너는 `bash scripts/test-omp.sh <release-tag>`로 선택된 공식 CLI를 임시 디렉터리에 받아
 SHA-256과 `omp --version`을 확인한다.
 `bun install --frozen-lockfile`이 준비한 네이티브 실행 파일을 재사용하며, 공통 테스트 러너를 실행할 때만
-그 CLI를 `PATH` 앞에 넣는다. 같은 명령을 로컬에서
-실행해도 PATH의 기존 OMP를 교체하지 않는다. 다운로드에는 인터넷·curl·shasum이 필요하다.
-OMP 18은 CI에서 실행하지 않는다. 필요할 때만 `bash scripts/test-omp.sh v18.22.2` 또는 이전
-비동기 작업 API를 쓰는 `v18.20.3`을 지정해 같은 검사를 수동으로 실행한다.
+그 CLI를 `PATH` 앞에 넣는다. 다운로드에는 인터넷·curl·shasum이 필요하다.
+로컬에서 `bun run test:baseline`을 실행하면 기존 OMP를 교체하지 않고 SDK와 같은 버전으로 검증할 수 있다.
+이전 버전을 검사하려면 `bash scripts/test-omp.sh v18.22.2` 또는 이전 비동기 작업 API를 쓰는
+`v18.20.3`을 지정한다.
 
 CI는 Rust 의존성만 캐시하며 프로젝트 바이너리나 테스트 결과는 재사용하지 않는다. 성공한
 `main` 푸시만 캐시를 저장한다. 소스 테스트와 패키지 빌드의 캐시는 분리하고, 태그의 패키지는
 캐시를 복원하지 않고 빌드한다. 캐시가 있어도 프로젝트 컴파일·테스트·링크·설치 검증은 그대로 수행한다.
 
 **OMP upstream compatibility**는 매주 월요일 04:17 UTC 또는 Actions에서 수동으로 실행한다.
-upstream의 최신 정식 릴리스 태그를 한 번 조회한 뒤 Ubuntu·macOS ARM64에서 그 태그로 같은 검사를 수행한다.
-실패한 태그는 로컬에서 `bash scripts/test-omp.sh vX.Y.Z`로 재현한다. 필요한 기능이 없거나 회귀가
-있으면 이 워크플로는 실패하고 PR·릴리스의 기준판 검사는 영향을 받지 않는다. 호환성 확인만으로
+기본 CI와 같은 태그 조회 작업을 사용하며, 그 작업에서 선택한 최신 OMP를 Ubuntu·macOS ARM64에서 검사한다.
+어느 워크플로든 필요한 기능이 없거나 회귀가 있으면 다른 버전으로 대체하지 않고 실패한다.
+실패한 태그는 로컬에서 `bash scripts/test-omp.sh vX.Y.Z`로 재현한다. 호환성 확인만으로
 제품의 지원 범위나 SDK lockfile이 바뀌지는 않는다. 이 검사는 실제 계정·유료
 제공자·herdr·실제 로그인/재부팅을 검증하지 않으며 과거의 동일 프로세스 TUI attach 지원도
 뜻하지 않는다. 최신 upstream 검사의 실제 결과는 해당 Actions 실행에서 확인한다.
 [이전 릴리즈의 stock 18.20.2와 패치된 18.20.0 검증 기록](releases/0.1.0.md#verification-records)은
-현재 SDK 기준판이나 이후 변경의 증거로 재사용하지 않는다.
+이후 OMP 버전이나 변경의 증거로 재사용하지 않는다.
 
 ### 대상별 native·omp-superkit 회귀
 
@@ -2055,9 +2058,9 @@ CI·기준판 테스트·릴리즈 스크립트는 소스 checkout 전용이며 
 `bun pm pack --ignore-scripts`로 준비된 npm 패키지를 만든다. 네이티브 파일·고지와 실행
 권한을 확인하며 `dist/omp-superagent-<version>.tar.gz`, `.tgz`와 각각의 `.sha256`을
 만든다. 인자 없는 명령은 게시하지 않는다.
-승인받은 새 버전 태그를 원격에 푸시하면 CI가 Linux/macOS 기준판 테스트와 네 플랫폼의
-npm 패키지 설치 검증을 모두 통과한 뒤 `bun run release --publish`로 **검증한 배포 파일을
-다시 빌드하지 않고** GitHub Release에 게시한다. 이어 별도 npm job이 그 릴리즈의 동일한
+승인받은 새 버전 태그를 원격에 푸시하면 CI가 선택한 최신 OMP로 Linux/macOS 소스 테스트를 실행한다.
+이 테스트와 네 플랫폼의 npm 패키지 설치 검증이 모두 통과하면 `bun run release --publish`로
+**검증한 배포 파일을 다시 빌드하지 않고** GitHub Release에 게시한다. 이어 별도 npm job이 그 릴리즈의 동일한
 `.tgz`를 내려받아 SHA-256을 확인하고 GitHub Actions OIDC로 npm에 게시한다.
 버전과 태그·commit이 일치해야 하며 일반 태그 푸시는 기존 릴리즈를 덮어쓰지 않는다.
 기존 릴리즈의 교체를 명시적으로 승인받은 경우에만, 이미 검증하고 병합한 커밋으로

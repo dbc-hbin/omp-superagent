@@ -1,0 +1,24 @@
+name: Resolve latest OMP release
+
+on:
+  workflow_call:
+    outputs:
+      tag:
+        value: ${{ jobs.upstream.outputs.tag }}
+
+permissions:
+  contents: read
+
+jobs:
+  upstream:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Resolve the latest published OMP once for all runners
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"

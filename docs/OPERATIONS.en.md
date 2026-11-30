@@ -256,9 +256,8 @@ exceptions, judge limits, model adoption, and the private overlay contract.
 The current source uses Git, **Bun >= 1.4.4** (`packageManager: bun@1.4.4`), and a local
 Unix socket. You can install the package without OMP. Running the Host requires a separately
 installed stock OMP. Rather than gating by version number, the Host checks interfaces for
-`rpc-ui`, session resumption, extensions, model selection, and process observation. OMP 18
-is subject to manual compatibility checks; the automated CI SDK baseline is
-[OMP 19.1.1](https://github.com/can1357/oh-my-pi/commit/31ffee513f27a01bba7d4dfbe12bae239cdc646a).
+`rpc-ui`, session resumption, extensions, model selection, and process observation. CI tests
+the latest official OMP release. Older versions, such as OMP 18, can be checked by tag.
 `doctor` reports the executable path selected by `command`, its version, and the service
 backend. It does not guarantee login or runtime compatibility. The Host performs actual RPC
 initialization and ownership checks.
@@ -270,8 +269,8 @@ never confirmed in the old session.
 
 The default `command: ["omp"]` looks up OMP on PATH. To use a different installation, put
 its OMP path in the first entry of `command`. A relative path is resolved against the
-configuration file's directory, and all lanes use the same path. This repository does not
-download OMP or build it from source.
+configuration file's directory, and all lanes use the same path. Installing or running
+Superagent does not download OMP or build it from source.
 
 ### Update an Existing Installation
 
@@ -2428,16 +2427,19 @@ remain isolated. Setting `OMP_TEST_NATIVES_DIR` to a trusted absolute path uses 
 instead of the temporary cache; it is not deleted after the run.
 
 GitHub Actions runs for PRs, `main`, manual dispatches, and `v*` release tags on Ubuntu 24.04
-and macOS 15 ARM64. Both runners test only the SDK baseline; replay of the original oracle
-runs on macOS. Publishing a release requires tests to pass on both runners and package
-installation to pass on all four platforms, including macOS Intel. Each runner uses
-`bun run test:baseline` to download the official CLI matching the SDK to a temporary directory
-and verify its SHA-256 and `omp --version`. It reuses the native executables prepared by
+and macOS 15 ARM64. One lookup selects the latest official OMP tag for both runners. A
+full rerun repeats the lookup, so the tag can change under the same Actions run ID. When
+recording verification results, include the run ID, attempt number, and OMP tag from the
+`Testing stock OMP` log line. Replay of the original oracle runs on macOS. Publishing a
+release requires tests to pass on both runners and package installation to pass on all
+four platforms, including macOS Intel. Each runner uses `bash scripts/test-omp.sh <release-tag>`
+to download the selected official CLI to a temporary directory and verify its SHA-256 and
+`omp --version`. It reuses the native executables prepared by
 `bun install --frozen-lockfile` and puts that CLI at the front of `PATH` only while running the
-shared test runner. The same command run locally does not replace the existing OMP on `PATH`.
-The download requires internet access, curl, and shasum. CI does not run OMP 18. When needed,
-run the same checks manually with `bash scripts/test-omp.sh v18.22.2`, or specify `v18.20.3`
-to test the older asynchronous task API.
+shared test runner. The download requires internet access, curl, and shasum.
+Locally, `bun run test:baseline` verifies the SDK-matched CLI without replacing the installed OMP.
+To check an older release, run `bash scripts/test-omp.sh v18.22.2`, or specify `v18.20.3` to
+test the older asynchronous task API.
 
 CI caches Rust dependencies, not the project's binaries or test results. Only a
 successful `main` push saves the cache. Source tests and package builds use separate
@@ -2445,16 +2447,16 @@ targets; a tagged package build does not restore the dependency cache. All compi
 tests, linkage checks and package install checks still run on a cache hit.
 
 **OMP upstream compatibility** runs every Monday at 04:17 UTC or on manual dispatch in
-Actions. It looks up the latest official upstream release tag once, then runs the same
-checks against that tag on Ubuntu and macOS ARM64. Reproduce a failing tag locally with
-`bash scripts/test-omp.sh vX.Y.Z`. Missing required capabilities or regressions fail this
-workflow without affecting the baseline checks for PRs and releases. A compatibility check
+Actions. It shares the release lookup job with the main CI workflow and tests the latest
+OMP selected by that job on Ubuntu and macOS ARM64. Missing required capabilities
+or regressions fail either workflow without falling back to another version. Reproduce a
+failing tag locally with `bash scripts/test-omp.sh vX.Y.Z`. A compatibility check
 alone does not change product support or the SDK lockfile. This check does not verify live
 accounts, paid providers, herdr, or real login/reboot, and does not establish support for the
 historical same-process TUI attach behavior. See the corresponding Actions run for the
 actual result of the latest upstream check. Do not reuse the
 [previous release's verification records for stock 18.20.2 and patched 18.20.0](releases/0.1.0.md#verification-records)
-as evidence for the current SDK baseline or later changes.
+as evidence for later OMP versions or changes.
 
 ### Targeted native and omp-superkit regression tests
 
@@ -2523,9 +2525,10 @@ and `dist/omp-superagent-<version>.tgz`, plus a `.sha256` for each. The command 
 does not publish anything.
 
 After an approved new version tag is pushed to the remote, CI must pass the Linux and macOS
-baseline tests and npm package installation checks on all four platforms. It then runs
-`bun run release --publish` to publish **the verified artifacts without rebuilding them**
-to GitHub Releases. A separate npm job downloads the same `.tgz` from that release, verifies
+source tests with the selected latest OMP release and the npm package installation checks
+on all four platforms. CI then runs `bun run release --publish` to publish
+**the verified artifacts without rebuilding them** to GitHub Releases. A separate npm job
+downloads the same `.tgz` from that release, verifies
 its SHA-256, and publishes it to npm using GitHub Actions OIDC. The version, tag, and commit
 must agree, and an ordinary tag push does not overwrite an existing release. Only with
 explicit approval to replace an existing release, move its tag to a commit that has already

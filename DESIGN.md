@@ -245,20 +245,22 @@ surface. Do not patch or build OMP, use the in-tree SDK as the CLI, or use a
 runtime wrapper in place of the native CLI.
 
 [CI](https://github.com/dbc-hbin/omp-superagent/actions/workflows/ci.yml)
-uses the SDK-matched official CLI for the baseline tests on Linux x64 and macOS
-ARM64. Separate jobs build and verify installation of the npm payload on Linux
-and macOS on both architectures; see the [packaging procedure](docs/OPERATIONS.en.md#source-and-npm-releases).
-OMP 18 can still be tested locally with `bash scripts/test-omp.sh <release-tag>`.
-`bun run test:ci` uses the installed
-CLI; `bun run test:baseline` downloads and verifies the SDK-matched official binary.
-The [weekly/manual compatibility workflow](https://github.com/dbc-hbin/omp-superagent/actions/workflows/omp-compatibility.yml)
-checks the latest upstream release without falling back or changing SDK pins.
+and the [weekly/manual compatibility workflow](https://github.com/dbc-hbin/omp-superagent/actions/workflows/omp-compatibility.yml)
+share a lookup job that selects one latest official OMP tag for the Linux x64 and
+macOS ARM64 runners. A full rerun repeats the lookup and can select a different
+tag under the same Actions run ID. Neither workflow falls back or changes SDK pins.
+Separate jobs build and verify installation of the npm payload on Linux and macOS
+on both architectures; see the [packaging procedure](docs/OPERATIONS.en.md#source-and-npm-releases).
+Locally, `bun run test:ci` uses the installed CLI, `bun run test:baseline` downloads
+and verifies the SDK-matched official binary, and `bash scripts/test-omp.sh <release-tag>`
+reproduces checks for a particular release, including older releases such as OMP 18.
 These local fixtures cover native RPC/Host, Gateway and setup surfaces; they do not
 prove live messenger accounts, provider requests or costs, or login/reboot behavior.
-Treat CI configuration as a test matrix, not a test result. Use the Actions
-run for the exact commit or tag for results. Past evidence, such as the
+Treat CI configuration as a test matrix, not a test result. For the exact commit
+or project tag, record the Actions run ID and attempt number and the OMP tag
+printed on the `Testing stock OMP` log line. Past evidence, such as the
 [v0.1.3 tag run](https://github.com/dbc-hbin/omp-superagent/actions/runs/44695941397),
-applies only to that release's configured checks, not to the current SDK baseline.
+applies only to that release's configured checks, not to later OMP versions.
 
 Same-process native TUI/herdr attachment to managed RPC Hosts is **unsupported**.
 Native session discovery and ordinary resume are not attachment or a grant of

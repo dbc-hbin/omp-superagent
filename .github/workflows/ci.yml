@@ -23,8 +23,12 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
+  upstream:
+    uses: ./.github/workflows/resolve-omp-release.yml
+
   test:
     name: Test (${{ matrix.os }})
+    needs: upstream
     strategy:
       fail-fast: false
       matrix:
@@ -50,10 +54,11 @@ jobs:
           env-vars: ImageOS ImageVersion
           cache-bin: "false"
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Test Rust and Bun with the SDK-matched OMP release
+      - name: Test Rust and Bun with the latest OMP release
         env:
+          OMP_TAG: ${{ needs.upstream.outputs.tag }}
           OMP_SUPERAGENT_WORKER_SSH_TEST: "1"
-        run: bun run test:baseline
+        run: bash scripts/test-omp.sh "$OMP_TAG"
       - name: Replay the original Host owner and Gateway oracles
         if: matrix.os == 'macos-15'
         shell: bash
