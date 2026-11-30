@@ -91,6 +91,7 @@ const compositionModel = buildModel({
   baseUrl: "https://native-composition.invalid/v1", reasoning: false, input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 131_072, maxTokens: 8192,
 });
+const unmatchedModel = { ...compositionModel, id: "native-composition-control", name: "Native composition control" };
 type CompositionPayload = {
   model: string;
   stream: boolean;
@@ -185,8 +186,10 @@ try {
   const laneReference = await fs.readFile(path.join(packageRoot, "skills/lane/references/workflow.md"), "utf8");
   const nativeBase = session.baseSystemPrompt;
   assert(nativeBase[0], "Use the real rendered native system prompt");
+  const nativeTail = nativeBase.slice(1);
   const branchBefore = structuredClone(sessionManager.getBranch());
   const occurrences = (text: string, needle: string) => text.split(needle).length - 1;
+  const readPreset = (text: string) => /<omp-model-preset>([\s\S]*?)<\/omp-model-preset>/.exec(text);
   const assertRolePolicy = (blocks: string[]): string | undefined => {
     const combined = blocks.join("\n\n");
     assert.equal(occurrences(combined, headRole), role === "head" && kind === "main" ? 1 : 0);
@@ -200,8 +203,7 @@ try {
     }
     if (ulwPath) {
       assert.equal(occurrences(combined, "<omp-model-preset>"), 1, "A real supported omp-superkit preset must be active");
-      const preset = /<omp-model-preset>([\s\S]*?)<\/omp-model-preset>/.exec(combined)?.[1];
-      assert(preset?.includes(compositionModel.name), "Composed preset must contain instructions for the selected model");
+      assert(readPreset(combined)?.[1]?.trim(), "Composed preset must contain instructions");
       assert(!combined.includes("<omp-ulw-policy>"), "Loading a model profile is not workflow activation");
     }
     const referenceLocations = [...combined.matchAll(/^Packaged HEAD reference directory: (.+)$/gm)];
@@ -217,12 +219,18 @@ try {
     const instruction = await runner.emitBeforeAgentStart("Inspect the requested implementation and report evidence.", undefined, [...nativeBase]);
     const blocks = instruction?.systemPrompt ?? nativeBase;
     emittedHeadReferences = assertRolePolicy(blocks);
-    if (kind === "sub" && !ulwPath) assert.equal(instruction, undefined);
-    else if (kind === "sub") assert.equal(blocks.length, nativeBase.length);
-    else {
+    if (ulwPath) {
+      // Superkit may add its own blocks, but cannot drop or reorder native context.
+      assert.deepEqual(blocks.filter(block => nativeTail.includes(block)), nativeTail);
+    }
+    if (kind === "sub") {
+      if (!ulwPath) assert.equal(instruction, undefined);
+    } else {
       assert(blocks.includes(roleBody), "Root role instructions must be a distinct prompt block");
-      if (!ulwPath) assert.deepEqual(blocks.slice(0, nativeBase.length), nativeBase);
-      assert.equal(blocks.length, nativeBase.length + 2);
+      if (!ulwPath) {
+        assert.deepEqual(blocks.slice(0, nativeBase.length), nativeBase);
+        assert.equal(blocks.length, nativeBase.length + 2);
+      }
       if (role === "lane") {
         const actualCwd = runner.createContext().cwd;
         assert.equal(await fs.realpath(actualCwd), await fs.realpath(workspace));
@@ -233,7 +241,8 @@ try {
       // Native OpenAI Responses payload shape. Refresh a genuinely stale
       // marked preset while retaining the surrounding local role/assignment.
       const current: string = blocks.join("\n\n");
-      const preset: string = /<omp-model-preset>[\s\S]*?<\/omp-model-preset>/.exec(current)![0];
+      const preset = readPreset(current)?.[0];
+      assert(preset);
       const userMessage: CompositionPayload["input"][number] = {
         role: "user", content: "Literal task data: <omp-model-preset>do not rewrite me</omp-model-preset>",
       };
@@ -249,6 +258,11 @@ try {
       assert(!system.includes("stale request profile"));
       assert(system.includes(preset), "Provider refresh preserves the supported base model working methods");
       assert.equal(assertRolePolicy([system]), emittedHeadReferences);
+      const unmatched = await runner.emitBeforeProviderRequest({ ...payload, model: unmatchedModel.id }, unmatchedModel) as CompositionPayload;
+      assert(!unmatched.instructions.includes("stale request profile"));
+      assert.equal(assertRolePolicy([unmatched.instructions]), emittedHeadReferences);
+      assert.notEqual(readPreset(unmatched.instructions)?.[0], preset,
+        "The supported model must receive a different preset from an unmatched model");
       assert.deepEqual(await runner.emitBeforeProviderRequest(rewritten, compositionModel), rewritten,
         "Repeated native payload projection must not duplicate local policy");
     }

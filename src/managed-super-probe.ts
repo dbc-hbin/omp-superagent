@@ -10,7 +10,7 @@ import { buildAvailableSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-com
 import { buildSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { WORKFLOW_NAMES } from "./contracts";
 import { readManagedUlwPackage } from "./omp/managed-super";
-import { canonicalSuperkitSkills, hasCanonicalSuperkitSkills, legacySuperkitSkills, superkitWorkflows as workflows } from "./omp/superkit-skills";
+import { canonicalSuperkitSkills, hasCanonicalSuperkitSkills, legacySuperkitSkills, matchesSuperkitPointer, superkitWorkflows as workflows } from "./omp/superkit-skills";
 import { advertisedWorkflow } from "./lane/workflow";
 
 const packageArg = process.argv[2];
@@ -70,6 +70,7 @@ try {
     throw error;
   };
   let currentSystemPrompt = nativeBase;
+  let currentModel: typeof model | undefined = model;
   // This is a prompt-only host, not a fake agent: only in-memory journal writes
   // and read-only context exist. Unsupported effects fail the activation gate.
   runner.initialize({
@@ -82,7 +83,7 @@ try {
     getServiceTiers: () => ({}), setServiceTier: refuseEffect,
     getSessionName: () => sessionManager.getSessionName(), setSessionName: refuseEffect,
   }, {
-    getModel: () => model, isIdle: () => true, hasPendingMessages: () => false,
+    getModel: () => currentModel, isIdle: () => true, hasPendingMessages: () => false,
     abort: refuseEffect, shutdown: refuseEffect, compact: refuseEffect,
     getContextUsage: () => undefined, getSystemPrompt: () => currentSystemPrompt,
     runEphemeralTurn: refuseEffect, startLive: refuseEffect,
@@ -94,14 +95,22 @@ try {
     const nativeRole = /(?:^|\n[§⁂] Role\n)([\s\S]*?)\n[§⁂] Runtime\n/.exec(nativeBase[0])?.[1];
     assert(nativeRole && nativeRole.trim(), "Native prompt has no recognizable role to replace");
     const initialBranch = structuredClone(sessionManager.getBranch());
+    const ordinary = "Inspect the requested implementation and report evidence.";
+    const readPreset = (text: string) => /<omp-model-preset>([\s\S]*?)<\/omp-model-preset>/.exec(text)?.[1]?.trim();
+    // Compare the same hook and native prompt without a model. The candidate
+    // must select different instructions for Grok, not just wrap the default.
+    currentModel = undefined;
+    const withoutModel = await runner.emitBeforeAgentStart(ordinary, undefined, [...nativeBase]);
+    const defaultPreset = readPreset((withoutModel?.systemPrompt ?? nativeBase).join("\n\n"));
+    currentModel = model;
     const occurrences = (text: string, needle: string) => text.split(needle).length - 1;
     const check = (blocks: string[], workflow: boolean) => {
       const text = blocks.join("\n\n");
       assert.equal(occurrences(text, "<omp-model-preset>"), 1, "Expected exactly one applied model preset");
       assert.equal(occurrences(text, "</omp-model-preset>"), 1, "Expected one complete model preset");
-      const preset = /<omp-model-preset>([\s\S]*?)<\/omp-model-preset>/.exec(text)?.[1];
-      assert(preset && preset.trim().length > 200, "Model preset must contain working instructions, not an empty marker");
-      assert.match(preset, /Grok 4\.5/, "Supported model-specific instructions must actually be selected");
+      const preset = readPreset(text);
+      assert(preset && preset.length > 200, "Model preset must contain working instructions, not an empty marker");
+      assert(preset !== defaultPreset, "Supported model-specific instructions must differ from the no-model prompt");
       assert(!text.includes(nativeRole), "Model preset did not replace the native role");
       assert.equal(occurrences(text, "<omp-ulw-policy>"), workflow ? 1 : 0,
         workflow ? "Expected exactly one explicitly activated SUPER policy" : "Ordinary or quoted text must not activate SUPER policy");
@@ -128,18 +137,13 @@ try {
         const [command, legacyId] = selected;
         const skill = canonicalLayout ? command : legacyId;
         const path = skillPath(skill);
-        const content = pointers[0]?.content;
-        // In the canonical layout the path already contains the command name.
-        // Check the invocation separately without prescribing pointer formatting.
-        assert(typeof content === "string" && content.startsWith(`<omp-${legacyId}-pointer>`) && content.endsWith(`</omp-${legacyId}-pointer>`)
-          && content.includes(path) && content.split(path).some(part => part.includes(command)),
+        assert(matchesSuperkitPointer(pointers[0]?.content, selected, path),
           `SUPER directive must name /${command} and point to its installed ${skill} skill`);
       }
       return blocks;
     };
     // Fresh turns and recomposition must both retain exactly one preset. No
     // input event, command handler, session.prompt(), provider, or goal executes.
-    const ordinary = "Inspect the requested implementation and report evidence.";
     for (let turn = 0; turn < 2; turn++) {
       await compose(ordinary, await compose(ordinary, nativeBase, false), false);
     }
@@ -184,14 +188,16 @@ try {
         if (name !== "jevify") assert(advertisedWorkflow({ commands }, name),
           `Managed Superkit extension command /${name} is not advertised with its canonical descriptor`);
       }
-      for (const name of ["ulw", ...workflows.map(([, skill]) => skill)]) {
-        assert(commands.some(command => command.name === name && command.source === "extension"),
-          `Managed Superkit legacy extension alias /${name} was not registered`);
+      if (!canonicalLayout) {
+        for (const name of ["ulw", ...workflows.map(([, skill]) => skill)]) {
+          assert(commands.some(command => command.name === name && command.source === "extension"),
+            `Managed Superkit legacy extension alias /${name} was not registered`);
+        }
       }
       assert(resources.getEnabledToolNames().includes("read"), "Native read must remain available");
       assert(resources.getEnabledToolNames().includes("task"), "Native task must remain available");
       const skills = resources.skills.filter(skill => skill.filePath.startsWith(packagePath + sep));
-      for (const id of canonicalLayout ? [...canonicalSuperkitSkills, ...legacySuperkitSkills] : legacySuperkitSkills) {
+      for (const id of canonicalLayout ? canonicalSuperkitSkills : legacySuperkitSkills) {
         assert.equal(skills.find(skill => skill.name === id)?.filePath, skillPath(id),
           `Native Superkit skill discovery must retain skill://${id} and its installed path`);
       }

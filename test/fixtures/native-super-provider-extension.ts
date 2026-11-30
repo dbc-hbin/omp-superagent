@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { WORKFLOW_NAMES } from "../../src/contracts";
-import { hasCanonicalSuperkitSkills } from "../../src/omp/superkit-skills";
+import { hasCanonicalSuperkitSkills, superkitWorkflows } from "../../src/omp/superkit-skills";
 import { advertisedWorkflow } from "../../src/lane/workflow";
 import { nativeRequestEnvelope } from "./native-request-envelope";
 import { nativeToolExchanges, nativeToolTurn } from "./native-tool-transport";
@@ -15,7 +15,8 @@ export default function nativeUlwProvider(pi: ExtensionAPI): void {
   const entrypoint = process.env.OMP_TEST_ULW_EXTENSION;
   assert(root && entrypoint, "Native SUPER provider requires an explicitly opted-in private fixture");
   const packagePath = dirname(entrypoint);
-  const skillId = hasCanonicalSuperkitSkills(packagePath) ? "super" : "ultrawork";
+  const canonicalLayout = hasCanonicalSuperkitSkills(packagePath);
+  const skillId = canonicalLayout ? "super" : "ultrawork";
   const skill = readFileSync(join(packagePath, "skills", skillId, "SKILL.md"), "utf8");
   const directive = /<ultrawork-mode>([\s\S]*?)<\/ultrawork-mode>/.exec(skill)?.[1];
   assert(directive?.trim(), `Live proof requires Superkit's installed ${skillId} directive`);
@@ -76,7 +77,9 @@ export default function nativeUlwProvider(pi: ExtensionAPI): void {
         if (name !== "jevify") assert(advertisedWorkflow({ commands }, name),
           `Actual ${role} Host must advertise canonical /${name} from the bound extension`);
       }
-      for (const name of ["ulw", "ulw-plan", "ulw-execute", "ulw-loop", "mass-ulw", "ulw-research", "stop-continuation", "resume-continuation"]) {
+      const controls = ["stop-continuation", "resume-continuation"];
+      const names = canonicalLayout ? controls : [...controls, "ulw", ...superkitWorkflows.map(([, id]) => id)];
+      for (const name of names) {
         assert(commands.some(command => command.name === name && command.source === "extension"),
           `Actual ${role} Host must discover /${name} from the bound extension, not just templates`);
       }

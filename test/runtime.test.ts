@@ -9708,7 +9708,7 @@ describe("trusted workflow activation", () => {
     expect(main.commands.some(command => command.type === "goal")).toBe(false);
   });
 
-  test("preserves real user leading invocation, original route/request, and deduplicates redelivery", async () => {
+  test("maps a genuine ULW alias to the canonical Host command without changing the original route or request", async () => {
     const { runtime, store, main } = fixture();
     await runtime.start();
     const dm = route(null, { guildId: null });
@@ -9717,7 +9717,7 @@ describe("trusted workflow activation", () => {
     await admit(runtime, original);
     const stored = store.input(original.id)!;
     const prompt = String(main.prompts[0]!.command.message);
-    expect(prompt.startsWith("ulw-plan ultrathink inspect this repository\n")).toBe(true);
+    expect(prompt).toStartWith("super-plan ultrathink\n\nulw-plan inspect this repository\n");
     expect(prompt).toContain(`\nRequest ID: ${original.id}\n`);
     expect(prompt).toContain(`Original source ID: ${original.id}`);
     expect(prompt).toContain(`Original authorized conversation: ${routeKey(stored.route)}`);

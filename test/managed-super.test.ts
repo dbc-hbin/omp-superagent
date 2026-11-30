@@ -47,9 +47,6 @@ async function moveWorkflowSkills(remote: string): Promise<void> {
     await rename(oldDirectory, newDirectory);
     const target = join(newDirectory, "SKILL.md");
     await writeFile(target, (await readFile(target, "utf8")).replace(`name: ${oldId}\n`, `name: ${newId}\n`));
-    await mkdir(oldDirectory);
-    await writeFile(join(oldDirectory, "SKILL.md"),
-      `---\nname: ${oldId}\ndescription: Legacy skill alias.\n---\nRead [${newId}](../${newId}/SKILL.md).\n`);
   }
 }
 async function fixture(packageName = "omp-ulw") {
@@ -498,6 +495,7 @@ test("upgrade to canonical SUPER skills activates atomically and retains immutab
 for (const [defect, rejection] of [
   ["no-effect", "exactly one applied model preset"],
   ["empty-preset", "working instructions"],
+  ["model-insensitive-preset", "Supported model-specific instructions must differ from the no-model prompt"],
   ["missing-workflow", "exactly one explicitly activated SUPER policy"],
   ["duplicate-preset", "exactly one applied model preset"],
   ["duplicate-workflow", "exactly one explicitly activated SUPER policy"],

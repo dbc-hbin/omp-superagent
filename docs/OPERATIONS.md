@@ -1980,7 +1980,6 @@ PR, `main`, 수동 실행과 `v*` 릴리즈 태그의 GitHub Actions는 Ubuntu 2
 실행한다. 한 번 조회한 최신 OMP 정식 릴리스 태그를 두 러너에서 함께 검사한다.
 전체 재실행 시에는 다시 조회하므로 같은 Actions 실행 ID라도 태그가 달라질 수 있다.
 검증 결과를 기록할 때는 실행 ID와 시도 번호, `Testing stock OMP` 로그 줄의 OMP 태그를 함께 남긴다.
-원본 oracle 재생은 macOS에서 실행한다.
 릴리즈 게시는 양쪽의 테스트와 macOS Intel을 포함한 네 플랫폼의 패키지 설치 검증이 모두 통과해야 진행된다.
 각 러너는 `bash scripts/test-omp.sh <release-tag>`로 선택된 공식 CLI를 임시 디렉터리에 받아
 SHA-256과 `omp --version`을 확인한다.
@@ -1993,10 +1992,12 @@ SHA-256과 `omp --version`을 확인한다.
 CI는 Rust 의존성만 캐시하며 프로젝트 바이너리나 테스트 결과는 재사용하지 않는다. 성공한
 `main` 푸시만 캐시를 저장한다. 소스 테스트와 패키지 빌드의 캐시는 분리하고, 태그의 패키지는
 캐시를 복원하지 않고 빌드한다. 캐시가 있어도 프로젝트 컴파일·테스트·링크·설치 검증은 그대로 수행한다.
+Bun 테스트에서 Host owner와 Gateway의 동작을 기록된 원본과 비교한다.
 
-**OMP upstream compatibility**는 매주 월요일 04:17 UTC 또는 Actions에서 수동으로 실행한다.
-기본 CI와 같은 태그 조회 작업을 사용하며, 그 작업에서 선택한 최신 OMP를 Ubuntu·macOS ARM64에서 검사한다.
-어느 워크플로든 필요한 기능이 없거나 회귀가 있으면 다른 버전으로 대체하지 않고 실패한다.
+**OMP upstream compatibility**는 매주 월요일 04:17 UTC에 **CI**에서 실행한다.
+패키징·게시 없이 같은 소스 테스트만 수동 실행하려면 **CI**에서 `source_only=true`를 선택한다.
+두 경로 모두 전체 CI와 같은 태그 조회 및 Ubuntu·macOS ARM64 테스트를 사용한다.
+필요한 기능이 없거나 회귀가 있으면 다른 버전으로 대체하지 않고 실패한다.
 실패한 태그는 로컬에서 `bash scripts/test-omp.sh vX.Y.Z`로 재현한다. 호환성 확인만으로
 제품의 지원 범위나 SDK lockfile이 바뀌지는 않는다. 이 검사는 실제 계정·유료
 제공자·herdr·실제 로그인/재부팅을 검증하지 않으며 과거의 동일 프로세스 TUI attach 지원도
@@ -2059,8 +2060,10 @@ CI·기준판 테스트·릴리즈 스크립트는 소스 checkout 전용이며 
 권한을 확인하며 `dist/omp-superagent-<version>.tar.gz`, `.tgz`와 각각의 `.sha256`을
 만든다. 인자 없는 명령은 게시하지 않는다.
 승인받은 새 버전 태그를 원격에 푸시하면 CI가 선택한 최신 OMP로 Linux/macOS 소스 테스트를 실행한다.
-이 테스트와 네 플랫폼의 npm 패키지 설치 검증이 모두 통과하면 `bun run release --publish`로
-**검증한 배포 파일을 다시 빌드하지 않고** GitHub Release에 게시한다. 이어 별도 npm job이 그 릴리즈의 동일한
+과거 npm 릴리즈를 다시 설치하거나 그 버전에서의 제자리 업그레이드를 재현하지는 않는다.
+이 테스트와 네 플랫폼에서 OMP 없이 현재 npm 패키지를 새로 설치하는 검증이 모두 통과하면
+`bun run release --publish`로 **검증한 배포 파일을 다시 빌드하지 않고** GitHub Release에 게시한다.
+이어 별도 npm job이 그 릴리즈의 동일한
 `.tgz`를 내려받아 SHA-256을 확인하고 GitHub Actions OIDC로 npm에 게시한다.
 버전과 태그·commit이 일치해야 하며 일반 태그 푸시는 기존 릴리즈를 덮어쓰지 않는다.
 기존 릴리즈의 교체를 명시적으로 승인받은 경우에만, 이미 검증하고 병합한 커밋으로

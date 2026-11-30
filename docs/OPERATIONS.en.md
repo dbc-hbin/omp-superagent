@@ -2430,9 +2430,9 @@ GitHub Actions runs for PRs, `main`, manual dispatches, and `v*` release tags on
 and macOS 15 ARM64. One lookup selects the latest official OMP tag for both runners. A
 full rerun repeats the lookup, so the tag can change under the same Actions run ID. When
 recording verification results, include the run ID, attempt number, and OMP tag from the
-`Testing stock OMP` log line. Replay of the original oracle runs on macOS. Publishing a
-release requires tests to pass on both runners and package installation to pass on all
-four platforms, including macOS Intel. Each runner uses `bash scripts/test-omp.sh <release-tag>`
+`Testing stock OMP` log line. Publishing a release requires tests to pass on both runners
+and package installation to pass on all four platforms, including macOS Intel. Each source
+runner uses `bash scripts/test-omp.sh <release-tag>`
 to download the selected official CLI to a temporary directory and verify its SHA-256 and
 `omp --version`. It reuses the native executables prepared by
 `bun install --frozen-lockfile` and puts that CLI at the front of `PATH` only while running the
@@ -2445,13 +2445,15 @@ CI caches Rust dependencies, not the project's binaries or test results. Only a
 successful `main` push saves the cache. Source tests and package builds use separate
 targets; a tagged package build does not restore the dependency cache. All compilation,
 tests, linkage checks and package install checks still run on a cache hit.
+The Bun suite compares the Host owner and Gateway with their recorded original behavior.
 
-**OMP upstream compatibility** runs every Monday at 04:17 UTC or on manual dispatch in
-Actions. It shares the release lookup job with the main CI workflow and tests the latest
-OMP selected by that job on Ubuntu and macOS ARM64. Missing required capabilities
-or regressions fail either workflow without falling back to another version. Reproduce a
-failing tag locally with `bash scripts/test-omp.sh vX.Y.Z`. A compatibility check
-alone does not change product support or the SDK lockfile. This check does not verify live
+**OMP upstream compatibility** runs as part of **CI** every Monday at 04:17 UTC.
+For the same source tests without packaging or publishing, manually run **CI** with
+`source_only=true`. Both paths use the same Ubuntu and macOS ARM64 tests and latest
+OMP lookup as full CI. Missing required capabilities or regressions fail CI without
+falling back to another version. Reproduce a failing tag locally with
+`bash scripts/test-omp.sh vX.Y.Z`. A compatibility check alone does not change product
+support or the SDK lockfile. This check does not verify live
 accounts, paid providers, herdr, or real login/reboot, and does not establish support for the
 historical same-process TUI attach behavior. See the corresponding Actions run for the
 actual result of the latest upstream check. Do not reuse the
@@ -2525,8 +2527,9 @@ and `dist/omp-superagent-<version>.tgz`, plus a `.sha256` for each. The command 
 does not publish anything.
 
 After an approved new version tag is pushed to the remote, CI must pass the Linux and macOS
-source tests with the selected latest OMP release and the npm package installation checks
-on all four platforms. CI then runs `bun run release --publish` to publish
+source tests with the selected latest OMP release and a fresh installation of the current npm
+package without OMP on all four platforms. CI does not install a historical npm predecessor
+or replay an in-place npm upgrade. CI then runs `bun run release --publish` to publish
 **the verified artifacts without rebuilding them** to GitHub Releases. A separate npm job
 downloads the same `.tgz` from that release, verifies
 its SHA-256, and publishes it to npm using GitHub Actions OIDC. The version, tag, and commit

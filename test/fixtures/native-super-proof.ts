@@ -6,7 +6,7 @@ import { parseSessionEntries, type FileEntry } from "@oh-my-pi/pi-coding-agent";
 import { hostPaths, type Config } from "../../src/config/config";
 import type { Inbound, InputRecord, Lane, Messenger, OutputRecord, Route } from "../../src/contracts";
 import { HostConnection } from "../../src/omp/host";
-import { hasCanonicalSuperkitSkills } from "../../src/omp/superkit-skills";
+import { hasCanonicalSuperkitSkills, matchesSuperkitPointer, superkitWorkflows } from "../../src/omp/superkit-skills";
 import type { GatewayService } from "../oracles/bun-gateway/gateway";
 import { waitForFixtureProcessExit } from "./host-fixture-processes";
 import { nativeRequestEnvelope } from "./native-request-envelope";
@@ -40,6 +40,9 @@ export async function runNativeUlwProof(options: {
   const packagePath = path.dirname(entrypoint);
   const skillRoot = path.join(packagePath, "skills");
   const canonicalLayout = hasCanonicalSuperkitSkills(packagePath);
+  const selectedWorkflows = superkitWorkflows.filter(([command]) => command === "super-plan" || command === "super-run");
+  const pointerTarget = ([command, legacyId]: typeof superkitWorkflows[number]) =>
+    path.join(skillRoot, canonicalLayout ? command : legacyId, "SKILL.md");
   const main = hostPaths(config, "main");
   const route: Route = { platform: "discord", accountId: "2", authorityId: "1", guildId: "3", channelId: "4", threadId: null };
   const thread = { ...route, threadId: "50" };
@@ -49,7 +52,7 @@ export async function runNativeUlwProof(options: {
     "Plan this separate local topic using the verified workspace.",
     "super inspect this local proof without creating a native goal.",
     "/super-plan inspect native planning activation in the main conversation.",
-    "super-run inspect native execution activation in the main conversation.",
+    "ulw-execute inspect native execution activation in the main conversation.",
     "Continue the same independent local topic under an explicitly selected execution workflow.",
     "Classify the independent findings in the same topic using the head-selected bulk method.",
     "jevify inspect native bulk classification activation in the main conversation.",
@@ -119,7 +122,7 @@ export async function runNativeUlwProof(options: {
     const original = headRequests.find(request => request.id === item.id)!;
     // Native specialised invocation may insert its default keyword immediately
     // after the alias; the complete original task arguments must remain once.
-    const originalTask = texts[index]!.replace(/^\/?super-(?:plan|run)\s+/, "");
+    const originalTask = texts[index]!.replace(/^(?:\/super-plan|ulw-execute)\s+/, "");
     assert.equal(original.text.split(originalTask).length - 1, 1, "Original user task must occur exactly once in its native envelope");
     assert.equal(input(item.id)?.target, "main");
     assert.equal(input(item.id)?.record.text, item.text, "Durable original text remains immutable across native keyword expansion and replay");
@@ -176,15 +179,13 @@ export async function runNativeUlwProof(options: {
     for (const record of records) {
       const notice = (selected as Record<string, string>)[record.requestId];
       assert.deepEqual(record.notices, notice ? [notice] : [], "Only this dispatch's actual native keyword event proves its mode");
-      const legacyId = notice === "ultrathink-notice" ? "ulw-plan" : notice === "orchestrate-notice" ? "ulw-execute" : undefined;
-      assert.equal(record.directives.length, legacyId ? 1 : 0, "Native jevify and ordinary replies/reports must not inherit an earlier SUPER directive");
-      if (legacyId) {
-        const command = legacyId === "ulw-plan" ? "super-plan" : "super-run";
-        const skill = canonicalLayout ? command : legacyId;
-        const directive = record.directives[0];
-        assert(directive?.startsWith(`<omp-${legacyId}-pointer>`) && directive.includes(command)
-          && directive.includes(path.join(skillRoot, skill, "SKILL.md")),
-          `Actual ${record.role} directive must point from ${command} to its installed ${skill} skill`);
+      const command = notice === "ultrathink-notice" ? "super-plan" : notice === "orchestrate-notice" ? "super-run" : undefined;
+      assert.equal(record.directives.length, command ? 1 : 0, "Native jevify and ordinary replies/reports must not inherit an earlier SUPER directive");
+      if (command) {
+        const workflow = selectedWorkflows.find(([name]) => name === command);
+        assert(workflow);
+        assert(matchesSuperkitPointer(record.directives[0], workflow, pointerTarget(workflow)),
+          `Actual ${record.role} directive must point from ${command} to its installed skill`);
       }
     }
   }
@@ -198,8 +199,9 @@ export async function runNativeUlwProof(options: {
       "Native bulk classification notices must honor the native enabled-eval capability gate");
     const directives = nativeMessages(entries, "omo-ultrawork:directive");
     assert.equal(directives.length, 2);
-    assert(directives.some(message => String(message.content).includes("<omp-ulw-plan-pointer>")));
-    assert(directives.some(message => String(message.content).includes("<omp-ulw-execute-pointer>")));
+    for (const workflow of selectedWorkflows) {
+      assert(directives.some(message => matchesSuperkitPointer(message.content, workflow, pointerTarget(workflow))));
+    }
     assert.equal(entries.filter(entry => entry.type === "custom" && entry.customType === "omo-ultrawork:state" && entry.data === true).length, 1);
     assert(actual.every(record => record.sessionId === (entries === headEntries ? headState.sessionId : lane.sessionId)));
   }
