@@ -153,10 +153,10 @@ export function workflowPrompt(activation: WorkflowActivation, source: WorkflowS
   // negated, suppresses that default and is left for OMP's native prose matcher.
   // Check before adding context, whose metadata must not change this decision.
   const nativeDefault = keyword && !explicitDelimiter && !nativeWords.test(argumentsText) ? ` ${keyword}` : "";
-  // A resident old Host still understands the original ULW user aliases. Keep
-  // their spelling, because e.g. "ulwplan" does not arm the same session policy
-  // as "ulw-plan". Only synthesized selectors use the old registration name.
-  const keepInvocation = selected && (!legacyCommand || selected.legacy);
+  // Keep an admitted spelling that matches the live Host's vocabulary. A
+  // canonical Host no longer needs to recognize ULW aliases; an old Host
+  // still distinguishes spellings such as "ulwplan" and "ulw-plan".
+  const keepInvocation = selected && (legacyCommand ? selected.legacy : !selected.legacy);
   // A worker takes ordinary prose, not native slash-command dispatch.
   const prefix = worker ? invocationText.replace(/^(\s*)\//, "$1") : invocationText;
   const request = keepInvocation

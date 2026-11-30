@@ -679,8 +679,9 @@ the native notice, subject to native settings and Eval availability, with no
 extension-command preflight. Installation, profile load, skill application,
 actual native activation, goal creation, and work completion are separate facts.
 
-On upgrade, old ULW invocations remain valid in original user text and are
-preserved there. New structured choices use only the canonical values above
+On upgrade, old ULW invocations remain valid in original user text. The bridge
+preserves that text and supplies a canonical selector to a Host that advertises
+the canonical command. New structured choices use only the canonical values above
 (or `jevify`), not legacy aliases or a `skill://` ID. Existing durable workflow
 records, skill IDs, flags and native journal types are not renamed. A resident
 pre-upgrade Host can still receive the mapped old command if it advertises
@@ -698,10 +699,14 @@ detection recognize both `omp-superkit` and the legacy `omp-ulw` package ID.
 Stage the observed revision and its dependencies in a project-owned immutable
 package. Ignore arbitrary dependency lifecycle scripts; run defined
 materialization and an [offline native prompt-composition probe](../../src/managed-super-probe.ts)
-for ordinary and explicitly activated operation. For the canonical layout the probe
-checks that the hook uses the canonical directive and pointer paths and that native
-discovery resolves both canonical skills and legacy aliases. An older revision
-uses the full legacy skills instead. Serialize preparation via
+for ordinary and explicitly activated operation. With identical inputs, the probe
+requires the supported model's instructions to differ from the no-model result,
+without depending on preset wording. For the canonical layout the probe checks
+that native discovery resolves the canonical commands and skills, and that
+workflow pointers identify the invoked command and its installed skill. At
+[upstream `7078efa`](https://github.com/dbc-hbin/omp-superkit/commit/7078efa148)
+Superkit removed the legacy aliases and switched pointer tags to canonical
+names. Older layouts still use the full legacy skills. Serialize preparation via
 the update lock and atomically publish `active.json` only after validation.
 Once installed, activate only fast-forward revisions from the same source;
 retain the last valid active revision and report failures. Do not delete older

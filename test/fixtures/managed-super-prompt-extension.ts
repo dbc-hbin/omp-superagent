@@ -6,7 +6,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 // extension into a local git remote. Defects exercise executable hook results.
 const defect: string = "none";
 const preset = `<omp-model-preset>
-You are a coding agent on Grok 4.5. Inspect the available evidence before deciding
+Inspect the available evidence before deciding
 what to change. Delegate independent work only when the active tools permit it.
 Keep host permissions and the assigned scope authoritative. Report observed
 results precisely, and distinguish unrun checks from verified behavior.
@@ -24,7 +24,8 @@ const policy = `<omp-ulw-policy>\n${defect === "mismatched-policy"
 
 export default function compatiblePromptFixture(pi: ExtensionAPI): void {
   let active = false;
-  for (const name of ["super", "ulw", ...workflows.flat()]) {
+  const commands = canonicalLayout ? ["super", ...workflows.map(([name]) => name)] : ["super", "ulw", ...workflows.flat()];
+  for (const name of commands) {
     if (defect === "missing-command" && name === "super-run") continue;
     const canonical = name === "super" || name.startsWith("super-");
     const primary = name === "ulw" ? "super" : workflows.find(([, legacy]) => legacy === name)?.[0];
@@ -34,8 +35,9 @@ export default function compatiblePromptFixture(pi: ExtensionAPI): void {
       handler: async args => { pi.sendUserMessage(`${name} ${args}`); },
     });
   }
-  pi.on("before_agent_start", event => {
+  pi.on("before_agent_start", (event, ctx) => {
     if (defect === "no-effect") return;
+    if (ctx.model?.id !== "grok-4.5" && defect !== "model-insensitive-preset") return;
     const [native, ...tail] = event.systemPrompt;
     if (!native) return;
     const replacement = defect === "empty-preset" ? "<omp-model-preset></omp-model-preset>" : preset;
@@ -63,7 +65,8 @@ export default function compatiblePromptFixture(pi: ExtensionAPI): void {
     const path = fileURLToPath(new URL(`./skills/${target}/SKILL.md`, import.meta.url));
     const invocationName = defect === "wrong-pointer-command" ? "super" : command;
     const reference = defect === "joined-pointer-command" ? `super${path}${command.slice("super".length)}` : `Read \`${path}\` for ${invocationName}.`;
+    const tag = `omp-${canonicalLayout ? command : id}-pointer`;
     return { systemPrompt: blocks, message: { customType: "omo-ultrawork:directive", display: false,
-      content: `<omp-${id}-pointer>${reference}</omp-${id}-pointer>` } };
+      content: `<${tag}>${reference}</${tag}>` } };
   });
 }
