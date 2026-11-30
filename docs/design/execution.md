@@ -399,11 +399,12 @@ managed controller negotiates `activity-v1`: each incremental text, thinking or 
 one ordered activity frame instead of repeating the accumulated payload. The reduction is on that socket,
 not the native pipe or the owner's observation queue. Terminal messages, prompt results, approvals and
 lifecycle events retain their contents. The
-[recorded RPC oracle](../../test/rust-anything/) covers two synthetic native exits, including
-readiness, busy refusal, detach/reconnect and a chunked Unicode event. From a source checkout,
-build the owner and run `rust-anything app replay test/rust-anything` with
-[rust-anything 2.1.0](https://github.com/erkamyaman/rust-anything/tree/71c78e10c5beb39acecd52c2eb3f675a199f3cea).
-This compares against the Bun owner's recorded behavior; it does not replace the stock CLI lifecycle tests.
+[recorded RPC oracle](../../test/rust-anything/) covers clean and nonzero native exits,
+readiness, protocol refusal, busy refusal, detach/reconnect and a chunked Unicode event.
+The [Bun differential test](../../test/owner-differential.test.ts) compares the current
+owner with those transcripts in CI; it does not replace the stock CLI lifecycle tests.
+From a source checkout with the owner built, run
+`OMP_SUPERAGENT_NATIVE_TEST=1 bun test test/owner-differential.test.ts`.
 
 The [Host extension](../../src/host-extension.ts) uses the exact registered
 `AgentSession` and native persistence/lifecycle guards. Use native `wakeSources`

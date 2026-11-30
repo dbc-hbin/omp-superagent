@@ -245,12 +245,13 @@ surface. Do not patch or build OMP, use the in-tree SDK as the CLI, or use a
 runtime wrapper in place of the native CLI.
 
 [CI](https://github.com/dbc-hbin/omp-superagent/actions/workflows/ci.yml)
-and the [weekly/manual compatibility workflow](https://github.com/dbc-hbin/omp-superagent/actions/workflows/omp-compatibility.yml)
-share a lookup job that selects one latest official OMP tag for the Linux x64 and
-macOS ARM64 runners. A full rerun repeats the lookup and can select a different
-tag under the same Actions run ID. Neither workflow falls back or changes SDK pins.
-Separate jobs build and verify installation of the npm payload on Linux and macOS
-on both architectures; see the [packaging procedure](docs/OPERATIONS.en.md#source-and-npm-releases).
+selects one latest official OMP tag per run for the Linux x64 and macOS ARM64
+source tests, including the weekly schedule and manual `source_only` runs.
+A full rerun repeats the lookup and can select a different tag under the same
+Actions run ID. CI does not fall back or change SDK pins. Full runs also build and
+verify a fresh install of the current npm payload on Linux and macOS on both
+architectures. They do not reinstall a historical npm release; see the
+[packaging procedure](docs/OPERATIONS.en.md#source-and-npm-releases).
 Locally, `bun run test:ci` uses the installed CLI, `bun run test:baseline` downloads
 and verifies the SDK-matched official binary, and `bash scripts/test-omp.sh <release-tag>`
 reproduces checks for a particular release, including older releases such as OMP 18.

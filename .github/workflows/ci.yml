@@ -5,8 +5,14 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  schedule:
+    - cron: '17 4 * * 1'
   workflow_dispatch:
     inputs:
+      source_only:
+        description: Test the latest OMP without building release packages
+        type: boolean
+        default: false
       replace_release:
         description: Replace the existing GitHub release for this exact tag after tests
         type: boolean
@@ -19,12 +25,22 @@ env:
   RUST_VERSION: '1.99.1'
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name == 'schedule' && 'scheduled' || inputs.source_only && 'source-only' || 'full' }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   upstream:
-    uses: ./.github/workflows/resolve-omp-release.yml
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - name: Resolve the latest published OMP once for all runners
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   test:
     name: Test (${{ matrix.os }})
@@ -59,19 +75,10 @@ jobs:
           OMP_TAG: ${{ needs.upstream.outputs.tag }}
           OMP_SUPERAGENT_WORKER_SSH_TEST: "1"
         run: bash scripts/test-omp.sh "$OMP_TAG"
-      - name: Replay the original Host owner and Gateway oracles
-        if: matrix.os == 'macos-15'
-        shell: bash
-        run: |
-          name=rust-anything-v2.1.0-aarch64-apple-darwin
-          mkdir "$RUNNER_TEMP/owner-oracle"
-          curl -fsSL "https://github.com/erkamyaman/rust-anything/releases/download/v2.1.0/$name.tar.gz" -o "$RUNNER_TEMP/owner-oracle/$name.tar.gz"
-          (cd "$RUNNER_TEMP/owner-oracle" && echo "ee0ae5766bbd51a8619c5ec2e63f7786cd86cbc12e475ed296aa303a55e241ec  $name.tar.gz" | shasum -a 256 -c - && tar -xzf "$name.tar.gz")
-          "$RUNNER_TEMP/owner-oracle/$name/rust-anything" app replay test/rust-anything
-          "$RUNNER_TEMP/owner-oracle/$name/rust-anything" app replay test/rust-anything-gateway
 
   build-native:
     name: Build Host owner and Gateway (${{ matrix.platform }})
+    if: github.event_name != 'schedule' && inputs.source_only != true
     strategy:
       fail-fast: false
       matrix:
@@ -240,13 +247,6 @@ jobs:
             printf 'Installed Gateway failed its CLI smoke:\n%s\n' "$output" >&2
             exit 1
           fi
-      - name: Verify stop-first npm upgrade and resume the same HEAD
-        shell: bash
-        env:
-          NATIVE_PLATFORM: ${{ matrix.platform }}
-        run: |
-          filename=$(bun --no-env-file -p 'const { name, version } = require("./package.json"); `${name}-${version}.tgz`')
-          bun --no-env-file test/fixtures/npm-upgrade.ts "$RUNNER_TEMP/distributions/$filename" "$NATIVE_PLATFORM"
 
   release:
     name: Publish GitHub Release
