@@ -336,7 +336,8 @@ See the [operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for com
   (including its Slack root timestamp). Submission rechecks that it is still
   awaiting placement; neither its excerpt nor hints based on it are reused
   after placement or cancellation. An exact workspace selection still answers
-  the original question without replay.
+  the original question without replay. A terminal notice for an invalid or
+  mismatched directory is not a selectable workspace question.
 - Where there are eligible managed sessions, ordinary HEAD routing automatically
   checks relevant original owner text against scoped Mnemopi recall and a bounded
   search of authorized native journals. The read-only pass adds only matching

@@ -2106,7 +2106,9 @@ test.each(["lost create response", "confirmed route before lane binding"] as con
   await admit(runtime, message("402", parent, `/cron run ${job}`));
   await offer.promise;
   const review = `/cron pr-review ${job} 7 ${sha}`;
-  const creation = anchored ? message("403", parent, review) : applicationCommand("403", parent, review);
+  // A native interaction has an account-scoped input ID, not a starter message ID.
+  const creation = anchored ? message("403", parent, review)
+    : { ...applicationCommand("403", parent, review), id: `discord:${parent.accountId}:interaction:403` };
   if (!anchored) {
     const persist = store.setMeta.bind(store);
     spyOn(store, "setMeta").mockImplementation((key, value) => {
@@ -5488,9 +5490,10 @@ describe("topic-owned lane delivery", () => {
     const change = message("1742", originalRoute, `cwd: ${nextCwd}\n${task}`);
     await admit(runtime, change);
     await admit(runtime, change);
-    const question = store.output(`${change.id}:workspace`);
-    expect(question).toMatchObject({ state: "sent", route: originalRoute, sourceId: change.id });
-    expect(question?.text).toMatch(/\/new\b/);
+    const refusal = store.output(`${change.id}:workspace-mismatch`);
+    expect(refusal).toMatchObject({ state: "sent", route: originalRoute, sourceId: change.id });
+    expect(refusal?.text).toMatch(/\/new\b/);
+    expect(store.output(`${change.id}:workspace`)).toBeNull();
     expect(messenger.attempted.filter(output => output.sourceId === change.id)).toHaveLength(1);
     expect(store.lanes().map(lane => lane.id)).toEqual([current.id]);
     expect(messenger.threadSources).toEqual([]);
@@ -5560,7 +5563,8 @@ describe("topic-owned lane delivery", () => {
     const text = `\ncwd: "${requested}"\r\n이건 따로 빼줘: Check formatting.`;
     await admit(runtime, message("1746", current.route, text));
     expect(store.input("1746")?.state).toBe("cancelled");
-    expect(store.output("1746:workspace")?.route).toEqual(current.route);
+    expect(store.output("1746:workspace-invalid")).toMatchObject({ state: "sent", route: current.route });
+    expect(store.output("1746:workspace")).toBeNull();
     expect(messenger.threads).toHaveLength(0);
 
     mkdirSync(requested);
@@ -12708,10 +12712,11 @@ describe("real Store runtime coordination", () => {
     await admit(runtime, source);
 
     expect(store.input(source.id)).toMatchObject({ state: "cancelled", target: null, route: parent });
-    expect(store.output(`${source.id}:workspace`)).toMatchObject({
+    expect(store.output(`${source.id}:workspace-invalid`)).toMatchObject({
       state: "sent", sourceId: source.id, route: parent, replyTo: { route: parent, messageId: source.messageId },
     });
-    expect(messenger.attempted.map(output => output.id)).toEqual([`${source.id}:workspace`]);
+    expect(store.output(`${source.id}:workspace`)).toBeNull();
+    expect(messenger.attempted.map(output => output.id)).toEqual([`${source.id}:workspace-invalid`]);
     expect(store.lanes()).toEqual([]);
     expect(launched).toEqual([]);
     expect(main.prompts).toEqual([]);
@@ -18846,12 +18851,11 @@ describe("per-route outbox flushing", () => {
       store.settle(id, "done");
       store.queueOutput({ id: `batch-out-${index}`, sourceId: id, route: dest, text: `msg-${index}` });
     }
-    const outputsSpy = spyOn(store, "outputs");
+    const deliverableOutputsSpy = spyOn(store, "deliverableOutputs");
     try {
       await runtime.kick();
       await messenger.whenSent(8);
-      await Bun.sleep(20);
-      const calls = outputsSpy.mock.calls.map(([arg]) => arg);
+      const calls = deliverableOutputsSpy.mock.calls.map(([arg]) => arg);
       // Partitioning does not scale linearly with the number of pending routes;
       // route workers query only their own physical route on subsequent loops.
       const unfilteredCalls = calls.filter(arg => arg === undefined);
@@ -18859,7 +18863,7 @@ describe("per-route outbox flushing", () => {
       expect(unfilteredCalls.length).toBeLessThanOrEqual(2);
       expect(new Set(filteredCalls).size).toBe(8);
     } finally {
-      outputsSpy.mockRestore();
+      deliverableOutputsSpy.mockRestore();
     }
   });
 
@@ -18888,9 +18892,9 @@ describe("per-route outbox flushing", () => {
     let injected = false;
     let followUpFlush: Promise<void> | undefined;
     let followUpSettled = false;
-    const origOutputs = store.outputs.bind(store);
-    const outputsSpy = spyOn(store, "outputs").mockImplementation((routeArg?: string) => {
-      const rows = origOutputs(routeArg);
+    const originalDeliverableOutputs = store.deliverableOutputs.bind(store);
+    const deliverableOutputsSpy = spyOn(store, "deliverableOutputs").mockImplementation((routeArg?: string) => {
+      const rows = originalDeliverableOutputs(routeArg);
       if (!injected && routeArg === destKey && rows.length === 0 && store.output("end-gap-1")?.state === "sent") {
         injected = true;
         queueMicrotask(() => {
@@ -18913,7 +18917,7 @@ describe("per-route outbox flushing", () => {
       expect(store.output("end-gap-2")?.state).toBe("sending");
     } finally {
       releaseSecond.resolve();
-      outputsSpy.mockRestore();
+      deliverableOutputsSpy.mockRestore();
     }
     await followUpFlush;
     expect(followUpSettled).toBe(true);
