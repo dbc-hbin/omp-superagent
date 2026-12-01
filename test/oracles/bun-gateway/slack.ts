@@ -7,7 +7,7 @@ import { parseDialog, type Dialog } from "../../../src/messaging/dialog.ts";
 import { validateDecisionAnswer, validateDecisionResponse } from "../../../src/lane/decisions";
 import { approvalCardToken, DeliveryError } from "../../../src/messaging/delivery.ts";
 import { compareMessageIds } from "../../../src/routing/message-order.ts";
-import { MESSENGER_COMMANDS } from "../../../src/messaging/messenger-commands.ts";
+import { SLACK_COMMANDS } from "../../../src/messaging/messenger-commands.ts";
 import { parseSlackCommand } from "./slack-commands.ts";
 
 type RecordValue = Record<string, unknown>;
@@ -53,7 +53,7 @@ const plain = (value: string) => ({ type: "plain_text", text: value || "(empty)"
 const escapeText = (value: string): string => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 // Slack reserves slash commands in its composer. Convert only an exact leading
 // owner command, preserving argument whitespace and ignoring lookalikes.
-const commandNames = new Set<string>(MESSENGER_COMMANDS.map(command => command.name));
+const commandNames = new Set<string>(SLACK_COMMANDS.map(command => command.name));
 const controlText = (value: string): string => value.replace(/^!(\S+)/, (token, name: string) =>
   commandNames.has(name) ? `/${name}` : token);
 const compare = (left: string, right: string): number => {

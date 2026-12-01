@@ -2,7 +2,7 @@ use std::{fs, path::PathBuf};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{GatewayReceipt, HEAD_ROTATION, HEAD_SESSION_FILE, HibernationChange, Store, answer_digest};
@@ -25,6 +25,32 @@ impl Drop for StateDir {
             eprintln!("Could not remove Gateway store test directory: {error}");
         }
     }
+}
+
+#[test]
+fn slack_message_compatibility_rejects_other_platforms_and_nonphysical_ids() -> Result<()> {
+    let root = StateDir::new()?;
+    let store = Store::open(&root.0)?;
+    for (platform, id, message_id, invocation_id) in [
+        ("discord", "slack:TLOCAL:UBOT:CALLOWED:1000.000001:original", json!("1000.000001"), None),
+        ("slack", "slack:TLOCAL:UBOT:COTHER:1000.000001:original", json!("1000.000001"), None),
+        ("slack", "slack:TLOCAL:UBOT:CALLOWED:invocation:abc", Value::Null, Some("abc")),
+    ] {
+        let mut legacy = json!({"kind":"message","input":{
+            "id":id, "messageId":message_id, "text":"!usage-reset",
+            "receivedAt":1_000_000.001, "attachments":[],
+            "route":{"platform":platform,"accountId":"TLOCAL:UBOT","authorityId":"UOWNER",
+                "guildId":"TLOCAL","channelId":"CALLOWED","threadId":null}
+        }});
+        if let Some(invocation) = invocation_id {
+            legacy["input"]["invocationId"] = json!(invocation);
+        }
+        assert!(store.admit(&legacy)?);
+        let mut replay = legacy.clone();
+        replay["input"]["text"] = json!("/usage-reset");
+        assert!(store.admit_slack_message(&replay, Some(&legacy["input"]), true).is_err(), "accepted {platform} {id}");
+    }
+    Ok(())
 }
 
 #[test]

@@ -48,7 +48,7 @@ work, send a separate update, or grant scope or execution authority.
   from the tool. For unsupported or ambiguous wording, clarify in ordinary
   language; do not ask for command syntax or claim a save. One-off requests
   remain local to that answer. No file, preset, or memory edit.
-- Keep discovered work in the original unbound Discord thread. Do not create a
+- Keep discovered work in the original unbound Discord or Slack thread. Do not create a
   sibling without an explicit split request. A new lane needs a confirmed kickoff.
   Leave explicit cwd, `/new`, exact replies with a known workspace, and intentional
   historical lookup or choice to the controller's placement path.
@@ -86,7 +86,7 @@ load references for direct answers or routine progress updates.
 
 | When | Reference |
 | --- | --- |
-| Starting or splitting lanes, managing Discord topics, resolving workspace or shared-resource conflicts, or selecting an explicit workflow | `routing.md` |
+| Starting or splitting lanes, managing Discord or Slack work threads, resolving workspace or shared-resource conflicts, or selecting an explicit workflow | `routing.md` |
 | Selecting a substantive lane model, handling an authorized model change, or resolving capability/risk ambiguity | `model-selection.md` |
 | Correcting or closing work, tracking a PR, or reconciling an interruption, approval, or uncertain effect | `supervision.md` |
 

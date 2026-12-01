@@ -12,6 +12,10 @@ pub(crate) fn discord_catalog() -> &'static [Command] {
     include!(concat!(env!("OUT_DIR"), "/discord_commands.rs"))
 }
 
+pub(crate) fn slack_catalog() -> &'static [Command] {
+    include!(concat!(env!("OUT_DIR"), "/slack_commands.rs"))
+}
+
 /// Returns the optional-text flag, or `None` for an unsupported name.
 pub(crate) fn accepts_text(name: &str) -> Option<bool> {
     catalog().iter().find(|command| command.name == name).map(|command| command.text.is_some())
@@ -19,4 +23,8 @@ pub(crate) fn accepts_text(name: &str) -> Option<bool> {
 
 pub(crate) fn discord_accepts_text(name: &str) -> Option<bool> {
     discord_catalog().iter().find(|command| command.name == name).map(|command| command.text.is_some())
+}
+
+pub(crate) fn slack_accepts_text(name: &str) -> Option<bool> {
+    slack_catalog().iter().find(|command| command.name == name).map(|command| command.text.is_some())
 }

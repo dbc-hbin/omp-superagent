@@ -2,11 +2,13 @@
 
 mod api;
 mod cards;
+mod context;
 mod history;
 mod ingress;
 mod media;
 mod picker;
 mod socket;
+mod thread;
 mod wire;
 
 use std::collections::{HashMap, HashSet};
@@ -26,6 +28,10 @@ use self::cards::{Approval, Cards};
 use self::socket::SocketTask;
 use self::wire::{Route, decode, slack_id};
 
+pub(crate) fn valid_timestamp(value: &str) -> bool {
+    wire::Ts::parse(value).is_some()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Config {
@@ -34,6 +40,8 @@ struct Config {
     owner_id: String,
     team_id: String,
     allowed_channel_ids: HashSet<String>,
+    #[serde(default)]
+    require_addressing: bool,
 }
 
 pub struct Slack {
@@ -49,6 +57,7 @@ struct Inner {
     team: String,
     owner: String,
     channels: HashSet<String>,
+    require_addressing: bool,
     identity: RwLock<Option<Arc<Identity>>>,
     destinations: Mutex<HashMap<Route, DestinationFlight>>,
     cards: Cards,
@@ -122,6 +131,7 @@ impl Slack {
                 team: config.team_id,
                 owner: config.owner_id,
                 channels: config.allowed_channel_ids,
+                require_addressing: config.require_addressing,
                 identity: RwLock::new(None),
                 destinations: Mutex::new(HashMap::new()),
                 cards: Cards::default(),
@@ -169,14 +179,7 @@ impl Adapter for Slack {
                 self.inner.assert_route(&decode(route)?).await?;
                 Ok(Value::Null)
             }
-            ("send", [output]) => {
-                if output.get("replyTo").is_some() {
-                    return Err(EffectError::rejected(
-                        "Slack does not support a Discord reply reference",
-                    ));
-                }
-                self.inner.send(decode(output)?).await.map(Value::String)
-            }
+            ("send", [output]) => self.inner.send(decode(output)?).await.map(Value::String),
             ("sendGroup", [output]) => self.inner.send_group(decode(output)?).await.map(Value::String),
             ("setActivity", [message, activity]) => {
                 self.inner
@@ -223,9 +226,9 @@ impl Adapter for Slack {
                     )
                     .await?
             )),
-            ("inspectThread" | "updateThread", _) => Err(EffectError::rejected(
-                "Thread management is unsupported on this transport",
-            )),
+            ("inspectThread", [route]) => self.inner.inspect_thread(decode(route)?).await,
+            ("updateThread", [route, update]) => self.inner.update_thread_title(decode(route)?, update).await,
+            ("inspectSlackContext", [request]) => self.inner.inspect_context(decode(&request["route"])?).await,
             ("inspectDiscordContext" | "discordPurpose", _) => Err(EffectError::rejected(
                 "Discord effects are unsupported on Slack",
             )),

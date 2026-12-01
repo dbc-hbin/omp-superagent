@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ops::Range;
 
 use serde_json::{Map, Value, json};
 
@@ -289,74 +290,103 @@ fn card(source: &str) -> Card<Embed> {
     Ok(embed)
 }
 
+/// The exact source range (including the closing line's newline) and JSON
+/// body of each closed top-level card fence, independent of the renderer.
+pub(crate) fn card_fences(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
+    struct OpenFence {
+        marker: u8,
+        length: usize,
+        margin: usize,
+        card: Option<(usize, usize)>,
+    }
+    let mut lines = text.split_inclusive('\n');
+    let mut offset = 0;
+    let mut fenced: Option<OpenFence> = None;
+    let mut margins = Vec::new();
+    std::iter::from_fn(move || {
+        for raw in lines.by_ref() {
+            let start = offset;
+            offset += raw.len();
+            let line = raw.strip_suffix('\n').unwrap_or(raw);
+            let columns = indent_columns(line);
+            if fenced.as_ref().is_some_and(|fence| columns < fence.margin)
+                && !line.trim().is_empty()
+            {
+                fenced = None;
+            }
+            if let Some(fence) = &fenced {
+                if (fence.margin..fence.margin + 4).contains(&columns)
+                    && closes(line.trim_start_matches([' ', '\t']), fence.marker, fence.length)
+                {
+                    let card = fence.card;
+                    fenced = None;
+                    if let Some((opening, body)) = card {
+                        return Some((opening..offset, &text[body..start]));
+                    }
+                }
+                continue;
+            }
+            if !line.trim().is_empty() {
+                while margins
+                    .last()
+                    .is_some_and(|&margin| relative_line(line, margin).is_none())
+                {
+                    margins.pop();
+                }
+            }
+            let margin = margins.last().copied().unwrap_or(0);
+            let scoped = relative_line(line, margin).unwrap_or(line);
+            if let Some((marker, length, info)) = opens(scoped) {
+                let card = (margin == 0 && info.trim_matches([' ', '\t', '\r']) == "card")
+                    .then_some((start, offset));
+                fenced = Some(OpenFence { marker, length, margin, card });
+            } else if let Some(indent) = list_margin(scoped) {
+                let item_margin = margin + indent;
+                margins.push(item_margin);
+                if let Some((marker, length, _)) = scoped.get(indent..).and_then(opens) {
+                    fenced = Some(OpenFence { marker, length, margin: item_margin, card: None });
+                }
+            }
+        }
+        None
+    })
+}
+
 /// Moves valid ```card fences out of `text` into embed objects. Fences nested
 /// in another code block are content, not cards.
 pub(super) fn extract(text: &str) -> (Cow<'_, str>, Vec<Value>) {
     if !text.contains("card") {
         return (Cow::Borrowed(text), Vec::new());
     }
-    let lines: Vec<&str> = text.split('\n').collect();
-    let mut out = Vec::with_capacity(lines.len());
+    let mut out = String::new();
     let mut embeds = Vec::new();
     let mut total = 0;
-    let mut fenced = None;
-    let mut margins = Vec::new();
-    let mut index = 0;
-    while index < lines.len() {
-        let line = lines[index];
-        index += 1;
-        let columns = indent_columns(line);
-        if fenced.is_some_and(|(_, _, margin)| columns < margin) && !line.trim().is_empty() {
-            fenced = None;
-        }
-        if let Some((ch, length, margin)) = fenced {
-            if (margin..margin + 4).contains(&columns)
-                && closes(line.trim_start_matches([' ', '\t']), ch, length)
-            {
-                fenced = None;
-            }
-            out.push(line);
-            continue;
-        }
-        if !line.trim().is_empty() {
-            while margins.last().is_some_and(|&margin| relative_line(line, margin).is_none()) {
-                margins.pop();
-            }
-        }
-        let margin = margins.last().copied().unwrap_or(0);
-        let scoped = relative_line(line, margin).unwrap_or(line);
-        let Some((ch, length, info)) = opens(scoped) else {
-            if let Some(indent) = list_margin(scoped) {
-                let item_margin = margin + indent;
-                margins.push(item_margin);
-                if let Some((ch, length, _)) = scoped.get(indent..).and_then(opens) {
-                    fenced = Some((ch, length, item_margin));
-                }
-            }
-            out.push(line);
-            continue;
-        };
-        if margin == 0 && info.trim_matches([' ', '\t', '\r']) == "card"
-            && embeds.len() < EMBEDS_PER_MESSAGE
-            && let Some(end) = (index..lines.len()).find(|at| closes(lines[*at], ch, length))
-            && let Ok(embed) = card(&lines[index..end].join("\n"))
+    let mut from = 0;
+    for (range, source) in card_fences(text) {
+        if let Ok(embed) = card(source)
             && total + embed.size() <= EMBED_TOTAL
         {
             total += embed.size();
             embeds.push(embed.json());
-            index = end + 1;
-            continue;
+            out.push_str(&text[from..range.start]);
+            from = range.end;
+            if embeds.len() == EMBEDS_PER_MESSAGE {
+                break;
+            }
         }
-        fenced = Some((ch, length, margin));
-        out.push(line);
     }
     if embeds.is_empty() {
         return (Cow::Borrowed(text), embeds);
     }
-    let occupied = |line: &&str| !line.trim_matches([' ', '\t', '\r']).is_empty();
-    let start = out.iter().position(occupied).unwrap_or(out.len());
-    let end = out.iter().rposition(occupied).map_or(start, |index| index + 1);
-    (Cow::Owned(out[start..end].join("\n")), embeds)
+    out.push_str(&text[from..]);
+    let blank = |line: &str| line.trim_matches([' ', '\t', '\r', '\n']).is_empty();
+    // Trim only blank lines; indentation and trailing spaces in a nonblank
+    // line are part of the original content.
+    let start: usize = out.split_inclusive('\n').take_while(|line| blank(line)).map(str::len).sum();
+    let suffix: usize = out[start..].rsplit('\n').take_while(|line| blank(line)).map(|line| line.len() + 1).sum();
+    out.truncate(out.len().saturating_sub(suffix).max(start));
+    drop(out.drain(..start));
+    (Cow::Owned(out), embeds)
 }
 
 #[cfg(test)]

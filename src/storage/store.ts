@@ -32,19 +32,63 @@ import type { ApprovalResolution } from "../contracts";
 import { captureDecision, resolveDecision } from "../lane/decisions";
 import { isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
 import { laneData, readLaneRows, toLane, type LaneRow } from "../lane/lane-rows";
-import { compareMessageIds } from "../routing/message-order";
+import { compareMessageIds, slackOutputTimestamp, slackWorkspaceQuestionTimestamp } from "../routing/message-order";
 import { storedWorkflowName, workflowChoice } from "../lane/workflow";
 import { laneWaitKey, type LaneReport } from "../lane/lane-report";
 import { laneWatchReplySource } from "../lane/lane-watch";
 import { discordWorkThreadOwnerKey, recordedDiscordWorkThreadSource } from "../messaging/discord-work-thread";
 import { isResultAttachmentSnapshot } from "../messaging/result-attachment";
-import { existingWorkspace, TOPIC_CHOICE_WAIT_MS, topicRequest } from "../routing/topic-request";
+import { existingWorkspace, matchingSlackHistoryChoice, slackWorkspaceAnswer, TOPIC_CHOICE_WAIT_MS, topicRequest } from "../routing/topic-request";
 import type { CronUpdate } from "../cron/cron-jobs";
 import { unattendedSource, hasIntakeReplyRoute, intakeThreadKey, intakeWorkId } from "../pr/pr-intake-work";
 import { isPrReviewLane, type ReviewRound } from "../pr/pr-intake-review";
 import { DeferredRoutingQueue, type DeferredChoiceRow } from "./deferred-routing";
 
 const ACTIVE_INPUTS = "state IN ('pending','submitted','uncertain')";
+const SLACK_JOINED_RETRY = "slack:joined-retry:";
+const SLACK_JOINED_REJECTED_AT = "gateway:slack-joined-rejected-at:";
+const SLACK_JOINED_RETRY_LIMIT = 2;
+const SLACK_JOINED_FENCES = `WITH fences AS (
+  SELECT fence.physical_route, min(fence.sequence) AS sequence
+  FROM metadata AS retry JOIN outputs AS fence ON fence.id = substr(retry.key, ${SLACK_JOINED_RETRY.length + 1})
+  WHERE retry.key GLOB '${SLACK_JOINED_RETRY}*' AND fence.state = 'pending' AND json_extract(retry.value, '$.at') > ?
+  GROUP BY fence.physical_route
+)`;
+interface SlackJoinedRetry {
+  readonly count: number;
+  readonly at?: number;
+  readonly priorAttemptIds?: readonly string[];
+}
+interface GatewaySendAttempt {
+  readonly id: string;
+  readonly arguments: string;
+  readonly result: string | null;
+}
+
+function gatewaySendSuccess(result: unknown): string | null {
+  return result && typeof result === "object" && "value" in result && typeof result.value === "string"
+    && isDeepStrictEqual(result, { ok: true, value: result.value }) ? result.value : null;
+}
+
+function parseGatewaySendResult(receipt: string): unknown {
+  // Preserve the Rust u64 token before rounding can merge valid and invalid delays.
+  return JSON.parse(receipt, (key, value: unknown, context?: { source?: string }) => {
+    const token = context?.source;
+    return key === "retryAfterMs" && token && /^(?:0|[1-9]\d{0,19})$/u.test(token) ? BigInt(token) : value;
+  });
+}
+
+function gatewaySendRejection(result: unknown): { readonly retryAfterMs?: number } | null {
+  if (!result || typeof result !== "object" || !("error" in result) || typeof result.error !== "string") return null;
+  const rejection = { ok: false, certainty: "rejected", error: result.error };
+  if (!("retryAfterMs" in result)) return isDeepStrictEqual(result, rejection) ? {} : null;
+  const retryAfterMs = result.retryAfterMs;
+  if (typeof retryAfterMs !== "bigint" || retryAfterMs > 18_446_744_073_709_551_615n
+    || !isDeepStrictEqual(result, { ...rejection, retryAfterMs })) return null;
+  // Gateway emits a u64. A delay outside the scheduler's safe range does
+  // not turn definitive non-delivery into an uncertain remote effect.
+  return retryAfterMs <= BigInt(Number.MAX_SAFE_INTEGER) ? { retryAfterMs: Number(retryAfterMs) } : {};
+}
 const retiredScopeId = (column: "id" | "source_id" | "retired.id" | "newer.id") =>
   `(${column} GLOB 'scope-review:*' OR ${column} GLOB 'handoff:scope-review:*')`;
 
@@ -145,6 +189,7 @@ const inboundData = (input: Inbound): Inbound => ({
   id: input.id, route: input.route, messageId: input.messageId, text: input.text,
   ...(input.discordOriginalText === undefined ? {} : { discordOriginalText: input.discordOriginalText }),
   ...(input.routingText === undefined ? {} : { routingText: input.routingText }),
+  ...(input.slackVerifiedRoutingBody === true ? { slackVerifiedRoutingBody: true } : {}),
   ...(input.telegramProtectedCommand === undefined ? {} : { telegramProtectedCommand: input.telegramProtectedCommand }),
   ...(input.telegramOriginalText === undefined ? {} : { telegramOriginalText: input.telegramOriginalText }),
   ...(input.interactionId === undefined ? {} : { interactionId: input.interactionId }),
@@ -158,7 +203,8 @@ const inboundData = (input: Inbound): Inbound => ({
 function inboundIdentity(input: Inbound) {
   // Derived routing text and independently edited references do not change the
   // event identity. Keep the first snapshot, including on pre-upgrade replay.
-  const { reply: _reply, unresolvedReply: _unresolvedReply, discordContext: _context, routingText: _routingText, ...data } = inboundData(input);
+  const { reply: _reply, unresolvedReply: _unresolvedReply, discordContext: _context, routingText: _routingText,
+    slackVerifiedRoutingBody: _slackVerifiedRoutingBody, ...data } = inboundData(input);
   return {
     ...data,
     // Slack supplies no command timestamp. A transport redelivery has a fresh
@@ -364,7 +410,7 @@ export class Store implements StorePort {
     const selection = input.pickerSelection;
     if (selection ? input.messageId !== null || input.interactionId !== undefined || input.invocationId !== undefined
       || input.id !== `picker:${selection.outputId}` || target !== "main"
-      || selection.target !== undefined && (input.route.platform !== "discord" || selection.confirmed !== undefined
+      || selection.target !== undefined && (input.route.platform !== "discord" && input.route.platform !== "slack" || selection.confirmed !== undefined
         || (selection.target !== "head" && selection.target !== "lane"))
       : input.interactionId !== undefined && (input.route.platform !== "discord" || typeof input.interactionId !== "string" || !/^[1-9]\d{0,19}$/.test(input.interactionId))
       || (input.invocationId !== undefined && !slackInvocation)
@@ -378,7 +424,7 @@ export class Store implements StorePort {
   receivePrWork(input: Inbound, target: string | null, r: ReviewRound): boolean {
     const parent = { ...input.route, threadId: null };
     const offer = this.output(`cron-pr:offer:${r.repository}:${r.number}`);
-    if (!r.automation || input.route.platform !== "discord" || !input.route.guildId || input.route.topicId !== undefined
+    if (!r.automation || (input.route.platform !== "discord" && input.route.platform !== "slack") || !input.route.guildId || input.route.topicId !== undefined
       || input.messageId !== null || input.interactionId !== undefined || input.invocationId !== undefined
       || input.pickerSelection || input.attachments.length || input.discordOriginalText !== undefined || input.reply
       || this.getMeta(`user-source:${input.id}`) !== null || r.automation.anchor !== input.route.threadId
@@ -554,48 +600,71 @@ export class Store implements StorePort {
 
   hasPendingTopicChoice(input: InputRecord, deadline: number): boolean {
     const { platform, accountId, authorityId, guildId, channelId, threadId } = input.route;
-    if (platform !== "discord" || guildId === null || threadId === null) return false;
+    if (threadId === null || platform !== "slack" && (platform !== "discord" || guildId === null)) return false;
     // An input already ACKed to Gateway but still awaiting deferred topic routing
     // has no head receipt yet either; it fences the choice like a pending ledger row.
     const deferred = this.deferredRouting.choices(input, deadline);
     // Gateway creates the shared ingress ledger; standalone Store use has none.
     const ledger = this.db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'gateway_events'").get() !== null;
     const questionId = `${input.id}:workspace`;
+    const slackQuestionTs = slackWorkspaceQuestionTimestamp(this, input);
     const choices: readonly { readonly cwd: string }[] = JSON.parse(this.getMeta(`topic-history:${input.id}`) ?? "[]");
     // The Gateway pending index skips delivered history, including terminal rejections.
     // Unresolved rows stay pending. The durable insert, not its wall-clock timestamp,
     // fences a timely-authored choice even when transport-delayed.
-    const rows = ledger ? this.db.query<DeferredChoiceRow, [number, number, string, string, string, string, string, string, string]>(`
+    const rows = ledger ? this.db.query<DeferredChoiceRow, [number, number, string, string, string, string, string | null, string, string]>(`
       SELECT json_extract(data, '$.input.id') AS id,
              json_extract(data, '$.input.text') AS text,
+             json_extract(data, '$.input.routingText') AS routingText,
+             json_type(data, '$.input.slackVerifiedRoutingBody') IS 'true' AS verifiedSlackBody,
              json_extract(data, '$.input.messageId') AS messageId,
              json_extract(data, '$.input.reply.messageId') AS replyId,
-             json_extract(data, '$.input.receivedAt') AS authoredAt
+             json_extract(data, '$.input.receivedAt') AS authoredAt,
+             coalesce(json_extract(data, '$.input.unresolvedReply'), 0)
+               OR json_type(data, '$.input.attachments') IS NOT 'array'
+               OR json_array_length(data, '$.input.attachments') > 0 AS attached
       FROM gateway_events INDEXED BY gateway_events_pending WHERE delivered_at IS NULL
         AND json_extract(data, '$.kind') = 'message'
         AND json_type(data, '$.input.pickerSelection') IS NULL
         AND (json_type(data, '$.input.messageId') = 'text'
           OR json_type(data, '$.input.interactionId') = 'text')
-        AND json_type(data, '$.input.receivedAt') = 'integer'
+        AND (json_type(data, '$.input.receivedAt') = 'integer'
+          OR json_extract(data, '$.input.route.platform') = 'slack' AND json_type(data, '$.input.receivedAt') = 'real')
         AND json_extract(data, '$.input.receivedAt') BETWEEN ? AND ?
         AND json_extract(data, '$.input.id') <> ?
         AND json_extract(data, '$.input.route.platform') = ?
         AND json_extract(data, '$.input.route.accountId') = ?
         AND json_extract(data, '$.input.route.authorityId') = ?
-        AND json_extract(data, '$.input.route.guildId') = ?
+        AND json_extract(data, '$.input.route.guildId') IS ?
         AND json_extract(data, '$.input.route.channelId') = ?
         AND json_extract(data, '$.input.route.threadId') = ?
     `) : null;
     const pending = rows?.iterate(input.receivedAt, deadline, input.id, platform, accountId, authorityId, guildId, channelId, threadId) ?? [];
     for (const candidates of [deferred, pending]) {
       for (const row of candidates) {
-        if (row.messageId !== null && row.id.startsWith(`discord:${accountId}:${row.messageId}:edit:`)) continue;
+        const scope = platform === "slack" ? `${accountId}:${channelId}` : accountId;
+        if (row.messageId !== null && row.id.startsWith(`${platform}:${scope}:${row.messageId}:edit:`)) continue;
         const questionReply = row.replyId !== null && this.sentOutputForMessage(input.route, row.replyId)?.id === questionId;
         const scopedReply = questionReply || row.replyId !== null && row.replyId === input.messageId;
-        if (!questionReply && row.authoredAt < deadline - TOPIC_CHOICE_WAIT_MS) continue;
         const text = row.text.trim();
-        if (text === "/stop") return true;
+        const locallyTimely = questionReply || row.authoredAt >= deadline - TOPIC_CHOICE_WAIT_MS;
+        if (text === "/stop") {
+          if (locallyTimely) return true;
+          continue;
+        }
         if (row.messageId === null || row.replyId !== null && !scopedReply || /^\/new(?:\s|$)/.test(text)) continue;
+        if (platform === "slack") {
+          // Slack may publish the exact question before HEAD commits its receipt.
+          // All manual answers use message order, not the local start of the window.
+          if (!slackQuestionTs || row.replyId !== null || row.attached || !/^\d{1,20}\.\d{6}$/u.test(row.messageId)
+            || compareMessageIds("slack", row.messageId, slackQuestionTs) !== 1) continue;
+          const answer = slackWorkspaceAnswer(row.text, row.routingText, row.verifiedSlackBody === 1);
+          if (!answer || answer.source !== null && (answer.source !== input.messageId
+            || this.firstAdmittedMessage(input.route, answer.source)?.id !== input.id)) continue;
+          if (matchingSlackHistoryChoice(answer.text, answer.cwd, choices)) return true;
+          continue;
+        }
+        if (!locallyTimely) continue;
         if (/^[1-9]\d*$/.test(text)) return true;
         const request = topicRequest(text);
         if (request.cwd === null ? !scopedReply : request.text.trim()) continue;
@@ -616,6 +685,7 @@ export class Store implements StorePort {
       if (!Number.isSafeInteger(deadline) || Date.now() < deadline
         || current?.state !== "pending" || current.target !== null || routeKey(current.route) !== routeKey(input.route)
         || this.getMeta(`topic-choice-deadline:${input.id}`) !== String(deadline)
+        || JSON.parse(this.getMeta(`topic-history:${input.id}`) ?? "[]").length === 0
         || this.getMeta(`topic-previous:${input.id}`) !== null || this.getMeta(automatic) !== null
         || this.hasPendingTopicChoice(current, deadline)) return false;
       this.setMeta(automatic, pin);
@@ -769,13 +839,30 @@ export class Store implements StorePort {
       .get(messageId, this.getMeta(`discord:output-part:${messageId}`), route.accountId, route.authorityId, route.guildId, route.channelId) !== null;
   }
 
+  hasSlackHistoryChoice(route: Route, number: number, authoredAt: number, excludeSourceId?: string): boolean {
+    if (route.platform !== "slack" || route.threadId === null) return false;
+    // A lone late digit is ambiguous just after expiry. Once a later question
+    // is open, only overlapping answer windows can make its selection ambiguous.
+    const lateGrace = excludeSourceId === undefined ? TOPIC_CHOICE_WAIT_MS : 0;
+    return this.db.query(`SELECT 1 FROM outputs
+      JOIN metadata AS options ON options.key = 'topic-history:' || outputs.source_id
+      JOIN metadata AS deadline ON deadline.key = 'topic-choice-deadline:' || outputs.source_id
+      WHERE outputs.physical_route = ? AND outputs.state = 'sent' AND outputs.id = outputs.source_id || ':workspace'
+        AND json_array_length(options.value) >= ? AND CAST(deadline.value AS INTEGER) - ? <= ?
+        AND ? <= CAST(deadline.value AS INTEGER) + ?
+        AND outputs.source_id IS NOT ?
+      LIMIT 1`).get(physicalRouteKey(route), number, TOPIC_CHOICE_WAIT_MS, authoredAt, authoredAt, lateGrace, excludeSourceId ?? null) !== null;
+  }
+
   sentOutputForMessage(route: Route, messageId: string): OutputRecord | null {
     const scoped = this.outputReceiptsForMessage(route, messageId).filter(output => output.state === "sent");
     return scoped.length === 1 ? scoped[0] ?? null : null;
   }
 
   private outputReceiptsForMessage(route: Route, messageId: string): OutputRecord[] {
-    const part = route.platform === "discord" ? this.getMeta(`discord:output-part:${messageId}`) : null;
+    const part = route.platform === "discord" ? this.getMeta(`discord:output-part:${messageId}`)
+      : route.platform === "slack" ? this.getMeta(`slack:output-part:${JSON.stringify([route.accountId, route.channelId, messageId])}`)
+      : null;
     // The Gateway can know a completed multipart send before this controller
     // durably records its confirmation. Such a part identifies, but does not prove, placement.
     const rows = this.db.query<OutputRow, [string, string | null]>(
@@ -943,7 +1030,7 @@ export class Store implements StorePort {
           this.setMeta(`steering-topic-reply:${owner.id}`, JSON.stringify(topic.route));
         }
       }
-      if (submitted && lane?.route.platform === "discord" && lane.route.guildId && lane.route.threadId) {
+      if (submitted && lane?.route.threadId && (lane.route.platform === "slack" || lane.route.platform === "discord" && lane.route.guildId)) {
         if (ownerId === null || ownerId === id) this.setMeta(`lane-latest-run:${lane.id}`, id);
       }
       return submitted;
@@ -1030,7 +1117,7 @@ export class Store implements StorePort {
   }
 
   /**
-   * When opted in on Discord (`editInPlace`), nonterminal progress uses one
+   * When opted in on Discord or Slack (`editInPlace`), nonterminal progress uses one
    * `⏳` status message edited in place. Each update stays its own immutable
    * output; `claimOutput` decides whether it edits that message. By default (or
    * on other platforms), every update posts as an ordinary new message.
@@ -1040,9 +1127,12 @@ export class Store implements StorePort {
     stream: string,
     editInPlace = false,
   ): boolean {
-    if (!editInPlace || output.route.platform !== "discord") return this.queueOutput(output);
-    this.setMeta(`status-stream:${output.id}`, stream);
+    if (!editInPlace || output.route.platform !== "discord" && output.route.platform !== "slack") return this.queueOutput(output);
     const text = /^(?:`{3,}|~{3,})/.test(output.text.trimStart()) ? `⏳\n${output.text}` : `⏳ ${output.text}`;
+    // The Slack status marker is a single 3,000 UTF-16 unit section. Let the
+    // ordinary Slack output path split or upload longer updates instead.
+    if (output.route.platform === "slack" && text.length > 3_000) return this.queueOutput(output);
+    this.setMeta(`status-stream:${output.id}`, stream);
     return this.queueOutput({ ...output, text, status: true });
   }
 
@@ -1279,10 +1369,11 @@ export class Store implements StorePort {
             this.queueOutput({ ...output, sourceId: id, route: input.route });
           }
         } else if (this.queueOutput({ ...output, sourceId: id, route: input.route })
-          && settlement?.discordHeadFollowups?.length && state === "done" && input.state === "submitted"
-          && input.target === "main" && input.route.platform === "discord" && output.id === `${id}:answer`
+          && settlement?.headFollowups?.length && state === "done" && input.state === "submitted"
+          && input.target === "main" && (input.route.platform === "discord" || input.route.platform === "slack")
+          && output.id === `${id}:answer`
           && !output.picker && output.text.trim() && this.ownerSource(id)?.id === id) {
-          this.setMeta(`discord-head-followups:${output.id}`, JSON.stringify(settlement.discordHeadFollowups));
+          this.setMeta(`${input.route.platform}-head-followups:${output.id}`, JSON.stringify(settlement.headFollowups));
         }
       }
       this.db.query("UPDATE inputs SET state = ? WHERE id = ?").run(state, id);
@@ -1426,7 +1517,7 @@ export class Store implements StorePort {
     const { route } = input;
     const fromExactParent = input.target && source.target === "main" && !source.pickerSelection
       && this.getMeta(`handoff-source:${input.id}`) === source.id && this.getMeta(`user-source:${source.id}`) === "true"
-      && route.platform === "discord" && route.guildId && route.threadId && route.topicId === undefined
+      && (route.platform === "discord" && route.guildId || route.platform === "slack") && route.threadId && route.topicId === undefined
       && routeKey({ ...route, threadId: null }) === routeKey(source.route) && this.laneForRoute(route)?.id === input.target;
     if (handoffReply !== null) {
       if (!fromExactParent || input.id !== `handoff:${source.id}:${input.target}` || routeKey(route) !== handoffReply)
@@ -1454,8 +1545,8 @@ export class Store implements StorePort {
 
   queueOutput(output: Omit<OutputRecord, "state" | "remoteId" | "error" | "editOf">): boolean {
     if (isRetiredScopeInput(output.id) || isRetiredScopeInput(output.sourceId)) return false;
-    if (output.status && (output.route.platform !== "discord" || output.picker || output.resultAttachment)) {
-      throw new Error(`Status delivery requires a plain Discord message: ${output.id}`);
+    if (output.status && (output.route.platform !== "discord" && output.route.platform !== "slack" || output.picker || output.resultAttachment)) {
+      throw new Error(`Status delivery requires a plain Discord or Slack message: ${output.id}`);
     }
     return this.db.transaction(() => {
       const existing = this.output(output.id);
@@ -1467,6 +1558,7 @@ export class Store implements StorePort {
           || output.replyTo !== undefined && (!existing.replyTo
             || existing.replyTo.messageId !== output.replyTo.messageId
             || existing.replyTo.requireExisting !== output.replyTo.requireExisting
+            || existing.replyTo.joinedAnswerId !== output.replyTo.joinedAnswerId
             || physicalRouteKey(existing.replyTo.route) !== physicalRouteKey(output.replyTo.route))) {
           throw new Error(`Output identity conflict: ${output.id}`);
         }
@@ -1501,10 +1593,14 @@ export class Store implements StorePort {
         }
       }
       const replyOrigin = original ?? laneWatchReplySource(this, source, output.id);
-      const replyTo = replyOrigin?.route.platform === "discord" && replyOrigin.messageId
+      const joinedAnswerId = output.replyTo?.joinedAnswerId;
+      const slackLink = replyOrigin?.route.platform === "slack" && output.route.platform === "slack"
+        && joinedAnswerId !== undefined && output.replyTo?.requireExisting === true && !output.text && !output.status && !output.picker && !attachment;
+      const replyTo = (replyOrigin?.route.platform === "discord" && joinedAnswerId === undefined || slackLink) && replyOrigin?.messageId
         && physicalRouteKey(replyOrigin.route) === physicalRouteKey(output.route)
         ? { route: physicalRoute(replyOrigin.route), messageId: replyOrigin.messageId,
-          ...(output.replyTo?.requireExisting ? { requireExisting: true } : {}) } : undefined;
+          ...(output.replyTo?.requireExisting ? { requireExisting: true } : {}),
+          ...(slackLink ? { joinedAnswerId } : {}) } : undefined;
       if (output.replyTo !== undefined && (!replyTo || output.replyTo.messageId !== replyTo.messageId
         || physicalRouteKey(output.replyTo.route) !== physicalRouteKey(replyTo.route))) {
         throw new Error(`Output reply differs from its source: ${output.id}`);
@@ -1557,12 +1653,18 @@ export class Store implements StorePort {
   }
 
   outputs(physicalRoute?: string): OutputRecord[] {
-    if (physicalRoute !== undefined) {
-      return (this.db.query("SELECT * FROM outputs WHERE state = 'pending' AND physical_route = ? ORDER BY sequence")
-        .all(physicalRoute) as OutputRow[]).map(toOutput);
-    }
-    return (this.db.query("SELECT * FROM outputs WHERE state = 'pending' ORDER BY sequence")
-      .all() as OutputRow[]).map(toOutput);
+    const route = physicalRoute === undefined ? "" : "AND outputs.physical_route = ?";
+    return this.db.query<OutputRow, string[]>(`SELECT * FROM outputs
+      WHERE state = 'pending' ${route} ORDER BY sequence`)
+      .all(...(physicalRoute === undefined ? [] : [physicalRoute])).map(toOutput);
+  }
+
+  deliverableOutputs(physicalRoute?: string): OutputRecord[] {
+    const route = physicalRoute === undefined ? "" : "AND outputs.physical_route = ?";
+    return this.db.query<OutputRow, [number, ...string[]]>(`${SLACK_JOINED_FENCES}
+      SELECT outputs.* FROM outputs LEFT JOIN fences USING (physical_route)
+      WHERE outputs.state = 'pending' AND (fences.sequence IS NULL OR outputs.sequence < fences.sequence) ${route}
+      ORDER BY outputs.sequence`).all(Date.now(), ...(physicalRoute === undefined ? [] : [physicalRoute])).map(toOutput);
   }
 
   hasUnresolvedHeadDelivery(): boolean {
@@ -1654,6 +1756,9 @@ export class Store implements StorePort {
       }
       const output = this.output(id);
       if (output?.state !== "pending") return false;
+      if (output.route.platform === "slack" && this.db.query(`${SLACK_JOINED_FENCES}
+        SELECT 1 FROM outputs JOIN fences USING (physical_route)
+        WHERE outputs.id = ? AND outputs.sequence >= fences.sequence`).get(Date.now(), id)) return false;
       if (isRetiredScopeInput(output.id) || isRetiredScopeInput(output.sourceId)) {
         // Only the existing immutable answer can be sent. Do not consult live
         // lane/HEAD ownership or mutate its historical reply/edit destination.
@@ -1674,9 +1779,44 @@ export class Store implements StorePort {
         this.db.query("UPDATE outputs SET edit_of = ? WHERE id = ?")
           .run(JSON.stringify({ route: physicalRoute(output.route), messageId: anchor.remoteId }), id);
       }
+      if (this.isSlackJoinedNotice(output)) {
+        const retry = this.slackJoinedRetry(id);
+        const prior = this.hasGatewayEffects() ? this.gatewaySendAttempts(id, SLACK_JOINED_RETRY_LIMIT + 1) : [];
+        // While claimed, this fixes the pre-existing effects. A previous
+        // retry's receipt cannot stand in for a new claim that never reached IPC.
+        this.setMeta(`${SLACK_JOINED_RETRY}${id}`, JSON.stringify({
+          ...retry, priorAttemptIds: prior.map(attempt => attempt.id),
+        }));
+      }
       return this.db.query("UPDATE outputs SET state = 'sending' WHERE id = ? AND state = 'pending'")
         .run(id).changes === 1;
     }).immediate();
+  }
+
+  private isSlackJoinedNotice(output: OutputRecord): boolean {
+    return output.remoteId === null && output.route.platform === "slack"
+      && Boolean(output.replyTo?.joinedAnswerId) && output.replyTo?.requireExisting === true && !output.text
+      && !output.resultAttachment && !output.status && !output.picker && !output.editOf;
+  }
+
+  private slackJoinedRetry(id: string): SlackJoinedRetry {
+    const retry = this.getMeta(`${SLACK_JOINED_RETRY}${id}`);
+    return retry === null ? { count: 0 } : JSON.parse(retry);
+  }
+
+  deferSlackJoinedOutput(id: string, delayMs: number): boolean {
+    return this.db.transaction(() => {
+      const output = this.output(id);
+      if (output?.state !== "sending" || !this.isSlackJoinedNotice(output)) return false;
+      return this.recordSlackJoinedRetry(id, this.slackJoinedRetry(id).count, Date.now(), delayMs);
+    }).immediate();
+  }
+
+  private recordSlackJoinedRetry(id: string, count: number, completedAt: number, delayMs: number): boolean {
+    const at = completedAt + Math.max(1000, delayMs);
+    if (count >= SLACK_JOINED_RETRY_LIMIT || !Number.isSafeInteger(delayMs) || delayMs < 0 || !Number.isSafeInteger(at)) return false;
+    this.setMeta(`${SLACK_JOINED_RETRY}${id}`, JSON.stringify({ at, count: count + 1 }));
+    return this.db.query("UPDATE outputs SET state = 'pending', error = NULL WHERE id = ? AND state = 'sending'").run(id).changes === 1;
   }
 
   finishOutput(id: string, state: "sent" | "uncertain" | "failed" | "pending", remoteId?: string, error?: string): void {
@@ -1703,8 +1843,10 @@ export class Store implements StorePort {
       }
       this.db.query("UPDATE outputs SET state = ?, remote_id = ?, error = ? WHERE id = ?")
         .run(state, state === "pending" ? null : remoteId ?? output.remoteId, error ?? null, id);
-      if (state === "sent" && remoteId && output.route.platform === "discord") {
-        this.queueDiscordHeadFollowupLinks(output, remoteId);
+      if (state !== "pending" && output.route.platform === "slack" && output.replyTo?.joinedAnswerId)
+        this.db.query("DELETE FROM metadata WHERE key = ?").run(`${SLACK_JOINED_RETRY}${id}`);
+      if (state === "sent" && remoteId && (output.route.platform === "discord" || output.route.platform === "slack")) {
+        this.queueHeadFollowupLinks(output, remoteId);
       }
       const stream = this.getMeta(`status-stream:${id}`);
       if (stream) {
@@ -1718,17 +1860,30 @@ export class Store implements StorePort {
           this.db.query("DELETE FROM metadata WHERE key = ?").run(anchorKey);
         }
       }
-      // Start the owner's response window with the durable question receipt,
-      // never with input admission or an unconfirmed send attempt.
-      if (state === "sent" && id === `${output.sourceId}:workspace`
-        && this.getMeta(`topic-history:${output.sourceId}`) !== null && !this.getMeta(`topic-creator:${output.sourceId}`)) {
-        this.setMeta(`topic-choice-deadline:${output.sourceId}`, String(Date.now() + TOPIC_CHOICE_WAIT_MS));
-      }
+      if (state === "sent") this.startTopicChoiceDeadline({ ...output, state, remoteId: remoteId ?? output.remoteId });
     }).immediate();
   }
 
-  private queueDiscordHeadFollowupLinks(output: OutputRecord, remoteId: string): void {
-    const key = `discord-head-followups:${output.id}`;
+  private startTopicChoiceDeadline(output: OutputRecord): void {
+    const key = `topic-choice-deadline:${output.sourceId}`;
+    if (output.id !== `${output.sourceId}:workspace` || this.getMeta(`topic-creator:${output.sourceId}`)
+      || JSON.parse(this.getMeta(`topic-history:${output.sourceId}`) ?? "[]").length === 0 || this.getMeta(key) !== null) return;
+    let confirmedAt = Date.now();
+    if (output.route.platform === "slack") {
+      const source = this.input(output.sourceId);
+      const post = source && this.slackPlainPostTimestamp(output, source);
+      if (!post) return;
+      // The clock is the last verified physical post, not IPC return or
+      // recovery time. Round up to whole milliseconds for the saved deadline.
+      confirmedAt = Number((BigInt(post.replace(".", "")) + 999n) / 1000n);
+    }
+    const deadline = confirmedAt + TOPIC_CHOICE_WAIT_MS;
+    if (Number.isSafeInteger(deadline)) this.setMeta(key, String(deadline));
+  }
+
+  private queueHeadFollowupLinks(output: OutputRecord, remoteId: string): void {
+    const { platform } = output.route;
+    const key = `${platform}-head-followups:${output.id}`;
     const saved = this.getMeta(key);
     if (!saved) return;
     const owner = this.input(output.sourceId);
@@ -1736,21 +1891,30 @@ export class Store implements StorePort {
     const guild = output.route.guildId;
     const channel = output.route.threadId ?? output.route.channelId;
     const snowflake = /^\d{1,20}$/u;
+    const slack = platform === "slack";
+    const messageId = slack ? /^\d{1,20}\.\d{6}$/u : snowflake;
     if (owner?.target !== "main" || owner.state !== "done"
-      || (owner.messageId === null ? !owner.interactionId || target !== undefined : target?.messageId !== owner.messageId)
-      || !snowflake.test(channel) || guild !== null && !snowflake.test(guild) || !snowflake.test(remoteId)) return;
-    const url = `https://discord.com/channels/${guild ?? "@me"}/${channel}/${remoteId}`;
+      || (owner.messageId === null ? !(slack ? owner.invocationId : owner.interactionId) || target !== undefined
+        : !slack && target?.messageId !== owner.messageId)
+      || !slack && (!snowflake.test(channel) || guild !== null && !snowflake.test(guild))) return;
+    if (!messageId.test(remoteId)) {
+      // A file receipt confirms publication, not an exact Slack message.
+      if (slack && remoteId.startsWith("file:")) this.db.query("DELETE FROM metadata WHERE key = ?").run(key);
+      return;
+    }
+    const url = slack ? null : `https://discord.com/channels/${guild ?? "@me"}/${channel}/${remoteId}`;
     const physical = new Set(owner.messageId === null ? [] : [owner.messageId]);
     for (const id of JSON.parse(saved) as string[]) {
       const source = this.input(id);
       if (source?.target !== "main" || source.state !== "done" || source.generation !== owner.generation
-        || !source.messageId || !snowflake.test(source.messageId) || physical.has(source.messageId)
+        || !source.messageId || !messageId.test(source.messageId) || physical.has(source.messageId)
         || routeKey(source.route) !== routeKey(output.route) || this.ownerSource(id)?.id !== id
         || this.getMeta(`steering-owner:${id}`) !== owner.id) continue;
       physical.add(source.messageId);
       this.queueOutput({ id: `${output.id}:joined:${id}`, sourceId: id, route: source.route,
-        replyTo: { route: physicalRoute(source.route), messageId: source.messageId, requireExisting: true },
-        text: `이 후속 메시지와 함께 처리한 [HEAD 통합 답변](<${url}>)` });
+        replyTo: { route: physicalRoute(source.route), messageId: source.messageId, requireExisting: true,
+          ...(slack ? { joinedAnswerId: remoteId } : {}) },
+        text: url ? `이 후속 메시지와 함께 처리한 [HEAD 통합 답변](<${url}>)` : "" });
     }
     // Commit the canonical send receipt and its dependent notices together.
     this.db.query("DELETE FROM metadata WHERE key = ?").run(key);
@@ -1843,7 +2007,7 @@ export class Store implements StorePort {
 
   private sentLaneModelPicker(source: InputRecord) {
     const selection = source.pickerSelection;
-    if (source.route.platform !== "discord" || selection?.target !== "lane" || selection.confirmed !== undefined
+    if ((source.route.platform !== "discord" && source.route.platform !== "slack") || selection?.target !== "lane" || selection.confirmed !== undefined
       || source.id !== `picker:${selection.outputId}`) return null;
     const card = this.output(selection.outputId);
     const picker = card?.picker;
@@ -2122,9 +2286,13 @@ export class Store implements StorePort {
 
   recoverDeliveries(): void {
     this.db.transaction(() => {
+      const gateway = this.hasGatewayEffects();
+      // Distinguish a complete receipt already durable at startup from one
+      // arriving after the old send has been quarantined. Never clear a prior hold.
+      if (gateway) this.recoverSlackDeliveries();
       this.db.query("UPDATE outputs SET state = 'uncertain', error = ? WHERE state = 'sending'")
         .run("Delivery interrupted before a durable receipt; reconcile before retrying.");
-      if (!this.db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'gateway_effects'").get()) return;
+      if (!gateway) return;
       const retired = this.db.query<OutputRow, []>(`SELECT * FROM outputs WHERE state = 'uncertain' AND remote_id IS NULL
         AND (${retiredScopeId("id")} OR ${retiredScopeId("source_id")})`).all();
       const attempts = this.db.query<{ output: string; rejected: number }, [string]>(`SELECT
@@ -2147,6 +2315,155 @@ export class Store implements StorePort {
         }
       }
     }).immediate();
+  }
+
+  private hasGatewayEffects(): boolean {
+    return this.db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'gateway_effects'").get() !== null;
+  }
+
+  private gatewaySendAttempts(id: string, limit: number): GatewaySendAttempt[] {
+    return this.db.query<GatewaySendAttempt, [string, number]>(`SELECT id, arguments,
+      CASE WHEN state = 'complete' AND json_valid(result) THEN result END AS result
+      FROM gateway_effects WHERE operation = 'send'
+        AND (CASE WHEN json_valid(arguments) THEN json_extract(arguments, '$[0].id') END) = ? LIMIT ?`).all(id, limit);
+  }
+
+  reconcileSlackOutput(id: string): boolean {
+    return this.db.transaction(() => {
+      const output = this.output(id);
+      return output?.state === "sending" && output.route.platform === "slack"
+        && this.hasGatewayEffects() && this.reconcileSlackPlainPost(output);
+    }).immediate();
+  }
+
+  reconcileSlackJoinedOutput(id: string): boolean {
+    return this.db.transaction(() => {
+      const output = this.output(id);
+      return output?.state === "sending" && this.isSlackJoinedNotice(output)
+        && this.hasGatewayEffects() && this.reconcileSlackJoinedReceipt(output);
+    }).immediate();
+  }
+
+  private recoverSlackDeliveries(): void {
+    const sending = this.db.query<OutputRow, []>(`SELECT * FROM outputs
+      WHERE state = 'sending' AND remote_id IS NULL AND json_extract(route, '$.platform') = 'slack'
+        AND (id IN (source_id || ':workspace', source_id || ':restart-ack')
+          OR EXISTS (SELECT 1 FROM metadata WHERE key = 'kickoff-output:' || outputs.source_id AND value = outputs.id)
+          OR json_type(reply_to, '$.joinedAnswerId') = 'text')
+      ORDER BY sequence`).all();
+    for (const row of sending) {
+      const output = toOutput(row);
+      if (output.id !== `${output.sourceId}:workspace` && this.isSlackJoinedNotice(output)) this.reconcileSlackJoinedReceipt(output);
+      else this.reconcileSlackPlainPost(output);
+    }
+  }
+
+  private reconcileSlackPlainPost(output: OutputRecord): boolean {
+    const source = this.input(output.sourceId);
+    if (output.remoteId !== null || !source || !this.isSlackPlainPost(output, source) || !this.isScopedSlackPlainPost(output, source)) return false;
+    const attempts = this.gatewaySendAttempts(output.id, 2);
+    const receipt = attempts.length === 1 ? attempts[0] : undefined;
+    if (!receipt?.result || !isDeepStrictEqual(JSON.parse(receipt.arguments), [output])) return false;
+    const result = parseGatewaySendResult(receipt.result);
+    // A definitive non-post is terminal for these outputs, even if the
+    // provider asked for a delay. Only a joined link has a retry contract.
+    if (gatewaySendRejection(result)) {
+      this.finishOutput(output.id, "failed", undefined, "Messenger rejected delivery");
+      return true;
+    }
+    const remoteId = gatewaySendSuccess(result);
+    if (remoteId === null || !this.slackPlainPostTimestamp({ ...output, state: "sent", remoteId }, source)) return false;
+    this.finishOutput(output.id, "sent", remoteId);
+    return true;
+  }
+
+  private isScopedSlackPlainPost(output: OutputRecord, source: InputRecord): boolean {
+    if (output.id === `${source.id}:workspace`) {
+      return source.state === "pending" && source.target === null && this.getMeta(`user-source:${source.id}`) === "true";
+    }
+    if (output.id !== `${source.id}:restart-ack`) {
+      return source.state === "pending" && this.getMeta(`kickoff-output:${source.id}`) === output.id
+        && this.db.query(`SELECT 1 FROM lane_sources JOIN lanes ON lanes.id = lane_sources.lane_id
+          WHERE source_id = ? AND lane_id = ? AND lanes.route_key = ?`).get(source.id, source.target, routeKey(source.route)) !== null;
+    }
+    if (source.state !== "done" || source.target !== "main" || source.pickerSelection
+      || this.getMeta(`user-source:${source.id}`) !== "true" || this.getMeta(`handoff-source:${source.id}`) !== null) return false;
+    // This proof only confirms the original acknowledgement. The restart
+    // coordinator still owns checkpoint, native ownership and handoff checks.
+    const saved = this.db.query<{ value: string }, [string]>(`SELECT value FROM metadata
+      WHERE key = 'head:restart-fence' AND json_valid(value)
+        AND value = (SELECT value FROM metadata WHERE key = ?)`).get(`head:restart:${source.id}`);
+    if (!saved) return false;
+    const fence: unknown = JSON.parse(saved.value);
+    return !!fence && typeof fence === "object"
+      && "state" in fence && fence.state === "acknowledging"
+      && "inputId" in fence && fence.inputId === source.id
+      && "ackOutputId" in fence && fence.ackOutputId === output.id
+      && "requestId" in fence && typeof fence.requestId === "string" && !!fence.requestId
+      && "ownerPid" in fence && typeof fence.ownerPid === "number" && Number.isSafeInteger(fence.ownerPid) && fence.ownerPid > 0
+      && "sessionId" in fence && typeof fence.sessionId === "string" && !!fence.sessionId
+      && "sessionFile" in fence && typeof fence.sessionFile === "string" && !!fence.sessionFile
+      && (("stopBoundary" in fence ? fence.stopBoundary : null) ?? null) === this.getMeta("gateway:operator-stop");
+  }
+
+  private isSlackPlainPost(output: OutputRecord, source: InputRecord): boolean {
+    return routeKey(source.route) === routeKey(output.route) && Boolean(output.text.trim())
+      && !output.replyTo && !output.editOf && !output.picker && !output.resultAttachment && !output.status;
+  }
+
+  private slackPlainPostTimestamp(output: OutputRecord, source: InputRecord): string | null {
+    if (!this.isSlackPlainPost(output, source)) return null;
+    const post = slackOutputTimestamp(this, output);
+    const first = output.remoteId;
+    // Opening handoffs copy the owner's message ID but change the route. Only
+    // the recorded origin can tell whether that ID belongs to this Slack clock.
+    const originId = this.getMeta(`handoff-source:${source.id}`);
+    const origin = originId === null ? source : this.input(originId);
+    if (!origin) return null;
+    const sameSlackChannel = origin.route.platform === "slack" && origin.route.accountId === output.route.accountId
+      && origin.route.channelId === output.route.channelId;
+    if (!post || !first || compareMessageIds("slack", first, "0.000000") !== 1
+      || sameSlackChannel && origin.messageId !== null && compareMessageIds("slack", first, origin.messageId) !== 1
+      || source.route.threadId !== null && compareMessageIds("slack", first, source.route.threadId) !== 1) return null;
+    return post;
+  }
+
+  private reconcileSlackJoinedReceipt(output: OutputRecord): boolean {
+    const { at, count, priorAttemptIds } = this.slackJoinedRetry(output.id);
+    if (!priorAttemptIds || priorAttemptIds.length !== count || count > SLACK_JOINED_RETRY_LIMIT) return false;
+    const attempts = this.gatewaySendAttempts(output.id, count + 2);
+    if (attempts.length !== count + 1) return false;
+    const current = attempts.find(attempt => !priorAttemptIds.includes(attempt.id));
+    if (!current?.result || priorAttemptIds.some(id => !attempts.some(attempt => attempt.id === id))) return false;
+    for (const attempt of attempts) {
+      if (!attempt.result || !isDeepStrictEqual(JSON.parse(attempt.arguments), [output])) return false;
+      if (attempt !== current && gatewaySendRejection(parseGatewaySendResult(attempt.result))?.retryAfterMs === undefined) return false;
+    }
+
+    const result = parseGatewaySendResult(current.result);
+    const remoteId = gatewaySendSuccess(result);
+    if (remoteId !== null) {
+      const reply = output.replyTo;
+      const root = output.route.threadId;
+      if (!reply?.joinedAnswerId || !/^\d{1,20}\.\d{6}$/u.test(remoteId)
+        || compareMessageIds("slack", remoteId, "0.000000") !== 1
+        || compareMessageIds("slack", remoteId, reply.messageId) !== 1
+        || compareMessageIds("slack", remoteId, reply.joinedAnswerId) !== 1
+        || root !== null && compareMessageIds("slack", remoteId, root) !== 1) return false;
+      this.finishOutput(output.id, "sent", remoteId);
+      return true;
+    }
+
+    const rejection = gatewaySendRejection(result);
+    if (!rejection) return false;
+    if (rejection.retryAfterMs !== undefined && count < SLACK_JOINED_RETRY_LIMIT) {
+      const completed = this.getMeta(`${SLACK_JOINED_REJECTED_AT}${current.id}`);
+      const completedAt = completed !== null && /^\d+$/u.test(completed) ? Number(completed) : NaN;
+      if (!Number.isSafeInteger(completedAt) || completedAt < (at ?? 0)) return false;
+      if (this.recordSlackJoinedRetry(output.id, count, completedAt, rejection.retryAfterMs)) return true;
+    }
+    this.finishOutput(output.id, "failed", undefined, "Gateway recorded definitive non-delivery");
+    return true;
   }
 
   getMeta(key: string): string | null {

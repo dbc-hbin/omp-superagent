@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 
 use self::api::{CommandsGrant, Method, Slack};
 use self::manifest::Manifest;
-use super::{Api, catalog, redact};
+use super::{Api, redact};
+use crate::commands::slack_catalog as catalog;
 
 const INSPECTION: &str = "Slack command inspection failed: configured workspace, bot/app identity, Socket Mode, or manifest export could not be verified. No mutation was attempted; raw API details suppressed. No automatic retry was attempted.";
 const VALIDATION: &str = "Slack manifest validation failed. No mutation was attempted; raw API details suppressed. The explicit configuration credential needs app_configurations:write. No automatic retry was attempted.";

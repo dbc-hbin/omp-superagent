@@ -197,10 +197,10 @@ impl Pickers {
             return Ok(None);
         }
         let scope = match (spec.kind, route["platform"].as_str(), &spec.model_targets) {
-            (Kind::Model, Some("discord"), Some(targets)) if targets.lane.is_some() => {
+            (Kind::Model, Some("discord" | "slack"), Some(targets)) if targets.lane.is_some() => {
                 ModelScope::AwaitingTarget
             }
-            (Kind::Model, Some("discord"), Some(_)) => ModelScope::Selected(ModelTarget::Head),
+            (Kind::Model, Some("discord" | "slack"), Some(_)) => ModelScope::Selected(ModelTarget::Head),
             _ => ModelScope::Unscoped,
         };
         let entry = Entry {

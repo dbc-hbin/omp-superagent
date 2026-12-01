@@ -6,6 +6,7 @@ fn normalizes_only_exact_owner_command_spellings() {
         ("!resolve held-input", "/resolve held-input"),
         ("!effort\u{feff}high", "/effort\u{feff}high"),
         ("!fast", "/fast"),
+        ("!usage-reset", "/usage-reset"),
         ("!resolved", "!resolved"),
         ("quoted !resolve", "quoted !resolve"),
         (" !new request", " !new request"),
@@ -30,7 +31,7 @@ fn normalizes_only_exact_owner_command_spellings() {
 
 #[test]
 fn slash_ingress_accepts_only_the_registered_names_and_argument_contract() {
-    for command in crate::commands::catalog() {
+    for command in crate::commands::slack_catalog() {
         let name = format!("/superagent-{}", command.name);
         assert_eq!(
             slash_text(&name, " \n "),

@@ -58,11 +58,17 @@ export function leadingWorkflow(text: string): WorkflowName | null {
   return leadingInvocation(text)?.name ?? null;
 }
 
-/** Telegram's entity view can corroborate a written selector, but cannot supply one. */
-export function ownerWorkflowRequest(input: Inbound, task: string): {
+/** Placement and formatting views may not supply an otherwise absent written selector. */
+export function ownerWorkflowRequest(input: Inbound, task: string, unverifiedSlackPlacementTask = false): {
   readonly name: WorkflowName | null;
   readonly projection?: { readonly text: string; readonly selectorChanged: boolean };
 } {
+  if (input.route.platform === "slack" && !input.pickerSelection
+    && (unverifiedSlackPlacementTask || input.routingText !== undefined && input.routingText !== input.text)) {
+    const exposed = leadingInvocation(task);
+    // Do not pass a newly leading selector to OMP's native matcher either.
+    return exposed ? { name: null, projection: { text: task.slice(exposed.length), selectorChanged: true } } : { name: null };
+  }
   if (input.route.platform !== "telegram" || input.pickerSelection || input.routingText === input.text)
     return { name: leadingWorkflow(task) };
 

@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { physicalRoute, routeKey, type Inbound, type InputRecord, type Lane, type Route, type StorePort } from "../contracts";
-import { compareMessageIds } from "../routing/message-order";
 import type { CronJobs, CronPrJob } from "../cron/cron-jobs";
 import type { CronPrCandidate, CronPrIntake } from "../cron/cron-pr-intake";
-import { hasIntakeReplyRoute, intakeThreadKey, intakeStatusKey, intakeWorkId, intakeWorkPrefix } from "./pr-intake-work";
+import { hasIntakeReplyRoute, intakeThreadKey, intakeStatusKey, intakeWorkId, intakeWorkPrefix, prCronCommand } from "./pr-intake-work";
+import { afterPrMessage, isPrMessageId, prPhysicalEvent, prSentOrder } from "./pr-intake-order";
 import { hasExactJsonPropertyCount } from "./pr-github-schema";
 import { inspectIntakeMerge, mergeIntakePull } from "./pr-intake-github";
 import { applyIntakeFix, intakeFixDigest, parseIntakeFix, reconcileIntakeFix } from "./pr-intake-fix";
@@ -102,6 +102,7 @@ export class PrReviews {
         || routeKey(parent) !== routeKey(active.source.route) || source.route.threadId !== offer.remoteId
         || (source.state !== "pending" && source.state !== "done")
         || !source.id.startsWith(intakeWorkPrefix) || source.messageId !== null || source.interactionId !== undefined
+        || source.invocationId !== undefined
         || this.store.getMeta(`user-source:${source.id}`) !== null)
         throw new PrControlError("등록한 자동 단계 또는 원래 PR·스레드 영수증을 확인하지 못했습니다.");
     } else if (this.cron.requireActivePrJob(source, r.job, parent).epoch !== r.epoch)
@@ -124,7 +125,7 @@ export class PrReviews {
     }
     const lane = this.store.headLanePlacement(r.opener);
     if (!lane || lane === "unverified" || lane.id !== r.laneId || !lane.route.threadId || lane.remote)
-      throw new PrControlError("스레드 생성·레인 배정·시작 메시지 중 확인되지 않은 단계가 있습니다. 원래 명령과 Discord 전송 기록을 대조하세요. 스레드를 다시 만들지 않습니다.");
+      throw new PrControlError("스레드 생성·레인 배정·시작 메시지 중 확인되지 않은 단계가 있습니다. 원래 명령과 메신저 전송 기록을 대조하세요. 스레드를 다시 만들지 않습니다.");
     return lane;
   }
 
@@ -150,19 +151,20 @@ export class PrReviews {
 
   async advance(r: ReviewRound, observedHead: string | null, policy: NonNullable<ReturnType<CronJobs["prPolicy"]>>,
     signal: AbortSignal, verifyRound: () => void): Promise<{ text: string; nextHead: string | null }> {
+    const command = prCronCommand(this.store.input(r.source)?.route.platform ?? "discord");
     const manual = this.effect(r);
-    if (manual) return { text: `별도의 소유자 명령 ${manual.action}: ${manual.state}. /cron pr-status ${r.job} ${r.number}`, nextHead: null };
+    if (manual) return { text: `별도의 소유자 명령 ${manual.action}: ${manual.state}. ${command} pr-status ${r.job} ${r.number}`, nextHead: null };
     const input = this.store.input(r.inputId);
     if (!input || input.state === "pending" || input.state === "submitted" || input.state === "uncertain")
       return { text: `PR #${r.number} ${r.head}: 검토 ${input?.state ?? "미확인"}.`, nextHead: null };
     if (input.state === "cancelled" && observedHead === r.head) {
       const why = this.store.output(`${r.inputId}:held`)?.text ?? "검토가 취소되어 이 SHA에는 완료된 결과가 없습니다.";
-      return { text: `${why} 원인을 해결한 뒤 이 스레드에서 /cron pr-review ${r.job} ${r.number} ${r.head}`, nextHead: null };
+      return { text: `${why} 원인을 해결한 뒤 이 스레드에서 ${command} pr-review ${r.job} ${r.number} ${r.head}`, nextHead: null };
     }
     const answer = this.answer(r);
     const material = this.store.getMeta(materialKey(r));
     if (input.state === "done" && !answer)
-      return { text: "원래 검토 답변의 Discord 전달이 확인되지 않아 새 검토·쓰기를 보류했습니다.", nextHead: null };
+      return { text: "원래 검토 답변의 전달이 확인되지 않아 새 검토·쓰기를 보류했습니다.", nextHead: null };
     const rank = { review: 1, fix: 2, merge: 3 } as const;
     const verify = (stage: PrIntakeMode) => {
       verifyRound();
@@ -195,7 +197,9 @@ export class PrReviews {
   approvalAt(command: Inbound, argument: string): string | null {
     const { route } = command;
     const match = args.exec(argument);
-    if (!match || (match[1] !== "pr-fix" && match[1] !== "pr-merge") || !match[2] || !route.threadId) return null;
+    const event = prPhysicalEvent(command);
+    if (!event || command.attachments.length || !match
+      || (match[1] !== "pr-fix" && match[1] !== "pr-merge") || !match[2] || !route.threadId) return null;
     const r = this.saved(match[2], Number(match[3]));
     if (!r || r.head !== match[4]) return null;
     let lane: Lane;
@@ -205,33 +209,34 @@ export class PrReviews {
     if (!answer) return null;
     const input = this.store.input(r.inputId);
     const output = this.store.output(`${r.inputId}:answer`);
+    const sentOrder = output && prSentOrder(this.store, output);
     // A Gateway catch-up may admit an earlier physical owner message only
     // after the answer has been sent. It is not a later confirmation.
-    const event = command.messageId ?? command.interactionId;
-    if (!output?.remoteId || !event || compareMessageIds("discord", event, output.remoteId) !== 1) return null;
-    return digest(JSON.stringify([r.inputId, r.epoch, input?.requestId, input?.generation, output.remoteId, answer]));
+    if (!sentOrder || !afterPrMessage(event.platform, event.timestamp, sentOrder)) return null;
+    return digest(JSON.stringify([r.inputId, r.epoch, input?.requestId, input?.generation, sentOrder, answer]));
   }
 
-  private next(r: ReviewRound): string {
+  private next(r: ReviewRound, command: string): string {
     const text = this.answer(r);
     const cmd = `${r.job} ${r.number} ${r.head}`;
     const state = this.store.input(r.inputId)?.state ?? "not admitted";
     if (!text) return `${r.head}: ${state}. 검토 답변의 전송이 확인되기 전에는 병합하거나 수정할 수 없습니다.`;
     if (approved(text)) return prIntakeManualHold(this.store, r, "pr-merge", r.head)
-      ?? `검토한 SHA: ${r.head}. 현재 CI·보호 규칙을 다시 확인한 뒤 병합하려면 이 스레드에서 /cron pr-merge ${cmd}`;
+      ?? `검토한 SHA: ${r.head}. 현재 CI·보호 규칙을 다시 확인한 뒤 병합하려면 이 스레드에서 ${command} pr-merge ${cmd}`;
     const fix = parseIntakeFix(text);
     if (fix) return prIntakeManualHold(this.store, r, "pr-fix", r.head)
-      ?? `수정 제안: ${fix.path}. 위 답변의 정확한 변경을 확인한 뒤 이 스레드에서 /cron pr-fix ${cmd} ${intakeFixDigest(r.repository, r.number, r.head, fix)}`;
-    return `병합 승인 없음. 수정 후 이 스레드에서 /cron pr-review ${r.job} ${r.number} <새 HEAD SHA> 로 다시 검토하세요.`;
+      ?? `수정 제안: ${fix.path}. 위 답변의 정확한 변경을 확인한 뒤 이 스레드에서 ${command} pr-fix ${cmd} ${intakeFixDigest(r.repository, r.number, r.head, fix)}`;
+    return `병합 승인 없음. 수정 후 이 스레드에서 ${command} pr-review ${r.job} ${r.number} <새 HEAD SHA> 로 다시 검토하세요.`;
   }
 
   async control(input: InputRecord, argument: string, options: {
     readonly signal: AbortSignal; readonly verify: () => void;
     readonly newLaneId: string; readonly place: (round: ReviewRound, first: boolean) => Promise<void>;
   }): Promise<string> {
+    const command = prCronCommand(input.route.platform);
     const match = args.exec(argument);
     if (!match || input.attachments.length || input.pickerSelection || input.target !== "main")
-      throw new PrControlError("형식: /cron pr-status JOB NUMBER | pr-review/pr-merge JOB NUMBER SHA | pr-fix JOB NUMBER SHA DIGEST (첨부 없이 새 소유자 명령)");
+      throw new PrControlError(`형식: ${command} pr-status JOB NUMBER | pr-review/pr-merge JOB NUMBER SHA | pr-fix JOB NUMBER SHA DIGEST (첨부 없이 새 소유자 명령)`);
     const [, verb, jobId, n, head, hash] = match;
     const action = verb as Action;
     const number = Number(n);
@@ -241,6 +246,8 @@ export class PrReviews {
     const job = this.cron.requireActivePrJob(input, jobId, parent);
     if (this.store.getMeta(`pr-control-epoch:${input.id}`) !== job.epoch)
       throw new PrControlError("명령 접수 이후 등록이 변경되었습니다. 현재 등록을 확인한 뒤 새 명령을 보내세요.");
+    if (input.route.platform === "slack" && !this.cron.followsPrEpoch(input, job))
+      throw new PrControlError(`현재 등록 이후에 보낸 Slack 명령임을 확인할 수 없습니다. 새 ${command} 명령을 보내세요.`);
     const candidate = this.intake.candidate(job, number);
     if (!candidate) throw new PrControlError("이 등록에서 발견한 PR이 아닙니다.");
     let previous = this.saved(jobId, number);
@@ -248,16 +255,23 @@ export class PrReviews {
     if (action === "pr-status" && automaticStatus && !input.route.threadId)
       return automaticStatus;
     let anchored = false;
-    const anchor = this.store.getMeta(intakeThreadKey(jobId, number));
-    const offer = !previous && anchor ? this.store.output(candidate.outputId) : null;
-    const declined = offer?.state === "sent" && !!offer.remoteId && routeKey(parent) === routeKey(offer.route)
-      && anchor === `rejected:${offer.remoteId}`;
+    const threadKey = intakeThreadKey(jobId, number);
+    const anchor = this.store.getMeta(threadKey);
+    const slackAlert = input.route.platform === "slack" && input.route.threadId !== null;
+    const offer = !previous && (anchor || slackAlert) ? this.store.output(candidate.outputId) : null;
+    const sentRoot = offer?.state === "sent" && offer.sourceId === job.sourceId
+      && routeKey(parent) === routeKey(offer.route) && isPrMessageId(parent.platform, offer.remoteId) ? offer.remoteId : null;
+    const declined = sentRoot !== null && anchor === `rejected:${sentRoot}`;
     if (!previous && anchor && !declined) {
-      anchored = action === "pr-review" && input.route.threadId === anchor && offer?.state === "sent"
-        && offer.remoteId === anchor && routeKey(parent) === routeKey(offer.route) && !this.store.laneForRoute(input.route);
+      anchored = action === "pr-review" && input.route.threadId === anchor && sentRoot === anchor
+        && !this.store.laneForRoute(input.route);
       if (!anchored)
         throw new PrControlError("자동 스레드 생성 영수증이 있습니다. 원래 알림의 스레드를 확인하세요. 두 번째 스레드는 만들지 않습니다.");
     }
+    const claimSlackRoot = !previous && anchor === null && slackAlert && sentRoot === input.route.threadId
+      && action === "pr-review" && input.messageId !== null && afterPrMessage("slack", input.messageId, sentRoot)
+      && !this.store.laneForRoute(input.route);
+    if (claimSlackRoot) anchored = true;
     const verify = () => {
       options.verify();
       if (this.store.input(input.id)?.state !== "pending" || this.cron.requireActivePrJob(input, jobId, parent).epoch !== job.epoch)
@@ -271,7 +285,7 @@ export class PrReviews {
       && opener?.state === "cancelled" && opener.route.threadId === null
       && this.store.getMeta(`handoff-route:${previous.opener}`) === null
       && !this.store.input(`handoff:${previous.opener}:lane`) && !this.store.lane(previous.laneId)) previous = null;
-    // Discord uses the starter message snowflake as its thread ID. A fresh
+    // Discord and Slack use the starter message ID as the thread ID. A fresh
     // owner command inside that exact thread can finish a lost create receipt
     // without repeating createThread or adopting a thread by name.
     const destination = previous && this.store.getMeta(`handoff-route:${previous.opener}`);
@@ -286,21 +300,24 @@ export class PrReviews {
       previous = null;
     }
     if (!previous) {
-      if (input.route.threadId && !anchored || action !== "pr-review" || !head) throw new PrControlError("원래 등록한 부모 채널에서 /cron pr-review JOB NUMBER SHA 를 보내세요.");
+      if (input.route.threadId && !anchored || action !== "pr-review" || !head)
+        throw new PrControlError(`원래 등록한 부모 채널에서 ${command} pr-review JOB NUMBER SHA 를 보내세요.`);
       if (head !== candidate.head) throw new PrControlError("최초 검토는 원래 제안에 표시된 SHA를 지정해야 합니다. 이후 변경은 전용 스레드에서 검토하세요.");
     } else {
       if (!input.route.threadId) {
         if (previous.opener === input.id && !this.store.headLanePlacement(input.id)) {
           throw new PrControlError("이전 배정이 중단되었습니다. 원래 명령·스레드의 실제 상태를 확인하세요. 자동으로 반복하지 않습니다.");
         }
-        return `이 PR에는 이미 전용 레인이 있습니다: <#${this.placed(previous).route.threadId}>. 그 스레드에서 /cron pr-status ${jobId} ${number}`;
+        const root = this.placed(previous).route.threadId;
+        const thread = input.route.platform === "slack" ? `Slack 스레드 (${root})` : `<#${root}>`;
+        return `이 PR에는 이미 전용 레인이 있습니다: ${thread}. 그 스레드에서 ${command} pr-status ${jobId} ${number}`;
       }
       const lane = this.placed(previous);
       if (routeKey(lane.route) !== routeKey(input.route)) throw new PrControlError("이 PR의 원래 스레드가 아닙니다.");
       if (lane.workState !== "open" && action !== "pr-status") throw new PrControlError("원래 PR 레인이 중단되었습니다. 먼저 해당 레인의 상태를 확인하세요.");
       const effect = this.effect(previous);
       if (effect?.state === "unknown") {
-        if (action !== "pr-status") throw new PrControlError(`GitHub 요청 ${effect.source} 결과 미확인. /cron pr-status ${jobId} ${number} 로 읽기 전용 확인하세요. 반복 실행하지 않습니다.`);
+        if (action !== "pr-status") throw new PrControlError(`GitHub 요청 ${effect.source} 결과 미확인. ${command} pr-status ${jobId} ${number} 로 읽기 전용 확인하세요. 반복 실행하지 않습니다.`);
         const fix = parseIntakeFix(this.answer(previous) ?? "");
         const target = JSON.parse(this.store.getMeta(materialKey(previous)) ?? "null");
         const result = effect.action === "pr-merge" && typeof target?.baseRef === "string" && typeof target.baseSha === "string"
@@ -315,7 +332,7 @@ export class PrReviews {
       }
       if (effect?.state === "confirmed") {
         if (action !== "pr-review" || effect.action === "pr-merge" || head === previous.head)
-          return `GitHub 확인: ${effect.action} ${effect.sha}. ${effect.action === "pr-fix" ? `이 스레드에서 /cron pr-review ${jobId} ${number} ${effect.sha} 로 새 HEAD를 다시 검토하세요.` : "종료되었습니다."}`;
+          return `GitHub 확인: ${effect.action} ${effect.sha}. ${effect.action === "pr-fix" ? `이 스레드에서 ${command} pr-review ${jobId} ${number} ${effect.sha} 로 새 HEAD를 다시 검토하세요.` : "종료되었습니다."}`;
       }
       if (action === "pr-status") {
         if (previous.automation && this.needsReconciliation(previous)) {
@@ -329,8 +346,8 @@ export class PrReviews {
           return result.message;
         }
         return previous.epoch === job.epoch && (!previous.automation || this.cron.prPolicy(job.id)?.revision === previous.automation.revision)
-          ? [automaticStatus, this.next(previous)].filter(Boolean).join("\n")
-          : `이전 등록의 검토입니다. 이 스레드에서 /cron pr-review ${jobId} ${number} <현재 HEAD SHA> 로 다시 검토하세요.`;
+          ? [automaticStatus, this.next(previous, command)].filter(Boolean).join("\n")
+          : `이전 등록의 검토입니다. 이 스레드에서 ${command} pr-review ${jobId} ${number} <현재 HEAD SHA> 로 다시 검토하세요.`;
       }
       const hold = prIntakeManualHold(this.store, previous, action, head);
       if (hold) throw new PrControlError(hold);
@@ -373,11 +390,11 @@ export class PrReviews {
         }
         if (result.status === "merged" || result.status === "applied") {
           this.store.setMeta(effectKey(previous), JSON.stringify({ source: input.id, action, state: "confirmed", sha: result.sha } satisfies Effect));
-          return result.status === "merged" ? `GitHub 병합 확인: ${result.sha}` : `GitHub 수정 커밋 확인: ${result.sha}. /cron pr-review ${jobId} ${number} ${result.sha}`;
+          return result.status === "merged" ? `GitHub 병합 확인: ${result.sha}` : `GitHub 수정 커밋 확인: ${result.sha}. ${command} pr-review ${jobId} ${number} ${result.sha}`;
         }
         if (result.status === "blocked" && this.effect(previous)?.source === input.id)
           this.store.setMeta(effectKey(previous), "null"); // Definitive refusal, not an ambiguous request.
-        return `GitHub ${result.status}: ${result.reason}. /cron pr-status ${jobId} ${number}`;
+        return `GitHub ${result.status}: ${result.reason}. ${command} pr-status ${jobId} ${number}`;
       }
       const old = this.store.input(previous.inputId);
       if (old?.state === "pending" || old?.state === "submitted" || old?.state === "uncertain")
@@ -388,10 +405,11 @@ export class PrReviews {
     const round: ReviewRound = { job: jobId, number, repository: job.repository, laneId, opener: previous?.opener ?? input.id,
       repositoryId: candidate.repositoryId, ownerId: candidate.ownerId,
       head, source: input.id, epoch: job.epoch, inputId: `handoff:${input.id}:${previous ? laneId : "lane"}` };
+    if (claimSlackRoot && sentRoot !== null) this.store.setMeta(threadKey, sentRoot);
     this.store.setMeta(scopeKey(jobId, number), JSON.stringify(round));
     this.store.setMeta(pointer(laneId), scopeKey(jobId, number));
     this.store.setMeta(`topic-owner:${input.id}`, laneId);
     await options.place(round, !previous);
-    return `PR #${number} 검토를 접수했습니다. 결과 확인: /cron pr-status ${jobId} ${number}`;
+    return `PR #${number} 검토를 접수했습니다. 결과 확인: ${command} pr-status ${jobId} ${number}`;
   }
 }

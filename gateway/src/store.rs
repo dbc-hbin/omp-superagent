@@ -18,6 +18,7 @@ mod hibernation;
 mod ingress;
 mod restart;
 mod rotation;
+pub(crate) mod slack_context;
 #[cfg(test)]
 mod tests;
 
@@ -67,7 +68,10 @@ impl Store {
                id TEXT PRIMARY KEY, operation TEXT NOT NULL, arguments TEXT NOT NULL,
                state TEXT NOT NULL CHECK(state IN ('attempted','complete')),
                result TEXT
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS gateway_effects_send_output ON gateway_effects(
+               CASE WHEN json_valid(arguments) THEN json_extract(arguments, '$[0].id') END
+             ) WHERE operation = 'send';",
         )?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempted: bool = tx.query_row(
@@ -120,10 +124,9 @@ impl Store {
         set_meta(&db, key, value)
     }
 
-    pub(crate) fn insert_meta_if_absent(
+    pub(crate) fn insert_meta_if_absent<'a>(
         &self,
-        keys: impl IntoIterator<Item = String>,
-        value: &str,
+        entries: impl IntoIterator<Item = (String, &'a str)>,
     ) -> Result<()> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -131,7 +134,7 @@ impl Store {
             let mut insert = tx.prepare(
                 "INSERT INTO metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
             )?;
-            for key in keys {
+            for (key, value) in entries {
                 if insert.execute(params![key, value])? == 0 {
                     anyhow::ensure!(
                         get_meta(&tx, &key)?.as_deref() == Some(value),
@@ -211,10 +214,29 @@ impl Store {
     }
 
     pub fn finish_effect(&self, id: &str, result: &Value) -> Result<()> {
-        self.db()?.execute(
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "UPDATE gateway_effects SET state='complete',result=? WHERE id=?",
             params![serde_json::to_string(result)?, id],
         )?;
+        if result["ok"] == false
+            && result["certainty"] == "rejected"
+            && result["retryAfterMs"].as_u64().is_some()
+        {
+            // A joined notice advertises a retry only before posting starts.
+            // Commit the real retry clock with that durable rejection, before
+            // the HEAD may lose IPC or exit without recording the route fence.
+            tx.execute(
+                "INSERT INTO metadata(key,value)
+                 SELECT 'gateway:slack-joined-rejected-at:' || id, ?2
+                 FROM gateway_effects WHERE id=?1 AND operation='send'
+                   AND json_extract(arguments, '$[0].route.platform') = 'slack'
+                   AND json_type(arguments, '$[0].replyTo.joinedAnswerId') = 'text'",
+                params![id, now()?.to_string()],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

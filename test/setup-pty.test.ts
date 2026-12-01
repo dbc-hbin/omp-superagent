@@ -586,7 +586,10 @@ ptyTest("actual traced setup wrapper prepares all messengers privately; explicit
       allowedChannelIds: ["33333"], requireAddressing: false, editProgressInPlace: false,
     });
     expect(config.telegram).toEqual({ tokenEnv: defaultNames[1], ownerId: "246813579", allowedChatIds: ["-97531"] });
-    expect(config.slack).toEqual({ botTokenEnv: defaultNames[2], appTokenEnv: defaultNames[3], ownerId: "UOWNER123", teamId: "TTEAM123", allowedChannelIds: ["CCHANNEL123"] });
+    expect(config.slack).toEqual({
+      botTokenEnv: defaultNames[2], appTokenEnv: defaultNames[3], ownerId: "UOWNER123", teamId: "TTEAM123",
+      allowedChannelIds: ["CCHANNEL123"], requireAddressing: false, allowCrossChannelThreads: false, editProgressInPlace: false,
+    });
     const credentialBytes = await fs.readFile(`${context.config}.env`, "utf8");
     expect(parseEnv(credentialBytes)).toEqual(secrets);
     expect((await fs.stat(`${context.config}.env`)).mode & 0o777).toBe(0o600);

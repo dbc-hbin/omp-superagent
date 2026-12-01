@@ -371,6 +371,14 @@ class MessengerTransport implements Messenger {
     if (this.sendError) throw this.sendError;
     this.sent.push(output);
     for (const waiter of this.sendWaiters) if (this.sent.length >= waiter.count) waiter.resolve();
+    if (output.route.platform === "slack" && output.id === `${output.sourceId}:workspace`) {
+      const source = /:(\d{1,20}\.\d{6}):original$/u.exec(output.sourceId)?.[1];
+      if (source) {
+        const [seconds, micros] = source.split(".");
+        const next = BigInt(seconds) * 1_000_000n + BigInt(micros) + 1n;
+        return `${next / 1_000_000n}.${String(next % 1_000_000n).padStart(6, "0")}`;
+      }
+    }
     return `remote-${output.id}`;
   }
   async setActivity(message: MessageReference, activity: MessageActivity): Promise<void> {
@@ -435,6 +443,7 @@ const route = (threadId: string | null = "10", patch: Partial<Route> = {}): Rout
 });
 const message = (id: string, destination = route(), text = `task ${id}`): Inbound & MessageReference => ({
   id, route: destination, messageId: id, text, receivedAt: 100, attachments: [],
+  ...(destination.platform === "slack" ? { slackVerifiedRoutingBody: true } : {}),
 });
 const headMessage = (id: string, destination = route(), task = `task ${id}`): Inbound & MessageReference =>
   message(id, destination, `/head ${task}`);
@@ -1995,6 +2004,69 @@ test.each([
   expect(f.errors).toEqual([]);
 });
 
+test("Slack unattended PR review uses only the exact confirmed bot alert as its thread root", async () => {
+  const sha = "a".repeat(40);
+  const parent = route(null, { platform: "slack", accountId: "TTEAM:UBOT", authorityId: "UOWNER",
+    guildId: "TTEAM", channelId: "CCHANNEL" });
+  const { runtime, config, store, messenger, main, hosts, launched } = fixture(3, undefined, {
+    readIntakePulls: async () => ({ repositoryId: 50, ownerId: 4, self: "owner",
+      pulls: [{ number: 7, createdAt: Date.now() + 1, author: "contributor", head: sha }] }),
+    prReviewApis: { ...prReviewApis, readIntakeMaterial: async () => JSON.stringify({
+      pull: { base: { ref: "main", sha: "b".repeat(40) }, head: { ref: "change", sha } }, patch: "src/count.ts changed",
+    }) },
+  });
+  config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
+  const send = messenger.send.bind(messenger);
+  let receipt = 0;
+  messenger.send = async output => {
+    await send(output);
+    return `1750000010.${String(++receipt).padStart(6, "0")}`;
+  };
+  messenger.assertRoute = () => {};
+  let botStarter = false;
+  messenger.inspectThread = async destination => ({
+    route: destination, archived: null, botStarter, title: "PR #7", availableTags: [], appliedTags: [], requiresTag: false,
+  });
+  await runtime.start();
+  const ts = "1750000000.000001";
+  const enrollment = { ...message(ts, parent, '/cron pr-add "every 5m" owner/project'),
+    id: `slack:${parent.accountId}:${parent.channelId}:${ts}:original` };
+  await admit(runtime, enrollment);
+  const job = store.output(`${enrollment.id}:head-control`)?.text.match(/[a-f0-9-]{36}/)?.[0];
+  if (!job) throw new Error("Slack PR registration not admitted");
+  const statusKey = `pr-intake-status:${job}:7`;
+  const jobs = new CronJobs(store, config);
+  const write = store.setMeta.bind(store);
+  let ticked = Promise.withResolvers<void>();
+  spyOn(store, "setMeta").mockImplementation((key, value) => {
+    write(key, value);
+    if (key === statusKey) ticked.resolve();
+  });
+  let time = Date.now();
+  const tick = async () => {
+    ticked = Promise.withResolvers<void>();
+    jobs.poll(time += 300_100);
+    await runtime.kick();
+    await ticked.promise;
+    await runtime.kick();
+  };
+  await tick();
+  expect(store.lanes()).toEqual([]);
+  expect(store.getMeta(`pr-intake-thread:${job}:7`)).toBeNull();
+  expect(messenger.threads).toEqual([]);
+  botStarter = true;
+  await tick();
+  const root = store.output("cron-pr:offer:owner/project:7")?.remoteId;
+  const lane = store.lanes()[0];
+  if (!lane || !root) throw new Error("Confirmed Slack alert did not open its restricted lane");
+  await hosts.get(lane.socketPath)?.whenPrompts(1);
+  expect(lane.route).toEqual({ ...parent, threadId: root });
+  expect(store.getMeta(`pr-intake-thread:${job}:7`)).toBe(root);
+  expect(messenger.threads).toEqual([]);
+  expect(launched.at(-1)?.prReviewOnly).toBe(true);
+  expect(main.prompts).toEqual([]);
+});
+
 test.each(["lost create response", "confirmed route before lane binding"] as const)(
   "recover a %s only in its verified Discord thread; a missing native guard receives no patch", async mode => {
   const sha = "a".repeat(40);
@@ -2034,7 +2106,9 @@ test.each(["lost create response", "confirmed route before lane binding"] as con
   await admit(runtime, message("402", parent, `/cron run ${job}`));
   await offer.promise;
   const review = `/cron pr-review ${job} 7 ${sha}`;
-  const creation = anchored ? message("403", parent, review) : applicationCommand("403", parent, review);
+  // A native interaction has an account-scoped input ID, not a starter message ID.
+  const creation = anchored ? message("403", parent, review)
+    : { ...applicationCommand("403", parent, review), id: `discord:${parent.accountId}:interaction:403` };
   if (!anchored) {
     const persist = store.setMeta.bind(store);
     spyOn(store, "setMeta").mockImplementation((key, value) => {
@@ -2608,11 +2682,13 @@ describe("source-bound Discord topic management", () => {
     expect(messenger.threads).toEqual([]);
   });
 
-  function managedThread(instance: ReturnType<typeof fixture>, title = "Original", pid: number | null = null) {
+  function managedThread(instance: ReturnType<typeof fixture>, title = "Original", pid: number | null = null, destination = route("123")) {
     const { store, config, messenger } = instance;
-    const lane = savedLane(store, config, "managed-thread", route("123"), pid);
-    let current: ThreadInfo = { route: lane.route, title, archived: false,
-      requiresTag: false, availableTags: [{ id: "101", name: "Work", moderated: false }], appliedTags: ["101"] };
+    const lane = savedLane(store, config, "managed-thread", destination, pid);
+    let current: ThreadInfo = destination.platform === "slack"
+      ? { route: lane.route, title, archived: null, requiresTag: false, availableTags: [], appliedTags: [], editableTitle: true, botStarter: true }
+      : { route: lane.route, title, archived: false,
+        requiresTag: false, availableTags: [{ id: "101", name: "Work", moderated: false }], appliedTags: ["101"] };
     const edits: ThreadUpdate[] = [];
     const titleWaiters = new Map<string, () => void>();
     messenger.inspectThread = async () => structuredClone(current);
@@ -2825,14 +2901,19 @@ describe("source-bound Discord topic management", () => {
     expect(errors).toEqual([]);
   });
 
-  for (const scenario of ["sent", "rate-limited", "recovered", "failed", "prior-uncertain", "older-admitted-last"] as const) {
+  for (const scenario of ["sent", "rate-limited", "recovered", "failed", "prior-uncertain", "older-admitted-last", "older-admitted-last-slack"] as const) {
     test(`startup reconciles stale titles from saved ${scenario} delivery without restarting work`, async () => {
       const instance = fixture();
-      const { runtime, store, main, launched, messenger } = instance;
+      const { runtime, config, store, main, launched, messenger } = instance;
+      const outOfOrder = scenario.startsWith("older-admitted-last");
+      const slack = scenario === "older-admitted-last-slack";
+      if (slack) config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
+      const destination = slack ? route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+        channelId: "CCHANNEL", authorityId: "UOWNER" }) : route("123");
       const f = managedThread(instance, scenario === "prior-uncertain" ? "✅ Original"
-        : scenario === "recovered" ? "Original" : "⏳ Original");
+        : scenario === "recovered" ? "Original" : "⏳ Original", null, destination);
       const earlier = message("1750000000000000410", f.lane.route);
-      if (scenario === "prior-uncertain" || scenario === "older-admitted-last") store.receive(earlier, f.lane.id);
+      if (scenario === "prior-uncertain" || outOfOrder) store.receive(earlier, f.lane.id);
       if (scenario === "prior-uncertain") {
         store.submit(earlier.id, "earlier-run", f.lane.generation);
         store.settle(earlier.id, "done", { id: `${earlier.id}:answer`, text: "Earlier native result." });
@@ -2866,7 +2947,7 @@ describe("source-bound Discord topic management", () => {
         if (scenario === "failed") store.finishOutput(answer, "failed");
         else store.finishOutput(answer, "sent", "existing-remote-message");
       }
-      if (scenario === "older-admitted-last") {
+      if (outOfOrder) {
         store.submit(earlier.id, "last-admitted-run", f.lane.generation);
         store.settle(earlier.id, "cancelled");
       }
@@ -2879,7 +2960,7 @@ describe("source-bound Discord topic management", () => {
         };
       }
       const title = scenario === "prior-uncertain" ? "⏳ Original"
-        : scenario === "failed" || scenario === "older-admitted-last" ? "Original" : "✅ Original";
+        : scenario === "failed" || outOfOrder ? "Original" : "✅ Original";
       await runtime.start();
       if (scenario === "recovered") {
         await main.whenPrompts(1);
@@ -2890,7 +2971,7 @@ describe("source-bound Discord topic management", () => {
         expect(messenger.sent[0]?.id).toBe(answer);
       }
       await f.whenTitle(title);
-      expect(f.current()).toMatchObject({ title, archived: false, appliedTags: ["101"] });
+      expect(f.current()).toMatchObject({ title, archived: slack ? null : false, appliedTags: slack ? [] : ["101"] });
       expect(launched).toEqual([]);
       expect(main.prompts).toHaveLength(scenario === "recovered" ? 1 : 0);
     });
@@ -5354,7 +5435,7 @@ describe("topic-owned lane delivery", () => {
     expect(store.inputs("main")).toEqual([]);
   });
 
-  test("repeated Slack topic revisions retain the delivery selected in a sibling thread", async () => {
+  test("Slack bound work rejects a cwd change; only an original split can create a sibling", async () => {
     const { runtime, config, directory, store, hosts, main, messenger } = fixture();
     config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
     const thread: Route = { platform: "slack", authorityId: "UOWNER", accountId: "TTEAM:UBOT",
@@ -5366,8 +5447,14 @@ describe("topic-owned lane delivery", () => {
       messageId: "1750000000.000002" };
     await runtime.start();
     await admit(runtime, original);
+    expect(store.output(`${original.id}:workspace-mismatch`)?.text).toContain("!new");
+    expect(store.output(`${original.id}:workspace`)).toBeNull();
+    expect(messenger.threads).toEqual([]);
+    const split = { ...message("slack-explicit-split", thread, `cwd: ${cwd}\nSplit this into a new thread: Investigate the invoice`),
+      messageId: "1750000000.000003" };
+    await admit(runtime, split);
     const siblingRoute = messenger.threads[0];
-    if (!siblingRoute) throw new Error("Workspace change did not create a sibling thread");
+    if (!siblingRoute) throw new Error("Explicit split did not create a sibling thread");
     const sibling = store.laneForRoute(siblingRoute);
     if (!sibling) throw new Error("Missing sibling lane");
     const worker = hosts.get(sibling.socketPath);
@@ -5376,23 +5463,10 @@ describe("topic-owned lane delivery", () => {
     worker.complete("Original invoice inspected.");
     await messenger.whenSent(baseline + 1);
 
-    const revisions = [
-      { id: "revision-first", task: "Include the February bill.", answer: "February bill checked." },
-      { id: "revision-second", task: "Also include the March bill.", answer: "March bill checked." },
-    ];
-    for (const [index, revision] of revisions.entries()) {
-      await admit(runtime, { ...original, id: revision.id, text: `cwd: ${cwd}\n${revision.task}` });
-      await worker.whenPrompts(index + 2);
-      worker.complete(revision.answer);
-      await messenger.whenSent(baseline + index + 2);
-    }
+    await admit(runtime, { ...split, id: "slack-split-edit", text: `cwd: ${cwd}\nSplit this into a new thread: Different task` });
     await runtime.kick();
-
-    expect(messenger.sent.slice(baseline + 1).map(output => ({
-      route: output.route, sourceId: store.ownerSource(output.sourceId)?.id, replyTo: output.replyTo, text: output.text,
-    }))).toEqual(revisions.map(revision => ({
-      route: siblingRoute, sourceId: revision.id, replyTo: undefined, text: revision.answer,
-    })));
+    expect(store.input("slack-split-edit")).toMatchObject({ route: thread, state: "done" });
+    expect(worker.prompts).toHaveLength(1);
     expect(messenger.threads).toEqual([siblingRoute]);
     expect(main.prompts).toEqual([]);
   });
@@ -5416,9 +5490,10 @@ describe("topic-owned lane delivery", () => {
     const change = message("1742", originalRoute, `cwd: ${nextCwd}\n${task}`);
     await admit(runtime, change);
     await admit(runtime, change);
-    const question = store.output(`${change.id}:workspace`);
-    expect(question).toMatchObject({ state: "sent", route: originalRoute, sourceId: change.id });
-    expect(question?.text).toMatch(/\/new\b/);
+    const refusal = store.output(`${change.id}:workspace-mismatch`);
+    expect(refusal).toMatchObject({ state: "sent", route: originalRoute, sourceId: change.id });
+    expect(refusal?.text).toMatch(/\/new\b/);
+    expect(store.output(`${change.id}:workspace`)).toBeNull();
     expect(messenger.attempted.filter(output => output.sourceId === change.id)).toHaveLength(1);
     expect(store.lanes().map(lane => lane.id)).toEqual([current.id]);
     expect(messenger.threadSources).toEqual([]);
@@ -5488,7 +5563,8 @@ describe("topic-owned lane delivery", () => {
     const text = `\ncwd: "${requested}"\r\n이건 따로 빼줘: Check formatting.`;
     await admit(runtime, message("1746", current.route, text));
     expect(store.input("1746")?.state).toBe("cancelled");
-    expect(store.output("1746:workspace")?.route).toEqual(current.route);
+    expect(store.output("1746:workspace-invalid")).toMatchObject({ state: "sent", route: current.route });
+    expect(store.output("1746:workspace")).toBeNull();
     expect(messenger.threads).toHaveLength(0);
 
     mkdirSync(requested);
@@ -6862,6 +6938,109 @@ function savedRestart(instance: Pick<Superagent, "store" | "config">, state: Gat
 }
 
 describe("controlled Gateway AND HEAD restart", () => {
+  test.each([
+    ["definitive reply", undefined], ["lost IPC reply", undefined], ["unconfirmed post", undefined],
+    ["definitive reply", 9007199254741000], ["lost IPC reply", 9007199254741000],
+  ] as const)(
+    "Slack restart acknowledges definitive non-delivery only from proof (%s, Retry-After %s)", async (outcome, retryAfterMs) => {
+      const { runtime, config, store, messenger, requests, directory, main } = restartFixture();
+      config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+        allowedChannelIds: ["CCHANNEL"] };
+      const destination = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+        channelId: "CCHANNEL", authorityId: "UOWNER" });
+      const original = { ...message("slack:TTEAM:UBOT:CCHANNEL:1750000000.000002:original", destination, "/restart"),
+        messageId: "1750000000.000002" };
+      const ackId = `${original.id}:restart-ack`;
+      const gateway = new GatewayStore(directory);
+      const send = messenger.send.bind(messenger);
+      const definite = outcome !== "unconfirmed post";
+      let attempts = 0;
+      messenger.send = async output => {
+        if (output.id !== ackId) return send(output);
+        attempts++;
+        gateway.beginEffect("restart-ack-send", "send", [output]);
+        if (definite) gateway.finishEffect("restart-ack-send", { ok: false, certainty: "rejected", error: "Slack refused the post",
+          ...(retryAfterMs === undefined ? {} : { retryAfterMs }) });
+        throw outcome === "definitive reply" ? new DeliveryError("Slack refused the post", "rejected", retryAfterMs)
+          : new DeliveryError("Lost the Gateway response", "uncertain");
+      };
+      try {
+        await runtime.start();
+        await admit(runtime, original);
+        await admit(runtime, original);
+        expect(store.output(ackId)).toMatchObject({ state: definite ? "failed" : "uncertain", remoteId: null });
+        expect(JSON.parse(store.getMeta(`head:restart:${original.id}`)!).state).toBe(definite ? "refused" : "uncertain");
+        expect(Boolean(store.getMeta("head:restart-fence"))).toBe(!definite);
+        expect(store.output(`${original.id}:restart-${definite ? "result" : "uncertain"}`)?.state).toBe("sent");
+        expect(requests).toEqual([]);
+        expect(attempts).toBe(1);
+        const followup = headMessage("work-after-restart-refusal", route(null), "Inspect the docs");
+        await admit(runtime, followup);
+        expect(store.input(followup.id)?.state).toBe(definite ? "submitted" : "pending");
+        expect(main.prompts).toHaveLength(definite ? 1 : 0);
+      } finally { gateway.close(); }
+    });
+
+  test.each(["confirmed", "durable", "superseded"] as const)("Slack restart waits for the ordered ACK and hands off only if %s", async outcome => {
+    const { runtime, config, store, messenger, requests, handoff, directory } = restartFixture();
+    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+      allowedChannelIds: ["CCHANNEL"] };
+    const destination = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const first = { ...message("slack:TTEAM:UBOT:CCHANNEL:1750000000.000002:original", destination), messageId: "1750000000.000002" };
+    store.receive(first, "main", { [`user-source:${first.id}`]: "true" });
+    store.settle(first.id, "done");
+    const firstId = `${first.id}:joined`;
+    store.queueOutput({ id: firstId, sourceId: first.id, route: destination, text: "",
+      replyTo: { route: destination, messageId: first.messageId, requireExisting: true, joinedAnswerId: "1750000000.000010" } });
+    const input = { ...message("retry-delayed-restart", destination, "/restart"), messageId: "1750000000.000004" };
+    const ackId = `${input.id}:restart-ack`;
+    const gateway = new GatewayStore(directory);
+    const sent = Promise.withResolvers<void>();
+    const send = messenger.send.bind(messenger);
+    let firstAttempts = 0;
+    messenger.send = async output => {
+      if (output.id === firstId && ++firstAttempts === 1) throw new DeliveryError("Slack preflight rate limited", "rejected", 7000);
+      if (output.id === ackId && outcome === "durable") {
+        gateway.beginEffect("acknowledgement-send", "send", [output]);
+        await send(output);
+        gateway.finishEffect("acknowledgement-send", { ok: true, value: "1750000000.000011" });
+        throw new DeliveryError("Lost the Gateway response", "uncertain");
+      }
+      return send(output);
+    };
+    handoff.respond = async request => {
+      expect(store.output(ackId)?.state).toBe("sent");
+      sent.resolve();
+      return { ...request, gatewayPid: process.pid, headPid: process.pid, sessionId: "session-main",
+        sessionFile: hostPaths(config, "main").sessionFile, state: "accepted" };
+    };
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await runtime.start();
+      await admit(runtime, input);
+      expect(store.output(ackId)?.state).toBe("pending");
+      expect(requests).toEqual([]);
+      const status = { ...message("other-thread-status", { ...destination, threadId: "1750000000.000020" }, "/status"),
+        messageId: "1750000000.000021" };
+      await admit(runtime, status);
+      expect(store.output(`${status.id}:head-control`)?.state).toBe("sent");
+      if (outcome === "superseded") {
+        const stop = { ...message("stop-retry-delayed-restart", status.route, "/stop head"), messageId: "1750000000.000022" };
+        await admit(runtime, stop);
+        expect(store.getMeta("head:restart-fence")).toBe("");
+      }
+      clock.mockReturnValue(now + 7000);
+      await runtime.kick();
+      if (outcome !== "superseded") await sent.promise;
+      expect(messenger.sent.filter(output => output.id === ackId || output.id === firstId).map(output => output.id))
+        .toEqual(outcome !== "superseded" ? [firstId, ackId] : [firstId]);
+      expect(store.output(ackId)?.state).toBe(outcome !== "superseded" ? "sent" : "failed");
+      expect(requests.map(request => request.ackOutputId)).toEqual(outcome !== "superseded" ? [ackId] : []);
+    } finally { clock.mockRestore(); gateway.close(); }
+  });
+
   test("the runtime-generated request crosses authenticated Gateway RPC and persists actual acceptance once", async () => {
     let client: GatewayHeadMessenger;
     const { runtime, config, store, messenger, main } = fixture(3, undefined, {
@@ -8198,6 +8377,31 @@ describe("messenger head session controls", () => {
     expect(worker.prompts).toEqual([]);
   });
 
+  test("a Slack thread model card changes its bound lane instead of HEAD", async () => {
+    const { runtime, config, main, store, messenger, hosts } = fixture();
+    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
+    const thread = route("1750000000.000001", { platform: "slack", accountId: "TTEAM:UBOT", authorityId: "UOWNER",
+      guildId: "TTEAM", channelId: "CCHANNEL" });
+    const lane = savedLane(store, config, "slack-model-lane", thread, process.pid);
+    const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
+    hosts.set(lane.socketPath, worker);
+    await runtime.start();
+    const open = message("1750000000.000002", thread, "/model");
+    await admit(runtime, open);
+    const card = store.output(`${open.id}:head-control`);
+    if (!card) throw new Error("Expected a Slack model menu");
+    expect(card.picker).toMatchObject({ modelTargets: { lane: { id: lane.id } } });
+    await expect(runtime.receive(pickerClick(card, 0, 1))).rejects.toThrow("original owner command and card");
+    const select = pickerClick(card, 0, 1, { target: "lane" });
+    await admit(runtime, select);
+    await admit(runtime, select);
+    expect(store.input(select.id)).toMatchObject({ state: "done", route: thread });
+    expect(store.lane(lane.id)?.model).toEqual(otherModel);
+    expect(worker.commands.filter(command => command.type === "set_lane_model")).toHaveLength(1);
+    expect(main.state.model).toEqual(executionModel);
+    expect(messenger.sent.filter(output => output.sourceId === select.id)).toHaveLength(1);
+  });
+
   test("a slow bound lane cannot delay its Discord model menu or unrelated HEAD work", async () => {
     const { runtime, config, main, store, messenger, hosts } = fixture();
     const lane = savedLane(store, config, "picker-slow", route("picker-slow"), process.pid);
@@ -8285,18 +8489,18 @@ describe("messenger head session controls", () => {
     },
   );
 
-  test.each(["Discord effort", "legacy Discord model", "Telegram model", "Slack model"] as const)(
+  test.each(["Discord effort", "legacy Discord model", "Telegram model", "legacy Slack model"] as const)(
     "a forged model target cannot turn a legacy %s card into a scoped selection", async kind => {
       const { runtime, config, main, store, messenger } = fixture();
       config.telegram = { tokenEnv: "TEST_TELEGRAM", ownerId: "1", allowedChatIds: ["3"] };
       config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "1", teamId: "TTEAM", allowedChannelIds: ["4"] };
       const destination = kind === "Telegram model" ? route("10", { platform: "telegram", channelId: "3" })
-        : kind === "Slack model" ? route(null, { platform: "slack", accountId: "TTEAM:UBOT", guildId: "TTEAM" }) : route();
+        : kind === "legacy Slack model" ? route(null, { platform: "slack", accountId: "TTEAM:UBOT", guildId: "TTEAM" }) : route();
       const command = kind === "Discord effort" ? "/effort" : "/model";
-      const open = kind === "Slack model" ? slackCommand("model-target-forgery", destination, command)
+      const open = kind === "legacy Slack model" ? slackCommand("model-target-forgery", destination, command)
         : message("11013", destination, command);
       await runtime.start();
-      if (kind === "legacy Discord model") {
+      if (kind === "legacy Discord model" || kind === "legacy Slack model") {
         // Simulate a queued card saved by a version that predates target metadata.
         store.receive(open, "main", { [`user-source:${open.id}`]: "true" });
         store.settle(open.id, "done", { id: `${open.id}:head-control`, text: "Select the HEAD model", picker: {
@@ -12037,6 +12241,39 @@ describe("real Store runtime coordination", () => {
     expect(store.getMeta(`dm:active:${physicalRouteKey(dm)}`)).toBe(currentTopic);
   });
 
+  test("first-seen Slack edits cannot set a DM topic or start a sibling thread", async () => {
+    const { runtime, config, store, directory, main, messenger } = fixture();
+    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
+    const dm = route(null, { platform: "slack", accountId: "TTEAM:UBOT", authorityId: "UOWNER", guildId: null, channelId: "DPRIVATE" });
+    const thread = { ...dm, guildId: "TTEAM", channelId: "CCHANNEL", threadId: "1750000000.000001" };
+    const event = (suffix: string, at: Route, text: string, edited = false): Inbound => {
+      const ts = `1750000001.${suffix}`;
+      return { ...message(`slack:${at.accountId}:${at.channelId}:${ts}:${edited ? `edit:1750000002.${suffix}:abcdef` : "original"}`, at, text), messageId: ts };
+    };
+    await runtime.start();
+    const initial = event("000001", dm, "/new");
+    await admit(runtime, initial);
+    const selected = store.input(initial.id)?.route;
+    if (!selected?.topicId) throw new Error("Original Slack command did not select a DM topic");
+    const activeKey = `dm:active:${physicalRouteKey(dm)}`;
+    for (const edit of [
+      event("000002", dm, "/main", true),
+      event("000003", dm, "/new", true),
+      event("000004", dm, `/new cwd: ${directory}\nDo not run this edit`, true),
+      event("000005", thread, `/new cwd: ${directory}\nDo not open this sibling`, true),
+    ]) {
+      await admit(runtime, edit);
+      expect(store.input(edit.id)).toMatchObject({ target: "main", state: edit.text === "/main" ? "cancelled" : "done",
+        route: edit.route.threadId ? thread : selected });
+      expect(store.getMeta(activeKey)).toBe(selected.topicId);
+    }
+    expect(store.lanes()).toEqual([]);
+    expect(main.prompts).toEqual([]);
+    expect(messenger.threads).toEqual([]);
+    await admit(runtime, event("000006", dm, "/main"));
+    expect(store.getMeta(activeKey)).toBe("");
+  });
+
   test("edits to existing topic commands never execute changed tasks or reset native sessions", async () => {
     const { runtime, main, store, messenger } = fixture();
     const dm = route(null, { guildId: null });
@@ -12475,10 +12712,11 @@ describe("real Store runtime coordination", () => {
     await admit(runtime, source);
 
     expect(store.input(source.id)).toMatchObject({ state: "cancelled", target: null, route: parent });
-    expect(store.output(`${source.id}:workspace`)).toMatchObject({
+    expect(store.output(`${source.id}:workspace-invalid`)).toMatchObject({
       state: "sent", sourceId: source.id, route: parent, replyTo: { route: parent, messageId: source.messageId },
     });
-    expect(messenger.attempted.map(output => output.id)).toEqual([`${source.id}:workspace`]);
+    expect(store.output(`${source.id}:workspace`)).toBeNull();
+    expect(messenger.attempted.map(output => output.id)).toEqual([`${source.id}:workspace-invalid`]);
     expect(store.lanes()).toEqual([]);
     expect(launched).toEqual([]);
     expect(main.prompts).toEqual([]);
@@ -12788,16 +13026,28 @@ describe("real Store runtime coordination", () => {
     expect(messenger.sent).toHaveLength(1);
   });
 
-  test.each(["interaction", "signed final block"] as const)("Discord joined reply links a canonical HEAD answer from %s", async origin => {
-    const { runtime, main, store, messenger } = fixture();
-    const opening = headMessage("201");
+  test.each(["interaction", "signed final block", "Slack", "Slack after rate limit", "Slack uncertain"] as const)("joined reply links a canonical HEAD answer from %s", async origin => {
+    const { runtime, config, main, store, messenger } = fixture();
+    const slack = origin.startsWith("Slack");
+    const rateLimited = origin === "Slack after rate limit", uncertain = origin === "Slack uncertain";
+    if (slack) config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
+    const opening = slack ? { ...headMessage("201", route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+      channelId: "CCHANNEL", authorityId: "UOWNER" })), messageId: "1750000000.000002" } : headMessage("201");
     const original: Inbound = origin === "interaction"
       ? { ...opening, id: "discord:2:interaction:201", messageId: null, interactionId: "201" } : opening;
-    const joined = message("202", original.route, "Include the second original message.");
+    const joined = { ...message("202", original.route, "Include the second original message."),
+      ...(slack ? { messageId: "1750000000.000003" } : {}) };
+    const answerId = slack ? "1750000000.000004" : "701";
     const send = messenger.send.bind(messenger);
+    const notices: OutputRecord[] = [];
     messenger.send = async output => {
+      if (output.replyTo?.joinedAnswerId) {
+        notices.push(output);
+        if (rateLimited && notices.length === 1) throw new DeliveryError("Slack read rate limited", "rejected", 7000);
+        if (uncertain) throw new DeliveryError("Slack post receipt lost", "uncertain", 7000);
+      }
       const receipt = await send(output);
-      return output.sourceId === original.id ? "701" : receipt;
+      return output.sourceId === original.id ? answerId : receipt;
     };
     await runtime.start();
     await admit(runtime, original);
@@ -12814,15 +13064,145 @@ describe("real Store runtime coordination", () => {
     Object.assign(main.state, { isSettled: true, isStreaming: false });
     for (const prompt of [first!, followup!])
       main.emit({ type: "prompt_result", id: prompt.id, status: "completed", agentInvoked: true });
-    main.emit({ type: "session_settled" });
-    await runtime.kick();
-    expect(store.output(`${original.id}:answer`)).toMatchObject({ text, remoteId: "701" });
-    if (origin === "interaction") expect(messenger.sent[0]?.replyTo).toBeUndefined();
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    try {
+      main.emit({ type: "session_settled" });
+      await runtime.kick();
+      if (rateLimited || uncertain) {
+        const [notice] = notices;
+        if (!notice) throw new Error("Expected one joined notice attempt");
+        expect(store.output(notice.id)?.state).toBe(rateLimited ? "pending" : "uncertain");
+        expect(messenger.sent).toHaveLength(1);
+        clock.mockReturnValue(now + 6999);
+        await runtime.kick();
+        expect(notices).toHaveLength(1);
+        clock.mockReturnValue(now + 7000);
+        await runtime.kick();
+        if (rateLimited) {
+          expect(notices[1]).toEqual(notice);
+          expect(store.output(notice.id)?.state).toBe("sent");
+        } else {
+          expect(notices).toHaveLength(1);
+          expect(store.output(notice.id)?.state).toBe("uncertain");
+          return;
+        }
+      }
+    } finally { clock.mockRestore(); }
+    expect(store.output(`${original.id}:answer`)).toMatchObject({ text, remoteId: answerId });
+    if (origin === "interaction" || slack) expect(messenger.sent[0]?.replyTo).toBeUndefined();
     expect(messenger.sent).toMatchObject([
       { sourceId: original.id, text },
-      { sourceId: joined.id, replyTo: { route: joined.route, messageId: joined.id, requireExisting: true },
-        text: expect.stringContaining("https://discord.com/channels/3/10/701") },
+      { sourceId: joined.id, replyTo: { route: joined.route, messageId: joined.messageId, requireExisting: true,
+        ...(slack ? { joinedAnswerId: answerId } : {}) },
+        text: slack ? "" : expect.stringContaining("https://discord.com/channels/3/10/701") },
     ]);
+  });
+
+  test.each(["HTTP rejection", "lost IPC response", "lost success after retry"] as const)(
+    "a Slack joined notice holds only its own thread after a preflight 429 (%s)", async transport => {
+    const { runtime, config, store, messenger, directory } = fixture();
+    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+      allowedChannelIds: ["CCHANNEL"] };
+    const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const queueNotice = (id: string, ts: string, destination: Route) => {
+      const source = { ...message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, destination, `Follow-up ${id}`), messageId: ts };
+      store.receive(source, "main", { [`user-source:${source.id}`]: "true" });
+      store.settle(source.id, "done");
+      expect(store.queueOutput({ id, sourceId: source.id, route: destination, text: "",
+        replyTo: { route: destination, messageId: ts, requireExisting: true, joinedAnswerId: "1750000000.000010" } })).toBe(true);
+    };
+    queueNotice("first", "1750000000.000002", thread);
+    queueNotice("second", "1750000000.000003", thread);
+    queueNotice("other-thread", "1750000000.000004", { ...thread, threadId: "1750000000.000009" });
+    const send = messenger.send.bind(messenger);
+    const gateway = new GatewayStore(directory);
+    const retryPost = "1750000000.000011";
+    let firstAttempts = 0;
+    messenger.send = async output => {
+      if (output.id === "first") {
+        if (++firstAttempts === 1) {
+          if (transport === "HTTP rejection") throw new DeliveryError("Slack preflight rate limited", "rejected", 7000);
+          gateway.beginEffect("joined-live-rejection", "send", [output]);
+          gateway.finishEffect("joined-live-rejection", { ok: false, certainty: "rejected", error: "Slack preflight rate limited", retryAfterMs: 7000 });
+          store.setMeta("gateway:slack-joined-rejected-at:joined-live-rejection", String(Date.now()));
+          throw new DeliveryError("Lost the Gateway response", "uncertain");
+        }
+        if (transport === "lost success after retry") {
+          gateway.beginEffect("joined-live-success", "send", [output]);
+          await send(output);
+          gateway.finishEffect("joined-live-success", { ok: true, value: retryPost });
+          throw new DeliveryError("Lost the Gateway response", "uncertain");
+        }
+      }
+      return send(output);
+    };
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await runtime.start();
+      clock.mockReturnValue(now + 6999);
+      await runtime.kick();
+      expect(messenger.sent.map(output => output.id)).toEqual(["other-thread"]);
+      expect(store.outputs().map(output => output.id)).toEqual(["first", "second"]);
+      clock.mockReturnValue(now + 7000);
+      await runtime.kick();
+      expect(messenger.sent.map(output => output.id)).toEqual(["other-thread", "first", "second"]);
+      expect(firstAttempts).toBe(2);
+      expect(store.output("first")?.state).toBe("sent");
+      if (transport === "lost success after retry") expect(store.output("first")?.remoteId).toBe(retryPost);
+    } finally { clock.mockRestore(); gateway.close(); }
+  });
+
+  test.each(["sent", "durably sent", "rejected"] as const)("Slack retry-delayed kickoff holds native execution until it is %s", async outcome => {
+    const { runtime, config, store, messenger, directory, hosts } = fixture();
+    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+      allowedChannelIds: ["CCHANNEL"] };
+    const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const first = { ...message("slack:TTEAM:UBOT:CCHANNEL:1750000000.000002:original", thread), messageId: "1750000000.000002" };
+    store.receive(first, "main", { [`user-source:${first.id}`]: "true" });
+    store.settle(first.id, "done");
+    const noticeId = `${first.id}:joined`;
+    store.queueOutput({ id: noticeId, sourceId: first.id, route: thread, text: "",
+      replyTo: { route: thread, messageId: first.messageId, requireExisting: true, joinedAnswerId: "1750000000.000010" } });
+    const request = { ...message("slack:TTEAM:UBOT:CCHANNEL:1750000000.000003:original", thread, `cwd: ${directory}\nInspect docs`),
+      messageId: "1750000000.000003" };
+    const kickoff = `${request.id}:kickoff`;
+    const send = messenger.send.bind(messenger);
+    const gateway = new GatewayStore(directory);
+    let attempts = 0;
+    messenger.send = async output => {
+      if (output.id === noticeId && ++attempts === 1) throw new DeliveryError("Slack preflight rate limited", "rejected", 7000);
+      if (output.id === kickoff && outcome === "rejected") throw new DeliveryError("Slack rejected kickoff", "rejected");
+      if (output.id === kickoff && outcome === "durably sent") {
+        gateway.beginEffect("kickoff-send", "send", [output]);
+        await send(output);
+        gateway.finishEffect("kickoff-send", { ok: true, value: "1750000000.000011" });
+        throw new DeliveryError("Lost the Gateway response", "uncertain");
+      }
+      return send(output);
+    };
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await runtime.start();
+      await admit(runtime, request);
+      const lane = store.laneForRoute(thread)!;
+      expect(store.input(request.id)?.state).toBe("pending");
+      expect(store.output(kickoff)?.state).toBe("pending");
+      expect(hosts.get(lane.socketPath)).toBeUndefined();
+      expect(messenger.sent).toEqual([]);
+      clock.mockReturnValue(now + 7000);
+      await runtime.kick();
+      expect(store.input(request.id)?.state).toBe(outcome !== "rejected" ? "done" : "uncertain");
+      expect(store.output(kickoff)?.state).toBe(outcome !== "rejected" ? "sent" : "failed");
+      expect(messenger.sent.filter(output => output.id === noticeId || output.id === kickoff).map(output => output.id))
+        .toEqual(outcome !== "rejected" ? [noticeId, kickoff] : [noticeId]);
+      expect(hosts.get(lane.socketPath)?.prompts.map(turn => turn.command.message) ?? [])
+        .toEqual(outcome !== "rejected" ? [expect.stringContaining("Inspect docs")] : []);
+    } finally { clock.mockRestore(); gateway.close(); }
   });
 
   test.each(["separate", "with-attachment", "coincident", "after-answer", "multiple-jobs", "same-topic-joined",
@@ -15127,7 +15507,8 @@ describe("real Store runtime coordination", () => {
     expect(messenger.threadSources).toEqual([original.messageId]);
   });
 
-  test("HEAD delegates an addressed Discord parent request to an authorized Slack thread", async () => {
+  test.each(["confirmed send", "lost IPC after Slack post"] as const)(
+    "HEAD delegates an addressed Discord parent request to an authorized Slack thread (%s)", async receipt => {
     const { runtime, config, store, directory, messenger, hosts } = fixture();
     config.slack = { botTokenEnv: "TEST_SLACK_BOT_TOKEN", appTokenEnv: "TEST_SLACK_APP_TOKEN", ownerId: "UOWNER",
       teamId: "TTEAM", allowedChannelIds: ["CWORK"] };
@@ -15135,21 +15516,71 @@ describe("real Store runtime coordination", () => {
       authorityId: "UOWNER", guildId: "TTEAM", channelId: "CWORK" });
     const original = { ...message("170", route(null), "Inspect release validation."),
       discordOriginalText: "<@2> Inspect release validation." };
+    const kickoff = `${original.id}:kickoff`;
+    const gateway = new GatewayStore(directory);
+    const send = messenger.send.bind(messenger);
+    const remoteId = "1750000000.000031";
+    messenger.send = async output => {
+      if (output.id !== kickoff) return send(output);
+      if (receipt === "confirmed send") {
+        await send(output);
+        return remoteId;
+      }
+      gateway.beginEffect("cross-platform-kickoff", "send", [output]);
+      await send(output);
+      gateway.finishEffect("cross-platform-kickoff", { ok: true, value: remoteId });
+      throw new DeliveryError("Lost the Slack send reply", "uncertain");
+    };
+    try {
+      await runtime.start();
+      await admit(runtime, original);
+
+      const lane = await runtime.startLane({ ...selection, sourceId: original.id, destination, title: "Release validation",
+        cwd: directory, kickoff: "I will verify the release in this thread." });
+      await runtime.kick();
+
+      const handoffId = `handoff:${original.id}:lane`;
+      expect(store.ownerSource(handoffId)).toMatchObject({ id: original.id, route: original.route,
+        discordOriginalText: original.discordOriginalText });
+      expect(store.input(handoffId)).toMatchObject({ route: destination, target: lane.id, state: "submitted", text: original.text });
+      expect(store.input(handoffId)?.discordOriginalText).toBeUndefined();
+      expect(messenger.threads).toEqual([]);
+      expect(messenger.sent).toMatchObject([{ id: kickoff, route: destination, sourceId: handoffId }]);
+      expect(store.output(kickoff)).toMatchObject({ state: "sent", remoteId });
+      expect(hosts.get(lane.socketPath)?.prompts[0]?.command.message).toContain(original.text);
+    } finally { gateway.close(); }
+  });
+
+  test("Slack HEAD can create a cross-channel lane only with opt-in and reports to the exact verified starter", async () => {
+    const { runtime, config, store, directory, messenger, hosts } = fixture();
+    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL", "COTHER"] };
+    const parent = route(null, { platform: "slack", accountId: "TTEAM:UBOT", authorityId: "UOWNER", guildId: "TTEAM", channelId: "CCHANNEL" });
+    const destination = { ...parent, channelId: "COTHER" };
+    const created = { ...destination, threadId: "1750000000.000042" };
+    messenger.canCreateThread = async candidate => routeKey(candidate) === routeKey(destination);
+    messenger.createThread = async (candidate, _title, source) => {
+      expect(candidate).toEqual(destination);
+      expect(source).toBeUndefined();
+      messenger.threads.push(created);
+      return created;
+    };
     await runtime.start();
+    const original = headMessage("1750000000.000010", parent, "Work in the allowed Slack channel.");
     await admit(runtime, original);
-
-    const lane = await runtime.startLane({ ...selection, sourceId: original.id, destination, title: "Release validation",
-      cwd: directory, kickoff: "I will verify the release in this thread." });
-    await runtime.kick();
-
-    const handoffId = `handoff:${original.id}:lane`;
-    expect(store.ownerSource(handoffId)).toMatchObject({ id: original.id, route: original.route,
-      discordOriginalText: original.discordOriginalText });
-    expect(store.input(handoffId)).toMatchObject({ route: destination, target: lane.id, state: "submitted", text: original.text });
-    expect(store.input(handoffId)?.discordOriginalText).toBeUndefined();
+    const request = { ...selection, sourceId: original.id, destination, title: "Slack test", cwd: directory, kickoff: "Starting here." };
+    await expect(runtime.startLane(request)).rejects.toThrow("authorized parent");
     expect(messenger.threads).toEqual([]);
-    expect(messenger.sent).toMatchObject([{ id: `${original.id}:kickoff`, route: destination, sourceId: handoffId }]);
-    expect(hosts.get(lane.socketPath)?.prompts[0]?.command.message).toContain(original.text);
+    config.slack = { ...config.slack, allowCrossChannelThreads: true };
+    const lane = await runtime.startLane(request);
+    await runtime.kick();
+    expect(lane.route).toEqual(created);
+    expect(messenger.threads).toEqual([created]);
+    const handoff = store.input(`handoff:${original.id}:lane`);
+    const originalReceipt = store.input(original.id);
+    if (!handoff || !originalReceipt) throw new Error("Missing durable Slack handoff");
+    expect(store.laneReplyRoute(handoff, originalReceipt)).toEqual(created);
+    expect(store.ownerSource(handoff.id)?.route).toEqual(parent);
+    expect(hosts.get(lane.socketPath)?.prompts).toHaveLength(1);
   });
 
   test("HEAD lookup and pinned context verify the original bot of a receipt-bound manager journal opening", async () => {
@@ -15865,6 +16296,369 @@ test("workspace replies cannot place another thread's pending request or revive 
   expect(main.prompts).toEqual([]);
 });
 
+test.each(["verified root task", "unverified root task"] as const)(
+  "an addressed Slack workspace header preserves task authority for a %s", async kind => {
+    const { runtime, config, store, main, hosts, directory } = fixture();
+    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+      allowedChannelIds: ["CCHANNEL"], requireAddressing: true };
+    const channel = route(null, { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const ts = "1750000000.000002";
+    const workspace = join(directory, "Research & Design &lt;");
+    mkdirSync(workspace);
+    const verified = kind === "verified root task";
+    const task = verified ? "Read @README.md" : "/super-plan jevify Inspect documentation.";
+    const placement = `cwd: "${workspace.replaceAll("&", "&amp;")}"\n${task}`;
+    const { slackVerifiedRoutingBody: _fixtureProof, ...raw } = message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, channel, `<@UBOT> ${placement}`);
+    const input: Inbound = { ...raw, messageId: ts, routingText: placement, ...(verified ? { slackVerifiedRoutingBody: true } : {}) };
+    await runtime.start();
+    await admit(runtime, input);
+    const [lane] = store.lanes();
+    if (!lane) throw new Error("Addressed cwd did not place a lane");
+    expect(lane.cwd).toBe(workspace);
+    expect(store.input(input.id)).toMatchObject({ text: input.text, workflow: null });
+    const prompt = hosts.get(lane.socketPath)?.prompts[0]?.command.message;
+    if (typeof prompt !== "string") throw new Error("No native prompt");
+    if (verified) {
+      expect(prompt).toMatch(/```\n\nRead @README\.md$/u);
+    } else {
+      expect(prompt).toContain(task);
+      expect(containsMagicKeyword(prompt, "jevify")).toBe(false);
+    }
+    expect(main.prompts).toEqual([]);
+  });
+
+test("an addressed Slack follow-up steers after its nonauthoritative workflow selector is removed", async () => {
+  const { runtime, config, store, hosts, directory } = fixture();
+  config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+    allowedChannelIds: ["CCHANNEL"], requireAddressing: true };
+  const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+    channelId: "CCHANNEL", authorityId: "UOWNER" });
+  const input = (ts: string, task: string): Inbound => {
+    const routingText = `cwd: ${directory}\n${task}`;
+    return { ...message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, thread, `<@UBOT> ${routingText}`), messageId: ts, routingText };
+  };
+  await runtime.start();
+  await admit(runtime, input("1750000000.000002", "Inspect the first task."));
+  const lane = store.laneForRoute(thread);
+  const worker = lane && hosts.get(lane.socketPath);
+  if (!lane || !worker) throw new Error("Missing the bound Slack Host");
+  const reply = input("1750000000.000003", "/super-plan Include the revised docs.");
+  await admit(runtime, reply);
+  expect(store.input(`handoff:${reply.id}:${lane.id}`)).toMatchObject({ target: lane.id, state: "submitted", workflow: null });
+  expect(worker.prompts[1]?.command).toMatchObject({ streamingBehavior: "steer", message: expect.stringMatching(/```\n\n Include the revised docs\.$/u) });
+});
+
+test.each(["cwd only", "written !new and cwd"] as const)("a Slack %s wrapper cannot grant a native workflow to its unverified task", async shape => {
+  const { runtime, config, store, directory, hosts, messenger } = fixture();
+  config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+    allowedChannelIds: ["CCHANNEL"] };
+  const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+    channelId: "CCHANNEL", authorityId: "UOWNER" });
+  const lane = savedLane(store, config, "slack-unverified-cwd-body", thread, process.pid);
+  const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
+  hosts.set(lane.socketPath, worker);
+  const ts = "1750000000.000002";
+  const task = "/super-plan jevify Inspect the docs.";
+  const { slackVerifiedRoutingBody: _inferredProof, ...input } = message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, thread,
+    `${shape === "cwd only" ? "" : "/new "}cwd: ${directory}\n${task}`);
+  await runtime.start();
+  await admit(runtime, { ...input, messageId: ts });
+  expect(store.input(input.id)).toMatchObject({ text: input.text, workflow: null, state: "done" });
+  const sibling = messenger.threads[0];
+  const destination = sibling ? store.laneForRoute(sibling) : lane;
+  const prompt = destination && hosts.get(destination.socketPath)?.prompts[0]?.command.message;
+  if (typeof prompt !== "string") throw new Error("No native prompt");
+  expect(prompt).toContain(task);
+  expect(prompt).toMatch(/^(`{3,})superagent-runtime-context\n[\s\S]*\n\1$/u);
+  expect(containsMagicKeyword(prompt, "jevify")).toBe(false);
+  expect(messenger.threads).toHaveLength(shape === "cwd only" ? 0 : 1);
+});
+
+test.each(["workspace and code", "code only", "legacy header only", "legacy addressed prose", "verified raw", "unverified raw"] as const)(
+  "a Slack address splits only on verified body prose (%s) without granting a workflow", async variant => {
+    const { runtime, config, store, directory, hosts, messenger } = fixture();
+    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+      allowedChannelIds: ["CCHANNEL"], requireAddressing: true };
+    const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const original = savedLane(store, config, "before-slack-split", thread, process.pid);
+    const active = new HostTransport(original.sessionFile, `session-${original.id}`);
+    hosts.set(original.socketPath, active);
+    const ts = "1750000000.000002";
+    const cwd = join(directory, "Research & Design &lt;");
+    mkdirSync(cwd);
+    const unaddressed = variant.endsWith(" raw");
+    const header = variant === "code only" || variant === "legacy addressed prose" || unaddressed ? ""
+      : `cwd: "${(variant === "legacy header only" ? directory : cwd).replaceAll("&", "&amp;")}"\n`;
+    const body = "Split this into a new thread: /super-plan Inspect `R&D.ts` and &lt; in the docs.";
+    const encoded = body.replaceAll("&", "&amp;");
+    const raw = `${unaddressed ? "" : "<@UBOT> "}${header}${encoded}`;
+    const routingText = header ? `${header}${encoded}` : body;
+    const { slackVerifiedRoutingBody: _fixtureProof, ...source } = message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, thread, raw);
+    const input: Inbound = { ...source, messageId: ts, ...(unaddressed ? {} : { routingText }),
+      ...(variant === "workspace and code" || variant === "code only" || variant === "verified raw" ? { slackVerifiedRoutingBody: true } : {}) };
+    await runtime.start();
+    await admit(runtime, input);
+    expect(store.input(input.id)).toMatchObject({ text: raw, workflow: null });
+    if (variant.startsWith("legacy") || variant === "unverified raw") {
+      expect(messenger.threads).toEqual([]);
+      expect(active.prompts.map(turn => turn.command.message)).toEqual([expect.stringContaining("Split this into a new thread")]);
+      return;
+    }
+    const [sibling] = messenger.threads;
+    const lane = sibling && store.laneForRoute(sibling);
+    if (!lane) throw new Error("Expected the Slack split to create a sibling");
+    expect(messenger.threads).toHaveLength(1);
+    expect(lane.cwd).toBe(variant === "workspace and code" ? cwd : directory);
+    expect(lane.route.threadId).not.toBe(thread.threadId);
+    expect(active.prompts).toEqual([]);
+    expect(hosts.get(lane.socketPath)?.prompts.map(turn => turn.command.message)).toEqual([
+      expect.stringMatching(/```\n\n Inspect `R&D\.ts` and &lt; in the docs\.$/u),
+    ]);
+  });
+
+test("a first-seen Slack edit cannot confirm a workspace for a pending sibling", async () => {
+  const { runtime, config, store, directory, messenger, main } = fixture();
+  config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
+  const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+    channelId: "CCHANNEL", authorityId: "UOWNER" });
+  const split = { ...message("slack:TTEAM:UBOT:CCHANNEL:1750000000.000002:original", thread, "/new Repair the ledger"), messageId: "1750000000.000002" };
+  const edit = { ...message("slack:TTEAM:UBOT:CCHANNEL:1750000000.000003:edit:1750000000.000004:abc", thread, directory),
+    messageId: "1750000000.000003" };
+  await runtime.start();
+  await admit(runtime, split);
+  expect(store.output(`${split.id}:workspace`)?.state).toBe("sent");
+  await admit(runtime, edit);
+  expect(store.input(split.id)?.state).toBe("pending");
+  expect(messenger.threads).toEqual([]);
+  expect(main.prompts).toEqual([]);
+
+  await admit(runtime, { ...message("slack:TTEAM:UBOT:CCHANNEL:1750000000.000005:original", thread, directory), messageId: "1750000000.000005" });
+  const [sibling] = messenger.threads;
+  if (!sibling) throw new Error("Fresh owner message did not answer the workspace question");
+  expect(store.laneForRoute(sibling)?.cwd).toBe(directory);
+});
+
+test.each(["direct", "behind a question reply"] as const)(
+  "a bound Slack lane stops while an unrelated question send is in flight (%s)", async intake => {
+    const { runtime, config, store, messenger, hosts, directory } = fixture();
+    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+      allowedChannelIds: ["CCHANNEL"] };
+    const parent = route(null, { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const thread = { ...parent, threadId: "1750000000.000010" };
+    const questionRoot = { ...parent, threadId: "1750000000.000013" };
+    const lane = savedLane(store, config, "existing-slack-lane", thread, process.pid);
+    const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
+    hosts.set(lane.socketPath, worker);
+    const owner = (ts: string, text: string, destination: Route) => ({
+      ...message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, destination, text), messageId: ts, receivedAt: Number(ts) * 1000,
+    });
+    const opening = owner("1750000000.000002", "/new Inspect the docs", parent);
+    const answer = owner("1750000000.000014", `cwd: ${directory}`, questionRoot);
+    const stop = owner("1750000000.000020", "/stop", thread);
+    const questionId = `${opening.id}:workspace`;
+    const send = messenger.send.bind(messenger);
+    const posted = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    messenger.send = async output => {
+      const receipt = await send(output);
+      if (output.id !== questionId) return receipt;
+      posted.resolve();
+      await release.promise;
+      return questionRoot.threadId;
+    };
+    await runtime.start();
+    await delegate(runtime, owner("1750000000.000011", "Existing active task", thread));
+    expect(worker.prompts).toHaveLength(1);
+    const placement = admit(runtime, opening);
+    try {
+      await posted.promise;
+      if (intake === "behind a question reply") {
+        await runtime.receive(answer);
+        await runtime.routingSettled();
+        expect(store.deferredRouting.has(answer.id)).toBe(true);
+      }
+      await runtime.receive(stop);
+      await runtime.routingSettled();
+      expect(store.deferredRouting.has(stop.id)).toBe(false);
+      expect(store.input(stop.id)?.route).toEqual(thread);
+      await waitForOutput(messenger, `${stop.id}:head-control`);
+      expect(store.lane(lane.id)?.workState).toBe("paused");
+      expect(worker.abortCount).toBe(1);
+      expect(store.output(questionId)?.state).toBe("sending");
+      expect(store.input(opening.id)?.state).toBe("pending");
+    } finally {
+      release.resolve();
+      await placement;
+    }
+    await runtime.routingSettled();
+    await runtime.kick();
+    expect(store.input(opening.id)?.state).toBe(intake === "direct" ? "pending" : "done");
+    expect(worker.abortCount).toBe(1);
+  });
+
+test("Slack workspace confirmations name one of several delivered questions in the same thread", async () => {
+  const { runtime, config, store, directory, messenger } = fixture();
+  config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
+  const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+    channelId: "CCHANNEL", authorityId: "UOWNER" });
+  const ownerMessage = (ts: string, text: string, destination = thread): Inbound =>
+    ({ ...message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, destination, text), messageId: ts });
+  const first = ownerMessage("1750000000.000002", "/new Inspect report A");
+  const second = ownerMessage("1750000000.000003", "/new Inspect report B");
+  const send = messenger.send.bind(messenger);
+  messenger.send = async output => {
+    const receipt = await send(output);
+    if (output.id === `${first.id}:workspace`) return "1750000000.000004";
+    if (output.id === `${second.id}:workspace`) return "1750000000.000005";
+    return receipt;
+  };
+  await runtime.start();
+  await admit(runtime, first);
+  await admit(runtime, second);
+  for (const input of [first, second]) {
+    expect(store.output(`${input.id}:workspace`)).toMatchObject({ state: "sent", text: expect.stringContaining(`!choose ${input.messageId} `) });
+  }
+  await admit(runtime, ownerMessage("1750000000.000004", directory));
+  await admit(runtime, ownerMessage("1750000000.000007", `!choose ${first.messageId} ${directory}`, { ...thread, threadId: "1750000000.000010" }));
+  await admit(runtime, ownerMessage("1750000000.000005", `!choose ${second.messageId} ${directory}`));
+  const { slackVerifiedRoutingBody: _protected, ...unverifiedChoice } = ownerMessage("1750000000.000008", `!choose ${second.messageId} ${directory}`);
+  await admit(runtime, unverifiedChoice);
+  expect(store.input(unverifiedChoice.id)?.state).toBe("cancelled");
+  expect(messenger.threads).toEqual([]);
+
+  await admit(runtime, ownerMessage("1750000000.000006", `!choose ${second.messageId} ${directory}`));
+  expect(messenger.threads).toHaveLength(1);
+  expect(store.input(first.id)?.state).toBe("pending");
+  expect(store.input(second.id)?.state).toBe("done");
+});
+
+test.each([
+  ["confirmed", "explicit"], ["confirmed", "addressed cwd"], ["uncertain", "explicit"],
+  ["uncertain", "addressed cwd"], ["durable", "explicit"], ["durable", "addressed cwd"],
+  ["confirmed", "channel-root cwd"], ["uncertain", "channel-root cwd"], ["durable", "channel-root cwd"],
+  ["confirmed", "unrelated root"], ["confirmed", "channel-root stop"], ["confirmed", "standalone cwd"],
+  ["confirmed", "slash-root cwd"], ["confirmed", "slash-root stop"],
+  ["confirmed", "DM-root cwd"], ["confirmed", "DM-root stop"],
+] as const)(
+  "Slack preserves a %s workspace receipt for the queued %s answer", async (outcome, spelling) => {
+    const { runtime, config, store, directory, messenger } = fixture();
+    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+      allowedChannelIds: ["CCHANNEL"], requireAddressing: true };
+    const dm = spelling.startsWith("DM-root");
+    const thread = route("1750000000.000001", { platform: "slack", guildId: dm ? null : "TTEAM", accountId: "TTEAM:UBOT",
+      channelId: dm ? "DPRIVATE" : "CCHANNEL", authorityId: "UOWNER" });
+    const ownerMessage = (ts: string, text: string, destination = thread): Inbound => ({
+      ...message(`slack:TTEAM:UBOT:${thread.channelId}:${ts}:original`, destination, text), messageId: ts, receivedAt: Number(ts) * 1000,
+    });
+    const workspace = join(directory, "Research & Design &lt;");
+    mkdirSync(workspace);
+    const atRoot = spelling.includes("-root") || spelling === "unrelated root" || spelling === "standalone cwd";
+    const parent = { ...thread, threadId: null };
+    const input = spelling.startsWith("slash-root") ? slackCommand("workspace-slash", parent, "/new Inspect documentation.")
+      : ownerMessage("1750000000.000002", "/new Inspect documentation.", atRoot ? parent : thread);
+    const path = workspace.replaceAll("&", "&amp;");
+    const header = `cwd: "${path}"`;
+    const choice = spelling === "explicit" ? ownerMessage("1750000000.000004", `!choose ${input.messageId} ${path}`)
+      : { ...ownerMessage("1750000000.000005", dm ? header : `<@UBOT> ${header}`, atRoot
+        ? { ...thread, threadId: spelling === "standalone cwd" ? null : spelling === "unrelated root" ? "1750000000.000004" : "1750000000.000003" } : thread),
+        ...(dm ? {} : { routingText: header }) };
+    const stop = spelling.endsWith("-root stop") ? ownerMessage("1750000000.000004", "/stop", choice.route) : null;
+    const published = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const gateway = new GatewayStore(directory);
+    const send = messenger.send.bind(messenger);
+    messenger.send = async output => {
+      const id = await send(output);
+      if (output.id !== `${input.id}:workspace`) return id;
+      if (outcome === "durable") {
+        gateway.beginEffect("live-workspace-send", "send", [output]);
+        gateway.finishEffect("live-workspace-send", { ok: true, value: "1750000000.000003" });
+      }
+      published.resolve();
+      await release.promise;
+      if (outcome !== "confirmed") throw new DeliveryError("Lost the Slack send reply", "uncertain");
+      return "1750000000.000003";
+    };
+    try {
+      await runtime.start();
+      const placing = admit(runtime, input);
+      try {
+        await published.promise;
+        expect(store.output(`${input.id}:workspace`)?.state).toBe("sending");
+        if (dm) expect(store.input(input.id)?.route.topicId).toBeDefined();
+        if (stop) await runtime.receive(stop);
+        await runtime.receive(choice);
+        await runtime.receive(choice); // Gateway ACK loss must not duplicate an awaiting choice.
+        await runtime.routingSettled();
+        if (spelling !== "standalone cwd") {
+          expect(store.deferredRouting.input(choice.id)?.text).toBe(choice.text);
+          expect(store.input(choice.id)).toBeNull();
+        }
+        if (stop) expect(store.deferredRouting.input(stop.id)?.text).toBe("/stop");
+        expect(store.getMeta(`topic-cwd:${input.id}`)).toBeNull();
+        expect(messenger.threads).toEqual([]);
+      } finally { release.resolve(); }
+      await placing;
+      await runtime.routingSettled();
+      await runtime.kick();
+      expect(store.deferredRouting.has(choice.id)).toBe(false);
+      expect(messenger.attempted.filter(output => output.id === `${input.id}:workspace`)).toHaveLength(1);
+      if (outcome !== "uncertain" && !stop && spelling !== "unrelated root" && spelling !== "standalone cwd") {
+        expect(store.input(choice.id)).toMatchObject({ state: "done", text: choice.text });
+        expect(store.input(input.id)?.state).toBe("done");
+        expect(store.lanes().map(lane => lane.cwd)).toEqual([workspace]);
+      } else {
+        expect(store.output(`${input.id}:workspace`)?.state).toBe(outcome === "uncertain" ? "uncertain" : "sent");
+        expect(store.input(choice.id)?.state).toBe("cancelled");
+        expect(store.input(input.id)?.state).toBe(stop ? "cancelled" : "pending");
+        expect(messenger.threads).toEqual([]);
+      }
+    } finally { gateway.close(); }
+  });
+
+test.each(["completed", "incomplete"] as const)(
+  "Slack restart resolves a waiting choice only from a %s exact Gateway send receipt", async outcome => {
+    const { runtime, config, store, directory, messenger } = fixture();
+    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+      allowedChannelIds: ["CCHANNEL"] };
+    const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const owner = (ts: string, text: string) => ({ ...message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, thread, text),
+      messageId: ts, receivedAt: Number(ts) * 1000 });
+    const original = owner("1750000000.000002", "/new Inspect documentation.");
+    const answer = owner("1750000000.000004", `!choose ${original.messageId} ${directory}`);
+    const laneId = `lane-${createHash("sha256").update(`handoff:${original.id}:lane`).digest("hex").slice(0, 24)}`;
+    const questionId = `${original.id}:workspace`;
+    store.receive(original, null, { [`user-source:${original.id}`]: "true", [`topic-owner:${original.id}`]: laneId,
+      [`topic-creator:${original.id}`]: "sibling" });
+    store.queueOutput({ id: questionId, sourceId: original.id, route: thread, text: `Which workspace? !choose ${original.messageId} /path` });
+    expect(store.claimOutput(questionId)).toBe(true);
+    const gateway = new GatewayStore(directory);
+    try {
+      const remoteId = "1750000000.000003";
+      gateway.beginEffect("exact-workspace-send", "send", [store.output(questionId)]);
+      if (outcome === "completed") gateway.finishEffect("exact-workspace-send", { ok: true, value: remoteId });
+      store.deferredRouting.enqueue(answer);
+      await runtime.start();
+      await runtime.routingSettled();
+      await runtime.kick();
+      expect(store.deferredRouting.has(answer.id)).toBe(false);
+      expect(messenger.attempted.some(output => output.id === questionId)).toBe(false);
+      if (outcome === "completed") {
+        expect(store.output(questionId)).toMatchObject({ state: "sent", remoteId });
+        expect(store.input(answer.id)?.state).toBe("done");
+        expect(store.input(original.id)?.state).toBe("done");
+        expect(messenger.threads.map(destination => store.laneForRoute(destination)?.cwd)).toEqual([directory]);
+      } else {
+        expect(store.output(questionId)?.state).toBe("uncertain");
+        expect(store.input(answer.id)?.state).toBe("cancelled");
+        expect(store.input(original.id)?.state).toBe("pending");
+        expect(messenger.threads).toEqual([]);
+      }
+    } finally { gateway.close(); }
+  });
+
 const historicalNow = Date.parse("2026-11-18T12:00:00.000Z");
 const historicalRequest = "지난주 로그인 버그 보던 데서 계속해줘";
 const historicalTask = (detail: string) => `로그인 버그 조사: ${detail} 문제를 확인해줘`;
@@ -16101,9 +16895,24 @@ describe("deferred historical topic routing", () => {
     expect(store.output(`${laterResume.id}:control`)?.text).toContain("해제");
   });
 
-  test("a queued bare /stop is promoted when head admission fails while ordinary waiting items stay ordered", async () => {
+  test.each(["Discord", "Slack", "Slack workspace reply"] as const)(
+    "a queued bare stop in %s follows its exact destination when admission fails", async scope => {
     const search = Promise.withResolvers<void>();
-    const { runtime, store, destination, current } = historyFixture("available", search.promise);
+    const { runtime, config, store, destination: discord, current: discordLane } = historyFixture("available", search.promise);
+    const slack = scope !== "Discord";
+    const replyRelative = scope === "Slack workspace reply";
+    const destination = slack ? route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+      channelId: "CCHANNEL", authorityId: "UOWNER" }) : discord;
+    if (slack) config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
+    const current = slack ? savedLane(store, config, "slack-queued-stop", destination) : discordLane;
+    if (replyRelative && destination.threadId) {
+      const parent = { ...destination, threadId: null };
+      const question = message("parent-question", parent);
+      store.receive(question, null);
+      store.queueOutput({ id: `${question.id}:workspace`, sourceId: question.id, route: parent, text: "Which workspace?" });
+      store.claimOutput(`${question.id}:workspace`);
+      store.finishOutput(`${question.id}:workspace`, "sent", destination.threadId);
+    }
     const origReceive = store.receive.bind(store);
     store.receive = (input, target, metadata, workflow) => {
       if (input.id === "770") throw new Error("Transient store failure for first admission");
@@ -16111,10 +16920,15 @@ describe("deferred historical topic routing", () => {
     };
     await runtime.start();
 
-    const first = { ...message("770", destination, historicalRequest), receivedAt: historicalNow };
-    const ordinary1 = { ...message("771", destination, "Ordinary follow-up before stop"), receivedAt: historicalNow + 1 };
-    const bareStop = { ...message("772", destination, "/stop"), receivedAt: historicalNow + 2 };
-    const ordinary2 = { ...message("773", destination, "Ordinary follow-up after stop"), receivedAt: historicalNow + 3 };
+    const event = (id: number, text: string): Inbound => ({ ...message(String(id), destination, text), receivedAt: historicalNow + id - 770,
+      ...(slack ? { messageId: `1750000000.000${id}` } : {}) });
+    // History requested directly under a Slack workspace question is treated
+    // as its reply, so put the failing lookup in the same channel's parent.
+    const lookup = event(770, historicalRequest);
+    const first = replyRelative ? { ...lookup, route: { ...destination, threadId: null } } : lookup;
+    const ordinary1 = event(771, "Ordinary follow-up before stop");
+    const bareStop = event(772, "/stop");
+    const ordinary2 = event(773, "Ordinary follow-up after stop");
 
     await runtime.receive(first);
     await runtime.receive(ordinary1);
@@ -16126,15 +16940,16 @@ describe("deferred historical topic routing", () => {
 
     search.resolve();
     await runtime.routingSettled();
-    for (let i = 0; i < 100 && !store.output("772:head-control"); i++) await Bun.sleep(20);
+    if (!replyRelative) for (let i = 0; i < 100 && !store.output("772:head-control"); i++) await Bun.sleep(20);
 
-    expect(store.output("772:head-control")?.text).toContain("paused");
-    expect(store.lane(current.id)?.workState).toBe("paused");
+    if (replyRelative) expect(store.input(bareStop.id)).toBeNull();
+    else expect(store.output("772:head-control")?.text).toContain("paused");
+    expect(store.lane(current.id)?.workState).toBe(replyRelative ? "open" : "paused");
     expect(store.input(first.id)).toBeNull();
     expect(store.input(ordinary1.id)).toBeNull();
     expect(store.input(ordinary2.id)).toBeNull();
     expect(store.deferredRouting.idsBefore("unqueued"))
-      .toEqual(["770", "771", "773"]);
+      .toEqual(replyRelative ? ["770", "771", "772", "773"] : ["770", "771", "773"]);
   });
 
   test("a bare DM stop waits for a queued /main rather than pausing the previously selected topic", async () => {
@@ -16331,6 +17146,141 @@ describe("deferred historical topic routing", () => {
 });
 
 describe("historical continuation in an existing Discord work thread", () => {
+  test.each(["number", "addressed cwd", "bare path", "bare name", "addressed name", "number before the post"] as const)(
+    "Slack historical choice uses the physical question order for %s during send confirmation", async kind => {
+      const { runtime, config, store, directory, hosts, messenger } = historyFixture();
+      config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+        allowedChannelIds: ["CCHANNEL"], requireAddressing: kind.startsWith("addressed") };
+      const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+        channelId: "CCHANNEL", authorityId: "UOWNER" });
+      const lane = savedLane(store, config, "slack-waiting-history", thread, process.pid);
+      const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
+      hosts.set(lane.socketPath, worker);
+      const cwd = join(directory, "chosen-history");
+      mkdirSync(cwd);
+      historicalLane(store, config, { id: "slack-early-local", route: { ...thread, threadId: "1750000000.000010" }, detail: "callback-state" });
+      historicalLane(store, { ...config, headCwd: cwd }, { id: "slack-early-chosen", route: { ...thread, threadId: "1750000000.000011" }, detail: "device-cookie" });
+      const ts = (fraction: string) => `${Math.floor(historicalNow / 1000)}.${fraction}`;
+      const owner = (fraction: string, text: string, routingText?: string): Inbound => ({
+        ...message(`slack:TTEAM:UBOT:CCHANNEL:${ts(fraction)}:original`, thread, text), messageId: ts(fraction),
+        receivedAt: Number(ts(fraction)) * 1000, ...(routingText ? { routingText } : {}),
+      });
+      const addressed = kind.startsWith("addressed");
+      const source = addressed ? owner("001000", `<@UBOT> ${historicalRequest}`, historicalRequest) : owner("001000", historicalRequest);
+      const posted = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+      const questionId = `${source.id}:workspace`;
+      const send = messenger.send.bind(messenger);
+      messenger.send = async output => {
+        const id = await send(output);
+        if (output.id !== questionId) return id;
+        posted.resolve();
+        await release.promise;
+        return ts("010000");
+      };
+      const clock = spyOn(Date, "now").mockReturnValue(historicalNow);
+      try {
+        await runtime.start();
+        const placing = admit(runtime, source);
+        await posted.promise;
+        const question = store.output(questionId);
+        expect(question?.state).toBe("sending");
+        const number = question?.text.split("\n").find(line => line.includes("chosen-history"))?.match(/^\d+/u)?.[0];
+        if (!number) throw new Error("Expected the chosen workspace in the posted question");
+        const beforePost = kind === "number before the post";
+        const answer = kind === "addressed cwd" ? `cwd: ${cwd}` : kind === "bare path" ? cwd
+          : kind.endsWith("name") ? "chosen-history" : number;
+        const choice = addressed ? owner("020000", `<@UBOT> ${answer}`, answer)
+          : owner(beforePost ? "005000" : "020000", answer);
+        clock.mockReturnValue(historicalNow + 100);
+        await runtime.receive(choice);
+        await runtime.routingSettled();
+        expect(store.deferredRouting.input(choice.id)?.text).toBe(choice.text);
+        expect(store.input(choice.id)).toBeNull();
+        expect(worker.prompts).toEqual([]);
+        release.resolve();
+        await placing;
+        await runtime.routingSettled();
+        await runtime.kick();
+        expect(store.deferredRouting.has(choice.id)).toBe(false);
+        expect(store.input(choice.id)?.state).toBe(beforePost ? "cancelled" : "done");
+        expect(worker.prompts.map(turn => turn.command.message)).toEqual(beforePost ? [] : [expect.stringContaining("device-cookie")]);
+      } finally { release.resolve(); clock.mockRestore(); }
+    });
+
+  test("a verified Slack bot address does not change English historical continuation", async () => {
+    const { runtime, config, store, hosts, searches, main } = historyFixture();
+    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+      allowedChannelIds: ["CCHANNEL"], requireAddressing: true };
+    const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const lane = savedLane(store, config, "slack-addressed-history", thread, process.pid);
+    const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
+    hosts.set(lane.socketPath, worker);
+    const prior = historicalLane(store, config, { id: "slack-addressed-prior",
+      route: { ...thread, threadId: "1750000000.000010" }, detail: "callback-state" });
+    const ts = `${Math.floor(historicalNow / 1000)}.000002`;
+    const prose = "Resume the login bug from last week.";
+    const input = { ...message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, thread, `<@UBOT> ${prose}`),
+      messageId: ts, receivedAt: Number(ts) * 1000, routingText: prose };
+    await runtime.start();
+    await admit(runtime, input);
+    expect(searches).toEqual([prose]);
+    expect(store.input(input.id)).toMatchObject({ text: input.text, state: "done" });
+    expect(worker.prompts.map(item => item.command.message)).toEqual([
+      expect.stringContaining(`"sessionId":"${prior.sessionId}"`),
+    ]);
+    expect(main.prompts).toEqual([]);
+  });
+
+  test("recently expired Slack choices cannot start new work, but a later number reaches the bound thread", async () => {
+    const { runtime, config, store, hosts, messenger } = historyFixture();
+    config.idleMs = 60 * 60_000;
+    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
+    const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const lane = savedLane(store, config, "slack-history-current", thread, process.pid);
+    const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
+    hosts.set(lane.socketPath, worker);
+    for (const [index, detail] of ["callback-state", "device-cookie"].entries())
+      historicalLane(store, config, { id: `slack-history-${index}`, route: { ...thread, threadId: `1750000000.00010${index}` }, detail });
+    const inbound = (receivedAt: number, ordinal: number, text: string): Inbound => {
+      const seconds = Math.floor(receivedAt / 1000);
+      const fraction = String((receivedAt % 1000) * 1000 + ordinal).padStart(6, "0");
+      const ts = `${seconds}.${fraction}`;
+      return { ...message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, thread, text), messageId: ts, receivedAt };
+    };
+    const clock = spyOn(Date, "now").mockReturnValue(historicalNow);
+    try {
+      await runtime.start();
+      const input = inbound(historicalNow, 2, historicalRequest);
+      await admit(runtime, input);
+      expect(store.output(`${input.id}:workspace`)?.text).toContain(`!choose ${input.messageId} `);
+      const expires = historicalNow + 1 + 5 * 60_000; // The post at .000003 rounds up to the next whole ms.
+      expect(store.getMeta(`topic-choice-deadline:${input.id}`)).toBe(String(expires));
+      const after = expires + 1;
+      clock.mockReturnValue(after);
+      await runtime.kick();
+      expect(worker.prompts).toHaveLength(1);
+      worker.complete("Original task completed.");
+      await messenger.whenSent(2);
+      for (const [index, text] of ["2", `!choose ${input.messageId} 1`].entries()) {
+        const late = inbound(after, index, text);
+        await admit(runtime, late);
+        expect(store.input(late.id)?.state).toBe("cancelled");
+      }
+      expect(worker.prompts).toHaveLength(1);
+      const afterGrace = after + 5 * 60_000 + 1;
+      clock.mockReturnValue(afterGrace);
+      const ordinary = inbound(afterGrace, 0, "2");
+      await admit(runtime, ordinary);
+      expect(store.input(`handoff:${ordinary.id}:${lane.id}`)).toMatchObject({ target: lane.id, route: thread, text: "2" });
+      expect(worker.prompts.map(item => item.command.message)).toEqual([
+        expect.stringContaining(historicalRequest),
+        expect.stringMatching(/\n2$/u),
+      ]);
+    } finally { clock.mockRestore(); }
+  });
+
   test.each(["unique match", "lookup miss", "lookup outage"] as const)("%s dispatches only in the current session", async outcome => {
     const { runtime, config, store, directory, destination, current, worker, messenger, main, launched, errors, searches } =
       historyFixture(outcome === "lookup outage" ? "unavailable" : "available");
@@ -16757,7 +17707,7 @@ describe("historical continuation in an existing Discord work thread", () => {
   });
 
   test.each(["an unbound Discord parent", "a bound Slack thread"] as const)("%s still asks when historical lookup is unavailable", async scope => {
-    const { runtime, config, store, worker, main, messenger, launched, errors, searches } = historyFixture("unavailable");
+    const { runtime, config, store, worker, main, messenger, launched, errors, searches, directory, hosts } = historyFixture("unavailable");
     const slack = scope === "a bound Slack thread";
     const destination: Route = slack
       ? { platform: "slack", authorityId: "UOWNER", accountId: "TTEAM:UBOT", guildId: "TTEAM", channelId: "CCHANNEL",
@@ -16767,7 +17717,7 @@ describe("historical continuation in an existing Discord work thread", () => {
       config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
       savedLane(store, config, "slack-current", destination);
     }
-    const input = { ...message("640", destination, historicalRequest),
+    const input = { ...message(slack ? "slack:TTEAM:UBOT:CCHANNEL:1750000000.000002:original" : "640", destination, historicalRequest),
       messageId: slack ? "1750000000.000002" : "640", receivedAt: historicalNow };
     await runtime.start();
 
@@ -16783,6 +17733,39 @@ describe("historical continuation in an existing Discord work thread", () => {
     expect(launched).toEqual([]);
     expect(searches).toEqual([input.text]);
     expect(`${question?.text}\n${errors.map(String).join("\n")}`).not.toContain("private-provider-diagnostic");
+    expect(store.getMeta(`topic-choice-deadline:${input.id}`)).toBeNull();
+    if (slack) {
+      // Ignore a stale deadline written by an older HEAD for this empty
+      // candidate list; do not start the original request without an answer.
+      store.setMeta(`topic-choice-deadline:${input.id}`, String(Date.now() - 1));
+      await runtime.kick();
+      expect(store.input(input.id)?.state).toBe("pending");
+      // The old HEAD may even have persisted the empty auto-selection before
+      // stopping; that is not evidence of a real choice on restart.
+      store.setMeta(`topic-choice-auto:${input.id}`, "");
+      await runtime.kick();
+      expect(store.input(input.id)?.state).toBe("pending");
+      expect(launched).toEqual([]);
+      expect(worker.prompts).toEqual([]);
+      expect(main.prompts).toEqual([]);
+      const stray = join(directory, "different-workspace");
+      mkdirSync(stray);
+      const reply = (ts: string, cwd: string) => ({ ...message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, destination,
+        `!choose ${input.messageId} ${cwd}`), messageId: ts });
+      const wrong = reply("1750000000.000004", stray);
+      await admit(runtime, wrong);
+      expect(store.input(wrong.id)?.state).toBe("cancelled");
+      expect(store.input(input.id)?.state).toBe("pending");
+      expect(store.output(`${input.id}:workspace`)).toEqual(question);
+      expect(store.getMeta(`topic-cwd:${input.id}`)).toBeNull();
+      const right = reply("1750000000.000005", directory);
+      await admit(runtime, right);
+      expect(store.input(right.id)?.state).toBe("done");
+      expect(store.input(input.id)?.state).toBe("done");
+      const lane = store.laneForRoute(destination)!;
+      expect(lane.cwd).toBe(directory);
+      expect(hosts.get(lane.socketPath)?.prompts.map(turn => turn.command.message)).toEqual([expect.stringContaining(historicalRequest)]);
+    }
   });
 });
 
@@ -17868,12 +18851,11 @@ describe("per-route outbox flushing", () => {
       store.settle(id, "done");
       store.queueOutput({ id: `batch-out-${index}`, sourceId: id, route: dest, text: `msg-${index}` });
     }
-    const outputsSpy = spyOn(store, "outputs");
+    const deliverableOutputsSpy = spyOn(store, "deliverableOutputs");
     try {
       await runtime.kick();
       await messenger.whenSent(8);
-      await Bun.sleep(20);
-      const calls = outputsSpy.mock.calls.map(([arg]) => arg);
+      const calls = deliverableOutputsSpy.mock.calls.map(([arg]) => arg);
       // Partitioning does not scale linearly with the number of pending routes;
       // route workers query only their own physical route on subsequent loops.
       const unfilteredCalls = calls.filter(arg => arg === undefined);
@@ -17881,7 +18863,7 @@ describe("per-route outbox flushing", () => {
       expect(unfilteredCalls.length).toBeLessThanOrEqual(2);
       expect(new Set(filteredCalls).size).toBe(8);
     } finally {
-      outputsSpy.mockRestore();
+      deliverableOutputsSpy.mockRestore();
     }
   });
 
@@ -17910,9 +18892,9 @@ describe("per-route outbox flushing", () => {
     let injected = false;
     let followUpFlush: Promise<void> | undefined;
     let followUpSettled = false;
-    const origOutputs = store.outputs.bind(store);
-    const outputsSpy = spyOn(store, "outputs").mockImplementation((routeArg?: string) => {
-      const rows = origOutputs(routeArg);
+    const originalDeliverableOutputs = store.deliverableOutputs.bind(store);
+    const deliverableOutputsSpy = spyOn(store, "deliverableOutputs").mockImplementation((routeArg?: string) => {
+      const rows = originalDeliverableOutputs(routeArg);
       if (!injected && routeArg === destKey && rows.length === 0 && store.output("end-gap-1")?.state === "sent") {
         injected = true;
         queueMicrotask(() => {
@@ -17935,7 +18917,7 @@ describe("per-route outbox flushing", () => {
       expect(store.output("end-gap-2")?.state).toBe("sending");
     } finally {
       releaseSecond.resolve();
-      outputsSpy.mockRestore();
+      deliverableOutputsSpy.mockRestore();
     }
     await followUpFlush;
     expect(followUpSettled).toBe(true);

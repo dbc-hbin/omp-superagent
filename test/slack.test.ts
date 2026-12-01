@@ -4,7 +4,7 @@ import type { WebClientOptions } from "@slack/web-api";
 import { SlackMessenger, type SlackMessengerOptions } from "./oracles/bun-gateway/slack.ts";
 import { DeliveryError } from "../src/messaging/delivery.ts";
 import type { Approval, DialogResponse, Inbound, Messenger, OutputRecord, Route } from "../src/contracts.ts";
-import { MESSENGER_COMMANDS } from "../src/messaging/messenger-commands.ts";
+import { SLACK_COMMANDS } from "../src/messaging/messenger-commands.ts";
 import { Store } from "../src/storage/store.ts";
 import { decisionId } from "../src/lane/decisions";
 
@@ -190,7 +190,7 @@ describe("Slack authenticated intake and durable ACK", () => {
 
   test("all registered slash commands normalize without source messages or bearer persistence", async () => {
     const f = await fixture();
-    for (const command of MESSENGER_COMMANDS) {
+    for (const command of SLACK_COMMANDS) {
       const argument = "text" in command ? "exact argument\nsecond line" : "";
       const event = slash({ command: `/superagent-${command.name}`, text: argument, trigger_id: `opaque-${command.name}` });
       f.socket.emit("slack_event", event);
@@ -199,7 +199,7 @@ describe("Slack authenticated intake and durable ACK", () => {
       expect(f.received.at(-1)!.invocationId).toMatch(/^[a-f0-9]{64}$/);
       expect(event.acks).toEqual([{ response_type: "ephemeral", text: expect.stringContaining("admitted") }]);
     }
-    expect(f.received).toHaveLength(MESSENGER_COMMANDS.length);
+    expect(f.received).toHaveLength(SLACK_COMMANDS.length);
     const serialized = JSON.stringify(f.received);
     for (const secret of ["opaque-", "trigger_id", "response_url", "secret-capability", "legacy-secret", "token"]) expect(serialized).not.toContain(secret);
     expect(f.http.calls.some(call => /history|replies|reactions/.test(call.method))).toBe(false);

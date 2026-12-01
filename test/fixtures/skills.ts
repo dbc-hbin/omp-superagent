@@ -29,7 +29,8 @@ const customDirectory = path.join(root, "operator-custom-skills");
 const shadowHead = role === "head" && kind === "main" && selection === "narrow";
 const shadowDirectory = path.join(workspace, ".omp/skills/superagent-head");
 const managerNames = ["head_recovery", "head_set_model", "cron_create", "soul_update", "lane_models", "lane_init_presets", "lane_set_model", "lane_start", "lane_inspect", "lane_message", "lane_pause", "lane_resume", "lane_review_decision", "lane_close", "thread_inspect", "lane_thread_update",
-  "discord_context", "discord_purpose_list", "discord_purpose_set", "discord_purpose_clear", "messenger_presence", "lane_watch", "pr_watch", "pr_watch_list",
+  "discord_context", "discord_purpose_list", "discord_purpose_set", "discord_purpose_clear",
+  "slack_context", "slack_purpose_list", "slack_purpose_set", "slack_purpose_clear", "messenger_presence", "lane_watch", "pr_watch", "pr_watch_list",
   "decision_list", "decision_inspect", "decision_withdraw"];
 const rootOnlyNames = ["result_attach", "decision_ask", ...(role === "head" ? managerNames : ["lane_report"])];
 const skillSettings = {
@@ -496,32 +497,35 @@ try {
       { action: "track", ref: "owner/repo#1", intervalSeconds: 300 },
       { action: "untrack", ref: "owner/repo#1", sourceId: "source", intervalSeconds: 300 },
     ]) check("pr_watch", input, false);
-    for (const name of ["discord_context", "discord_purpose_list", "discord_purpose_clear"]) {
-      check(name, { sourceId: "source" }, true);
-      check(name, {}, false);
-      // Native OMP repairs unknown root keys. A caller-supplied route must
-      // disappear, leaving only the original authorized source selector.
-      assert.deepEqual(validateToolArguments(runner.getRegisteredTool(name)!.definition, {
-        type: "toolCall", id: "foreign-route", name, arguments: { sourceId: "source", route: destination },
-      }), { sourceId: "source" });
-    }
-    check("discord_purpose_clear", { sourceId: "source", scope: "channel" }, true);
-    check("discord_purpose_clear", { sourceId: "source", scope: "thread" }, true);
-    check("discord_purpose_set", { sourceId: "source", purpose: "Owner note" }, true);
-    check("discord_purpose_set", { sourceId: "source", purpose: "Owner note", scope: "channel" }, true);
-    check("discord_purpose_set", { sourceId: "source", purpose: "Owner note", scope: "thread" }, true);
-    for (const invalid of [
-      { purpose: "Missing source" }, { sourceId: "source" }, { sourceId: "source", purpose: " " },
-      { sourceId: "source", purpose: "x".repeat(4001) }, { sourceId: "source", purpose: "note", scope: "sibling" },
-    ]) check("discord_purpose_set", invalid, false);
-    assert.deepEqual(validateToolArguments(runner.getRegisteredTool("discord_purpose_set")!.definition, {
-      type: "toolCall", id: "foreign-purpose-route", name: "discord_purpose_set",
-      arguments: { sourceId: "source", purpose: "note", route: destination },
-    }), { sourceId: "source", purpose: "note" });
-    for (const name of ["discord_context", "discord_purpose_list", "discord_purpose_set", "discord_purpose_clear"]) {
-      const tool = runner.getRegisteredTool(name);
-      assert(tool);
-      assert.equal(tool.definition.approval, name === "discord_context" || name === "discord_purpose_list" ? "read" : "exec");
+    for (const platform of ["discord", "slack"]) {
+      const inspect = `${platform}_context`, list = `${platform}_purpose_list`;
+      const set = `${platform}_purpose_set`, clear = `${platform}_purpose_clear`;
+      for (const name of [inspect, list, clear]) {
+        check(name, { sourceId: "source" }, true);
+        check(name, {}, false);
+        // OMP repairs unknown root keys, leaving only the source selector.
+        assert.deepEqual(validateToolArguments(runner.getRegisteredTool(name)!.definition, {
+          type: "toolCall", id: "foreign-route", name, arguments: { sourceId: "source", route: destination },
+        }), { sourceId: "source" });
+      }
+      check(clear, { sourceId: "source", scope: "channel" }, true);
+      check(clear, { sourceId: "source", scope: "thread" }, true);
+      check(set, { sourceId: "source", purpose: "Owner note" }, true);
+      check(set, { sourceId: "source", purpose: "Owner note", scope: "channel" }, true);
+      check(set, { sourceId: "source", purpose: "Owner note", scope: "thread" }, true);
+      for (const invalid of [
+        { purpose: "Missing source" }, { sourceId: "source" }, { sourceId: "source", purpose: " " },
+        { sourceId: "source", purpose: "x".repeat(4001) }, { sourceId: "source", purpose: "note", scope: "sibling" },
+      ]) check(set, invalid, false);
+      assert.deepEqual(validateToolArguments(runner.getRegisteredTool(set)!.definition, {
+        type: "toolCall", id: "foreign-purpose-route", name: set,
+        arguments: { sourceId: "source", purpose: "note", route: destination },
+      }), { sourceId: "source", purpose: "note" });
+      for (const name of [inspect, list, set, clear]) {
+        const tool = runner.getRegisteredTool(name);
+        assert(tool);
+        assert.equal(tool.definition.approval, name === inspect || name === list ? "read" : "exec");
+      }
     }
     for (const changes of [{ title: "Renamed" }, { appliedTags: [] }, { appliedTags: ["101"], archived: true }, { archived: false }])
       check("lane_thread_update", { id: "lane", sourceId: "source", changes }, true);

@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{adapter::EffectError, commands::accepts_text};
+use crate::{adapter::EffectError, commands::slack_accepts_text as accepts_text};
 
 use super::super::wire::{Inbound, digest, now_ms, same_optional, slack_id};
 use super::{Ack, Identity, Inner};
@@ -14,12 +14,29 @@ fn js_whitespace(char: char) -> bool {
         | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
 }
 
+fn command_name(text: &str, prefix: char) -> Option<&str> {
+    text.strip_prefix(prefix)?.split(js_whitespace).next()
+}
+
+pub(super) fn legacy_usage_reset(text: &str) -> bool {
+    command_name(text, '!') == Some("usage-reset")
+}
+
+pub(super) fn written_control(text: &str) -> bool {
+    command_name(text, '!').and_then(accepts_text).is_some()
+}
+
+pub(super) fn written_choice(text: &str) -> bool {
+    command_name(text.trim_start_matches(js_whitespace), '!') == Some("choose")
+}
+
+pub(super) fn bare_workspace_path(text: &str) -> bool {
+    command_name(text, '/').is_some_and(|name| accepts_text(name).is_none())
+        && !text.trim_end_matches(js_whitespace).contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+}
+
 pub(super) fn control_text(text: String) -> String {
-    if let Some(command) = text
-        .strip_prefix('!')
-        .and_then(|text| text.split(js_whitespace).next())
-        && accepts_text(command).is_some()
-    {
+    if written_control(&text) {
         return format!("/{}", &text[1..]);
     }
     text
@@ -139,6 +156,8 @@ impl Inner {
             message_id: None,
             invocation_id: Some(invocation_id),
             text,
+            routing_text: None,
+            slack_verified_routing_body: None,
             received_at: json!(now_ms()),
             attachments: Vec::new(),
             unresolved_reply: None,

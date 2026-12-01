@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { Client, Collection, type ClientUser, type Message } from "discord.js";
@@ -642,7 +642,46 @@ describe("durable coordination store", () => {
     expect(reopened.output(fifth)?.editOf).toEqual({ ...target, messageId: "901" });
   });
 
-  test("an uncertain status post is never edited, and non-Discord progress keeps posting plain messages", () => {
+  test("Slack progress only edits its confirmed status and multipart receipts stay in their physical thread", () => {
+    const { store } = fixture();
+    const source = inbound("slack-progress", route({ platform: "slack", accountId: "TTEAM:UBOT", authorityId: "UOWNER",
+      guildId: "TTEAM", channelId: "CWORK", threadId: "1750000000.000001" }));
+    store.receive(source, "main");
+    store.setMeta("main:sessionId", "native-head");
+    store.submit(source.id, "request", 0);
+    const first = `progress:${source.id}:one`, next = `progress:${source.id}:two`;
+    const stamp = "1750000000.000005";
+    expect(store.progress(source.id, 0, "native-head", "one", "Reading", true)).toBe(true);
+    expect(store.claimOutput(first, true)).toBe(true);
+    expect(store.output(first)?.editOf).toBeUndefined();
+    store.finishOutput(first, "sent", stamp);
+
+    const long = "가".repeat(2999);
+    const oversized = `progress:${source.id}:long`;
+    expect(store.progress(source.id, 0, "native-head", "long", long, true)).toBe(true);
+    expect(store.claimOutput(oversized, true)).toBe(true);
+    expect(store.output(oversized)?.text).toBe(long);
+    expect(store.output(oversized)?.status).toBeUndefined();
+    expect(store.output(oversized)?.editOf).toBeUndefined();
+    store.finishOutput(oversized, "sent", "1750000000.000006");
+
+    expect(store.progress(source.id, 0, "native-head", "two", "Testing", true)).toBe(true);
+    expect(store.claimOutput(next, true)).toBe(true);
+    expect(store.output(next)).toMatchObject({ status: true, editOf: { route: source.route, messageId: stamp } });
+    store.finishOutput(next, "sent", stamp);
+    expect(store.sentOutputForMessage(source.route, stamp)?.id).toBe(first);
+
+    const answer = `${source.id}:answer`, part = "1750000000.000009";
+    store.queueOutput({ id: answer, sourceId: source.id, route: source.route, text: "Final answer" });
+    store.setMeta(`slack:output-part:${JSON.stringify([source.route.accountId, source.route.channelId, part])}`, answer);
+    expect(store.sentOutputForMessage(source.route, part)).toBeNull();
+    expect(store.claimOutput(answer)).toBe(true);
+    store.finishOutput(answer, "sent", "1750000000.000008");
+    expect(store.sentOutputForMessage(source.route, part)?.id).toBe(answer);
+    expect(store.sentOutputForMessage({ ...source.route, threadId: "1750000000.000002" }, part)).toBeNull();
+  });
+
+  test("an uncertain status post is never edited, and Telegram progress keeps posting plain messages", () => {
     const { store } = fixture();
     const source = inbound("uncertain-status");
     store.receive(source, "main");
@@ -999,8 +1038,9 @@ describe("durable coordination store", () => {
     expect(reopened.getMeta("dm:active")).toBe("first");
   });
 
-  function confirmedChoice(store: Store, directory: string) {
-    const original = inbound("history-choice");
+  function queuedChoice(store: Store, directory: string, destination = route()) {
+    const original = { ...inbound("history-choice", destination),
+      ...(destination.platform === "slack" ? { receivedAt: 1_750_000_000_000, messageId: "1750000000.000000" } : {}) };
     const confirmedAt = original.receivedAt + 100;
     const questionId = `${original.id}:workspace`;
     store.receive(original, null, {
@@ -1008,14 +1048,348 @@ describe("durable coordination store", () => {
       [`topic-history:${original.id}`]: JSON.stringify([{ cwd: realpathSync(directory) }, { cwd: "/other-workspace" }]),
     });
     store.queueOutput({ id: questionId, sourceId: original.id, route: original.route, text: "Which prior task?" });
-    store.claimOutput(questionId);
-    const clock = spyOn(Date, "now").mockReturnValue(confirmedAt);
-    try { store.finishOutput(questionId, "sent", "question"); }
-    finally { clock.mockRestore(); }
     const input = store.input(original.id);
     if (!input) throw new Error("Original choice source not admitted");
     return { input, confirmedAt, deadline: confirmedAt + TOPIC_CHOICE_WAIT_MS };
   }
+
+  function confirmedChoice(store: Store, directory: string, destination = route(), lastSlackPart?: string) {
+    const choice = queuedChoice(store, directory, destination);
+    const questionId = `${choice.input.id}:workspace`;
+    const slack = destination.platform === "slack";
+    const first = "1750000000.010000";
+    if (lastSlackPart) {
+      store.setMeta(`slack:output-last:${questionId}`, lastSlackPart);
+      store.setMeta(`slack:output-part:${JSON.stringify([destination.accountId, destination.channelId, lastSlackPart])}`, questionId);
+    }
+    store.claimOutput(questionId);
+    const clock = spyOn(Date, "now").mockReturnValue(choice.confirmedAt);
+    try { store.finishOutput(questionId, "sent", slack ? first : "question"); }
+    finally { clock.mockRestore(); }
+    return slack ? { ...choice, deadline: Math.ceil(Number(lastSlackPart ?? first) * 1000) + TOPIC_CHOICE_WAIT_MS } : choice;
+  }
+
+  test.each(["Gateway", "deferred HEAD"] as const)(
+    "Slack choices fence fallback only after the last posted question part in the %s ledger", ledger => {
+      const { store, directory } = fixture();
+      const workspace = join(directory, "Docs & Review");
+      mkdirSync(workspace);
+      const destination = route({ platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT", authorityId: "UOWNER",
+        channelId: "CWORK", threadId: "1749999999.000001" });
+      const { input, confirmedAt, deadline } = confirmedChoice(store, directory, destination, "1750000000.025000");
+      store.setMeta(`topic-history:${input.id}`, JSON.stringify([{ cwd: realpathSync(workspace) }, { cwd: realpathSync(directory) }]));
+      const gateway = ledger === "Gateway" ? new GatewayStore(directory) : null;
+      const queued: { id: string; seq?: number }[] = [];
+      const explicit = (option: number | string) => `!choose ${input.messageId} ${option}`;
+      const writeChoice = (ts: string, receivedAt: number, text: string, fields: Partial<Inbound> = {}) => {
+        const answer: Inbound = { ...inbound(`slack:TTEAM:UBOT:CWORK:${ts}:original`, destination),
+          messageId: ts, receivedAt, text, slackVerifiedRoutingBody: true, ...fields };
+        const { id } = answer;
+        if (gateway) {
+          gateway.admit({ kind: "message", input: answer });
+          const pending = gateway.next();
+          if (!pending) throw new Error("Expected the pending Slack choice");
+          queued.push({ id, seq: pending.sequence });
+        } else {
+          store.deferredRouting.enqueue(answer);
+          queued.push({ id });
+        }
+      };
+      const dropChoices = () => {
+        for (const { id, seq } of queued.splice(0)) {
+          if (gateway && seq !== undefined) gateway.receipt(seq, "rejected");
+          else store.deferredRouting.remove(id);
+        }
+      };
+      const clock = spyOn(Date, "now").mockReturnValue(deadline + 1);
+      try {
+        writeChoice("1750000000.020000", confirmedAt - 80, explicit(2));
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        writeChoice("1750000000.020001", confirmedAt - 79.999, "2");
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        writeChoice("1750000000.031000", confirmedAt - 69, explicit(3));
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        writeChoice("1750000000.032000", confirmedAt - 68, explicit(2), { unresolvedReply: true });
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        const encoded = workspace.replaceAll("&", "&amp;");
+        writeChoice("1750000000.035123", confirmedAt - 64.877, explicit(encoded));
+        expect(store.tryAutoTopicChoice(input, deadline, "")).toBe(false);
+        dropChoices();
+        writeChoice("1750000000.035124", confirmedAt - 64.876, "2");
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(true);
+        dropChoices();
+        writeChoice("1750000000.035125", confirmedAt - 64.875, basename(workspace));
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(true);
+        dropChoices();
+        writeChoice("1750000000.235126", confirmedAt + 135.126, "3");
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        writeChoice("1750000300.025001", deadline + 0.001, "2");
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        writeChoice("1750000000.235127", confirmedAt + 135.127, "2",
+          { id: "slack:TTEAM:UBOT:CWORK:1750000000.235127:edit:revision" });
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        writeChoice("1750000000.235128", confirmedAt + 135.128, "2",
+          { reply: { messageId: "1750000000.200000", authorId: null, text: null } });
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        writeChoice("1750000000.235129", confirmedAt + 135.129, "2",
+          { attachments: [{ id: "FREPORT", name: "report.txt", url: "https://files.slack.com/report", size: 20 }] });
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        const header = `cwd: ${encoded}`;
+        writeChoice("1750000000.250123", confirmedAt + 150.123, `<@UBOT> ${header}`, { unresolvedReply: true, routingText: header });
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        writeChoice("1750000000.040122", confirmedAt - 59.878, encoded);
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(true);
+        dropChoices();
+        writeChoice("1750000000.040123", confirmedAt - 59.877, `<@UBOT> ${header}\nStart another task`,
+          { routingText: `${header}\nStart another task`, slackVerifiedRoutingBody: true });
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        writeChoice("1750000000.040124", confirmedAt - 59.876, `<@UBOT> ${header}`,
+          { routingText: header, slackVerifiedRoutingBody: undefined });
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        writeChoice("1750000000.040130", confirmedAt - 59.870, `<@UBOT> ${header}`, { routingText: header });
+        expect(store.tryAutoTopicChoice(input, deadline, "")).toBe(false);
+        dropChoices();
+        writeChoice("1750000000.040125", confirmedAt - 59.875, "2", { slackVerifiedRoutingBody: undefined });
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        writeChoice("1750000000.040126", confirmedAt - 59.874, explicit(2), { slackVerifiedRoutingBody: undefined });
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        writeChoice("1750000000.040127", confirmedAt - 59.873, "2",
+          { reply: { messageId: input.messageId ?? "", authorId: null, text: null } });
+        expect(store.hasPendingTopicChoice(input, deadline)).toBe(false);
+        dropChoices();
+        expect(store.tryAutoTopicChoice(input, deadline, "")).toBe(true);
+      } finally {
+        clock.mockRestore();
+        gateway?.close();
+      }
+    });
+
+  test.each(["normal receipt", "live IPC loss", "IPC lost before the receipt commits"] as const)(
+    "a Slack workspace question uses the final durable post as its choice clock (%s)", outcome => {
+      const { store, directory } = fixture();
+      const destination = route({ platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT", authorityId: "UOWNER",
+        channelId: "CWORK", threadId: "1749999999.000001" });
+      const { input } = queuedChoice(store, directory, destination);
+      const id = `${input.id}:workspace`;
+      const first = "1750000000.010000";
+      const last = "1750000000.025123";
+      const result = { ok: true, value: first };
+      const gateway = new GatewayStore(directory);
+      expect(store.claimOutput(id)).toBe(true);
+      const claimed = store.output(id);
+      gateway.beginEffect("workspace-send", "send", [claimed]);
+      gateway.setMeta(`slack:output-last:${id}`, last);
+      gateway.setMeta(`slack:output-part:${JSON.stringify([destination.accountId, destination.channelId, last])}`, id);
+      const clock = spyOn(Date, "now").mockReturnValue(input.receivedAt + 10_000);
+      try {
+        if (outcome === "IPC lost before the receipt commits") {
+          expect(store.reconcileSlackOutput(id)).toBe(false);
+          store.finishOutput(id, "uncertain", undefined, "IPC did not return a receipt");
+          gateway.finishEffect("workspace-send", result);
+          expect(store.reconcileSlackOutput(id)).toBe(false);
+          expect(store.output(id)).toMatchObject({ state: "uncertain", remoteId: null });
+          expect(store.getMeta(`topic-choice-deadline:${input.id}`)).toBeNull();
+        } else {
+          gateway.finishEffect("workspace-send", result);
+          if (outcome === "normal receipt") store.finishOutput(id, "sent", first);
+          else expect(store.reconcileSlackOutput(id)).toBe(true);
+          expect(store.output(id)).toMatchObject({ state: "sent", remoteId: first, error: null });
+          expect(store.getMeta(`topic-choice-deadline:${input.id}`)).toBe(String(input.receivedAt + 26 + TOPIC_CHOICE_WAIT_MS));
+          expect(store.reconcileSlackOutput(id)).toBe(false);
+        }
+        expect(store.claimOutput(id)).toBe(false);
+      } finally {
+        clock.mockRestore();
+        gateway.close();
+      }
+    });
+
+  test.each(["completed", "completed-single", "bad-multipart", "attempted", "ambiguous", "malformed", "file-receipt", "old-post",
+    "changed-text", "changed-route", "extra-argument", "duplicate", "unrelated", "discord", "cancelled",
+    "already-uncertain", "completed-after-recovery"] as const)(
+    "startup never replays a claimed workspace question and requires exact durable proof to confirm it (%s)", outcome => {
+      const { store, directory, path } = fixture();
+      const destination = outcome === "discord" ? route() : route({ platform: "slack", guildId: "TTEAM",
+        accountId: "TTEAM:UBOT", authorityId: "UOWNER", channelId: "CWORK", threadId: "1749999999.000001" });
+      const { input, deadline } = queuedChoice(store, directory, destination);
+      const id = `${input.id}:workspace`;
+      expect(store.claimOutput(id)).toBe(true);
+      const attempt = store.output(id);
+      if (!attempt) throw new Error("Question was not claimed");
+      if (outcome === "already-uncertain") store.finishOutput(id, "uncertain", undefined, "Previously held");
+      if (outcome === "cancelled") store.settle(input.id, "cancelled");
+      const gateway = new GatewayStore(directory);
+      const effectId = crypto.randomUUID();
+      const first = "1750000000.010000";
+      const last = "1750000000.025123";
+      const args = [{
+        ...attempt,
+        text: outcome === "changed-text" ? "Another message" : attempt.text,
+        route: outcome === "changed-route" ? { ...attempt.route, channelId: "COTHER" } : attempt.route,
+      }];
+      gateway.beginEffect(effectId, outcome === "unrelated" ? "editThread" : "send",
+        outcome === "extra-argument" ? [...args, {}] : args);
+      if (outcome === "duplicate") gateway.beginEffect(crypto.randomUUID(), "send", [{ ...attempt, text: "other attempt" }]);
+      const success = { ok: true, value: outcome === "file-receipt" ? "file:F1234" : outcome === "old-post"
+        ? input.messageId : outcome === "malformed" ? "1750000000.01" : first };
+      if (outcome !== "attempted" && outcome !== "completed-after-recovery") {
+        gateway.finishEffect(effectId, outcome === "ambiguous" ? { ok: false, certainty: "uncertain" } : success);
+      }
+      if (outcome === "completed" || outcome === "bad-multipart") {
+        gateway.setMeta(`slack:output-last:${id}`, last);
+        gateway.setMeta(`slack:output-part:${JSON.stringify([destination.accountId, destination.channelId, last])}`,
+          outcome === "completed" ? id : "a-different-output");
+      }
+      store.close();
+      const clock = spyOn(Date, "now").mockReturnValue(deadline + TOPIC_CHOICE_WAIT_MS);
+      try {
+        const reopened = open(path);
+        reopened.recoverDeliveries();
+        if (outcome === "completed-after-recovery") gateway.finishEffect(effectId, success);
+        reopened.recoverDeliveries();
+        const recoveredAtMs = outcome === "completed" ? 26 : outcome === "completed-single" ? 10 : null;
+        expect(reopened.output(id)).toMatchObject(recoveredAtMs !== null
+          ? { state: "sent", remoteId: first, error: null } : { state: "uncertain", remoteId: null });
+        expect(reopened.getMeta(`topic-choice-deadline:${input.id}`)).toBe(recoveredAtMs === null
+          ? null : String(input.receivedAt + recoveredAtMs + TOPIC_CHOICE_WAIT_MS));
+        expect(reopened.claimOutput(id)).toBe(false);
+      } finally {
+        clock.mockRestore();
+        gateway.close();
+      }
+    });
+
+  test.each([
+    ["restart ACK", "startup", "exact"], ["restart ACK", "live", "exact"],
+    ["restart ACK", "startup", "operator stopped"], ["restart ACK", "live", "another restart fence"],
+    ["restart ACK", "startup", "rejected"], ["restart ACK", "live", "rejected"],
+    ["restart ACK", "live", "incomplete"], ["restart ACK", "startup", "rejected with wrong route"],
+    ["restart ACK", "startup", "maximum wire delay"], ["restart ACK", "live", "maximum wire delay"],
+    ["restart ACK", "startup", "wire delay exceeds u64"], ["restart ACK", "live", "wire delay exceeds u64"],
+    ["kickoff", "startup", "exact"], ["kickoff", "live", "exact"],
+    ["kickoff", "startup", "wrong route"], ["kickoff", "live", "no kickoff marker"], ["kickoff", "live", "rejected"],
+    ["ordinary post", "startup", "exact"], ["ordinary post", "live", "exact"],
+  ] as const)("Slack %s recovery uses only a scoped plain-post receipt (%s, %s)", (kind, recovery, scenario) => {
+    const { store, path, directory } = fixture();
+    const destination = route({ platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT", authorityId: "UOWNER",
+      channelId: "CWORK", threadId: "1750000000.000001" });
+    const source = { ...inbound("original", destination), messageId: "1750000000.010000",
+      ...(kind === "restart ACK" ? { text: "/restart" } : {}) };
+    const id = `${source.id}:${kind === "restart ACK" ? "restart-ack" : kind === "kickoff" ? "kickoff" : "answer"}`;
+    store.receive(source, kind === "restart ACK" ? "main" : null, { [`user-source:${source.id}`]: "true" });
+    if (kind === "restart ACK") {
+      const fence = { inputId: source.id, ackOutputId: id, requestId: crypto.randomUUID(), ownerPid: 100,
+        sessionId: "head-session", sessionFile: "/sessions/head.jsonl", state: "acknowledging", stopBoundary: null };
+      store.setMeta(`head:restart:${source.id}`, JSON.stringify(fence));
+      store.setMeta("head:restart-fence", JSON.stringify(scenario === "another restart fence"
+        ? { ...fence, requestId: crypto.randomUUID() } : fence));
+      store.settle(source.id, "done", { id, text: "Restart acknowledgement" });
+    } else {
+      if (kind === "kickoff") {
+        store.createLane(lane("lane", destination), source.id);
+        if (scenario !== "no kickoff marker") {
+          store.setMeta(`kickoff-output:${source.id}`, id);
+          expect(store.kickoffHold("lane")).toEqual({ outputId: id, state: "missing" });
+        }
+      }
+      store.queueOutput({ id, sourceId: source.id, text: "Output", route: destination });
+    }
+
+    const gateway = new GatewayStore(directory);
+    try {
+      expect(store.claimOutput(id)).toBe(true);
+      const remoteId = "1750000000.020000";
+      const claimed = store.output(id)!;
+      gateway.beginEffect("current", "send", [scenario.endsWith("wrong route")
+        ? { ...claimed, route: { ...destination, threadId: "1750000000.000002" } } : claimed]);
+      const wireDelay = scenario === "maximum wire delay" ? "18446744073709551615"
+        : scenario === "wire delay exceeds u64" ? "18446744073709551616" : null;
+      if (wireDelay !== null) {
+        // Preserve the exact stored tokens before JavaScript can round the two values together.
+        using db = new Database(path);
+        db.run(`UPDATE gateway_effects SET state = 'complete', result = ? WHERE id = 'current'`,
+          [`{"ok":false,"certainty":"rejected","error":"Slack refused the post","retryAfterMs":${wireDelay}}`]);
+      } else if (scenario !== "incomplete") gateway.finishEffect("current", scenario.startsWith("rejected")
+        ? { ok: false, certainty: "rejected", error: "Slack refused the post", retryAfterMs: 2000 }
+        : { ok: true, value: remoteId });
+      if (scenario === "operator stopped") gateway.setMeta("gateway:operator-stop", "new operator stop");
+      const confirmed = kind !== "ordinary post" && scenario === "exact";
+      const rejected = scenario === "rejected" || scenario === "maximum wire delay";
+      if (recovery === "startup") store.close();
+      const recovered = recovery === "startup" ? open(path) : store;
+      if (recovery === "live") expect(recovered.reconcileSlackOutput(id)).toBe(confirmed || rejected);
+      recovered.recoverDeliveries();
+      expect(recovered.output(id)).toMatchObject(confirmed
+        ? { state: "sent", remoteId, error: null }
+        : { state: rejected ? "failed" : "uncertain", remoteId: null });
+      expect(recovered.claimOutput(id)).toBe(false);
+      if (kind === "kickoff" && scenario !== "no kickoff marker") {
+        expect(recovered.kickoffHold("lane")).toEqual(confirmed ? null : { outputId: id, state: rejected ? "failed" : "uncertain" });
+      }
+    } finally { gateway.close(); }
+  });
+
+  test("a recently expired Slack history question only fences late numbers, not a newer question or later work", () => {
+    const { store, directory } = fixture();
+    const destination = route({ platform: "slack", threadId: "1749999999.000001" });
+    const { input, deadline } = confirmedChoice(store, directory, destination);
+    store.settle(input.id, "cancelled");
+    expect(store.hasSlackHistoryChoice(destination, 2, deadline + 1)).toBe(true);
+    expect(store.hasSlackHistoryChoice(destination, 2, deadline + 1, "new-question")).toBe(false);
+    expect(store.hasSlackHistoryChoice(destination, 2, deadline + TOPIC_CHOICE_WAIT_MS + 1)).toBe(false);
+  });
+
+  test.each(["Gateway", "deferred HEAD", "upgraded deferred HEAD"] as const)(
+    "a timely Slack choice with fractional milliseconds fences automatic selection from the %s ledger", ledger => {
+      const { store, directory, path } = fixture();
+      const destination = route({ platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT", authorityId: "UOWNER",
+        channelId: "CWORK", threadId: "1749999999.000001" });
+      const { input, confirmedAt, deadline } = confirmedChoice(store, directory, destination);
+      const id = "slack:TTEAM:UBOT:CWORK:1750000000.250123:original";
+      const answer: Inbound = { ...inbound(id, destination), receivedAt: confirmedAt + 150.123, messageId: "1750000000.250123",
+        text: "2", slackVerifiedRoutingBody: true };
+      const gateway = ledger === "Gateway" ? new GatewayStore(directory) : null;
+      const clock = spyOn(Date, "now").mockReturnValue(deadline + 1);
+      try {
+        if (gateway) gateway.admit({ kind: "message", input: answer });
+        else store.deferredRouting.enqueue(answer);
+        let controllerStore = store;
+        if (ledger === "upgraded deferred HEAD") {
+          // Model a pending row on disk made by the old integer-only enqueue.
+          store.close();
+          {
+            using db = new Database(path);
+            db.query("UPDATE deferred_routing SET choice_at = NULL WHERE id = ?").run(id);
+            db.query("DELETE FROM metadata WHERE key = 'intake:slack-choice-clock'").run();
+          }
+          controllerStore = open(path);
+        }
+        expect(controllerStore.tryAutoTopicChoice(input, deadline, "")).toBe(false);
+        if (gateway) {
+          const row = gateway.next();
+          if (!row) throw new Error("Missing unreceipted Slack choice");
+          gateway.receipt(row.sequence, "rejected");
+        } else controllerStore.deferredRouting.remove(id);
+        expect(controllerStore.tryAutoTopicChoice(input, deadline, "")).toBe(true);
+      } finally {
+        clock.mockRestore();
+        gateway?.close();
+      }
+    });
 
   const gatewayChoiceCases: readonly {
     readonly name: string;
@@ -1810,7 +2184,7 @@ describe("durable coordination store", () => {
       route: route({ platform: "telegram", accountId: "bot", authorityId: "owner", guildId: null, channelId: "42", threadId: null }),
       text: "⏳ bad",
       status: true,
-    })).toThrow("Status delivery requires a plain Discord message");
+    })).toThrow("Status delivery requires a plain Discord or Slack message");
   });
 
   test("lane settlement and its full head report commit atomically without an external output", () => {
@@ -1889,7 +2263,7 @@ describe("durable coordination store", () => {
     add("different-account", "104", { accountId: "other" });
     add("old-generation", "105", {}, 1);
     expect(store.settle("opening", "done", { id: "opening:answer", text: "canonical answer",
-      discordHeadFollowups: ["joined", "edit", "same-message", "different-topic", "different-account", "old-generation"],
+      headFollowups: ["joined", "edit", "same-message", "different-topic", "different-account", "old-generation"],
     })).toBe(true);
     store.close();
 
@@ -2167,4 +2541,206 @@ describe("durable coordination store", () => {
     expect(reopened.outputs(physicalRouteKey(routeA)).map(o => o.id)).toEqual(["out-a1", "out-a2"]);
     expect(reopened.outputs(physicalRouteKey(routeC)).map(o => o.id)).toEqual(["out-c1"]);
   });
+
+  test("a future Slack joined retry keeps all outbox work visible but fences its sequence and physical route", () => {
+    const { store, path } = fixture();
+    const destination = route({ platform: "slack", threadId: "1750000000.000001" });
+    const logicalSibling = { ...destination, topicId: "other-topic" };
+    const physicalSibling = { ...destination, threadId: "1750000000.000002" };
+    const source = { ...inbound("joined", destination), messageId: "1750000000.010000" };
+    store.receive(source, "main", { [`user-source:${source.id}`]: "true" });
+    store.queueOutput({ id: "before", sourceId: source.id, route: destination, text: "Earlier notice" });
+    store.queueOutput({ id: "joined-link", sourceId: source.id, route: destination, text: "",
+      replyTo: { route: destination, messageId: source.messageId, requireExisting: true, joinedAnswerId: "1750000000.020000" } });
+    store.queueOutput({ id: "same-route", sourceId: "another-topic", route: logicalSibling, text: "Later notice" });
+    store.queueOutput({ id: "different-route", sourceId: "another-thread", route: physicalSibling, text: "Independent notice" });
+    store.queueOutput({ id: "joined-link-later", sourceId: source.id, route: destination, text: "",
+      replyTo: { route: destination, messageId: source.messageId, requireExisting: true, joinedAnswerId: "1750000000.030000" } });
+    store.queueOutput({ id: "after-both", sourceId: source.id, route: destination, text: "Last notice" });
+    const start = 1_750_000_001_000;
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    try {
+      expect(store.claimOutput("joined-link")).toBe(true);
+      expect(store.claimOutput("joined-link-later")).toBe(true);
+      expect(store.deferSlackJoinedOutput("joined-link", 5000)).toBe(true);
+      expect(store.deferSlackJoinedOutput("joined-link-later", 8000)).toBe(true);
+      store.close();
+      const reopened = open(path);
+      const routeId = physicalRouteKey(destination);
+      expect(reopened.outputs().map(output => output.id))
+        .toEqual(["before", "joined-link", "same-route", "different-route", "joined-link-later", "after-both"]);
+      expect(reopened.deliverableOutputs().map(output => output.id)).toEqual(["before", "different-route"]);
+      expect(reopened.deliverableOutputs(routeId).map(output => output.id)).toEqual(["before"]);
+      expect(reopened.claimOutput("joined-link")).toBe(false);
+      expect(reopened.claimOutput("same-route")).toBe(false);
+      expect(reopened.claimOutput("different-route")).toBe(true);
+      clock.mockReturnValue(start + 5000);
+      expect(reopened.deliverableOutputs(routeId).map(output => output.id)).toEqual(["before", "joined-link", "same-route"]);
+      expect(reopened.claimOutput("joined-link")).toBe(true);
+      expect(reopened.claimOutput("after-both")).toBe(false);
+      clock.mockReturnValue(start + 8000);
+      expect(reopened.deliverableOutputs(routeId).map(output => output.id)).toEqual(["before", "same-route", "joined-link-later", "after-both"]);
+    } finally { clock.mockRestore(); }
+  });
+
+  function queuedSlackJoinedNotice(store: Store) {
+    const destination = route({ platform: "slack", accountId: "TTEAM:UBOT", authorityId: "UOWNER",
+      guildId: "TTEAM", channelId: "CWORK", threadId: "1750000000.000001" });
+    const source = { ...inbound("joined-source", destination), messageId: "1750000000.010000" };
+    store.receive(source, "main", { [`user-source:${source.id}`]: "true" });
+    const id = "joined-after-answer";
+    store.queueOutput({ id: "earlier", sourceId: source.id, route: destination, text: "Earlier output" });
+    store.queueOutput({ id, sourceId: source.id, route: destination, text: "",
+      replyTo: { route: destination, messageId: source.messageId, requireExisting: true, joinedAnswerId: "1750000000.020000" } });
+    store.queueOutput({ id: "same-route", sourceId: "logical-sibling", route: { ...destination, topicId: "logical" }, text: "Later output" });
+    store.queueOutput({ id: "other-route", sourceId: "physical-sibling", route: { ...destination, threadId: null }, text: "Independent output" });
+    return id;
+  }
+
+  const preflightRejection = { ok: false, certainty: "rejected", error: "Preflight rate limited", retryAfterMs: 5000 };
+  const terminalRejection = { ok: false, certainty: "rejected", error: "Slack rejected the joined notice" };
+  const postedJoinedNotice = { ok: true, value: "1750000006.090000" };
+
+  test.each(["first startup attempt", "restart after accounted rejection", "live IPC loss", "elapsed delay", "exhausted retry limit"] as const)(
+    "only a new exact preflight rejection reopens a Slack joined attempt and its original route order (%s)", outcome => {
+      const { store, path, directory } = fixture();
+      const id = queuedSlackJoinedNotice(store);
+      const gateway = new GatewayStore(directory);
+      const start = 1_750_000_001_000;
+      const clock = spyOn(Date, "now").mockReturnValue(start);
+      try {
+        const priorRetries = outcome === "first startup attempt" ? 0 : outcome === "exhausted retry limit" ? 2 : 1;
+        for (let index = 0; index < priorRetries; index++) {
+          expect(store.claimOutput(id)).toBe(true);
+          gateway.beginEffect(`prior-${index}`, "send", [store.output(id)]);
+          gateway.finishEffect(`prior-${index}`, preflightRejection);
+          expect(store.deferSlackJoinedOutput(id, 5000)).toBe(true);
+          clock.mockReturnValue(start + (index + 1) * 5000);
+        }
+        expect(store.claimOutput(id)).toBe(true);
+        gateway.beginEffect("current", "send", [store.output(id)]);
+        gateway.finishEffect("current", preflightRejection);
+        const rejectedAt = start + priorRetries * 5000 + 500;
+        gateway.setMeta("gateway:slack-joined-rejected-at:current", String(rejectedAt));
+        clock.mockReturnValue(rejectedAt + (outcome === "elapsed delay" ? 8000 : 2000));
+        if (outcome !== "live IPC loss") store.close();
+        const recovered = outcome === "live IPC loss" ? store : open(path);
+        if (outcome === "live IPC loss") expect(recovered.reconcileSlackJoinedOutput(id)).toBe(true);
+        else recovered.recoverDeliveries();
+        recovered.recoverDeliveries();
+        const exhausted = outcome === "exhausted retry limit";
+        expect(recovered.output(id)).toMatchObject({ state: exhausted ? "failed" : "pending", remoteId: null });
+        expect(recovered.deliverableOutputs().map(output => output.id)).toEqual(exhausted
+          ? ["earlier", "same-route", "other-route"] : outcome === "elapsed delay"
+            ? ["earlier", id, "same-route", "other-route"] : ["earlier", "other-route"]);
+        if (!exhausted) {
+          if (outcome !== "elapsed delay") expect(recovered.claimOutput("same-route")).toBe(false);
+          clock.mockReturnValue(rejectedAt + 5000);
+          expect(recovered.deliverableOutputs().map(output => output.id)).toEqual(["earlier", id, "same-route", "other-route"]);
+        }
+      } finally {
+        clock.mockRestore();
+        gateway.close();
+      }
+    });
+
+  test.each([
+    ["startup", 0, "posted"], ["live IPC loss", 0, "posted"],
+    ["startup", 1, "posted"], ["live IPC loss", 1, "posted"],
+    ["startup", 0, "rejected without a retry hint"], ["live IPC loss", 1, "rejected without a retry hint"],
+    ["startup", 0, "retry delay out of range"], ["live IPC loss", 1, "retry deadline out of range"],
+  ] as const)(
+    "Slack joined recovery settles a %s receipt after %i retries when %s", (recovery, retries, outcome) => {
+      const { store, path, directory } = fixture();
+      const id = queuedSlackJoinedNotice(store);
+      const gateway = new GatewayStore(directory);
+      const start = 1_750_000_001_000;
+      const clock = spyOn(Date, "now").mockReturnValue(start);
+      try {
+        if (retries === 1) {
+          expect(store.claimOutput(id)).toBe(true);
+          gateway.beginEffect("preflight", "send", [store.output(id)]);
+          gateway.finishEffect("preflight", preflightRejection);
+          gateway.setMeta("gateway:slack-joined-rejected-at:preflight", String(start));
+          expect(store.deferSlackJoinedOutput(id, 5000)).toBe(true);
+          expect(store.claimOutput("same-route")).toBe(false);
+          clock.mockReturnValue(start + 5000);
+        }
+        expect(store.claimOutput(id)).toBe(true);
+        gateway.beginEffect("current", "send", [store.output(id)]);
+        if (outcome === "retry deadline out of range") gateway.setMeta("gateway:slack-joined-rejected-at:current", String(start + 5000));
+        const result = outcome === "retry delay out of range" ? { ...terminalRejection, retryAfterMs: 9007199254741000 }
+          : outcome === "retry deadline out of range" ? { ...terminalRejection, retryAfterMs: 9007199254740000 }
+          : outcome === "posted" ? postedJoinedNotice : terminalRejection;
+        gateway.finishEffect("current", result);
+        if (recovery === "startup") store.close();
+        const recovered = recovery === "startup" ? open(path) : store;
+        if (recovery === "startup") recovered.recoverDeliveries();
+        else expect(recovered.reconcileSlackJoinedOutput(id)).toBe(true);
+        expect(recovered.reconcileSlackJoinedOutput(id)).toBe(false);
+        recovered.recoverDeliveries();
+        expect(recovered.output(id)).toMatchObject(outcome === "posted"
+          ? { state: "sent", remoteId: postedJoinedNotice.value, error: null }
+          : { state: "failed", remoteId: null });
+        expect(recovered.claimOutput(id)).toBe(false);
+        expect(recovered.deliverableOutputs().map(output => output.id)).toEqual(["earlier", "same-route", "other-route"]);
+      } finally {
+        clock.mockRestore();
+        gateway.close();
+      }
+    });
+
+  test.each(["previous retry only", "current attempt unfinished", "current post uncertain", "changed physical route",
+    "competing current attempt", "no durable completion clock", "mismatched prior arguments", "non-preflight prior rejection",
+    "reused answer timestamp", "non-message receipt", "contradictory success"] as const)(
+    "Slack joined recovery neither settles nor retries without exact current and prior proof (%s)", outcome => {
+      const { store, path, directory } = fixture();
+      const id = queuedSlackJoinedNotice(store);
+      const gateway = new GatewayStore(directory);
+      const start = 1_750_000_001_000;
+      const clock = spyOn(Date, "now").mockReturnValue(start);
+      try {
+        expect(store.claimOutput(id)).toBe(true);
+        const prior = store.output(id);
+        if (!prior) throw new Error("Missing previously claimed Slack joined notice");
+        gateway.beginEffect("already-accounted", "send", [outcome === "mismatched prior arguments"
+          ? { ...prior, route: { ...prior.route, channelId: "COTHER" } } : prior]);
+        gateway.finishEffect("already-accounted", outcome === "non-preflight prior rejection" ? terminalRejection : preflightRejection);
+        gateway.setMeta("gateway:slack-joined-rejected-at:already-accounted", String(start));
+        expect(store.deferSlackJoinedOutput(id, 5000)).toBe(true);
+        clock.mockReturnValue(start + 5000);
+        expect(store.claimOutput(id)).toBe(true);
+        const claimed = store.output(id);
+        if (!claimed) throw new Error("Missing claimed Slack joined notice");
+        if (outcome !== "previous retry only") {
+          gateway.beginEffect("current", "send", [outcome === "changed physical route"
+            ? { ...claimed, route: { ...claimed.route, channelId: "COTHER" } } : claimed]);
+          if (outcome === "competing current attempt") gateway.beginEffect("competing", "send", [claimed]);
+          if (outcome !== "current attempt unfinished") {
+            const result = outcome === "no durable completion clock" ? preflightRejection
+              : outcome === "current post uncertain" ? { ...preflightRejection, certainty: "uncertain" }
+              : outcome === "reused answer timestamp" ? { ok: true, value: claimed.replyTo?.joinedAnswerId }
+              : outcome === "non-message receipt" ? { ok: true, value: "file:F1234" }
+              : outcome === "contradictory success" ? { ...postedJoinedNotice, certainty: "uncertain" }
+              : postedJoinedNotice;
+            gateway.finishEffect("current", result);
+          }
+        }
+        expect(store.reconcileSlackJoinedOutput(id)).toBe(false);
+        store.close();
+        const reopened = open(path);
+        reopened.recoverDeliveries();
+        if (outcome === "current attempt unfinished") {
+          gateway.finishEffect("current", postedJoinedNotice);
+          expect(reopened.reconcileSlackJoinedOutput(id)).toBe(false);
+          reopened.recoverDeliveries();
+        }
+        expect(reopened.output(id)).toMatchObject({ state: "uncertain", remoteId: null });
+        expect(reopened.claimOutput(id)).toBe(false);
+        expect(reopened.deliverableOutputs().map(output => output.id)).toEqual(["earlier", "same-route", "other-route"]);
+      } finally {
+        clock.mockRestore();
+        gateway.close();
+      }
+    });
 });

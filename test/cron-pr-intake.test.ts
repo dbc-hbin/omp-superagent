@@ -2,15 +2,19 @@ import { expect, test } from "bun:test";
 import { mkdtempDisposableSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "../src/config/config";
-import type { InputRecord, Route } from "../src/contracts";
+import type { Inbound, InputRecord, Route } from "../src/contracts";
 import { CRON_RUN_PREFIX, CronJobs } from "../src/cron/cron-jobs";
 import { CronPrIntake, isPrIntakeOffer, type ReadIntakePulls } from "../src/cron/cron-pr-intake";
 import { prModeArgument } from "../src/pr/pr-intake-mode";
+import { PrControlError, PrReviews, prReviewApis } from "../src/pr/pr-intake-review";
 import { Store } from "../src/storage/store";
 
 const parent: Route = { platform: "discord", accountId: "2", authorityId: "1", guildId: "3", channelId: "4", threadId: null };
 const alternate: Route = { ...parent, channelId: "6" };
 const thread: Route = { ...parent, threadId: "5" };
+const slackParent: Route = {
+  platform: "slack", accountId: "TLOCAL:UBOT", authorityId: "UOWNER", guildId: "TLOCAL", channelId: "CALLOWED", threadId: null,
+};
 const repository = "owner/repo";
 const add = 'pr-add "every 5m" OWNER/Repo';
 const time = Date.parse("2027-01-08T00:00:00Z");
@@ -27,6 +31,22 @@ function config(stateDir: string): Config {
   return { path: join(stateDir, "config.json"), stateDir, headCwd: stateDir, command: [process.execPath],
     maxHosts: 1, maxSubagents: 1, idleMs: 1000,
     discord: { tokenEnv: "UNUSED", ownerId: "1", allowedGuildIds: ["3"], allowedChannelIds: ["4", "6"] } };
+}
+
+function slackConfig(stateDir: string): Config {
+  return { ...config(stateDir), slack: {
+    botTokenEnv: "UNUSED_BOT", appTokenEnv: "UNUSED_APP", teamId: "TLOCAL", ownerId: "UOWNER", allowedChannelIds: ["CALLOWED", "COTHER"],
+  } };
+}
+
+function slackOwner(store: Store, timestamp: string, argument: string, patch: Partial<Inbound> = {}) {
+  const route = patch.route ?? slackParent;
+  const id = `slack:${route.accountId}:${route.channelId}:${timestamp}:original`;
+  const input: Inbound = { id, route, messageId: timestamp, text: `/cron ${argument}`, attachments: [], receivedAt: time, ...patch };
+  store.receive(input, "main", { [`user-source:${input.id}`]: "true" });
+  const stored = store.input(input.id);
+  if (!stored) throw new Error("Missing fixture Slack owner input");
+  return stored;
 }
 
 function owner(store: Store, id: string, argument: string, options: {
@@ -58,9 +78,13 @@ function settleControl(store: Store, jobs: CronJobs, input: InputRecord, argumen
 
 function stopHead(store: Store, jobs: CronJobs, id: string, options: { route?: Route; messageId?: string } = {}) {
   const stop = owner(store, id, "", { ...options, text: "/stop main" });
-  const prDiscordOrder = jobs.prStopOrder(store.getMeta("head:stop-boundary"), stop);
+  recordStop(store, jobs, stop);
+}
+
+function recordStop(store: Store, jobs: CronJobs, stop: InputRecord) {
+  const prOrder = jobs.prStopOrder(store.getMeta("head:stop-boundary"), stop);
   store.settle(stop.id, "done");
-  store.setMeta("head:stop-boundary", JSON.stringify({ inputId: stop.id, cancelledInputIds: [], prDiscordOrder }));
+  store.setMeta("head:stop-boundary", JSON.stringify({ inputId: stop.id, cancelledInputIds: [], prOrder }));
 }
 
 function enroll(store: Store, jobs: CronJobs) {
@@ -514,6 +538,153 @@ test("poll dispatches a controller-only receipt and offers only new external PRs
   } finally { store.close(); }
 });
 
+test("only an original Slack parent message enrolls PR discovery; a reserved Discord repository stays reserved", async () => {
+  using directory = mkdtempDisposableSync(join(realpathSync("/tmp"), "sa-cron-pr-"));
+  const store = new Store(join(directory.path, "coordination.sqlite"));
+  try {
+    const jobs = new CronJobs(store, slackConfig(directory.path));
+    const discord = enroll(store, jobs);
+    const slackAdd = 'pr-add "every 5m" owner/slack';
+    const invocationId = "c".repeat(64);
+    const edited = "1800000000.000002";
+    const wrong = [
+      slackOwner(store, "1800000000.000001", slackAdd, {
+        id: `slack:${slackParent.accountId}:${slackParent.channelId}:invocation:${invocationId}`, messageId: null, invocationId,
+      }),
+      slackOwner(store, edited, slackAdd, { id: `slack:${slackParent.accountId}:${slackParent.channelId}:${edited}:edit:1800000001.000001:tag` }),
+      slackOwner(store, "1800000000.000003", slackAdd, { unresolvedReply: true }),
+      slackOwner(store, "1800000000.000004", slackAdd, { route: { ...slackParent, authorityId: "UOTHER" } }),
+      slackOwner(store, "1800000000.000005", slackAdd, { route: { ...slackParent, threadId: "1800000000.000000" } }),
+      slackOwner(store, "1800000000.000006", slackAdd, { route: { ...slackParent, guildId: null, channelId: "DOWNER" } }),
+    ];
+    for (const input of wrong) expect(settleControl(store, jobs, input, slackAdd).state).toBe("cancelled");
+    expect(store.output(`${wrong[0]?.id}:head-control`)?.text).toContain("!cron");
+    const duplicate = slackOwner(store, "1800000000.000007", add);
+    expect(settleControl(store, jobs, duplicate, add).state).toBe("cancelled");
+    expect(jobs.activePrEnrollment(discord.id)?.source.route).toEqual(parent);
+
+    const authorized = slackOwner(store, "1800000000.000008", slackAdd);
+    const jobId = /[a-f0-9-]{36}/.exec(settleControl(store, jobs, authorized, slackAdd).text)?.[0];
+    if (!jobId) throw new Error("Slack enrollment did not return a job ID");
+    const run = slackOwner(store, "1800000000.000009", `run ${jobId}`);
+    settleControl(store, jobs, run, `run ${jobId}`, time + 1);
+    const scan = nextRun(store, jobs);
+    expect(scan).toMatchObject({ route: slackParent, messageId: authorized.messageId });
+    expect(store.ownerSource(scan.id)).toBeNull();
+    const service = new CronPrIntake(store, jobs, async () => snapshot(pull(7, time + 1)));
+    await service.consume(scan, new AbortController().signal);
+    const [offer, ...extra] = offers(store);
+    if (!offer) throw new Error("Slack scan did not produce an offer");
+    expect(extra).toEqual([]);
+    expect(offer).toMatchObject({ route: slackParent, sourceId: authorized.id });
+    expect(offer.text).toContain(`!cron pr-review ${jobId} 7 ${head}`);
+    expect(service.canDeliver(offer)).toBe(true);
+    expect(service.canDeliver({ ...offer, route: { ...slackParent, accountId: "TLOCAL:UFOREIGN" } })).toBe(false);
+    expect(store.claimOutput(offer.id)).toBe(true);
+    store.finishOutput(offer.id, "uncertain");
+    const secondRun = slackOwner(store, "1800000000.000010", `run ${jobId}`);
+    settleControl(store, jobs, secondRun, `run ${jobId}`, time + 2);
+    await service.consume(nextRun(store, jobs), new AbortController().signal);
+    expect(offers(store)).toEqual([]);
+    expect(store.output(offer.id)).toMatchObject({ state: "uncertain", route: slackParent });
+  } finally { store.close(); }
+});
+
+test("Slack PR controls use exact send order and recover an incomparable stop only through its confirmed status root", () => {
+  using directory = mkdtempDisposableSync(join(realpathSync("/tmp"), "sa-cron-pr-"));
+  const store = new Store(join(directory.path, "coordination.sqlite"));
+  try {
+    const jobs = new CronJobs(store, slackConfig(directory.path));
+    const at = (n: number) => `1800000000.${String(n).padStart(6, "0")}`;
+    const apply = (n: number, argument: string, route = slackParent) =>
+      settleControl(store, jobs, slackOwner(store, at(n), argument, { route }), argument);
+    const id = /[a-f0-9-]{36}/.exec(apply(1, add).text)?.[0];
+    if (!id) throw new Error("Slack enrollment did not return a job ID");
+    const resume = `resume ${id}`;
+    apply(10, `pr-mode ${id} review`);
+    expect(apply(9, `pr-mode ${id} merge`).state).toBe("cancelled");
+    expect(jobs.prPolicy(id)?.mode).toBe("review");
+    expect(apply(8, `run ${id}`).state).toBe("cancelled");
+    expect(store.inputs("main", "pending").filter(input => jobs.isPrIntakeRun(input))).toEqual([]);
+
+    const stop = (n: number) => recordStop(store, jobs, slackOwner(store, at(n), "", { text: "/stop main" }));
+    stop(20);
+    stop(18);
+    expect(apply(19, resume).state).toBe("cancelled");
+    expect(jobs.activePrEnrollment(id)).toBeNull();
+    expect(apply(21, resume).state).toBeUndefined();
+
+    stopHead(store, jobs, "discord-stop");
+    expect(apply(22, resume).state).toBe("cancelled");
+    apply(23, `show ${id}`);
+    const output = `slack:${slackParent.accountId}:${slackParent.channelId}:${at(23)}:original:head-control`;
+    const root = { ...slackParent, threadId: at(24) };
+    expect(apply(25, resume, root).state).toBe("cancelled");
+    expect(store.claimOutput(output)).toBe(true);
+    store.finishOutput(output, "sent", at(24));
+    store.setMeta(`slack:output-last:${output}`, at(27));
+    store.setMeta(`slack:output-part:${JSON.stringify([slackParent.accountId, slackParent.channelId, at(27)])}`, output);
+    expect(apply(26, resume, root).state).toBe("cancelled");
+    expect(apply(28, resume, { ...root, channelId: "COTHER" }).state).toBe("cancelled");
+    expect(jobs.activePrEnrollment(id)).toBeNull();
+    expect(apply(29, resume, root).state).toBeUndefined();
+    expect(jobs.activePrEnrollment(id)?.source.route).toEqual(slackParent);
+    expect(apply(30, `pr-mode ${id} merge`, root).state).toBe("cancelled");
+    expect(jobs.prPolicy(id)?.mode).toBe("review");
+  } finally { store.close(); }
+});
+
+test.each(["initial enrollment", "resume", "re-enrollment"] as const)(
+  "Slack parent PR review must be sent after the exact epoch opened by %s", async transition => {
+    using directory = mkdtempDisposableSync(join(realpathSync("/tmp"), "sa-cron-pr-"));
+    const store = new Store(join(directory.path, "coordination.sqlite"));
+    try {
+      const jobs = new CronJobs(store, slackConfig(directory.path));
+      const intake = new CronPrIntake(store, jobs, async () => snapshot(pull(7, time + 1)));
+      const reviews = new PrReviews(store, jobs, intake, prReviewApis);
+      const at = (n: number) => `1800000000.${String(n).padStart(6, "0")}`;
+      const apply = (n: number, argument: string) => {
+        const input = slackOwner(store, at(n), argument);
+        return { input, update: settleControl(store, jobs, input, argument) };
+      };
+      const enrolled = apply(10, add);
+      const jobId = /[a-f0-9-]{36}/.exec(enrolled.update.text)?.[0];
+      if (!jobId) throw new Error("Missing Slack enrollment");
+      const resume = `resume ${jobId}`;
+      let epoch = enrolled.input;
+      let boundary = 10;
+      if (transition !== "initial enrollment") {
+        apply(20, `${transition === "resume" ? "pause" : "remove"} ${jobId}`);
+        boundary = 30;
+        epoch = apply(boundary, transition === "resume" ? resume : add).input;
+      }
+      // This newer control updates control order but does not open another epoch.
+      apply(40, resume);
+      apply(41, `run ${jobId}`);
+      await intake.consume(nextRun(store, jobs), new AbortController().signal);
+
+      const argument = `pr-review ${jobId} 7 ${head}`;
+      const admitLate = (timestamp: string) => {
+        const input = slackOwner(store, timestamp, argument);
+        // Both commands arrive after the transition, so admission sees the same epoch.
+        store.setMeta(`pr-control-epoch:${input.id}`, jobs.activePrEnrollment(jobId)?.job.epoch ?? "");
+        return input;
+      };
+      const placements: string[] = [];
+      const options = { signal: new AbortController().signal, verify: () => {}, newLaneId: "review-lane",
+        place: async (round: { readonly source: string }) => { placements.push(round.source); } };
+      const stale = admitLate(at(boundary - 1));
+      await expect(reviews.control(stale, argument, options)).rejects.toBeInstanceOf(PrControlError);
+      expect(reviews.saved(jobId, 7)).toBeNull();
+
+      const fresh = admitLate(at(boundary + 1));
+      await reviews.control(fresh, argument, options);
+      expect(placements).toEqual([fresh.id]);
+      expect(reviews.saved(jobId, 7)).toMatchObject({ epoch: epoch.id, source: fresh.id, head });
+    } finally { store.close(); }
+  },
+);
+
 test("an overdue burst releases one oldest eligible offer per scan across restart, without reviving older epochs", async () => {
   using directory = mkdtempDisposableSync(join(realpathSync("/tmp"), "sa-cron-pr-"));
   const file = join(directory.path, "coordination.sqlite");
@@ -733,7 +904,11 @@ test("restart holds pending scan recovery and HEAD stop requires a new per-job e
     store.setMeta("head:restart-fence", "");
     const oldStop = snowflake();
     const oldResume = snowflake();
-    stopHead(store, jobs, "newer-physical-stop");
+    const legacyStop = owner(store, "newer-physical-stop", "", { text: "/stop main" });
+    store.settle(legacyStop.id, "done");
+    store.setMeta("head:stop-boundary", JSON.stringify({
+      inputId: legacyStop.id, cancelledInputIds: [], prDiscordOrder: legacyStop.messageId,
+    }));
     stopHead(store, jobs, "late-older-stop", { messageId: oldStop });
     const stale = owner(store, "late-pre-stop-resume", `resume ${job.id}`, { messageId: oldResume });
     expect(settleControl(store, jobs, stale, `resume ${job.id}`).state).toBe("cancelled");

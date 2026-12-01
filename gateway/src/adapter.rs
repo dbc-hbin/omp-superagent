@@ -210,12 +210,11 @@ impl Context {
         self.rooms.owner_route(route)?;
         self.store.telegram_admitted_input(event, addressed_elsewhere, legacy)
     }
-    pub(crate) fn insert_meta_if_absent(
+    pub(crate) fn insert_meta_if_absent<'a>(
         &self,
-        keys: impl IntoIterator<Item = String>,
-        value: &str,
+        entries: impl IntoIterator<Item = (String, &'a str)>,
     ) -> Result<()> {
-        self.store.insert_meta_if_absent(keys, value)
+        self.store.insert_meta_if_absent(entries)
     }
     pub fn has_pending_answer(&self, id: &str, route: &Value) -> Result<bool> {
         self.rooms.owner_route(route)?;
@@ -255,6 +254,30 @@ impl Context {
         .then_some(key)
     }
     pub fn admit(&self, event: Value) -> Result<bool> {
+        self.admit_event(event, None)
+    }
+
+    pub(crate) fn admit_slack_message(
+        &self,
+        event: Value,
+        legacy: Option<&Value>,
+        admit_fresh: bool,
+    ) -> Result<bool> {
+        ensure!(self.platform == "slack", "Slack source crossed platform boundary");
+        self.admit_event(event, Some((legacy, admit_fresh)))
+    }
+
+    pub(crate) fn slack_admitted_input(&self, input: &Value, legacy: Option<&Value>) -> Result<Option<Value>> {
+        let route = &input["route"];
+        ensure!(
+            self.platform == "slack" && route["platform"] == self.platform,
+            "Slack source crossed platform boundary"
+        );
+        self.rooms.owner_route(route)?;
+        self.store.slack_admitted_input(input, legacy)
+    }
+
+    fn admit_event(&self, event: Value, slack: Option<(Option<&Value>, bool)>) -> Result<bool> {
         let hub = self.hub()?;
         let (route, message_id) = match event["kind"].as_str() {
             Some("message") => (
@@ -282,7 +305,10 @@ impl Context {
             "Adapter event crossed platform boundary"
         );
         self.rooms.owner_route(route)?;
-        let fresh = self.store.admit(&event)?;
+        let fresh = match slack {
+            Some((legacy, admit_fresh)) => self.store.admit_slack_message(&event, legacy, admit_fresh)?,
+            None => self.store.admit(&event)?,
+        };
         if fresh && let Some(id) = message_id {
             let target = json!({"route":route, "messageId":id});
             let owner = Arc::clone(&hub);
@@ -467,7 +493,8 @@ impl Hub {
             .first()
             .ok_or_else(|| EffectError::rejected("Missing messenger arguments"))?;
         let route = match op {
-            "send" | "showApproval" | "dismissApproval" | "discordPurpose" | "setActivity"
+            "send" | "showApproval" | "dismissApproval" | "discordPurpose" | "inspectSlackContext"
+            | "slackPurpose" | "setActivity"
             | PRESENCE => &arg["route"],
             "assertRoute" | "canCreateThread" | "createThread" | "inspectThread" | "updateThread"
             | "inspectDiscordContext" | "fetchAfter" => arg,
