@@ -10,6 +10,7 @@ interface DrainActions {
   readonly stopped: () => boolean;
   readonly fenced: () => boolean;
   readonly recovery: (input: Inbound) => RecoveryControl | null;
+  readonly awaitingReceipt: (input: Inbound) => boolean;
   readonly admit: (id: string) => Promise<void>;
   readonly report: (error: unknown) => void;
   readonly background: (task: Promise<void>) => void;
@@ -32,8 +33,9 @@ export class DeferredRoutingDrain {
     this.drain(conversation);
   }
 
-  retrying(conversation: string): boolean {
-    return this.retry.has(conversation);
+  blocked(conversation: string): boolean {
+    const head = this.queue.head(conversation);
+    return this.retry.has(conversation) || head !== null && this.awaitingReceipt(head);
   }
 
   resume(): void {
@@ -49,10 +51,16 @@ export class DeferredRoutingDrain {
     return this.actions.stopped() || this.actions.fenced();
   }
 
+  private awaitingReceipt(id: string): boolean {
+    const input = this.queue.input(id);
+    return input !== null && this.actions.awaitingReceipt(input);
+  }
+
   private next(conversation: string, head: string, failed: ReadonlySet<string>): string | null {
     const retry = this.retry.get(conversation);
-    const headReady = (!retry || retry.at <= Date.now()) && !failed.has(head);
-    const includeBare = !headReady && retry !== undefined;
+    const awaitingReceipt = this.awaitingReceipt(head);
+    const headReady = !awaitingReceipt && (!retry || retry.at <= Date.now()) && !failed.has(head);
+    const includeBare = !headReady && (awaitingReceipt || retry !== undefined);
     // A persisted exact stop can bypass a blocked history read so work from
     // another conversation cannot resume the target lane out of order.
     for (const input of this.queue.priority(conversation, includeBare)) {

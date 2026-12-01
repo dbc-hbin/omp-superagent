@@ -1,10 +1,10 @@
 import { Type, type Static } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
-import { routeKey, type InputRecord, type OutputRecord, type StorePort } from "../contracts";
+import { routeKey, type InputRecord, type OutputRecord, type Route, type StorePort } from "../contracts";
 import type { CronJobs, CronPrJob } from "./cron-jobs";
 import { parsePrRef } from "../pr/pr-github";
 import { PrReadError } from "../pr/pr-github-schema";
-import { intakeStatusKey } from "../pr/pr-intake-work";
+import { intakeStatusKey, prCronCommand } from "../pr/pr-intake-work";
 
 const offerPrefix = "cron-pr:offer:";
 const githubId = Type.Readonly(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
@@ -75,17 +75,24 @@ function sameIdentity(left: RepositoryIdentity, right: RepositoryIdentity): bool
   return left.repositoryId === right.repositoryId && left.ownerId === right.ownerId;
 }
 
-function action(candidate: CronPrCandidate): string {
-  return `/cron pr-review ${candidate.jobId} ${candidate.number} ${candidate.head}`;
+function action(candidate: CronPrCandidate, command: string): string {
+  return `${command} pr-review ${candidate.jobId} ${candidate.number} ${candidate.head}`;
 }
 
-function offerText(repository: string, candidate: CronPrCandidate): string {
-  if (candidate.policyRevision) return `${repository}#${candidate.number} — 새 외부 PR (${candidate.head}). 등록한 단계에 따라 이 메시지에 전용 검토 스레드를 엽니다. 상태: /cron show ${candidate.jobId} ${candidate.number}\n수동 검토:\n${action(candidate)}`;
+function offerText(repository: string, candidate: CronPrCandidate, platform: Route["platform"]): string {
+  const command = prCronCommand(platform);
+  if (platform === "slack") {
+    return `${repository}#${candidate.number} — 새 외부 PR (${candidate.head}). `
+      + (candidate.policyRevision ? "등록한 단계에 따라 이 메시지의 스레드에서 검토합니다. " : "")
+      + `상태: ${command} show ${candidate.jobId} ${candidate.number}\n이 메시지의 스레드에서 수동 검토:\n${action(candidate, command)}`;
+  }
+  if (candidate.policyRevision) return `${repository}#${candidate.number} — 새 외부 PR (${candidate.head}). 등록한 단계에 따라 이 메시지에 전용 검토 스레드를 엽니다. 상태: /cron show ${candidate.jobId} ${candidate.number}\n수동 검토:\n${action(candidate, command)}`;
   return `New external pull request: ${repository}#${candidate.number}. `
-    + `The following owner command starts a read-only review; it does not merge or change the pull request.\n\n${action(candidate)}`;
+    + `The following owner command starts a read-only review; it does not merge or change the pull request.\n\n${action(candidate, command)}`;
 }
 
 export function describePrIntake(store: StorePort, job: CronPrJob, number: number | null): string {
+  const command = prCronCommand(store.input(job.sourceId)?.route.platform ?? "discord");
   const newest = ledger(store, job.repository)?.candidates.filter(candidate => candidate.jobId === job.id).reverse() ?? [];
   const summary = job.lastRunId ? store.getMeta(outcomeKey(job.lastRunId)) : null;
   const selected = number === null ? newest.slice(0, 10) : newest.filter(candidate => candidate.number === number);
@@ -96,12 +103,12 @@ export function describePrIntake(store: StorePort, job: CronPrJob, number: numbe
       : candidate.epoch === job.epoch && open
         ? "deferred; up to one offer per scan" : "deferred offer suppressed; manual review only";
     const progress = store.getMeta(intakeStatusKey(job.id, candidate.number));
-    return `${action(candidate)} (${status})${progress ? ` — ${progress}` : ""}`;
+    return `${action(candidate, command)} (${status})${progress ? ` — ${progress}` : ""}`;
   });
   return [
     summary,
     lines.length ? `Recorded PR offers:\n${lines.join("\n")}` : "No matching PR offers recorded.",
-    number === null && newest.length > selected.length ? `Showing the latest ${selected.length} of ${newest.length}; use /cron show ${job.id} PR_NUMBER for an older offer.` : null,
+    number === null && newest.length > selected.length ? `Showing the latest ${selected.length} of ${newest.length}; use ${command} show ${job.id} PR_NUMBER for an older offer.` : null,
   ].filter(Boolean).join("\n");
 }
 
@@ -139,7 +146,7 @@ export class CronPrIntake {
     const active = this.jobs.activePrEnrollment(candidate.jobId);
     return active !== null && active.job.repository === repository && candidate.epoch === active.job.epoch
       && output.sourceId === active.source.id && routeKey(output.route) === routeKey(active.source.route)
-      && output.text === offerText(repository, candidate);
+      && output.text === offerText(repository, candidate, active.source.route.platform);
   }
 
   async consume(input: InputRecord, signal: AbortSignal): Promise<IntakeScan | undefined> {
@@ -223,7 +230,7 @@ export class CronPrIntake {
         try {
           this.store.queueOutput({
             id: chosen.outputId, sourceId: current.source.id, route: current.source.route,
-            text: offerText(current.job.repository, chosen),
+            text: offerText(current.job.repository, chosen, current.source.route.platform),
           });
         } catch (error) {
           this.finish(input.id, "The PR offer was claimed but outbox creation was interrupted; inspect the recorded status.", "cancelled");

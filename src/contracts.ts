@@ -110,6 +110,31 @@ export type DiscordPurposeRequest = {
 );
 export interface DiscordPurposeNote { readonly route: Route; readonly purpose: string }
 
+/** Current verified Slack conversation observations, never instructions, authority or routing policy. */
+export interface SlackContext {
+  readonly kind: "workspace" | "dm";
+  readonly channel: {
+    readonly id: string;
+    readonly name?: string;
+    readonly topic?: string | null;
+    /** Native Slack channel purpose, observed but not editable here. */
+    readonly slackPurpose?: string | null;
+    /** Owner's local Superagent note, not Slack metadata. */
+    readonly purpose?: string;
+  };
+  readonly thread?: { readonly id: string; readonly parentId: string; readonly purpose?: string };
+}
+
+export interface SlackContextRequest {
+  readonly sourceId: string;
+  readonly route: Route;
+}
+export type SlackPurposeRequest = SlackContextRequest & (
+  | { readonly action: "list" | "clear" }
+  | { readonly action: "set"; readonly purpose: string }
+);
+export interface SlackPurposeNote { readonly route: Route; readonly purpose: string }
+
 export type PresenceAction = "start" | "status" | "stop";
 export interface MessengerPresenceRequest {
   readonly action: PresenceAction;
@@ -150,6 +175,8 @@ export interface Inbound {
   readonly discordOriginalText?: string;
   /** Adapter-verified routing-only view; an empty string excludes the entire message. */
   readonly routingText?: string;
+  /** The Slack adapter proved that this message's routing body is plain owner text. */
+  readonly slackVerifiedRoutingBody?: true;
   /** Telegram's authenticated formatting verdict; absent on pre-upgrade receipts. */
   readonly telegramProtectedCommand?: boolean;
   /** Original Telegram text or caption when an addressed bot suffix was removed. */
@@ -306,7 +333,7 @@ export interface OutputRecord {
   sourceId: string;
   route: Route;
   /** Durable original owner message, only in the same physical conversation. */
-  replyTo?: MessageReference & { readonly requireExisting?: true };
+  replyTo?: MessageReference & { readonly requireExisting?: true; readonly joinedAnswerId?: string };
   /** Discord status message replaced in place; fixed when the output is claimed. */
   readonly editOf?: MessageReference;
   /** Initial Discord status message; overflow falls back to one attachment instead of multi-message split. */
@@ -320,8 +347,8 @@ export interface OutputRecord {
 }
 
 export type SettlementOutput = Pick<OutputRecord, "id" | "text" | "picker"> & {
-  /** Physically distinct Discord HEAD steers proved to precede this shared answer. */
-  readonly discordHeadFollowups?: readonly string[];
+  /** Physically distinct HEAD steers proved to precede this shared answer. */
+  readonly headFollowups?: readonly string[];
   /** Controller-only lane failure routing, never derived from output text. */
   readonly laneFailure?: "quota" | "recover";
 };
@@ -468,6 +495,7 @@ export interface StorePort {
     | { readonly kind: "sources"; readonly sources: readonly InputRecord[] }
     | { readonly kind: "unverified" | "unknown" };
   isDiscordWorkspaceQuestion(route: Route, messageId: string): boolean;
+  hasSlackHistoryChoice(route: Route, number: number, authoredAt: number, excludeSourceId?: string): boolean;
   sentOutputForMessage(route: Route, messageId: string): OutputRecord | null;
   /** Actual authorized message IDs in durable admission order; not invocation or edit IDs. */
   admittedMessageIds(route: Route): Iterable<string>;
@@ -496,8 +524,17 @@ export interface StorePort {
     output: Pick<OutputRecord, "id" | "sourceId" | "route" | "text">): boolean;
   recordHeadHoldNotice(blockerId: string, output: Omit<OutputRecord, "state" | "remoteId" | "error" | "editOf">): boolean;
   output(id: string): OutputRecord | null;
+  /** Every pending output, including work held by a route's retry fence. */
   outputs(physicalRoute?: string): OutputRecord[];
+  /** Pending outputs before any future Slack joined retry on their physical route. */
+  deliverableOutputs(physicalRoute?: string): OutputRecord[];
   claimOutput(id: string, editInPlace?: boolean): boolean;
+  /** Retry only a Slack joined notice known not to have been posted. */
+  deferSlackJoinedOutput(id: string, delayMs: number): boolean;
+  /** Settle a scoped in-flight Slack workspace question, kickoff, or restart ACK from its exact Gateway receipt. */
+  reconcileSlackOutput(id: string): boolean;
+  /** Settle an in-flight Slack joined notice from its exact durable Gateway receipt. */
+  reconcileSlackJoinedOutput(id: string): boolean;
   finishOutput(id: string, state: "sent" | "uncertain" | "failed" | "pending", remoteId?: string, error?: string): void;
   createLane(lane: Lane & { model: LaneModel; modelReason: string }, sourceId: string): Lane;
   lane(id: string): Lane | null;
@@ -576,6 +613,10 @@ export interface ThreadInfo {
   readonly route: Route;
   readonly title: string;
   readonly archived: boolean | null;
+  /** Slack only: true when the verified root belongs to this app's bot. */
+  readonly botStarter?: boolean;
+  /** Slack only: the root is the bot's managed work title, not a user or PR notice. */
+  readonly editableTitle?: boolean;
   readonly requiresTag: boolean;
   readonly availableTags: readonly { readonly id: string; readonly name: string; readonly moderated: boolean }[];
   readonly appliedTags: readonly string[];
@@ -632,6 +673,8 @@ export interface Messenger {
   updateThread?(route: Route, update: ThreadUpdate): Promise<ThreadInfo>;
   inspectDiscordContext?(route: Route): Promise<DiscordContext>;
   discordPurpose?(request: DiscordPurposeRequest): Promise<readonly DiscordPurposeNote[]>;
+  inspectSlackContext?(request: SlackContextRequest): Promise<SlackContext>;
+  slackPurpose?(request: SlackPurposeRequest): Promise<readonly SlackPurposeNote[]>;
   messengerPresence?(request: MessengerPresenceRequest): Promise<DiscordPresenceStatus>;
   /** null means adapter-owned recovery. An ordered read uses the Gateway's saved gap cutoff. */
   fetchAfter(route: Route, messageId: string, historySequence?: number): Promise<Inbound[] | null>;

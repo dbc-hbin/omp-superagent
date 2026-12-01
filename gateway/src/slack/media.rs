@@ -5,25 +5,17 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::adapter::EffectError;
-use crate::picker::Picker;
-use crate::result_attachment::VerifiedResultAttachment;
 
 use super::Inner;
 use super::api::secure_url;
-use super::picker::menu_blocks;
-use super::wire::{Attachment, Route, Ts, file_id, js_len, same_optional, short_hash};
+use super::wire::{Attachment, Route, Ts, file_id, js_len, same_optional};
+
+#[path = "output.rs"]
+mod output;
 
 const FILE_LIMIT: usize = 8 * 1024 * 1024;
 pub(super) const TEXT_LIMIT: usize = 3_000;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Output {
-    id: String,
-    route: Route,
-    text: String,
-    picker: Option<Picker>,
-}
+const MESSAGE_BLOCKS: usize = 50;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +36,19 @@ pub(super) enum Activity {
 struct Posted {
     channel: String,
     ts: Ts,
+    #[serde(default)]
+    message: Value,
+}
+
+impl Posted {
+    fn confirms(&self, route: &Route) -> bool {
+        self.channel == route.channel_id
+            && route.thread_id.as_ref() != Some(&self.ts)
+            && same_optional(&self.message, "channel", &route.channel_id)
+            && same_optional(&self.message, "ts", self.ts.as_str())
+            && (self.message.get("thread_ts").is_none()
+                || matches_thread(&self.message, route, &self.ts))
+    }
 }
 
 #[derive(Deserialize)]
@@ -84,11 +89,7 @@ pub(super) fn sections(text: &str) -> Vec<Value> {
 }
 
 pub(super) fn message_payload(text: &str, blocks: Vec<Value>) -> Result<Value, EffectError> {
-    if blocks.len() > 50 {
-        return Err(EffectError::rejected(
-            "Slack card exceeds 50 blocks; use the local OMP interface",
-        ));
-    }
+    let mut args = blocks_payload(blocks)?;
     let text = if text.is_empty() {
         "(empty output)"
     } else {
@@ -98,11 +99,27 @@ pub(super) fn message_payload(text: &str, blocks: Vec<Value>) -> Result<Value, E
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    let mut args = json!({ "blocks": blocks, "parse": "none", "link_names": false });
     if js_len(&fallback) <= TEXT_LIMIT {
         args["text"] = json!(fallback);
     }
     Ok(args)
+}
+
+fn blocks_payload(blocks: Vec<Value>) -> Result<Value, EffectError> {
+    if blocks.len() > MESSAGE_BLOCKS {
+        return Err(EffectError::rejected(
+            "Slack card exceeds 50 blocks; use the local OMP interface",
+        ));
+    }
+    Ok(json!({ "blocks": blocks, "parse": "none", "link_names": false }))
+}
+
+fn matches_thread(message: &Value, route: &Route, ts: &Ts) -> bool {
+    match &route.thread_id {
+        // A thread output is a reply, not its parent message.
+        Some(root) => root != ts && message["thread_ts"] == root.as_str(),
+        None => same_optional(message, "thread_ts", ts.as_str()),
+    }
 }
 
 impl Inner {
@@ -112,7 +129,11 @@ impl Inner {
         text: &str,
         blocks: Option<Vec<Value>>,
     ) -> Result<Ts, EffectError> {
-        let mut args = message_payload(text, blocks.unwrap_or_else(|| sections(text)))?;
+        self.post_payload(route, message_payload(text, blocks.unwrap_or_else(|| sections(text)))?)
+            .await
+    }
+
+    async fn post_payload(&self, route: &Route, mut args: Value) -> Result<Ts, EffectError> {
         args["channel"] = json!(route.channel_id);
         if let Some(root) = &route.thread_id {
             args["thread_ts"] = json!(root);
@@ -121,58 +142,12 @@ impl Inner {
         args["unfurl_links"] = json!(false);
         args["unfurl_media"] = json!(false);
         let receipt: Posted = self.api.call("chat.postMessage", args).await?;
-        if receipt.channel != route.channel_id {
+        if !receipt.confirms(route) {
             return Err(EffectError::uncertain(
                 "Slack send has no authoritative destination receipt",
             ));
         }
         Ok(receipt.ts)
-    }
-
-    pub(super) async fn send_result_attachment(
-        &self, output: Output, file: VerifiedResultAttachment,
-    ) -> Result<String, EffectError> {
-        if output.route.authority_id != self.owner || output.picker.is_some() || !output.text.is_empty() {
-            return Err(EffectError::rejected("Slack result attachments require owner authority and a standalone file"));
-        }
-        self.destination(&output.route).await?;
-        self.upload(&output.route, file.name, file.bytes).await
-    }
-
-    pub(super) async fn send(&self, output: Output) -> Result<String, EffectError> {
-        self.destination(&output.route).await?;
-        if output.text.len() > FILE_LIMIT {
-            return Err(EffectError::rejected(
-                "Slack text output exceeds the safe 8 MiB upload limit",
-            ));
-        }
-        if let Some(spec) = &output.picker {
-            let _delivery = self.ctx.pickers.delivery().await;
-            if let Some(opening) = self.ctx.pickers.open(&output.id, json!(output.route), &output.text, spec)? {
-                let receipt = self
-                    .post(
-                        &output.route,
-                        &opening.menu.text,
-                        Some(menu_blocks(&opening.menu)),
-                    )
-                    .await?
-                    .as_str()
-                    .to_owned();
-                self.ctx.pickers.posted(opening, receipt.clone())?;
-                return Ok(receipt);
-            }
-        }
-        if js_len(&output.text) <= TEXT_LIMIT {
-            return self
-                .post(&output.route, &output.text, None)
-                .await
-                .map(|ts| ts.as_str().to_owned());
-        }
-        let filename = format!(
-            "omp-{}.txt",
-            short_hash(&json!([output.id, output.route.key()]))
-        );
-        self.upload(&output.route, filename, output.text.into_bytes()).await
     }
 
     async fn upload(&self, route: &Route, filename: String, bytes: Vec<u8>) -> Result<String, EffectError> {

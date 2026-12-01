@@ -351,9 +351,9 @@ impl State {
         }
         // Later receipts only identify an output after the entire split is verified.
         if !sent_ids.as_slice().is_empty() {
-            let keys = sent_ids.map(|id| format!("discord:output-part:{id}"));
+            let entries = sent_ids.map(|id| (format!("discord:output-part:{id}"), output.id.as_str()));
             self.ctx
-                .insert_meta_if_absent(keys, &output.id)
+                .insert_meta_if_absent(entries)
                 .map_err(|_| broken("Discord output part receipts could not be saved"))?;
         }
         Ok(first)

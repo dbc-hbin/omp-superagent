@@ -16,6 +16,9 @@ use crate::{
     store::{EffectStart, PHYSICAL_ROUTE_FIELDS, discord_presence::OPERATION as PRESENCE, js_trim},
 };
 
+#[path = "slack_context.rs"]
+mod slack_context;
+
 impl Hub {
     pub(super) async fn effect(
         self: &Arc<Self>,
@@ -40,6 +43,8 @@ impl Hub {
             | "dismissApproval"
             | "inspectDiscordContext"
             | "discordPurpose"
+            | "inspectSlackContext"
+            | "slackPurpose"
             | PRESENCE => args.len() == 1,
             "setActivity" | "updateThread" => args.len() == 2,
             "fetchAfter" => (2..=3).contains(&args.len()),
@@ -211,6 +216,9 @@ impl Hub {
                 validate_purpose(request)?;
                 self.store.validate_discord_purpose(request)?;
             }
+            ("inspectSlackContext" | "slackPurpose", [request]) => {
+                return self.slack_context_effect(operation, request).await;
+            }
             _ => {}
         }
         self.adapters.effect(operation, args).await.map_err(Fault::from)
@@ -237,35 +245,49 @@ enum AttachmentPayload {
     Legacy(LegacyPayload),
 }
 
-/// A reply, status message, or in-place status edit belongs to a plain Discord
-/// route in the exact physical conversation; other platforms reject them.
+/// Slack supports an attributed joined-answer notice, not a native reply to
+/// another reply. All these references are exact physical message IDs.
 fn validate_reply(output: &Value) -> WireResult<()> {
     let output = object(output)?;
     let destination = object(output.get("route").unwrap_or(&Value::Null))?;
+    let platform = destination.get("platform").and_then(Value::as_str);
     if let Some(status) = output.get("status") {
         let Some(enabled) = status.as_bool() else {
-            return Err(rejected("Discord status flag must be a boolean"));
+            return Err(rejected("Status flag must be a boolean"));
         };
-        if enabled && destination.get("platform").and_then(Value::as_str) != Some("discord") {
-            return Err(rejected("Discord status delivery requires a Discord route"));
+        if enabled && !matches!(platform, Some("discord" | "slack")) {
+            return Err(rejected("Status delivery requires a Discord or Slack route"));
         }
     }
-    for reply in ["replyTo", "editOf"].into_iter().filter_map(|key| output.get(key)) {
+    for (field, reply) in ["replyTo", "editOf"].into_iter().filter_map(|key| output.get(key).map(|value| (key, value))) {
         let reply = object(reply)?;
         let source = object(reply.get("route").unwrap_or(&Value::Null))?;
-        if destination.get("platform").and_then(Value::as_str) != Some("discord")
-            || !reply
-                .get("messageId")
-                .and_then(Value::as_str)
-                .is_some_and(|id| {
-                    (1..=20).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())
-                })
+        let valid_reference = reply.get("messageId").and_then(Value::as_str).is_some_and(|id| {
+            match platform {
+                Some("discord") => !reply.contains_key("joinedAnswerId")
+                    && (1..=20).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit()),
+                Some("slack") if !output.contains_key("picker") && !output.contains_key("resultAttachment")
+                    && crate::slack::valid_timestamp(id) => match field {
+                        "editOf" => output.get("status") == Some(&Value::Bool(true))
+                            && !reply.contains_key("joinedAnswerId"),
+                        "replyTo" => output.get("text").and_then(Value::as_str) == Some("")
+                            && output.get("status") != Some(&Value::Bool(true))
+                            && !output.contains_key("editOf")
+                            && reply.get("requireExisting") == Some(&Value::Bool(true))
+                            && reply.get("joinedAnswerId").and_then(Value::as_str)
+                                .is_some_and(|answer| answer != id && crate::slack::valid_timestamp(answer)),
+                        _ => false,
+                    },
+                _ => false,
+            }
+        });
+        if !valid_reference
             || PHYSICAL_ROUTE_FIELDS
                 .iter()
                 .any(|field| source.get(*field) != destination.get(*field))
         {
             return Err(rejected(
-                "Discord reply requires a real message in the exact destination conversation",
+                "Reply or status edit requires a supported real message in the exact destination conversation",
             ));
         }
     }

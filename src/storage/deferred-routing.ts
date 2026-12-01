@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { deferredRecoveryCandidate, physicalRouteKey, routingConversation, type DeferredRoutingPort, type Inbound, type Lane } from "../contracts";
 
 const LEGACY_QUEUE = "intake:deferred-routing";
+const SLACK_CHOICE_CLOCK = "intake:slack-choice-clock";
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS deferred_routing (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
@@ -34,9 +35,12 @@ interface IdRow { readonly id: string }
 export interface DeferredChoiceRow {
   readonly id: string;
   readonly text: string;
+  readonly routingText: string | null;
+  readonly verifiedSlackBody: 0 | 1;
   readonly messageId: string | null;
   readonly replyId: string | null;
   readonly authoredAt: number;
+  readonly attached: 0 | 1;
 }
 
 export class DeferredRoutingQueue implements DeferredRoutingPort {
@@ -44,6 +48,18 @@ export class DeferredRoutingQueue implements DeferredRoutingPort {
     private readonly reconcileInbound: (existing: Inbound, incoming: Inbound) => Inbound | null) {
     this.db.transaction(() => {
       this.db.run(SCHEMA);
+      if (!this.db.query("SELECT 1 FROM metadata WHERE key = ?").get(SLACK_CHOICE_CLOCK)) {
+        // Older HEADs saved fractional Slack times in the payload but left the
+        // choice index null. Recover pending messages before the drain starts.
+        this.db.run(`UPDATE deferred_routing
+          SET choice_at = json_extract(data, '$.receivedAt')
+          WHERE choice_at IS NULL AND message_id IS NOT NULL
+            AND json_extract(data, '$.route.platform') = 'slack'
+            AND json_type(data, '$.pickerSelection') IS NULL
+            AND json_type(data, '$.receivedAt') = 'real'
+            AND abs(json_extract(data, '$.receivedAt')) <= 9007199254740991`);
+        this.db.run("INSERT INTO metadata (key, value) VALUES (?, 'true')", [SLACK_CHOICE_CLOCK]);
+      }
       const legacy = this.db.query<{ value: string }, [string]>("SELECT value FROM metadata WHERE key = ?").get(LEGACY_QUEUE);
       if (!legacy) return;
       const queue: readonly Inbound[] = JSON.parse(legacy.value);
@@ -56,7 +72,8 @@ export class DeferredRoutingQueue implements DeferredRoutingPort {
   enqueue(input: Inbound): void {
     const candidate = deferredRecoveryCandidate(input.text);
     const choiceAt = !input.pickerSelection && (typeof input.messageId === "string" || typeof input.interactionId === "string")
-      && Number.isSafeInteger(input.receivedAt) ? input.receivedAt : null;
+      && Number.isSafeInteger(input.route.platform === "slack" ? Math.trunc(input.receivedAt) : input.receivedAt)
+      ? input.receivedAt : null;
     this.db.query(`INSERT INTO deferred_routing
       (id, conversation, physical_route, message_id, priority, stop_lane, choice_at, data)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
@@ -104,7 +121,7 @@ export class DeferredRoutingQueue implements DeferredRoutingPort {
   }
 
   *earlierLaneStops(lane: Pick<Lane, "id" | "route">, beforeId: string): Iterable<Inbound> {
-    // A bare stop binds only by its exact Discord thread route. Named stops
+    // A bare stop binds only by its exact physical work thread. Named stops
     // can come from any conversation but need not read other lanes' candidates.
     const rows = this.db.query<DataRow, [string, string, string]>(`
       SELECT data, sequence FROM deferred_routing INDEXED BY deferred_routing_named_stop WHERE stop_lane = ?2 AND ${EARLIER}
@@ -134,8 +151,12 @@ export class DeferredRoutingQueue implements DeferredRoutingPort {
 
   choices(input: Pick<Inbound, "id" | "route" | "receivedAt">, deadline: number): Iterable<DeferredChoiceRow> {
     return this.db.query<DeferredChoiceRow, [string, number, number, string]>(`
-      SELECT id, json_extract(data, '$.text') AS text, message_id AS messageId,
-        json_extract(data, '$.reply.messageId') AS replyId, choice_at AS authoredAt
+      SELECT id, json_extract(data, '$.text') AS text, json_extract(data, '$.routingText') AS routingText,
+        json_type(data, '$.slackVerifiedRoutingBody') IS 'true' AS verifiedSlackBody, message_id AS messageId,
+        json_extract(data, '$.reply.messageId') AS replyId, choice_at AS authoredAt,
+        coalesce(json_extract(data, '$.unresolvedReply'), 0)
+          OR json_type(data, '$.attachments') IS NOT 'array'
+          OR json_array_length(data, '$.attachments') > 0 AS attached
       FROM deferred_routing INDEXED BY deferred_routing_choice
       WHERE physical_route = ? AND choice_at BETWEEN ? AND ? AND id <> ?
     `).iterate(physicalRouteKey(input.route), input.receivedAt, deadline, input.id);

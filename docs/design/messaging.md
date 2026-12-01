@@ -65,6 +65,16 @@ receipt keeps its original place relative to slash commands. A distinct history
 revision of that pending message stays in the durable inbox after the original,
 where it can inherit the original physical route and logical topic. Already
 admitted inputs and their external effects are not executed again.
+When Slack packet normalization changes, the Gateway matches exact retained
+receipts from Gateway or HEAD (including deferred routing) before admitting a
+new projection. Legacy `!usage-reset` text and attachment-based revision IDs
+do not authorize another effect. If a Gateway receipt was lost after HEAD
+persisted a message or edit, the pending event keeps that retained clock on
+retransmission. Only the two exact old and current JSON representations derived
+from the same verified Slack timestamp are equivalent; a different payload is
+not. Slack broadcast events are references; only the exact owning reply can
+establish its text and attachment evidence. A temporary Slack lookup failure
+does not acknowledge an unverified broadcast as consumed.
 
 ### Account presence
 
@@ -174,14 +184,19 @@ and logical topics) queue behind it; other conversations are not held. A
 redelivery of a queued input shares the store's immutable-payload and signed
 attachment URL reconciliation. Fresh `/restart`, `/stop head`, and
 `/stop <exact authorized lane-id>` bypass deferred waiting, including after
-restart. A bare `/stop` bypasses failing admission only if it is not a reply and
-comes from an already-bound physical Discord work thread. Bare DM and
-reply-relative stops wait for earlier routing, rather than choosing today's
-apparent target; edits cannot acquire priority. Global HEAD stops and
+restart. A bare `/stop` (`!stop` in Slack) bypasses failing admission only in an
+already-bound physical Discord or Slack work thread, and only if the message does
+not reference another target. On Slack, the thread's root can be a placement
+receipt, so it must not resolve to a workspace question, a separate placement
+or an unverified target. Bare DM and reply-relative stops wait for earlier
+routing, rather than choosing today's apparent target; edits cannot acquire
+priority. Global HEAD stops and
 lane-specific stops snapshot receipt order across both queues. A later resume
 waits for an older deferred stop of that exact lane without being cancelled by
-it; other lanes' work is independent. A pending queued
-choice fences the automatic history choice like an unreceipted Gateway event. A
+it; other lanes' work is independent. A pending queued choice, including a Slack
+message with fractional milliseconds, fences the automatic history choice like
+an unreceipted Gateway event. Only a delivered question with actual historical
+candidates starts a timer; an empty or failed lookup does not authorize work. A
 failed admission stays first in its conversation and is retried with bounded
 backoff; a permanent denial is dropped. The queue survives a restart and resumes
 in order once intake is ready. On first opening an older store, HEAD migrates the
@@ -226,7 +241,7 @@ before the foreign completion is still sent to its own conversation. If a
 native batch cannot be split by origin, only individually identified job
 receipts are sent.
 
-Same-conversation Discord HEAD steers still share one final answer. When the
+Same-conversation Discord and Slack HEAD steers share one final answer. When the
 native session has observed a steer before that answer and completed its
 correlated prompt, the controller records its physical source with the answer.
 The opening request may be a Discord application command with no physical
@@ -235,9 +250,13 @@ prove that a joined message was answered, even in the same topic. A clean
 answer observed before that input can still provide proof if selected for
 delivery. An observed job launched in a continuation proved by a completion
 from the same request can contribute to its answer.
-Once Discord confirms the answer's message ID, the outbox queues a short inline
-link for each distinct joined message; a deleted source cannot fall back to a
-standalone link. This does not duplicate the answer or claim that each
+Once the messenger confirms the answer's message ID, the outbox queues a short
+notice for each distinct joined message. Discord replies to that exact input.
+Slack verifies the original owner and bot answer in the same physical route and
+links to both using `chat.getPermalink`. A confirmed rate limit before the notice
+was posted leaves it pending until the provider's retry delay, for up to two
+retries. An uncertain post is not retried. A missing or unverifiable source
+cannot fall back to an unanchored notice. This does not duplicate the answer or claim that each
 request's work succeeded. An uncertain or failed answer send does not produce
 a link.
 
@@ -309,11 +328,11 @@ See the [operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for com
   evidence from the owner's request and context to discover and verify a directory
   before dispatch. It asks a focused question only if a material ambiguity remains.
   Neither a default repository nor the last active lane or chat is evidence of
-  intent. If the original route is an unbound Discord thread, use that thread for
+  intent. If the original route is an unbound Discord or Slack thread, use that thread for
   any assigned work; create a sibling only on explicit request.
   An implicit workspace question left over from an older release is not a
   session binding. A follow-up can reference a single unstarted request in its
-  current Discord thread or DM, or by replying to the exact sent question
+  current Discord or Slack thread or DM, or by replying to the exact sent question
   (including its Slack root timestamp). Submission rechecks that it is still
   awaiting placement; neither its excerpt nor hints based on it are reused
   after placement or cancellation. An exact workspace selection still answers
@@ -333,12 +352,35 @@ See the [operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for com
 - Explicit `cwd: /absolute/path`, `/new` with a task, an exact reply to a placed
   original or its delivered message with a verified workspace, and intentional
   historical lookup use controller placement. Invalid explicit cwd is rejected,
-  not sent to HEAD as ordinary input. A new topic may reuse a workspace, never
-  another topic's transcript. The quote body is not placement evidence; `/new`
+  not sent to HEAD as ordinary input. In Slack a verified leading mention of
+  this bot can precede `cwd:`, a plain thread split, or a historical continuation.
+  Only placement and lookup omit that address; it does not change the original
+  receipt or authorize a written control or workflow selector. A workspace
+  header or written choice decodes Slack path entities once. A new topic may
+  reuse a workspace, never another topic's transcript. The quote body is not placement evidence; `/new`
   in a bound thread can reuse that thread's workspace. When explicit placement
   needs workspace clarification, a known name or absolute path selects just one
   pending original on its original route. Neither an edited confirmation nor a
-  stale answer becomes another task. A Slack reply uses the sent question's root timestamp.
+  stale answer becomes another task. A Slack channel-root reply uses the sent
+  question's root timestamp; a plausible reply or bare `!stop` can wait for
+  that exact receipt even when a slash invocation has no message timestamp or
+  a DM request has a logical topic ID. A
+  separate top-level Slack message is not a reply to the question. Within an
+  existing Slack thread, a written
+  `!choose <source-ts> <answer>` names the exact delivered question without
+  routing to another thread or guessing among outstanding questions. An explicit
+  answer must physically follow the final post of the question and be authored
+  no later than the deadline when the question has one. A number, a known
+  workspace name, a bare absolute path, or a `cwd:`-only answer to a single
+  threaded question uses the same physical post order. While the receipt is
+  in flight, HEAD retains these answers without applying them to an
+  unconfirmed post. On a lost IPC reply or startup it can recover the exact
+  completed, same-route Gateway send before consuming the answer. A history
+  question's deadline starts from its final Slack post, independent of when
+  HEAD obtains the receipt. It does not resend the question for proof. A timely
+  answer can hold automatic fallback from the durable queues. A bare number can be
+  ambiguous near an expired question, but that question no longer competes with
+  a later question or claims unrelated numbers indefinitely.
 - A retrospective request with a task description can search previous managed native
   sessions across the configured owner's currently allowed channels. Search the
   operator's text, not reply bodies, pasted commands or attachments. Telegram
@@ -366,11 +408,11 @@ See the [operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for com
   journal. Recheck the prior identity, work state, entry and pinned evidence
   digest before native submission, without searching mutable memory again;
   historical text cannot start workflows or approve effects.
-  Outside a bound Discord work thread, a new request with a different explicit
+  Outside a bound Discord or Slack work thread, a new request with a different explicit
   workspace can start a separate topic. `/new` with a request in a thread starts
   a separate topic instead of changing a lane's cwd. A closed lane or an
   uncertain receipt is not reopened by ordinary input.
-- In an already-bound physical Discord work thread, work and replies stay in the
+- In an already-bound native Discord or Slack work thread, work and replies stay in the
   current thread. A historical match contributes only verified, pinned evidence
   to the current lane, not a handoff to a different session or workspace. Ask
   about ambiguous matches in that same thread and honor a timely choice. For
@@ -379,7 +421,7 @@ See the [operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for com
   from the current session, then a verified candidate in the same cwd by recency.
   If none remains eligible, continue with the current lane context. This timeout
   does not approve effects or authorize cross-workspace execution.
-- A different `cwd:` in a bound Discord work thread does not change its lane or
+- A different `cwd:` in a bound Discord or Slack work thread does not change its lane or
   open a sibling automatically. To separate work, send `/new <request>` or a
   direct, one-line split request, e.g. `이건 따로 빼줘: 로그인 점검`,
   `로그인 점검은 새 스레드에서 해줘`, `Split this into a new thread: Check login`,
@@ -387,9 +429,18 @@ See the [operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for com
   `이건 따로 빼줘` or `Split this into a new thread`, the controller asks them to
   name the task with `/new` instead of creating a topic. Natural split
   directives preserve an explicit `cwd:` header, including spaces inside path
-  quotes. They apply only to original owner messages in physical Discord work
-  threads, not edits, quoted text or attachments. DM and other adapters retain
-  their existing topic behavior.
+  quotes. They apply only to original owner messages in native Discord or Slack
+  work threads, not edits, quoted text or attachments. When Slack removes a
+  verified bot address, rich formatting in the task after the split directive
+  remains task data. A verified `cwd:` header alone does not attest the split
+  directive or a workflow selector on the next line, including after `!new`.
+  An unverified task body is presented to the model as task data inside the
+  native context fence rather than passed to OMP's magic-keyword matcher. If blocks are present,
+  the raw fallback text cannot supply an address that the blocks do not attest.
+  Slack splits and workspace answers must have matching written-body
+  evidence from Gateway, with or without an address; old receipts are
+  not reinterpreted or upgraded on redelivery. Slack uses `!new` as
+  its text command. Ordinary DM context selection is unchanged.
 - `/new` and plain split directives keep the source parent. With operator opt-in,
   HEAD may select a different native parent for an original authorized owner
   request via `lane_start`. The default `"allowlist"` scope requires the
@@ -402,10 +453,13 @@ See the [operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for com
   The grant permits work delivery, not text or command intake or history
   recovery; approvals remain on the original allowed route. The source receives
   one placement notice; progress and final work reports use the work thread.
+  Slack's separate `allowCrossChannelThreads` opt-in only permits another
+  allowlisted channel in the same workspace and authenticated account, where the
+  bot is a member. The exact verified starter `ts` is the thread identity.
 - `/head <request>` explicitly addresses the shared coordination model (Slack:
   `!head` or `/superagent-head`). Manager handoffs keep HEAD's review path.
-  When HEAD selects an existing physical Discord work thread from its exact
-  authorized guild parent, that thread is the handoff's progress and final
+  When HEAD selects an existing native Discord or Slack work thread from its exact
+  authorized parent, that thread is the handoff's progress and final
   report route. An opening `lane_start` requires its confirmed kickoff in
   that thread; an explicit `lane_message` pins the route on admission.
   This applies equally to local and enrolled SSH lanes. It does not
@@ -422,7 +476,11 @@ See the [operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for com
   quoted text do not become global settings changes.
 - Thread-first work sends a short kickoff to the selected topic. The durable
   `sent` receipt gates new lane dispatch and steering for that input. A missing
-  or uncertain delivery is not a successful kickoff.
+  or uncertain delivery is not a successful kickoff. A pending Slack kickoff
+  behind a proven preflight rate limit keeps the original placement pending,
+  not uncertain. An ordered restart acknowledgement on the same route waits
+  without blocking unrelated delivery; only its sent receipt authorizes the
+  restart handoff. A later explicit HEAD stop still supersedes that wait.
 - `/new` selects a fresh logical topic in an eligible private conversation.
   With no request it does not start a lane or model turn. `/main` changes future
   input context without altering previous bindings, approvals or work. Topic
@@ -470,7 +528,7 @@ See the [operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for com
 | --- | --- |
 | Discord | Ordinary `/...` messages and explicitly registered application commands share authorized ingress. Interactions have an `interactionId` and no message ID; do not use them for history, reactions, fetch, thread sources or replies, or persist response tokens. Server text/announcement channels support threads; forum/media posts can require exact tag IDs. DMs use logical topics. |
 | Telegram | Ordinary slash messages and owner-scoped menus keep real message IDs. Normalize only actual bot-command entities addressed to this bot; ignore commands addressed to other bots. Native topics require eligible forum supergroups or topic-enabled private chat; group topic creation needs the granted capability. |
-| Slack | Ordinary `!...` messages and registered `/superagent-*` commands use Socket Mode. Slash commands have no message `ts`: deduplicate with a token-free scoped invocation fingerprint; anchor topic boundaries to the last durably admitted real owner message and use admission order on the same anchor. Do not persist trigger/response tokens or invent a timestamp. Use real root messages for threads, never nested threads. |
+| Slack | Ordinary `!...` messages and registered `/superagent-*` commands use Socket Mode. Slack does not allow app slash commands inside threads; use `!` there. Slash commands have no message `ts`: deduplicate with a token-free scoped invocation fingerprint; anchor topic boundaries to the last durably admitted real owner message and use admission order on the same anchor. Do not persist trigger/response tokens or invent a timestamp. Use real root messages for threads, never nested threads. |
 
 [Command definitions](../../src/messaging/messenger-commands.ts) are shared. Menu registration
 is a separate explicit apply, not a side effect of setup, doctor or start. Command
@@ -504,7 +562,7 @@ is not a native mutation receipt. The head requires the recorded sent receipt
 for the exact card before changing settings. Unselected cards expire after five
 minutes, on Gateway restart, or when a new menu of the same kind replaces them
 on the same route.
-On Discord, the model card shows two selects: the destination (HEAD or the
+On Discord and Slack, the model card offers the destination (HEAD or the
 lane bound to the opening conversation) and the provider/model browser. With
 both destinations available the operator must pick one; without a bound lane
 only HEAD is offered. Browsing providers or changing the destination is not a
@@ -521,8 +579,9 @@ The reset picker chooses an exact linked account from the configured OMP profile
 Discord accepts the argumentless `/usage-reset` command in its picker and in
 authorized messages. `/usage` only reads quotas. The Gateway rejects stale
 `/usage` interactions carrying options; HEAD refuses legacy `/usage reset`
-messages as invalid controls, not model or lane requests. Edits cannot open
-the reset picker. Telegram and Slack keep their existing reset syntax.
+messages as invalid controls, not model or lane requests. Slack accepts
+`!usage-reset` or `/superagent-usage-reset`, as well as `!usage reset`. Telegram
+keeps `/usage reset`. Edits cannot open the reset picker.
 The first click only changes the displayed card revision; Confirm on that
 revision is the only action that admits a reset request. Cancel closes the card
 without admitting any request. The head checks the original sent card and live
@@ -577,6 +636,12 @@ Manage Threads, and skip archived threads. A confirmed Discord rate limit
 defers reconciliation and rechecks current state before the next write;
 an ambiguous write is not retried.
 
+Slack `thread_inspect` verifies the exact root against the authenticated
+account. A bot-created work starter has an editable label: explicit title
+updates and automatic `⏳`/`✅` changes edit that starter using `chat.update`, not
+an owner message or the Slack channel's name. Slack has no per-thread archive,
+reopen, or forum tag API; those fields are not simulated.
+
 `/help`, `/status`, `/context` and `/usage` are code-handled reads with no model turn.
 [`/usage`](../../src/omp/omp-usage.ts) invokes the configured executable and
 profile with `usage --json --redact`, so OMP discovers built-in and extension-provided
@@ -590,8 +655,10 @@ Unknown quota is not zero or an estimate of this session's usage. `/compact` use
 compaction and requires an idle eligible head; status and priority stop remain
 available while it runs. `/stop` pauses the bound lane. In an unbound topic a
 reply can select the exact pending placement or the running HEAD request on
-that route. If the bare command could mean either, or the referenced physical
-message's revisions do not identify one target, report the ambiguity on the
+that route. A Slack question still being posted elsewhere in the channel
+does not delay a stop for an already bound lane. If the bare command could
+mean either, or the referenced physical message's revisions do not identify
+one target, report the ambiguity on the
 original route instead of cancelling one by guesswork. Use `/stop head` for
 the global control, or name a lane ID to pause it. Once admitted to the
 head, priority controls and approval answers do not wait for an ordinary model
@@ -704,8 +771,11 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
   25 seconds for the whole Discord output, including destination lookup,
   leaving time to return the result before the head's 30-second IPC timeout.
   No new parts are posted after that deadline. An in-flight POST at expiry or
-  a failure after a visible part is uncertain; nothing is resent. Slack
-  uses upload URL → bytes → `files.completeUploadExternal`, not `files.upload`.
+  a failure after a visible part is uncertain; nothing is resent. Slack splits
+  at paragraph, line, then space boundaries into at most five posts of up to
+  3,000 UTF-16 units. It holds a partial send as uncertain and records later
+  parts and the final timestamp only for a complete multipart send. Larger
+  output uses upload URL → bytes → `files.completeUploadExternal`, not `files.upload`.
   Telegram and Slack do not automatically retry remote mutations. Discord renders
   ordinary Markdown pipe tables at delivery as stacked list items, with the
   column labels and each row's values on separate lines. This leaves links,
@@ -721,18 +791,27 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
 - Pending outbox delivery runs concurrently across distinct physical routes
   (platform, account, authority, guild, channel, thread) while preserving
   strict sequence order within each physical route and never automatically
-  retrying uncertain sends. Routes wake as soon as outputs become pending
+  retrying uncertain sends. A confirmed `Retry-After` holds later output on
+  that route only; the pending work stays visible to lifecycle guards. Slack
+  joined links honor the original preflight rejection time even if HEAD loses
+  the response or restarts before recording the delay. The exact completed
+  Gateway receipt settles success or definitive rejection for a joined link,
+  workspace question, kickoff, or restart acknowledgement, even if its IPC
+  reply is lost. Definitively rejected plain posts are not retried. A delay
+  the scheduler cannot represent is not retried and does not make the
+  rejection uncertain. An unfinished or ambiguous send never authorizes a retry.
+  Routes wake as soon as outputs become pending
   without waiting behind an unrelated command tail; restart checkpoints still
   wait for all in-flight route deliveries to settle before lifecycle handoff.
-- In-place editing of Discord progress reports is opt-in via
-  `discord.editProgressInPlace` (default `false`). By default, every progress
+- In-place editing of progress reports is opt-in via
+  `discord.editProgressInPlace` or `slack.editProgressInPlace` (both default `false`). By default, every progress
   update and HEAD lane progress summary posts as an ordinary new message so
-  progress history stays visible. When enabled on Discord, nonterminal progress
+  progress history stays visible. When enabled, nonterminal progress
   for one request—including direct HEAD progress, direct topic progress, and
   HEAD summaries of non-topic lane progress keyed by the original lane input—uses
   a single `⏳` status message edited in place (`⏳\n` when the body begins
   with a code fence so card fences remain intact). Each update stays its own
-  immutable output with `status: true`; initial long status messages use the
+  immutable output with `status: true`. On Discord, initial long status messages use the
   single-message text attachment fallback instead of splitting across multiple
   posts so later edits replace that single message cleanly. When an update is
   claimed for delivery, the controller fixes `editOf` to the physical message of
@@ -740,9 +819,10 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
   redelivery edits that same message. An uncertain post never becomes an edit
   target. A rejected edit fails only that update and is never reposted; it
   releases the target so a later update posts a fresh status message. An
-  ambiguous edit stays uncertain. Final answers and lane completion reports are
-  still separate new messages. Telegram and Slack always post ordinary progress
-  messages; the Gateway rejects `editOf` and `status: true` outside Discord.
+  ambiguous edit stays uncertain. Slack verifies its own status marker and
+  exact destination before `chat.update`; an over-limit Slack status does not
+  create a file or a second message. Final answers and lane completion reports
+  remain separate. Other transports post ordinary progress messages.
 - Discord turns a fenced ```` ```card ```` [json-render](https://github.com/vercel-labs/json-render)
   spec (`{"root", "elements"}`, root `Card`; `Card`, `Section`, `Text`,
   `Fields`, `Field`, `Table`, `Divider`, `Image`) into an embed at delivery.
@@ -751,8 +831,10 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
   permission at the parent channel; otherwise send the original fence as text.
   An Image needs a valid HTTPS URL. A spec that is
   invalid, uses another component, reuses an element or exceeds Discord's embed
-  limits stays verbatim as its code block, which is also what Telegram and Slack
-  show. The [Rust renderer](../../gateway/src/discord/embeds.rs) and the
+  limits stays verbatim as its code block. Slack renders the same card format
+  as non-interactive Block Kit with HTTPS-only images and its own block bounds;
+  unsupported content stays literal. Telegram keeps the original text.
+  The [Rust renderer](../../gateway/src/discord/embeds.rs) and the
   [test-only Bun renderer](../../test/oracles/bun-gateway/discord-markdown.ts)
   share one [fixture](../../test/fixtures/discord-cards.json).
 

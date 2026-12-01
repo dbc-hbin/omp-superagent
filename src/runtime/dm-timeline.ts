@@ -37,7 +37,7 @@ export class DmTimeline {
   constructor(private readonly store: Pick<StorePort, "getMeta" | "admittedMessageIds" | "input">) {}
 
   admit(input: Inbound, eventId: string | null, commandBlocked: boolean): { input: Inbound; metadata: Record<string, string> } {
-    if (input.route.platform === "slack") return this.slackDmAdmission(input);
+    if (input.route.platform === "slack") return this.slackDmAdmission(input, commandBlocked);
     let metadata: Record<string, string> = {};
     if (eventId === null) throw new Error("Cannot order this DM input");
     const physical = physicalRoute(input.route);
@@ -118,9 +118,9 @@ export class DmTimeline {
     return latest;
   }
 
-  private slackDmAdmission(input: Inbound): { input: Inbound; metadata: Record<string, string> } {
+  private slackDmAdmission(input: Inbound, commandBlocked: boolean): { input: Inbound; metadata: Record<string, string> } {
     const physical = physicalRoute(input.route);
-    const command = input.text.trim();
+    const command = commandBlocked ? "" : input.text.trim();
     const control = /^\/new(?:\s|$)/.test(command) || command === "/main";
     const anchorMessageId = input.messageId === null ? this.slackAnchor(input) : undefined;
     let metadata: Record<string, string> = {};

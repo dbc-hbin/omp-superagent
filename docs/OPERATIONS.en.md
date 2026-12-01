@@ -35,6 +35,7 @@ Only the head can use `lane_models`, `lane_init_presets`, `lane_start`, `lane_se
 `lane_inspect`, `lane_message`, `lane_pause`, `lane_resume`, `lane_close`,
 `thread_inspect`, `lane_thread_update`, `messenger_presence`, `lane_watch`, `pr_watch`, `pr_watch_list`,
 `discord_context`, `discord_purpose_list`, `discord_purpose_set`, `discord_purpose_clear`,
+`slack_context`, `slack_purpose_list`, `slack_purpose_set`, `slack_purpose_clear`,
 `decision_list`, `decision_inspect`, `decision_withdraw`, and `lane_review_decision`.
 `decision_ask` is available to HEAD and root lanes, but not to native children.
 Use `lane_inspect({})` to list lanes. Only root lanes can use `lane_report`; neither
@@ -779,6 +780,43 @@ guarantee cleanup for languages you did not select. The official API methods are
    `/` forms as Slack controls. Commands registered in Slack's picker use
    **`/superagent-<command>`**, for example `/superagent-new`, `/superagent-main`,
    and `/superagent-status`, to avoid conflicts with built-in Slack commands.
+   Slack [does not allow app slash commands in threads](https://docs.slack.dev/interactivity/implementing-slash-commands/);
+   use `!` there. `!model` can select HEAD or the bound lane. Use `!usage-reset`
+   or `/superagent-usage-reset` for the saved reset picker; `!usage reset` still works.
+
+Set `slack.requireAddressing` to `true` to require a real mention of this bot in
+ordinary workspace-channel messages, including their threads. It defaults to
+`false` and does not affect owner DMs, written controls, installed slash commands,
+or verified card interactions. To specify a workspace, start with a real bot
+mention followed by `cwd: /absolute/path` and put the task on the next line.
+In a Slack thread with several pending workspace
+questions, use the exact `!choose <request-ts> <path or number>` printed by each
+question. An expired `!choose` is ignored and does not start new work. A bare
+number can still be ambiguous just after expiry; use `!choose` when referring to
+a particular question.
+
+Slack work already bound to a thread stays there unless explicitly split.
+Set `slack.allowCrossChannelThreads` to `true` to permit explicit HEAD placement in
+another allowlisted channel in the same workspace, where the bot is a member.
+Set `slack.editProgressInPlace` to `true` to edit one confirmed progress message.
+Progress too long for that single Slack status is sent as ordinary output.
+Both settings default to `false`. A bot-created work starter supports an editable
+label and the latest submitted run's status; user-authored roots are not edited.
+If ordered intake is blocked in a bound work thread, bare `!stop` can still pause
+the exact bound lane unless the root links the command to a different or unverified
+target; use `!stop <lane-id>` to be explicit. Slack does not provide
+native thread archive/reopen, forum tag, or bot Huddle media controls. Use
+`!stop`/`!resume` for lane lifecycle, not to archive a thread. Configure bot presence
+in the Slack app settings, not with a chat command.
+
+For an original Slack request, `slack_context` reads the current channel name,
+topic, native Slack purpose, and exact thread identity when available.
+`slack_purpose_list`, `slack_purpose_set`, and `slack_purpose_clear` manage
+Superagent's local notes for that channel or thread only; they do not change
+Slack settings or work routing. A follow-up verified to have joined the same HEAD
+answer gets a notice with links to the original follow-up and final answer in the
+same conversation. No notice is sent when an exact message cannot be verified,
+including when the final output only has a file receipt.
 
 Command registration needs an **app configuration token**, separate from the bot token and
 the `connections:write` app token. Put it in an environment variable or private credential
@@ -1638,7 +1676,7 @@ command for every PR. Each level includes the actions allowed by the previous on
 
 | Recognized Korean text to send in the parent channel | Equivalent command | Unattended behavior |
 | --- | --- | --- |
-| `무인으로 리뷰만` (“Unattended review only”) | `/cron pr-mode JOB review` | Review in a per-PR Discord thread and a tool-free OMP lane, then leave only a GitHub review comment tied to that SHA. Do not submit an approving review. |
+| `무인으로 리뷰만` (“Unattended review only”) | `/cron pr-mode JOB review` | Review in a per-PR messenger thread and a tool-free OMP lane, then leave only a GitHub review comment tied to that SHA. Do not submit an approving review. |
 | `무인으로 리뷰 후 수정커밋까지` (“Unattended review and fix commits”) | `/cron pr-mode JOB fix` | In addition to reviewing and commenting, create a regular commit only if a fix can be applied safely, then review the new SHA. Do not merge. |
 | `무인으로 수정커밋후 머지까지` (“Unattended fix commits and merge”) | `/cron pr-mode JOB merge` | If needed, fix and review again. Perform a regular merge only if the final SHA passes review and independent approval, required CI, and branch protection rules are all satisfied. |
 
@@ -1657,7 +1695,9 @@ target, send a new command specifying the repository. Quoted owner messages,
 edited messages, PR descriptions, and model output are not configuration commands.
 For example, to register `dbc-hbin/omp-superagent`, authenticate `gh` on HEAD as
 `dbc-hbin` on `github.com` and send the commands below as the configured owner in
-**a parent channel of an allowed Discord server**. GitHub organizations, repositories
+**an allowed Discord or Slack parent channel**. On Slack use `!cron` in a new
+message for PR enrollment, controls, and approval; `/superagent-cron` has no
+physical message timestamp and cannot authorize PR changes. GitHub organizations, repositories
 owned by someone else, DMs, and existing threads are not eligible. Putting the same
 instructions in an ordinary `/cron add` prompt will not enable this feature.
 
@@ -1686,12 +1726,15 @@ status with `/cron show JOB PR_NUMBER` in the parent channel.
    is not copied as if it were owner input for each PR. The lane runs only after the
    actual thread and delivery of the starter message are verified. If you need to
    proceed manually, use `/cron pr-review JOB NUMBER SHA` from the notification. If a
-   thread is already open for the PR, use that thread.
+   thread is already open for the PR, use that thread. On Slack the verified
+   bot alert is itself the root; Superagent does not create a second message
+   to start the thread. Slack approval must follow the last confirmed answer
+   part; a file receipt alone cannot authorize it.
 2. **Created thread:** The lane performs a static review only of the changes fetched
    from GitHub for that SHA. It does not check out the PR branch on the host or install,
    build, or test it. The configured model provider processes the changes sent to the
    model. Replies and fix proposals may contain excerpts of the code and can be seen
-   by anyone who can read that Discord thread. Check both disclosure boundaries before
+   by anyone who can read that thread. Check both disclosure boundaries before
    registering a private repository. Keep `stateDir` outside the Git checkout.
    Restricted mode uses an empty local directory and a stock OMP session with no tools.
    If isolation cannot be verified, for example because of custom launch arguments or

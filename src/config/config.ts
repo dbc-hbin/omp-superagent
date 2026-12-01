@@ -62,6 +62,9 @@ export interface SlackConfig {
   ownerId: string;
   teamId: string;
   allowedChannelIds: string[];
+  readonly requireAddressing?: boolean;
+  readonly allowCrossChannelThreads?: boolean;
+  readonly editProgressInPlace?: boolean;
 }
 
 export const DEFAULT_HEAD_IDLE_MS = 30 * 60 * 1000;
@@ -252,6 +255,15 @@ export function parseConfig(value: unknown, path: string): Config {
   const crossChannelThreadScope = discord?.crossChannelThreadScope;
   if (crossChannelThreadScope !== undefined && crossChannelThreadScope !== "allowlist" && crossChannelThreadScope !== "guild")
     throw new Error("discord.crossChannelThreadScope must be allowlist or guild");
+  const slackAddressing = slack?.requireAddressing;
+  if (slackAddressing !== undefined && typeof slackAddressing !== "boolean")
+    throw new Error("slack.requireAddressing must be a boolean");
+  const slackCrossChannel = slack?.allowCrossChannelThreads;
+  if (slackCrossChannel !== undefined && typeof slackCrossChannel !== "boolean")
+    throw new Error("slack.allowCrossChannelThreads must be a boolean");
+  const slackProgress = slack?.editProgressInPlace;
+  if (slackProgress !== undefined && typeof slackProgress !== "boolean")
+    throw new Error("slack.editProgressInPlace must be a boolean");
   if (raw.remoteMemorySync !== undefined && typeof raw.remoteMemorySync !== "boolean")
     throw new Error("remoteMemorySync must be a boolean");
   const voice = discord?.voice === undefined ? undefined : record(discord.voice, "discord.voice");
@@ -321,6 +333,9 @@ export function parseConfig(value: unknown, path: string): Config {
       ownerId: id(slack.ownerId, "slack.ownerId", /^[UW][A-Z0-9]+$/),
       teamId: id(slack.teamId, "slack.teamId", /^T[A-Z0-9]+$/),
       allowedChannelIds: ids(slack.allowedChannelIds, "slack.allowedChannelIds", /^[CG][A-Z0-9]+$/),
+      requireAddressing: slackAddressing ?? false,
+      ...(slackCrossChannel === undefined ? {} : { allowCrossChannelThreads: slackCrossChannel }),
+      ...(slackProgress === undefined ? {} : { editProgressInPlace: slackProgress }),
     } } : {}),
     ...(kakao ? { kakao: parseKakao(kakao) } : {}),
   };

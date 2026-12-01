@@ -61,10 +61,10 @@ async fn group_socket_requires_fresh_member_message_and_replies_in_the_source_th
     followup["payload"]["event"]["thread_ts"] = json!(at(10));
     let mut original = incoming("root", 11, "UMEMBER", "!request root work");
     original["payload"]["event"]["blocks"] = json!([{"type":"rich_text","elements":[{"text":"rich content ignored"}]}]);
-    for (frame, thread, text, source_ts) in [
+    for (index, (frame, thread, text, source_ts)) in [
         (original, None, "root work", at(11)),
         (followup, Some(at(10)), "thread work", at(12)),
-    ] {
+    ].into_iter().enumerate() {
         let envelope = frame["envelope_id"].clone();
         send(&mut peer, frame).await;
         assert_eq!(ack(&mut peer).await, json!({"envelope_id":envelope}));
@@ -82,7 +82,7 @@ async fn group_socket_requires_fresh_member_message_and_replies_in_the_source_th
         assert_eq!(record.as_object().map(|fields| fields.len()), Some(7));
         fixture.store.receipt(row.sequence, GatewayReceipt::Accepted).unwrap();
         assert_eq!(fixture.hub.send_group(json!({"id":"group-effect","route":route,
-            "messageId":source_ts,"text":"Request received."})).await.unwrap(), "2000.000001");
+            "messageId":source_ts,"text":"Request received."})).await.unwrap(), format!("2000.{:06}", index + 1));
         let posted = fixture.called("chat.postMessage").await;
         assert_eq!(posted["channel"], "CALLOWED");
         assert_eq!(posted["thread_ts"], thread.as_ref().unwrap_or(&source_ts).as_str());

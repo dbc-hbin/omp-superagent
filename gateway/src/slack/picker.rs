@@ -10,7 +10,20 @@ use super::socket::Ack;
 use super::wire::{Route, Ts, decode, same_optional, slack_id};
 
 pub(super) fn menu_blocks(menu: &Menu) -> Vec<Value> {
-    let select = (!menu.options.is_empty()).then(|| {
+    let target = menu.target_select.as_ref().and_then(|target| {
+        let lane = target.lane_label.as_ref()?;
+        let options = [
+            json!({"text":plain("HEAD"),"value":"head"}),
+            json!({"text":plain(lane),"value":"lane"}),
+        ];
+        // The shared picker owns the selected value and presents it in the
+        // footer. Avoid Slack replaying an initial option on the new revision.
+        Some(json!({
+            "type":"static_select", "action_id":target.control,
+            "placeholder":plain("Choose destination"), "options":options,
+        }))
+    });
+    let select = (!menu.select_disabled && !menu.options.is_empty()).then(|| {
         let options: Vec<_> = menu
             .options
             .iter()
@@ -21,8 +34,9 @@ pub(super) fn menu_blocks(menu: &Menu) -> Vec<Value> {
             "placeholder": plain("Choose an option"), "options": options,
         })
     });
-    let elements: Vec<_> = select
+    let elements: Vec<_> = target
         .into_iter()
+        .chain(select)
         .chain(menu.buttons.iter().map(|item| {
             json!({
                 "type": "button", "action_id": item.control,

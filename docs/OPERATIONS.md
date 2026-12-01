@@ -30,6 +30,7 @@ Discord 텍스트로만 받는다.
 `lane_inspect`, `lane_message`, `lane_pause`, `lane_resume`, `lane_close`,
 `thread_inspect`, `lane_thread_update`, `messenger_presence`, `lane_watch`, `pr_watch`, `pr_watch_list`,
 `discord_context`, `discord_purpose_list`, `discord_purpose_set`, `discord_purpose_clear`,
+`slack_context`, `slack_purpose_list`, `slack_purpose_set`, `slack_purpose_clear`,
 `decision_list`, `decision_inspect`, `decision_withdraw`, `lane_review_decision`을 사용한다.
 `decision_ask`는 HEAD와 레인 root에서 사용하며 native 자식에는 제공하지 않는다.
 `lane_inspect({})`로 목록을 조회한다. `lane_report`는 레인 root만 사용할 수 있다. 레인과
@@ -662,6 +663,34 @@ bun --no-env-file src/cli.ts telegram-commands --config config.local.json --appl
    Discord·Telegram의 `/` 표기를 Slack 명령으로 안내하지 않는다.
    등록된 선택기는 `/superagent-new`, `/superagent-main`, `/superagent-status`처럼
    **`/superagent-<명령>`**을 사용해 Slack 기본 명령과 충돌하지 않는다.
+   Slack은 [앱 슬래시 명령을 스레드에서 실행할 수 없다](https://docs.slack.dev/interactivity/implementing-slash-commands/).
+   스레드에서는 `!`를 쓴다. `!model`에서 HEAD 또는 연결된 레인을 선택할 수 있다.
+   리셋 메뉴는 `!usage-reset`, `/superagent-usage-reset`, 기존 `!usage reset`으로 연다.
+
+`slack.requireAddressing: true`를 켜면 워크스페이스 채널과 그 스레드에서는 이 봇을 실제로 멘션한
+일반 메시지만 접수한다. 기본값은 `false`이며 소유자 DM, `!` 제어 명령, 등록된 슬래시 명령,
+검증된 카드 조작에는 적용하지 않는다. 작업 폴더를 지정하려면 메시지 첫머리에서 봇을 멘션하고
+`cwd: /절대/경로`를 붙인 뒤, 다음 줄에 작업을 적는다. 같은 스레드에 작업 폴더 질문이 여러 개 있으면
+질문마다 표시된 `!choose <요청 ts> <경로 또는 번호>`를 사용한다. 만료된 `!choose`는 새 작업으로
+실행하지 않는다. 만료 직후의 숫자만 적은 답은 어느 질문을 가리키는지 모호할 수 있으므로,
+특정 질문에 답하려면 `!choose`를 쓴다.
+
+연결된 Slack 스레드는 명시적으로 분리하기 전까지 현재 레인을 유지한다.
+`slack.allowCrossChannelThreads: true`는 같은 워크스페이스에서 봇이 가입한 다른 허용 채널로의
+명시적 HEAD 배정을 허용한다. `slack.editProgressInPlace: true`는 전송이 확인된 진행 메시지를
+갱신한다. 상태 메시지 한 건에 담기지 않는 긴 진행 내용은 일반 답변처럼 보낸다.
+두 설정의 기본값은 `false`다. 봇이 만든 시작 메시지에서만 제목과 마지막 실행 상태를 갱신하며
+소유자 메시지는 변경하지 않는다. 연결된 작업 스레드에선 앞선 입력의 처리가 막혀도 대상 레인이
+명확하면 `!stop`으로 중지할 수 있다. 시작 메시지가 배정 질문 등 다른 대상을 가리킬 때는
+`!stop <lane-id>`로 명시한다. Slack에는 스레드 보관·재열기, 포럼 태그,
+봇의 Huddle 음성 입출력 API가 없다. `!stop`/`!resume`은 작업 레인만 제어하며,
+봇 온라인 표시는 Slack 앱 설정에서 관리한다.
+
+`slack_context`는 원래 Slack 요청을 기준으로 현재 채널 이름·주제·Slack 자체 목적 및 스레드 ID를
+조회한다. `slack_purpose_list/set/clear`는 해당 채널·스레드에 저장한 Superagent 내부 메모만
+다루며 Slack 설정이나 라우팅을 바꾸지 않는다. 같은 HEAD 실행에 합류했다고 확인된 후속 요청에는
+원래 메시지와 통합 답변 링크를 같은 대화에 남긴다. 최종 출력이 파일로만 전송된 경우처럼 정확한
+메시지를 확인할 수 없으면 링크를 보내지 않는다.
 
 명령 등록에는 bot token이나 `connections:write` app token과 별도로 **앱 구성 token**이 필요하다.
 해당 token은 환경변수 또는 private 자격 증명 파일에 넣고, 아래 `NAME`에는 값이 아닌 변수 이름을
@@ -1386,7 +1415,7 @@ Discord·Telegram에서 `/cron`, Slack의 일반 메시지에서는 `!cron`을 �
 
 | 부모 채널에 보낼 자연어 | 같은 명령 | 무인 동작 |
 | --- | --- | --- |
-| `무인으로 리뷰만` | `/cron pr-mode JOB review` | PR별 Discord 스레드와 도구 없는 OMP 레인에서 검토한 뒤, 그 SHA에 GitHub 리뷰 코멘트만 남긴다. 승인 리뷰를 제출하지 않는다. |
+| `무인으로 리뷰만` | `/cron pr-mode JOB review` | PR별 메신저 스레드와 도구 없는 OMP 레인에서 검토한 뒤, 그 SHA에 GitHub 리뷰 코멘트만 남긴다. 승인 리뷰를 제출하지 않는다. |
 | `무인으로 리뷰 후 수정커밋까지` | `/cron pr-mode JOB fix` | 리뷰·코멘트에 더해 안전하게 적용 가능한 수정이 있을 때만 일반 커밋을 넣고 새 SHA를 재검토한다. 병합하지 않는다. |
 | `무인으로 수정커밋후 머지까지` | `/cron pr-mode JOB merge` | 수정이 필요하면 수정·재검토한다. 최종 SHA가 검토를 통과하고 독립 승인·필수 CI·보호 규칙이 모두 충족돼야 일반 병합한다. |
 
@@ -1399,7 +1428,9 @@ Discord·Telegram에서 `/cron`, Slack의 일반 메시지에서는 `!cron`을 �
 이전 명령은 더 최근의 모드를 덮지 않는다. 저장소를 생략한 명령의 대상이 불확실하면
 저장소를 명시해 새로 보낸다. 소유자 메시지의 인용, 수정본, PR 본문이나 모델 출력은 설정 명령이 아니다.
 예를 들어 `dbc-hbin/omp-superagent`에 적용하려면, `gh`가 `github.com`의 `dbc-hbin`으로
-인증된 HEAD에서 **허용된 Discord 서버의 부모 채널**에 설정된 소유자 계정으로 아래 명령을 보낸다.
+인증된 HEAD에서 **허용된 Discord 또는 Slack 부모 채널**에 설정된 소유자 계정으로 아래 명령을 보낸다.
+Slack에서 PR을 등록·변경·승인할 때는 새 메시지에 `!cron`을 사용한다. `/superagent-cron` 호출에는
+실제 메시지 `ts`가 없어 PR 변경을 승인할 수 없다.
 GitHub 조직·다른 사람의 저장소·DM·기존 스레드는 등록 대상이 아니다.
 일반 `/cron add`에 같은 내용을 프롬프트로 넣어도 이 기능이 활성화되지 않는다.
 
@@ -1423,10 +1454,12 @@ GitHub 조직·다른 사람의 저장소·DM·기존 스레드는 등록 대상
    자동 경로에서 지원하지 않는다. 등록 메시지를 PR별 소유자 입력처럼 복제하지 않는다.
    실제 스레드와 시작 메시지 전송을 확인해야 해당 레인이 실행된다. 수동 진행이 필요한
    경우 알림의 `/cron pr-review JOB NUMBER SHA`를 사용한다. 이미 열린 PR은 그 스레드를 쓴다.
+   Slack은 전송과 작성자가 확인된 봇 알림 자체를 루트로 쓰며, 새 시작 메시지를 만들지 않는다.
+   Slack의 수동 승인은 답변의 마지막 부분이 전송된 뒤에만 받고, 파일 영수증만 있으면 보류한다.
 2. **생성된 스레드:** 레인은 GitHub에서 읽은 해당 SHA의 변경만 정적으로 검토한다.
    PR 브랜치를 호스트에 체크아웃하거나 설치·빌드·테스트하지 않는다. 모델에게 전달되는
    변경 내용은 설정된 모델 제공자가 처리한다. 답변과 수정 제안에는 코드 일부가 포함될 수 있고
-   해당 Discord 스레드의 열람자가 볼 수 있다. 비공개 저장소는 등록 전에 두 경계를 확인한다.
+   해당 스레드의 열람자가 볼 수 있다. 비공개 저장소는 등록 전에 두 경계를 확인한다.
    `stateDir`은 Git 체크아웃 밖에 두어야 한다. 제한 모드는 비어 있는 로컬 폴더와 도구 없는
    stock OMP 세션을 사용한다. 커스텀 실행 인자나 독립 실행 도구가 있는 모델 제공자 등
    이 격리를 검증할 수 없는 환경은 일반 코딩 레인으로 대체하지 않고 보류한다.

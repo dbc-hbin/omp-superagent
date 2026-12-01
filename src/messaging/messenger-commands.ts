@@ -6,14 +6,15 @@ export const MESSENGER_COMMAND_CATALOG: readonly {
   readonly name: string;
   readonly description: string;
   readonly text?: string;
-  readonly discordOnly?: boolean;
+  readonly platforms?: readonly string[];
   readonly discord?: {
     readonly description: string;
     readonly text: boolean;
   };
 }[] = catalog;
 
-export const MESSENGER_COMMANDS = MESSENGER_COMMAND_CATALOG.filter(command => !command.discordOnly);
+export const MESSENGER_COMMANDS = MESSENGER_COMMAND_CATALOG.filter(command => !command.platforms || command.platforms.includes("telegram"));
+export const SLACK_COMMANDS = MESSENGER_COMMAND_CATALOG.filter(command => !command.platforms || command.platforms.includes("slack"));
 
 /** Never promote a slash token exposed by Telegram's routing-only redaction. */
 export function telegramCommandBlocked(input: Inbound): boolean {
@@ -33,8 +34,12 @@ export function messengerCommandText(input: Inbound): string {
   const { text } = input;
   if (input.route.platform !== "slack" || input.messageId === null || !text.includes("&")) return text;
   const name = /^\s*\/([a-z-]+)\s/u.exec(text)?.[1];
-  if (!name || !MESSENGER_COMMANDS.some(command => command.name === name)) return text;
+  if (!name || !SLACK_COMMANDS.some(command => command.name === name)) return text;
   // Decode exactly once. The stored text remains the identity used for replay.
+  return decodeSlackMrkdwn(text);
+}
+
+export function decodeSlackMrkdwn(text: string): string {
   return text.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 }
 

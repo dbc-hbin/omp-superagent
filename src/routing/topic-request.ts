@@ -1,8 +1,22 @@
 import { realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute } from "node:path";
 import type { Lane } from "../contracts";
+import { decodeSlackMrkdwn } from "../messaging/messenger-commands";
 
 export const TOPIC_CHOICE_WAIT_MS = 5 * 60_000;
+
+/** Slack has no reply reference to an individual message inside a thread. */
+function slackTopicChoice(text: string): { readonly source: string; readonly answer: string } | null {
+  const match = /^!choose[ \t]+(\d{1,20}\.\d{6})[ \t]+(\S[^\r\n\u2028\u2029]*)$/u.exec(text.trim());
+  return match ? { source: match[1], answer: decodeSlackMrkdwn(match[2]) } : null;
+}
+
+/** Interpret only a physical Slack workspace header; preserve task bytes. */
+export function slackWorkspacePlacement(text: string, routingText: string | null | undefined): string {
+  const written = routingText !== undefined && routingText !== null && /^cwd:/iu.test(routingText) ? routingText : text;
+  // Match the same leading whitespace that topicRequest trims.
+  return written.replace(/^\s*cwd:[^\n]*/iu, decodeSlackMrkdwn);
+}
 
 /** Only owner text, never a quote, attachment path, or channel description. */
 export function topicRequest(text: string) {
@@ -12,6 +26,22 @@ export function topicRequest(text: string) {
   const path = header[1].trim();
   const quoted = path.match(/^(["'])(\/.*)\1$/u);
   return { text: request.trimStart().slice(header[0].length), cwd: quoted?.[2] ?? path };
+}
+
+/** The only answer forms that an original Slack message can supply to a workspace question. */
+export function slackWorkspaceAnswer(
+  text: string, routingText: string | null | undefined, verified: unknown,
+): { text: string; cwd: string | null; source: string | null } | null {
+  if (verified !== true) return null;
+  if (/^!choose(?:\s|$)/u.test(text.trim())) {
+    const explicit = slackTopicChoice(text);
+    return explicit ? { text: explicit.answer, cwd: null, source: explicit.source } : null;
+  }
+  if (/^\s*\/new(?:\s|$)/u.test(text)) return null;
+  const request = topicRequest(slackWorkspacePlacement(text, routingText));
+  if (request.cwd !== null) return request.text.trim() ? null : { cwd: request.cwd, text: "", source: null };
+  const answer = (routingText ?? decodeSlackMrkdwn(text)).trim();
+  return answer && !/[\r\n\u2028\u2029]/u.test(answer) ? { cwd: null, text: answer, source: null } : null;
 }
 
 /** Parse only the original Discord owner request body. An empty result asks for a task. */
@@ -54,6 +84,17 @@ export function existingWorkspace(path: string): string | null {
     if (!(error instanceof Error)) throw error;
     return null;
   }
+}
+
+/** A Slack history question accepts a number, a unique workspace name or an existing absolute path. */
+export function matchingSlackHistoryChoice<T extends { readonly cwd: string }>(
+  answer: string, cwdHeader: string | null, choices: readonly T[],
+): T | undefined {
+  if (cwdHeader === null && /^[1-9]\d*$/u.test(answer)) return choices[Number(answer) - 1];
+  const cwd = existingWorkspace(cwdHeader ?? answer);
+  const matches = choices.filter(ref => cwd !== null ? ref.cwd === cwd
+    : cwdHeader === null && basename(ref.cwd).toLowerCase() === answer.toLowerCase());
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 /** Match names of placed workspaces, not substrings of paths, filenames or longer repo names. */

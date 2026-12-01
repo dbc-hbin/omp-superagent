@@ -4,9 +4,10 @@ import { authorizeRoute, type Config } from "../config/config";
 import { routeKey, type Inbound, type InputRecord, type Route, type StorePort } from "../contracts";
 import { describePrIntake, normalizeIntakeRepository } from "./cron-pr-intake";
 import { describeCronSchedule, nextCronTime, parseCronSchedule, type CronSchedule } from "./cron-schedule";
-import { compareMessageIds } from "../routing/message-order";
-import { matchesWrittenCommand } from "../messaging/messenger-commands";
+import { messengerCommandText } from "../messaging/messenger-commands";
 import { parsePrModeControl, prModeArgument, prModeEffects, type PrIntakeMode } from "../pr/pr-intake-mode";
+import { afterPrMessage, prPhysicalEvent, prSentOrder, readPrStopOrder, samePrClock, type PrPhysicalEvent } from "../pr/pr-intake-order";
+import { prCronCommand } from "../pr/pr-intake-work";
 
 const jobsKey = "cron:jobs";
 export const CRON_RUN_PREFIX = "cron-run:";
@@ -14,7 +15,7 @@ const shellDisabled = "Direct shell cron jobs are disabled. Use /cron add with a
 const manualPrEffects = "manual: discovery only; use the explicit owner commands for review, fix, or merge when the native checks allow";
 const approvalFallback = "Work above the selected mode still needs an explicit owner command and must pass the native checks.";
 const stalePrOrder = "This PR intake command predates a newer control. No PR intake settings were changed.";
-const unverifiedPrOrder = "PR intake control order could not be verified. Send /cron show JOB_ID and reply to its confirmed status with a new explicit command.";
+const slackPrOriginal = "Slack PR controls require an original written message. Send !cron in the allowed channel or the specified thread; a slash invocation has no message timestamp.";
 const usage = [
   '/cron add "every 2h" Check the build', '/cron add "in 30m" Remind me',
   '/cron add "TZ=Asia/Seoul 0 9 * * 1-5" Summarize CI',
@@ -91,6 +92,10 @@ function reject(text: string): CronUpdate {
   return { text, state: "cancelled" };
 }
 
+function unverifiedPrOrder(platform: Route["platform"]): CronUpdate {
+  return reject(`PR intake control order could not be verified. Send ${prCronCommand(platform)} show JOB_ID and reply to its confirmed status with a new explicit command.`);
+}
+
 function jobMetadata(state: CronState, changed: CronJob, remove = false) {
   const next = state.jobs.filter(job => job.id !== changed.id);
   if (!remove) next.push(changed);
@@ -107,16 +112,8 @@ function prOrderKey(jobId: string): string { return `cron-pr:order:${jobId}`; }
 
 function prStatusKey(sourceId: string): string { return `cron-pr:status:${sourceId}`; }
 
-function isDiscordSnowflake(id: unknown): id is string {
-  return typeof id === "string" && /^[1-9]\d{0,19}$/.test(id) && BigInt(id) <= (1n << 64n) - 1n;
-}
-
-function afterDiscordOrder(order: string, boundary: string | null): boolean {
-  return isDiscordSnowflake(boundary) && compareMessageIds("discord", order, boundary) === 1;
-}
-
 function originalCronArgument(input: InputRecord): string | undefined {
-  return /^\/cron\s+([\s\S]+)$/u.exec(input.text.trim())?.[1];
+  return /^\/cron\s+([\s\S]+)$/u.exec(messengerCommandText(input).trim())?.[1];
 }
 
 function prModeReceipt(job: CronPrJob, mode: PrIntakeMode): string {
@@ -184,36 +181,35 @@ export class CronJobs {
       && this.store.firstAdmittedMessage(input.route, input.messageId)?.id === input.id;
   }
 
-  private discordOrder(input: InputRecord): string | null {
-    if (input.route.platform !== "discord" || input.pickerSelection || input.invocationId !== undefined
-      || this.store.getMeta(`user-source:${input.id}`) !== "true") return null;
-    const id = input.messageId ?? input.interactionId;
-    if (!isDiscordSnowflake(id)) return null;
-    if (input.messageId === null) return input.id === `discord:${input.route.accountId}:interaction:${id}` ? id : null;
-    return input.interactionId === undefined && this.originalMessage(input) ? id : null;
+  private sourceOrder(input: InputRecord): PrPhysicalEvent | null {
+    return this.store.getMeta(`user-source:${input.id}`) === "true" && this.originalMessage(input)
+      ? prPhysicalEvent(input) : null;
   }
 
   /** Keep the newest physical stop even if catch-up admits an older stop later. */
-  prStopOrder(previousBoundary: string | null, newStop: InputRecord): string | null {
-    const order = authorizeRoute(this.config, newStop.route) ? this.discordOrder(newStop) : null;
+  prStopOrder(previousBoundary: string | null, newStop: InputRecord): PrPhysicalEvent | null {
+    const order = authorizeRoute(this.config, newStop.route) ? this.sourceOrder(newStop) : null;
     if (order === null || previousBoundary === null) return order;
     const previous = this.stopOrder(previousBoundary);
-    if (previous === null) return null; // An incomparable stop always requires causal recovery.
-    return afterDiscordOrder(order, previous) ? order : previous;
+    if (previous === null || !samePrClock(order, previous)) return null;
+    return afterPrMessage(order.platform, order.timestamp, previous.timestamp) ? order : previous;
   }
 
-  private stopOrder(boundary: string): string | null {
+  private stopOrder(boundary: string): PrPhysicalEvent | null {
     let receipt: unknown;
     try { receipt = JSON.parse(boundary); }
     catch (error) {
       if (error instanceof SyntaxError) return null;
       throw error;
     }
-    if (!receipt || typeof receipt !== "object") return null;
-    if ("prDiscordOrder" in receipt) return isDiscordSnowflake(receipt.prDiscordOrder) ? receipt.prDiscordOrder : null;
-    if (!("inputId" in receipt) || typeof receipt.inputId !== "string") return null;
+    if (!receipt || typeof receipt !== "object" || !("inputId" in receipt) || typeof receipt.inputId !== "string") return null;
     const input = this.store.input(receipt.inputId);
-    return input && authorizeRoute(this.config, input.route) ? this.discordOrder(input) : null;
+    return readPrStopOrder(receipt, input && authorizeRoute(this.config, input.route) ? this.sourceOrder(input) : null);
+  }
+
+  private stopMessage(boundary: string | null, order: PrPhysicalEvent): string | null {
+    const stop = boundary === null ? null : this.stopOrder(boundary);
+    return stop && samePrClock(stop, order) ? stop.timestamp : null;
   }
 
   private originalPrSource(input: InputRecord): boolean {
@@ -222,14 +218,10 @@ export class CronJobs {
     // A voice confirmation can have projected draft text in `text`. It is
     // not a physical owner instruction to open a lane or publish to GitHub.
     return stored !== null && (stored.state === "pending" || stored.state === "done")
-      && matchesWrittenCommand(stored)
       && routeKey(stored.route) === routeKey(route) && stored.messageId === input.messageId
-      && stored.interactionId === input.interactionId && !stored.pickerSelection
-      && (stored.messageId === null ? stored.interactionId !== undefined
-        : !stored.id.startsWith(`discord:${route.accountId}:${stored.messageId}:edit:`))
-      && route.platform === "discord" && route.guildId !== null && route.topicId === undefined
-      && this.store.getMeta(`user-source:${input.id}`) === "true"
-      && authorizeRoute(this.config, route) && this.originalMessage(stored);
+      && stored.interactionId === input.interactionId && stored.invocationId === input.invocationId
+      && route.guildId !== null && route.topicId === undefined
+      && authorizeRoute(this.config, route) && this.sourceOrder(stored) !== null;
   }
 
   /** Metadata survives pause, removal and restarts; these receipts must never reach a model. */
@@ -248,9 +240,10 @@ export class CronJobs {
     return source ? { job, source } : null;
   }
 
-  private prControlSource(inputId: string): InputRecord | null {
+  private prControlSource(inputId: string, allowSlackStatusReply = false): InputRecord | null {
     const source = this.store.input(inputId);
-    return source?.target === "main" && source.route.threadId === null && source.attachments.length === 0
+    return source?.target === "main" && (source.route.threadId === null || allowSlackStatusReply && source.route.platform === "slack")
+      && source.attachments.length === 0
       && this.store.getMeta(`handoff-source:${inputId}`) === null
       && this.store.getMeta(`activity-source:${inputId}`) === null
       && this.originalPrSource(source) ? source : null;
@@ -260,11 +253,12 @@ export class CronJobs {
     const selection = job.prMode;
     if (!selection || typeof selection.sourceId !== "string"
       || this.store.getMeta(prModeKey(selection.sourceId)) !== prModeReceipt(job, selection.mode)) return null;
-    const action = this.prControlSource(selection.sourceId);
-    if (action?.state !== "done" || routeKey(action.route) !== routeKey(parent)) return null;
-    const argument = prModeArgument(action.text);
+    const action = this.prControlSource(selection.sourceId, true);
+    if (action?.state !== "done" || routeKey({ ...action.route, threadId: null }) !== routeKey(parent)) return null;
+    if (action.route.threadId !== null && this.prStatusReply(action)?.[0] !== job.id) return null;
+    const argument = prModeArgument(messengerCommandText(action));
     if (!argument) {
-      return selection.mode === "review" && originalPrAdd(action.text)?.repository === job.repository ? selection : null;
+      return selection.mode === "review" && originalPrAdd(messengerCommandText(action))?.repository === job.repository ? selection : null;
     }
     const command = parsePrModeControl(argument);
     return command && command.mode === selection.mode
@@ -279,13 +273,13 @@ export class CronJobs {
     // physical send order: old controllers settled controls in arrival order.
     const enrolled = job.epoch === job.sourceId ? this.prControlSource(job.sourceId) : null;
     const order = enrolled?.state === "done" && routeKey(enrolled.route) === routeKey(parent)
-      && originalPrAdd(enrolled.text)?.repository === job.repository ? this.discordOrder(enrolled) : null;
+      && originalPrAdd(messengerCommandText(enrolled))?.repository === job.repository ? this.sourceOrder(enrolled)?.timestamp ?? null : null;
     const mode = this.savedPrMode(job, parent);
-    const selection = mode && this.prControlSource(mode.sourceId);
+    const selection = mode && this.prControlSource(mode.sourceId, true);
     return {
       membership: job.removed ? null : order,
       control: job.removed || job.paused ? null : order,
-      mode: selection ? this.discordOrder(selection) : null,
+      mode: selection ? this.sourceOrder(selection)?.timestamp ?? null : null,
     };
   }
 
@@ -294,13 +288,21 @@ export class CronJobs {
       this.store.getMeta(prOrderKey(job.id))]);
   }
 
-  private repliesToPrStatus(input: InputRecord, job: CronPrJob, order: string): boolean {
-    const replied = input.reply?.messageId;
-    if (input.messageId === null || !isDiscordSnowflake(replied) || !afterDiscordOrder(order, replied)) return false;
-    const output = this.store.sentOutputForMessage(input.route, replied);
-    return output !== null && output.remoteId === replied && routeKey(output.route) === routeKey(input.route)
-      && output.id === `${output.sourceId}:head-control`
-      && this.store.getMeta(prStatusKey(output.sourceId)) === this.prStatusReceipt(job, this.store.getMeta("head:stop-boundary"));
+  private prStatusReply(input: InputRecord): readonly unknown[] | null {
+    const { platform } = input.route;
+    const replied = platform === "slack" ? input.route.threadId : input.reply?.messageId;
+    if (!replied || input.messageId === null) return null;
+    const parent = { ...input.route, threadId: null };
+    const output = this.store.sentOutputForMessage(parent, replied);
+    if (!output || output.remoteId !== replied || routeKey(output.route) !== routeKey(parent)
+      || output.id !== `${output.sourceId}:head-control` || !afterPrMessage(platform, input.messageId, prSentOrder(this.store, output))) return null;
+    const saved: unknown = JSON.parse(this.store.getMeta(prStatusKey(output.sourceId)) ?? "null");
+    return Array.isArray(saved) ? saved : null;
+  }
+
+  private repliesToPrStatus(input: InputRecord, job: CronPrJob): boolean {
+    const receipt = this.prStatusReply(input);
+    return receipt !== null && JSON.stringify(receipt) === this.prStatusReceipt(job, this.store.getMeta("head:stop-boundary"));
   }
 
   /** Read at admission and before each unattended effect; an older revision never regains authority. */
@@ -319,9 +321,21 @@ export class CronJobs {
     const active = this.activePrEnrollment(jobId);
     if (scope.threadId !== null || !parentMatches || !this.originalPrSource(input) || !active
       || routeKey(active.source.route) !== routeKey(scope)) {
-      throw new CronPrScopeError("No active PR intake job with that ID in the authorized Discord parent.");
+      throw new CronPrScopeError(input.route.platform === "slack" && input.messageId === null
+        ? slackPrOriginal : "No active PR intake job with that ID in the authorized parent channel.");
     }
     return active.job;
+  }
+
+  followsPrEpoch(input: InputRecord, job: CronPrJob): boolean {
+    // The settled add or effective resume opened this epoch. Later controls
+    // (including a resume of an already active job) can advance control order.
+    const source = this.prControlSource(job.epoch, true);
+    if (source?.state !== "done"
+      || routeKey({ ...source.route, threadId: null }) !== routeKey({ ...input.route, threadId: null })) return false;
+    const event = prPhysicalEvent(input);
+    const boundary = prPhysicalEvent(source);
+    return event !== null && boundary !== null && afterPrMessage(event.platform, event.timestamp, boundary.timestamp);
   }
 
   pendingPrRun(input: InputRecord): PrEnrollment | null {
@@ -332,7 +346,7 @@ export class CronJobs {
     return active && live?.state === "pending" && live.target === "main" && active.job.lastRunId === live.id
       && this.store.getMeta(prRunKey(live.id)) === prRunIdentity(active.job)
       && routeKey(live.route) === routeKey(active.source.route) && live.messageId === active.source.messageId
-      && live.interactionId === active.source.interactionId ? active : null;
+      && live.interactionId === active.source.interactionId && live.invocationId === active.source.invocationId ? active : null;
   }
 
   create(input: InputRecord, request: CronCreate, now: number) {
@@ -383,12 +397,13 @@ export class CronJobs {
   }
 
   private addPrJob(input: InputRecord, tail: string, now: number): CronUpdate {
-    const source = this.prControlSource(input.id);
+    const source = this.prControlSource(input.id, true);
     if (!source || routeKey(source.route) !== routeKey(input.route)) {
-      return reject("PR intake requires a new authenticated owner command in a Discord guild parent channel.");
+      return reject(input.route.platform === "slack" && input.messageId === null
+        ? slackPrOriginal : "PR intake requires a new authenticated owner command in the registered parent channel.");
     }
     const request = prAddRequest(tail);
-    const written = originalPrAdd(source.text);
+    const written = originalPrAdd(messengerCommandText(source));
     const schedule = request && parseCronSchedule(request.schedule, now);
     if (!request || !written || written.repository !== request.repository || written.schedule !== request.schedule
       || !schedule || schedule.kind === "once") {
@@ -404,20 +419,25 @@ export class CronJobs {
       return prior.fingerprint === fingerprint && enrollment?.id === prior.jobId ? { text: this.status(enrollment) }
         : reject("This owner request already registered a different cron job.");
     }
-    const order = this.discordOrder(source);
-    if (source.state !== "pending" || !order) return reject("PR intake requires an original Discord message or application command with a verifiable snowflake.");
+    const event = prPhysicalEvent(source);
+    if (source.state !== "pending" || !event) return reject("PR intake requires an original command with a verifiable send order.");
+    const { platform, timestamp: order } = event;
     const boundary = this.store.getMeta("head:stop-boundary");
-    const stop = boundary === null ? null : this.stopOrder(boundary);
-    if (stop !== null && !afterDiscordOrder(order, stop)) return reject(stalePrOrder);
+    const stop = this.stopMessage(boundary, event);
+    if (stop !== null && !afterPrMessage(platform, order, stop)) return reject(stalePrOrder);
+    const parent = { ...source.route, threadId: null };
     if (enrollment?.kind === "pr-intake") {
       const enrolledBy = this.source(enrollment);
-      if (!enrolledBy || routeKey(enrolledBy.route) !== routeKey(source.route)) {
-        return reject("This repository is already reserved by its original Discord parent.");
+      if (!enrolledBy || routeKey(enrolledBy.route) !== routeKey(parent)) {
+        return reject("This repository is already reserved by its original parent channel.");
       }
       if (!enrollment.removed) return reject(`This repository is already enrolled as ${enrollment.id}.`);
       const latest = this.prOrder(enrollment, enrolledBy.route).control;
-      if (latest !== null && !afterDiscordOrder(order, latest)) return reject(stalePrOrder);
-      if (latest === null && !this.repliesToPrStatus(source, enrollment, order)) return reject(unverifiedPrOrder);
+      if (latest !== null && !afterPrMessage(platform, order, latest)) return reject(stalePrOrder);
+      if ((latest === null || source.route.threadId !== null) && !this.repliesToPrStatus(source, enrollment))
+        return unverifiedPrOrder(platform);
+    } else if (source.route.threadId !== null) {
+      return reject("Enroll a new PR intake job in the allowed parent channel, not inside a thread.");
     }
     // A removed enrollment is a tombstone: its original route, job identity and
     // prior per-PR receipts must not be reassigned by a fresh /cron pr-add.
@@ -429,36 +449,41 @@ export class CronJobs {
     };
     const next = { ...state, registrations: { ...state.registrations, [sourceKey]: { jobId: job.id, fingerprint } } };
     const orderReceipt: PrOrder = { membership: order, control: order, mode: order };
+    const command = prCronCommand(platform);
     const held = boundary !== null && job.stopBoundary !== boundary
-      ? `\nTo reopen this job after the HEAD stop, send /cron show ${job.id} and reply to its confirmed status with /cron resume ${job.id}.`
+      ? `\nTo reopen this job after the HEAD stop, send ${command} show ${job.id} and reply to its confirmed status with ${command} resume ${job.id}.`
       : "";
     return { text: `${enrollment ? "Re-enrolled" : "Enrolled"} PR intake. ${this.status(job, "review")}${held}`,
       metadata: { ...jobMetadata(next, job), [prModeKey(input.id)]: prModeReceipt(job, "review"), [prOrderKey(job.id)]: JSON.stringify(orderReceipt) } };
   }
 
   private setPrMode(input: InputRecord, argument: string): CronUpdate {
-    const source = this.prControlSource(input.id);
+    const source = this.prControlSource(input.id, true);
     if (source?.state !== "pending" || routeKey(source.route) !== routeKey(input.route)) {
-      return reject("Changing PR intake mode requires a new authenticated owner command in its Discord guild parent channel.");
+      return reject(input.route.platform === "slack" && input.messageId === null
+        ? slackPrOriginal : "Changing PR intake mode requires a new authenticated owner command in its parent channel.");
     }
     const command = parsePrModeControl(argument);
-    const original = prModeArgument(source.text);
+    const original = prModeArgument(messengerCommandText(source));
     const written = original && parsePrModeControl(original);
     if (!command || !written || command.mode !== written.mode || command.target !== written.target) {
       return reject("Use a direct /cron pr-mode JOB_OR_OWNER/REPO review|fix|merge command.");
     }
-    const order = this.discordOrder(source);
-    if (!order) return reject("PR intake mode requires an original Discord message or application command with a verifiable snowflake.");
+    const event = prPhysicalEvent(source);
+    if (!event) return reject("PR intake mode requires an original command with a verifiable send order.");
+    const { platform, timestamp: order } = event;
     const state = this.state();
-    const parent = routeKey(source.route);
+    const parentRoute = { ...source.route, threadId: null };
+    const parent = routeKey(parentRoute);
+    if (source.route.threadId !== null && command.target === null) return unverifiedPrOrder(platform);
     // All membership changes survive on their row, including removed jobs.
     // Taking the maximum through strict comparisons prevents catch-up inputs
     // from resolving against a different set than was known at their send.
     if (command.target === null && state.jobs.some(job => {
       if (job.kind !== "pr-intake") return false;
       const enrollment = this.store.input(job.sourceId);
-      return !enrollment || routeKey(enrollment.route) === parent && !afterDiscordOrder(order, this.prOrder(job, source.route).membership);
-    })) return reject("This targetless PR intake command cannot be ordered after the Discord parent's enrollment changes. Send a new command naming its job ID or OWNER/REPO.");
+      return !enrollment || routeKey(enrollment.route) === parent && !afterPrMessage(platform, order, this.prOrder(job, parentRoute).membership);
+    })) return reject("This targetless PR intake command cannot be ordered after the parent channel's enrollment changes. Send a new command naming its job ID or OWNER/REPO.");
     const matches = state.jobs.filter(job => {
       if (job.kind !== "pr-intake" || job.removed
         || command.target !== null && command.target !== job.id && command.target !== job.repository) return false;
@@ -467,17 +492,17 @@ export class CronJobs {
     });
     const [job] = matches;
     if (job?.kind !== "pr-intake" || matches.length !== 1) {
-      return reject("No unique enrolled PR intake job matches this Discord parent. Specify its job ID or OWNER/REPO.");
+      return reject("No unique PR intake job in this parent channel. Specify its job ID or OWNER/REPO.");
     }
-    const latest = this.prOrder(job, source.route);
+    const latest = this.prOrder(job, parentRoute);
     const boundary = this.store.getMeta("head:stop-boundary");
-    const stop = boundary !== job.stopBoundary && boundary !== null ? this.stopOrder(boundary) : null;
-    if ([latest.control, latest.mode, stop].some(previous => previous !== null && !afterDiscordOrder(order, previous))) {
+    const stop = boundary !== job.stopBoundary ? this.stopMessage(boundary, event) : null;
+    if ([latest.control, latest.mode, stop].some(previous => previous !== null && !afterPrMessage(platform, order, previous))) {
       return reject(stalePrOrder);
     }
     const needsProof = latest.control === null || job.prMode !== undefined && latest.mode === null
       || boundary !== job.stopBoundary && stop === null;
-    if (needsProof && !this.repliesToPrStatus(source, job, order)) return reject(unverifiedPrOrder);
+    if ((needsProof || source.route.threadId !== null) && !this.repliesToPrStatus(source, job)) return unverifiedPrOrder(platform);
     const next = { ...job, prMode: { mode: command.mode, sourceId: source.id } };
     const orderReceipt: PrOrder = { membership: latest.membership ?? (needsProof ? order : null),
       control: latest.control ?? order, mode: order };
@@ -490,9 +515,14 @@ export class CronJobs {
     const [, action = "", tail = ""] = /^(\S+)(?:\s+([\s\S]*))?$/.exec(argument) ?? [];
     if (!action || action === "help" && !tail) return { text: usage };
     const state = this.state();
+    const slackRecovery = input.route.platform === "slack" && input.route.threadId !== null
+      && ["pause", "resume", "remove", "delete"].includes(action);
+    const parent = routeKey({ ...input.route, threadId: null });
     const scoped = state.jobs.flatMap(job => {
       const source = this.source(job);
-      return source && routeKey(source.route) === routeKey(input.route) ? [{ job, source }] : [];
+      return source && (routeKey(source.route) === routeKey(input.route)
+        || slackRecovery && job.kind === "pr-intake" && routeKey(source.route) === parent && this.repliesToPrStatus(input, job))
+        ? [{ job, source }] : [];
     });
     if (action === "list" && !tail) {
       const current = scoped.filter(({ job }) => job.kind !== "pr-intake" || !job.removed);
@@ -507,15 +537,17 @@ export class CronJobs {
         if (details && (number === null || !Number.isSafeInteger(number))) return reject(usage);
         const summary = `${this.status(job)}\n\n${describePrIntake(this.store, job, number)}`;
         const source = this.prControlSource(input.id);
-        if (number !== null || source?.state !== "pending" || !this.discordOrder(source)
+        const event = source && prPhysicalEvent(source);
+        if (number !== null || source?.state !== "pending" || !event
           || routeKey(source.route) !== routeKey(found.source.route)
           || originalCronArgument(source)?.split(/\s+/u).join(" ") !== `show ${job.id}`) return { text: summary };
         const boundary = this.store.getMeta("head:stop-boundary");
         const latest = this.prOrder(job, source.route);
-        const stopUnordered = boundary !== null && job.stopBoundary !== boundary && this.stopOrder(boundary) === null;
+        const stopUnordered = boundary !== null && job.stopBoundary !== boundary && this.stopMessage(boundary, event) === null;
         if (!stopUnordered && latest.control !== null && (!job.prMode || latest.mode !== null)) return { text: summary };
-        const next = job.removed ? "the explicit /cron pr-add command for this repository"
-          : `/cron resume ${job.id} to reopen it, or another explicit control naming this job`;
+        const command = prCronCommand(event.platform);
+        const next = job.removed ? `the explicit ${command} pr-add command for this repository`
+          : `${command} resume ${job.id} to reopen it, or another explicit control naming this job`;
         return { text: `To prove this is a new control, reply directly to this status with ${next}.\n\n${summary}`,
           metadata: { [prStatusKey(source.id)]: this.prStatusReceipt(job, boundary) } };
       }
@@ -549,24 +581,35 @@ export class CronJobs {
     if (!found) return reject("No cron job with that ID in this conversation.");
     const { job, source } = found;
     if (job.kind === "pr-intake" && (job.removed || !this.originalPrSource(input))) {
-      return reject("No enrolled PR intake job with that ID in this Discord parent.");
+      return reject(input.route.platform === "slack" && input.messageId === null
+        ? slackPrOriginal : "No enrolled PR intake job with that ID in this parent channel.");
+    }
+    if (job.kind === "pr-intake" && action === "run" && input.route.platform === "slack") {
+      const runSource = this.prControlSource(input.id);
+      if (runSource?.state !== "pending" || originalCronArgument(runSource)?.split(/\s+/u).join(" ") !== `run ${job.id}`)
+        return reject("Running PR intake requires the exact original command in its parent channel.");
+      const event = prPhysicalEvent(runSource);
+      const latest = this.prOrder(job, source.route);
+      if (!event || !afterPrMessage("slack", event.timestamp, latest.control)
+        || latest.mode !== null && !afterPrMessage("slack", event.timestamp, latest.mode)) return reject(stalePrOrder);
     }
     let orderMetadata: Readonly<Record<string, string>> = {};
     if (job.kind === "pr-intake" && action !== "run" && action !== "show") {
-      const prControl = this.prControlSource(input.id);
-      const order = prControl && this.discordOrder(prControl);
-      if (!order || prControl?.state !== "pending"
+      const prControl = this.prControlSource(input.id, slackRecovery);
+      const event = prControl && prPhysicalEvent(prControl);
+      if (prControl?.state !== "pending" || !event
         || originalCronArgument(prControl)?.split(/\s+/u).join(" ") !== `${action} ${job.id}`) {
-        return reject("PR intake changes require the exact original Discord command with a verifiable snowflake.");
+        return reject("PR intake changes require the exact original command with a verifiable send order.");
       }
+      const { platform, timestamp: order } = event;
       const latest = this.prOrder(job, source.route);
       const heldByStop = action === "resume" && job.stopBoundary !== boundary;
-      const stop = heldByStop && boundary !== null ? this.stopOrder(boundary) : null;
-      if ([latest.control, stop].some(previous => previous !== null && !afterDiscordOrder(order, previous))) {
+      const stop = heldByStop ? this.stopMessage(boundary, event) : null;
+      if ([latest.control, stop].some(previous => previous !== null && !afterPrMessage(platform, order, previous))) {
         return reject(stalePrOrder);
       }
-      if ((latest.control === null || heldByStop && stop === null) && !this.repliesToPrStatus(prControl, job, order)) {
-        return reject(unverifiedPrOrder);
+      if ((latest.control === null || heldByStop && stop === null) && !this.repliesToPrStatus(prControl, job)) {
+        return unverifiedPrOrder(platform);
       }
       const membership = action === "remove" || action === "delete" ? order : latest.membership ?? order;
       orderMetadata = { [prOrderKey(job.id)]: JSON.stringify({ ...latest, control: order, membership }) };

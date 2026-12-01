@@ -24,28 +24,30 @@ const RESTART_CONFLICT: AuthorityError = AuthorityError("Gateway restart identit
 const PURPOSE_SOURCE: AuthorityError =
     AuthorityError("Discord purpose requires an original received owner source");
 
+pub(super) fn original_owner_context_source(
+    db: &Connection,
+    source_id: &str,
+    denied: AuthorityError,
+) -> Result<Value> {
+    let data: Option<String> = db
+        .query_row(
+            "SELECT inputs.data FROM inputs
+             JOIN metadata ON metadata.key='user-source:'||inputs.id AND metadata.value='true'
+             WHERE inputs.id=? AND inputs.state<>'cancelled'",
+            [source_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let data = data.ok_or(denied)?;
+    Ok(serde_json::from_str(&data)?)
+}
+
 impl Store {
     pub fn validate_discord_purpose(&self, request: &Value) -> Result<()> {
         let source_id = string(request, "sourceId")?;
         let db = self.db()?;
         let tx = db.unchecked_transaction()?;
-        if get_meta(&tx, &format!("user-source:{source_id}"))?.as_deref() != Some("true") {
-            return Err(PURPOSE_SOURCE.into());
-        }
-        let row = tx
-            .query_row(
-                "SELECT data,state FROM inputs WHERE id=?",
-                [source_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        let Some((data, state)) = row else {
-            return Err(PURPOSE_SOURCE.into());
-        };
-        if state == "cancelled" {
-            return Err(PURPOSE_SOURCE.into());
-        }
-        let input: Value = serde_json::from_str(&data)?;
+        let input = original_owner_context_source(&tx, source_id, PURPOSE_SOURCE)?;
         if input["id"] != source_id {
             return Err(AuthorityError("Discord purpose source identity mismatch").into());
         }

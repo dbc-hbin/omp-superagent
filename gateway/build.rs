@@ -14,15 +14,20 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let catalog: Vec<BTreeMap<String, Value>> = serde_json::from_slice(&fs::read(CATALOG)?)?;
     let out = PathBuf::from(env::var("OUT_DIR")?);
-    for (file, discord) in [("messenger_commands.rs", false), ("discord_commands.rs", true)] {
+    for (file, platform) in [
+        ("messenger_commands.rs", "telegram"),
+        ("discord_commands.rs", "discord"),
+        ("slack_commands.rs", "slack"),
+    ] {
         let mut generated = String::from("&[\n");
         for command in &catalog {
-            if !discord && command.get("discordOnly") == Some(&Value::Bool(true)) {
+            if command.get("platforms").and_then(Value::as_array)
+                .is_some_and(|platforms| !platforms.iter().any(|entry| entry.as_str() == Some(platform))) {
                 continue;
             }
             let name = command.get("name").and_then(Value::as_str)
                 .ok_or("Messenger command is missing a name")?;
-            let overrides = command.get("discord").filter(|_| discord);
+            let overrides = command.get("discord").filter(|_| platform == "discord");
             let description = overrides.and_then(|v| v.get("description")).or(command.get("description"))
                 .and_then(Value::as_str).ok_or("Messenger command is missing a description")?;
             let text = command.get("text").and_then(Value::as_str)

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
-use anyhow::{Context, Result, bail};
-use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -14,7 +14,9 @@ use super::{PHYSICAL_ROUTE_FIELDS, Store, json_equal, now, string};
 
 mod history;
 pub(super) mod recovery;
+mod slack;
 pub(crate) use history::history_gap;
+use slack::{SlackSource, recorded_slack_head_input, restore_slack_clock};
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -74,21 +76,43 @@ pub(in crate::store) fn record_history_sequence(tx: &Transaction<'_>) -> Result<
     Ok(())
 }
 
+enum Admission<'a> {
+    Ordinary,
+    Group(u64),
+    Slack { source: SlackSource<'a>, legacy: Option<&'a Value>, admit_fresh: bool },
+}
+
 impl Store {
     pub fn admit(&self, event: &Value) -> Result<bool> {
-        self.admit_event(event, None)
+        self.admit_event(event, Admission::Ordinary)
+    }
+
+    pub(crate) fn admit_slack_message(
+        &self,
+        event: &Value,
+        legacy: Option<&Value>,
+        admit_fresh: bool,
+    ) -> Result<bool> {
+        ensure!(event["kind"] == "message", "Invalid Slack Gateway event");
+        let source = SlackSource::from_input(&event["input"])?;
+        self.admit_event(event, Admission::Slack { source, legacy, admit_fresh })
     }
 
     pub(crate) fn admit_group(&self, request: &GroupRequest, daily_limit: u64) -> Result<bool> {
-        self.admit_event(&serde_json::json!({"kind": "group", "request": request}), Some(daily_limit))
+        self.admit_event(
+            &serde_json::json!({"kind": "group", "request": request}),
+            Admission::Group(daily_limit),
+        )
     }
 
-    fn admit_event(&self, event: &Value, group_limit: Option<u64>) -> Result<bool> {
+    fn admit_event(&self, event: &Value, admission: Admission<'_>) -> Result<bool> {
         let kind = string(event, "kind")?;
         let key = match kind {
             "message" => format!("message:{}", string(&event["input"], "id")?),
             "answer" => format!("answer:{}", string(event, "approvalId")?),
-            "group" if group_limit.is_some() => format!("group:{}", string(&event["request"], "id")?),
+            "group" if matches!(admission, Admission::Group(_)) => {
+                format!("group:{}", string(&event["request"], "id")?)
+            }
             "restart" => format!(
                 "restart:{}:{}",
                 string(event, "requestId")?,
@@ -111,25 +135,27 @@ impl Store {
                 return Ok(false);
             }
         }
-        let existing = tx
-            .query_row(
-                "SELECT data FROM gateway_events WHERE identity=?",
-                [&key],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        if let Some(existing) = existing {
-            if !json_equal(
-                &identity(serde_json::from_str(&existing)?)?,
-                &identity(event.clone())?,
-                false,
-            ) {
+        if let Some(existing) = recorded_event(&tx, &key)? {
+            if let Admission::Slack { source, legacy, .. } = admission {
+                source.verify_replay(&existing["input"], &event["input"], legacy)?;
+            } else if !json_equal(&identity(existing)?, &identity(event.clone())?, false) {
                 bail!("Gateway ingress identity conflict");
             }
             return Ok(false);
         }
+        if let Admission::Slack { source, legacy, admit_fresh } = admission {
+            let observed = &event["input"];
+            // History can deliver straight to HEAD without a Gateway row.
+            if let Some(head) = recorded_slack_head_input(&tx, source.id)? {
+                source.verify_replay(&head, observed, legacy)?;
+                return Ok(false);
+            }
+            if !admit_fresh {
+                return Ok(false);
+            }
+        }
         let received_at = now()?;
-        if let Some(limit) = group_limit {
+        if let Admission::Group(limit) = admission {
             const DAY_MS: i64 = 24 * 60 * 60 * 1000;
             let today = received_at.div_euclid(DAY_MS) * DAY_MS;
             let route = &event["request"]["route"];
@@ -161,6 +187,24 @@ impl Store {
             self.ingress.notify_one();
         }
         Ok(true)
+    }
+
+    /// History is delivered to HEAD directly. Prefer its existing receipt
+    /// when present, and preserve its previously admitted projection.
+    pub(crate) fn slack_admitted_input(&self, input: &Value, legacy: Option<&Value>) -> Result<Option<Value>> {
+        let source = SlackSource::from_input(input)?;
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let saved = if let Some(head) = recorded_slack_head_input(&tx, source.id)? {
+            Some(head)
+        } else {
+            recorded_event(&tx, &format!("message:{}", source.id))?
+                .map(|mut event| event["input"].take())
+        };
+        if let Some(saved) = &saved {
+            source.verify_replay(saved, input, legacy)?;
+        }
+        Ok(saved)
     }
 
     /// A Telegram poll can be interrupted after admission but before the
@@ -236,28 +280,10 @@ impl Store {
             }
             event["input"].take()
         } else {
-            let has_head: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='inputs' AND type='table')",
-                [],
-                |row| row.get(0),
-            )?;
-            if !has_head {
+            let Some(input) = recorded_owner_input(&db, id)? else {
                 return Ok(DiscordSourceReceipt::Absent);
-            }
-            let data = db.query_row(
-                "SELECT inputs.data FROM inputs
-                 JOIN metadata ON metadata.key='user-source:'||inputs.id AND metadata.value='true'
-                 WHERE inputs.id=?",
-                [id],
-                |row| row.get::<_, String>(0),
-            ).optional()?;
-            let Some(data) = data else { return Ok(DiscordSourceReceipt::Absent) };
-            let mut value: Value = serde_json::from_str(&data)?;
-            value.as_object_mut().context("Invalid recorded Discord head input")?.remove("workflow");
-            // The head owns logical topic assignment. Never accept a different
-            // platform, account, authority, parent or physical thread.
-            value["route"].as_object_mut().context("Invalid recorded Discord head route")?.remove("topicId");
-            value
+            };
+            input
         };
         let legacy_confirmation = confirmation
             && saved.get("discordOriginalText").is_none()
@@ -312,30 +338,31 @@ impl Store {
     }
 
     pub fn next(&self, sequence: Option<i64>) -> Result<Option<QueuedEvent>> {
-        let row = {
-            let db = self.db()?;
-            if let Some(sequence) = sequence {
-                db.query_row(
-                    "SELECT sequence,data,attempted_at FROM gateway_events
-                     WHERE sequence=? AND delivered_at IS NULL",
-                    [sequence],
-                    EventRow::read,
-                )
-                .optional()?
-            } else {
-                let held: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ? AND
-                        json_extract(value,'$.stage') IN ('stopping','sleeping','starting','launching'))",
-                    [super::HEAD_ROTATION],
-                    |row| row.get(0),
-                )?;
-                if held {
-                    return Ok(None);
-                }
-                recovery::next(&db)?
+        let db = self.db()?;
+        let row = if let Some(sequence) = sequence {
+            db.query_row(
+                "SELECT sequence,data,attempted_at FROM gateway_events
+                 WHERE sequence=? AND delivered_at IS NULL",
+                [sequence],
+                EventRow::read,
+            )
+            .optional()?
+        } else {
+            let held: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ? AND
+                    json_extract(value,'$.stage') IN ('stopping','sleeping','starting','launching'))",
+                [super::HEAD_ROTATION],
+                |row| row.get(0),
+            )?;
+            if held {
+                return Ok(None);
             }
+            recovery::next(&db)?
         };
-        row.map(EventRow::decode).transpose()
+        let Some(row) = row else { return Ok(None) };
+        let mut frame = row.decode()?;
+        restore_slack_clock(&db, &mut frame.event)?;
+        Ok(Some(frame))
     }
 
     pub(crate) fn reconciliation_event(&self, barrier: &str) -> Result<QueuedEvent> {
@@ -481,6 +508,42 @@ pub(crate) fn discord_attachment_identity_url(raw: &str) -> Cow<'_, str> {
     Cow::Owned(url.into())
 }
 
+fn recorded_event(db: &Connection, key: &str) -> Result<Option<Value>> {
+    let data = db.query_row(
+        "SELECT data FROM gateway_events WHERE identity=?",
+        [key],
+        |row| row.get::<_, String>(0),
+    ).optional()?;
+    Ok(data.map(|data| serde_json::from_str(&data)).transpose()?)
+}
+
+fn recorded_owner_input(db: &Connection, id: &str) -> Result<Option<Value>> {
+    let has_head: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='inputs' AND type='table')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_head {
+        return Ok(None);
+    }
+    let data = db.query_row(
+        "SELECT inputs.data FROM inputs
+         JOIN metadata ON metadata.key='user-source:'||inputs.id AND metadata.value='true'
+         WHERE inputs.id=?",
+        [id],
+        |row| row.get::<_, String>(0),
+    ).optional()?;
+    data.as_deref().map(physical_head_input).transpose()
+}
+
+fn physical_head_input(data: &str) -> Result<Value> {
+    let mut input: Value = serde_json::from_str(data)?;
+    input.as_object_mut().context("Invalid recorded head input")?.remove("workflow");
+    // HEAD adds a logical topic. All physical route fields must still match.
+    input["route"].as_object_mut().context("Invalid recorded head route")?.remove("topicId");
+    Ok(input)
+}
+
 fn identity(mut event: Value) -> Result<Value> {
     if event["kind"] == "group" {
         let request = event.get_mut("request")
@@ -505,7 +568,7 @@ fn identity(mut event: Value) -> Result<Value> {
         .context("Invalid Gateway input")?;
     // An adapter upgrade can add the routing view when redelivering an old
     // event. Its originally admitted data stays immutable.
-    for key in ["receivedAt", "reply", "unresolvedReply", "discordContext", "routingText"] {
+    for key in ["receivedAt", "reply", "unresolvedReply", "discordContext", "routingText", "slackVerifiedRoutingBody"] {
         input.remove(key);
     }
     let discord = input

@@ -17,5 +17,5 @@
   { "name": "compact", "description": "Compact Superagent HEAD context when idle.", "text": "Optional compaction instructions, including multiple lines." },
   { "name": "stop", "description": "Stop Superagent work in this conversation, the shared HEAD, or a named lane.", "text": "Omit for this conversation, or specify head or an exact lane ID." },
   { "name": "new", "description": "Start a Superagent work topic; use a sibling for a new request in an existing thread.", "text": "An optional first request for the new topic." },
-  { "name": "usage-reset", "description": "Choose an OMP account and review a saved usage reset in Superagent.", "discordOnly": true }
+  { "name": "usage-reset", "description": "Choose an OMP account and review a saved usage reset in Superagent.", "platforms": ["discord", "slack"] }
 ]

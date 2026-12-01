@@ -20,6 +20,7 @@ import type { PrWatchCommand } from "./pr/pr-watch";
 import type { LaneWatchCommand } from "./lane/lane-watch";
 import { registerDecisionAsk } from "./lane/decision-tool";
 import { registerResultAttach, RESULT_ATTACH_TOOL } from "./messaging/result-attachment";
+import { registerSlackContext } from "./messaging/slack-context";
 import { HEAD_ROTATION_GUARD, HEAD_ROTATION_PROBE, HEAD_SLEEP_PROBE_READY, type HeadSleepProbeReadyEvent,
   type RotationGuardEvent, type RotationProbeEvent } from "./runtime/head-rotation";
 import { readHeadQuota } from "./runtime/head-quota";
@@ -70,6 +71,7 @@ const managerTools: Record<string, true> = {
   thread_inspect: true, lane_thread_update: true,
   messenger_presence: true,
   discord_context: true, discord_purpose_list: true, discord_purpose_set: true, discord_purpose_clear: true,
+  slack_context: true, slack_purpose_list: true, slack_purpose_set: true, slack_purpose_clear: true,
   pr_watch: true, pr_watch_list: true,
   decision_list: true, decision_inspect: true, decision_withdraw: true,
   [RESULT_ATTACH_TOOL]: true,
@@ -195,6 +197,7 @@ export default function superagentExtension(pi: ExtensionAPI): void {
     if (ctx.agent.kind === "main" && runtime?.laneRecoveryActive() && Object.hasOwn(managerTools, event.toolName)) {
       switch (event.toolName) {
         case "lane_models": case "lane_inspect": case "thread_inspect": case "discord_context": case "discord_purpose_list":
+        case "slack_context": case "slack_purpose_list":
         case "decision_list": case "decision_inspect": case "pr_watch_list":
         // The runtime validates their exact report source, target and current authority.
         case "lane_message": case "lane_set_model":
@@ -381,7 +384,13 @@ export default function superagentExtension(pi: ExtensionAPI): void {
       appliedTags: Type.Optional(threadTagsSchema),
       destination: Type.Optional(laneRouteSchema),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) { return result(await requireRuntime(ctx).startLane(params)); },
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const controller = requireRuntime(ctx);
+      const lane = await controller.startLane(params);
+      const kickoff = controller.store.output(`${params.sourceId}:kickoff`);
+      return result(kickoff && kickoff.state !== "sent"
+        ? { ...lane, kickoff: { outputId: kickoff.id, state: kickoff.state } } : lane);
+    },
   });
   pi.registerTool({
     name: "pr_watch_list", label: "Inspect tracked pull requests", approval: "read",
@@ -416,8 +425,8 @@ export default function superagentExtension(pi: ExtensionAPI): void {
     },
   });
   pi.registerTool({
-    name: "thread_inspect", label: "Inspect Discord forum or thread", approval: "read",
-    description: "Read the original user source's Discord guild channel/thread, an explicitly selected managed lane's thread, or an eligible alternate guild parent (destination with threadId:null and no topicId, instead of laneId). Returns available tag IDs, required-tag policy, applied tags, title and archive state. Use before selecting appliedTags for lane_start. This never creates a topic, changes lane state, or reads message history.",
+    name: "thread_inspect", label: "Inspect messenger thread", approval: "read",
+    description: "Read the original authorized Discord guild channel/thread or Slack thread, or an explicitly selected managed lane's thread. For Discord an eligible alternate guild parent may be selected instead via destination (threadId:null, no topicId). Discord returns tag policy, title and archive state; Slack verifies the exact root and whether the bot's managed starter label is editable. Slack has no native thread archive status or forum tags. This never creates a topic, changes lane state, or reads a conversation transcript.",
     parameters: Type.Object({
       sourceId: Type.String({ minLength: 1 }), laneId: Type.Optional(Type.String({ minLength: 1 })),
       destination: Type.Optional(laneRouteSchema),
@@ -427,8 +436,8 @@ export default function superagentExtension(pi: ExtensionAPI): void {
     },
   });
   pi.registerTool({
-    name: "lane_thread_update", label: "Manage a lane's Discord thread", approval: "exec",
-    description: "Explicitly rename, retag, archive or reopen a managed lane's Discord thread under an original user sourceId. Requires Discord ManageThreads. appliedTags replaces the full set using observed exact IDs; omit to preserve or [] to clear if allowed. Omitted fields stay unchanged. Archiving never closes/pauses a lane; reopening never resumes it. Source-bound receipts suppress repeated mutations; uncertain edits require inspection and a new explicit user request, never blind retry. A returned replay receipt is historical, not a fresh inspection.",
+    name: "lane_thread_update", label: "Manage a lane's messenger thread", approval: "exec",
+    description: "Explicitly change a managed lane's thread under an original user sourceId. On Slack, only title is supported and only when the bot created the managed starter message; do not edit the user's root, or simulate tags, archive or reopen. On Discord, ManageThreads permits title, tag and archive changes; appliedTags replaces the full set using observed IDs. Omitted fields stay unchanged. Archiving never pauses a lane; reopening never resumes it. A repeated source returns its historical receipt without reapplying edits. After an uncertain response, inspect and use a new explicit user request rather than retrying.",
     parameters: Type.Object({
       id: Type.String({ minLength: 1 }), sourceId: Type.String({ minLength: 1 }),
       changes: Type.Union([
@@ -479,6 +488,7 @@ export default function superagentExtension(pi: ExtensionAPI): void {
       return result(await requireRuntime(ctx).discordPurpose({ ...params, action: "clear" }));
     },
   });
+  registerSlackContext(pi, requireRuntime);
   pi.registerTool({
     name: "lane_set_model", label: "Change an idle lane model", approval: "exec",
     description: "Explicitly change one idle lane's model or full native preset snapshot without changing global OMP settings, the head, or other lanes. Requires a received authorized sourceId, exactly one model/preset and modelReason. Refuses active work, approvals/services/goals or unresolved submissions. Uses durable intent and native readback; do not blindly repeat an uncertain change.",

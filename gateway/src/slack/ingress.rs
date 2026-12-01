@@ -12,7 +12,9 @@ use super::wire::{
 
 #[path = "commands.rs"]
 mod commands;
-use self::commands::control_text;
+#[path = "ingress_addressing.rs"]
+mod addressing;
+use self::commands::{control_text, legacy_usage_reset, written_choice, written_control};
 
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
@@ -24,7 +26,7 @@ struct Message {
     edited: Option<Edit>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 struct Edit {
     user: String,
     ts: Ts,
@@ -38,6 +40,16 @@ struct File {
     size: u64,
     mimetype: Option<String>,
     is_external: Option<bool>,
+}
+
+pub(super) struct SlackMessage {
+    pub(super) input: Value,
+    pub(super) legacy: Option<Value>,
+    pub(super) admit_fresh: bool,
+}
+
+fn has_content(value: &Value) -> bool {
+    !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
 }
 
 impl Inner {
@@ -115,29 +127,57 @@ impl Inner {
             }
             return ack.send(None).await;
         }
-        let source = match event.get("subtype") {
-            None => event,
-            Some(kind) if kind == "file_share" => event,
-            Some(kind) if kind == "message_changed" && event["message"]["edited"].is_object() => {
-                &event["message"]
-            }
-            Some(_) => return ack.send(None).await,
+        let source = if event["subtype"] == "message_changed"
+            && event["message"]["edited"].is_object()
+        {
+            &event["message"]
+        } else {
+            event
         };
-        if !same_optional(source, "channel", channel) || !self.owner_message(source) {
+        let broadcast = source["subtype"] == "thread_broadcast";
+        if !same_optional(source, "channel", channel)
+            || !(self.owner_message(source) || broadcast && self.owner_author(source))
+        {
             return ack.send(None).await;
         }
         let Ok(message) = Message::deserialize(source) else {
             return ack.send(None).await;
         };
-        let thread = message
-            .thread_ts
-            .as_ref()
-            .filter(|root| *root != &message.ts)
-            .cloned();
-        if let Some(route) = self.incoming_route(identity, channel, thread).await?
-            && let Some(input) = self.normalize_parsed(source, route, message)?
-        {
-            self.admit(json!({ "kind": "message", "input": input }))
+        let thread = message.thread().cloned();
+        if broadcast && (thread.is_none() || !message.valid(source, &self.owner)) {
+            return ack.send(None).await;
+        }
+        let Some(route) = self.incoming_route(identity, channel, thread).await? else {
+            return ack.send(None).await;
+        };
+        let normalized = if broadcast {
+            // A channel mirror is not the reply and need not carry its files.
+            // Never let the pointer take the real reply's admission identity.
+            let reply = match self.history_message(&route, &message.ts).await {
+                Ok(reply) => reply,
+                Err(error) if error.certainty == "rejected" && error.retry_after_ms.is_none() => {
+                    return ack.send(None).await;
+                }
+                Err(error) => return Err(error),
+            };
+            // Don't let a stale original pointer admit a newer edit, and
+            // never take control text or file metadata from the mirror.
+            match Message::deserialize(&reply) {
+                Ok(exact) if self.owner_message(&reply)
+                    && same_optional(&reply, "channel", channel)
+                    && exact.edited == message.edited
+                    && message.text.as_ref().is_none_or(|text| exact.text.as_ref() == Some(text)) =>
+                {
+                    self.normalize_parsed(&reply, &route, exact, identity)
+                }
+                _ => None,
+            }
+        } else {
+            self.normalize_parsed(source, &route, message, identity)
+        };
+        if let Some(SlackMessage { input, legacy, admit_fresh }) = normalized {
+            let event = json!({"kind":"message","input":input});
+            self.ledger(move |context| context.admit_slack_message(event, legacy.as_ref(), admit_fresh))
                 .await?;
         }
         ack.send(None).await
@@ -151,9 +191,7 @@ impl Inner {
             || event["is_bot"] == true
             || event["is_app_user"] == true
             || ["subtype", "edited", "bot_id", "bot_profile", "app_id", "files", "attachments"]
-                .iter().any(|key| event.get(*key).is_some_and(|value| {
-                    !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
-                }))
+                .iter().any(|key| has_content(&event[*key]))
             || !["team", "user_team", "source_team"].iter().all(|key| same_optional(event, key, &self.team))
             || !self.ctx.group_room(Some(&self.team), channel).is_some_and(|room| room.permits(user))
         {
@@ -177,132 +215,173 @@ impl Inner {
         Ok(())
     }
 
-    pub(super) fn owner_message(&self, source: &Value) -> bool {
+    fn owner_author(&self, source: &Value) -> bool {
         source["type"] == "message"
             && source["user"] == self.owner
             && ["bot_id", "app_id"].iter().all(|key| {
                 matches!(source.get(key), None | Some(Value::Null))
                     || source[*key].as_str().is_some_and(str::is_empty)
             })
-            && source
-                .get("subtype")
-                .is_none_or(|kind| kind == "file_share")
             && ["team", "user_team", "source_team"]
                 .iter()
                 .all(|key| same_optional(source, key, &self.team))
     }
 
+    pub(super) fn owner_message(&self, source: &Value) -> bool {
+        self.owner_author(source) && source.get("subtype").is_none_or(|kind| kind == "file_share")
+    }
+
     pub(super) fn normalize(
         &self,
         source: &Value,
-        route: Route,
-    ) -> Result<Option<Inbound>, EffectError> {
+        route: &Route,
+        identity: &Identity,
+    ) -> Option<SlackMessage> {
         if self.ctx.group_room(route.guild_id.as_deref(), &route.channel_id).is_some()
             || !self.owner_message(source)
+            || !same_optional(source, "channel", &route.channel_id)
         {
-            return Ok(None);
+            return None;
         }
         let Ok(message) = Message::deserialize(source) else {
-            return Ok(None);
+            return None;
         };
-        self.normalize_parsed(source, route, message)
+        self.normalize_parsed(source, route, message, identity)
     }
 
     fn normalize_parsed(
         &self,
         source: &Value,
-        route: Route,
+        route: &Route,
         message: Message,
-    ) -> Result<Option<Inbound>, EffectError> {
-        if message
-            .edited
-            .as_ref()
-            .is_some_and(|edit| edit.user != self.owner)
-            || ["thread_ts", "text"]
-                .iter()
-                .any(|field| source.get(field).is_some_and(Value::is_null))
-        {
-            return Ok(None);
-        }
-        let route = Route {
-            thread_id: message.thread_ts.filter(|root| root != &message.ts),
-            ..route
-        };
-        let mut attachments = Vec::new();
-        for value in source["files"].as_array().into_iter().flatten() {
-            let unsupported = || {
-                EffectError::rejected(
-                    "Slack message contains an unsupported or nonowner attachment; use the local OMP interface",
-                )
-            };
-            let file = File::deserialize(value).map_err(|_| unsupported())?;
-            if !file_id(&file.id)
-                || file.user != self.owner
-                || file.is_external == Some(true)
-                || file.size > MAX_SAFE_INTEGER
-            {
-                return Err(unsupported());
-            }
-            attachments.push(Attachment {
-                url: format!("slack-file:{}", file.id),
-                id: file.id,
-                name: file.name,
-                size: file.size,
-                content_type: file.mimetype,
-            });
+        identity: &Identity,
+    ) -> Option<SlackMessage> {
+        if !message.valid(source, &self.owner) || message.thread() != route.thread_id.as_ref() {
+            return None;
         }
         let text = message.text.unwrap_or_default();
+        let files = &source["files"];
+        let has_file = has_content(files) || source["subtype"] == "file_share";
+        let mut canonical_files = Vec::new();
+        let mut legacy_valid = true;
+        for value in files.as_array().into_iter().flatten() {
+            let Some(attachment) = File::deserialize(value)
+                .ok()
+                .and_then(|file| file.owned(&self.owner))
+            else {
+                legacy_valid = false;
+                continue;
+            };
+            let hosted = (value["mode"].is_null() || value["mode"] == "hosted")
+                && value["file_access"] != "check_file_info";
+            canonical_files.push((attachment, hosted));
+        }
+        let original = message.edited.is_none();
         let (revision, age) = if let Some(edit) = message.edited {
-            let mut file_identity = attachments
-                .iter()
-                .map(|file| {
-                    let sort = format!(
-                        "{},{},{},{}",
-                        file.id,
-                        file.name,
-                        file.size,
-                        file.content_type.as_deref().unwrap_or("")
-                    );
-                    (
-                        sort.encode_utf16().collect::<Vec<_>>(),
-                        json!([file.id, file.name, file.size, file.content_type]),
-                    )
-                })
-                .collect::<Vec<_>>();
-            // JS's default Array.sort compares each array's comma-joined UTF-16 string.
-            file_identity.sort_by(|(left, _), (right, _)| left.cmp(right));
-            let stable = file_identity
-                .into_iter()
-                .map(|(_, identity)| identity)
-                .collect::<Vec<_>>();
             (
                 format!(
                     "edit:{}:{}",
                     edit.ts.as_str(),
-                    short_hash(&json!([text, stable]))
+                    short_hash(&json!([text, canonical_edit_files(&canonical_files)]))
                 ),
                 edit.ts.millis(),
             )
         } else {
             ("original".to_owned(), message.ts.millis())
         };
-        Ok(Some(Inbound {
+        let old_text = legacy_usage_reset(&text).then(|| text.clone());
+        let old_attachments = (legacy_valid && canonical_files.iter().any(|(_, hosted)| !hosted))
+            .then(|| json!(canonical_files.iter().map(|(file, _)| file).collect::<Vec<_>>()));
+        let attachments: Vec<_> = canonical_files.into_iter()
+            .filter_map(|(file, hosted)| hosted.then_some(file))
+            .collect();
+        // Dropping untrusted files must not turn attached text into a
+        // standalone owner instruction or grant it a routing projection.
+        let unresolved_reply = has_file || has_content(&source["attachments"]);
+        let routing = if route.guild_id.is_some() && !unresolved_reply {
+            addressing::routing_text(source, &text, &identity.bot_user)
+        } else {
+            None
+        };
+        let choice = written_choice(&text);
+        let addressing_allowed = !self.require_addressing || route.guild_id.is_none()
+            || written_control(&text) || addressing::mentions_bot(source, &text, &identity.bot_user);
+        let verified_body = original && !unresolved_reply && (addressing_allowed || choice)
+            && match &routing {
+                Some(routing) => routing.verified_body,
+                None => (route.thread_id.is_some() || addressing::workspace_placement(text.trim_start()).is_some())
+                    && addressing::verifies_unaddressed_body(source, &text, choice),
+            };
+        let admit_fresh = !(text.is_empty() && attachments.is_empty() && has_file)
+            && (addressing_allowed || choice && route.thread_id.is_some() && verified_body);
+        let routing_text = routing.map(|routing| routing.text.into_owned());
+        let input = json!(Inbound {
             id: format!(
                 "slack:{}:{}:{}:{revision}",
                 route.account_id,
                 route.channel_id,
                 message.ts.as_str()
             ),
-            route,
+            route: route.clone(),
             message_id: Some(message.ts),
             invocation_id: None,
             text: control_text(text),
+            routing_text,
+            slack_verified_routing_body: verified_body.then_some(true),
             received_at: json!(age),
             attachments,
-            unresolved_reply: source["attachments"]
-                .as_array()
-                .is_some_and(|attachments| !attachments.is_empty())
-                .then_some(true),
-        }))
+            unresolved_reply: unresolved_reply.then_some(true),
+        });
+        let legacy = (legacy_valid && (old_text.is_some() || old_attachments.is_some())).then(|| {
+            let mut legacy = input.clone();
+            if let Some(text) = old_text {
+                legacy["text"] = Value::String(text);
+            }
+            if let Some(attachments) = old_attachments {
+                legacy["attachments"] = attachments;
+            }
+            legacy
+        });
+        Some(SlackMessage { input, legacy, admit_fresh })
     }
+}
+
+impl Message {
+    fn thread(&self) -> Option<&Ts> {
+        self.thread_ts.as_ref().filter(|root| *root != &self.ts)
+    }
+
+    fn valid(&self, source: &Value, owner: &str) -> bool {
+        self.edited.as_ref().is_none_or(|edit| edit.user == owner)
+            && ["thread_ts", "text"].iter()
+                .all(|field| source.get(field).is_none_or(|field| !field.is_null()))
+    }
+}
+
+impl File {
+    fn owned(self, owner: &str) -> Option<Attachment> {
+        if !file_id(&self.id) || self.user != owner || self.is_external == Some(true)
+            || self.size > MAX_SAFE_INTEGER
+        {
+            return None;
+        }
+        Some(Attachment {
+            url: format!("slack-file:{}", self.id),
+            id: self.id,
+            name: self.name,
+            size: self.size,
+            content_type: self.mimetype,
+        })
+    }
+}
+
+fn canonical_edit_files(files: &[(Attachment, bool)]) -> Vec<Value> {
+    let mut identity: Vec<_> = files.iter().map(|(file, _)| {
+        let key = format!("{},{},{},{}", file.id, file.name, file.size,
+            file.content_type.as_deref().unwrap_or(""));
+        (key, json!([file.id, file.name, file.size, file.content_type]))
+    }).collect();
+    // JS's default Array.sort compares each array's comma-joined UTF-16 string.
+    identity.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
+    identity.into_iter().map(|(_, file)| file).collect()
 }

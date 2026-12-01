@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "../src/config/config";
-import { MESSENGER_COMMANDS } from "../src/messaging/messenger-commands";
+import { SLACK_COMMANDS } from "../src/messaging/messenger-commands";
 import { registerSlackCommands } from "../src/messaging/slack-command-registration";
 import { loopbackOperator } from "./fixtures/operator";
 import { testResources } from "./fixtures/test-resources";
@@ -20,7 +20,7 @@ const manifestToken = "private-slack-configuration-credential";
 const privateUrl = "https://hooks.slack.com/commands/private/response?secret=never-print";
 const { directory: tempDirectory, setEnvironment: setEnv, restore } = testResources("superagent-slack-commands-");
 type Row = Record<string, unknown>;
-const expectedCommands = MESSENGER_COMMANDS.map(command => ({
+const expectedCommands = SLACK_COMMANDS.map(command => ({
   command: `/superagent-${command.name}`,
   description: command.description,
   ...(command.text === undefined ? {} : { usage_hint: command.text }),

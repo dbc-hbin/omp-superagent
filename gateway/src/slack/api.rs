@@ -40,6 +40,32 @@ impl ApiError {
     pub(super) fn is_code(&self, code: &str) -> bool {
         matches!(self, Self::Platform(actual) if actual == code)
     }
+
+    pub(super) fn is_definitive_history_denial(&self) -> bool {
+        match self {
+            Self::Status(status) => {
+                matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            }
+            Self::Platform(code) => matches!(
+                code.as_str(),
+                "access_denied"
+                    | "account_inactive"
+                    | "channel_not_found"
+                    | "invalid_auth"
+                    | "message_not_found"
+                    | "missing_scope"
+                    | "no_permission"
+                    | "not_allowed_token_type"
+                    | "not_authed"
+                    | "not_in_channel"
+                    | "team_access_not_granted"
+                    | "thread_not_found"
+                    | "token_expired"
+                    | "token_revoked"
+            ),
+            Self::RateLimited(_) | Self::InvalidReply | Self::Transport | Self::Truncated => false,
+        }
+    }
 }
 
 impl From<ApiError> for EffectError {
@@ -299,6 +325,13 @@ pub(super) struct Channel {
     is_member: Option<bool>,
     user: Option<String>,
     context_team_id: Option<String>,
+    // Optional presentation data must not affect authorization or intake.
+    #[serde(default)]
+    pub(super) name: Value,
+    #[serde(default)]
+    pub(super) topic: Value,
+    #[serde(default)]
+    pub(super) purpose: Value,
 }
 
 impl Inner {
@@ -370,7 +403,7 @@ impl Inner {
         Ok(())
     }
 
-    pub(super) async fn destination(&self, route: &Route) -> Result<(), EffectError> {
+    pub(super) async fn destination(&self, route: &Route) -> Result<Channel, EffectError> {
         self.assert_route(route).await?;
         let key = route.physical();
         let flight = {
@@ -416,6 +449,6 @@ impl Inner {
                 "Slack bot must be a member of the configured channel",
             ));
         }
-        Ok(())
+        Ok(channel)
     }
 }

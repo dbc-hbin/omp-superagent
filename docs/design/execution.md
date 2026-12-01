@@ -211,7 +211,7 @@ references](../../skills/head/SKILL.md) for operating policy.
 
 | Tools | Authority and outcome |
 | --- | --- |
-| `lane_start` | Requires a durable user source, title, existing absolute cwd, exact model or native preset, model reason and kickoff. Accepts a bounded brief, acceptance criteria, and an authorized destination or workflow. At most one new lane per source. Returns the durable ID and admission state, not an execution or completion receipt. |
+| `lane_start` | Requires a durable user source, title, existing absolute cwd, exact model or native preset, model reason and kickoff. Accepts a bounded brief, acceptance criteria, and an authorized destination or workflow. At most one new lane per source. Returns the durable ID and admission state, including a pending kickoff when delivery is delayed, not an execution or completion receipt. |
 | `lane_message` | Explicit follow-up with a real authorized `sourceId` and the target lane. Deduplicate by source and lane; check destination, attachment/quote scope and identity compatibility. For a physical Discord work thread and a source from its exact guild parent, pin the HEAD-reviewed report route to that thread per handoff. This does not rebind the source or resume a paused lane. The same source may reach existing lanes only where those routes and reporting are authorized. |
 | `lane_inspect` | Lists records without a live probe; inspecting a specific lane adds live status where observable, model readback, queue blockers and observed progress. Null actual state is unknown, not a match. |
 | `lane_pause` | Takes a managed lane ID. Persists pause intent and requests an interrupt without claiming owned services or earlier effects are gone. |
@@ -757,18 +757,27 @@ discarding custom commands or enabling disabled extensions.
   previously started legacy run on its original host before resolving it.
   See the [operator reference](../OPERATIONS.en.md#scheduled-jobs-cron) for syntax and controls.
 - [Repository PR intake](../../src/cron/cron-pr-intake.ts) is a typed cron job, not
-  an executable prompt. Only original configured-owner Discord guild parent
-  controls enroll a repository. Discovery pins the authenticated GitHub owner
+  an executable prompt. Only original configured-owner controls from an allowed
+  Discord or Slack parent enroll a repository. Slack PR mutations need a real
+  owner message ordered by its physical `ts`, not a native slash invocation.
+  Discovery pins the authenticated GitHub owner
   and repository, filters old/self-authored PRs, and records each offer before
   delivery. The separately authenticated registration/mode action sets a bounded
   unattended ceiling: review/comment, safe fix, or protected merge. The confirmed
-  bot offer's Discord snowflake identifies the one thread for that PR. A
+  bot offer's Discord snowflake or Slack root `ts` identifies the one thread
+  for that PR. Slack reuses the verified bot alert without an extra root post.
+  Manual Slack mutations must follow the final confirmed message part; a file
+  receipt alone cannot prove this order. A
   noninteractive controller receipt admits an exact SHA to a tool-less native
   lane; it is not owner input and cannot serve as a source for manager tools.
   No ordinary scheduled prompt, observed PR text or model answer grants authority.
   Older discovery-only registrations remain manual until the owner opts in.
   [Review control](../../src/pr/pr-intake-review.ts) binds subsequent actions to
   that lane, route, enrollment epoch, review input, delivered answer and SHA.
+  A manual Slack review must be a fresh original message physically sent after
+  the control that opened the current enrollment epoch, even on history replay.
+  An edit to the same verified owner starter does not change its thread identity
+  or authorize another command.
   Static review uses a trusted workspace without a contributor checkout. Unlike
   ordinary coding lanes, this restricted local Host must attest a tool-less
   session on a supported native provider before the controller submits patch

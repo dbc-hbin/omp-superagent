@@ -11,7 +11,7 @@ without a HEAD review. Unbound ordinary requests go to the shared HEAD model
 to answer directly or verify a workspace and assign work. Explicit placement,
 historical lookup and code-handled controls do not require a shared-model turn
 to route.
-In a [bound Discord work thread](docs/design/messaging.md#topic-routing-and-controls),
+In a [bound Discord or Slack work thread](docs/design/messaging.md#topic-routing-and-controls),
 historical continuation and its replies stay there unless the operator explicitly
 asks to split. Separately,
 [restricted group rooms](docs/design/messaging.md#restricted-group-rooms) opt

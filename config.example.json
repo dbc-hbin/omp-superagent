@@ -26,7 +26,10 @@
     "appTokenEnv": "SLACK_APP_TOKEN",
     "ownerId": "REPLACE_WITH_SLACK_OWNER_ID",
     "teamId": "REPLACE_WITH_SLACK_TEAM_ID",
-    "allowedChannelIds": ["REPLACE_WITH_SLACK_CHANNEL_ID"]
+    "allowedChannelIds": ["REPLACE_WITH_SLACK_CHANNEL_ID"],
+    "requireAddressing": false,
+    "allowCrossChannelThreads": false,
+    "editProgressInPlace": false
   },
   "kakao": {
     "bridgeUrl": "http://127.0.0.1:REPLACE_WITH_BRIDGE_PORT",

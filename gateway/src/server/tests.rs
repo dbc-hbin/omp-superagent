@@ -17,6 +17,7 @@ mod attachment_recovery;
 mod attachments;
 mod group;
 mod restart;
+mod slack_receipts;
 
 pub(crate) struct SocketDir(pub(crate) PathBuf);
 

@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { discordThreadSplit } from "../src/routing/topic-request";
+import { discordThreadSplit, slackWorkspacePlacement, topicRequest } from "../src/routing/topic-request";
+
+test("a Slack workspace header still decodes once after a leading blank line", () => {
+  const task = "Inspect the literal &amp; in this task.";
+  expect(topicRequest(slackWorkspacePlacement(`\n\tcwd: /tmp/R&amp;D &amp;lt;\n${task}`, undefined)))
+    .toEqual({ cwd: "/tmp/R&D &lt;", text: task });
+});
 
 test.each([
   ["이건 따로 빼줘", ""],

@@ -10,7 +10,7 @@ import {
 } from "./gateway-protocol";
 import type { GatewayReceipt, QueuedEvent } from "./gateway-wire";
 import type { GroupReply } from "../group/group-policy";
-import type { DiscordPresenceStatus, MessengerPresenceRequest } from "../contracts";
+import type { DiscordPresenceStatus, MessengerPresenceRequest, SlackContext, SlackContextRequest, SlackPurposeNote, SlackPurposeRequest } from "../contracts";
 
 export interface GatewayHeadMessenger extends Messenger {
   assertRoute(route: Route, purpose?: "history" | "bound-work"): Promise<void>;
@@ -246,6 +246,8 @@ class GatewayMessenger implements GatewayHeadMessenger {
     return this.effect("messengerPresence", [request]);
   }
   discordPurpose(request: DiscordPurposeRequest): Promise<readonly DiscordPurposeNote[]> { return this.effect("discordPurpose", [request]); }
+  inspectSlackContext(request: SlackContextRequest): Promise<SlackContext> { return this.effect("inspectSlackContext", [request]); }
+  slackPurpose(request: SlackPurposeRequest): Promise<readonly SlackPurposeNote[]> { return this.effect("slackPurpose", [request]); }
   fetchAfter(route: Route, messageId: string, historySequence?: number): Promise<Inbound[] | null> {
     return this.effect("fetchAfter", historySequence === undefined ? [route, messageId] : [route, messageId, historySequence]);
   }
