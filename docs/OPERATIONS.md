@@ -1927,7 +1927,9 @@ Mnemopi의 `per-project` 모드를 사용해야 하고, 레인의 로컬 작업 
   안전한 유휴로 추측하거나 강제 회수하지 않는다. shutdown ACK만으로 예산·소유권을 해제하지 않는다.
   상세 구현은 [실행 자원과 Host 수명](design/execution.md#execution-budget-and-host-lifecycle)을 따른다.
 - 모든 플랫폼의 입력 첨부는 요청당 최대 10개, 개별 20 MiB, 합계 40 MiB다.
-  선언 크기·실제 스트림 크기를 대조하며 redirect는 따르지 않는다.
+  실제 스트림 크기는 응답의 `Content-Length`와 일치해야 한다. 메신저가 선언한 크기는 `Content-Length`가
+  없는 응답의 상한으로만 쓴다. CDN이 메타데이터와 다른 형식을 내려줄 수 있기 때문이다(Discord는 붙여넣은
+  이미지를 WebP로 선언하지만 원본 PNG를 내려준다). redirect는 따르지 않는다.
   Telegram에서 `file_size`가 없으면 크기 미상(`null`)으로 저장한다. 알려진 0바이트와 구분하며,
   미상 크기도 실제 다운로드 바이트의 파일·요청·이미지 한도를 적용한다. Gateway가 전용 디렉터리에
   파일을 저장하고 요청 전체가 완료되면 파일별 경로·SHA-256을 반환한다. HEAD는 요청 ID와
