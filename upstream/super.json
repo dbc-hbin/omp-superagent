@@ -1,9 +1,8 @@
 {
   "repository": "https://github.com/dbc-hbin/omp-superkit.git",
-  "ref": "HEAD",
+  "releaseApi": "https://api.github.com/repos/dbc-hbin/omp-superkit/releases/latest",
   "directory": ".upstream/ulw",
   "checkIntervalMs": 3600000,
   "commandTimeoutMs": 180000,
-  "probeTimeoutMs": 30000,
-  "materialize": "upstream/materialize-frontend-refs.mjs"
+  "probeTimeoutMs": 30000
 }

@@ -14,6 +14,7 @@ if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 # Install dependencies and build both Superagent executables before the test CLI exists.
 bun install --frozen-lockfile
+unset OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN
 platform=$(bun --no-env-file -p '`${process.platform}-${process.arch}`')
 for binary in "host-owner/bin/omp-host-owner-$platform" "gateway/bin/omp-gateway-$platform"; do
   if [[ ! -x $binary ]]; then

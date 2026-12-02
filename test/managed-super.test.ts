@@ -9,7 +9,7 @@ import { writeStockHostExecutable } from "./fixtures/stock-host";
 import { offlineMnemopi } from "./fixtures/native-memory";
 
 const cleanups: Array<() => Promise<void>> = [];
-// Production revisions are deliberately not pruned. Tests own their entire temp
+// Production packages are deliberately not pruned. Tests own their entire temp
 // root, and must restore write permission solely to remove those isolated files.
 async function writable(path: string): Promise<void> {
   try {
@@ -26,8 +26,8 @@ async function writable(path: string): Promise<void> {
 }
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); }, { timeout: 45_000 });
 
-async function command(args: string[], cwd: string): Promise<string> {
-  const child = Bun.spawn(args, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+async function command(args: string[], cwd: string, env?: NodeJS.ProcessEnv): Promise<string> {
+  const child = Bun.spawn(args, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   if (exit) throw new Error(`${args[0]} failed: ${stderr}`);
   return stdout.trim();
@@ -49,7 +49,7 @@ async function moveWorkflowSkills(remote: string): Promise<void> {
     await writeFile(target, (await readFile(target, "utf8")).replace(`name: ${oldId}\n`, `name: ${newId}\n`));
   }
 }
-async function fixture(packageName = "omp-ulw") {
+async function packageFixture(packageName: string) {
   const root = await mkdtemp(join(await realpath("/tmp"), "omu-"));
   const starting: ReturnType<typeof startHost>[] = [];
   let closing = false;
@@ -72,11 +72,7 @@ async function fixture(packageName = "omp-ulw") {
     return launch;
   };
   const remote = join(root, "remote");
-  const managed = join(root, "managed");
   await mkdir(remote);
-  await command(["git", "init", "--initial-branch=main"], remote);
-  await command(["git", "config", "user.email", "fixture@example.invalid"], remote);
-  await command(["git", "config", "user.name", "Managed ULW fixture"], remote);
   await mkdir(join(remote, "skills/fixture"), { recursive: true });
   await writeFile(join(remote, "skills/fixture/SKILL.md"), "---\nname: ulw-local-fixture\ndescription: Local git install fixture.\n---\nRead only fixture.\n");
   for (const id of ["ultrawork", "ulw-plan", "ulw-execute", "ulw-loop", "mass-ulw", "ulw-research"]) {
@@ -95,24 +91,85 @@ evidence for completed criteria and an honest account of blocked requirements.
   await writeFile(join(remote, "package.json"), JSON.stringify({ name: packageName, version: "0.0.0-fixture", type: "module",
     omp: { extensions: ["./index.ts"] }, scripts: { postinstall: "exit 91", build: "exit 92" } }));
   await writeFile(join(remote, "index.ts"), await promptExtension("v1"));
-  const commit = async () => {
+  return { root, remote, startFixtureHost };
+}
+
+type FixtureRelease = { readonly tag: string; readonly sha256: string; readonly revision: string; readonly archive: string };
+
+async function fixture(packageName = "omp-ulw", metadataAuthorization: string | null = null) {
+  const local = await packageFixture(packageName);
+  const { root, remote } = local;
+  const managed = join(root, "managed");
+  await command(["git", "init", "--initial-branch=main"], remote);
+  await command(["git", "config", "user.email", "fixture@example.invalid"], remote);
+  await command(["git", "config", "user.name", "Managed ULW fixture"], remote);
+  const commitUnreleased = async () => {
     await command(["git", "add", "."], remote);
-    await command(["git", "commit", "-m", "fixture revision"], remote);
+    await command(["git", "-c", "commit.gpgSign=false", "commit", "-m", "fixture revision"], remote);
     return command(["git", "rev-parse", "HEAD"], remote);
+  };
+
+  const latestPath = "/repos/fixture/omp-superkit/releases/latest";
+  const assetName = (tag: string) => `omp-superkit-${tag.slice(1)}.zip`;
+  const assetPath = (tag: string) => `/releases/download/${tag}/${assetName(tag)}`;
+  const archives = new Map<string, string>();
+  let latest: { readonly tag: string; readonly sha256: string } | undefined;
+  const selectLatest = (release: FixtureRelease, sha256 = release.sha256) => { latest = { tag: release.tag, sha256 }; };
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (request.method !== "GET") return new Response(null, { status: 405 });
+      if (url.pathname === latestPath && latest) {
+        if (request.headers.get("authorization") !== metadataAuthorization) return new Response(null, { status: 403 });
+        return Response.json({
+          tag_name: latest.tag, draft: false, prerelease: false,
+          assets: [{
+            name: assetName(latest.tag),
+            browser_download_url: new URL(assetPath(latest.tag), url).href,
+            digest: `sha256:${latest.sha256}`,
+          }],
+        });
+      }
+      if (request.headers.has("authorization")) return new Response(null, { status: 403 });
+      const archive = archives.get(url.pathname);
+      if (archive) {
+        const file = Bun.file(archive, { type: "application/zip" });
+        if (await file.exists()) return new Response(file);
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+  cleanups.push(async () => { await server.stop(true); });
+  const commit = async (): Promise<FixtureRelease> => {
+    const revision = await commitUnreleased();
+    const tag = `v0.0.${archives.size + 1}`;
+    // An annotated tag has a different object ID from the release's commit.
+    await command(["git", "-c", "tag.gpgSign=false", "tag", "-a", tag, revision, "-m", "fixture release"], remote);
+    const archive = join(root, assetName(tag));
+    await command(["git", "archive", "--format=zip", "--prefix=omp-superkit/", `--output=${archive}`,
+      "--add-virtual-file=omp-superkit/release-only.txt:published asset bytes", tag], remote);
+    const sha256 = new Bun.CryptoHasher("sha256").update(await readFile(archive)).digest("hex");
+    const release = { tag, sha256, revision, archive };
+    archives.set(assetPath(tag), archive);
+    selectLatest(release);
+    return release;
   };
   const first = await commit();
   const manifestPath = join(root, "super.json");
-  const manifest: UlwManifest = { repository: remote, ref: "HEAD", directory: managed, checkIntervalMs: 60_000,
-    commandTimeoutMs: 30_000, probeTimeoutMs: 30_000, materialize: null };
+  const manifest: UlwManifest = { repository: remote, releaseApi: new URL(latestPath, server.url).href,
+    directory: managed, checkIntervalMs: 60_000, commandTimeoutMs: 30_000, probeTimeoutMs: 30_000 };
   await writeFile(manifestPath, JSON.stringify(manifest));
   const options = { manifestPath, root: managed };
-  const cli = (...extra: string[]) => command([process.execPath, resolve(import.meta.dir, "../scripts/prepare-super.ts"),
-    "--manifest", manifestPath, "--root", managed, ...extra], root);
-  return { root, remote, managed, options, first, manifest, manifestPath, commit, cli, startFixtureHost };
+  const releasePath = (release: FixtureRelease) => join(managed, "releases", release.sha256, "package");
+  const cli = (extra: readonly string[] = [], env?: NodeJS.ProcessEnv) => command([
+    process.execPath, resolve(import.meta.dir, "../scripts/prepare-super.ts"), "--manifest", manifestPath, "--root", managed, ...extra,
+  ], root, env);
+  return { ...local, managed, options, first, manifest, manifestPath, releasePath, commit, commitUnreleased, selectLatest, cli };
 }
 
 async function launchFixture(packageName = "omp-superkit", alternateName = "omp-ulw") {
-  const f = await fixture(packageName);
+  const f = await packageFixture(packageName);
   const home = join(f.root, "home");
   const agentDir = join(home, "agent");
   const unrelated = join(f.root, "operator-package");
@@ -428,24 +485,113 @@ test("stock launch refuses to change project package resource scope while exclud
   await expect(f.launch()).rejects.toThrow(`change project resource scope to user scope: ${f.unrelated}`);
 }, 60_000);
 
-test("real preparation CLI accepts reworded policy, preserves provenance and skills, and ignores arbitrary package scripts", async () => {
+test("real preparation CLI installs the latest published asset, not the newer branch, preserving provenance and skills", async () => {
   const f = await fixture();
   const original = await readFile(join(f.remote, "index.ts"), "utf8");
+  await writeFile(join(f.remote, "resource.txt"), "unreleased branch bytes");
+  await f.commitUnreleased();
+  const expected = {
+    revision: f.first.revision, upstreamRevision: f.first.revision, releaseTag: f.first.tag,
+    upstreamReleaseTag: f.first.tag, packagePath: f.releasePath(f.first), error: null,
+  };
+  // The shipped archive contains different files than even the tagged Git tree.
+  // Its package scripts also deliberately fail if preparation runs them.
   const output = JSON.parse(await f.cli());
-  expect(output.revision).toBe(f.first);
-  expect(output.error).toBeNull();
-  expect(JSON.parse(await f.cli("--status")).revision).toBe(f.first);
+  expect(output).toMatchObject(expected);
+  expect(JSON.parse(await f.cli(["--status"]))).toMatchObject(expected);
   const installed = activeManagedUlw(f.options);
-  expect(installed).toBe(join(f.managed, "revisions", f.first, "package"));
+  expect(installed).toBe(f.releasePath(f.first));
   expect(await readFile(join(installed, "resource.txt"), "utf8")).toBe("resource-v1");
+  expect(await readFile(join(installed, "release-only.txt"), "utf8")).toBe("published asset bytes");
   expect(JSON.parse(await readFile(join(installed, "package.json"), "utf8")).omp.skills).toEqual(["./skills"]);
   expect((await lstat(join(installed, "index.ts"))).mode & 0o222).toBe(0);
   const provenance = JSON.parse(await readFile(join(installed, "../provenance.json"), "utf8"));
-  expect(provenance.repository).toBe(f.remote);
-  expect(provenance.branch).toBe("refs/heads/main");
-  expect(provenance.revision).toBe(f.first);
+  expect(provenance).toEqual({
+    release: { tag: f.first.tag, sha256: f.first.sha256 }, revision: f.first.revision,
+    repository: f.remote, preparedAt: expect.any(String),
+  });
+  expect(JSON.parse(await readFile(join(f.managed, "active.json"), "utf8"))).toEqual(provenance);
   expect(await readFile(join(f.remote, "index.ts"), "utf8")).toBe(original);
+  expect(await readFile(join(f.remote, "resource.txt"), "utf8")).toBe("unreleased branch bytes");
   expect(await command(["git", "status", "--porcelain"], f.remote)).toBe("");
+}, 60_000);
+
+test("preparation uses the release token only for official GitHub metadata", async () => {
+  const token = "ghs_123_fixture.payload.signature";
+  const f = await fixture("omp-ulw", `Bearer ${token}`);
+  const officialApi = "https://api.github.com/repos/dbc-hbin/omp-superkit/releases/latest";
+  const curl = Bun.which("curl");
+  if (!curl) throw new Error("The managed release test needs curl");
+  const bin = join(f.root, "bin");
+  await mkdir(bin);
+  // Route only the official API URL to the fixture. Real curl sends the HTTP
+  // requests, so the fixture can deny missing metadata auth or asset auth.
+  await writeFile(join(bin, "curl"), `#!/usr/bin/env bun
+const args = process.argv.slice(2);
+if (process.env.OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN || args.some(arg => arg.includes(${JSON.stringify(token)})))
+  throw new Error("Release credential escaped onto a subprocess environment or command line");
+if (args.at(-1) === ${JSON.stringify(officialApi)}) args[args.length - 1] = ${JSON.stringify(f.manifest.releaseApi)};
+process.exit(await Bun.spawn([${JSON.stringify(curl)}, ...args], { stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited);
+`, { mode: 0o700 });
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: token };
+  await expect(f.cli([], env)).rejects.toThrow("returned error: 403");
+  await writeFile(f.manifestPath, JSON.stringify({ ...f.manifest, releaseApi: officialApi }));
+
+  const result = JSON.parse(await f.cli([], env));
+  expect(result).toMatchObject({ releaseTag: f.first.tag, error: null });
+  expect(await readFile(join(activeManagedUlw(f.options), "release-only.txt"), "utf8")).toBe("published asset bytes");
+}, 60_000);
+
+test("a legacy branch installation migrates to the published package at the same commit without rewriting old files", async () => {
+  const f = await fixture();
+  const legacyRoot = join(f.managed, "revisions", f.first.revision);
+  const legacyPackage = join(legacyRoot, "package");
+  await mkdir(f.managed, { mode: 0o700 });
+  await mkdir(legacyRoot, { recursive: true });
+  await cp(f.remote, legacyPackage, { recursive: true, filter: source => source !== join(f.remote, ".git") });
+  const legacyResource = join(legacyPackage, "resource.txt");
+  await writeFile(legacyResource, "legacy installation bytes");
+  await chmod(legacyResource, 0o444);
+  const legacyInode = (await lstat(legacyResource)).ino;
+  const legacy = JSON.stringify({
+    revision: f.first.revision, repository: f.remote, branch: "refs/heads/main", preparedAt: "2025-01-01T00:00:00.000Z",
+  });
+  const provenancePath = join(legacyRoot, "provenance.json");
+  await writeFile(join(f.managed, "owner.json"), JSON.stringify({ owner: "omp-superagent-managed-ulw-v1" }));
+  await writeFile(join(f.managed, "active.json"), legacy);
+  await writeFile(provenancePath, legacy, { mode: 0o444 });
+  await chmod(legacyPackage, 0o555);
+  expect(activeManagedUlw(f.options)).toBe(legacyPackage);
+
+  const updated = await updateManagedUlw(f.options);
+  expect(updated).toMatchObject({ revision: f.first.revision, releaseTag: f.first.tag, packagePath: f.releasePath(f.first) });
+  expect(activeManagedUlw(f.options)).toBe(f.releasePath(f.first));
+  expect(await readFile(join(f.releasePath(f.first), "release-only.txt"), "utf8")).toBe("published asset bytes");
+  expect(await readFile(legacyResource, "utf8")).toBe("legacy installation bytes");
+  expect((await lstat(legacyResource)).ino).toBe(legacyInode);
+  expect(await readFile(provenancePath, "utf8")).toBe(legacy);
+}, 60_000);
+
+test("a published asset with the wrong SHA-256 cannot replace the active package", async () => {
+  const f = await fixture();
+  await updateManagedUlw(f.options);
+  const pointerPath = join(f.managed, "active.json");
+  const pointer = await readFile(pointerPath, "utf8");
+  await writeFile(join(f.remote, "resource.txt"), "valid content, wrong SHA-256");
+  const second = await f.commit();
+  const wrongSha256 = `${second.sha256.startsWith("0") ? "1" : "0"}${second.sha256.slice(1)}`;
+  f.selectLatest(second, wrongSha256);
+
+  await expect(updateManagedUlw(f.options)).rejects.toThrow("previous active revision retained");
+  const status = managedUlwStatus(f.options);
+  expect(status).toMatchObject({
+    revision: f.first.revision, releaseTag: f.first.tag, upstreamRevision: second.revision, upstreamReleaseTag: second.tag,
+    updating: false,
+  });
+  expect(status.error).toContain("ZIP failed SHA-256 verification");
+  expect(await readFile(pointerPath, "utf8")).toBe(pointer);
+  expect(activeManagedUlw(f.options)).toBe(f.releasePath(f.first));
+  expect(await readdir(join(f.managed, "releases"))).toEqual([f.first.sha256]);
 }, 60_000);
 
 test("upgrade to canonical SUPER skills activates atomically and retains immutable legacy files", async () => {
@@ -464,7 +610,7 @@ test("upgrade to canonical SUPER skills activates atomically and retains immutab
   await writeFile(join(f.remote, "index.ts"), await promptExtension("v2"));
   const second = await f.commit();
   const updated = await updateManagedUlw(f.options);
-  expect(updated.revision).toBe(second);
+  expect(updated).toMatchObject({ revision: second.revision, releaseTag: second.tag });
   const secondPath = activeManagedUlw(f.options);
   expect(JSON.parse(await readFile(join(secondPath, "package.json"), "utf8")).name).toBe("omp-superkit");
   const secondBytes = await readFile(join(secondPath, "index.ts"), "utf8");
@@ -477,8 +623,9 @@ test("upgrade to canonical SUPER skills activates atomically and retains immutab
   await expect(updateManagedUlw(f.options)).rejects.toThrow("previous active revision retained");
   expect(activeManagedUlw(f.options)).toBe(secondPath);
   const failed = managedUlwStatus(f.options);
-  expect(failed.revision).toBe(second);
-  expect(failed.upstreamRevision).toBe(broken);
+  expect(failed).toMatchObject({
+    revision: second.revision, releaseTag: second.tag, upstreamRevision: broken.revision, upstreamReleaseTag: broken.tag,
+  });
   expect(failed.error).toContain("fixture-incompatible-api");
   expect(failed.updating).toBe(false);
   expect(await readFile(join(secondPath, "index.ts"), "utf8")).toBe(secondBytes);
@@ -540,52 +687,56 @@ for (const [defect, rejection] of [
     expect(activeManagedUlw(f.options)).toBe(active);
     expect(await readFile(join(active, "index.ts"), "utf8")).toBe(installed);
     const status = managedUlwStatus(f.options);
-    expect(status.revision).toBe(f.first);
-    expect(status.upstreamRevision).toBe(candidate);
+    expect(status.revision).toBe(f.first.revision);
+    expect(status.upstreamRevision).toBe(candidate.revision);
     expect(status.updating).toBe(false);
     expect(status.error).toContain(rejection);
     expect((await readdir(f.managed)).filter(entry => entry.startsWith(".stage-"))).toEqual([]);
-    expect(await readdir(join(f.managed, "revisions"))).toEqual([f.first]);
+    expect(await readdir(join(f.managed, "releases"))).toEqual([f.first.sha256]);
   }, 90_000);
 }
 
-test("a previously prepared loadable no-op revision must pass the new composition gate before activation", async () => {
+test("an already prepared release with a loadable no-op still needs the composition probe before activation", async () => {
   const f = await fixture();
   await updateManagedUlw(f.options);
   const active = activeManagedUlw(f.options);
   const pointer = await readFile(join(f.managed, "active.json"), "utf8");
   await writeFile(join(f.remote, "index.ts"), "export default function legacyLoadOnlyFixture() {}\n");
   const candidate = await f.commit();
-  // Simulate an immutable package accepted by the former import-only gate.
-  const revisionRoot = join(f.managed, "revisions", candidate);
-  const prepared = join(revisionRoot, "package");
-  await mkdir(prepared, { recursive: true });
-  await cp(join(f.remote, "skills"), join(prepared, "skills"), { recursive: true });
-  for (const file of ["index.ts", "package.json", "resource.txt"]) {
-    await writeFile(join(prepared, file), await readFile(join(f.remote, file)), { mode: 0o444 });
-  }
-  await writeFile(join(revisionRoot, "provenance.json"), JSON.stringify({
-    revision: candidate, repository: f.remote, branch: "refs/heads/main", preparedAt: new Date().toISOString(),
-  }));
+  // Simulate an immutable release accepted by a load-only gate. The wire stub
+  // no longer serves its archive, so the refusal must come from the local probe.
+  const releaseRoot = join(f.managed, "releases", candidate.sha256);
+  const prepared = f.releasePath(candidate);
+  await mkdir(releaseRoot);
+  await command(["unzip", "-q", candidate.archive, "-d", releaseRoot], f.root);
+  await rename(join(releaseRoot, "omp-superkit"), prepared);
+  await rm(candidate.archive);
+  await writeFile(join(releaseRoot, "provenance.json"), JSON.stringify({
+    release: { tag: candidate.tag, sha256: candidate.sha256 }, revision: candidate.revision,
+    repository: f.remote, preparedAt: new Date().toISOString(),
+  }), { mode: 0o444 });
+  await chmod(join(prepared, "index.ts"), 0o444);
   await chmod(join(prepared, "skills"), 0o555);
   await chmod(prepared, 0o555);
   await expect(updateManagedUlw(f.options)).rejects.toThrow("exactly one applied model preset");
   expect(await readFile(join(f.managed, "active.json"), "utf8")).toBe(pointer);
   expect(activeManagedUlw(f.options)).toBe(active);
-  expect(managedUlwStatus(f.options).upstreamRevision).toBe(candidate);
-  expect(managedUlwStatus(f.options).updating).toBe(false);
+  expect(managedUlwStatus(f.options)).toMatchObject({
+    upstreamRevision: candidate.revision, upstreamReleaseTag: candidate.tag, updating: false,
+  });
   expect(await readFile(join(prepared, "index.ts"), "utf8")).toContain("legacyLoadOnlyFixture");
   expect((await readdir(f.managed)).filter(entry => entry.startsWith(".stage-"))).toEqual([]);
 }, 90_000);
 
-test("concurrent real installer processes serialize and never publish an incomplete revision", async () => {
+test("concurrent real installer processes serialize and never publish an incomplete release", async () => {
   const f = await fixture();
   const [first, second] = await Promise.all([f.cli(), f.cli()]);
-  expect(JSON.parse(first).revision).toBe(f.first);
-  expect(JSON.parse(second).revision).toBe(f.first);
-  expect(activeManagedUlw(f.options)).toBe(join(f.managed, "revisions", f.first, "package"));
+  const expected = { revision: f.first.revision, releaseTag: f.first.tag, packagePath: f.releasePath(f.first) };
+  expect(JSON.parse(first)).toMatchObject(expected);
+  expect(JSON.parse(second)).toMatchObject(expected);
+  expect(activeManagedUlw(f.options)).toBe(f.releasePath(f.first));
   expect((await readdir(f.managed)).filter(entry => entry.startsWith(".stage-"))).toEqual([]);
-  expect(await readdir(join(f.managed, "revisions"))).toEqual([f.first]);
+  expect(await readdir(join(f.managed, "releases"))).toEqual([f.first.sha256]);
 }, 60_000);
 
 test("new Hosts select the newly active package despite an old head marker; live Hosts retain readable old files", async () => {
@@ -638,33 +789,35 @@ await stockHostFixture({sessionId,sessionFile,state:()=>({sessionName:fs.readFil
   } finally { await liveHead.close(); }
 }, 90_000);
 
-test("missing resources and unreachable upstream cannot activate; unrelated local checkout is untouched", async () => {
+test("missing resources and a failed release lookup cannot activate; unrelated local checkout is untouched", async () => {
   const f = await fixture();
   await expect(updateManagedUlw({ ...f.options, root: f.remote })).rejects.toThrow();
   expect(await command(["git", "status", "--porcelain"], f.remote)).toBe("");
   await rm(join(f.remote, "skills"), { recursive: true });
-  await f.commit();
+  const broken = await f.commit();
   await expect(updateManagedUlw(f.options)).rejects.toThrow("previous active revision retained");
+  expect(managedUlwStatus(f.options)).toMatchObject({ upstreamReleaseTag: broken.tag, error: expect.stringContaining("skills") });
   await expect(Promise.resolve().then(() => activeManagedUlw(f.options))).rejects.toThrow("not installed");
-  await writeFile(f.manifestPath, JSON.stringify({ ...f.manifest, repository: join(f.root, "missing.git") }));
+  await writeFile(f.manifestPath, JSON.stringify({ ...f.manifest, releaseApi: new URL("/missing", f.manifest.releaseApi).href }));
   await expect(updateManagedUlw(f.options)).rejects.toThrow("previous active revision retained");
-  expect(managedUlwStatus(f.options).revision).toBeNull();
-  expect(managedUlwStatus(f.options).error).not.toBeNull();
+  expect(managedUlwStatus(f.options)).toMatchObject({ revision: null, upstreamReleaseTag: null, error: expect.stringContaining("404") });
 }, 60_000);
 
-test("remote rewind retains the newer live revision, and a crashed SQLite lock owner needs no lock-file deletion", async () => {
+test("an older published latest release cannot replace the live package; a crashed SQLite lock owner needs no lock-file deletion", async () => {
   const f = await fixture();
   await updateManagedUlw(f.options);
   await writeFile(join(f.remote, "resource.txt"), "resource-v2");
   const second = await f.commit();
   await updateManagedUlw(f.options);
   const secondPath = activeManagedUlw(f.options);
-  // Move only this test-owned remote ref. Never reset/remove a user's worktree.
-  await command(["git", "update-ref", "refs/heads/main", f.first, second], f.remote);
+  f.selectLatest(f.first);
   await expect(updateManagedUlw(f.options)).rejects.toThrow("fast-forward");
   expect(activeManagedUlw(f.options)).toBe(secondPath);
   expect(await readFile(join(secondPath, "resource.txt"), "utf8")).toBe("resource-v2");
-  await command(["git", "update-ref", "refs/heads/main", second, f.first], f.remote);
+  expect(managedUlwStatus(f.options)).toMatchObject({
+    releaseTag: second.tag, upstreamReleaseTag: f.first.tag, upstreamRevision: f.first.revision,
+  });
+  f.selectLatest(second);
   const lockPath = join(f.managed, "update.sqlite");
   const before = (await lstat(lockPath)).ino;
   const owner = Bun.spawn([process.execPath, "-e", `import { Database } from 'bun:sqlite';

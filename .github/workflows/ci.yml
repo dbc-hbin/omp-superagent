@@ -73,6 +73,7 @@ jobs:
       - name: Test Rust and Bun with the latest OMP release
         env:
           OMP_TAG: ${{ needs.upstream.outputs.tag }}
+          OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: ${{ github.token }}
           OMP_SUPERAGENT_WORKER_SSH_TEST: "1"
         run: bash scripts/test-omp.sh "$OMP_TAG"
 
@@ -210,6 +211,7 @@ jobs:
         env:
           NATIVE_PLATFORM: ${{ matrix.platform }}
           INSTALLER: ${{ matrix.installer }}
+          OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: ${{ github.token }}
         run: |
           test "$(bun --no-env-file -p '`${process.platform}-${process.arch}`')" = "$NATIVE_PLATFORM"
           if command -v omp >/dev/null; then
@@ -226,6 +228,7 @@ jobs:
           else
             bun add --trust "$archive"
           fi
+          unset OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN
           ./node_modules/.bin/omp-sa --help
           bun=$(command -v bun)
           (
