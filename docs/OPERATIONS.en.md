@@ -970,6 +970,15 @@ also shows uncertain IDs for earlier inputs or inputs joined to the current exec
 and any runtime or kickoff blocks. `pending` does not guarantee native delivery or
 execution.
 
+When admission waits for `maxHosts`, `queueHolds.capacity` reports the last
+completed admission check: resident count (including HEAD), limit, and `unverifiedLocalLaneIds`.
+Inspect those lanes individually. `localFence: "journal-unverified"` means
+HEAD verified a dead local Host and released only its slot; the original
+journal, approvals and inputs remain held. Use a new lane for independent
+work. Do not rename the socket, edit the ledger, or replay uncertain input.
+An unknown owner, including an older installation with neither a recorded
+handshake nor a matching fresh exit receipt, continues to count.
+
 Elapsed time is calculated at query time and is null if the clock moves backward. Only
 the root lane's `lane_report` selects and hashes actual files or tool results and records
 them in the native journal. In `eval`, finish the report cell before entering a long

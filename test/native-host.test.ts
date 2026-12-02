@@ -226,6 +226,10 @@ for (const role of ["lane", "head"] as const) {
       const host = await HostConnection.connect(options.socketPath);
       connection = host;
       const initial = await host.client.getState();
+      const endpoint = await fs.lstat(options.socketPath);
+      expect(host.localIdentity).toEqual({ pid: child.pid, ownerPid: initial.adapterOwnerPid,
+        sessionId: initial.sessionId, sessionFile: options.sessionFile, dev: endpoint.dev, ino: endpoint.ino, ctimeMs: endpoint.ctimeMs });
+      expect(child.localIdentity).toEqual(host.localIdentity);
       const unchanged = { sessionId: initial.sessionId, sessionFile: options.sessionFile, model: initial.model,
         settingsScope: "session", modelSettings: initial.modelSettings };
       if (role === "head") {
