@@ -68,7 +68,12 @@ export interface WorkerProbe {
   /** The exact live worker generation attests its private native memory source. */
   readonly memorySyncVersion?: 1;
 }
-export type WorkerLaunch = Pick<HostOptions, "model" | "modelPreset" | "subagentConcurrency"> & { readonly memorySync?: true };
+/** HEAD's own checkout project: a direct worker shares memory only from a directory of the same project. */
+export interface WorkerMemoryProject { readonly repoId: string; readonly subdir: string }
+export type WorkerLaunch = Pick<HostOptions, "model" | "modelPreset" | "subagentConcurrency"> & {
+  readonly memorySync?: true;
+  readonly memoryProject?: WorkerMemoryProject;
+};
 export const WORKER_HEADER_BYTES = 64 * 1024;
 type Endpoint = Pick<WorkerRegistration, "destination" | "identityFile" | "transport" | "remoteCommand">;
 

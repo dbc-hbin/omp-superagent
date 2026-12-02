@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startHost } from "../omp/host";
 import { boundWorkspace, enrolledRepo, privateWorkerDirectory, reserveCheckout, workerCheckoutIdentity } from "./worker-checkout";
+import { workerProjectIdentity } from "./worker-repository";
 import { absentWorkerHost, attestWorkerHost, inspectWorkerHost, prepareWorkerJournalDirectory, readWorkerFiles,
   WORKER_ATTEMPT_ENV, WORKER_SESSION_ENV, workerPaths } from "./worker-host";
 import { WorkerLedger, type WorkerJournalDirectory, type WorkerReceipt } from "./worker-ledger";
@@ -199,7 +200,7 @@ class WorkerService {
         // Exit is independent of checkout readiness; keep its proof intact.
       }
     }
-    const memoryLaunch = process.env[WORKER_MEMORY_WIRE_ENV] === "1" && !lane.direct && absent && !probe.sessionFile && !sealed;
+    const memoryLaunch = process.env[WORKER_MEMORY_WIRE_ENV] === "1" && absent && !probe.sessionFile && !sealed;
     return { ...probe, ...(sealed && { sealedGeneration: ref.generation }),
       ...(sealed && exitGeneration === ref.generation && { exitGeneration }),
       ...(reopenActive !== undefined && { reopenActive }),
@@ -215,7 +216,8 @@ class WorkerService {
     const preset = launch.modelPreset;
     const launchDigest = createHash("sha256").update(JSON.stringify([launch.model, launch.subagentConcurrency,
       preset?.name, preset?.preset.defaultThinkingLevel, Object.entries(preset?.preset.modelRoles ?? {}).sort(),
-      ...(launch.memorySync ? [true] : [])])).digest("hex");
+      ...(launch.memorySync ? [true] : []), ...(launch.memoryProject ? [launch.memoryProject.repoId, launch.memoryProject.subdir] : [])]))
+      .digest("hex");
     const observed = this.#receipt(lane);
     if (observed?.generation === ref.generation) {
       if (observed.launchDigest !== launchDigest)
@@ -237,11 +239,22 @@ class WorkerService {
     if (previous && previous.gitDir !== gitDir) throw new WorkerRefusal("Worker checkout metadata directory changed");
     const initial = await readWorkerFiles(lane.paths, previous?.journalDirectory);
     if (absentWorkerHost(initial, previous).uncertain) throw new WorkerRefusal("Worker lane has an unverified socket or journal");
-    if (launch.memorySync && (lane.direct || process.env[WORKER_MEMORY_WIRE_ENV] !== "1"))
+    if (launch.memorySync && process.env[WORKER_MEMORY_WIRE_ENV] !== "1")
       throw new WorkerRefusal("Worker memory is not supported by this transport");
     if (launch.memorySync && initial.session && !previous?.memory)
       throw new WorkerRefusal("Worker memory cannot redirect an existing native session");
-    const memoryKey = previous?.memory?.key ?? (launch.memorySync ? crypto.randomUUID() : undefined);
+    // A direct directory shares memory only while it is a checkout of HEAD's project:
+    // the same network origin and path inside it, whatever its revision or edits.
+    // Without that proof the lane runs like any direct lane, with its native memory.
+    let directProject: Awaited<ReturnType<typeof workerProjectIdentity>> = null;
+    if (lane.direct && (launch.memorySync || previous?.memory)) {
+      const expected = previous?.memory?.project ?? launch.memoryProject;
+      const observed = await workerProjectIdentity(directWorkspace(lane.repo.cwd));
+      if (expected && observed?.repoId === expected.repoId && observed.subdir === expected.subdir) directProject = observed;
+      else if (previous?.memory)
+        throw new WorkerRefusal("Worker memory cannot resume: the directory is no longer the project its private bank was proven for");
+    }
+    const memoryKey = previous?.memory?.key ?? (launch.memorySync && (!lane.direct || directProject) ? crypto.randomUUID() : undefined);
     // Commit admission before reserving the checkout, publishing any session
     // artifacts, or starting the stock OMP process.
     let reservation = this.#ledger.reserve(ref, { repoRoot: lane.repo.cwd, gitDir, launchDigest,
@@ -250,7 +263,7 @@ class WorkerService {
       ? { gitDir, checkoutIdentity: previous.checkoutIdentity } : undefined;
     const selected = join(lane.repo.cwd, ref.subdir);
     let cwd: string;
-    let host: Pick<Parameters<typeof startHost>[0], "command" | "env" | "worker">;
+    let host: Pick<Parameters<typeof startHost>[0], "command" | "env" | "worker" | "privateMemory">;
     if (lane.direct) {
       // Launch like a local lane on this machine: the account's own native
       // profile, project configuration and environment, in the requested directory.
@@ -267,7 +280,10 @@ class WorkerService {
           if (!this.#ledger.transition(reservation, prepared)) throw new WorkerRefusal("Worker launch reservation is no longer current");
           reservation = prepared;
         }
-        host = { command: this.#policy.command, env: directWorkerEnvironment(this.#policy) };
+        host = { command: this.#policy.command, env: directWorkerEnvironment(this.#policy),
+          ...(memoryKey && directProject && { privateMemory: { key: memoryKey, previous: previous?.memory,
+            checkout: { repoRoot: directProject.root, gitDir: join(directProject.root, ".git"),
+              repoId: directProject.repoId, subdir: directProject.subdir, claim: gitDir } } }) };
       } catch (error) {
         this.#ledger.retire(reservation);
         throw error;
@@ -312,12 +328,13 @@ class WorkerService {
     let launching = { ...reservation, phase: "launching" } as const;
     let preparingSession = false;
     try {
-      const { memorySync: _memorySync, ...hostLaunch } = launch;
+      const { memorySync: _memorySync, memoryProject: _memoryProject, ...hostLaunch } = launch;
       const { pid } = await startHost({
         ...hostLaunch, cwd, command: host.command, socketPath: lane.paths.socketPath,
         sessionFile: lane.paths.sessionFile, logPath: lane.paths.logPath,
         extensionPath: fileURLToPath(new URL("../lane-extension.ts", import.meta.url)),
         ...(host.worker && { worker: host.worker }),
+        ...(host.privateMemory && { privateMemory: host.privateMemory }),
         env: { ...host.env, OMP_SUPERAGENT_ROLE: "lane", OMP_SUPERAGENT_LANE: launching.laneId,
           [WORKER_ATTEMPT_ENV]: launching.attempt, [WORKER_SESSION_ENV]: launching.sessionId ?? "" },
       }, memory => {

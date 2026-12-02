@@ -120,9 +120,27 @@ function withinTree(path: string): boolean {
     part && part !== ".." && part !== "." && part.toLowerCase() !== ".git"));
 }
 
-/** Re-attest only the workspace's identity, without scanning the index or tracked bytes. */
-export async function workerMemoryRepositoryMatches(cwd: string, expected: WorkerRepoWorkspace & {
-  readonly repoRoot: string; readonly gitDir: string;
+/** A directory's project identity: its checkout's network origin and its path inside that checkout.
+ * Unlike {@link workerRepositoryHead}, uncommitted work and the current revision do not matter. */
+export async function workerProjectIdentity(cwd: string): Promise<{ readonly root: string; readonly repoId: string; readonly subdir: string } | null> {
+  try {
+    const canonical = await realpath(cwd);
+    const root = await checkoutRoot(canonical);
+    if (!root) return null;
+    const subdir = relative(root, canonical);
+    if (subdir.length > 2048 || !withinTree(subdir) || controls.test(subdir) || subdir.includes("\\")) return null;
+    const repoId = await repositoryIdentity(root);
+    return repoId ? { root, repoId, subdir } : null;
+  } catch (error) {
+    if (unavailablePath(error)) return null;
+    throw error;
+  }
+}
+
+/** Re-attest only the workspace's identity, without scanning the index or tracked bytes.
+ * Without a revision (a direct worker's project binding) any commit of the same origin matches. */
+export async function workerMemoryRepositoryMatches(cwd: string, expected: Pick<WorkerRepoWorkspace, "repoId" | "subdir"> & {
+  readonly revision?: string; readonly repoRoot: string; readonly gitDir: string;
 }): Promise<boolean> {
   try {
     if (!withinTree(expected.subdir) || relative(expected.repoRoot, cwd) !== expected.subdir
@@ -130,13 +148,15 @@ export async function workerMemoryRepositoryMatches(cwd: string, expected: Worke
       || await realpath(cwd) !== cwd || !(await lstat(cwd)).isDirectory()) return false;
     const git = (dir: string, args: readonly string[]) => readWorkerGit(dir, args, 750);
     const args = [`--git-dir=${expected.gitDir}`, `--work-tree=${expected.repoRoot}`];
+    const pinned = expected.revision;
     const [root, config, revision, type] = await Promise.all([
       checkoutRoot(cwd, git),
       git(expected.repoRoot, ["config", "--file", join(expected.gitDir, "config"), "--no-includes", "--list", "--null"]),
-      git(expected.repoRoot, [...args, "rev-parse", "--verify", "HEAD^{commit}"]),
-      expected.subdir ? git(expected.repoRoot, [...args, "cat-file", "-t", `${expected.revision}:${expected.subdir}`]) : "tree\n",
+      pinned === undefined ? null : git(expected.repoRoot, [...args, "rev-parse", "--verify", "HEAD^{commit}"]),
+      pinned !== undefined && expected.subdir ? git(expected.repoRoot, [...args, "cat-file", "-t", `${pinned}:${expected.subdir}`]) : "tree\n",
     ]);
-    if (root !== expected.repoRoot || !config?.endsWith("\0") || revision !== `${expected.revision}\n` || type !== "tree\n") return false;
+    if (root !== expected.repoRoot || !config?.endsWith("\0") || type !== "tree\n"
+      || pinned !== undefined && revision !== `${pinned}\n`) return false;
     const origins: string[] = [];
     for (const entry of config.slice(0, -1).split("\0")) {
       const split = entry.indexOf("\n");

@@ -2365,9 +2365,12 @@ The directory need not be a Git checkout; uncommitted edits, linked worktrees,
 submodules and project configuration are used as they are. Several lanes may use the
 same directory, as locally. All messenger attachments are copied to a private
 per-lane directory on the worker (`~/.omp-sa-worker/direct/attachments`) after their
-SHA-256 is checked, and images are also sent inline. A direct lane does not take part
-in `remoteMemorySync`. To revoke access, change the worker's SSH policy; that does not
-stop a lane that is already running.
+SHA-256 is checked, and images are also sent inline. With `remoteMemorySync` (below),
+a direct lane shares explicit facts only when its directory is a checkout of HEAD's own
+project: the same Git origin and the same path inside the checkout. Uncommitted edits and
+new commits are fine; a linked worktree or a different repository runs without sharing,
+using the worker account's normal memory. To revoke access, change the worker's SSH
+policy; that does not stop a lane that is already running.
 
 **Optional project memory pull.** Before starting a **new** remote lane, set
 `"remoteMemorySync": true` in HEAD's private config if explicit facts retained

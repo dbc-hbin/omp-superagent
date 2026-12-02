@@ -7,6 +7,9 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { nativeRequestEnvelope } from "./native-request-envelope";
 import { nativeToolExchanges, nativeToolTurn } from "./native-tool-transport";
 
+/** Test-only HEAD environment: the lane_start placement for the memory proof. */
+export const memoryPlacementEnv = "OMP_SUPERAGENT_TEST_MEMORY_PLACEMENT";
+
 export const memoryFixture = {
   model: { provider: "socket-host-smoke", id: "local" },
   directory: ".sa-memory-proof",
@@ -124,7 +127,8 @@ export function nativeWorkerMemoryTurn(pi: ExtensionAPI, context: Context): Prom
         kickoff: "I will retain and learn the fixture's project facts on the enrolled worker.",
         brief: "Explicit project memory writes only.", model: f.model,
         modelReason: "The deterministic offline provider is the only fixture model.",
-        placement: { target: "remote" },
+        // A direct worker is selected by name and directory; an enrolled one by its default.
+        placement: JSON.parse(process.env[memoryPlacementEnv] ?? "null") ?? { target: "remote" },
       });
       return { content: ["The enrolled lane has been assigned to retain and learn the project facts."] };
     }

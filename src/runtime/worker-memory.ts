@@ -5,7 +5,7 @@ import { Value } from "@sinclair/typebox/value";
 import type { Lane, StorePort } from "../contracts";
 import type { prepareWorkerMemoryImport } from "../omp/worker-memory-import";
 import { parseWorkerMemoryPage } from "../worker/worker-memory-page";
-import { workerMemoryCheckoutStamp, workerMemoryRepositoryMatches } from "../worker/worker-repository";
+import { workerMemoryCheckoutStamp, workerMemoryRepositoryMatches, workerProjectIdentity } from "../worker/worker-repository";
 import { isDirectWorkspace, type WorkerProbe, type WorkerRegistration } from "../worker/worker-wire";
 import { successful, type RuntimeHost } from "./native-frames";
 
@@ -52,12 +52,55 @@ export function workerMemoryStatus(store: StorePort, laneId: string) {
   return { status: "unavailable" } as const;
 }
 
-/** Use the same checkout proof before redirecting a fresh worker bank and before importing it. */
-export async function verifyMemoryCheckout(lane: Pick<Lane, "cwd" | "repoRoot" | "remote">) {
+/** HEAD's checkout project that a direct lane proved at launch: origin and path inside the checkout. */
+export interface DirectMemoryProject { readonly root: string; readonly repoId: string; readonly subdir: string }
+
+const projectRecord = Type.Object({ root: Type.String({ minLength: 1 }), repoId: Type.String({ pattern: "^[0-9a-f]{64}$" }),
+  subdir: Type.String({ maxLength: 2048 }) }, exact);
+const projectKey = (id: string) => `worker-memory:project:${id}`;
+
+/** Record the project a direct lane proved at its first open; later pulls re-prove the same one. */
+export function recordDirectMemoryProject(store: StorePort, laneId: string, project: DirectMemoryProject): void {
+  store.setMeta(projectKey(laneId), JSON.stringify(project));
+}
+
+export function directMemoryProjectRecord(store: StorePort, laneId: string): DirectMemoryProject | undefined {
+  const raw = store.getMeta(projectKey(laneId));
+  if (!raw) return;
   try {
-    // Direct worker directories have no checkout proof and never use a private memory bank.
-    if (!lane.remote || isDirectWorkspace(lane.remote) || !lane.repoRoot) return;
-    const checkout = { ...lane.remote, repoRoot: lane.repoRoot, gitDir: join(lane.repoRoot, ".git") };
+    const value: unknown = JSON.parse(raw);
+    return Value.Check(projectRecord, value) ? value : undefined;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
+/** The project of HEAD's own workspace, when it is provable. A direct lane shares memory only for it. */
+export async function directMemoryProject(cwd: string): Promise<DirectMemoryProject | undefined> {
+  try {
+    const project = await workerProjectIdentity(cwd);
+    return project && join(project.root, project.subdir) === cwd ? project : undefined;
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    return undefined;
+  }
+}
+
+/** Use the same checkout proof before redirecting a fresh worker bank and before importing it.
+ * A direct lane's proof is HEAD's project (`project`), without a revision pin. */
+export async function verifyMemoryCheckout(lane: Pick<Lane, "cwd" | "repoRoot" | "remote">, project?: DirectMemoryProject) {
+  try {
+    const remote = lane.remote;
+    let checkout: Parameters<typeof workerMemoryRepositoryMatches>[1];
+    if (!remote) return;
+    if (isDirectWorkspace(remote)) {
+      if (!project || join(project.root, project.subdir) !== lane.cwd) return;
+      checkout = { repoId: project.repoId, subdir: project.subdir, repoRoot: project.root, gitDir: join(project.root, ".git") };
+    } else {
+      if (!lane.repoRoot || project) return;
+      checkout = { ...remote, repoRoot: lane.repoRoot, gitDir: join(lane.repoRoot, ".git") };
+    }
     const stamp = workerMemoryCheckoutStamp(lane.cwd, checkout);
     if (!stamp || !await workerMemoryRepositoryMatches(lane.cwd, checkout)) return;
     return () => workerMemoryCheckoutStamp(lane.cwd, checkout) === stamp;
@@ -80,25 +123,32 @@ export async function pullWorkerMemory(store: StorePort, lane: Pick<Lane,
   confirmIdleHead(): Promise<boolean>;
   ownsStatus(): boolean;
   canIndex(): boolean;
+  /** The project a direct lane proved at launch; required for a direct lane. */
+  project?: DirectMemoryProject;
 }) {
   const remote = lane.remote;
-  if (!remote || isDirectWorkspace(remote) || !lane.sessionId || !lane.repoRoot || join(lane.repoRoot, remote.subdir) !== lane.cwd) return;
+  if (!remote || !lane.sessionId) return;
+  const direct = isDirectWorkspace(remote) ? source.project : undefined;
+  if (isDirectWorkspace(remote) ? !direct
+    : !lane.repoRoot || join(lane.repoRoot, remote.subdir) !== lane.cwd) return;
   try {
     const dest = source.destination();
     if (!dest || !source.current()) return;
     const validEnrollment = (reg: WorkerRegistration) => reg.destination === source.registration.destination
-      && reg.identityFile === source.registration.identityFile && reg.transport === source.registration.transport
-      && reg.remoteCommand === source.registration.remoteCommand && reg.description.workerId === remote.workerId
-      && reg.description.stateDir === remote.stateDir && reg.description.repos.some(repo => repo.id === remote.repoId
-        && source.registration.description.repos.some(saved => saved.id === repo.id && saved.cwd === repo.cwd));
+      && reg.identityFile === source.registration.identityFile && reg.description.workerId === remote.workerId
+      && reg.description.stateDir === remote.stateDir && (isDirectWorkspace(remote)
+        ? reg.transport === "direct" && source.registration.transport === "direct" && reg.remoteCommand === source.registration.remoteCommand
+        : reg.description.repos.some(repo => repo.id === remote.repoId
+          && source.registration.description.repos.some(saved => saved.id === repo.id && saved.cwd === repo.cwd)));
     const reg = await source.lookup();
     if (!validEnrollment(reg) || !source.current()) return;
-    const [checkoutUnchanged, owner] = await Promise.all([verifyMemoryCheckout(lane), source.probe(reg)]);
+    const [checkoutUnchanged, owner] = await Promise.all([verifyMemoryCheckout(lane, direct), source.probe(reg)]);
     if (!checkoutUnchanged?.() || !source.current()
       || owner.memorySyncVersion !== 1 || owner.uncertain || !owner.socket || !owner.pidAlive || !owner.ownerAlive
       || !owner.sessionFile || owner.pid !== lane.pid || owner.sessionId !== lane.sessionId) return;
-    const origin = digest([remote.workerId, remote.stateDir, remote.repoId, remote.revision, remote.subdir,
-      lane.id, lane.cwd, lane.sessionId, lane.sessionFile]);
+    const origin = digest(isDirectWorkspace(remote)
+      ? [remote.workerId, remote.stateDir, "direct", remote.cwd, direct?.repoId, direct?.subdir, lane.id, lane.cwd, lane.sessionId, lane.sessionFile]
+      : [remote.workerId, remote.stateDir, remote.repoId, remote.revision, remote.subdir, lane.id, lane.cwd, lane.sessionId, lane.sessionFile]);
     const key = `worker-memory:cursor:${digest([dest.namespace, origin])}`;
     const { after, start, unchanged } = scanCursor(store.getMeta(key));
     const reply = await source.connection.request({ type: "get_worker_memory", after, ...(unchanged && { unchanged }) });

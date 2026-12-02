@@ -16,7 +16,7 @@ import { requireHostOwner } from "./host-owner-path";
 import { inspectInstalledOmp, resolveOmpCommand } from "./installed-omp";
 import type { DialogResponse, LanePresetSnapshot, LocalHostIdentity } from "../contracts";
 import type { WorkerHostProfile } from "../worker/worker-profile";
-import { WORKER_MEMORY_PROFILE_ENV, type WorkerMemoryBinding } from "../worker/worker-memory-storage";
+import { WORKER_MEMORY_PROFILE_ENV, type WorkerMemoryBinding, type WorkerMemoryLaunch } from "../worker/worker-memory-storage";
 import { activeManagedUlw, managedUlwLaunch, MANAGED_ULW_ENV, MANAGED_ULW_FIXTURE_ENV, MANAGED_ULW_FIXTURE_ROOT_ENV, validateManagedUlwPackage } from "./managed-super";
 
 const CONNECT_TIMEOUT_MS = 5_000;
@@ -53,6 +53,8 @@ export interface HostOptions {
   readonly prReviewOnly?: true;
   /** Target-owned launch policy, never decoded from an SSH request. */
   readonly worker?: WorkerHostProfile;
+  /** A direct worker lane's private memory bank under the account's native profile; never with `worker`. */
+  readonly privateMemory?: WorkerMemoryLaunch;
   socketPath: string;
   sessionFile: string;
   cwd: string;
@@ -488,7 +490,8 @@ async function launchHost(options: HostOptions, beforeSessionPrepare?: (memory?:
       throw new Error("Host log must be a private regular file owned by this user");
     }
     const manifestPath = path.join(launchDirectory, "owner.json");
-    const { env: _inheritedEnvironment, worker: _workerProfile, ...launchOptions } = options;
+    const { env: _inheritedEnvironment, worker: _workerProfile, privateMemory: _privateMemory, ...launchOptions } = options;
+    const memoryLaunch = options.worker?.memory ?? options.privateMemory;
     const helperPath = fileURLToPath(new URL("../host-sdk-helper.ts", import.meta.url));
     let manifest: Record<string, unknown> | undefined;
     let workerMemory: { binding: WorkerMemoryBinding; env: Record<string, string> } | undefined;
@@ -501,15 +504,16 @@ async function launchHost(options: HostOptions, beforeSessionPrepare?: (memory?:
     const { composition, prepared, deadline } = await managedUlwLaunch({ cwd: options.cwd, managedUlwPath,
       extensionPaths, configPath, parentConfigPath: process.env.OMP_SUPERAGENT_HOST_CONFIG, commandArgs: options.command.slice(1),
       ...(options.worker ? { worker: { extensionPaths: options.worker.extensionPaths, memory: options.worker.memory } } : {}),
+      ...(options.privateMemory ? { privateMemory: options.privateMemory } : {}),
       launchArgs: managedUlwPath === undefined ? [] : [...options.command.slice(1), ...await buildHostArgs(options, configPath)],
       env: options.env, bunCommand: [bun, "--no-env-file"] }, {
       stderr: log.fd, timeoutMs: START_TIMEOUT_MS, beforeManifest: () => beforeSessionPrepare?.(workerMemory?.binding),
       manifest: async composition => {
-        if (options.worker?.memory?.previous && !composition.workerMemory && !composition.workerMemoryDormant)
+        if (memoryLaunch?.previous && !composition.workerMemory && !composition.workerMemoryDormant)
           throw new Error("Worker memory cannot resume without its verified private bank");
-        if (composition.workerMemory && options.worker?.memory) {
+        if (composition.workerMemory && memoryLaunch) {
           const { prepareWorkerMemory } = await import("../worker/worker-memory-storage");
-          const privateMemory = prepareWorkerMemory(options.worker.memory, options, composition.workerMemory);
+          const privateMemory = prepareWorkerMemory(memoryLaunch, options, composition.workerMemory);
           // Discovery verified the actual native backend and scope with no overlay
           // override. Only redirect the opted-in native bank before journal preparation.
           const overlay = await fs.open(configPath, constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_TRUNC);

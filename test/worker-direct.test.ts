@@ -81,6 +81,25 @@ test("direct directory requests stay normalized data, never traversal or options
   })))).toThrow("Invalid worker request");
 });
 
+test("only a direct directory lane may name the project it shares memory for", () => {
+  const open = (ref: object, launch: object) => parseWorkerRequest(Buffer.from(JSON.stringify({
+    version: 1, op: "open", workerId: "worker-a", ref: { laneId: "lane-direct", generation: 1, ...ref }, launch: { subagentConcurrency: 1, ...launch } })));
+  const project = { repoId: "a".repeat(64), subdir: "packages/app" };
+  expect(open({ cwd: "~/src/app" }, { memorySync: true, memoryProject: project }).op).toBe("open");
+  expect(() => open({ cwd: "~/src/app" }, { memoryProject: project })).toThrow("memory project");
+  expect(() => open({ repoId: "a".repeat(64), revision: "b".repeat(40), subdir: "" }, { memorySync: true, memoryProject: project }))
+    .toThrow("memory project");
+  for (const subdir of ["../outside", "a//b", ".git", "a/./b"])
+    expect(() => open({ cwd: "~/src/app" }, { memorySync: true, memoryProject: { ...project, subdir } })).toThrow();
+});
+
+test("a fresh direct lane advertises the private memory opt-in like an enrolled one", () => {
+  const home = account();
+  const { value: { workerId } } = serve(home, { op: "describe" });
+  const ref = { laneId: "lane-memory", generation: 1, cwd: home };
+  expect(serve(home, { op: "probe", workerId, ref })).toMatchObject({ ok: true, value: { memoryLaunchVersion: 1, uncertain: false } });
+});
+
 test("attachment staging stores verified bytes privately under the lane and refuses a mismatched receipt", () => {
   const home = account();
   serve(home, { op: "describe" });

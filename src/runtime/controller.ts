@@ -58,7 +58,8 @@ import { HEAD_ROTATION_KEY, HEAD_SESSION_FILE_KEY, MIN_HEAD_IDLE_MS, activeHeadS
   type HeadLifecycleMode, type HeadRotation, type RotationAttestation, type RotationNative, type RotationResident } from "./head-rotation";
 import { selectsWorker, selectWorkerPlacement, workerPlacementReady } from "../worker/worker-placement";
 import { DeferredRoutingDrain, type RecoveryControl } from "./deferred-routing";
-import { pullWorkerMemory, verifyMemoryCheckout, workerMemoryStatus, type MemoryDestination } from "./worker-memory";
+import { directMemoryProject, directMemoryProjectRecord, pullWorkerMemory, recordDirectMemoryProject, verifyMemoryCheckout,
+  workerMemoryStatus, type MemoryDestination } from "./worker-memory";
 import { isDirectWorkspace, lookupWorker, remoteLanePaths, workerConnect, workerOpen, workerProbe, workerRef, workerStage } from "../worker/worker-wire";
 import type { RemotePlacement, WorkerProbe, WorkerRegistration, WorkerSelector } from "../worker/worker-wire";
 import { applySoulUpdate, replyVoiceProfile, soulSourceId, soulUpdateIntent } from "../omp/soul";
@@ -5219,9 +5220,12 @@ export class Superagent {
       if (restoring) this.store.setMeta(restoreModelKey(lane.id), JSON.stringify({ generation: lane.generation }));
       preflight = false;
       if (!remote) await mkdir(dirname(lane.sessionFile), { recursive: true, mode: 0o700 });
-      const memoryCheckout = remote && !restoring && remote.probe.memoryLaunchVersion === 1
-        && this.config.remoteMemorySync && lane.cwd === this.config.headCwd && this.memoryDestination(lane)
-        ? await verifyMemoryCheckout(lane) : undefined;
+      const memoryEligible = remote && !restoring && remote.probe.memoryLaunchVersion === 1
+        && this.config.remoteMemorySync && lane.cwd === this.config.headCwd && this.memoryDestination(lane);
+      // A direct lane proves HEAD's project (origin and path in the checkout), not a revision.
+      const memoryProject = memoryEligible && lane.remote && isDirectWorkspace(lane.remote)
+        ? await directMemoryProject(lane.cwd) : undefined;
+      const memoryCheckout = memoryEligible ? await verifyMemoryCheckout(lane, memoryProject) : undefined;
       const beforeLaunch = this.requireLane(lane.id);
       if (this.stopped || this.restartFence() || beforeLaunch.generation !== lane.generation
         || (beforeLaunch.workState !== "open" && !modelReadback && !restoringResumed(beforeLaunch.workState))) return null;
@@ -5237,10 +5241,14 @@ export class Superagent {
         subagentConcurrency: Math.floor(this.config.maxSubagents / this.config.maxHosts),
       };
       const memorySync = memoryCheckout?.() && !!this.memoryDestination(beforeLaunch);
-      if (memorySync) this.store.setMeta(`worker-memory:requested:${lane.id}`, "1");
+      if (memorySync) {
+        if (memoryProject) recordDirectMemoryProject(this.store, lane.id, memoryProject);
+        this.store.setMeta(`worker-memory:requested:${lane.id}`, "1");
+      }
       if (remote) this.store.setMeta(this.remoteOpenKey(lane), "pending");
       const started: { pid: number; localIdentity?: LocalHostIdentity } = remote
-        ? await this.adapters.workerOpen(remote.registration, workerRef(lane), { ...launch, ...(memorySync && { memorySync: true }) })
+        ? await this.adapters.workerOpen(remote.registration, workerRef(lane), { ...launch, ...(memorySync && { memorySync: true,
+          ...(memoryProject && { memoryProject: { repoId: memoryProject.repoId, subdir: memoryProject.subdir } }) }) })
         : await this.adapters.startHost({
           ...launch, command: this.config.command, cwd: lane.cwd, sessionFile: lane.sessionFile,
           ...(isPrReviewLane(this.store, lane.id) ? { prReviewOnly: true } : {}),
@@ -5354,6 +5362,7 @@ export class Superagent {
         ownsStatus, canIndex: () => ownsStatus() && headClear()
           && (!this.laneMutations || closing && this.laneMutations === 1 && this.memoryPull?.cancel === cancel)
           && this.pauseRevisions.get(lane.id) === pause && !this.store.hasWorkerMemoryHold(lane.id),
+        ...(isDirectWorkspace(remote) && { project: directMemoryProjectRecord(this.store, lane.id) }),
       });
     }).catch(() => {
       if (current()) this.store.tryWorkerMemoryMeta(`worker-memory:status:${lane.id}`,

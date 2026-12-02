@@ -21,14 +21,22 @@ export const workerMemoryBinding = Type.Object({
   bank: bankName,
   file: bankFile,
   proof: Type.Optional(bankFile),
+  /** A direct worker's lane bank is bound to the project it was proven for, not a revision. */
+  project: Type.Optional(Type.Object({
+    repoId: Type.String({ pattern: "^[0-9a-f]{64}(?![\\s\\S])" }),
+    subdir: Type.String({ maxLength: 2048 }),
+  }, strict)),
 }, strict);
 export type WorkerMemoryBinding = Readonly<Static<typeof workerMemoryBinding>>;
 const checkout = Type.Object({
   repoRoot: Type.String({ minLength: 1, maxLength: 4096 }),
   gitDir: Type.String({ minLength: 1, maxLength: 4096 }),
   repoId: Type.String({ pattern: "^[0-9a-f]{64}(?![\\s\\S])" }),
-  revision: Type.String({ pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})(?![\\s\\S])" }),
+  /** Absent for a direct worker: the lane may commit; its origin and subdirectory must still match. */
+  revision: Type.Optional(Type.String({ pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})(?![\\s\\S])" })),
   subdir: Type.String({ maxLength: 2048 }),
+  /** The lane's private reservation directory when it is not the checkout's Git directory. */
+  claim: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
 }, strict);
 export type WorkerMemoryCheckout = Readonly<Static<typeof checkout>>;
 export type WorkerMemoryLaunch = {
@@ -91,6 +99,10 @@ export function checkWorkerMemoryFiles(paths: ReturnType<typeof workerMemoryPath
 export function prepareWorkerMemory(request: WorkerMemoryLaunch, launch: {
   readonly sessionFile: string; readonly cwd: string;
 }, plan: WorkerMemoryPlan) {
+  const project = request.checkout.revision === undefined
+    ? { repoId: request.checkout.repoId, subdir: request.checkout.subdir } : undefined;
+  if (request.previous && !Bun.deepEquals(request.previous.project, project))
+    throw new WorkerRefusal("Worker memory project binding changed");
   const { bank, profile: { agentDir, dataDir, sessionsDir } } = plan;
   const profile = createHash("sha256").update(JSON.stringify([agentDir, dataDir, sessionsDir])).digest("hex");
   if (request.previous && (request.previous.profile !== profile || request.previous.bank !== bank
@@ -119,7 +131,7 @@ export function prepareWorkerMemory(request: WorkerMemoryLaunch, launch: {
     }
   }
   return {
-    binding: { key: request.key, bank, profile, file, ...(proof && { proof }) },
+    binding: { key: request.key, bank, profile, file, ...(proof && { proof }), ...(project && { project }) },
     config: { mnemopi: { dbPath: paths.base } },
     env: {
       [WORKER_MEMORY_ENV]: JSON.stringify({ key: request.key, bank, file, proof, agentDir, cwd: launch.cwd, checkout: request.checkout }),

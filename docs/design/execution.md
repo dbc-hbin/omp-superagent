@@ -92,8 +92,8 @@ stock Host there with the account's ordinary profile, environment and project in
 exactly as a local lane would; there is no clean-commit preflight, Git pin, checkout
 lease or startup refusal, and several lanes may share a directory. The same native lifecycle, ledger,
 private sockets and journals, generation seals, exit proofs, attach permits and the
-narrowed worker RPC allowlist apply. A direct lane does not take part in remote memory
-sync.
+narrowed worker RPC allowlist apply. A direct lane takes part in remote memory sync
+under its own project proof, described below.
 
 **Attachments.** Image attachments that the head has verified against the Gateway's
 SHA-256 receipt travel inline in the prompt RPC to any remote lane; the worker
@@ -112,6 +112,17 @@ workspace as HEAD**. Both ends must use Mnemopi's `per-project` mode, not
 bank and no previously shared project memories. Older sessions keep their
 original native store; neither it nor its contents are moved or removed.
 The controller never searches the worker's normal profile for historical records.
+
+An enrolled lane proves the same workspace by its repository identity, revision and
+subdirectory. A direct lane may edit and commit, so its proof is the **project**: HEAD
+records its own checkout's network origin and path inside the checkout when it opens
+the lane, and the worker accepts the opt-in only if the requested directory is a
+checkout of that origin at the same relative path (not a linked worktree or nested
+checkout). The lane-private bank records that project; every witnessed `retain`/`learn`
+and every pull re-proves it on both ends, without a revision pin. A directory that
+cannot be proven runs as an ordinary direct lane with the account's native memory, and
+nothing is pulled. A resumed direct lane must still be the same project, or its private
+bank does not reopen.
 
 | Native backend | As worker source | As HEAD destination |
 | --- | --- | --- |

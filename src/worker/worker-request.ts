@@ -40,6 +40,7 @@ const launch = Type.Object({
   }, strict)),
   subagentConcurrency: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
   memorySync: Type.Optional(Type.Literal(true)),
+  memoryProject: Type.Optional(Type.Object({ repoId, subdir: workspaceFields.subdir }, strict)),
 }, strict);
 const envelope = { version: Type.Literal(1) };
 const bound = { ...envelope, workerId: id, ref: laneRefSchema };
@@ -64,6 +65,13 @@ export function parseWorkerRequest(line: Buffer): Static<typeof request> {
   if (!Value.Check(request, payload)) throw new WorkerRefusal("Invalid worker request");
   if ((payload.op === "open" || payload.op === "attach" || payload.op === "probe" && payload.reconcile) && payload.ref.generation === 0)
     throw new WorkerRefusal("Invalid worker generation");
+  // Only a direct directory lane names the project it may share memory for; a restricted lane's checkout is its proof.
+  if (payload.op === "open" && payload.launch.memoryProject
+    && (!payload.launch.memorySync || !("cwd" in payload.ref)))
+    throw new WorkerRefusal("Invalid worker memory project");
+  const project = payload.op === "open" ? payload.launch.memoryProject?.subdir : undefined;
+  if (project && project.split("/").some(part => part === "" || part === "." || part === ".." || part.toLowerCase() === ".git"))
+    throw new WorkerRefusal("Invalid worker memory project");
   const selected = payload.op === "describe" ? payload.workspace : payload.ref;
   if (selected && "cwd" in selected) {
     if (!validDirectCwd(selected.cwd))

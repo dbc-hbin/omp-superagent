@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { addDirectWorker, addWorker, listWorkers } from "../src/worker/worker-registration";
 import { workerRepositoryHead, workerRepositoryIdentity } from "../src/worker/worker-repository";
-import { pullWorkerMemory, verifyMemoryCheckout, workerMemoryStatus } from "../src/runtime/worker-memory";
+import { directMemoryProject, pullWorkerMemory, verifyMemoryCheckout, workerMemoryStatus } from "../src/runtime/worker-memory";
 import { Store } from "../src/storage/store";
 import type { WorkerDescription, WorkerSelector } from "../src/worker/worker-wire";
 
@@ -114,6 +114,44 @@ test("an idle read that loses its enrollment or native owner cannot commit or ad
       expect(writes).toBe(0);
       expect(workerMemoryStatus(store, lane.id)).toBeNull();
     }
+  } finally { store.close(); }
+});
+
+test("a direct lane pulls for HEAD's project across new commits, but never without that exact project proof", async () => {
+  const { f, lane, store, probe } = await memoryFixture();
+  try {
+    const registration = { destination: "omarchy", transport: "direct" as const, remoteCommand: "omp-sa",
+      description: { workerId: "lab", stateDir: "/worker/state", platform: "linux" as const, capacity: 4, active: 1,
+        repos: [], transport: "direct" as const } };
+    const direct = { ...lane, repoRoot: null, remote: { workerId: "lab", stateDir: "/worker/state", cwd: "~/src/project" } };
+    const project = await directMemoryProject(f.cwd);
+    expect(project).toEqual({ root: f.cwd, repoId: f.repoId, subdir: "" });
+    expect(await directMemoryProject(join(f.cwd, "docs"))).toEqual({ root: f.cwd, repoId: f.repoId, subdir: "docs" });
+    expect(await directMemoryProject(f.root)).toBeUndefined();
+    let pages = 0;
+    const pull = (overrides: Partial<Parameters<typeof pullWorkerMemory>[2]> = {}) => pullWorkerMemory(store, direct, {
+      registration, lookup: async () => registration, probe, current: () => true, confirmIdleHead: async () => true,
+      ownsStatus: () => true, canIndex: () => true, project,
+      connection: { request: async () => { pages++; return { success: false }; } },
+      destination: () => ({ namespace: "original", receiptNamespace: "project", importPage() { return undefined; } }),
+      ...overrides,
+    });
+    await pull();
+    expect(pages).toBe(1);
+    // A direct lane may commit and edit: the project, not a revision, is the proof.
+    await writeFile(join(f.cwd, "uncommitted.txt"), "edit\n");
+    git(f.cwd, "commit", "--allow-empty", "-qm", "Committed during the lane");
+    await pull();
+    expect(pages).toBe(2);
+    await pull({ project: undefined });
+    await pull({ project: { ...project!, subdir: "docs" } });
+    const enrolled = { ...registration, transport: undefined, remoteCommand: undefined, identityFile: "/head/worker.key" };
+    await pull({ registration: enrolled, lookup: async () => enrolled });
+    expect(pages).toBe(2);
+    git(f.cwd, "remote", "set-url", "origin", "https://github.com/example/another.git");
+    await pull();
+    expect(pages).toBe(2);
+    expect(await verifyMemoryCheckout(direct, project)).toBeUndefined();
   } finally { store.close(); }
 });
 

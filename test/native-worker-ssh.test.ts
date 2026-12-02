@@ -525,6 +525,39 @@ sshTest("a direct worker opens any directory over an ordinary SSH alias like a l
   });
 }, 180_000);
 
+/** remoteMemorySync for a direct lane: a dirty clone of HEAD's project on the worker
+ * starts with a lane-private bank, and HEAD imports only its explicit facts. */
+sshTest("a direct worker lane in a clone of HEAD's project syncs explicit memory into HEAD", async () => {
+  const origin = "https://example.invalid/worker/direct-memory.git";
+  let workspace = "", checkout = "";
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args],
+    { cwd, env: { PATH: "/usr/bin:/bin", HOME: cwd, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" }, stdio: "ignore" });
+  await withDirectWorker({
+    async prepare({ head, target, agent, repo }) {
+      workspace = join(head, "project");
+      checkout = join(target, "project");
+      await mkdir(workspace);
+      git(workspace, "init", "-q");
+      await writeFile(join(workspace, "input.txt"), "shared project\n");
+      git(workspace, "add", "input.txt");
+      git(workspace, "-c", "user.name=Direct fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture input");
+      git(workspace, "remote", "add", "origin", origin);
+      git(target, "clone", "-q", "--local", "--no-hardlinks", workspace, checkout);
+      git(checkout, "remote", "set-url", "origin", origin);
+      // Unlike a restricted worker, uncommitted work in the checkout does not prevent sharing.
+      await writeFile(join(checkout, "draft.md"), "not committed\n");
+      await mkdir(join(target, memoryFixture.directory), { mode: 0o700 });
+      await writeFile(join(agent, "config.yml"), JSON.stringify({ ...offlineMnemopi, autolearn: { enabled: true },
+        models: { offline: true }, disabledProviders: nativeDisabledProviders,
+        extensions: [join(repo, "test/fixtures/native-extension.ts")] }), { mode: 0o600 });
+    },
+    config: async () => ({ headCwd: workspace, remoteMemorySync: true, idleMs: 12_000, model: "socket-host-smoke/local" }),
+    verify: ({ config, workerId, target, searchPath }) => verifyNativeWorkerMemory(config, {
+      workerHome: target, workerCwd: checkout, workerId, path: searchPath, placement: { worker: "direct-fixture", cwd: checkout },
+    }),
+  });
+}, 180_000);
+
 async function verifyDirectChatLane(config: Config, workerId: string, path: string, workerCwd: string) {
   const model = { provider: "socket-host-smoke", id: "local" };
   const provider = resolve(import.meta.dir, "fixtures/native-extension.ts");

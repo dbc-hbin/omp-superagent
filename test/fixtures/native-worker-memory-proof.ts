@@ -17,7 +17,7 @@ import { nativeDisabledProviders } from "./native-extension";
 import { offlineMnemopi } from "./native-memory";
 import { nativeJournalDispatches } from "./native-tool-transport";
 import { DecisionParityMessenger } from "./native-worker-decision-parity";
-import { memoryFixture as f, memoryFixtureVectors } from "./native-worker-memory-provider";
+import { memoryFixture as f, memoryFixtureVectors, memoryPlacementEnv } from "./native-worker-memory-provider";
 
 function projectBank(root: string): Promise<string> {
   return readdir(join(root, "banks")).then(banks => {
@@ -61,8 +61,10 @@ async function embeddingLabels(file: string): Promise<string[]> {
  * Do not give the in-process chat-parity controller a synthetic sink. */
 export async function verifyNativeWorkerMemory(config: Config, options: {
   readonly workerHome: string; readonly workerCwd: string; readonly workerId: string; readonly path: string;
+  /** Direct worker: the lane_start placement naming the worker and its directory. */
+  readonly placement?: { readonly worker: string; readonly cwd: string };
 }): Promise<void> {
-  const { workerHome, workerCwd, workerId, path } = options;
+  const { workerHome, workerCwd, workerId, path, placement } = options;
   const home = config.stateDir;
   const agent = join(home, ".omp", "agent");
   const memoryRoot = join(agent, "memory");
@@ -115,7 +117,8 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
   };
   const gateway = await startGateway(config, {
     messenger, onError: error => errors.push(error), managedUlwPath: join(import.meta.dir, "managed-super"),
-    headEnvironment: { HOME: home, USERPROFILE: home, PATH: path, LC_ALL: "C", PI_CODING_AGENT_DIR: agent, GIT_CONFIG_NOSYSTEM: "1" },
+    headEnvironment: { HOME: home, USERPROFILE: home, PATH: path, LC_ALL: "C", PI_CODING_AGENT_DIR: agent, GIT_CONFIG_NOSYSTEM: "1",
+      ...(placement && { [memoryPlacementEnv]: JSON.stringify(placement) }) },
   });
   try {
     await wait(() => gateway.status().head.ready, "The actual HEAD extension did not become ready in the isolated stock Host");
@@ -155,7 +158,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     }, "Worker never completed native retain/learn and entered the held turn");
     const lane = laneForRoute();
     assert(lane?.remote && lane.sessionId && lane.pid, "No authenticated remote lane owns the held native turn");
-    expect(lane).toMatchObject({ generation: 1, cwd: config.headCwd, remote: { workerId } });
+    expect(lane).toMatchObject({ generation: 1, cwd: config.headCwd, remote: { workerId, ...(placement && { cwd: placement.cwd }) } });
     const journalMode = (await stat(lane.sessionFile)).mode & 0o777;
     expect(journalMode & 0o022).toBe(0);
     const registration = await lookupWorker(home, lane.remote);

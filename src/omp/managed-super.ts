@@ -4,7 +4,8 @@ import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { WorkerHostProfile } from "../worker/worker-profile";
-import type { WorkerMemoryPlan } from "../worker/worker-memory-storage";
+import type { WorkerMemoryLaunch, WorkerMemoryPlan } from "../worker/worker-memory-storage";
+import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { NativeProfile, NativeProfileBinding, NativeProfilePaths } from "./native-sessions";
 
 const projectRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -202,6 +203,8 @@ export type ManagedUlwLaunchInput = {
   /** Exact native OMP argv, including the original command's flags and generated Host args; no executable prefix. */
   launchArgs: string[];
   worker?: Pick<WorkerHostProfile, "extensionPaths" | "memory">;
+  /** A direct worker lane's opt-in private bank under the native profile. */
+  privateMemory?: WorkerMemoryLaunch;
   expectedNativeProfile?: NativeProfile;
 };
 type ManagedUlwLaunchOptions = Omit<ManagedUlwLaunchInput, "managedUlwPath"> & {
@@ -365,16 +368,8 @@ async function workerLaunchComposition(input: ManagedUlwLaunchInput & {
   if (memory.status !== "enabled") throw new Error(memoryBlockReason(memory));
   let workerMemory: WorkerMemoryPlan | undefined;
   if (input.worker.memory && memory.backend === "mnemopi") {
-    const { cfgMnemopiBank, cfgMnemopiScoping } = await import("@oh-my-pi/pi-coding-agent/mnemopi/settings");
-    const { computeMnemopiBankScope } = await import("@oh-my-pi/pi-coding-agent/mnemopi/config");
-    const configured = settings.rawValue(cfgMnemopiScoping);
-    if ((configured === undefined || cfgMnemopiScoping.accepts(configured)) && cfgMnemopiScoping.get(settings) === "per-project") {
-      const { nativeMemoryProjectCwd, resolveNativeProfile, sdkNativeProfilePaths } = await import("./native-sessions");
-      workerMemory = {
-        bank: computeMnemopiBankScope(cfgMnemopiBank.get(settings), nativeMemoryProjectCwd(input.cwd), "per-project").retainBank,
-        profile: resolveNativeProfile(sdkNativeProfilePaths(parsed.launchAgentDir)),
-      };
-    }
+    const { resolveNativeProfile, sdkNativeProfilePaths } = await import("./native-sessions");
+    workerMemory = await privateMemoryPlan(settings, input.cwd, resolveNativeProfile(sdkNativeProfilePaths(parsed.launchAgentDir)));
   }
   if (input.worker.memory?.previous && memory.backend === "mnemopi" && !workerMemory)
     throw new Error("Worker memory cannot resume with a different native backend or bank scope");
@@ -384,6 +379,16 @@ async function workerLaunchComposition(input: ManagedUlwLaunchInput & {
   const extensionPaths = [...new Set([...input.extensionPaths, managed, ...input.worker.extensionPaths])];
   return { extensionPaths, noExtensions: true, memoryWriteDir: null, workerMemory,
     ...(input.worker.memory?.previous && memory.backend !== "mnemopi" && { workerMemoryDormant: true }) };
+}
+
+/** A lane-private per-project bank, only when the effective native Mnemopi scoping is per-project. */
+async function privateMemoryPlan(settings: Settings, cwd: string, profile: NativeProfile): Promise<WorkerMemoryPlan | undefined> {
+  const { cfgMnemopiBank, cfgMnemopiScoping } = await import("@oh-my-pi/pi-coding-agent/mnemopi/settings");
+  const { computeMnemopiBankScope } = await import("@oh-my-pi/pi-coding-agent/mnemopi/config");
+  const configured = settings.rawValue(cfgMnemopiScoping);
+  if ((configured !== undefined && !cfgMnemopiScoping.accepts(configured)) || cfgMnemopiScoping.get(settings) !== "per-project") return;
+  const { nativeMemoryProjectCwd } = await import("./native-sessions");
+  return { bank: computeMnemopiBankScope(cfgMnemopiBank.get(settings), nativeMemoryProjectCwd(cwd), "per-project").retainBank, profile };
 }
 
 async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedUlwLaunchComposition> {
@@ -556,10 +561,16 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
     throw new Error("Native profile changed during launch discovery");
   const { memory } = await ensureManagedMemory(current, memoryWriteDir);
   if (memory.status !== "enabled") throw new Error(memoryBlockReason(memory));
+  // A direct lane's opt-in bank follows the same per-project rule as an isolated worker's.
+  const workerMemory = input.privateMemory && memory.backend === "mnemopi"
+    ? await privateMemoryPlan(settings, input.cwd, nativeProfile) : undefined;
+  if (input.privateMemory?.previous && memory.backend === "mnemopi" && !workerMemory)
+    throw new Error("Worker memory cannot resume with a different native backend or bank scope");
   // Recheck the earlier observation before handing off to journal preparation.
   if (!matchesNativeProfile(sdkNativeProfilePaths(settings.getAgentDir()), nativeProfile))
     throw new Error("Native profile changed during launch discovery");
-  return { ...composition, memoryWriteDir, ...roots };
+  return { ...composition, memoryWriteDir, ...roots, ...(workerMemory && { workerMemory }),
+    ...(input.privateMemory?.previous && memory.backend !== "mnemopi" && { workerMemoryDormant: true }) };
 }
 
 /** Serialized source preparation only. No Gateway, account adapter, or Host starts here. */

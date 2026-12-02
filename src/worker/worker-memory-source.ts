@@ -170,7 +170,7 @@ export function bindWorkerMemorySource(session: AgentSession, binding: { readonl
   const state = session.getMnemopiSessionState();
   if (!state || state.aliasOf || state.session !== session) unavailable();
   const memory = state.getScopedRetainTarget().memory;
-  const claim = { gitDir: identity.checkout.gitDir, attempt };
+  const claim = { gitDir: identity.checkout.claim ?? identity.checkout.gitDir, attempt };
   const checkoutStamp = () => ownsCheckout(claim) ? workerMemoryCheckoutStamp(origin.cwd, identity.checkout) : null;
   const verifiedCheckout = async (stamp: string) => {
     try {
