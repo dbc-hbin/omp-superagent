@@ -3,10 +3,11 @@ import { closeSync, constants, fstatSync, lstatSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { Type, type Static } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
+import { workerOwnerWasNotSpawned } from "../omp/host";
 import { releaseCheckout } from "./worker-checkout";
 import { workerMemoryBinding, type WorkerMemoryBinding } from "./worker-memory-storage";
 import { WorkerRefusal } from "./worker-request";
-import type { WorkerLaneRef, WorkerPolicy } from "./worker-wire";
+import { workerCheckoutSchema, type WorkerLaneRef, type WorkerPolicy } from "./worker-wire";
 
 export const workerPid = Type.Integer({ minimum: 1, maximum: 0x7fffffff });
 const sessionId = Type.String({ minLength: 1, maxLength: 512 });
@@ -43,6 +44,7 @@ const receiptFields = {
   repoId: Type.String(),
   revision: Type.String(),
   subdir: Type.String(),
+  workerCheckout: Type.Optional(workerCheckoutSchema),
   repoRoot: Type.String(),
   gitDir: Type.String(),
   launchDigest: Type.String({ pattern: "^[0-9a-f]{64}$" }),
@@ -65,8 +67,11 @@ export type WorkerReceipt = Readonly<Static<typeof receipt>>;
 export type WorkerIdentity = Readonly<Static<typeof identity>>;
 type ReservedReceipt = Extract<WorkerReceipt, { phase: "reserved" }>;
 type Retirement = { readonly sessionId: string; readonly clean: boolean; readonly cleanup: () => void }
-  | { readonly journalHeld: true; readonly cleanup: () => void };
-type WorkerSeal = Pick<WorkerLaneRef, "generation" | "repoId" | "revision" | "subdir"> & { readonly repoRoot: string };
+  | { readonly journalHeld: true; readonly cleanup: () => void }
+  | { readonly unspawnedError: unknown };
+type WorkerSeal = Pick<WorkerLaneRef, "generation" | "repoId" | "revision" | "subdir"> & {
+  readonly repoRoot: string; readonly workerCheckout: string | null;
+};
 const occupied = "phase NOT IN ('released', 'checkout-released')";
 
 function decode(row: { readonly data: string } | null): WorkerReceipt | null {
@@ -81,9 +86,16 @@ export class WorkerLedger {
   readonly #capacity: number;
 
   static count(policy: WorkerPolicy): number {
-    if (!lstatSync(join(policy.stateDir, "worker.sqlite"), { throwIfNoEntry: false })) return 0;
+    return WorkerLedger.occupancy(policy).length;
+  }
+
+  static occupancy(policy: WorkerPolicy): readonly WorkerLaneRef[] {
+    if (!lstatSync(join(policy.stateDir, "worker.sqlite"), { throwIfNoEntry: false })) return [];
     const ledger = new WorkerLedger(policy, "read");
-    try { return ledger.active().length; } finally { ledger.close(); }
+    try {
+      return ledger.active().map(({ laneId, generation, repoId, revision, subdir, workerCheckout }) =>
+        ({ laneId, generation, repoId, revision, subdir, ...(workerCheckout && { workerCheckout }) }));
+    } finally { ledger.close(); }
   }
 
   constructor(policy: WorkerPolicy, mode: "read" | "write" = "write") {
@@ -105,11 +117,13 @@ export class WorkerLedger {
         CREATE TABLE IF NOT EXISTS worker_lanes (id TEXT PRIMARY KEY, phase TEXT NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS worker_seals (
           id TEXT PRIMARY KEY, generation INTEGER NOT NULL, repoId TEXT NOT NULL,
-          revision TEXT NOT NULL, subdir TEXT NOT NULL, repoRoot TEXT NOT NULL
+          revision TEXT NOT NULL, subdir TEXT NOT NULL, repoRoot TEXT NOT NULL, workerCheckout TEXT
         );
       `);
       if (mode === "write") this.#db.transaction(() => {
         this.#db.query("INSERT OR IGNORE INTO worker_identity VALUES (1, ?)").run(policy.workerId);
+        if (!this.#db.query<{ name: string }, []>("PRAGMA table_info(worker_seals)").all().some(col => col.name === "workerCheckout"))
+          this.#db.exec("ALTER TABLE worker_seals ADD COLUMN workerCheckout TEXT");
       }).immediate();
       const row = this.#db.query<{ worker_id: string }, []>("SELECT worker_id FROM worker_identity WHERE singleton = 1").get();
       if (row?.worker_id !== policy.workerId) throw new WorkerRefusal("Worker storage belongs to a different enrollment");
@@ -137,8 +151,9 @@ export class WorkerLedger {
 
   #sealedGeneration(ref: WorkerLaneRef, repoRoot: string): number | undefined {
     const seal = this.#db.query<WorkerSeal, [string]>(
-      "SELECT generation, repoId, revision, subdir, repoRoot FROM worker_seals WHERE id = ?").get(ref.laneId);
-    if (seal && (seal.repoId !== ref.repoId || seal.revision !== ref.revision || seal.subdir !== ref.subdir || seal.repoRoot !== repoRoot))
+      "SELECT generation, repoId, revision, subdir, repoRoot, workerCheckout FROM worker_seals WHERE id = ?").get(ref.laneId);
+    if (seal && (seal.repoId !== ref.repoId || seal.revision !== ref.revision || seal.subdir !== ref.subdir
+      || seal.repoRoot !== repoRoot || seal.workerCheckout !== (ref.workerCheckout ?? null)))
       throw new WorkerRefusal("Worker lane has a different durable checkout binding");
     return seal?.generation;
   }
@@ -157,8 +172,8 @@ export class WorkerLedger {
       // Keep any previous exit/session receipt intact. Reserve and seal use the
       // same immediate transaction: either a launch is already admitted, or
       // even an open request that arrives after this reply must refuse.
-      this.#db.query("INSERT OR REPLACE INTO worker_seals VALUES (?, ?, ?, ?, ?, ?)")
-        .run(ref.laneId, ref.generation, ref.repoId, ref.revision, ref.subdir, repoRoot);
+      this.#db.query("INSERT OR REPLACE INTO worker_seals (id, generation, repoId, revision, subdir, repoRoot, workerCheckout) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(ref.laneId, ref.generation, ref.repoId, ref.revision, ref.subdir, repoRoot, ref.workerCheckout ?? null);
       return true;
     });
     return options.reconcile ? confirm.immediate() : confirm();
@@ -185,11 +200,13 @@ export class WorkerLedger {
     }).immediate();
   }
 
-  #replaceCurrent(current: WorkerReceipt, replacement: () => WorkerReceipt): boolean {
+  #replaceCurrent(current: WorkerReceipt, replacement: (actual: WorkerReceipt) => WorkerReceipt | null): boolean {
     return this.#db.transaction(() => {
       const actual = this.get(current.laneId);
       if (actual?.attempt !== current.attempt || actual.phase !== current.phase) return false;
-      this.#write(replacement());
+      const next = replacement(actual);
+      if (!next) return false;
+      this.#write(next);
       return true;
     }).immediate();
   }
@@ -198,18 +215,25 @@ export class WorkerLedger {
     return this.#replaceCurrent(current, () => next);
   }
 
-  retire(current: WorkerReceipt, exit?: Retirement): boolean {
-    return this.#replaceCurrent(current, () => {
-      exit?.cleanup();
+  retire(observed: WorkerReceipt, retirement?: Retirement): boolean {
+    return this.#replaceCurrent(observed, current => {
+      // No-owner proof is valid only in the live producer of this exact
+      // launch. It says nothing about the journal the SDK was allowed to prepare.
+      if (retirement && "unspawnedError" in retirement && (current.phase !== "launching"
+        || current.launcherPid !== process.pid || !current.checkoutIdentity
+        || !workerOwnerWasNotSpawned(retirement.unspawnedError, current.attempt)))
+        return null;
+      if (retirement && "cleanup" in retirement) retirement.cleanup();
       releaseCheckout(current);
-      const { laneId, generation, repoId, revision, subdir, repoRoot, gitDir, attempt, launcherPid, launchDigest,
+      const { laneId, generation, repoId, revision, subdir, workerCheckout, repoRoot, gitDir, attempt, launcherPid, launchDigest,
         journalDirectory, checkoutIdentity, memory } = current;
-      const verified = exit && "sessionId" in exit ? exit : undefined;
+      const verified = retirement && "sessionId" in retirement ? retirement : undefined;
       const sessionId = verified?.sessionId ?? current.sessionId;
       const binding = { laneId, generation, repoId, revision, subdir, repoRoot, gitDir, attempt, launcherPid, launchDigest,
+        ...(workerCheckout && { workerCheckout }),
         sessionId, ...(journalDirectory && { journalDirectory }), ...(checkoutIdentity && { checkoutIdentity }),
         ...(sessionId !== null && memory ? { memory } : {}) };
-      if (exit && "journalHeld" in exit) return { ...binding, phase: "checkout-released" };
+      if (retirement && !verified) return { ...binding, phase: "checkout-released" };
       return { ...binding, phase: "released", ...(verified?.clean && { exitVerified: true }) };
     });
   }

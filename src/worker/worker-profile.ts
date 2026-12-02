@@ -1,25 +1,26 @@
 import { Database } from "bun:sqlite";
 import { lstatSync, realpathSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { readWorkerFile } from "./worker-registration";
-import { gitWorkerRepository } from "./worker-repository";
+import { assertWorkerWorkspaceStartup, workerDotenvFiles } from "./worker-project-startup";
 import { WorkerRefusal } from "./worker-request";
-import { trustedWorkerPath, workerInstallRoot } from "./worker-trust";
-import type { WorkerPolicy, WorkerRepo } from "./worker-wire";
+import { trustedWorkerPath, workerCommandPath, workerInstallRoot, workerPathContains } from "./worker-trust";
+import type { WorkerPolicy } from "./worker-wire";
 import type { WorkerMemoryLaunch } from "./worker-memory-storage";
 
 export interface WorkerHostProfile {
-  readonly config: Readonly<Record<string, unknown>>;
+  readonly config: Readonly<Record<string, unknown> & ReturnType<typeof assertWorkerWorkspaceStartup>>;
   readonly flags: readonly string[];
   readonly extensionPaths: readonly string[];
   readonly managedUlwPath: string;
+  readonly trustedWorkspaceRoot?: string;
   readonly memory?: WorkerMemoryLaunch;
 }
 
 const flags = ["--no-extensions", "--no-lsp"] as const;
 // --no-extensions is necessary but does not suppress all stock custom tool and
 // MCP discovery. Keep only the explicitly composed OMP extension roots and
-// builtin resources. Reject independent project config before the CLI starts.
+// builtin resources; opting in to project data never enables executable discovery.
 const config = {
   disabledProviders: ["native", "agent-plugins", "agents", "agents-md", "claude", "claude-md", "claude-plugins",
     "cline", "codex", "cursor", "custom-context", "gemini", "github", "mcp-json", "opencode", "skillshare",
@@ -28,11 +29,6 @@ const config = {
   marketplace: { autoUpdate: false },
   skills: { customDirectories: [], enablePiProject: false, enableAgentsProject: false, enableClaudeProject: false },
 };
-const dotenv = [".env", ".env.local", ".env.development", ".env.development.local",
-  ".env.production", ".env.production.local", ".env.test", ".env.test.local"];
-const projectInputs = [...dotenv, "bunfig.toml", ".omp", ".pi", ".claude", ".codex", ".cursor", ".gemini",
-  ".opencode", ".agent", ".agents", ".cline", ".windsurf", ".codeium", ".omp-plugin", ".claude-plugin",
-  "mcp.json", ".mcp.json", ".vscode/mcp.json", "opencode.json", "opencode.jsonc", "WATCHDOG.yml", "WATCHDOG.yaml"];
 const providerEnvironment = [
   "ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY", "COPILOT_GITHUB_TOKEN",
   "AZURE_OPENAI_API_KEY", "GROQ_API_KEY", "CEREBRAS_API_KEY", "XAI_API_KEY", "OPENROUTER_API_KEY",
@@ -43,27 +39,7 @@ const providerEnvironment = [
   "SCW_SECRET_KEY", "OTARI_API_KEY",
 ] as const;
 
-const controls = /[\u0000-\u001f\u007f]/;
 const appData = ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] as const;
-const gitSettings = [
-  /^core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf|eol|safecrlf)$/,
-  /^extensions\.objectformat$/,
-  /^remote\.[A-Za-z0-9._/-]+\.(url|pushurl|fetch|push|tagopt|prune|prunetags|mirror|followremotehead)$/,
-  /^branch\.[A-Za-z0-9._/-]+\.(remote|merge|rebase|pushremote|description)$/,
-  /^user\.(name|email|useconfigonly)$/,
-];
-
-/** Stock sources read cwd, its Git root and, for plugin registries, ancestors above the root. */
-export function assertWorkerWorkspaceStartup(cwd: string, home: string): void {
-  for (let dir = cwd; ; dir = dirname(dir)) {
-    if (dir === home || (dir !== cwd && ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"].includes(dir))) break;
-    for (const name of projectInputs) {
-      if (lstatSync(join(dir, name), { throwIfNoEntry: false }))
-        throw new WorkerRefusal(`Worker startup refuses project configuration (${name}); use a checkout without ambient OMP inputs`);
-    }
-    if (dirname(dir) === dir) break;
-  }
-}
 
 function readProfileFile(path: string, mode?: number): Buffer | undefined {
   try { return readWorkerFile(path, mode); }
@@ -159,20 +135,6 @@ function workerProfileInputs(agent: string, repos: WorkerPolicy["repos"]) {
   return { disabledProviders: [...disabledProviders], extensionPaths };
 }
 
-function pathEnvironment(source: NodeJS.ProcessEnv, repos: WorkerPolicy["repos"]): string {
-  const dirs = new Set<string>();
-  for (const raw of (source.PATH ?? "").split(delimiter)) {
-    if (!isAbsolute(raw) || controls.test(raw)) continue;
-    try { dirs.add(trustedWorkerPath(realpathSync(raw), repos, "directory")); }
-    catch (error) {
-      if (!(error instanceof WorkerRefusal) && !(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
-    }
-  }
-  for (const dir of ["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
-    if (lstatSync(dir, { throwIfNoEntry: false })) dirs.add(realpathSync(dir));
-  return [...dirs].join(delimiter);
-}
-
 /** Project checks and target profile checks run before either OMP or the SDK preparation process starts. */
 export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: NodeJS.ProcessEnv = process.env) {
   const { repos, stateDir, command } = policy;
@@ -180,7 +142,10 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
   if (command.length !== 1 || executable === undefined)
     throw new WorkerRefusal("Worker startup requires one enrolled stock OMP executable, with no extra arguments");
   const home = trustedWorkerPath(source.HOME ?? "", repos, "directory");
-  assertWorkerWorkspaceStartup(cwd, home);
+  const repo = repos.filter(repo => workerPathContains(repo.cwd, cwd))
+    .sort((left, right) => right.cwd.length - left.cwd.length)[0];
+  const trustedWorkspaceRoot = repo?.trustedCheckout ? repo.cwd : undefined;
+  const projectSettings = assertWorkerWorkspaceStartup(cwd, home, trustedWorkspaceRoot);
   assertWorkerWorkspaceStartup(stateDir, home);
   trustedWorkerPath(executable, repos, "file");
   trustedWorkerPath(workerInstallRoot, repos, "directory");
@@ -196,14 +161,17 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
   const defaultAgent = join(root, "agent");
   const agent = trustedWorkerPath((profileName ? undefined : source.PI_CODING_AGENT_DIR) || defaultAgent, repos, "profile");
   const env: Record<string, string> = {
-    HOME: home, PATH: pathEnvironment(source, repos), PI_CODING_AGENT_DIR: agent,
+    HOME: home, PATH: workerCommandPath(source, repos), PI_CODING_AGENT_DIR: agent,
     ...(profileName ? { OMP_PROFILE: profileName } : {}),
     // Stock OMP can also ask Git about the current workspace during startup.
     GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "core.fsmonitor", GIT_CONFIG_VALUE_0: "false",
     GIT_CONFIG_KEY_1: "core.hooksPath", GIT_CONFIG_VALUE_1: "/dev/null",
   };
-  for (const name of ["LANG", "LC_ALL", "LC_CTYPE", "NO_COLOR", ...providerEnvironment]) {
+  // An opted-in project can have local Git filters and ordinary project scripts.
+  // Authenticate OMP from its private stored profile, not secrets inherited by subprocesses.
+  const providerEnv = trustedWorkspaceRoot ? [] : providerEnvironment;
+  for (const name of ["LANG", "LC_ALL", "LC_CTYPE", "NO_COLOR", ...providerEnv]) {
     const value = source[name];
     if (value && !value.includes("\0")) env[name] = value;
   }
@@ -225,7 +193,7 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
     }
   }
   for (const dir of new Set([home, base, root, agent])) {
-    if ([...dotenv, ".bunfig.toml", "bunfig.toml"].some(name => lstatSync(join(dir, name), { throwIfNoEntry: false })))
+    if ([...workerDotenvFiles, ".bunfig.toml", "bunfig.toml"].some(name => lstatSync(join(dir, name), { throwIfNoEntry: false })))
       throw new WorkerRefusal("Worker startup does not read target dotenv or Bun preload configuration; use the target profile's stored auth");
   }
   for (const dir of pluginRoots) {
@@ -241,28 +209,13 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
   }
   const { disabledProviders, extensionPaths } = workerProfileInputs(agent, repos);
   assertWorkerAuthDatabase(join(authDbRoot, "agent.db"));
-  return { env, profile: { config: { ...config, disabledProviders }, flags, extensionPaths }, executable };
+  return { env, profile: { config: { ...projectSettings, ...config, disabledProviders }, flags, extensionPaths, trustedWorkspaceRoot }, executable };
 }
 
 export async function workerManagedUlwPath(repos: WorkerPolicy["repos"]): Promise<string> {
   const { activeManagedUlw } = await import("../omp/managed-super");
   try { return trustedWorkerPath(activeManagedUlw(), repos, "directory"); }
   catch (cause) { throw new WorkerRefusal("Worker requires an active operator-installed managed superkit outside enrolled checkouts", { cause }); }
-}
-
-/** Stock Git may interpret more configuration than the read-only checkout verifier. */
-export async function assertWorkerGitStartup(repo: WorkerRepo): Promise<void> {
-  const metadata = join(repo.cwd, ".git");
-  const configFile = join(metadata, "config");
-  const stat = lstatSync(configFile, { throwIfNoEntry: false });
-  if (!stat?.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0 ||
-      lstatSync(join(metadata, "config.worktree"), { throwIfNoEntry: false }))
-    throw new WorkerRefusal("Worker startup requires an owned regular Git config without worktree overrides");
-  const values = await gitWorkerRepository(repo.cwd, ["config", "--local", "--no-includes", "--null", "--list"]);
-  if (!values?.endsWith("\0") || values.slice(0, -1).split("\0").some(entry => {
-    const key = entry.split("\n", 1)[0] ?? "";
-    return !gitSettings.some(allowed => allowed.test(key));
-  })) throw new WorkerRefusal("Worker startup refuses nonstandard local Git configuration (including hooks, filters and includes)");
 }
 
 /** Required public launch switches must be advertised by the enrolled binary, not the bundled SDK. */

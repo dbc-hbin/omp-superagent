@@ -277,7 +277,7 @@ export type ManagedUlwLaunchInput = {
   commandArgs: string[];
   /** Exact native OMP argv, including the original command's flags and generated Host args; no executable prefix. */
   launchArgs: string[];
-  worker?: Pick<WorkerHostProfile, "extensionPaths" | "memory">;
+  worker?: Pick<WorkerHostProfile, "extensionPaths" | "memory" | "trustedWorkspaceRoot">;
   expectedNativeProfile?: NativeProfile;
 };
 type ManagedUlwLaunchOptions = Omit<ManagedUlwLaunchInput, "managedUlwPath"> & {
@@ -425,11 +425,11 @@ export async function managedUlwLaunchComposition(input: ManagedUlwLaunchInput):
 }
 
 async function workerLaunchComposition(input: ManagedUlwLaunchInput & {
-  worker: Pick<WorkerHostProfile, "extensionPaths" | "memory">;
+  worker: NonNullable<ManagedUlwLaunchInput["worker"]>;
 }): Promise<ManagedUlwLaunchComposition> {
-  const { assertWorkerWorkspaceStartup } = await import("../worker/worker-profile");
+  const { assertWorkerWorkspaceStartup } = await import("../worker/worker-project-startup");
   const { homedir } = await import("node:os");
-  assertWorkerWorkspaceStartup(input.cwd, homedir());
+  assertWorkerWorkspaceStartup(input.cwd, homedir(), input.worker.trustedWorkspaceRoot);
   const { parseNativeLaunch } = await import("./native-launch-profile");
   const parsed = await parseNativeLaunch(input.launchArgs);
   if (!parsed.noExtensions || !parsed.noLsp)

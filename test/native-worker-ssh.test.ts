@@ -6,14 +6,17 @@ import { userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
+import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent";
 import { hostPaths, loadConfig, type Config } from "../src/config/config";
+import type { Inbound, InboundAttachmentBatch } from "../src/contracts";
 import { HostConnection, startHost } from "../src/omp/host";
 import { hostOwnerExecutable } from "../src/omp/host-owner-path";
 import { Superagent } from "../src/runtime/controller";
 import { Store } from "../src/storage/store";
 import { DecisionParityMessenger, verifyWorkerDecisionParity } from "./fixtures/native-worker-decision-parity";
+import { fixtureAttachmentSpool } from "./fixtures/inbound-attachments";
 import { waitForFixtureProcessExit } from "./fixtures/host-fixture-processes";
-import { selectWorkerPlacement } from "../src/worker/worker-placement";
+import { selectWorkerPlacement, workerPlacementReady } from "../src/worker/worker-placement";
 import { lookupWorker, remoteLanePaths, workerConnect, workerOpen, workerProbe, workerRef, type WorkerLaneRef,
   type WorkerRegistration } from "../src/worker/worker-wire";
 import { nativeTestArgv } from "./fixtures/native-command";
@@ -28,6 +31,14 @@ async function within<T>(promise: Promise<T>, label: string): Promise<T> {
   const timer = setTimeout(() => deadline.reject(new Error(`Timed out waiting for ${label}`)), 25_000);
   try { return await Promise.race([promise, deadline.promise]); }
   finally { clearTimeout(timer); }
+}
+
+function nativeUserText(transcript: string): string[] {
+  return parseSessionEntries(transcript).flatMap(entry => {
+    if (entry.type !== "message" || entry.message.role !== "user") return [];
+    const content = entry.message.content;
+    return typeof content === "string" ? [content] : content.flatMap(block => block.type === "text" ? [block.text] : []);
+  });
 }
 
 async function shutdownFixture(host: HostConnection) {
@@ -94,7 +105,8 @@ async function verifyNativeBridge(options: {
 
 /** Real head controller + stock OMP; only the external messenger and inference
  * provider are fixtures. Head and worker have different homes and checkouts. */
-async function verifyChatLane(config: Config, enrollment: string, path: string, workerCwd: string) {
+async function verifyChatLane(config: Config, enrollment: string, path: string, workerCwd: string,
+  current: { repoId: string; local: string; remote: string }) {
   const model = { provider: "socket-host-smoke", id: "local" };
   const provider = resolve(import.meta.dir, "fixtures/native-extension.ts");
   const agent = join(config.stateDir, ".omp/agent");
@@ -106,6 +118,28 @@ async function verifyChatLane(config: Config, enrollment: string, path: string, 
   const errors: unknown[] = [];
   const runtime = new Superagent(config, store, messenger, resolve(import.meta.dir, "../src/lane-extension.ts"), error => errors.push(error));
   const route = { platform: "discord" as const, accountId: "2", authorityId: "1", guildId: "3", channelId: "4", threadId: "50" };
+  const currentRoute = { ...route, threadId: "51" };
+  const voice = Buffer.alloc(1024 * 1024 + 7, 0x81);
+  voice.write("OggS");
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=", "base64");
+  const voiceRef = "https://cdn.discordapp.com/attachments/4/81/voice.ogg?signature=private-voice";
+  const imageRef = "https://cdn.discordapp.com/attachments/4/82/picture.png?signature=private-image";
+  const authorizedAttachments = new Map([[voiceRef, voice], [imageRef, png]]);
+  const noteRef = "https://cdn.discordapp.com/attachments/4/83/test-note.txt";
+  const note = Buffer.from("Input attached to the initial worker-current request.");
+  Object.assign(messenger, {
+    openAttachment: (batch: InboundAttachmentBatch, signal: AbortSignal) => fixtureAttachmentSpool(config.stateDir, batch, signal,
+      async (source, attachment) => {
+        if (attachment.url === noteRef) {
+          expect(source).toEqual(currentRoute);
+          return new Response(note);
+        }
+        expect(source).toMatchObject(route);
+        const data = authorizedAttachments.get(attachment.url);
+        if (!data) throw new Error("Unexpected attachment reference from the original owner");
+        return new Response(data);
+      }),
+  });
   const wait = async (predicate: () => boolean, message: string) => {
     const deadline = Date.now() + 35_000;
     while (!predicate()) {
@@ -114,8 +148,8 @@ async function verifyChatLane(config: Config, enrollment: string, path: string, 
       await Bun.sleep(25);
     }
   };
-  const submit = async (id: string, text: string) => {
-    await messenger.deliver({ route, id, messageId: id, receivedAt: Date.now(), text, attachments: [] });
+  const submit = async (id: string, text: string, attachments: Inbound["attachments"] = []) => {
+    await messenger.deliver({ route, id, messageId: id, receivedAt: Date.now(), text, attachments });
     await wait(() => store.input(id)?.state === "done", `Head did not settle input ${id}`);
   };
   let ownedHead: HostConnection | undefined;
@@ -127,7 +161,7 @@ async function verifyChatLane(config: Config, enrollment: string, path: string, 
       model: `${model.provider}/${model.id}`, subagentConcurrency: 1 });
     ownedHead = await HostConnection.connect(main.socketPath);
     await runtime.start();
-    messenger.thread = { route, title: "SSH worker QA", archived: false, requiresTag: false, availableTags: [], appliedTags: [] };
+    messenger.setThread({ route, title: "SSH worker QA", archived: false, requiresTag: false, availableTags: [], appliedTags: [] });
     await submit("102", "/head Test on the enrolled worker.");
     const lane = await runtime.startLane({ sourceId: "102", title: "SSH worker QA", cwd: config.headCwd, model,
       modelReason: "Use the offline native fixture.", kickoff: "Starting the remote check." });
@@ -183,7 +217,10 @@ async function verifyChatLane(config: Config, enrollment: string, path: string, 
     await verifyWorkerDecisionParity({ runtime, store, messenger, lane, stateDir: config.stateDir });
 
     const direct = "106";
-    await submit(direct, "Continue in this worker checkout without a new assignment.");
+    await submit(direct, "Continue in this worker checkout with the supplied data.", [
+      { id: "81", name: "../../voice.ogg", url: voiceRef, size: null, voice: true, durationSeconds: 1.5 },
+      { id: "82", name: "actually-an-image.txt", url: imageRef, size: png.length, contentType: "text/plain" },
+    ]);
     const directHandoff = `handoff:${direct}:${lane.id}`;
     const answer = await messenger.output(`${directHandoff}:answer`);
     expect(answer).toMatchObject({ route, sourceId: direct, text: "Socket host smoke response" });
@@ -191,6 +228,120 @@ async function verifyChatLane(config: Config, enrollment: string, path: string, 
     expect(store.input(directHandoff)).toMatchObject({
       target: lane.id, state: "done", generation: first.generation + 1,
     });
+    // Inspect the stock worker's accepted user message and the actual files
+    // it can read, not a controller upload request or fixture response.
+    const transcript = await readFile(first.sessionFile, "utf8");
+    const nativeInput = nativeUserText(transcript).find(text => text.includes(`Request ID: ${directHandoff}\n`));
+    assert.ok(nativeInput, "The stock worker did not persist this owner request");
+    const paths = [...nativeInput.matchAll(/^Attachment file \d+: (".*")$/gmu)].map(([, path]) => path);
+    expect(paths).toHaveLength(2);
+    expect(transcript).toContain("voice message; duration 1.5 seconds");
+    for (const privateRef of [join(config.stateDir, "attachments"), voiceRef, imageRef])
+      expect(transcript).not.toContain(privateRef);
+    const workerRoot = join(dirname(first.sessionFile), "attachments");
+    for (const [index, contents] of [voice, png].entries()) {
+      const path = paths[index];
+      if (!path) throw new Error("Missing worker attachment path");
+      const file: unknown = JSON.parse(path);
+      if (typeof file !== "string") throw new Error("Stock OMP did not receive the worker attachment reference");
+      expect(dirname(dirname(file))).toBe(workerRoot);
+      expect(await readFile(file)).toEqual(contents);
+      expect((await stat(dirname(file))).mode & 0o777).toBe(0o700);
+      expect((await stat(file)).mode & 0o777).toBe(0o600);
+    }
+
+    const resultName = "worker-result.bin";
+    const workerFile = join(workerCwd, resultName);
+    const localNamesake = join(config.headCwd, resultName);
+    const workerBytes = Buffer.alloc(1024 * 1024 + 9, 0xfe);
+    workerBytes.write("fixture result from the worker");
+    const headBytes = Buffer.from("This HEAD workspace file must not be attached.");
+    await writeFile(workerFile, workerBytes, { flag: "wx" });
+    try {
+      await writeFile(localNamesake, headBytes, { flag: "wx" });
+      try {
+        const messageId = "107";
+        const sourceId = `discord:${route.accountId}:${messageId}:original`;
+        const outputId = `result-attachment:${sourceId}`;
+        const cardCount = messenger.cards.length;
+        // A confirmed send releases the private snapshot; observe the bytes
+        // while the messenger is consuming it, before returning its receipt.
+        let uploaded: Buffer | undefined;
+        let mode: number | undefined;
+        const send = messenger.send.bind(messenger);
+        messenger.send = async output => {
+          if (output.id === outputId) {
+            const receipt = output.resultAttachment?.payload;
+            assert.ok(receipt && "snapshotId" in receipt, "Expected a native HEAD snapshot rather than inline bytes");
+            const snapshot = join(config.stateDir, "result-attachments", receipt.snapshotId);
+            await writeFile(workerFile, "The worker changed the source after staging.");
+            uploaded = await readFile(snapshot);
+            mode = (await stat(snapshot)).mode & 0o777;
+          }
+          return send(output);
+        };
+        await messenger.deliver({ route, id: sourceId, messageId, receivedAt: Date.now(), attachments: [],
+          text: `attach: ${resultName}\n[native-worker-result:${sourceId}]` });
+        await wait(() => messenger.cards.length > cardCount || store.output(outputId) !== null,
+          "Stock worker did not nominate the owner's result path");
+        const approval = messenger.cards[cardCount];
+        if (approval) {
+          assert.ok(messenger.handlers && approval.request.method === "confirm", "Expected the stock tool confirmation");
+          await messenger.handlers.answer(approval.id, { confirmed: true }, route);
+        }
+        const output = await messenger.output(outputId);
+        expect(output).toMatchObject({ route, replyTo: { messageId }, resultAttachment: { sourceId,
+          sessionId: first.sessionId, generation: first.generation + 1,
+          payload: { name: resultName, size: workerBytes.length },
+        } });
+        expect(uploaded).toEqual(workerBytes);
+        expect(mode).toBe(0o400);
+        expect(await readFile(localNamesake)).toEqual(headBytes);
+        expect(await readFile(first.sessionFile, "utf8")).not.toContain(workerBytes.subarray(0, 24).toString("base64"));
+        await wait(() => store.output(outputId)?.state === "sent", "Original result attachment was not recorded as delivered");
+        expect(messenger.sent.filter(item => item.id === outputId)).toHaveLength(1);
+      } finally { await rm(localNamesake); }
+    } finally { await rm(workerFile); }
+
+    // Unlike a follow-up, the opening message belongs to HEAD. The worker
+    // must recover file authority from that exact source and confirmed handoff.
+    messenger.setThread({ route: currentRoute, title: "Current checkout QA", archived: false, requiresTag: false, availableTags: [], appliedTags: [] });
+    const messageId = "108", sourceId = `discord:${route.accountId}:${messageId}:original`;
+    const resultId = `result-attachment:${sourceId}`;
+    const contents = Buffer.from(crypto.randomUUID());
+    await writeFile(join(current.remote, resultName), contents, { flag: "wx" });
+    await messenger.deliver({ route: currentRoute, id: sourceId, messageId, receivedAt: Date.now(),
+      text: `/head worker-current: ${enrollment} ${current.repoId}\nattach: ${resultName}\nRead my note and send the worker's report.`,
+      attachments: [{ id: "83", name: "test-note.txt", url: noteRef, size: note.length }] });
+    await wait(() => store.input(sourceId)?.state === "done", "HEAD did not settle the combined owner request");
+    expect(store.output(resultId)).toBeNull();
+    const cardsBefore = messenger.cards.length;
+    const workerModel = { provider: model.provider, id: "worker-only" };
+    expect(await runtime.availableModels()).not.toContainEqual(expect.objectContaining(workerModel));
+    const currentLane = await runtime.startLane({ sourceId, title: "Current checkout QA", cwd: current.local, model: workerModel,
+      kickoff: "Opening the requested worker checkout.",
+      brief: `Return the specified report. [native-worker-result:${sourceId}]` });
+    expect(currentLane.remote).toMatchObject({ workerId: enrollment, repoId: current.repoId, workerCheckout: expect.any(String) });
+    await wait(() => messenger.cards.length > cardsBefore || store.output(resultId) !== null,
+      "Initial worker-current handoff did not nominate the result");
+    const card = messenger.cards[cardsBefore];
+    if (card) {
+      assert.ok(messenger.handlers && card.target === currentLane.id && card.request.method === "confirm");
+      await messenger.handlers.answer(card.id, { confirmed: true }, currentRoute);
+    }
+    const sent = await messenger.output(resultId);
+    expect(sent).toMatchObject({ route: currentRoute, replyTo: { messageId }, resultAttachment: {
+      sourceId, inputId: `handoff:${sourceId}:lane`,
+      payload: { name: resultName, size: contents.length, sha256: new Bun.CryptoHasher("sha256").update(contents).digest("hex") },
+    } });
+    const staged = nativeUserText(await readFile(currentLane.sessionFile, "utf8"))
+      .find(text => text.includes(`Request ID: handoff:${sourceId}:lane\n`))
+      ?.match(/^Attachment file 1: (".*")$/mu)?.[1];
+    assert.ok(staged, "Initial worker-current handoff omitted the owner's input attachment");
+    const stagedFile: unknown = JSON.parse(staged);
+    assert.ok(typeof stagedFile === "string" && dirname(dirname(stagedFile)) === join(dirname(currentLane.sessionFile), "attachments"));
+    expect(await readFile(stagedFile)).toEqual(note);
+    await wait(() => store.input(`handoff:${sourceId}:lane`)?.state === "done", "Opening handoff did not settle after result delivery");
   } finally {
     const lanes = store.lanes();
     try {
@@ -210,6 +361,77 @@ async function verifyChatLane(config: Config, enrollment: string, path: string, 
       if (ownedHead) await shutdownFixture(ownedHead);
     }
   }
+}
+
+async function verifyCurrentWorker(config: Config, reg: WorkerRegistration, local: string, remote: string, expected: string,
+  git: (home: string, ...args: string[]) => string) {
+  const approved = reg.description.repos.find(repo => repo.cwd === remote && repo.currentWorkspace);
+  assert(approved, "Missing explicit approval for the worker-owned checkout");
+  const placement = await selectWorkerPlacement(config, local, {
+    worker: reg.description.workerId, currentWorkspace: { repoId: approved.id, subdir: "" },
+  });
+  assert(placement?.workerCheckout);
+  const ref = workerRef({ id: "lane-current-qa", remote: placement, generation: 1 });
+  const launch = { model: "socket-host-smoke/local", subagentConcurrency: 1 };
+  expect(await workerPlacementReady(reg, ref)).toBe(true);
+  const { pid } = await workerOpen(reg, ref, launch);
+  const advance = (message: string) => {
+    git(remote, "-c", "user.name=SSH fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+      "commit", "-qm", message, "--allow-empty");
+    const revision = git(remote, "rev-parse", "HEAD").trim();
+    expect(revision).not.toBe(placement.revision);
+    return revision;
+  };
+  const beforeAttach = advance("Base moved before attach");
+  const host = await workerConnect(reg, ref);
+  let reconnected: HostConnection | undefined;
+  try {
+    const state = await host.client.getState();
+    assert(state.sessionFile);
+    expect(state).toMatchObject({
+      hostPid: pid,
+      workerCheckoutProof: { checkoutIdentity: placement.workerCheckout, revision: placement.revision },
+      workerResultVersion: 1,
+      laneModelAvailable: { provider: "socket-host-smoke", id: "local" },
+      modelSettings: { modelRoles: { default: launch.model, judge: "fixture/profile-judge", search: "fixture/project-search" } },
+    });
+    expect(await workerPlacementReady(reg, ref)).toBe(false);
+    const refused = { success: false, code: "worker_checkout_unverified" };
+    expect(await host.request({ type: "prompt", message: "Do not run against [moved-base-before-attach]" })).toMatchObject(refused);
+    expect(await host.request({ type: "goal", op: "resume" })).toMatchObject(refused);
+    git(remote, "update-ref", "HEAD", placement.revision, beforeAttach);
+    expect(await host.request({ type: "prompt", message: "   " })).toMatchObject({ success: true, data: { agentInvoked: false } });
+    const afterAttach = advance("Base moved on the already attached peer");
+    expect(await host.request({ type: "prompt", message: "Do not run against [moved-base-after-attach]" })).toMatchObject(refused);
+    expect(nativeUserText(await readFile(state.sessionFile, "utf8")).filter(text => text.includes("[moved-base-"))).toEqual([]);
+    git(remote, "update-ref", "HEAD", placement.revision, afterAttach);
+    const id = crypto.randomUUID();
+    const completed = Promise.withResolvers<void>();
+    host.onFrame(frame => {
+      if (frame.type === "prompt_result" && frame.id === id && frame.status === "completed") completed.resolve();
+    });
+    expect(await host.request({ type: "prompt", message: "Read the worker's input.txt. [native-current-read]" }, id)).toMatchObject({ success: true });
+    await within(completed.promise, "current workspace read");
+    const journal = await host.request({ type: "get_entries" });
+    assert(journal.success && journal.command === "get_entries");
+    const read = nativeJournalDispatches(journal.data.entries).find(call => call.name === "read" && call.ok);
+    expect(read?.result.content).toEqual(expect.arrayContaining([expect.objectContaining({ type: "text", text: expect.stringContaining(expected) })]));
+    advance("Legitimate commit after the admitted work");
+    reconnected = await workerConnect(reg, ref);
+    expect(await reconnected.client.getState()).toMatchObject({ hostPid: pid, sessionId: state.sessionId });
+    const followUpId = crypto.randomUUID();
+    const followUp = Promise.withResolvers<void>();
+    reconnected.onFrame(frame => {
+      if (frame.type === "prompt_result" && frame.id === followUpId && frame.status === "completed") followUp.resolve();
+    });
+    expect(await reconnected.request({ type: "prompt", message: "Continue after our own commit." },
+      followUpId)).toMatchObject({ success: true });
+    await within(followUp.promise, "current workspace follow-up after commit");
+  } finally {
+    try { await shutdownFixture(reconnected ?? host); }
+    finally { if (reconnected) await host.close(); }
+  }
+  expect(await workerProbe(reg, ref)).toMatchObject({ exitGeneration: 1, uncertain: false });
 }
 
 // Needs a locally executable sshd, not an enabled system SSH service. No real
@@ -244,6 +466,22 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
   git(workspace, "remote", "add", "origin", origin);
   git(target, "clone", "-q", "--local", "--no-hardlinks", workspace, checkout);
   git(checkout, "remote", "set-url", "origin", origin);
+  const localCurrent = join(head, "current"), targetCurrent = join(target, "current");
+  const currentOrigin = "https://example.invalid/worker/current.git";
+  for (const dir of [localCurrent, targetCurrent]) {
+    git(head, "init", "-q", dir);
+    git(dir, "remote", "add", "origin", currentOrigin);
+  }
+  git(targetCurrent, "-c", "user.name=SSH fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Worker base", "--allow-empty");
+  const workerText = crypto.randomUUID();
+  await writeFile(join(localCurrent, "input.txt"), "uncommitted on HEAD");
+  await writeFile(join(targetCurrent, "input.txt"), workerText);
+  await mkdir(join(targetCurrent, ".omp"), { mode: 0o700 });
+  await writeFile(join(targetCurrent, ".omp/config.yml"), "defaultThinkingLevel: low\nmodelRoles:\n  judge: null\n", { mode: 0o600 });
+  await writeFile(join(targetCurrent, ".omp/settings.json"), JSON.stringify({
+    modelRoles: { default: "fixture/project-default", judge: "fixture/old-project-judge", search: "fixture/project-search" },
+  }), { mode: 0o600 });
+  await writeFile(join(targetCurrent, ".env"), "PI_CODING_AGENT_DIR=/unusable-if-dotenv-was-loaded\n", { mode: 0o600 });
   await writeFile(configPath, JSON.stringify({ stateDir: head, headCwd: workspace, command: [omp],
     maxHosts: 2, maxSubagents: 2, idleMs: 3_600_000,
     discord: { tokenEnv: "UNUSED_SSH_TEST_TOKEN", ownerId: "1", allowedGuildIds: ["3"], allowedChannelIds: ["4"] } }), { mode: 0o600 });
@@ -251,15 +489,17 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
   await mkdir(join(agent, "extensions"), { recursive: true, mode: 0o700 });
   await mkdir(join(target, memoryFixture.directory), { mode: 0o700 });
   await writeFile(join(agent, "config.yml"), JSON.stringify({ ...offlineMnemopi, autolearn: { enabled: true },
-    models: { offline: true }, disabledProviders: nativeDisabledProviders }), { mode: 0o600 });
+    models: { offline: true }, modelRoles: { judge: "fixture/profile-judge" }, disabledProviders: nativeDisabledProviders }), { mode: 0o600 });
   await writeFile(join(agent, "worker-extensions.json"), JSON.stringify([join(repo, "test/fixtures/native-extension.ts")]), { mode: 0o600 });
   command("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", hostKey], head);
   const known = join(root, "known_hosts");
   const reservation = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
   const port = reservation.port;
   reservation.stop(true);
-  const destination = `${userInfo().username}@127.0.0.1:${port}`;
-  await writeFile(known, `[127.0.0.1]:${port} ${await readFile(`${hostKey}.pub`, "utf8")}`, { mode: 0o600 });
+  const tailnetIP = "fd7a:115c:a1e0::42";
+  const destination = `tailscale://${userInfo().username}@[${tailnetIP}]:${port}`;
+  const publicHostKey = await readFile(`${hostKey}.pub`, "utf8");
+  await writeFile(known, [tailnetIP, "127.0.0.1"].map(host => `[${host}]:${port} ${publicHostKey}`).join(""), { mode: 0o600 });
   const serverConfig = join(root, "sshd_config");
   await writeFile(serverConfig, [
     `Port ${port}`, "ListenAddress 127.0.0.1", `HostKey ${hostKey}`, `PidFile ${root}/pid`,
@@ -271,6 +511,12 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
   // Isolate the host-key store. The real client must use the enrolled port.
   await writeFile(join(bin, "ssh"), `#!/bin/sh\nexec "${ssh}" -o UserKnownHostsFile="${known}" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no "$@"\n`,
     { mode: 0o700 });
+  // Substitute only the tailnet byte pipe. OpenSSH still has to authenticate
+  // the enrolled hostname and private key and run the actual restricted CLI.
+  await writeFile(join(bin, "tailscale"), `#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = nc ] && [ "$2" = '${tailnetIP}' ] && [ "$3" = '${port}' ] || exit 1
+exec nc 127.0.0.1 "$3"
+`, { mode: 0o700 });
   const server = Bun.spawn([sshdPath, "-D", "-e", "-f", serverConfig], {
     env: env(target), stdin: "ignore", stdout: "ignore", stderr: "pipe",
   });
@@ -286,7 +532,8 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
     const add = ["worker", "add", destination, "--config", configPath];
     const invitation = cliJson(head, ...add);
     expect(invitation.status).toBe("pending");
-    expect(cliJson(target, "worker", "init", "--head-key", invitation.publicKey, "--repo", checkout)).toMatchObject({ status: "initialized" });
+    expect(cliJson(target, "worker", "init", "--head-key", invitation.publicKey, "--repo", checkout,
+      "--trusted-repo", targetCurrent, "--capacity", "2")).toMatchObject({ status: "initialized", capacity: 2 });
     expect(cliJson(head, ...add, "--default", "--local-repo", workspace)).toMatchObject({ status: "verified", default: true });
     process.env.PATH = `${bin}:${path}`;
     const config = await loadConfig(configPath);
@@ -295,7 +542,7 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
     expect(cliJson(head, "worker", "list", "--config", configPath).workers)
       .toMatchObject([{ destination, workerId: placement.workerId, default: true }]);
     expect(cliJson(head, "worker", "doctor", destination, "--config", configPath)).toMatchObject({
-      status: "ok", worker: { destination, workerId: placement.workerId }, live: { active: 0, available: 1 },
+      status: "ok", worker: { destination, workerId: placement.workerId }, live: { active: 0, available: 2 },
       workspace: { repoId: placement.repoId, revision: placement.revision, subdir: placement.subdir },
     });
     const reg = await lookupWorker(config.stateDir, placement);
@@ -321,6 +568,9 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
     const { pid } = await workerOpen(reg, ref, launch);
     owned = { ...remoteLanePaths(placement, ref.laneId), pid };
     expect(await workerOpen(reg, ref, launch)).toMatchObject({ pid });
+    expect(await workerPlacementReady(reg, ref)).toBe(false); // Free machine slot, occupied physical checkout.
+    await verifyCurrentWorker(config, reg, localCurrent, targetCurrent, workerText, git);
+    expect(await readFile(join(localCurrent, "input.txt"), "utf8")).toBe("uncommitted on HEAD");
     await verifyNativeBridge({ ssh, known, port, worker: reg, ref, pid });
     live = await workerConnect(reg, ref);
     const first = await live.client.getState();
@@ -381,7 +631,10 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
         expect(original.startsWith(prefix)).toBe(true);
         await writeFile(authorizedKeys, original.replace(prefix, 'restrict,command="umask 0002; exec '));
       }
-      await verifyChatLane(config, placement.workerId, path, checkout);
+      const approved = reg.description.repos.find(repo => repo.cwd === targetCurrent && repo.currentWorkspace);
+      assert.ok(approved);
+      await verifyChatLane(config, placement.workerId, path, checkout,
+        { repoId: approved.id, local: localCurrent, remote: targetCurrent });
     } finally {
       if (original !== undefined) await writeFile(authorizedKeys, original);
     }

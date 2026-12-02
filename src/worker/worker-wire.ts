@@ -7,30 +7,42 @@ import type { HostOptions } from "../omp/host";
 import { parseWorkerDestination } from "./worker-destination";
 
 /** Only the enrollment CLI chooses destinations/keys. Lane prompts never supply SSH argv. */
-export interface WorkerRepo { readonly id: string; readonly cwd: string }
+export interface WorkerRepo {
+  readonly id: string; readonly cwd: string;
+  readonly currentWorkspace?: true;
+  readonly trustedCheckout?: true;
+}
 export interface WorkerDescription {
   readonly workerId: string; readonly platform: "linux" | "darwin"; readonly stateDir: string;
   readonly repos: readonly WorkerRepo[]; readonly capacity: number; readonly active: number;
 }
+export type WorkerDefaultRepository = { readonly root: string; readonly repoId: string } & (
+  | { readonly mode?: never }
+  | { readonly mode: "current"; readonly localCheckout: string; readonly localPath?: string }
+);
 export interface WorkerRegistration {
   readonly destination: string; readonly identityFile: string; readonly description: WorkerDescription;
   readonly default?: boolean;
-  readonly defaultRepository?: { readonly root: string; readonly repoId: string };
+  readonly defaultRepository?: WorkerDefaultRepository;
 }
 export interface WorkerPolicy {
   readonly workerId: string; readonly stateDir: string; readonly repos: readonly WorkerRepo[];
   readonly capacity: number; readonly command: string[];
 }
-export interface RemotePlacement {
-  readonly workerId: string; readonly repoId: string; readonly revision: string;
-  readonly subdir: string; readonly stateDir: string;
+export interface WorkerWorkspace {
+  readonly repoId: string; readonly revision: string; readonly subdir: string;
+  /** Explicit worker-owned checkout; its contents are not a copy of the head's workspace. */
+  readonly workerCheckout?: string;
+}
+export interface RemotePlacement extends WorkerWorkspace {
+  readonly workerId: string; readonly stateDir: string;
 }
 export interface WorkerSelector {
   readonly target?: "local" | "remote"; readonly platform?: "linux" | "darwin"; readonly worker?: string;
+  readonly currentWorkspace?: { readonly repoId: string; readonly subdir: string };
 }
-export interface WorkerLaneRef {
-  readonly laneId: string; readonly generation: number; readonly repoId: string;
-  readonly revision: string; readonly subdir: string;
+export interface WorkerLaneRef extends WorkerWorkspace {
+  readonly laneId: string; readonly generation: number;
 }
 export interface WorkerProbe {
   readonly socket: boolean; readonly sessionFile: boolean; readonly pidAlive: boolean; readonly ownerAlive: boolean;
@@ -56,11 +68,27 @@ const natural = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
 const positive = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
 const text = Type.String({ minLength: 1 });
 const absolute = Type.String({ pattern: "^/[^\\u0000]*$" });
+export const workerRevisionSchema = Type.String({ pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})(?![\\s\\S])" });
+export const workerCheckoutSchema = Type.String({ maxLength: 128, pattern: "^[0-9]+:[0-9]+/[0-9]+:[0-9]+/[0-9]+:[0-9]+(?![\\s\\S])" });
+export const workerLaneIdSchema = Type.String({ pattern: "^lane-[A-Za-z0-9_-]{1,48}(?![\\s\\S])" });
+const occupiedLane = Type.Object({
+  laneId: workerLaneIdSchema,
+  generation: positive, repoId: Type.String({ pattern: "^[0-9a-f]{64}(?![\\s\\S])" }),
+  revision: workerRevisionSchema, subdir: Type.String({ maxLength: 2048 }), workerCheckout: Type.Optional(workerCheckoutSchema),
+});
 export const WorkerDescriptionSchema = Type.Object({
   workerId: text, platform: Type.Union([Type.Literal("linux"), Type.Literal("darwin")]),
-  stateDir: absolute, repos: Type.Array(Type.Object({ id: text, cwd: absolute }), { minItems: 1 }),
-  capacity: positive, active: natural,
+  stateDir: absolute, repos: Type.Array(Type.Object({
+    id: text, cwd: absolute,
+    currentWorkspace: Type.Optional(Type.Literal(true)),
+    trustedCheckout: Type.Optional(Type.Literal(true)),
+  }), { minItems: 1 }),
+  capacity: positive, active: natural, checkoutBusy: Type.Optional(Type.Literal(true)),
+  occupancy: Type.Optional(Type.Array(occupiedLane)),
 });
+const currentWorkspaceDescription = Type.Intersect([WorkerDescriptionSchema, Type.Object({
+  workspace: Type.Object({ revision: workerRevisionSchema, workerCheckout: workerCheckoutSchema }, { additionalProperties: false }),
+})]);
 const probe = Type.Object({
   socket: Type.Boolean(), sessionFile: Type.Boolean(), pidAlive: Type.Boolean(), ownerAlive: Type.Boolean(),
   uncertain: Type.Boolean(), pid: Type.Union([positive, Type.Null()]), sessionId: Type.Union([text, Type.Null()]),
@@ -94,6 +122,7 @@ function startSSH(endpoint: Endpoint) {
     "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
     "-o", "ControlPath=none", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
     "-o", "PreferredAuthentications=publickey", "-o", "ConnectTimeout=8",
+    ...(destination.tailnet ? ["-o", "ProxyCommand=tailscale nc %h %p"] : []),
     ...(destination.port ? ["-p", destination.port] : []),
     "-i", endpoint.identityFile, "--", destination.login, "omp-sa-worker-v1"], { stdio: "pipe" });
   // Drain diagnostics without collecting or relaying possibly sensitive peer output.
@@ -174,8 +203,12 @@ async function exchange<S extends TSchema>(endpoint: Endpoint, request: object, 
   }
 }
 
-export async function workerDescribe(endpoint: Endpoint, workspace?: Pick<WorkerLaneRef, "repoId" | "revision" | "subdir">): Promise<WorkerDescription> {
+export async function workerDescribe(endpoint: Endpoint, workspace?: WorkerWorkspace) {
   return (await exchange(endpoint, { op: "describe", workspace }, WorkerDescriptionSchema, false)).value;
+}
+
+export async function workerDescribeCurrent(endpoint: Endpoint, workspace: NonNullable<WorkerSelector["currentWorkspace"]>) {
+  return (await exchange(endpoint, { op: "describe", workspace: { ...workspace, current: true } }, currentWorkspaceDescription, false)).value;
 }
 
 export async function lookupWorker(stateDir: string, remote: RemotePlacement): Promise<WorkerRegistration> {
@@ -183,7 +216,7 @@ export async function lookupWorker(stateDir: string, remote: RemotePlacement): P
   const matches = (await listWorkers(stateDir)).filter(reg => reg.description.workerId === remote.workerId);
   const [reg] = matches;
   if (matches.length !== 1 || !reg || reg.description.stateDir !== remote.stateDir
-    || !reg.description.repos.some(repo => repo.id === remote.repoId)) {
+    || !reg.description.repos.some(repo => repo.id === remote.repoId && (!remote.workerCheckout || repo.currentWorkspace))) {
     throw new Error("Remote lane has no matching verified worker registration");
   }
   return reg;
@@ -196,8 +229,8 @@ export function remoteLanePaths(remote: Pick<RemotePlacement, "stateDir">, laneI
 
 export function workerRef(lane: Pick<Lane, "id" | "remote" | "generation">): WorkerLaneRef {
   if (!lane.remote) throw new Error("Lane is not assigned to a worker");
-  const { repoId, revision, subdir } = lane.remote;
-  return { laneId: lane.id, generation: lane.generation, repoId, revision, subdir };
+  const { repoId, revision, subdir, workerCheckout } = lane.remote;
+  return { laneId: lane.id, generation: lane.generation, repoId, revision, subdir, ...(workerCheckout && { workerCheckout }) };
 }
 
 export async function workerProbe(reg: WorkerRegistration, ref: WorkerLaneRef, reconcile = false, signal?: AbortSignal): Promise<WorkerProbe> {

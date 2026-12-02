@@ -181,6 +181,8 @@ export interface Inbound {
   readonly telegramProtectedCommand?: boolean;
   /** Original Telegram text or caption when an addressed bot suffix was removed. */
   readonly telegramOriginalText?: string;
+  /** UTF-16 end of the adapter-attested owner-written prefix (after Slack entity decoding). */
+  readonly ownerWrittenPrefix?: number;
   receivedAt: number;
   attachments: Attachment[];
   reply?: ReplyContext;
@@ -466,6 +468,8 @@ export interface StorePort {
   laneReplyRoute(input: InputRecord, source: InputRecord): Route;
   /** Exact original owner and authorized delivery route for a topic-owned lane input. */
   topicDelivery(id: string): { readonly source: InputRecord; readonly route: Route; readonly outputSourceId: string } | null;
+  /** Original file recipient or its exact confirmed child for a remote admission; text routing does not grant file consent. */
+  resultAttachmentDelivery(id: string): ReturnType<StorePort["topicDelivery"]>;
   /** Whether an unowned dialog could belong to a durable topic admission on this native generation. */
   hasTopicAdmission(target: string, generation: number): boolean;
   /** A timely owner choice or stop on the original route is durably admitted by Gateway and still awaiting its head receipt. */
@@ -548,7 +552,7 @@ export interface StorePort {
   /** Settle an in-flight Slack joined notice from its exact durable Gateway receipt. */
   reconcileSlackJoinedOutput(id: string): boolean;
   finishOutput(id: string, state: "sent" | "uncertain" | "failed" | "pending", remoteId?: string, error?: string): void;
-  createLane(lane: Lane & { model: LaneModel; modelReason: string }, sourceId: string): Lane;
+  createLane(lane: Lane & { model: LaneModel }, sourceId: string): Lane;
   lane(id: string): Lane | null;
   laneForRoute(route: Route): Lane | null;
   lanes(): Lane[];
@@ -558,7 +562,7 @@ export interface StorePort {
   retireLocalLaneHost(expected: Pick<Lane, "id" | "generation" | "pid" | "sessionId" | "socketPath" | "localOwner">, orphan?: LocalHostIdentity): boolean;
   nextGeneration(id: string, pickerRestoreSourceId?: string): Lane;
   adoptLaneModel(id: string, generation: number, model: LaneModel, reason: string): boolean;
-  changeLaneModel(id: string, generation: number, expected: LaneModel | null, model: LaneModel, reason: string,
+  changeLaneModel(id: string, generation: number, expected: LaneModel | null, model: LaneModel, reason: Lane["modelReason"],
     preset: ModelPreset | null, snapshot: LanePresetSnapshot | null, metadata?: Readonly<Record<string, string>>, operatorSourceId?: string): boolean;
   recordLaneFallback(id: string, configured: LaneModel, previous: string | null, receipt: LaneFallbackReceipt,
     notice: Pick<OutputRecord, "id" | "sourceId" | "route" | "text">): boolean;

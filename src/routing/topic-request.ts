@@ -78,7 +78,8 @@ export function editsTopicPlacement(before: string, after: string): boolean {
 export function existingWorkspace(path: string): string | null {
   if (!isAbsolute(path)) return null;
   try {
-    const canonical = realpathSync(path);
+    // Resolve symlinks before '..', just as chdir and the worker's Git process do.
+    const canonical = realpathSync.native(path);
     return statSync(canonical).isDirectory() ? canonical : null;
   } catch (error) {
     if (!(error instanceof Error)) throw error;
@@ -115,11 +116,12 @@ export function namedWorkspaces(text: string, lanes: readonly Lane[], nameOnly =
 }
 
 /** Choose a single existing directory; conflicting evidence or explicit exclusions need clarification. */
-export function inferredWorkspace(text: string, lanes: readonly Lane[], replied: string | null, threadWorkspace: string | null): string | null {
+export function inferredWorkspace(text: string, lanes: readonly Lane[], replied: string | null, threadWorkspace: string | null) {
   if (/\b(?:not|avoid|except|instead of|rather than|other than)\b|n['’]t\b|말고|대신|제외|빼고|아니라|아닌|(?:쓰|사용하)지\s*마/iu.test(text)) return null;
   const candidates = namedWorkspaces(text, lanes);
   const lineEnd = text.indexOf("\n");
-  const path = lineEnd > 0 ? existingWorkspace(text.slice(0, lineEnd).trim()) : null;
+  const requested = lineEnd > 0 ? text.slice(0, lineEnd).trim() : null;
+  const path = requested === null ? null : existingWorkspace(requested);
   if (path) candidates.add(path);
   if (replied) candidates.add(replied);
   if (!candidates.size && threadWorkspace) candidates.add(threadWorkspace);
@@ -127,5 +129,6 @@ export function inferredWorkspace(text: string, lanes: readonly Lane[], replied:
     for (const lane of lanes) candidates.add(lane.cwd);
   }
   const [selected] = candidates;
-  return candidates.size === 1 && selected && existingWorkspace(selected) === selected ? selected : null;
+  return candidates.size === 1 && selected && existingWorkspace(selected) === selected
+    ? { cwd: selected, requested: selected === path ? requested ?? selected : selected } : null;
 }

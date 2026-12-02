@@ -1,8 +1,8 @@
-import { listWorkers, matchWorkerDescription, WorkerRegistrationError } from "./worker-registration";
+import { listWorkers, matchWorkerDescription, verifyCurrentDefaultCheckout, WorkerRegistrationError } from "./worker-registration";
 import { workerRepositoryHead } from "./worker-repository";
-import { workerDescribe, type WorkerDescription, type WorkerLaneRef, type WorkerRegistration } from "./worker-wire";
+import { workerDescribe, workerDescribeCurrent, type WorkerRegistration, type WorkerWorkspace } from "./worker-wire";
 
-type Workspace = Pick<WorkerLaneRef, "repoId" | "revision" | "subdir">;
+type Workspace = WorkerWorkspace | Pick<WorkerWorkspace, "repoId" | "subdir">;
 
 function verifiedWorker({ destination, description, defaultRepository }: WorkerRegistration) {
   const { active: _enrollmentSnapshot, ...verified } = description;
@@ -15,15 +15,23 @@ export function workerInventory(stateDir: string) {
 }
 
 async function describeEnrollment(registration: WorkerRegistration, workspace?: Workspace) {
-  let reply: WorkerDescription;
-  try { reply = await workerDescribe(registration, workspace); }
+  let reply: Awaited<ReturnType<typeof workerDescribe>>;
+  let current: Awaited<ReturnType<typeof workerDescribeCurrent>>["workspace"] | undefined;
+  try {
+    if (workspace && !("revision" in workspace)) {
+      const observation = await workerDescribeCurrent(registration, workspace);
+      current = observation.workspace;
+      reply = observation;
+    } else reply = await workerDescribe(registration, workspace);
+  }
   catch (error) {
     if (error instanceof WorkerRegistrationError)
       return { reason: "identity-unavailable", detail: "The dedicated SSH identity is missing or unsafe." } as const;
     if (error instanceof Error) {
       // Do not surface peer-supplied refusal messages or raw SSH output.
-      return { reason: "describe-unverified", detail: workspace
+      return { reason: "describe-unverified", detail: workspace ? "revision" in workspace
         ? "The worker did not verify the requested checkout revision through the enrolled connection."
+        : "The worker did not verify its enrolled current checkout through the approved connection."
         : "No verified describe receipt. Check the enrolled OpenSSH endpoint, independently verified host key and target policy." } as const;
     }
     throw error;
@@ -32,7 +40,8 @@ async function describeEnrollment(registration: WorkerRegistration, workspace?: 
     const description = matchWorkerDescription(registration.description, reply);
     if (!description)
       return { reason: "enrollment-mismatch", detail: "The live description differs from the verified enrollment." } as const;
-    return { live: { active: description.active, available: description.capacity - description.active } } as const;
+    return { live: { active: description.active, available: workspace && reply.checkoutBusy ? 0 : description.capacity - description.active },
+      ...(current && { current }) } as const;
   } catch (error) {
     if (error instanceof WorkerRegistrationError)
       return { reason: "invalid-description", detail: "The worker returned an invalid description." } as const;
@@ -48,10 +57,21 @@ export async function workerDoctor(stateDir: string, destination: string) {
 
   const worker = verifiedWorker(registration);
   const observed = await describeEnrollment(registration);
-  if (!observed.live) return { status: "blocked", worker, check: "worker", ...observed } as const;
+  if (!("live" in observed)) return { status: "blocked", worker, check: "worker", ...observed } as const;
 
   const { defaultRepository } = registration;
   if (!defaultRepository) return { status: "ok", worker, live: observed.live } as const;
+
+  if (defaultRepository.mode === "current") {
+    const localDrift = { status: "blocked", worker, live: observed.live, check: "default-workspace", reason: "local-checkout-unverified",
+      detail: "The enrolled current default path must still resolve to the original physical local checkout and Git repository identity." } as const;
+    if (!await verifyCurrentDefaultCheckout(defaultRepository)) return localDrift;
+    const workspace = { repoId: defaultRepository.repoId, subdir: "" };
+    const scoped = await describeEnrollment(registration, workspace);
+    if (!("live" in scoped)) return { status: "blocked", worker, live: observed.live, check: "default-workspace", workspace, ...scoped } as const;
+    if (!await verifyCurrentDefaultCheckout(defaultRepository)) return localDrift;
+    return { status: "ok", worker, live: scoped.live, workspace: { ...workspace, ...scoped.current } } as const;
+  }
 
   const source = await workerRepositoryHead(defaultRepository.root);
   if (!source || source.root !== defaultRepository.root || source.repoId !== defaultRepository.repoId || source.subdir !== "")
@@ -61,6 +81,6 @@ export async function workerDoctor(stateDir: string, destination: string) {
   // Send only the authorized repository binding, never the head-side path.
   const { root: _root, ...workspace } = source;
   const scoped = await describeEnrollment(registration, workspace);
-  if (!scoped.live) return { status: "blocked", worker, live: observed.live, check: "default-workspace", workspace, ...scoped } as const;
+  if (!("live" in scoped)) return { status: "blocked", worker, live: observed.live, check: "default-workspace", workspace, ...scoped } as const;
   return { status: "ok", worker, live: scoped.live, workspace } as const;
 }

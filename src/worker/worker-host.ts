@@ -4,7 +4,8 @@ import { Value } from "@sinclair/typebox/value";
 import { HostConnection } from "../omp/host";
 import { readExitRecord } from "../omp/exit-record";
 import { NativeJournalFormatError, readNativeSessionId } from "../omp/native-journal";
-import { ownsCheckout, privateWorkerDirectory, syncDirectory } from "./worker-checkout";
+import { matchesWorkerCheckoutDirectory, ownsCheckout, privateWorkerDirectory, syncDirectory,
+  type WorkerCheckoutPin } from "./worker-checkout";
 import { workerExit, workerReaped, type WorkerIdentity, type WorkerJournalDirectory, type WorkerLedger, type WorkerReceipt } from "./worker-ledger";
 import { WorkerRefusal } from "./worker-request";
 import { trustedWorkerPath } from "./worker-trust";
@@ -121,7 +122,7 @@ function readVerifiedExit(paths: WorkerPaths, receipt: WorkerReceipt, stat: Stat
 }
 
 function journalHeld() {
-  return new WorkerRefusal("Worker checkout was released after verified process exit; the original journal remains unverified and cannot reopen");
+  return new WorkerRefusal("Worker checkout was released; the original journal remains unverified and cannot reopen");
 }
 
 /** The private owner's receipt, not the damaged journal, decides checkout-only retirement. */
@@ -154,11 +155,22 @@ export function absentWorkerHost(files: WorkerFiles, receipt: WorkerReceipt | nu
     ...(!uncertain && receipt?.phase === "released" && receipt.exitVerified && { exitGeneration: receipt.generation }) };
 }
 
+export function workerCheckoutPin(receipt: WorkerReceipt): WorkerCheckoutPin | undefined {
+  const { workerCheckout, checkoutIdentity, repoRoot, gitDir, subdir, repoId, revision } = receipt;
+  if (!workerCheckout) return;
+  if (workerCheckout !== checkoutIdentity) throw new WorkerRefusal("Worker-current launch has no verified checkout pin");
+  return { checkoutIdentity, repoRoot, gitDir, subdir, repoId, revision };
+}
+
 export async function attestWorkerHost(paths: WorkerPaths, files: WorkerFiles, receipt: WorkerReceipt): Promise<WorkerIdentity> {
   if (!files.socket || !files.sessionId || !ownsCheckout(receipt)) throw new WorkerRefusal("No owned worker socket/journal/checkout");
+  const checkoutPin = workerCheckoutPin(receipt);
   const { connection, identity, state } = await HostConnection.open(paths.socketPath);
   try {
     if (!("workerAttempt" in state) || state.workerAttempt !== receipt.attempt ||
+      checkoutPin && (state.workerCheckoutProof?.checkoutIdentity !== checkoutPin.checkoutIdentity ||
+        state.workerCheckoutProof.revision !== checkoutPin.revision ||
+        !matchesWorkerCheckoutDirectory(join(checkoutPin.repoRoot, checkoutPin.subdir), checkoutPin)) ||
       typeof state.loadedSuperkitPath !== "string" || !state.loadedSuperkitPath.startsWith("/") || identity.pid === identity.ownerPid ||
       identity.sessionFile !== paths.sessionFile || identity.sessionId !== files.sessionId ||
       receipt.sessionId !== null && identity.sessionId !== receipt.sessionId || !sameFile(identity, files.socket) ||

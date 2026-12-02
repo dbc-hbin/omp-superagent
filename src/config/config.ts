@@ -1,5 +1,5 @@
 import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { physicalRoute, type Platform, type Route } from "../contracts";
 import { resolveOmpCommand } from "../omp/installed-omp";
 import { groupRoom, parseGroupRooms, type GroupRoom } from "../group/group-policy";
@@ -73,6 +73,7 @@ export interface Config {
   path: string;
   stateDir: string;
   headCwd: string;
+  readonly headCwdSource?: string;
   command: string[];
   maxHosts: number;
   maxSubagents: number;
@@ -237,7 +238,9 @@ export function parseConfig(value: unknown, path: string): Config {
     throw new Error("command must be an argv array for an installed stock OMP executable");
   if (raw.command.some(v => /^(?:--session-settings|--rpc-socket|--model-preset)(?:=|$)/.test(v)) || raw.command[1] === "attach")
     throw new Error("command contains unsupported patched OMP arguments; configure an installed stock OMP executable");
-  const headCwd = realpathSync(pathValue(raw.headCwd, "headCwd"));
+  const configuredCwd = text(raw.headCwd, "headCwd");
+  const headCwdSource = isAbsolute(configuredCwd) ? configuredCwd : `${base}/${configuredCwd}`;
+  const headCwd = realpathSync.native(headCwdSource);
   if (!lstatSync(headCwd).isDirectory()) throw new Error("headCwd must be a directory");
   const command = resolveOmpCommand(raw.command as string[], process.env.PATH, base);
   const maxHosts = integer(raw.maxHosts, "maxHosts", 2);
@@ -304,6 +307,7 @@ export function parseConfig(value: unknown, path: string): Config {
     path: absolute,
     stateDir: stateDirectory(raw, base),
     headCwd,
+    ...(headCwdSource !== headCwd && { headCwdSource }),
     command,
     maxHosts,
     maxSubagents,

@@ -8,9 +8,11 @@ use std::{
 use nix::{fcntl::{AtFlags, OFlag, openat}, sys::stat::{Mode, SFlag, fstatat}};
 
 use crate::{
-    result_attachment::{READ_ENTRY, entry_type, same_entry, same_file},
+    result_attachment::{READ_ENTRY, entry_type, file_identity, same_entry, same_file},
     server::transport::private_paths::open_directory,
 };
+
+use super::{CHANGED, ensure_file_size};
 
 pub(super) const UNREADABLE: &str = "The requested result attachment could not be read safely";
 const ROOT_CHANGED: &str = "The canonical workspace root has changed";
@@ -23,6 +25,7 @@ pub(super) struct Source<'a> {
     pub(super) directories: &'a [&'a str],
     pub(super) name: &'a str,
     pub(super) private_paths: &'a [PathBuf],
+    pub(super) workspace_identity: Option<&'a str>,
 }
 
 pub(super) struct OpenSource {
@@ -44,6 +47,7 @@ impl Source<'_> {
         if !same_file(&observed.stat, &file.metadata().map_err(|_| UNREADABLE)?) {
             return Err("The attachment changed before staging");
         }
+        ensure_file_size(observed.stat.len())?;
         Ok(OpenSource { observed, file })
     }
 
@@ -52,8 +56,11 @@ impl Source<'_> {
             return Err(ROOT_CHANGED);
         }
         let mut directory = File::from(open_directory(self.cwd).map_err(|_| ROOT_CHANGED)?);
-        let mut path = self.cwd.to_path_buf();
-        let leaf = self.directories.iter().fold(path.clone(), |path, name| path.join(name)).join(self.name);
+        if let Some(expected) = self.workspace_identity
+            && file_identity(&directory.metadata().map_err(|_| ROOT_CHANGED)?) != expected {
+            return Err(ROOT_CHANGED);
+        }
+        let leaf = self.directories.iter().fold(self.cwd.to_path_buf(), |path, name| path.join(name)).join(self.name);
         let mut private = Vec::with_capacity(self.private_paths.len());
         for excluded in self.private_paths {
             let canonical = match fs::canonicalize(excluded) {
@@ -83,10 +90,8 @@ impl Source<'_> {
             }
             directory = File::from(openat(&directory, part, READ_ENTRY | OFlag::O_DIRECTORY, Mode::empty())
                 .map_err(|_| UNREADABLE)?);
-            path.push(part);
         }
-        path.push(self.name);
-        let initial = fs::symlink_metadata(&path).map_err(|_| UNREADABLE)?;
+        let initial = fs::symlink_metadata(&leaf).map_err(|_| UNREADABLE)?;
         let named = fstatat(&directory, self.name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| UNREADABLE)?;
         let file_type = SFlag::from_bits_truncate(named.st_mode) & SFlag::S_IFMT;
         if file_type == SFlag::S_IFLNK || initial.is_symlink() {
@@ -100,9 +105,9 @@ impl Source<'_> {
         }
         if i128::from(named.st_dev) != i128::from(initial.dev())
             || i128::from(named.st_ino) != i128::from(initial.ino()) {
-            return Err("The attachment changed during staging");
+            return Err(CHANGED);
         }
-        if fs::canonicalize(path).map_err(|_| UNREADABLE)? != leaf {
+        if fs::canonicalize(&leaf).map_err(|_| UNREADABLE)? != leaf {
             return Err(LINKS);
         }
         Ok(SourceEntry { directory, ancestors, stat: initial })

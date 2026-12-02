@@ -158,6 +158,7 @@ impl Inner {
             text,
             routing_text: None,
             slack_verified_routing_body: None,
+            owner_written_prefix: None,
             received_at: json!(now_ms()),
             attachments: Vec::new(),
             unresolved_reply: None,

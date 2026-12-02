@@ -3,8 +3,9 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, rea
 import { resolve } from "node:path";
 import type { ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { type Static, Type } from "@sinclair/typebox";
-import { isLaneWaitTarget, type LaneEvidence, type LaneReportEvent, parseLaneReportResult } from "./lane/lane-report";
+import { Type } from "@sinclair/typebox/type";
+import { Value } from "@sinclair/typebox/value";
+import { type LaneEvidence, type LaneReportEvent, parseLaneReportResult } from "./lane/lane-report";
 import { registerResultAttach, RESULT_ATTACH_TOOL } from "./messaging/result-attachment";
 import { registerDecisionAsk } from "./lane/decision-tool";
 
@@ -35,24 +36,6 @@ const coordinationTool = (name: string) =>
   name === "lane_report" || name === RESULT_ATTACH_TOOL || name === "decision_ask" || name.startsWith("board_");
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
-const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
-const keys = (value: Record<string, unknown>, names: string[]) =>
-  Object.keys(value).every(key => names.includes(key));
-
-// Direct native/custom-tool dispatch can bypass model argument validation.
-function validInput(input: unknown): input is Static<typeof parameters> {
-  if (!record(input)) return false;
-  if (!keys(input, ["status", "summary", "waiting", "evidence"]) ||
-      !text(input.summary) || input.summary.length > 4000 ||
-      !["progress", "waiting", "resolved"].includes(input.status as string)) return false;
-  if (input.evidence !== undefined && (!Array.isArray(input.evidence) || input.evidence.length > 32 ||
-      input.evidence.some(item => !record(item) || (item.kind === "file"
-        ? !keys(item, ["kind", "path"]) || !text(item.path)
-        : item.kind !== "tool" || !keys(item, ["kind", "toolCallId"]) || !text(item.toolCallId))))) return false;
-  if (input.status !== "waiting" && (!Array.isArray(input.evidence) || input.evidence.length === 0)) return false;
-  if (input.status === "progress") return !Object.hasOwn(input, "waiting");
-  return isLaneWaitTarget(input.waiting);
-}
 
 function fileEvidence(path: string, cwd: string): LaneEvidence {
   const source = resolve(cwd, path);
@@ -192,7 +175,7 @@ export default function laneExtension(pi: ExtensionAPI): void {
     parameters,
     async execute(id, params, _signal, _onUpdate, ctx) {
       if (ctx.agent.kind !== "main") throw new Error("Lane reporting is restricted to the root lane session");
-      if (!validInput(params)) throw new Error("Invalid lane report parameters");
+      if (!Value.Check(parameters, params)) throw new Error("Invalid lane report parameters");
       const target = params.status === "waiting" ? params.waiting : undefined;
       if (target?.kind === "approval" && !approvals(ctx).has(target.id)) {
         throw new Error("Lane approval wait requires an observed pending native tool approval");

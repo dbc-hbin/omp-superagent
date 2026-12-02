@@ -115,6 +115,50 @@ pub(super) fn verifies_unaddressed_body(source: &Value, text: &str, written_choi
     })
 }
 
+/// Count only the leading UTF-16 units corroborated by ordinary unstyled text runs.
+/// Rich links, quotes and shared content cannot substitute for the written body.
+pub(super) fn written_prefix(source: &Value, text: &str) -> Option<usize> {
+    unprotected_start(text)?;
+    // An unescaped angle token is mrkdwn (for example a link or mention), not
+    // a literal path character. Entity-escaped angle characters remain data.
+    let literal = text.split(['<', '`']).next()?;
+    let decoded = unescape_mrkdwn(literal);
+    if has_no_blocks(source) {
+        return Some(decoded.encode_utf16().count());
+    }
+    let (sections, only_block) = first_rich_block(source)?;
+    let mut remaining = decoded.as_ref();
+    let untruncated = literal.len() == text.len();
+    let mut exact = only_block && untruncated;
+    // A section boundary supplies no bytes: even a newline must match a run.
+    'sections: for section in sections {
+        let Some(runs) = section["elements"].as_array()
+            .filter(|_| section["type"] == "rich_text_section" && unstyled(section))
+        else {
+            exact = false;
+            break;
+        };
+        for run in runs {
+            let plain = run["text"].as_str().filter(|_| run["type"] == "text" && unstyled(run));
+            if let Some(rest) = plain.and_then(|plain| remaining.strip_prefix(plain)) {
+                remaining = rest;
+                continue;
+            }
+            if !untruncated && plain.is_some_and(|plain| plain.starts_with(remaining)) {
+                remaining = "";
+            }
+            exact = false;
+            break 'sections;
+        }
+    }
+    if exact && remaining.is_empty() {
+        return Some(decoded.encode_utf16().count());
+    }
+    // A raw fallback cannot turn a partial line into an entire directive.
+    let matched = decoded.get(..decoded.len() - remaining.len())?;
+    Some(matched.rsplit_once('\n').map_or(0, |(prefix, _)| prefix.encode_utf16().count() + 1))
+}
+
 fn starts_workspace_header(text: &str) -> bool {
     text.get(..4).is_some_and(|head| head.eq_ignore_ascii_case("cwd:"))
 }
@@ -155,14 +199,22 @@ fn leading_rich_section<'a>(source: &'a Value, bot: &str) -> Option<(&'a [Value]
     (bot_mention(address, bot) && unstyled(address)).then_some((runs, only_section))
 }
 
-fn first_rich_section(source: &Value) -> Option<(&[Value], bool)> {
+fn first_rich_block(source: &Value) -> Option<(&[Value], bool)> {
     let (block, other_blocks) = source["blocks"].as_array()?.split_first()?;
-    let (section, other_sections) = block["elements"].as_array()?.split_first()?;
-    if block["type"] != "rich_text" || section["type"] != "rich_text_section" {
+    if block["type"] != "rich_text" {
+        return None;
+    }
+    Some((block["elements"].as_array()?, other_blocks.is_empty()))
+}
+
+fn first_rich_section(source: &Value) -> Option<(&[Value], bool)> {
+    let (sections, only_block) = first_rich_block(source)?;
+    let (section, other_sections) = sections.split_first()?;
+    if section["type"] != "rich_text_section" {
         return None;
     }
     let runs = section["elements"].as_array()?;
-    Some((runs, other_blocks.is_empty() && other_sections.is_empty()))
+    Some((runs, only_block && other_sections.is_empty()))
 }
 
 fn unescape_mrkdwn(text: &str) -> Cow<'_, str> {

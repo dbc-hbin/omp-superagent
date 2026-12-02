@@ -1,19 +1,24 @@
 import { expect, spyOn, test } from "bun:test";
+import * as childProcess from "node:child_process";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync,
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync,
   symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
-import { HostConnection } from "../src/omp/host";
-import { requireHostOwner } from "../src/omp/host-owner-path";
+import { HostConnection, startHost } from "../src/omp/host";
+import { hostOwnerExecutable, requireHostOwner } from "../src/omp/host-owner-path";
+import { readNativeSessionId } from "../src/omp/native-journal";
 import { boundWorkspace, reserveCheckout, workerCheckoutIdentity } from "../src/worker/worker-checkout";
 import { prepareWorkerJournalDirectory, readWorkerFiles, workerPaths } from "../src/worker/worker-host";
 import { WorkerLedger } from "../src/worker/worker-ledger";
 import { workerLaunchProfile } from "../src/worker/worker-profile";
 import { workerRepositoryIdentity } from "../src/worker/worker-repository";
+import { prepareWorker } from "../src/worker/worker-service";
 import { remoteLanePaths, type WorkerLaneRef, type WorkerPolicy } from "../src/worker/worker-wire";
+import { offlineMnemopi } from "./fixtures/native-memory";
+import { writeStockHostExecutable } from "./fixtures/stock-host";
 
 async function fixture(startupFile?: string) {
   const root = mkdtempSync(join(realpathSync("/tmp"), "ow-"));
@@ -116,6 +121,27 @@ test("scoped describe verifies the pinned directory without allocating worker st
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("scoped describe reports exactly the durable checkout leases counted toward capacity", async () => {
+  const { root, cwd, policy, ref } = await fixture();
+  try {
+    const { prepareWorker } = await import("../src/worker/worker-service");
+    const { repoId, revision, subdir } = ref;
+    const request = Buffer.from(JSON.stringify({ version: 1, op: "describe", workspace: { repoId, revision, subdir } }));
+    const ledger = new WorkerLedger(policy);
+    try {
+      const released = ledger.reserve({ ...ref, laneId: "lane-already-released" },
+        { repoRoot: cwd, gitDir: join(cwd, ".git"), launchDigest: "a".repeat(64) }, null);
+      ledger.retire(released);
+      const opening = { ...ref, generation: 2 };
+      ledger.reserve(opening, { repoRoot: cwd, gitDir: join(cwd, ".git"), launchDigest: "b".repeat(64) }, null);
+
+      expect(await prepareWorker(policy, request)).toMatchObject({ kind: "reply", reply: { ok: true, value: {
+        active: 1, checkoutBusy: true, occupancy: [opening],
+      } } });
+    } finally { ledger.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("a scoped describe does not depend on an unrelated enrolled checkout", async () => {
   const { root, policy, ref: { repoId, revision, subdir } } = await fixture();
   try {
@@ -130,14 +156,61 @@ test("a scoped describe does not depend on an unrelated enrolled checkout", asyn
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("a released lane reopens only its prior physical checkout, preserving ordinary worktree edits", async () => {
+function allowCurrentWorkspace(policy: WorkerPolicy, trustedCheckout = false): WorkerPolicy {
+  const approved: WorkerPolicy = { ...policy, repos: policy.repos.map(repo => ({
+    ...repo, currentWorkspace: true as const, ...(trustedCheckout && { trustedCheckout: true as const }),
+  })) };
+  writeFileSync(join(policy.stateDir, "policy.json"), JSON.stringify({ fingerprint: "a".repeat(64), ...approved }));
+  return approved;
+}
+
+test("worker-current placement reads a dirty target in place and does not bypass launch policy", async () => {
   const { root, cwd, policy, ref } = await fixture();
   try {
+    const workspace = join(cwd, ref.subdir);
+    const entry = join(workspace, "entry.txt");
+    const note = join(workspace, "notes.txt");
+    const describe = { op: "describe", workspace: { repoId: ref.repoId, subdir: ref.subdir, current: true } };
+    const env = { PATH: "/usr/bin:/bin", HOME: root, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+    writeFileSync(entry, "staged content\n");
+    execFileSync("/usr/bin/git", ["-C", cwd, "-c", "core.hooksPath=/dev/null", "add", "--", entry], { env });
+    writeFileSync(entry, "further edits\n");
+    writeFileSync(note, "untracked work\n");
+    const gitDir = join(cwd, ".git");
+    const workerCheckout = workerCheckoutIdentity(cwd, gitDir, workspace);
+    if (!workerCheckout) throw new Error("Fixture checkout identity missing");
+    const pinned = { ...ref, workerCheckout };
+    const open = { op: "open", workerId: policy.workerId, ref: pinned, launch: { subagentConcurrency: 1 } };
+
+    expect(await request(policy, describe)).toMatchObject({ ok: false, error: expect.stringContaining("not approved") });
+    expect(await request(policy, { ...open, ref: { ...pinned, laneId: "lane-unapproved-current" } }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("not approved") });
+
+    const approved = allowCurrentWorkspace(policy);
+    expect(await request(approved, describe)).toMatchObject({ ok: true, value: { workspace: { revision: ref.revision, workerCheckout } } });
+    expect(await request(approved, { ...describe, workspace: { repoId: ref.repoId, revision: ref.revision, subdir: ref.subdir } }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("must be clean") });
+    writeFileSync(join(workspace, ".env"), "PRIVATE_FIXTURE=value\n");
+    expect(await request(approved, open)).toMatchObject({ ok: false, error: expect.stringContaining("refuses project configuration (.env)") });
+    expect(readFileSync(entry, "utf8")).toBe("further edits\n");
+    expect(readFileSync(note, "utf8")).toBe("untracked work\n");
+    expect(execFileSync("/usr/bin/git", ["-C", cwd, "show", ":src/entry.txt"], { env, encoding: "utf8" })).toBe("staged content\n");
+    expect(existsSync(join(gitDir, "omp-sa-checkout.lock"))).toBe(false);
+    expect(WorkerLedger.count(approved)).toBe(0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test.each(["exact", "current", "trusted exact"] as const)("a released %s lane reopens only its prior physical checkout, preserving edits", async mode => {
+  const { root, cwd, policy: initialPolicy, ref: initialRef } = await fixture();
+  try {
+    const current = mode === "current";
+    const policy = mode === "exact" ? initialPolicy : allowCurrentWorkspace(initialPolicy, mode === "trusted exact");
     const repo = policy.repos[0]!;
     const gitDir = join(cwd, ".git");
-    const workspace = join(cwd, ref.subdir);
+    const workspace = join(cwd, initialRef.subdir);
     const checkoutIdentity = workerCheckoutIdentity(cwd, gitDir, workspace);
     if (!checkoutIdentity) throw new Error("Fixture checkout must have a verifiable identity");
+    const ref = current ? { ...initialRef, workerCheckout: checkoutIdentity } : initialRef;
     const sessionId = "closed-existing-session";
     const paths = workerPaths(policy, ref.laneId);
     mkdirSync(dirname(paths.sessionFile), { mode: 0o700, recursive: true });
@@ -154,12 +227,22 @@ test("a released lane reopens only its prior physical checkout, preserving ordin
     writeFileSync(join(workspace, "entry.txt"), "edited by another collaborator\n");
     writeFileSync(join(workspace, "notes.txt"), "ordinary untracked notes\n");
     const check = { gitDir, checkoutIdentity };
-    await expect(boundWorkspace(repo, ref)).rejects.toThrow("must be clean");
+    if (mode === "trusted exact") {
+      // The lane staged a standard, not-yet-initialized submodule without advancing HEAD.
+      execFileSync("/usr/bin/git", ["-C", cwd, "update-index", "--add", "--cacheinfo", `160000,${ref.revision},extra`], {
+        env: { PATH: "/usr/bin:/bin", HOME: root, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+      });
+      await expect(boundWorkspace(repo, ref, check)).rejects.toThrow("submodule layout");
+      writeFileSync(join(cwd, ".gitmodules"), '[submodule "extra"]\n\tpath = extra\n\turl = https://example.invalid/group/module.git\n');
+    }
+    await expect(boundWorkspace(repo, initialRef)).rejects.toThrow("must be clean");
     expect(await boundWorkspace(repo, ref, check)).toBe(workspace);
     const probe = { op: "probe", workerId: policy.workerId, ref };
     expect(await request(policy, probe)).toMatchObject({ ok: true, value: {
       sessionId, exitGeneration: ref.generation, reopenActive: 0,
     } });
+    if (current) expect(await request(policy, { ...probe, ref: initialRef }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("different durable checkout binding") });
     const unseen = await request(policy, { ...probe, ref: { ...ref, laneId: "lane-unbound" } });
     expect(unseen).not.toHaveProperty("value.reopenActive");
 
@@ -199,6 +282,134 @@ test.serial("a routine checkout commit during the reopen index scan invalidates 
     } finally { spawn.mockRestore(); }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("a benign worker-current subdirectory replacement during journal preparation never opens the native socket", async () => {
+  const { root, cwd, policy, ref } = await fixture();
+  try {
+    const workspace = join(cwd, ref.subdir);
+    const gitDir = join(cwd, ".git");
+    const checkoutIdentity = workerCheckoutIdentity(cwd, gitDir, workspace);
+    if (!checkoutIdentity) throw new Error("Fixture checkout identity is missing");
+    const agent = join(root, "agent");
+    mkdirSync(agent, { mode: 0o700 });
+    const command = join(root, "stock-host.ts");
+    const nativeStarted = join(root, "native-started");
+    await writeStockHostExecutable(command, `await Bun.write(${JSON.stringify(nativeStarted)}, "started");`);
+    const paths = workerPaths(policy, ref.laneId);
+    mkdirSync(dirname(paths.sessionFile), { recursive: true, mode: 0o700 });
+    await expect(startHost({
+      ...paths, cwd: workspace, command: [command], subagentConcurrency: 1,
+      extensionPath: resolve(import.meta.dir, "../src/lane-extension.ts"),
+      worker: { config: offlineMnemopi, flags: ["--no-extensions", "--no-lsp"], extensionPaths: [],
+        managedUlwPath: resolve(import.meta.dir, "fixtures/managed-super") },
+      workerCheckoutPin: { checkoutIdentity, repoRoot: cwd, gitDir, subdir: ref.subdir, repoId: ref.repoId, revision: ref.revision },
+      env: { HOME: root, PI_CODING_AGENT_DIR: agent, PATH: "/usr/bin:/bin",
+        OMP_SUPERAGENT_WORKER_ATTEMPT: crypto.randomUUID(), OMP_SUPERAGENT_ROLE: "lane" },
+    }, () => {
+      // The SDK has completed discovery; replace with identical checked-out
+      // bytes as it receives authorization to prepare the native journal.
+      renameSync(workspace, `${workspace}.original`);
+      mkdirSync(workspace, { mode: 0o700 });
+      writeFileSync(join(workspace, "entry.txt"), "pinned\n");
+    })).rejects.toThrow("checkout directories changed during Host preparation");
+    expect(existsSync(paths.sessionFile)).toBe(true);
+    expect(existsSync(paths.socketPath)).toBe(false);
+    expect(existsSync(nativeStarted)).toBe(false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+for (const failure of ["spawn refused", "owner exited"] as const) test.serial(
+  failure === "spawn refused"
+    ? "worker open frees a never-spawned owner's slot and checkout without adopting its prepared journal"
+    : "worker open holds the slot and checkout when an owner exits without a verified receipt", async () => {
+  const { root, cwd, policy: base, ref } = await fixture();
+  const command = join(root, "stock-worker.ts");
+  const policy = { ...base, command: [command] };
+  const agent = join(root, "agent");
+  const env = { HOME: root, PI_CODING_AGENT_DIR: agent, OMP_PROFILE: undefined, PI_PROFILE: undefined,
+    XDG_DATA_HOME: undefined, XDG_STATE_HOME: undefined, XDG_CACHE_HOME: undefined };
+  const previous = Object.keys(env).map(name => [name, process.env[name]] as const);
+  const paths = workerPaths(policy, ref.laneId);
+  const lock = join(cwd, ".git", "omp-sa-checkout.lock");
+  const invoke = (fields: object) =>
+    prepareWorker(policy, Buffer.from(JSON.stringify({ version: 1, workerId: policy.workerId, ...fields })));
+  const open = { op: "open", ref, launch: { subagentConcurrency: 1 } };
+  const probe = { op: "probe", ref, reconcile: true };
+  const spawnOwner = childProcess.spawn;
+  let injectFailure = true;
+  const owners: { child: childProcess.ChildProcess; closed: Promise<void> }[] = [];
+  const spawn = spyOn(childProcess, "spawn").mockImplementation(new Proxy(spawnOwner, {
+    apply(target, receiver, args: Parameters<typeof spawnOwner>) {
+      const [command, argv, options] = args;
+      if (command !== hostOwnerExecutable) return Reflect.apply(target, receiver, args);
+      if (injectFailure && failure === "spawn refused") {
+        injectFailure = false;
+        // The real SDK has already prepared the journal. Make the kernel refuse
+        // just this owner creation, without touching the installed binary.
+        return Reflect.apply(target, receiver, [command, argv, { ...options, cwd: join(root, "missing-cwd") }]);
+      }
+      const child: childProcess.ChildProcess = Reflect.apply(target, receiver,
+        injectFailure ? [command, [join(root, "missing-manifest.json")], options] : args);
+      injectFailure = false;
+      owners.push({ child, closed: new Promise(done => child.once("close", () => done())) });
+      return child;
+    },
+  }));
+  try {
+    for (const [name, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    mkdirSync(agent, { mode: 0o700 });
+    writeFileSync(join(agent, "config.yml"), JSON.stringify(offlineMnemopi), { mode: 0o600 });
+    await writeStockHostExecutable(command, `
+import { strict as assert } from "node:assert";
+import { stockHostFixture } from ${JSON.stringify(join(import.meta.dir, "fixtures/stock-host.ts"))};
+const sessionFile = process.argv[process.argv.indexOf("--session") + 1];
+const cwd = process.argv[process.argv.indexOf("--cwd") + 1];
+const workerAttempt = process.env.OMP_SUPERAGENT_WORKER_ATTEMPT;
+assert.ok(sessionFile && cwd && workerAttempt);
+await stockHostFixture({ sessionFile, state: () => ({ workerCwd: cwd, workerAttempt }) });
+`, "--no-extensions --no-lsp");
+
+    expect(await invoke(open)).toMatchObject({ kind: "reply", reply: { ok: false } });
+    const prepared = readFileSync(paths.sessionFile, "utf8");
+    expect(await readNativeSessionId(paths.sessionFile, lstatSync(paths.sessionFile))).toEqual(expect.any(String));
+    expect(existsSync(paths.socketPath)).toBe(false);
+    const next = { ...ref, laneId: "lane-next-worker" };
+    if (failure === "owner exited") {
+      expect(existsSync(lock)).toBe(true);
+      expect(await invoke(probe)).toMatchObject({ kind: "reply", reply: { ok: true, value: {
+        sessionFile: true, sessionId: null, uncertain: true,
+      } } });
+      expect(await invoke({ ...open, ref: next })).toMatchObject({ kind: "reply", reply: { ok: false,
+        error: expect.stringContaining("capacity is occupied") } });
+      return;
+    }
+    expect(existsSync(lock)).toBe(false);
+    for (const fields of [open, probe, { ...open, ref: { ...ref, generation: 2 } }]) {
+      expect(await invoke(fields)).toMatchObject({ kind: "reply", reply: { ok: false,
+        error: expect.stringContaining("journal remains unverified") } });
+    }
+    expect(await invoke({ op: "attach", ref })).toMatchObject({ kind: "reply", reply: { ok: false } });
+
+    const started = await invoke({ ...open, ref: next });
+    expect(started).toMatchObject({ kind: "reply", reply: { ok: true, value: { pid: expect.any(Number) } } });
+    expect(await invoke({ op: "attach", ref: next })).toMatchObject({ kind: "attach", generation: next.generation });
+    expect(readFileSync(paths.sessionFile, "utf8")).toBe(prepared);
+  } finally {
+    spawn.mockRestore();
+    for (const { child, closed } of owners) {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      await closed;
+    }
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);
 
 test("worker wire refuses injected launch arguments, traversal and a different enrollment before touching storage", async () => {
   const { root, policy, ref } = await fixture();
@@ -385,13 +596,18 @@ test.each([
 const heldSessionId = "worker-retirement-fixture";
 async function workerExitFixture(options: {
   readonly root: string; readonly cwd: string; readonly policy: WorkerPolicy; readonly ref: WorkerLaneRef;
-  readonly mode: "startup-error" | "activation-error" | "guarded" | "unsolicited";
+  readonly mode: "startup-error" | "activation-error" | "checkout-identity-error" | "guarded" | "unsolicited";
 }) {
   const { root, cwd, policy, ref, mode } = options;
   const gitDir = join(cwd, ".git");
+  const workspace = ref.workerCheckout ? join(cwd, ref.subdir) : cwd;
+  const checkoutPin = ref.workerCheckout && {
+    repoRoot: cwd, gitDir, subdir: ref.subdir, repoId: ref.repoId, revision: ref.revision, checkoutIdentity: ref.workerCheckout,
+  };
   const ledger = new WorkerLedger(policy);
   const reservation = ledger.reserve(ref, { repoRoot: cwd, gitDir, launchDigest: "a".repeat(64) }, null);
-  const launching = { ...reservation, phase: "launching" } as const;
+  const launching = { ...reservation, phase: "launching",
+    ...(checkoutPin && { checkoutIdentity: checkoutPin.checkoutIdentity }) } as const;
   try {
     reserveCheckout(reservation);
     expect(ledger.transition(reservation, launching)).toBe(true);
@@ -401,24 +617,42 @@ async function workerExitFixture(options: {
   mkdirSync(dirname(socketPath), { mode: 0o700 });
   if (mode !== "startup-error") {
     mkdirSync(dirname(sessionFile), { mode: 0o700, recursive: true });
-    writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: heldSessionId, cwd })}\n`, { mode: 0o600 });
+    writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: heldSessionId, cwd: workspace })}\n`, { mode: 0o600 });
   }
   const manifest = join(root, "owner.json");
   const command = mode === "startup-error" ? ["/usr/bin/false"]
     : [process.execPath, "--no-env-file", join(import.meta.dir, "fixtures/worker-retirement-peer.ts")];
   writeFileSync(manifest, JSON.stringify({
-    options: { command, cwd, socketPath, sessionFile, managedUlwPath: root },
+    options: { command, cwd: workspace, socketPath, sessionFile, managedUlwPath: root,
+      ...(checkoutPin && { workerCheckoutPin: checkoutPin }) },
     args: [], configPath: join(root, "config.json"), nativeSocket: join(root, "native.sock"),
     helperPath: join(root, "unused-helper.ts"), toolsExplicitlySelected: false, noTools: false,
   }), { mode: 0o600 });
   const owner = Bun.spawn([await requireHostOwner(), manifest], {
     cwd: root, env: { PATH: "/usr/bin:/bin", HOME: root, OMP_SUPERAGENT_BUN: process.execPath,
       OMP_SUPERAGENT_WORKER_ATTEMPT: reservation.attempt, OMP_SUPERAGENT_MANAGED_ULW_PATH: root,
-      FIXTURE_SESSION_ID: heldSessionId, FIXTURE_SESSION_FILE: sessionFile, FIXTURE_CWD: cwd, FIXTURE_EXIT_MODE: mode },
+      FIXTURE_SESSION_ID: heldSessionId, FIXTURE_SESSION_FILE: sessionFile, FIXTURE_CWD: workspace, FIXTURE_EXIT_MODE: mode },
     stdin: "ignore", stdout: "ignore", stderr: "pipe", timeout: 5_000,
   });
   return { socketPath, sessionFile, owner, launching, lock: join(gitDir, "omp-sa-checkout.lock") };
 }
+
+test("a worker-current native activation with mismatched checkout proof never exposes a ready socket", async () => {
+  const { root, cwd, policy: originalPolicy, ref: originalRef } = await fixture();
+  try {
+    const workerCheckout = workerCheckoutIdentity(cwd, join(cwd, ".git"), join(cwd, originalRef.subdir));
+    if (!workerCheckout) throw new Error("Fixture checkout identity is missing");
+    const ref = { ...originalRef, workerCheckout };
+    const policy = allowCurrentWorkspace(originalPolicy);
+    const { socketPath, owner } = await workerExitFixture({ root, cwd, policy, ref, mode: "checkout-identity-error" });
+    const [status, log] = await Promise.all([owner.exited, new Response(owner.stderr).text()]);
+    expect(status).toBe(1);
+    expect(log).toContain("Worker checkout mismatch was private");
+    expect(log).toContain("Native worker-current activation did not confirm the admitted checkout");
+    expect(existsSync(socketPath)).toBe(false);
+    expect(await request(policy, { op: "attach", workerId: policy.workerId, ref })).toMatchObject({ ok: false });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 test.each(["startup-error", "activation-error"] as const)("a reaped child on %s frees checkout capacity without granting a resumable exit", async mode => {
   const { root, cwd, policy, ref } = await fixture();
@@ -572,9 +806,16 @@ test("a journal file not bound by a worker receipt cannot be opened or attached"
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test.each(["stale attempt", "wrong session", "replaced journal"] as const)(
+test.each(["stale attempt", "wrong session", "replaced journal", "wrong checkout proof", "replaced checkout"] as const)(
   "the native attach socket refuses %s after admission without forwarding pipelined work", async drift => {
-    const { root, cwd, policy, ref } = await fixture();
+    const { root, cwd, policy: originalPolicy, ref: originalRef } = await fixture();
+    const current = drift === "wrong checkout proof" || drift === "replaced checkout";
+    const policy = current ? allowCurrentWorkspace(originalPolicy) : originalPolicy;
+    const gitDir = join(cwd, ".git");
+    const workspace = join(cwd, originalRef.subdir);
+    const checkoutIdentity = workerCheckoutIdentity(cwd, gitDir, workspace);
+    if (!checkoutIdentity) throw new Error("Fixture checkout identity is missing");
+    const ref = current ? { ...originalRef, workerCheckout: checkoutIdentity } : originalRef;
     const { socketPath, sessionFile } = remoteLanePaths(policy, ref.laneId);
     const sessionId = "fixture-session";
     const journal = `${JSON.stringify({ type: "session", version: 3, id: sessionId, cwd })}\n`;
@@ -583,11 +824,13 @@ test.each(["stale attempt", "wrong session", "replaced journal"] as const)(
     writeFileSync(sessionFile, journal, { mode: 0o600 });
 
     const ledger = new WorkerLedger(policy);
-    const reservation = ledger.reserve(ref, { repoRoot: cwd, gitDir: join(cwd, ".git"), launchDigest: "a".repeat(64) }, null);
+    const reservation = ledger.reserve(ref, { repoRoot: cwd, gitDir, launchDigest: "a".repeat(64) }, null);
     reserveCheckout(reservation);
     const native = Bun.spawn(["/bin/sleep", "60"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
     const ready = { type: "ready", protocolVersion: 1, supportedProtocolVersions: [1, 2] };
-    const launch = { hostPid: native.pid, adapterOwnerPid: process.pid, sessionFile, sessionId, workerAttempt: reservation.attempt };
+    const workerCheckoutProof = { checkoutIdentity, revision: ref.revision };
+    const launch = { hostPid: native.pid, adapterOwnerPid: process.pid, sessionFile, sessionId, workerAttempt: reservation.attempt,
+      ...(current && { workerCheckoutProof }) };
     const peers = new Set<Socket>();
     const receivedAfterAdmission: string[] = [];
     let connections = 0;
@@ -609,11 +852,18 @@ test.each(["stale attempt", "wrong session", "replaced journal"] as const)(
       if (drift === "replaced journal") {
         writeFileSync(`${sessionFile}.replacement`, journal, { mode: 0o600 });
         renameSync(`${sessionFile}.replacement`, sessionFile);
+      } else if (drift === "replaced checkout") {
+        renameSync(workspace, `${workspace}.original`);
+        mkdirSync(workspace, { mode: 0o700 });
+        writeFileSync(join(workspace, "entry.txt"), "pinned\n");
       }
       const workerIdentity = {
         ...launch,
         ...(drift === "stale attempt" && { workerAttempt: crypto.randomUUID() }),
         ...(drift === "wrong session" && { sessionId: "other-fixture-session" }),
+        ...(drift === "wrong checkout proof" && {
+          workerCheckoutProof: { ...workerCheckoutProof, revision: "f".repeat(40) },
+        }),
       };
       socket.write(`${JSON.stringify({ ...ready, workerIdentity })}\n`);
     });
@@ -623,6 +873,7 @@ test.each(["stale attempt", "wrong session", "replaced journal"] as const)(
       chmodSync(socketPath, 0o600);
       const { dev, ino } = lstatSync(socketPath);
       expect(ledger.transition(reservation, { ...reservation, phase: "live", sessionId,
+        ...(current && { checkoutIdentity }),
         identity: { dev, ino, pid: native.pid, ownerPid: process.pid, sessionId, sessionFile } })).toBe(true);
       const prompt = `${JSON.stringify({ type: "prompt", id: "must-not-reach-host", message: "Do not submit this turn" })}\n`;
       expect(await request(policy, { op: "attach", workerId: policy.workerId, ref }, prompt))

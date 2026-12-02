@@ -98,6 +98,15 @@ test.each(["0", "65536", "22\n", "22:23", ""])("invalid SSH port %j is refused b
   expect(existsSync(join(options.stateDir, "workers"))).toBe(false);
 });
 
+test.each(["tailscale://user@worker;true", "tailscale://user@worker%h", "tailscale://user@[::9::1]",
+  "tailscale://user@[fd00::1%en0]", "tailscale://user@worker:22/path"])(
+  "refuses a nonliteral tailnet endpoint %j before creating a key", async destination => {
+    const { options } = fixture();
+    await expect(addWorker({ ...options, destination }, describeBeforeAuthorization)).rejects.toThrow(/user@host/);
+    expect(existsSync(join(options.stateDir, "workers"))).toBe(false);
+  },
+);
+
 test.each([false, true])("add --default refuses incompatible worker inventory or revision (approved identity: %s)", async approved => {
   const { root, options } = fixture();
   const { cwd, description } = await defaultCheckout(root);
@@ -159,9 +168,12 @@ test("target init appends one fixed restricted key and preserves prior authoriza
   const previous = "# User-owned existing content without a final newline";
   writeFileSync(auth, previous, { mode: 0o640 });
   const authorization = lstatSync(auth);
-  const target = { home, headKey: `${publicKey} workstation`, executable: process.execPath, repositories: [first, second] };
+  const target = { home, headKey: `${publicKey} workstation`, executable: process.execPath, repositories: [first, second], capacity: 2 };
 
   const result = await enrollWorker(target);
+  expect(result.capacity).toBe(2);
+  await expect(enrollWorker({ ...target, capacity: 3 })).rejects.toThrow("Worker capacity");
+  await expect(enrollWorker({ ...target, capacity: 1 })).rejects.toThrow("different policy");
   await expect(enrollWorker({ ...target, repositories: [second, first] })).resolves.toEqual(result);
   const authBytes = readFileSync(auth, "utf8");
   expect(authBytes.split("\n").slice(0, 1)).toEqual([previous]);
@@ -176,6 +188,37 @@ test("target init appends one fixed restricted key and preserves prior authoriza
   expect(lstatSync(policyFile).mode & 0o777).toBe(0o600);
   expect(readWorkerPolicy(home, policyFile)).toEqual(result);
   expect(result.repos.map(repo => repo.cwd).sort()).toEqual([first, second]);
+});
+
+test("target init opts individual checkouts in without expanding an existing key or running Git filters", async () => {
+  const { home, root } = fixture();
+  const exact = targetRepo(root, "exact");
+  const current = targetRepo(root, "current");
+  const trusted = targetRepo(root, "trusted");
+  const marker = join(trusted, "filter-ran");
+  git(trusted, ["config", "--local", "filter.fixture.clean", `touch "${marker}"; cat`]);
+  writeFileSync(join(trusted, ".gitattributes"), "*.txt filter=fixture\n");
+  writeFileSync(join(trusted, "example.txt"), "local data\n");
+  const target = {
+    home, headKey: fixturePublicKey, executable: process.execPath,
+    repositories: [exact], currentRepositories: [current], trustedRepositories: [trusted],
+  };
+
+  const policy = await enrollWorker(target);
+  const persisted = join(policy.stateDir, "policy.json");
+  const authorization = join(home, ".ssh", "authorized_keys");
+  const originalAuth = readFileSync(authorization, "utf8");
+  expect(readWorkerPolicy(home, persisted).repos).toEqual(expect.arrayContaining([
+    { id: expect.any(String), cwd: exact },
+    { id: expect.any(String), cwd: current, currentWorkspace: true },
+    { id: expect.any(String), cwd: trusted, currentWorkspace: true, trustedCheckout: true },
+  ]));
+  await expect(enrollWorker(target)).resolves.toEqual(policy);
+  await expect(enrollWorker({ ...target, repositories: [], trustedRepositories: [exact, trusted] }))
+    .rejects.toThrow(/different policy/);
+  expect(readWorkerPolicy(home, persisted)).toEqual(policy);
+  expect(readFileSync(authorization, "utf8")).toBe(originalAuth);
+  expect(existsSync(marker)).toBe(false);
 });
 
 test("target init refuses a permissive duplicate rather than authorizing or altering that key", async () => {
@@ -273,6 +316,8 @@ test("target init rejects an unsafe home ancestor before creating worker state",
 
 test("worker CLI rejects extra options before consulting account or configuration state", async () => {
   await expect(main(["worker", "init", "--head-key", "ignored", "--repo", "/unused", "--config", "/unused"]))
+    .rejects.toThrow(/Usage: omp-sa worker init/);
+  await expect(main(["worker", "init", "--head-key", "ignored", "--trusted-repo"]))
     .rejects.toThrow(/Usage: omp-sa worker init/);
   await expect(main(["worker", "serve", "--policy", "/unused", "--help"]))
     .rejects.toThrow(/requires the enrolled SSH forced command/);

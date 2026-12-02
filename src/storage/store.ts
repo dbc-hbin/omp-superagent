@@ -33,15 +33,17 @@ import { captureDecision, resolveDecision } from "../lane/decisions";
 import { isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
 import { laneData, readLaneRows, toLane, type LaneRow } from "../lane/lane-rows";
 import { compareMessageIds, slackOutputTimestamp, slackWorkspaceQuestionTimestamp } from "../routing/message-order";
+import { hasWorkerCurrentHeader, readWorkerCurrentDirective } from "../messaging/written-directives";
 import { storedWorkflowName, workflowChoice } from "../lane/workflow";
 import { laneWaitKey, type LaneReport } from "../lane/lane-report";
 import { laneWatchReplySource } from "../lane/lane-watch";
 import { discordWorkThreadOwnerKey, recordedDiscordWorkThreadSource } from "../messaging/discord-work-thread";
-import { isResultAttachmentSnapshot } from "../messaging/result-attachment";
+import { isOriginalAttachmentMessage, isResultAttachmentSnapshot } from "../messaging/result-attachment";
 import { existingWorkspace, matchingSlackHistoryChoice, slackWorkspaceAnswer, TOPIC_CHOICE_WAIT_MS, topicRequest } from "../routing/topic-request";
 import type { CronUpdate } from "../cron/cron-jobs";
 import { unattendedSource, hasIntakeReplyRoute, intakeThreadKey, intakeWorkId } from "../pr/pr-intake-work";
 import { isPrReviewLane, type ReviewRound } from "../pr/pr-intake-review";
+import { matchesWorkerCurrentPlacement } from "../worker/worker-placement-intent";
 import { DeferredRoutingQueue, type DeferredChoiceRow } from "./deferred-routing";
 
 const ACTIVE_INPUTS = "state IN ('pending','submitted','uncertain')";
@@ -192,6 +194,7 @@ const inboundData = (input: Inbound): Inbound => ({
   ...(input.slackVerifiedRoutingBody === true ? { slackVerifiedRoutingBody: true } : {}),
   ...(input.telegramProtectedCommand === undefined ? {} : { telegramProtectedCommand: input.telegramProtectedCommand }),
   ...(input.telegramOriginalText === undefined ? {} : { telegramOriginalText: input.telegramOriginalText }),
+  ...(input.ownerWrittenPrefix === undefined ? {} : { ownerWrittenPrefix: input.ownerWrittenPrefix }),
   ...(input.interactionId === undefined ? {} : { interactionId: input.interactionId }),
   ...(input.invocationId === undefined ? {} : { invocationId: input.invocationId }),
   ...(input.pickerSelection === undefined ? {} : { pickerSelection: input.pickerSelection }),
@@ -204,7 +207,7 @@ function inboundIdentity(input: Inbound) {
   // Derived routing text and independently edited references do not change the
   // event identity. Keep the first snapshot, including on pre-upgrade replay.
   const { reply: _reply, unresolvedReply: _unresolvedReply, discordContext: _context, routingText: _routingText,
-    slackVerifiedRoutingBody: _slackVerifiedRoutingBody, ...data } = inboundData(input);
+    slackVerifiedRoutingBody: _slackVerifiedRoutingBody, ownerWrittenPrefix: _ownerWrittenPrefix, ...data } = inboundData(input);
   return {
     ...data,
     // Slack supplies no command timestamp. A transport redelivery has a fresh
@@ -590,6 +593,45 @@ export class Store implements StorePort {
     return { source, route, outputSourceId };
   }
 
+  resultAttachmentDelivery(id: string): ReturnType<StorePort["topicDelivery"]> {
+    const topic = this.topicDelivery(id);
+    const input = this.input(id);
+    const lane = input?.target && input.target !== "main" ? this.lane(input.target) : null;
+    const linked = this.getMeta(`handoff-source:${id}`);
+    const source = topic?.source ?? (linked === null ? null : this.input(linked));
+    if (!input || !source) return null;
+    const current = hasWorkerCurrentHeader(source.text);
+    if (!lane?.remote) return current ? null : topic;
+    if (this.getMeta(`user-source:${source.id}`) !== "true" || !isOriginalAttachmentMessage(source)
+      || source.state === "cancelled" || source.state === "uncertain") return null;
+
+    const destination = topic?.route ?? lane.route;
+    const sourceKey = routeKey(source.route);
+    const sameRoute = sourceKey === routeKey(destination);
+    const opening = (current || !topic || !sameRoute) && this.confirmedOpening(source, input, lane);
+    if (current || !topic) {
+      const continuation = current && id === `handoff:${source.id}:${lane.id}` && linked === source.id
+        && sourceKey === routeKey(lane.route) && routeKey(input.route) === sourceKey;
+      if (source.target !== "main" || !opening && !continuation) return null;
+      if (current) {
+        const directive = readWorkerCurrentDirective(source);
+        if (!directive || !matchesWorkerCurrentPlacement(directive, lane.remote)) return null;
+      }
+    }
+
+    // Text can follow a selected or reconciled work topic. File consent extends
+    // only to the exact native child created and confirmed for this parent input.
+    if (!sameRoute && opening && source.route.threadId === null && source.route.topicId === undefined
+      && destination.threadId !== null && sourceKey === routeKey({ ...destination, threadId: null })) {
+      const created = this.getMeta(`handoff-route-result:${source.id}`);
+      if (created !== null && isDeepStrictEqual(JSON.parse(created), destination))
+        return { source, route: destination, outputSourceId: id };
+    }
+    // An explicit worker-current source is tied to its selected same-context
+    // opening or continuation. Ordinary files can return to their own topic.
+    return current && !sameRoute ? null : { source, route: source.route, outputSourceId: source.id };
+  }
+
   hasTopicAdmission(target: string, generation: number): boolean {
     const rows = this.db.query<InputRow, [string, number]>(
       "SELECT * FROM inputs WHERE target = ? AND generation = ? AND request_id IS NOT NULL",
@@ -964,22 +1006,26 @@ export class Store implements StorePort {
     if (!origin || origin.target !== "main") return null;
     const handoff = this.input(`handoff:${sourceId}:lane`);
     if (!handoff && this.getMeta(`handoff-intent:${sourceId}`) === null) return null;
-    if (this.getMeta(`user-source:${origin.id}`) !== "true" || !handoff
-      || this.getMeta(`handoff-source:${handoff.id}`) !== origin.id) return "unverified";
+    const lane = handoff?.target ? this.lane(handoff.target) : null;
+    if (!lane || !handoff || this.getMeta(`user-source:${origin.id}`) !== "true" || !this.confirmedOpening(origin, handoff, lane)
+      || (lane.route.topicId ? physicalRouteKey(origin.route) !== physicalRouteKey(lane.route)
+        : physicalRouteKey({ ...origin.route, threadId: null }) !== physicalRouteKey({ ...lane.route, threadId: null }))) return "unverified";
+    return lane;
+  }
+
+  private confirmedOpening(origin: InputRecord, handoff: InputRecord, lane: Lane): boolean {
+    if (handoff.id !== `handoff:${origin.id}:lane` || this.getMeta(`handoff-source:${handoff.id}`) !== origin.id
+      || handoff.target !== lane.id || routeKey(handoff.route) !== routeKey(lane.route)) return false;
     // lane_start registers its exact creation source here; lane_message only
     // enqueues another input. The deterministic handoff ID alone is not proof.
     const binding = this.db.query<{ lane_id: string }, [string]>(
       "SELECT lane_id FROM lane_sources WHERE source_id = ?",
     ).get(handoff.id);
-    const lane = binding && this.lane(binding.lane_id);
-    if (!lane || handoff.target !== lane.id || routeKey(handoff.route) !== routeKey(lane.route)
-      || (lane.route.topicId ? physicalRouteKey(origin.route) !== physicalRouteKey(lane.route)
-        : physicalRouteKey({ ...origin.route, threadId: null }) !== physicalRouteKey({ ...lane.route, threadId: null }))) return "unverified";
+    if (binding?.lane_id !== lane.id) return false;
     const kickoffId = `${origin.id}:kickoff`;
     const kickoff = this.output(kickoffId);
-    if (this.getMeta(`kickoff-output:${handoff.id}`) !== kickoffId || kickoff?.state !== "sent" || !kickoff.remoteId
-      || kickoff.sourceId !== handoff.id || routeKey(kickoff.route) !== routeKey(lane.route)) return "unverified";
-    return lane;
+    return this.getMeta(`kickoff-output:${handoff.id}`) === kickoffId && kickoff?.state === "sent" && !!kickoff.remoteId
+      && kickoff.sourceId === handoff.id && routeKey(kickoff.route) === routeKey(lane.route);
   }
 
   *admittedMessageIds(route: Route): Iterable<string> {
@@ -1576,7 +1622,7 @@ export class Store implements StorePort {
         if (!isResultAttachmentSnapshot(attachment.payload))
           throw new Error(`A new result attachment requires a native snapshot receipt: ${output.id}`);
         const native = this.input(attachment.inputId);
-        const topic = native && this.topicDelivery(native.id);
+        const topic = native && this.resultAttachmentDelivery(native.id);
         const runId = native && this.getMeta(`steering-owner:${native.id}`);
         const run = runId && this.input(runId);
         const ownership = run && this.getMeta(`${native?.target === "main" ? "head-native-owner" : "lane-observation-owner"}:${run.id}`);
@@ -1588,7 +1634,7 @@ export class Store implements StorePort {
           || owner.generation !== attachment.generation || owner.sessionId !== attachment.sessionId
           || owner.sessionFile !== attachment.sessionFile
           || (topic ? topic.source.id !== original.id || topic.outputSourceId !== output.sourceId || routeKey(topic.route) !== routeKey(output.route)
-            : native.target !== "main" || native.id !== original.id || native.id !== output.sourceId)) {
+            : native.target !== "main" || native.id !== original.id || native.id !== output.sourceId || hasWorkerCurrentHeader(original.text))) {
           throw new Error(`Result attachment does not match its original native request: ${output.id}`);
         }
       }
@@ -1920,11 +1966,11 @@ export class Store implements StorePort {
     this.db.query("DELETE FROM metadata WHERE key = ?").run(key);
   }
 
-  createLane(lane: Lane & { model: LaneModel; modelReason: string }, sourceId: string): Lane {
-    if (!isLaneModel(lane.model) || typeof lane.modelReason !== "string" || !lane.modelReason.trim()
+  createLane(lane: Lane & { model: LaneModel }, sourceId: string): Lane {
+    if (!isLaneModel(lane.model)
       || (lane.modelPreset !== null && (typeof lane.modelPreset !== "string" || !lane.modelPreset.trim() || !lane.modelPresetSnapshot))
       || (lane.modelPreset === null && lane.modelPresetSnapshot !== null)) {
-      throw new Error("A new lane requires an exact model and a nonempty model reason");
+      throw new Error("A new lane requires an exact model and a matching preset snapshot when using a preset");
     }
     return this.db.transaction(() => {
       const source = this.requireInput(sourceId);
@@ -1955,7 +2001,7 @@ export class Store implements StorePort {
       if (!existing) {
         this.db.query("INSERT INTO lanes(id, route_key, generation, data, remote) VALUES (?, ?, ?, ?, ?)")
           .run(lane.id, routeKey(lane.route), lane.generation, laneData({
-            ...lane, model: { provider: lane.model.provider, id: lane.model.id },
+            ...lane, model: { provider: lane.model.provider, id: lane.model.id }, modelReason: lane.modelReason?.trim() || null,
           }), lane.remote ? JSON.stringify(lane.remote) : null);
       }
       this.db.query("INSERT INTO lane_sources(source_id, lane_id) VALUES (?, ?)").run(sourceId, selected.id);
@@ -2084,11 +2130,11 @@ export class Store implements StorePort {
     }).immediate();
   }
 
-  changeLaneModel(id: string, generation: number, expected: LaneModel | null, model: LaneModel, reason: string,
+  changeLaneModel(id: string, generation: number, expected: LaneModel | null, model: LaneModel, reason: Lane["modelReason"],
     preset: ModelPreset | null, snapshot: LanePresetSnapshot | null, metadata: Readonly<Record<string, string>> = {}, operatorSourceId?: string): boolean {
-    if (!isLaneModel(model) || typeof reason !== "string" || !reason.trim()
+    if (!isLaneModel(model) || (reason !== null && (typeof reason !== "string" || !reason.trim()))
       || (preset !== null && (typeof preset !== "string" || !preset.trim() || !snapshot)) || (preset === null && snapshot !== null)) {
-      throw new Error("Explicit model changes require an exact model, nonempty reason, and valid native preset");
+      throw new Error("Invalid lane model selection or preset snapshot");
     }
     return this.db.transaction(() => {
       const lane = this.lane(id);

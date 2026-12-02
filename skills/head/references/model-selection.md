@@ -1,8 +1,7 @@
 # Native advisory model selection
 
-Read for substantive new lanes, authorized model changes, and unresolved
-capability, risk, or briefing decisions. Don't compare models for a simple
-question or to monitor work.
+Use when model selection or an authorized change needs explanation. If the
+operator already specified an exact model, there is no comparison to make.
 
 ## Dedicated bootstrap only
 
@@ -36,25 +35,12 @@ an active session in response.
    `supportsTools:false` rules out tool-dependent work; missing metadata is unknown.
    Catalog context, modalities, reasoning and price are facts, not a benchmark,
    quota, total predicted cost, or spending authorization.
-3. Normally consult native `eval` judge for a substantive choice with meaningful
-   alternatives or an ambiguous capability/risk/brief. Read the judge help topic
-   advertised by `eval` (`help://eval/judge` on OMP 19.1). Supply only necessary
-   requirements, uncertainties and candidate metadata: no transcripts, secrets,
-   credentials, endpoints or unrelated private data. For independent parallel lane comparisons use
-   `judge_batch`/`judgeBatch` under that contract when it helps, with compatible
-   questions and real candidate labels in each input; inspect individual errors
-   and continue or wait for native results, not poll. Advice isn't authorization or
-   verification: check gaps and choose the exact identity yourself.
-4. Pass exactly one of `model: {provider,id}` or an observed `preset: <name>` to
-   `lane_start`/`lane_set_model` with nonempty `modelReason` describing fit and cost.
-   In that tool, `preset` is the name, not the `lane_models` selector syntax.
-   Explain a meaningful override or omitted/unavailable advice. One forced/explicit
-   choice or truly trivial routing need not generate a comparison; unavailability
-   isn't permission to substitute an explicit choice. If advisory judge is
-   unavailable, excluded, or failed, don't enable it, change global settings,
-   or use another provider to force advice. Decide from available facts if adequate;
-   ask only for a real unresolved owner tradeoff. Native judge usage is authoritative;
-   `modelReason` or a successful catalog call is not a judge receipt.
+3. Use native judge if advice would change the choice. Share only the relevant
+   requirements and candidate metadata. No second opinion or explanation for
+   skipping one is required.
+4. Pass exactly one `model: {provider,id}` or `preset: <name>`. `lane_start`
+   accepts a selection note when useful. An explicit `lane_set_model` change
+   records its reason. Do not substitute for an operator-selected model.
 
 ## Keep selection local and check state before changing it
 

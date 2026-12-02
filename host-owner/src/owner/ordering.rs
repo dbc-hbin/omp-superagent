@@ -122,7 +122,7 @@ impl Fixture {
             .next()
             .unwrap()
             .clone();
-        commands::admit(&self.owner, frame, &peer).unwrap();
+        commands::admit(&self.owner, frame, &peer, "fixture-peer").unwrap();
     }
 
     async fn expect_maintenance_refused_without_fencing(&mut self) {
@@ -208,6 +208,7 @@ async fn stock_state_cannot_advertise_an_unattested_journal_cursor() {
                 generation: None,
                 instance_key: None,
                 worker_attempt: None,
+                worker_checkout_proof: None,
                 pr_review_only: false,
                 journal_cursor: false,
                 worker_memory: false,
@@ -257,6 +258,7 @@ async fn journal_cursor_waits_for_durable_observations_and_validates_its_owner()
                 generation: Some(json!(2)),
                 instance_key: Some(json!("instance")),
                 worker_attempt: None,
+                worker_checkout_proof: None,
                 pr_review_only: false,
                 journal_cursor: true,
                 worker_memory: false,

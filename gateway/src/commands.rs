@@ -28,3 +28,9 @@ pub(crate) fn discord_accepts_text(name: &str) -> Option<bool> {
 pub(crate) fn slack_accepts_text(name: &str) -> Option<bool> {
     slack_catalog().iter().find(|command| command.name == name).map(|command| command.text.is_some())
 }
+
+/// Only these directives consume the adapters' original-body prefix evidence.
+pub(crate) fn needs_written_prefix(text: &str) -> bool {
+    text.contains("worker-current:")
+        || text.as_bytes().windows(b"attach:".len()).any(|part| part.eq_ignore_ascii_case(b"attach:"))
+}

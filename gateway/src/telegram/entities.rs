@@ -137,6 +137,27 @@ pub(super) fn without_suffix(text: &str, suffix: &Range<usize>) -> String {
     normalized
 }
 
+/// The prefix before any protected entity in the original text/caption, projected
+/// only across the authenticated bot suffix. Never use the redacted routing view.
+pub(super) fn written_prefix(
+    original: &str,
+    entities: &[Entity],
+    suffix: &Range<usize>,
+) -> Option<usize> {
+    let length = original.encode_utf16().count();
+    let end = entities.iter().filter(|entity| {
+        entity.is_protected() || matches!(entity.kind.as_str(), "text_link" | "url" | "mention" | "text_mention")
+    }).try_fold(length, |limit, entity| {
+        let start = entity.offset?;
+        let end = start.checked_add(entity.length.filter(|length| *length > 0)?)?;
+        (end <= length).then_some(limit.min(start))
+    })?;
+    let suffix_start = original.get(..suffix.start)?.encode_utf16().count();
+    // Qualified bot tokens are ASCII, so the removed suffix occupies the same
+    // number of UTF-8 bytes and UTF-16 units.
+    Some(end - end.saturating_sub(suffix_start).min(suffix.len()))
+}
+
 pub(super) fn command_blocked(
     original: &str,
     entities: &[Entity],

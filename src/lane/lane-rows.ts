@@ -3,7 +3,7 @@ import { isAbsolute, normalize } from "node:path";
 import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { Lane } from "../contracts";
-import type { RemotePlacement } from "../worker/worker-wire";
+import { workerCheckoutSchema, type RemotePlacement } from "../worker/worker-wire";
 
 export interface LaneRow {
   readonly data: string;
@@ -16,6 +16,7 @@ const remoteSchema = Type.Object({
   repoId: Type.String({ pattern: "^[a-f0-9]{64}$" }),
   revision: Type.String({ pattern: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$" }),
   subdir: Type.String({ maxLength: 2048 }),
+  workerCheckout: Type.Optional(workerCheckoutSchema),
   stateDir: Type.String(),
 }, { additionalProperties: false });
 

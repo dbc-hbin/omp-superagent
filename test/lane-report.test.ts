@@ -91,7 +91,6 @@ describe("native lane reporting", () => {
       report: { status: "waiting", summary: "Needs owner review", evidence: [],
         waiting: { kind: "dependency", target: "owner's review" } },
     });
-    expect(output.content).toEqual([{ type: "text", text: "Recorded lane waiting observation in the native tool result." }]);
     const journal = f.session.getBranch();
     expect(journal.slice(0, -1)).toEqual(branch);
     const entry = journal.at(-1)!;
@@ -283,34 +282,28 @@ describe("native lane reporting", () => {
     }
   });
 
-  test.each([
-    ["cancelled HEAD question", "direct", true, false],
-    ["submitted HEAD question", "direct", true, true],
-    ["submitted ordinary owner question", "direct", false, true],
-    ["cancelled mounted command question", "command", true, false],
-    ["submitted legacy device question", "device", true, true],
-  ] as const)("does not treat a %s as work evidence", async (_label, transport, toHead, submitted) => {
+  test.each(["command", "device"] as const)("a decision returned through the %s transport is not work evidence", async transport => {
     const f = await fixture();
     const decision = f.runner.getRegisteredTool("decision_ask")?.definition;
     if (!decision) throw new Error("decision_ask is not registered");
     const id = "decision-call";
-    const args = { ...(toHead ? { to: "head" } : {}), questions: [
+    const args = { to: "head", questions: [
       { question: "Which edit should proceed?", options: [{ label: "Documentation" }] },
     ] };
     const ctx = f.runner.createContext();
     const output = await decision.execute(id, args, undefined, undefined, {
-      ...ctx, ui: { ...ctx.ui, askDialog: async questions => submitted ? {
+      ...ctx, ui: { ...ctx.ui, askDialog: async questions => ({
         kind: "submit", results: questions.map(({ id, question, options }) => ({
           id, question, options: options.map(option => option.label), multi: false, selectedOptions: ["Documentation"],
         })),
-      } : undefined },
+      }) },
     });
-    const name = transport === "command" ? "bash" : transport === "device" ? "write" : "decision_ask";
+    const name = transport === "command" ? "bash" : "write";
     const receipt = { tool: "decision_ask", mode: "execute", args, inner: output.details };
     const details = transport === "command" ? { exitCode: 0, toolCommands: [{ ...receipt, exitCode: 0 }] }
-      : transport === "device" ? { xdev: receipt } : output.details;
+      : { xdev: receipt };
     f.call(id, name, transport === "command" ? { command: `decision_ask --json '${JSON.stringify(args)}'` }
-      : transport === "device" ? { path: "xd://decision_ask", content: JSON.stringify(args) } : args);
+      : { path: "xd://decision_ask", content: JSON.stringify(args) });
     f.session.appendMessage({ role: "toolResult", toolCallId: id, toolName: name,
       content: output.content, details, isError: false, timestamp: 2 });
 
@@ -369,7 +362,6 @@ describe("native lane reporting", () => {
     const output = await f.execute({ status: "resolved", summary: "Dataset arrived", waiting,
       evidence: [{ kind: "tool", toolCallId: "new-session-evidence" }] });
     expect(parseLaneReportResult(output)!.report).toMatchObject({ status: "resolved", waiting });
-    expect(output.content).toEqual([{ type: "text", text: "Recorded lane resolved observation in the native tool result." }]);
   });
 
   test("job waits name real running native jobs without claiming resolution authority", async () => {

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { constants, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as net from "node:net";
@@ -16,6 +17,7 @@ import { requireHostOwner } from "./host-owner-path";
 import { inspectInstalledOmp, resolveOmpCommand } from "./installed-omp";
 import type { DialogResponse, LanePresetSnapshot, LocalHostIdentity } from "../contracts";
 import type { WorkerHostProfile } from "../worker/worker-profile";
+import { matchesWorkerCheckoutDirectory, type WorkerCheckoutPin } from "../worker/worker-checkout";
 import { WORKER_MEMORY_PROFILE_ENV, type WorkerMemoryBinding } from "../worker/worker-memory-storage";
 import { activeManagedUlw, managedUlwLaunch, MANAGED_ULW_ENV, MANAGED_ULW_FIXTURE_ENV, MANAGED_ULW_FIXTURE_ROOT_ENV, validateManagedUlwPackage } from "./managed-super";
 
@@ -53,6 +55,10 @@ export interface HostOptions {
   readonly prReviewOnly?: true;
   /** Target-owned launch policy, never decoded from an SSH request. */
   readonly worker?: WorkerHostProfile;
+  /** Exact target checkout admitted for worker-current placement. */
+  readonly workerCheckoutPin?: WorkerCheckoutPin;
+  /** Admitted cwd inode for result copy on non-current worker lanes. */
+  readonly workerResultWorkspace?: string;
   socketPath: string;
   sessionFile: string;
   cwd: string;
@@ -74,11 +80,17 @@ export interface HostOptions {
 
 export type HostFrame = Record<string, unknown>;
 
+const unspawnedWorkerAttempts = new WeakMap<HostStartError, string>();
+
 export class HostStartError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = "HostStartError";
   }
+}
+
+export function workerOwnerWasNotSpawned(error: unknown, attempt: string): boolean {
+  return error instanceof HostStartError && unspawnedWorkerAttempts.get(error) === attempt;
 }
 
 function assertSocketPath(socketPath: string): void {
@@ -332,7 +344,8 @@ async function assertPrReviewState(state: HostState, cwd: string): Promise<void>
 }
 
 async function assertPrReviewLaunch(options: HostOptions): Promise<void> {
-  if (options.worker || options.modelPreset || options.modelSettings || options.env.OMP_SUPERAGENT_WORKER_ATTEMPT)
+  if (options.worker || options.workerCheckoutPin || options.workerResultWorkspace || options.modelPreset ||
+      options.modelSettings || options.env.OMP_SUPERAGENT_WORKER_ATTEMPT)
     throw new Error("Static PR review requires an exact-model local Host, without worker or preset policy");
   const { extractProfileFlags } = await import("@oh-my-pi/pi-coding-agent/cli/profile-bootstrap");
   const bootstrap = extractProfileFlags(options.command.slice(1));
@@ -396,14 +409,27 @@ function selectManagedUlw(options: HostOptions): string {
 
 /** Launch only a new host. Existing endpoints require the caller's explicit adoption decision. */
 export async function startHost(options: HostOptions, beforeSessionPrepare?: (memory?: WorkerMemoryBinding) => void) {
-  try { return await launchHost(options, beforeSessionPrepare); }
+  const lifecycle = { ownerMayExist: false };
+  const workerAttempt = options.worker && options.env.OMP_SUPERAGENT_WORKER_ATTEMPT;
+  try { return await launchHost(options, lifecycle, beforeSessionPrepare); }
   catch (cause) {
     // Never read child output into errors: logs can contain credentials or prompt content.
-    throw new HostStartError(cause instanceof Error ? cause.message : "OMP host startup failed", { cause });
+    const error = new HostStartError(cause instanceof Error ? cause.message : "OMP host startup failed", { cause });
+    // In-process proof from this invocation only: neither a prepared journal,
+    // a missing socket nor a dead launcher can attest that spawn never happened.
+    if (workerAttempt && !lifecycle.ownerMayExist) unspawnedWorkerAttempts.set(error, workerAttempt);
+    throw error;
   }
 }
 
-async function launchHost(options: HostOptions, beforeSessionPrepare?: (memory?: WorkerMemoryBinding) => void) {
+async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: boolean },
+  beforeSessionPrepare?: (memory?: WorkerMemoryBinding) => void) {
+  const checkoutPin = options.workerCheckoutPin;
+  const requirePinnedDirectory = () => {
+    if (checkoutPin && !matchesWorkerCheckoutDirectory(options.cwd, checkoutPin))
+      throw new Error("Worker-current checkout directories changed during Host preparation");
+  };
+  requirePinnedDirectory();
   // Snapshot once before any awaits; an updater may activate a newer revision
   // during startup, but this Host must load one exact immutable package.
   if (options.prReviewOnly) {
@@ -420,7 +446,7 @@ async function launchHost(options: HostOptions, beforeSessionPrepare?: (memory?:
       })) throw new Error("Static PR review workspace must be outside a Git checkout");
       if (path.dirname(dir) === dir) break;
     }
-    const { assertWorkerWorkspaceStartup } = await import("../worker/worker-profile");
+    const { assertWorkerWorkspaceStartup } = await import("../worker/worker-project-startup");
     assertWorkerWorkspaceStartup(cwd, options.env.HOME ?? "");
     const env = { ...options.env };
     for (const name of [...PR_REVIEW_GITHUB_ENV,
@@ -454,9 +480,6 @@ async function launchHost(options: HostOptions, beforeSessionPrepare?: (memory?:
       throw new Error(`RPC socket already hosts session ${state.sessionId} at ${state.sessionFile}; explicit adoption required`);
     } finally { await connection.close(); }
   }
-  const { executable, processBackend } = await inspectInstalledOmp(options.command, [], options.env);
-  options = { ...options, command: [executable, ...options.command.slice(1)] };
-
   const launchDirectory = await fs.mkdtemp(path.join(path.dirname(options.socketPath), ".launch-"));
   const configPath = path.join(launchDirectory, "config.json");
   let child: ChildProcess | undefined;
@@ -465,6 +488,9 @@ async function launchHost(options: HostOptions, beforeSessionPrepare?: (memory?:
   let cleanup: Promise<void> | undefined;
   const cleanLaunch = () => cleanup ??= fs.rm(launchDirectory, { recursive: true });
   try {
+    const { executable, processBackend } = await inspectInstalledOmp(options.command, [], options.env,
+      options.worker ? launchDirectory : undefined);
+    options = { ...options, command: [executable, ...options.command.slice(1)] };
     const initialSettings = options.modelPreset?.preset ?? options.modelSettings;
     const hostSettings = {
       ...options.worker?.config,
@@ -479,7 +505,7 @@ async function launchHost(options: HostOptions, beforeSessionPrepare?: (memory?:
         },
         ...(initialSettings.defaultThinkingLevel !== undefined
           ? { defaultThinkingLevel: initialSettings.defaultThinkingLevel } : {}),
-      } : options.model ? { modelRoles: { default: options.model } } : {}),
+      } : options.model ? { modelRoles: { ...options.worker?.config.modelRoles, default: options.model } } : {}),
     };
     await fs.writeFile(configPath, JSON.stringify(hostSettings), { flag: "wx", mode: 0o600 });
     log = await fs.open(options.logPath, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
@@ -500,10 +526,14 @@ async function launchHost(options: HostOptions, beforeSessionPrepare?: (memory?:
     // is sent. Preparation and owner startup share the same deadline.
     const { composition, prepared, deadline } = await managedUlwLaunch({ cwd: options.cwd, managedUlwPath,
       extensionPaths, configPath, parentConfigPath: process.env.OMP_SUPERAGENT_HOST_CONFIG, commandArgs: options.command.slice(1),
-      ...(options.worker ? { worker: { extensionPaths: options.worker.extensionPaths, memory: options.worker.memory } } : {}),
+      ...(options.worker ? { worker: { extensionPaths: options.worker.extensionPaths, memory: options.worker.memory,
+        trustedWorkspaceRoot: options.worker.trustedWorkspaceRoot } } : {}),
       launchArgs: managedUlwPath === undefined ? [] : [...options.command.slice(1), ...await buildHostArgs(options, configPath)],
       env: options.env, bunCommand: [bun, "--no-env-file"] }, {
-      stderr: log.fd, timeoutMs: START_TIMEOUT_MS, beforeManifest: () => beforeSessionPrepare?.(workerMemory?.binding),
+      stderr: log.fd, timeoutMs: START_TIMEOUT_MS, beforeManifest: () => {
+        requirePinnedDirectory();
+        beforeSessionPrepare?.(workerMemory?.binding);
+      },
       manifest: async composition => {
         if (options.worker?.memory?.previous && !composition.workerMemory && !composition.workerMemoryDormant)
           throw new Error("Worker memory cannot resume without its verified private bank");
@@ -524,6 +554,7 @@ async function launchHost(options: HostOptions, beforeSessionPrepare?: (memory?:
         return manifest;
       },
     });
+    requirePinnedDirectory();
     if (deadline === undefined || prepared === undefined) throw new Error("Native session preparation did not confirm tool selection");
     if (performance.now() >= deadline) throw new Error("Native session preparation timed out");
     const flags = JSON.parse(prepared);
@@ -538,17 +569,30 @@ async function launchHost(options: HostOptions, beforeSessionPrepare?: (memory?:
       noTools: flags.noTools, ...(options.prReviewOnly ? { emptyToolSelection: true } : {}),
       inventory: flags.inventory, nativeProfileBinding: flags.nativeProfileBinding, replayableArgvHash: flags.replayableArgvHash }), { flag: "wx", mode: 0o600 });
     if (performance.now() >= deadline) throw new Error("Native Host startup timed out before launch");
+    const env = workerMemory ? { ...options.env, ...workerMemory.env,
+      [WORKER_MEMORY_PROFILE_ENV]: JSON.stringify(flags.workerMemoryProfileBinding ?? null) } : options.env;
+    // From the moment spawn is invoked a crash or an unknown failure must be
+    // treated as potentially owning a process, even before a socket exists.
+    lifecycle.ownerMayExist = true;
     child = spawn(hostOwnerExecutable, [manifestPath], {
-      cwd: options.cwd, env: workerMemory ? { ...options.env, ...workerMemory.env,
-        [WORKER_MEMORY_PROFILE_ENV]: JSON.stringify(flags.workerMemoryProfileBinding ?? null) } : options.env,
+      cwd: options.worker ? launchDirectory : options.cwd, env,
       detached: true, stdio: ["ignore", log.fd, log.fd], shell: false,
     });
-    child.once("error", error => { failure = error; });
+    const owner = child;
+    owner.once("error", error => {
+      // child_process reports a failed OS spawn without assigning a child PID.
+      if (owner.pid === undefined && "syscall" in error && error.syscall === `spawn ${hostOwnerExecutable}`)
+        lifecycle.ownerMayExist = false;
+      failure = error;
+    });
     child.once("exit", (code, signal) => {
       failure = new Error(`OMP host exited during startup (${signal ?? code}); see ${options.logPath}`);
       void cleanLaunch().catch(() => {});
     });
     child.unref();
+    // With no PID yet, obtain the spawn/error notification before the
+    // next readiness deadline check can obscure a definitive spawn failure.
+    if (owner.pid === undefined) await once(owner, "spawn");
     await log.close();
     log = undefined;
     let startingSocket: Stats | undefined;
@@ -587,6 +631,11 @@ async function launchHost(options: HostOptions, beforeSessionPrepare?: (memory?:
           throw new Error("Launched RPC host identified a different session file");
         }
         if (options.prReviewOnly) await assertPrReviewState(state, options.cwd);
+        if (checkoutPin && (state.workerCheckoutProof?.checkoutIdentity !== checkoutPin.checkoutIdentity ||
+            state.workerCheckoutProof.revision !== checkoutPin.revision ||
+            !matchesWorkerCheckoutDirectory(options.cwd, checkoutPin))) {
+          throw new Error("Native Host did not confirm the admitted worker-current checkout");
+        }
         if (failure) throw failure;
         return { pid: identity.pid, localIdentity: connection.localIdentity };
       } finally { await connection.close(); }

@@ -102,12 +102,22 @@ controls Host capacity.
   worker without authority. An unavailable but matching worker can be recorded
   as the lane's fixed placement while execution waits for its exact checkout and
   capacity. Never supply a host, credentials, or SSH command.
-- For remote work, continue resolving `cwd` from local evidence. The worker
-  needs the same approved repository identity and exact committed revision,
-  not a familiar repository name. Tracked, staged, or nonignored untracked
-  changes in the source checkout prevent remote placement. Ignored files,
-  private dependencies and credentials are never transferred; if the task
-  depends on them, do not claim the worker can reproduce it. When a lane
+- For remote work, continue resolving `cwd` from local evidence. Ordinary remote
+  selection needs the same approved repository identity and clean committed
+  revision, not a familiar repository name. To use a worker's current files
+  under an operator-configured `--default-current` for that local checkout, omit
+  `placement`. Otherwise, for one request, the original owner addresses HEAD
+  with `worker-current: WORKER_ID REPO_ID [SUBDIR]` on the first line.
+  `lane_start` reads that choice from the source; do not transcribe the IDs.
+  `lane_message` can reuse a lane in the same worker checkout and subdirectory.
+  Never construct that authority from a quote, attachment or a worker claim.
+  Separately attached input files do not invalidate the owner's written
+  placement. An owner-written `attach: relative/path` on the next line
+  requests a result from that exact worker checkout, never a local namesake.
+  The verified local directory identifies the project; the worker's branch,
+  dirty files and tools need not match it. No checkout files or credentials are
+  implicitly transferred. If the task depends on changes only on HEAD, explain
+  that boundary rather than running against different files. When a lane
   already exists, use its recorded placement and worker ID; an unavailable
   worker is not authorization to move or replay that lane.
 - **Several editing lanes in one Git repository:** When the tracks can proceed
@@ -179,11 +189,9 @@ controls Host capacity.
 
 ## 3. Dispatch with a clear owner and acceptance
 
-Read `model-selection.md` from the packaged HEAD reference directory before
-selecting a substantive lane model, unless already in context. Call `lane_start` with the
-stored source, title, cwd, exactly one of `model` or `preset`,
-nonempty `modelReason`, and `kickoff`: one or two user-language sentences about
-what will be done and how. Runtime confirms kickoff in the work topic before
+Call `lane_start` with the stored source, title, cwd, exactly one of `model`
+or `preset`, and a short `kickoff` in the user's language. Consult
+`model-selection.md` if the choice needs investigation. Runtime confirms kickoff in the work topic before
 execution; failed or uncertain delivery holds execution. A returned lane ID is
 recorded work, not proof of running or completion. Identical retries are not new
 kicks; never retarget a recorded source, model, or workspace by retrying creation.

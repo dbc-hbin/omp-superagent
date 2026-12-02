@@ -6,6 +6,7 @@ import type { RpcResponse, RpcSessionState } from "@oh-my-pi/pi-coding-agent/mod
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import type { ServiceTierByFamily } from "@oh-my-pi/pi-ai";
 import type { LanePresetSnapshot } from "../contracts";
+import type { WorkerCheckoutProof } from "../worker/worker-checkout";
 
 export const PR_REVIEW_SYSTEM_PROMPT = [
   "You are a static pull request reviewer. Review only the material provided in the current request.",
@@ -29,9 +30,11 @@ export type HostState = RpcSessionState & {
   adapterOwnerPid: number;
   adapterProtocol: "owned-stock-stdio-v1";
   readonly loadedSuperkitPath?: string;
+  readonly workerCheckoutProof?: WorkerCheckoutProof;
   readonly prReviewPolicy?: { readonly version: 1; readonly cwd: string; readonly modelApi: string };
   readonly journalCursorVersion?: 1;
   readonly memorySyncVersion?: 1;
+  readonly workerResultVersion?: 1;
   readonly replyVoiceVersion?: 1 | 2;
   readonly fastMode?: FastModeState;
   readonly serviceTier?: Readonly<ServiceTierByFamily>;
@@ -47,6 +50,23 @@ export type ServiceUnit = Pick<UnitSnapshot, "id" | "key" | "owner" |
     readonly generation?: UnitSnapshot["generation"];
   };
 export type Response = Frame & { success: boolean; data?: unknown; error?: string };
+export type WorkerDispatchRefusal = "worker_rpc_forbidden" | "worker_attachments_rejected"
+  | "worker_checkout_unverified" | "worker_admission_fenced" | "worker_reply_voice_unavailable";
+
+/** This discriminant is reserved to the worker's stdio owner, not stock OMP. */
+export function workerDispatchRefusal(frame: Frame): WorkerDispatchRefusal | undefined {
+  if (frame.type !== "response" || frame.success !== false || frame.workerDispatch !== "not_dispatched"
+    || typeof frame.error !== "string") return;
+  switch (frame.code) {
+    case "worker_rpc_forbidden":
+    case "worker_attachments_rejected":
+    case "worker_checkout_unverified":
+    case "worker_admission_fenced":
+    case "worker_reply_voice_unavailable":
+      return frame.code;
+  }
+}
+
 export type HostResponse = RpcResponse | {
   type: "response"; id?: string; command: "shutdown_host" | "set_model_preset" | "set_pr_review_model" | "get_host_admission" | "set_head_fast_mode"; success: true; data: Frame;
 } | {

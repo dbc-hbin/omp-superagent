@@ -3,7 +3,7 @@ import { resolveRoutedModelSelector } from "@oh-my-pi/pi-coding-agent/config/mod
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { LaneModel } from "../contracts";
 import { LANE_MODEL_PROMOTION_RECEIPT } from "../omp/host-protocol";
-import { isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
+import { codingModels, isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
 import { record } from "./native-frames";
 
 type JournaledModelChange = {
@@ -59,8 +59,8 @@ function activeModelJournal(entries: unknown, leafId: string, after?: string):
 }
 
 /** Read the configured default; the caller still fences against a moving native leaf. */
-export function nativeDefaultModelEvidence(result: Record<string, unknown>, catalog: unknown[], laneId: string):
-  { readonly leaf: string | null; readonly selected?: LaneModel } {
+export async function nativeDefaultModelEvidence(result: Record<string, unknown>, readCatalog: () => Promise<unknown[]>, laneId: string):
+  Promise<{ readonly leaf: string | null; readonly selected?: LaneModel }> {
   const leaf = result.leafId;
   if (leaf === null && Array.isArray(result.entries) && result.entries.length === 0) return { leaf };
   const journal = typeof leaf === "string" && leaf ? activeModelJournal(result.entries, leaf) : null;
@@ -80,6 +80,7 @@ export function nativeDefaultModelEvidence(result: Record<string, unknown>, cata
         throw new Error(`Lane ${laneId} native model promotion receipt does not match its default journal entry`);
       selected = exact;
     } else {
+      const catalog = await readCatalog();
       const legacy = recordedModel(saved.model, catalog);
       if (!legacy || catalog.some(candidate => isLaneModel(candidate) && !sameLaneModel(candidate, legacy)
         && laneModelArgument(candidate) === laneModelArgument(legacy))) {
@@ -92,11 +93,11 @@ export function nativeDefaultModelEvidence(result: Record<string, unknown>, cata
 }
 
 /** Check the fallback chain on the exact active branch, not unrelated journal rows. */
-export function recordedFallbackEvidence(evidence: Record<string, unknown>, models: {
+export async function recordedFallbackEvidence(evidence: Record<string, unknown>, models: {
   readonly configured: LaneModel;
   readonly actual: LaneModel;
-  readonly catalog: unknown[];
-}, after?: string): { readonly leaf: string; readonly entryId: string } | null {
+  readonly readCatalog: () => Promise<unknown[]>;
+}, after?: string): Promise<{ readonly leaf: string; readonly entryId: string } | null> {
   const leaf = evidence.leafId;
   if (typeof leaf !== "string" || !leaf) return null;
   const changes = activeModelJournal(evidence.entries, leaf, after)?.changes;
@@ -111,9 +112,13 @@ export function recordedFallbackEvidence(evidence: Record<string, unknown>, mode
   // model after cooldown. That row is only the source, never the evidence
   // that another model is permitted now.
   if ((configured.role !== undefined && configured.role !== "default" && configured.role !== EPHEMERAL_MODEL_CHANGE_ROLE)
-    || configured.resolvedModelIsFallback === true
-    || !sameLaneModel(recordedModel(configured.model, models.catalog), models.configured)) return null;
+    || configured.resolvedModelIsFallback === true) return null;
+  const catalog = await models.readCatalog();
+  const available = codingModels(catalog);
+  if (!available.some(candidate => sameLaneModel(candidate, models.configured))
+    || !available.some(candidate => sameLaneModel(candidate, models.actual))
+    || !sameLaneModel(recordedModel(configured.model, catalog), models.configured)) return null;
   const latest = changes[0];
-  if (!sameLaneModel(recordedModel(latest.model, models.catalog), models.actual)) return null;
+  if (!sameLaneModel(recordedModel(latest.model, catalog), models.actual)) return null;
   return { leaf, entryId: latest.id };
 }

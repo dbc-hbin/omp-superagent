@@ -7,8 +7,11 @@ export interface RuntimeState {
   sessionId: string;
   readonly journalCursorVersion?: 1;
   readonly replyVoiceVersion?: 1 | 2;
+  readonly workerResultVersion?: 1;
   readonly fastMode?: FastModeState;
   model?: LaneModel | null;
+  /** Exact active identity eligible on the owned lane Host; null is a refusal, omission is legacy. */
+  readonly laneModelAvailable?: LaneModel | null;
   thinkingLevel?: string;
   configuredThinkingLevel?: string | null;
   thinkingLevels?: readonly string[];

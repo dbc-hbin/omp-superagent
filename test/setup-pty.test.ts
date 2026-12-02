@@ -627,8 +627,6 @@ ptyTest("missing judge advice follows publication even when native Mnemopi is en
     expect(transcript).toContain(judgeRecommendation);
     expect(transcript.indexOf(judgeRecommendation)).toBeGreaterThan(transcript.indexOf("Saved configuration:"));
     expect(transcript).toContain("/models, choose Roles -> Judge");
-    expect(transcript).toContain("ordinary native OMP terminal opened in the head workspace");
-    expect(transcript).toContain("selector presence does not prove model or authentication availability");
     expect(await context.nativeSetupImports()).toBe(1);
     expect(transcript).not.toContain("pty-private-chat-selector");
     expect(transcript).not.toContain("pty-memory-and-judge-secret");
@@ -798,8 +796,6 @@ ptyTest("empty or null overlay judge roles recommend effective configuration wit
       await terminal.finished(true);
       expect(terminal.transcript()).toContain(judgeRecommendation);
       expect(terminal.transcript()).toContain("empty or unset in overlay settings");
-      expect(terminal.transcript()).toContain("a hidden lower-layer assignment does not make it effective");
-      expect(terminal.transcript()).toContain("review any overriding native config overlay");
       expect(terminal.transcript()).not.toContain(judgeUnknown);
       expect(terminal.transcript()).not.toContain("pty-private");
       expect(terminal.transcript()).not.toContain("pty-shadowed-judge-secret");

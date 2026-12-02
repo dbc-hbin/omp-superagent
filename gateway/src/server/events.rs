@@ -10,6 +10,7 @@ use axum::{
     response::Response,
 };
 use futures_util::stream;
+use serde::Deserialize as _;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -175,15 +176,10 @@ impl Hub {
                     .as_ref()
                     .is_some_and(|frame| frame.event["kind"] == "reconnect")
             });
-        let outcome: GatewayReceipt = data
+        let outcome = data
             .get("outcome")
-            .and_then(Value::as_str)
-            .and_then(|outcome| match outcome {
-                "accepted" => Some(GatewayReceipt::Accepted),
-                "rejected" => Some(GatewayReceipt::Rejected),
-                "unresolved" => Some(GatewayReceipt::Unresolved),
-                _ => None,
-            })
+            .filter(|outcome| outcome.is_string())
+            .and_then(|outcome| GatewayReceipt::deserialize(outcome).ok())
             .ok_or_else(|| rejected("Invalid Gateway admission receipt"))?;
         if barrier.is_some() && !self.admission_ready() && outcome != GatewayReceipt::Accepted {
             self.store.receipt(sequence, GatewayReceipt::Unresolved)?;

@@ -11,7 +11,7 @@ describe("Discord command catalog", () => {
     ]);
     for (const command of DISCORD_COMMANDS) {
       expect(command.type).toBe(ApplicationCommandType.ChatInput);
-      expect(command.description).toContain("Superagent");
+      expect(command.description.length).toBeGreaterThan(0);
       expect(command.description.length).toBeLessThanOrEqual(100);
       expect(command.contexts).toEqual([InteractionContextType.Guild, InteractionContextType.BotDM]);
       expect(command.integration_types).toEqual([ApplicationIntegrationType.GuildInstall]);

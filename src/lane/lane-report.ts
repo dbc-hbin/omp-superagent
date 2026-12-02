@@ -34,7 +34,7 @@ const text = (value: unknown): value is string => typeof value === "string" && v
 const keys = (value: Record<string, unknown>, names: string[]) =>
   Object.keys(value).every(key => names.includes(key));
 
-export function isLaneWaitTarget(value: unknown): value is LaneWaitTarget {
+function isLaneWaitTarget(value: unknown): value is LaneWaitTarget {
   return record(value) && text(value.target) && (value.kind === "dependency"
     ? keys(value, ["kind", "target"])
     : ["tool", "approval", "job"].includes(value.kind as string) &&

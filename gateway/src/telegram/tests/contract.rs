@@ -241,6 +241,57 @@ fn telegram_routing_view_uses_utf16_text_entities_without_changing_the_message()
 }
 
 #[test]
+fn telegram_written_caption_attests_only_directives_outside_protected_original_spans() -> Result<()> {
+    let me = serde_json::from_value(json!({"id":900,"is_bot":true,"username":"room_bot"}))?;
+    let policy = Policy::new("42", &["-100".to_owned()])?;
+    let token = "/head@room_bot";
+    let worker = format!("worker-current: lab {} R&D/😀\n", "b".repeat(64));
+    let result = "attach: safe/😀.txt\n";
+    let body = "Keep the edits.";
+    let caption = format!("{token} {worker}{result}{body}");
+    let normalized = format!("/head {worker}{result}{body}");
+    let protected = |kind, offset: usize, text: &str| json!({
+        "type":kind,"offset":offset,"length":text.encode_utf16().count()
+    });
+    let entity = |kind, location: &str| {
+        let offset = caption.find(location).expect("protected span in caption");
+        protected(kind, caption[..offset].encode_utf16().count(), location)
+    };
+    let plain = protected("bot_command", 0, token);
+    let cases = [
+        (vec![plain.clone()], false, false, normalized.encode_utf16().count()),
+        (vec![plain.clone(), entity("blockquote", &worker)], false, false, "/head ".len()),
+        (vec![plain.clone(), entity("code", "safe/😀.txt")], false, false,
+            format!("/head {worker}attach: ").encode_utf16().count()),
+        (vec![plain.clone(), entity("blockquote", body)], false, false,
+            format!("/head {worker}{result}").encode_utf16().count()),
+        (vec![plain.clone()], true, false, 0),
+        (vec![plain], false, true, 0),
+    ];
+    for (index, (caption_entities, edited, forwarded, end)) in cases.into_iter().enumerate() {
+        let mut source = json!({
+            "message_id":10 + index,"date":100,"chat":group(),"message_thread_id":7,
+            "from":{"id":42,"is_bot":false},"caption":caption,"caption_entities":caption_entities,
+            "entities":[protected("pre", 0, &caption)],
+            "document":{"file_id":"document_1","file_unique_id":"unique"}
+        });
+        if edited {
+            source["edit_date"] = json!(101);
+        }
+        if forwarded {
+            source["forward_date"] = json!(99);
+        }
+        let message = serde_json::from_value(source)?;
+        let input = serde_json::to_value(ingress::normalize(&policy, &me, &message)
+            .context("owner caption rejected")?)?;
+        assert_eq!(input["text"], normalized);
+        assert_eq!(input["ownerWrittenPrefix"], end, "caption case {index}");
+        assert_eq!(input["attachments"][0]["id"], "document_1");
+    }
+    Ok(())
+}
+
+#[test]
 fn telegram_invalid_utf16_bounds_exclude_routing_without_dropping_the_owner_input() -> Result<()> {
     let me = serde_json::from_value(json!({"id":900,"is_bot":true,"username":"room_bot"}))?;
     let policy = Policy::new("42", &["-100".to_owned()])?;

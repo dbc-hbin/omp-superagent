@@ -41,10 +41,14 @@ generations. An existing directory without that provenance keeps the original
 file-permission checks; old journals are not automatically adopted.
 
 When several workers qualify, placement accounts for both reported free slots
-and head assignments waiting to start. Concurrent admissions reserve their
-selection before the next admission decides, without serializing SSH probes.
-On the target, a failure before native session preparation releases the slot;
-after preparation begins, an uncertain attempt keeps its reservation.
+and the specific checkout reserved by each waiting head assignment. A worker
+with a free slot still cannot start a second lane on a busy checkout. Concurrent
+admissions reserve their selection before the next admission decides, without
+serializing SSH probes.
+On the target, a failure before native session preparation releases the slot.
+If journal preparation has begun but the launcher proves it never spawned the
+stdio owner, the exact attempt can release its checkout and slot without
+adopting the journal. A lost launch response or missing socket is not that proof.
 Worker inventory with a verified workspace, probes and new opens reconcile
 existing reservations on demand. If the journal cannot be trusted, an attempt
 that never admitted a remote attachment can release its checkout using a
@@ -60,7 +64,41 @@ An absent socket alone cannot resolve a pending open: an SSH request may
 still arrive. Explicit close or resume can seal that generation on the worker
 before proceeding. A later open for the sealed generation is refused.
 
-A first placement still matches the exact clean commit on both machines.
+Ordinary first placement matches the exact clean commit on both machines.
+An alternative binds the **worker's current checkout**: the worker operator
+enrolls that specific repository for current placement, and HEAD only selects
+it under current-workspace authority. This can be an exact directive in the
+admitted original owner message, or `--default-current` for one operator-pinned
+physical checkout on HEAD. Only omitted placement uses this new default;
+an empty selector still uses ordinary placement. An explicit owner directive
+selects the workspace for both a new lane and a handoff to an existing lane.
+HEAD does not need to transcribe the selector. It cannot use a handoff to
+substitute another worker, subdirectory, or execution mode.
+If the requested path names that checkout but now resolves elsewhere, placement
+stops; it must not run on the replacement as a local fallback. The local
+directory establishes repository identity and subdirectory, not content
+equivalence. The worker attests its own current base commit and the device/inode
+identities of the root, Git directory and selected directory. That identity
+travels with the durable lane, launch attempt, and generation seal. The worker
+rechecks it at open and against the native session before admitting work.
+On a new Host, the base must still match at the first prompt or goal resume,
+not merely when the Host became ready. If the worker refuses before dispatch,
+HEAD pauses the lane; it does not retry against a different checkout. Later
+commits from the admitted task do not invalidate its original placement.
+Result copies use the admitted directory identity, not a fresh lookup of the
+pathname. A new commit or a replaced checkout is not interchangeable with the
+original on a subsequent launch. No files, Git history or
+credentials move during placement, and this selection cannot authorize a
+cross-workspace project-memory pull.
+
+Enrollment defaults to one resident worker Host. A larger operator-selected
+capacity is bounded by the number of independent enrolled repositories.
+An opening lane occupies one slot, even while HEAD is waiting for the worker's
+acknowledgement. Capacity is a global admission limit within that enrollment, not permission
+to use a busy checkout; the exclusive physical checkout claim still wins races
+between enrollments. Direct SSH and opt-in `tailscale nc` transport enforce the
+same known-host and dedicated-key checks and the same forced-command protocol.
+
 An already released lane may reopen the same verified native session in its
 original physical worker checkout even after ordinary file edits there. The
 worker attests the same enrolled root, Git metadata directory, subdirectory,
@@ -211,7 +249,7 @@ references](../../skills/head/SKILL.md) for operating policy.
 
 | Tools | Authority and outcome |
 | --- | --- |
-| `lane_start` | Requires a durable user source, title, existing absolute cwd, exact model or native preset, model reason and kickoff. Accepts a bounded brief, acceptance criteria, and an authorized destination or workflow. At most one new lane per source. Returns the durable ID and admission state, including a pending kickoff when delivery is delayed, not an execution or completion receipt. |
+| `lane_start` | Requires a durable user source, title, existing absolute cwd, exact model or native preset, and kickoff. A model selection note, brief, acceptance criteria, destination and workflow are optional. At most one new lane per source. Returns the durable ID and admission state, not completion. |
 | `lane_message` | Explicit follow-up with a real authorized `sourceId` and the target lane. Deduplicate by source and lane; check destination, attachment/quote scope and identity compatibility. For a physical Discord work thread and a source from its exact guild parent, pin the HEAD-reviewed report route to that thread per handoff. This does not rebind the source or resume a paused lane. The same source may reach existing lanes only where those routes and reporting are authorized. |
 | `lane_inspect` | Lists records without a live probe; inspecting a specific lane adds live status where observable, model readback, queue blockers and observed progress. Null actual state is unknown, not a match. |
 | `lane_pause` | Takes a managed lane ID. Persists pause intent and requests an interrupt without claiming owned services or earlier effects are gone. |
@@ -232,8 +270,9 @@ settlement, verified acceptance criteria, and user delivery.
 
 ### Direct lane coordination
 
-The [`lane_report` tool](../../src/lane-extension.ts) records observations in the
-native journal. It hashes selected files in bounded chunks, verifying their identity
+Lanes can work and deliver a final answer without a preliminary workflow read or
+an intermediate status report. The [`lane_report` tool](../../src/lane-extension.ts)
+records selected observations in the native journal. It hashes files in bounded chunks, verifying their identity
 and metadata before accepting the digest, or hashes successful work tool results.
 Tracked decisions and other coordination receipts are not work evidence. Duplicate
 content and repeated waits do not refresh evidence timestamps; ordinary
@@ -492,11 +531,15 @@ resumes an eligible head goal as described in the [restart contract](../../DESIG
 availability and exact provider/model IDs. Model capabilities and prices are
 catalogue fields, not measured quality, total cost or permission to spend.
 The [model-selection skill](../../skills/head/references/model-selection.md)
-normally consults native judge for a meaningful choice, with minimal safe task
-and candidate facts; the head makes and records the decision. Report judge
-unavailability or failure without inventing a receipt or switching providers.
-Judge usage is native. Runtime enforces exact selection, availability and reason,
-not a mandatory judge call.
+can consult native judge when there is a real tradeoff. Starting a lane requires
+an exact selection, not a judge call or a written justification. A subsequent
+explicit model change still records its source and reason.
+
+`lane_models` describes HEAD's profile, not the worker's. For an exact remote
+selection, the lane's Host reports its active, available chat model from its
+own profile. HEAD checks that readback before dispatch; a model absent from
+HEAD need not be installed there. A missing or different worker model is not
+permission to choose a replacement. Named presets still use their stored snapshot.
 
 At startup, [preset initialization](../../src/omp/native-presets.ts) inspects native
 `high`, `middle`, `low` presets. If needed the existing head gets one tracked
@@ -518,7 +561,7 @@ can apply without another config edit. Slow periodic polling also stays
 active whenever any source is uncovered or a watcher errors. These labels
 are preset names, not custom roles or tested performance/cost tiers.
 
-Each lane records a resolved model, selection reason, and the complete native
+Each lane records a resolved model, any selection note, and the complete native
 role/thinking preset snapshot if a preset was selected. A later preset/global
 change does not change that snapshot. Resume and reconnect check native
 readback; unavailability or drift holds dispatch without silently selecting a

@@ -74,6 +74,10 @@ async fn pending_slack_receipts_replay_the_first_head_clock_and_allow_the_next_f
         let stored: String = db.query_row("SELECT data FROM gateway_events WHERE sequence=?", [sequence],
             |row| row.get(0))?;
         assert_eq!(stored, row.to_string(), "the first Gateway admission stays immutable");
+        if row == &events[0] {
+            let invalid = client.call("/receipt", &json!({"sequence":sequence,"outcome":{"accepted":null}})).await?;
+            assert_eq!(invalid["certainty"], "rejected", "receipt outcomes must be strings");
+        }
         assert_eq!(client.call("/receipt", &json!({"sequence":sequence,"outcome":"accepted"})).await?["ok"], true);
     }
     assert_eq!(store.pending()?, 0);

@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { configuredPlatforms, credentialEnvNames, hostPaths, loadConfig, loadStateDirectory, requireMessengerCredentials } from "./config/config";
-import { inspectInstalledOmp } from "./omp/installed-omp";
+import { discoverInstalledOmp, inspectInstalledOmp } from "./omp/installed-omp";
 import { requireHostOwner } from "./omp/host-owner-path";
 import { loadCredentials } from "./config/credentials";
 import { WORKFLOW_NAMES, type Lane } from "./contracts";
@@ -27,8 +27,8 @@ Usage:
   omp-sa discord-commands --config FILE [--apply]
   omp-sa telegram-commands --config FILE [--language CODE] [--apply]
   omp-sa slack-commands --config FILE --manifest-token-env NAME [--apply]
-  omp-sa worker add user@host[:port] [--config FILE] [--default [--local-repo PATH]]
-  omp-sa worker init --head-key PUBLIC_KEY --repo PATH [--repo PATH ...]
+  omp-sa worker add user@host[:port] [--config FILE] [--default | --default-current] [--local-repo PATH]
+  omp-sa worker init --head-key PUBLIC_KEY [--capacity N] [--repo PATH | --current-repo PATH | --trusted-repo PATH]...
   omp-sa worker list [--config FILE]
   omp-sa worker doctor user@host[:port] [--config FILE]
 
@@ -79,11 +79,15 @@ Same-process native TUI attach is not supported.
 Remote workers are opt-in:
   worker add generates a dedicated private key, prints the target init command, and never starts a bot.
   worker init on the target authorizes only the restricted worker command for that public key and those Git roots.
+  Use --current-repo to authorize the worker's current checkout; --trusted-repo also permits supported project configuration.
   After verifying the SSH host key separately, rerun worker add to verify and register the worker.
+  Use tailscale://user@host[:port] to reach OpenSSH through 'tailscale nc' without a local TCP route.
+  IPv6 literals need brackets. The same enrolled key, host-key checks and restricted command apply.
   worker list reads the local verified inventory only; it does not contact endpoints or report live availability.
   worker doctor checks the exact enrolled destination, current slot counts and, for a default worker, the pinned
   checkout's current Git revision. It does not change enrollment, start work, or verify native Host readiness.
-  FILE defaults to ./config.local.json for worker add, list and doctor. Use --default only for default remote placement.
+  FILE defaults to ./config.local.json for worker add, list and doctor. --default matches a clean commit;
+  --default-current uses the approved worker's own checkout. --local-repo requires one of those defaults.
 
 Owner controls in chat (not shell commands):
   Send /help in Discord or Telegram. In Slack messages replace / with ! (e.g. !help, !status);
@@ -165,17 +169,22 @@ function laneRows(stateDir: string): Lane[] {
   return readLaneRows(db);
 }
 
-function commandFlags(args: string[], usage: string, toggle: string, valueFlags: string[]) {
+function commandFlags(args: string[], usage: string, toggles: string | readonly string[], valueFlags: string[]) {
   const values = new Map<string, string>();
-  let enabled = false;
+  const allowed = typeof toggles === "string" ? [toggles] : toggles;
+  let toggle: string | undefined;
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
-    if (flag === toggle && !enabled) { enabled = true; continue; }
+    if (allowed.includes(flag)) {
+      if (toggle) throw new Error(usage);
+      toggle = flag;
+      continue;
+    }
     const value = args[++i];
     if (!valueFlags.includes(flag) || values.has(flag) || !value || value.startsWith("-")) throw new Error(usage);
     values.set(flag, value);
   }
-  return { enabled, values };
+  return { enabled: toggle !== undefined, toggle, values };
 }
 
 async function workerCommand(args: string[]): Promise<void> {
@@ -186,17 +195,19 @@ async function workerCommand(args: string[]): Promise<void> {
       if (operands.length === 0) { console.log(HELP); return; }
       throw new Error("Usage: omp-sa worker --help");
     case "add": {
-      const usage = "Usage: omp-sa worker add user@host[:port] [--config FILE] [--default [--local-repo PATH]]";
+      const usage = "Usage: omp-sa worker add user@host[:port] [--config FILE] [--default | --default-current] [--local-repo PATH]";
       const [destination, ...flags] = operands;
       if (!destination || destination.startsWith("-")) throw new Error(usage);
-      const { enabled: preferred, values } = commandFlags(flags, usage, "--default", ["--config", "--local-repo"]);
+      const { toggle, values } = commandFlags(flags, usage, ["--default", "--default-current"], ["--config", "--local-repo"]);
       const localRepo = values.get("--local-repo");
-      if (localRepo && !preferred) throw new Error(usage);
+      if (localRepo && !toggle) throw new Error(usage);
       const config = await loadConfig(values.get("--config") ?? "config.local.json");
       const { addWorker } = await import("./worker/worker-registration");
       const { workerDescribe } = await import("./worker/worker-wire");
       const result = await addWorker({ destination, stateDir: config.stateDir,
-        ...(preferred ? { defaultRepositoryRoot: localRepo ?? config.headCwd } : {}) }, workerDescribe);
+        ...(toggle === "--default" && { defaultRepositoryRoot: localRepo ?? config.headCwd }),
+        ...(toggle === "--default-current" && { defaultCurrentRepositoryRoot: localRepo ?? config.headCwdSource ?? config.headCwd }),
+      }, workerDescribe);
       printJson(result);
       if (result.status === "pending" && result.verificationError) process.exitCode = 1;
       return;
@@ -223,17 +234,23 @@ async function workerCommand(args: string[]): Promise<void> {
       return;
     }
     case "init": {
-      const usage = "Usage: omp-sa worker init --head-key PUBLIC_KEY --repo PATH [--repo PATH ...]";
+      const usage = "Usage: omp-sa worker init --head-key PUBLIC_KEY [--capacity N] [--repo PATH | --current-repo PATH | --trusted-repo PATH]...";
       let headKey: string | undefined;
+      let slots: number | undefined;
       const repositories: string[] = [];
+      const currentRepositories: string[] = [];
+      const trustedRepositories: string[] = [];
       for (let index = 0; index < operands.length; index += 2) {
         const [flag, value] = [operands[index], operands[index + 1]];
         if (!value || value.startsWith("-")) throw new Error(usage);
         if (flag === "--head-key" && headKey === undefined) headKey = value;
+        else if (flag === "--capacity" && slots === undefined && /^[1-9][0-9]*$/.test(value)) slots = Number(value);
         else if (flag === "--repo") repositories.push(value);
+        else if (flag === "--current-repo") currentRepositories.push(value);
+        else if (flag === "--trusted-repo") trustedRepositories.push(value);
         else throw new Error(usage);
       }
-      if (!headKey || !repositories.length) throw new Error(usage);
+      if (!headKey || !(repositories.length + currentRepositories.length + trustedRepositories.length)) throw new Error(usage);
       if (process.platform !== "darwin" && process.platform !== "linux") throw new Error("Worker init requires macOS or Linux");
       const { workerPublicKey } = await import("./worker/worker-registration");
       const publicKey = workerPublicKey(headKey);
@@ -241,8 +258,11 @@ async function workerCommand(args: string[]): Promise<void> {
       const { activeManagedUlw } = await import("./omp/managed-super");
       await requireHostOwner();
       activeManagedUlw();
-      const { executable } = await inspectInstalledOmp(["omp"]);
-      const { workerId, stateDir, repos, capacity } = await enrollWorker({ home: homedir(), headKey: publicKey, repositories, executable });
+      const { workerId, stateDir, repos, capacity } = await enrollWorker({
+        home: homedir(), headKey: publicKey, repositories, currentRepositories, trustedRepositories, capacity: slots,
+        executable: discoverInstalledOmp(),
+        checkExecutable: (executable, env) => inspectInstalledOmp([executable], [], env, "/"),
+      });
       printJson({ status: "initialized", workerId, stateDir, repos, capacity });
       return;
     }

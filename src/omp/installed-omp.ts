@@ -116,27 +116,30 @@ function executionIdentity(
  * repeated Host starts do not respawn the probes.
  */
 export async function inspectInstalledOmp(
-  command: string[], credentials: string[] = [], environment: NodeJS.ProcessEnv = process.env,
+  command: string[], credentials: string[] = [], environment: NodeJS.ProcessEnv = process.env, cwd = process.cwd(),
 ): Promise<InstalledOmp> {
   const path = environment.PATH ?? "";
-  const [entry] = resolveOmpCommand(command, path);
+  const [entry] = resolveOmpCommand(command, path, cwd);
   const executable = entry && (isAbsolute(entry) ? entry : Bun.which(entry, { PATH: path }));
   if (!executable) throw new Error(`Cannot find the configured OMP executable ${entry ?? ""} on PATH`);
-  let identity: string | null;
-  try { identity = executionIdentity(executable, path, credentials, environment); }
-  catch { return probeInstalledOmp(executable, credentials, environment); }
-  if (identity === null) return probeInstalledOmp(executable, credentials, environment);
+  const inspect = () => probeInstalledOmp(executable, credentials, environment, cwd);
+  const identify = () => {
+    try {
+      const identity = executionIdentity(executable, path, credentials, environment);
+      return identity === null ? null : JSON.stringify([cwd, identity]);
+    } catch { return null; } // An unidentifiable executable must be probed without caching.
+  };
+  const identity = identify();
+  if (identity === null) return inspect();
   const cached = inspected.get(executable);
   if (cached?.identity === identity) return cached.result;
-  const result = probeInstalledOmp(executable, credentials, environment);
+  const result = inspect();
   inspected.set(executable, { identity, result });
   const forget = () => { if (inspected.get(executable)?.result === result) inspected.delete(executable); };
   try {
     const value = await result;
     // A file replaced while it was probed may not be the one that answered.
-    let unchanged = false;
-    try { unchanged = executionIdentity(executable, path, credentials, environment) === identity; } catch {}
-    if (!unchanged) forget();
+    if (identify() !== identity) forget();
     return value;
   } catch (error) {
     forget();
@@ -145,7 +148,7 @@ export async function inspectInstalledOmp(
 }
 
 async function probeInstalledOmp(
-  executable: string, credentials: string[], environment: NodeJS.ProcessEnv,
+  executable: string, credentials: string[], environment: NodeJS.ProcessEnv, cwd: string,
 ) {
   const env = { ...environment };
   for (const name of credentials) delete env[name];
@@ -155,7 +158,7 @@ async function probeInstalledOmp(
     const child = Bun.spawn([executable, ...args], {
       // Unlike --version, root help loads the CLI's bundled native addon.
       // Its first extraction and load on macOS can take more than ten seconds.
-      env, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: args[0] === "--version" ? 10_000 : 30_000,
+      cwd, env, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: args[0] === "--version" ? 10_000 : 30_000,
     });
     const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
     if (code !== 0) throw new Error(`OMP executable ${executable}: ${args.join(" ")} failed (${code}); diagnostic output suppressed to protect credentials`);

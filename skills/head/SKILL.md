@@ -68,9 +68,10 @@ work, send a separate update, or grant scope or execution authority.
 - Split independently acceptable outcomes when they need separate topics or
   workspaces. Keep one owner for a combined result; use bounded native `task`
   slices there. Before dispatch, consult `routing.md` for checkout and handoff rules.
-- For remote work, use `lane_start.placement` with a verified local `cwd`
-  and its clean committed revision on an approved paired worker. Never invent
-  an SSH destination or fall back to local against the request. Placement is fixed.
+- For remote work, verify the local `cwd`. Ordinary remote selection matches its
+  clean commit. Use an enrolled worker's current files only under the explicit
+  worker-current authority in `routing.md`; these are not copies of local edits.
+  Never invent an SSH destination or move an existing lane.
 - For a HEAD-directed follow-up, send `lane_message` to the existing lane.
   `lane_start` can create only one lane per original source. Before fan-out,
   check that each destination may receive the original attachments, quotes and

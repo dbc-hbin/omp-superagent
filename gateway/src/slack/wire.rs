@@ -122,6 +122,8 @@ pub(super) struct Inbound {
     pub(super) routing_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) slack_verified_routing_body: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) owner_written_prefix: Option<usize>,
     pub(super) received_at: Value,
     pub(super) attachments: Vec<Attachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
