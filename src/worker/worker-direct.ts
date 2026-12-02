@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { linkSync, realpathSync, renameSync, unlinkSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { stagePrivateFile } from "../config/credentials";
 import { privateWorkerDirectory } from "./worker-checkout";
 import { readWorkerFile, withWorkerWriteLock, workerDirectory } from "./worker-registration";
@@ -23,6 +23,15 @@ export function resolveDirectOmp(home: string, source: NodeJS.ProcessEnv = proce
   const PATH = [source.PATH ?? "", join(home, ".local", "bin"), join(home, ".bun", "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
     .filter(Boolean).join(delimiter);
   return Bun.which("omp", { PATH }) ?? undefined;
+}
+
+/** The SSH login shell may be non-interactive; add the OMP and Bun directories a local launch would see. */
+export function directWorkerEnvironment(policy: WorkerPolicy, source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(source)) if (value !== undefined) env[name] = value;
+  const dirs = [dirname(policy.command[0] ?? "/"), dirname(realpathSync(process.execPath)), ...(source.PATH ?? "").split(delimiter)];
+  env.PATH = [...new Set(dirs.filter(Boolean))].join(delimiter);
+  return env;
 }
 
 function readPolicy(path: string, stateDir: string): WorkerPolicy | undefined {

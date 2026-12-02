@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { lstatSync, realpathSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { readWorkerFile } from "./worker-registration";
-import { gitWorkerRepository, workerIndexHasOrdinaryFiles } from "./worker-repository";
+import { gitWorkerRepository } from "./worker-repository";
 import { WorkerRefusal } from "./worker-request";
 import { trustedWorkerPath, workerInstallRoot } from "./worker-trust";
 import type { WorkerPolicy, WorkerRepo } from "./worker-wire";
@@ -263,24 +263,6 @@ export async function assertWorkerGitStartup(repo: WorkerRepo): Promise<void> {
     const key = entry.split("\n", 1)[0] ?? "";
     return !gitSettings.some(allowed => allowed.test(key));
   })) throw new WorkerRefusal("Worker startup refuses nonstandard local Git configuration (including hooks, filters and includes)");
-}
-
-/** A worker directory under the isolated profile. Inside a Git checkout, that checkout must meet the
- * enrolled checkouts' rules: its own metadata directory (no linked worktree or submodule gitfile),
- * standard local configuration (no filters, hooks or includes) and no gitlinks. */
-export async function assertWorkerDirectoryStartup(cwd: string): Promise<void> {
-  for (let dir = cwd; ; dir = dirname(dir)) {
-    const metadata = lstatSync(join(dir, ".git"), { throwIfNoEntry: false });
-    if (metadata) {
-      if (!metadata.isDirectory())
-        throw new WorkerRefusal("Worker startup refuses a linked worktree or submodule checkout");
-      await assertWorkerGitStartup({ id: "", cwd: dir });
-      if (!await workerIndexHasOrdinaryFiles(dir, join(dir, ".git")))
-        throw new WorkerRefusal("Worker startup refuses a checkout with submodules");
-      return;
-    }
-    if (dirname(dir) === dir) return;
-  }
 }
 
 /** Required public launch switches must be advertised by the enrolled binary, not the bundled SDK. */

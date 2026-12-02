@@ -504,19 +504,19 @@ async function withDirectWorker(options: {
   }
 }
 
-/** The real head controller opens an uncommitted, non-Git worker directory under the
- * worker's isolated startup profile and reopens the session. */
-sshTest("a direct worker opens any directory over an ordinary SSH alias", async () => {
+/** The real head controller opens a non-Git worker directory with project configuration
+ * and reopens the session. */
+sshTest("a direct worker opens any directory over an ordinary SSH alias like a local lane", async () => {
   let project = "";
   await withDirectWorker({
     async prepare({ target, agent, repo }) {
-      // The isolated worker profile loads only the extension modules listed in worker-extensions.json.
+      // The worker account's ordinary profile; its own settings load the fixture model extension.
       await writeFile(join(agent, "config.yml"), JSON.stringify({ ...offlineMnemopi, models: { offline: true },
-        disabledProviders: nativeDisabledProviders }), { mode: 0o600 });
-      await writeFile(join(agent, "worker-extensions.json"), JSON.stringify([join(repo, "test/fixtures/native-extension.ts")]), { mode: 0o600 });
-      // A non-Git directory with uncommitted work, which an enrolled checkout would refuse.
+        disabledProviders: nativeDisabledProviders, extensions: [join(repo, "test/fixtures/native-extension.ts")] }), { mode: 0o600 });
+      // A non-Git directory with project configuration that a restricted worker refuses.
       project = join(target, "notes");
-      await mkdir(project);
+      await mkdir(join(project, ".omp"), { recursive: true });
+      await writeFile(join(project, ".env"), "DIRECT_FIXTURE=1\n");
       await writeFile(join(project, "draft.md"), "uncommitted work\n");
     },
     verify: ({ config, workerId, path }) => verifyDirectChatLane(config, workerId, path, project),

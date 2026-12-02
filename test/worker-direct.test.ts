@@ -1,7 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
-import { assertWorkerDirectoryStartup } from "../src/worker/worker-profile";
 import { parseWorkerRequest } from "../src/worker/worker-request";
 
 const cli = resolve(import.meta.dir, "../src/cli.ts");
@@ -53,10 +52,11 @@ test("the first ordinary SSH contact creates one private direct policy without t
   expect(lstatSync(join(home, ".ssh"), { throwIfNoEntry: false })).toBeUndefined();
 });
 
-test("a direct describe accepts any existing directory, including uncommitted work", () => {
+test("a direct describe accepts any existing directory, including uncommitted project configuration", () => {
   const home = account();
   const project = join(home, "work", "notes");
-  mkdirSync(project, { recursive: true });
+  mkdirSync(join(project, ".omp"), { recursive: true });
+  writeFileSync(join(project, ".env"), "TOKEN=local-only\n");
   writeFileSync(join(project, "draft.md"), "not committed\n");
   expect(serve(home, { op: "describe", workspace: { cwd: project } })).toMatchObject({ ok: true, value: { transport: "direct" } });
   expect(serve(home, { op: "describe", workspace: { cwd: "~/work/notes" } })).toMatchObject({ ok: true });
@@ -85,30 +85,4 @@ test("a direct policy refuses an unsafe state directory instead of repairing it"
   serve(home, { op: "describe" });
   chmodSync(join(home, ".omp-sa-worker", "direct"), 0o755);
   expect(worker(home, ["serve", "--direct"], `${JSON.stringify({ version: 1, op: "describe" })}\n`).code).not.toBe(0);
-});
-
-function git(cwd: string, ...args: string[]): void {
-  const result = Bun.spawnSync(["/usr/bin/git", ...args], { cwd, stdout: "ignore", stderr: "pipe",
-    env: { PATH: "/usr/bin:/bin", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
-  if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-}
-
-test("a directory lane keeps the isolated profile's Git startup rules", async () => {
-  const home = account();
-  const plain = join(home, "plain");
-  mkdirSync(join(plain, "sub"), { recursive: true });
-  await assertWorkerDirectoryStartup(join(plain, "sub"));
-  const checkout = join(home, "checkout");
-  mkdirSync(join(checkout, "src"), { recursive: true });
-  git(checkout, "init", "-q");
-  writeFileSync(join(checkout, "src", "draft.md"), "uncommitted\n");
-  // An uncommitted ordinary checkout, from its root or a subdirectory.
-  await assertWorkerDirectoryStartup(checkout);
-  await assertWorkerDirectoryStartup(join(checkout, "src"));
-  git(checkout, "config", "filter.lfs.smudge", "git-lfs smudge %f");
-  await expect(assertWorkerDirectoryStartup(join(checkout, "src"))).rejects.toThrow("nonstandard local Git configuration");
-  const linked = join(home, "linked");
-  mkdirSync(linked);
-  writeFileSync(join(linked, ".git"), `gitdir: ${join(checkout, ".git")}\n`);
-  await expect(assertWorkerDirectoryStartup(linked)).rejects.toThrow("linked worktree or submodule");
 });

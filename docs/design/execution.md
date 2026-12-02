@@ -80,19 +80,17 @@ OpenSSH command restrictions are not an OS sandbox for native agent tools.
 
 #### Direct workers
 
-A direct worker replaces the SSH transport and the enrolled-checkout binding. The head
+A direct worker trades the restricted enrollment for local-lane parity. The head
 reaches it through the operator's own SSH client configuration (an `ssh_config` alias
 or Tailscale SSH, never a destination supplied by a prompt) and runs
 `omp-sa worker serve --direct`. Who may connect is the worker's SSH policy; no key,
 `authorized_keys` entry or forced command is added, and serve reads (or on first
 contact creates) the account's private direct policy. The durable binding is the worker
 and a requested directory (`placement.cwd`, absolute or `~/`) instead of a repository
-identity, revision and subdirectory. The worker resolves it at launch; there is no
-clean-commit preflight, Git pin or checkout lease, and several lanes may share a
-directory. The lane still starts under the isolated worker startup profile, with the
-requested directory as the untrusted root: OMP, listed extensions and the profile must
-live outside it, project inputs are refused, and a Git checkout around it must meet the
-enrolled checkouts' metadata and configuration rules. The same native lifecycle, ledger,
+identity, revision and subdirectory. The worker resolves it at launch and starts the
+stock Host there with the account's ordinary profile, environment and project inputs,
+exactly as a local lane would; there is no clean-commit preflight, Git pin, checkout
+lease or startup refusal, and several lanes may share a directory. The same native lifecycle, ledger,
 private sockets and journals, generation seals, exit proofs, attach permits and the
 narrowed worker RPC allowlist apply. A direct lane does not take part in remote memory
 sync.

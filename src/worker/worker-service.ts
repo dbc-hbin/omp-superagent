@@ -8,9 +8,9 @@ import { boundWorkspace, enrolledRepo, privateWorkerDirectory, reserveCheckout, 
 import { absentWorkerHost, attestWorkerHost, inspectWorkerHost, prepareWorkerJournalDirectory, readWorkerFiles,
   WORKER_ATTEMPT_ENV, WORKER_SESSION_ENV, workerPaths } from "./worker-host";
 import { WorkerLedger, type WorkerJournalDirectory, type WorkerReceipt } from "./worker-ledger";
+import { directWorkerEnvironment } from "./worker-direct";
 import { WORKER_MEMORY_WIRE_ENV } from "./worker-memory-storage";
-import { assertWorkerDirectoryStartup, assertWorkerGitStartup, requireWorkerStartupFlags, workerLaunchProfile,
-  workerManagedUlwPath } from "./worker-profile";
+import { assertWorkerGitStartup, requireWorkerStartupFlags, workerLaunchProfile, workerManagedUlwPath } from "./worker-profile";
 import { parseWorkerPolicy, parseWorkerRequest, WorkerRefusal } from "./worker-request";
 import { isDirectWorkspace, type WorkerDescription, type WorkerLaneRef, type WorkerLaunch, type WorkerPolicy, type WorkerProbe,
   type WorkerRepo, type WorkerRepoLaneRef, type WorkerWorkspace } from "./worker-wire";
@@ -52,7 +52,7 @@ function directRepo(cwd: string): WorkerRepo {
   return { id: createHash("sha256").update(JSON.stringify(["directory", cwd])).digest("hex"), cwd };
 }
 
-/** Any existing directory the worker account can use, including uncommitted trees. */
+/** Like a local lane: any existing directory the worker account can use, including uncommitted or project-configured trees. */
 function directWorkspace(cwd: string): string {
   let real: string;
   try {
@@ -252,17 +252,11 @@ class WorkerService {
     let cwd: string;
     let host: Pick<Parameters<typeof startHost>[0], "command" | "env" | "worker">;
     if (lane.direct) {
-      // Any directory, committed or not, under the enrolled checkouts' isolated startup
-      // profile. The directory is the untrusted root: OMP, extensions and the profile
-      // must live outside it, and project configuration is refused rather than loaded.
+      // Launch like a local lane on this machine: the account's own native
+      // profile, project configuration and environment, in the requested directory.
       try {
         reserveCheckout(reservation);
         cwd = directWorkspace(lane.repo.cwd);
-        await assertWorkerDirectoryStartup(cwd);
-        const untrusted = [{ ...lane.repo, cwd }];
-        const target = workerLaunchProfile({ ...this.#policy, repos: untrusted }, cwd);
-        const managedUlwPath = await workerManagedUlwPath(untrusted);
-        await requireWorkerStartupFlags(target.executable, this.#policy.stateDir, target.env);
         if (absentWorkerHost(await readWorkerFiles(lane.paths, reservation.journalDirectory), reservation).uncertain)
           throw new WorkerRefusal("Worker socket or journal changed before launch");
         privateWorkerDirectory(dirname(lane.paths.socketPath), true);
@@ -273,7 +267,7 @@ class WorkerService {
           if (!this.#ledger.transition(reservation, prepared)) throw new WorkerRefusal("Worker launch reservation is no longer current");
           reservation = prepared;
         }
-        host = { command: [target.executable], env: target.env, worker: { ...target.profile, managedUlwPath } };
+        host = { command: this.#policy.command, env: directWorkerEnvironment(this.#policy) };
       } catch (error) {
         this.#ledger.retire(reservation);
         throw error;

@@ -87,8 +87,8 @@ Remote workers are opt-in:
   checkout's current Git revision. It does not change enrollment, start work, or verify native Host readiness.
   FILE defaults to ./config.local.json for worker add, list and doctor. Use --default only for default remote placement.
   Direct workers (--direct) use your ordinary SSH login instead: an ssh config alias or Tailscale SSH host works,
-  with no dedicated key, authorized_keys entry or enrolled checkout. HEAD opens any worker directory (placement.cwd),
-  committed or not, under the worker's isolated startup profile. CMD is the worker's omp-sa command line (default omp-sa,
+  with no dedicated key, authorized_keys entry or enrolled checkout. HEAD opens any worker directory (placement.cwd)
+  with that account's own OMP profile, like running omp there. CMD is the worker's omp-sa command line (default omp-sa,
   e.g. ~/.bun/bin/omp-sa when the non-interactive SSH PATH lacks it). worker init --direct optionally sets
   the worker's slot count (default 4); worker add --direct creates the policy on first contact.
 
