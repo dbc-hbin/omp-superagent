@@ -31,7 +31,9 @@ export class RecordingMessenger implements Messenger {
   readonly sent: OutputRecord[] = [];
   readonly threadTitles: string[] = [];
   handlers?: Handlers;
-  thread?: ThreadInfo;
+  private readonly threads = new Map<string, ThreadInfo>();
+  setThread(thread: ThreadInfo): void { this.threads.set(physicalRouteKey(thread.route), thread); }
+  thread(route: Route): ThreadInfo | undefined { return this.threads.get(physicalRouteKey(route)); }
   async start(handlers: Handlers): Promise<void> { this.handlers = handlers; }
   async deliver(input: Inbound): Promise<void> {
     if (!this.handlers) throw new Error("Messenger has not started");
@@ -50,13 +52,15 @@ export class RecordingMessenger implements Messenger {
   async dismissApproval(_approval: Approval): Promise<void> { throw new Error("Unexpected native dialog dismissal"); }
   async createThread(_route: Route, _title: string): Promise<Route> { throw new Error("The independent thread already exists"); }
   async inspectThread(route: Route): Promise<ThreadInfo> {
-    if (!this.thread || physicalRouteKey(this.thread.route) !== physicalRouteKey(route)) throw new Error("Unexpected work thread");
-    return structuredClone(this.thread);
+    const thread = this.thread(route);
+    if (!thread) throw new Error("Unexpected work thread");
+    return structuredClone(thread);
   }
   async updateThread(route: Route, changes: ThreadUpdate): Promise<ThreadInfo> {
-    this.thread = { ...await this.inspectThread(route), ...changes };
-    this.threadTitles.push(this.thread.title);
-    return structuredClone(this.thread);
+    const thread = { ...await this.inspectThread(route), ...changes };
+    this.setThread(thread);
+    this.threadTitles.push(thread.title);
+    return structuredClone(thread);
   }
   async fetchAfter(_route: Route, _messageId: string): Promise<Inbound[]> { return []; }
   async openAttachment(): Promise<never> { throw new Error("Native fixture has no authorized attachments"); }
@@ -257,8 +261,8 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
   const headInput = (id: string, destination: Route, task: string) => inbound(id, destination, `/head ${task}`);
   const ordinary = headInput("101", route, "Answer this ordinary head request using the local fixture.");
   const threadRoute = { ...route, threadId: "50" };
-  messenger.thread = { route: threadRoute, title: "Independent topic", archived: false,
-    requiresTag: true, appliedTags: ["101"], availableTags: [{ id: "101", name: "Work", moderated: false }] };
+  messenger.setThread({ route: threadRoute, title: "Independent topic", archived: false,
+    requiresTag: true, appliedTags: ["101"], availableTags: [{ id: "101", name: "Work", moderated: false }] });
   const topic = headInput("102", threadRoute, "Handle this independent topic in its own workspace.");
   const followupTask = "Continue this independent topic in the same native session.";
   const followup = headInput("103", modelSelection ? threadRoute : route, followupTask);
@@ -357,7 +361,7 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
     expect(created.route).toEqual(threadRoute);
     expect(created.cwd).toBe(laneCwd);
     await until(() => delivered(report(firstHandoff)), "lane report returns to head before external answer");
-    await until(() => messenger.thread?.title === "✅ Independent topic", "delivered native settlement checks off the working marker");
+    await until(() => messenger.thread(threadRoute)?.title === "✅ Independent topic", "delivered native settlement checks off the working marker");
     expect(messenger.threadTitles).toEqual(["⏳ Independent topic", "✅ Independent topic"]);
     const firstLane = store.lane(created.id)!;
     expect(firstLane.sessionId).toBeTruthy();
@@ -391,8 +395,8 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
       expect(closingState).toMatchObject({ hostPid: firstLane.pid, sessionId: firstLane.sessionId });
       // Real native shutdown, not a disconnected controller or a simulated store transition.
       await runtime.closeLane(created.id, "completed", "Observed a settled native answer and durable thread receipt.");
-      await until(() => messenger.thread?.title === "✅ Independent topic", "verified lane closure labels its Discord work thread");
-      expect(messenger.thread).toMatchObject({ route: threadRoute, appliedTags: ["101"], archived: false });
+      await until(() => messenger.thread(threadRoute)?.title === "✅ Independent topic", "verified lane closure labels its Discord work thread");
+      expect(messenger.thread(threadRoute)).toMatchObject({ route: threadRoute, appliedTags: ["101"], archived: false });
       await within(closing.exited, 10_000, "Native persistence and adapter shutdown did not complete");
       await processExited(firstLane.pid!);
       await processExited(closingState.adapterOwnerPid);
@@ -434,7 +438,7 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
     const followupHandoff = `handoff:${followup.id}:${created.id}`;
     await runtime.messageLane(created.id, followupTask, followup.id);
     await until(() => delivered(report(followupHandoff)), "explicit follow-up report and head answer settlement");
-    await until(() => messenger.thread?.title === "✅ Independent topic", "delivered follow-up settlement checks off the working marker");
+    await until(() => messenger.thread(threadRoute)?.title === "✅ Independent topic", "delivered follow-up settlement checks off the working marker");
     expect(messenger.threadTitles).toEqual([
       "⏳ Independent topic", "✅ Independent topic", "⏳ Independent topic", "✅ Independent topic",
     ]);

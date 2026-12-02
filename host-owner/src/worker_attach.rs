@@ -14,7 +14,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::wire::MAX_FRAME_BYTES;
+use crate::{wire::MAX_FRAME_BYTES, worker_checkout::CheckoutPin};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -29,6 +29,7 @@ pub(crate) struct AttachPermit {
     socket: Inode,
     journal: Inode,
     journal_directory: Option<Inode>,
+    checkout_pin: Option<CheckoutPin>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +66,7 @@ impl AttachPermit {
             .map(|(name, _)| name)
             .context("Invalid admitted worker lane")?;
         let state = policy.parent().context("Missing worker state directory")?;
+        let binding = &request["ref"];
         ensure!(
             request["op"] == "attach"
                 && self.generation > 0
@@ -72,13 +74,22 @@ impl AttachPermit {
                 && self.socket_path == state.join("run").join(format!("{lane}.sock"))
                 && self.session_file == state.join("sessions").join(lane).join("session.jsonl")
                 && self.pid > 0 && self.owner_pid > 0 && self.pid != self.owner_pid
-                && !self.session_id.is_empty() && !self.worker_attempt.is_empty(),
+                && !self.session_id.is_empty() && !self.worker_attempt.is_empty()
+                && self.checkout_pin.as_ref().map_or(binding.get("workerCheckout").is_none(), |pin| {
+                    binding["workerCheckout"].as_str() == Some(&pin.proof.checkout_identity)
+                        && binding["revision"].as_str() == Some(&pin.proof.revision)
+                        && binding["repoId"].as_str() == Some(&pin.repo_id)
+                        && binding["subdir"].as_str() == Some(&pin.subdir)
+                }),
             "Worker permit does not bind the requested endpoint"
         );
         Ok(())
     }
 
     async fn verify_files(&self) -> Result<()> {
+        if let Some(pin) = &self.checkout_pin {
+            pin.verify_directories(&pin.cwd()).await?;
+        }
         let socket = fs::symlink_metadata(&self.socket_path).await.context("Worker socket is unavailable")?;
         let journal = fs::symlink_metadata(&self.session_file).await.context("Worker journal is unavailable")?;
         let uid = rustix::process::getuid().as_raw();
@@ -110,6 +121,7 @@ impl AttachPermit {
             && state["workerAttempt"].as_str() == Some(self.worker_attempt.as_str())
             && state["sessionId"].as_str() == Some(self.session_id.as_str())
             && state["sessionFile"].as_str().map(Path::new) == Some(self.session_file.as_path())
+            && self.checkout_pin.as_ref().is_none_or(|pin| pin.proof.matches(&state["workerCheckoutProof"]))
     }
 
     pub(crate) async fn connect(&self, policy: &Path, header: &[u8]) -> Result<Attached> {
@@ -128,8 +140,11 @@ impl AttachPermit {
             let ready = read_peer_line(&mut peer, &mut prelude).await?;
             ensure!(ready["type"] == "ready", "Worker socket did not identify a native Host");
             if let Some(identity) = ready.get("workerIdentity") {
+                // Preserve inspection and guarded shutdown on a changed Git
+                // base; this owner re-attests the pin at first work dispatch.
                 ensure!(self.matches_identity(identity), "Worker native identity changed during attach");
             } else {
+                ensure!(self.checkout_pin.is_none(), "Worker-current native Host did not attest its checkout during attach");
                 self.attest_legacy_peer(&mut peer, &mut prelude).await?;
             }
             self.verify_files().await?;

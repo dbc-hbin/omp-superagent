@@ -7,6 +7,7 @@ export interface RuntimeState {
   sessionId: string;
   readonly journalCursorVersion?: 1;
   readonly replyVoiceVersion?: 1 | 2;
+  readonly workerResultVersion?: 1;
   readonly fastMode?: FastModeState;
   model?: LaneModel | null;
   thinkingLevel?: string;

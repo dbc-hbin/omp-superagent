@@ -542,7 +542,9 @@ part of an identifier. Prompt bodies and multiline compaction instructions are
 not split into words. Ordinary Slack command arguments decode Slack's three
 mrkdwn entities once; registered slash payloads are already plain text. HEAD,
 its initial lane handoff and exact `attach:` path verification use the same
-decoded arguments. Later `lane_message` instructions are HEAD-authored text,
+decoded arguments. A bare Slack `attach:` also shows the lane the verified
+filename decoded once; unrelated task text keeps its original spelling.
+Later `lane_message` instructions are HEAD-authored text,
 not Slack input. Neither interpretation changes the original receipt used for
 redelivery.
 
@@ -744,12 +746,42 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
   directory. The head receives file receipts, not a second copy of every
   download over the Gateway socket; it still constructs the native image input.
   The adapters preserve audio metadata; they do not transcribe attachments.
+  For an enrolled SSH lane, HEAD verifies the source receipt and transfers
+  bounded chunks on the attested Host connection. Only that peer's matching
+  prompt can claim the batch. The worker uses private generated filenames
+  under its session directory and constructs the stock image input locally.
+  A slow transfer waits in its own lane. Pausing before prompt submission
+  leaves the input pending for resume. If pause races an already-sent prompt,
+  the controller still tracks its receipt: a pre-dispatch refusal is not an
+  uncertain submission, and a lost acknowledgement without a native result
+  keeps later work held even after resume. A matching terminal abort on that
+  same Host connection closes only the interrupted request, without retrying
+  it. A confirmed rejection before native submission can settle a timed-out
+  request on its original connection; it does not authorize another attempt.
+  The prompt carries neither messenger
+  download locators nor head spool paths.
 - An owner can authorize one specific result file with a standalone leading
   `attach: workspace/relative-file.ext` line. `result_attach` stages the exact
   allowed regular file from that source's working directory; arbitrary model
   prose cannot attach it. A lane calls this tool directly, including in code
   mode: the head matches the live native execution start and result before it
-  queues the file. An Eval result or a replayed journal entry is not a delivery
+  queues the file. For SSH lanes the worker binds that nomination to its own
+  workspace and the admitted request on its original connection. The owner may
+  write the `attach:` line immediately after an explicit `worker-current:`
+  directive; this authorizes a result only in that selected worker directory.
+  A request from an existing thread does not authorize file delivery to a
+  sibling thread, even in the same channel. A request from a parent
+  conversation can use the child thread created for that exact request.
+  For an ordinary remote handoff, moving the work or its text report to a sibling
+  does not lose the result: the file goes back to the owner's original topic.
+  Previously stored Telegram text without evidence for the whole written filename
+  retains its local semantics, but does not grant a new worker copy.
+  HEAD requests its bytes on the original connection without supplying
+  a filesystem path. When several inputs join one run, each nomination belongs
+  to its own request; HEAD copies the files one at a time in bounded chunks.
+  Before staging a completed file into the local result spool, HEAD rechecks
+  its request, session and authorized route. An Eval
+  result or a replayed journal entry is not a delivery
   request. Files must be nonempty and at most 8 MiB; symlinks,
   hard links, dot paths and managed private state are excluded. Delivery uses
   the original authorized topic and stable outbox identity, with no destination

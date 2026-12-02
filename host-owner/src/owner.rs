@@ -34,7 +34,9 @@ use crate::{
     inventory::InventoryConfig,
     projection::EventFanout,
     transport::{Channel, Error, Link, Packet, Pump, REQUEST_TIMEOUT, Result, new_id},
-    wire, worker_reaped,
+    wire, worker_attachments,
+    worker_checkout::{CheckoutPin, CheckoutProof},
+    worker_reaped, worker_rpc,
 };
 
 const OBSERVATION_BYTES: usize = wire::MAX_REASSEMBLED_BYTES * 2;
@@ -75,6 +77,8 @@ struct Options {
     socket_path: PathBuf,
     model_preset: Option<Preset>,
     model_settings: Option<Value>,
+    worker_checkout_pin: Option<CheckoutPin>,
+    worker_result_workspace: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +106,7 @@ struct Identity {
     generation: Option<Value>,
     instance_key: Option<Value>,
     worker_attempt: Option<String>,
+    worker_checkout_proof: Option<CheckoutProof>,
     pr_review_only: bool,
     journal_cursor: bool,
     worker_memory: bool,
@@ -110,6 +115,8 @@ struct Identity {
 #[derive(Default)]
 pub(crate) struct State {
     peers: HashMap<String, Channel>,
+    pub(crate) worker_attachments: Option<worker_attachments::Upload>,
+    pub(crate) worker_attachment_staging: bool,
     pub(crate) ui: Vec<Arc<Value>>,
     pub(crate) requests: HashMap<String, String>,
     pub(crate) reply_voice: Option<ReplyVoice>,
@@ -124,15 +131,29 @@ pub(crate) struct State {
     pub(crate) interrupts: Option<Barrier>,
     pub(crate) maintenance_active: bool,
     pub(crate) memory_read: Option<bool>,
+    worker_checkout_admitted: bool,
+    pub(crate) worker_result_copy: bool,
+    pub(crate) worker_result_version: bool,
+    worker_result_prompts: HashMap<String, WorkerResultPrompt>,
     pub(crate) unresolved_effect: bool,
     shutdown_settled: bool,
     child_exited: bool,
     pub(crate) observation_failed: bool,
     queued_observations: u64,
-    run_ordinal: u64,
+    pub(crate) run_ordinal: u64,
     expected_observations: HashMap<String, Arc<Value>>,
     inventory: HashMap<InventoryKey, Vec<String>>,
     inventory_waiters: usize,
+}
+
+struct WorkerResultPrompt {
+    original: String,
+    peer: String,
+    source: String,
+    carrier: String,
+    generation: u64,
+    run: Option<u64>,
+    settled: bool,
 }
 
 impl State {
@@ -146,6 +167,49 @@ impl State {
     pub(crate) fn invalidate_memory_read(&mut self) {
         if let Some(invalidated) = &mut self.memory_read {
             *invalidated = true;
+        }
+    }
+
+    pub(crate) fn begin_worker_result_prompt(&mut self, id: &str, original: &str, peer: String, source: String, carrier: String) {
+        self.worker_result_prompts.retain(|_, prompt| prompt.generation == self.generation);
+        if self.worker_result_prompts.len() >= 64 || self.worker_result_prompts.values().any(|prompt|
+            prompt.original == original && prompt.peer == peer) { return; }
+        self.worker_result_prompts.insert(id.to_owned(), WorkerResultPrompt {
+            original: original.to_owned(), peer, source, carrier,
+            generation: self.generation, run: None, settled: false,
+        });
+    }
+
+    pub(crate) fn worker_result_prompt(&self, request: &str, peer: &str, source: &str) -> Option<&str> {
+        self.worker_result_prompts.iter().find_map(|(id, prompt)| {
+            (prompt.original == request && prompt.peer == peer && prompt.source == source &&
+                prompt.generation == self.generation && prompt.run == Some(self.run_ordinal)).then_some(id.as_str())
+        })
+    }
+
+    fn observe_worker_result_input(&mut self, frame: &Value) {
+        let message = &frame["message"];
+        if frame["type"] != "message_start" || message["role"] != "user" || message["attribution"] == "agent"
+            || message["synthetic"] == true { return; }
+        let text = message["content"].as_str().or_else(||
+            message["content"].as_array()?.iter().find(|part| part["type"] == "text")?["text"].as_str());
+        let Some(carrier) = text.and_then(|text| {
+            let (_, carrier) = text.rsplit_once(worker_rpc::RESULT_CONTEXT)?;
+            carrier.strip_prefix(worker_rpc::RESULT_MARKER)?.strip_suffix("\n```")
+        }) else { return; };
+        if let Some(prompt) = self.worker_result_prompts.values_mut().find(|prompt|
+            prompt.carrier == carrier && prompt.generation == self.generation && prompt.run.is_none()) {
+            prompt.run = Some(self.run_ordinal);
+        }
+    }
+
+    pub(crate) fn retire_worker_result_prompt(&mut self, id: &str, completed: bool) {
+        if completed {
+            if let Some(prompt) = self.worker_result_prompts.get_mut(id) {
+                prompt.settled = true;
+            }
+        } else {
+            self.worker_result_prompts.remove(id);
         }
     }
 }
@@ -298,6 +362,12 @@ impl Owner {
         self.identity
             .get()
             .is_some_and(|identity| identity.worker_attempt.is_some())
+    }
+
+    pub(crate) fn worker_attachment_directory(&self) -> Option<&Path> {
+        let identity = self.identity.get()?;
+        identity.worker_attempt.as_ref()?;
+        Path::new(&identity.session_file).parent()
     }
 
     pub(crate) fn pr_review_only(&self) -> bool {
@@ -496,6 +566,7 @@ impl Owner {
             let slot = self.reserve_observation(&packet).await?;
             let mut state = self.state()?;
             state.requests.remove(id);
+            state.retire_worker_result_prompt(id, false);
             if let Some(sequence) =
                 Self::enqueue(&mut state, slot, packet, ObservationKind::NoAgentPrompt)?
             {
@@ -549,13 +620,18 @@ impl Owner {
         let frame = packet.frame.as_ref();
         let mut state = self.state()?;
         if frame["type"] == "agent_start" {
+            state.worker_result_prompts.retain(|_, prompt| !prompt.settled && prompt.run.is_none());
             state.run_ordinal = state
                 .run_ordinal
                 .checked_add(1)
                 .ok_or(Error::Unavailable(OBSERVATION_ERROR))?;
         }
+        if state.worker_result_version {
+            state.observe_worker_result_input(frame);
+        }
         if let Some(id) = terminal_id {
             state.requests.remove(&id);
+            state.retire_worker_result_prompt(&id, frame["status"] == "completed" && frame["agentInvoked"] == true);
         }
         if frame["type"] == "extension_ui_request" && frame["id"].is_string() {
             match frame["method"].as_str() {
@@ -629,10 +705,37 @@ impl Owner {
             || owned.get("generation") != identity.generation.as_ref()
             || owned.get("instanceKey") != identity.instance_key.as_ref()
             || owned["workerAttempt"].as_str() != identity.worker_attempt.as_deref()
+            || identity.worker_checkout_proof.as_ref().is_some_and(|proof| !proof.matches(&owned["workerCheckoutProof"]))
         {
             return Err(Error::Unavailable("Native identity/generation changed"));
         }
         Ok(identity)
+    }
+
+    pub(crate) fn worker_checkout_pending(&self) -> Result<bool> {
+        Ok(self.identity.get().is_some_and(|identity| identity.worker_checkout_proof.is_some())
+            && !self.state()?.worker_checkout_admitted)
+    }
+
+    pub(crate) async fn attest_worker_checkout(&self) -> Result<()> {
+        let owned = data(self.control()?.request(json!({"type": "attest_worker_checkout"})).await?)?;
+        self.validate_control_identity(&owned)?;
+        Ok(())
+    }
+
+    pub(crate) fn settle_worker_checkout_admission(&self, response: &Result<Value>, generation: u64, earlier_run: u64) -> Result<()> {
+        let mut state = self.state()?;
+        match response {
+            // Stock can acknowledge a local no-op or an input cancelled by
+            // the priority interrupt without having admitted ordinary work.
+            Ok(frame) if frame["success"] == true
+                && (state.run_ordinal > earlier_run
+                    || (state.generation == generation && frame["data"]["agentInvoked"] != false)) =>
+                state.worker_checkout_admitted = true,
+            Err(error) if error.ambiguous() => state.unresolved_effect = true,
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(crate) async fn journal_cursor(&self) -> Result<Option<String>> {
@@ -673,6 +776,25 @@ impl Owner {
             return Err(Error::Unavailable("Worker memory is unavailable"));
         }
         Ok(page)
+    }
+
+    pub(crate) async fn copy_worker_result_attachment(&self, request: Value) -> Result<Value> {
+        let control_only = matches!(request["op"].as_str(), Some("reserve" | "discard"));
+        let offset = request["offset"].as_u64().and_then(|value| usize::try_from(value).ok()).unwrap_or(0);
+        let mut owned = data(self.control()?.request(request).await?)?;
+        self.validate_control_identity(&owned)?;
+        let copy = owned["copy"].take();
+        if control_only && copy.as_object().is_some_and(serde_json::Map::is_empty) {
+            return Ok(copy);
+        }
+        let total = copy["total"].as_u64().and_then(|total| usize::try_from(total).ok());
+        if control_only || !copy.as_object().is_some_and(|fields| fields.len() == 3)
+            || !copy["name"].as_str().is_some_and(|name| !name.is_empty() && name.len() <= 180)
+            || !total.is_some_and(|total| total > offset && total <= worker_rpc::RESULT_MAX_ENCODED && total % 4 == 0
+                && copy["data"].as_str().is_some_and(|data| data.len() == (total - offset).min(worker_rpc::RESULT_CHUNK))) {
+            return Err(Error::Unavailable("Worker result attachment is unavailable"));
+        }
+        Ok(copy)
     }
 
     pub(crate) async fn snapshot(&self) -> Result<Value> {
@@ -733,6 +855,11 @@ impl Owner {
         native.remove("replyVoiceControlVersion");
         native.remove("workerMemoryControlVersion");
         native.remove("memorySyncVersion");
+        let result_capability = native.remove("workerResultControlVersion").is_some_and(|value| value == 1);
+        native.remove("workerResultVersion");
+        if result_capability && self.state()?.worker_result_version {
+            native.insert("workerResultVersion".to_owned(), json!(1));
+        }
         if let Some(version) = owned_voice
             && self.state()?.reply_voice_control == Some(version) && self.supports_reply_voice()
         {
@@ -740,6 +867,10 @@ impl Owner {
         }
         if identity.worker_attempt.is_none() {
             native.remove("workerAttempt");
+        }
+        native.remove("workerCheckoutProof");
+        if let Some(proof) = &identity.worker_checkout_proof {
+            native.insert("workerCheckoutProof".to_owned(), json!(proof));
         }
         native.insert("adapterOwnerPid".to_owned(), json!(std::process::id()));
         native.insert("adapterProtocol".to_owned(), json!("owned-stock-stdio-v1"));
@@ -870,12 +1001,13 @@ impl Owner {
         }
         let (input, output) = stream.into_split();
         let owner = Arc::clone(self);
+        let admission_peer_id = peer_id.clone();
         let reader = peer.start(
             pump,
             input,
             output,
             move |frame, peer| {
-                if commands::admit(&owner, frame, peer).is_err() {
+                if commands::admit(&owner, frame, peer, &admission_peer_id).is_err() {
                     peer.close();
                 }
                 ready(())
@@ -889,13 +1021,16 @@ impl Owner {
         if let Some(identity) = self.identity.get()
             && let Some(attempt) = &identity.worker_attempt
         {
-            // This immutable launch identity has already passed native checkout,
-            // session and extension attestation before the socket starts accepting.
+            // This is launch identity, not live authority to dispatch work.
+            // The first prompt or goal resume re-attests before stock enqueue.
             ready_frame["workerIdentity"] = json!({
                 "workerAttempt": attempt, "hostPid": self.native_pid,
                 "adapterOwnerPid": std::process::id(), "sessionId": identity.session_id,
                 "sessionFile": identity.session_file,
             });
+            if let Some(proof) = &identity.worker_checkout_proof {
+                ready_frame["workerIdentity"]["workerCheckoutProof"] = json!(proof);
+            }
         }
         if peer.send(ready_frame).is_err() {
             peer.close();
@@ -907,6 +1042,8 @@ impl Owner {
             }
             if let Ok(mut state) = owner.state() {
                 state.peers.remove(&peer_id);
+                state.worker_result_prompts.retain(|_, prompt| prompt.peer != peer_id);
+                state.worker_attachments.take_if(|upload| upload.belongs_to(&peer_id));
             }
         });
         Ok(())
@@ -975,6 +1112,7 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
         .take()
         .and_then(|value| serde_json::from_value(value).ok());
     let options = &manifest.options;
+    let worker_attempt = env::var("OMP_SUPERAGENT_WORKER_ATTEMPT").ok();
     ensure!(
         options.cwd.is_absolute()
             && (options.pr_review_only && options.managed_ulw_path.is_none()
@@ -1013,6 +1151,14 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
                 && options.model_settings.is_none(),
         "Static PR review must be local with an explicit empty tool selection"
     );
+    if let Some(pin) = &options.worker_checkout_pin {
+        ensure!(
+            worker_attempt.as_ref().is_some_and(|attempt| !attempt.is_empty())
+                && !options.pr_review_only && options.worker_result_workspace.is_none(),
+            "Worker-current checkout requires an owned worker launch"
+        );
+        pin.verify_directories(&options.cwd).await?;
+    }
     // For an enrolled worker the stock CLI receives --cwd explicitly. Start
     // its runtime in private state so eager loader inputs aren't taken from
     // the checkout before OMP can apply the worker launch policy.
@@ -1039,6 +1185,13 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
         .context("Missing native OMP executable")?;
     let mut command = Command::new(program);
     command.env_remove("OMP_SUPERAGENT_PR_REVIEW_CWD");
+    const WORKER_RESULT_WORKSPACE: &str = "OMP_SUPERAGENT_WORKER_RESULT_WORKSPACE";
+    command.env_remove(WORKER_RESULT_WORKSPACE);
+    if worker_attempt.is_some()
+        && let Some(workspace) = &options.worker_result_workspace
+    {
+        command.env(WORKER_RESULT_WORKSPACE, workspace);
+    }
     if options.pr_review_only {
         command.env("OMP_SUPERAGENT_PR_REVIEW_CWD", &options.cwd);
     }
@@ -1087,7 +1240,6 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
             .await
     });
 
-    let worker_attempt = env::var("OMP_SUPERAGENT_WORKER_ATTEMPT").ok();
     let publish_reaped = async |settled_session_id: Option<&str>| {
         if let Some(attempt) = worker_attempt.as_deref() {
             let publication = worker_reaped::publish(
@@ -1123,6 +1275,12 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
     };
     let listener = async {
         initialize(&owner, &manifest).await?;
+        if let Some(pin) = &options.worker_checkout_pin {
+            // A worker-current Host must not accept even a pipelined prompt
+            // until its exact native session has confirmed the admitted pin.
+            activate(&owner, &manifest).await?;
+            pin.verify_directories(&options.cwd).await?;
+        }
         BoundSocket::listen(&options.socket_path).await
     }
     .await;
@@ -1136,7 +1294,7 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
     };
     let mut connections = pin!(accept(&owner, &listener));
     let mut activation = pin!(activate(&owner, &manifest));
-    let mut activating = true;
+    let mut activating = options.worker_checkout_pin.is_none();
     let status = loop {
         tokio::select! {
             biased;
@@ -1196,12 +1354,23 @@ async fn activate(owner: &Owner, manifest: &Manifest) -> anyhow::Result<()> {
     if manifest.head_hibernation_session_id.is_some() {
         command["waking"] = json!(true);
     }
+    if let Some(pin) = &manifest.options.worker_checkout_pin {
+        command["workerCheckoutPin"] = json!(pin);
+    }
     let activated = owner
         .control()?
         .request(command)
         .await
         .context("Native lifecycle activation failed")?;
-    require_success(&activated).context("Native lifecycle activation failed")
+    require_success(&activated).context("Native lifecycle activation failed")?;
+    if manifest.options.worker_checkout_pin.is_some() {
+        owner
+            .validate_control_identity(&activated["data"])
+            .context("Native worker-current activation did not confirm the admitted checkout")?;
+        // The result reader is created only after native activation attests the checkout.
+        owner.state()?.worker_result_version = activated["data"]["workerResultControlVersion"] == 1;
+    }
+    Ok(())
 }
 
 async fn initialize(owner: &Arc<Owner>, manifest: &Manifest) -> anyhow::Result<()> {
@@ -1324,6 +1493,7 @@ async fn initialize(owner: &Arc<Owner>, manifest: &Manifest) -> anyhow::Result<(
             instance_key: identity.get("instanceKey").cloned(),
             generation: identity.get("generation").cloned(),
             worker_attempt,
+            worker_checkout_proof: manifest.options.worker_checkout_pin.as_ref().map(|pin| pin.proof.clone()),
             pr_review_only: manifest.options.pr_review_only,
             journal_cursor: identity["journalCursorControlVersion"].as_u64() == Some(1),
             worker_memory,
@@ -1332,6 +1502,7 @@ async fn initialize(owner: &Arc<Owner>, manifest: &Manifest) -> anyhow::Result<(
     owner.state()?.reply_voice_control = identity["replyVoiceControlVersion"]
         .as_u64()
         .filter(|version| !manifest.options.pr_review_only && matches!(version, 1 | 2));
+    owner.state()?.worker_result_version = owner.is_worker() && identity["workerResultControlVersion"] == 1;
     let explicit = manifest.options.model_preset.as_ref();
     let preset = explicit
         .map(|value| &value.preset)

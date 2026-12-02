@@ -6,15 +6,17 @@ import { once } from "node:events";
 import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { basename, delimiter, dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
+import { setImmediate } from "node:timers/promises";
 import type { Approval, DialogResponse, GatewayRestartRecord, GatewayRestartRequest, Inbound, Lane, LaneModel, LanePresetSnapshot, ResolvedLanePreset, MessageActivity, MessageReference, Messenger, OutputRecord, Route, ThreadInfo, ThreadUpdate } from "../src/contracts";
 import { physicalRoute, physicalRouteKey, routeKey } from "../src/contracts";
 import { containsMagicKeyword } from "@oh-my-pi/pi-coding-agent/session/magic-keywords";
 import { type Config, hostPaths } from "../src/config/config";
 import { parseDiscordCommand } from "./oracles/bun-gateway/discord-commands";
 import { PR_REVIEW_INPUT_PREFIX, type HostOptions } from "../src/omp/host";
-import { LANE_MODEL_PROMOTION_RECEIPT } from "../src/omp/host-protocol";
+import { HostChannel, HostRequestTimeout, LANE_MODEL_PROMOTION_RECEIPT, type WorkerDispatchRefusal } from "../src/omp/host-protocol";
 import { DeliveryError } from "../src/messaging/delivery";
-import { isResultAttachmentSnapshot, stageResultAttachment } from "../src/messaging/result-attachment";
+import { isResultAttachmentSnapshot, stageResultAttachment, type ResultAttachmentIntent } from "../src/messaging/result-attachment";
 import { createGatewayMessenger, type GatewayHeadMessenger } from "../src/gateway/gateway-client";
 import { gatewayPaths } from "../src/gateway/gateway-protocol";
 import { fixtureAttachmentSpool, type AttachmentDownload } from "./fixtures/inbound-attachments";
@@ -35,7 +37,10 @@ import { CronPrIntake } from "../src/cron/cron-pr-intake";
 import { prReviewApis } from "../src/pr/pr-intake-review";
 import { PrWatcher } from "../src/pr/pr-watch";
 import type { PrSnapshot } from "../src/pr/pr-github";
+import { addWorker } from "../src/worker/worker-registration";
+import { workerRepositoryIdentity } from "../src/worker/worker-repository";
 import { remoteLanePaths } from "../src/worker/worker-wire";
+import { WORKER_RESULT_CHUNK } from "../src/worker/worker-result-wire";
 import type { RemotePlacement, WorkerLaneRef, WorkerRegistration } from "../src/worker/worker-wire";
 
 test("a delayed durable receipt cannot cancel a later native run", () => {
@@ -70,6 +75,7 @@ class HostTransport implements RuntimeHost {
   private readonly exit: () => void;
   private promptWaiters: Array<{ count: number; resolve: () => void }> = [];
   local = false;
+  joinSteers = false;
   assertPrReviewOnly?: RuntimeHost["assertPrReviewOnly"];
   shutdownAllowed = true;
   shutdownDisconnect = false;
@@ -260,7 +266,7 @@ class HostTransport implements RuntimeHost {
         }, { id: `user-${id}`, type: "message", message: { role: "user", content: command.message } });
         this.state.isSettled = false;
         this.state.isStreaming = true;
-        this.emit({ type: "agent_start" });
+        if (!this.joinSteers || command.streamingBehavior !== "steer") this.emit({ type: "agent_start" });
       }
       return { success: true, data: { agentInvoked: !this.local } };
     }
@@ -770,17 +776,93 @@ describe("shared reply voice", () => {
   });
 });
 
+async function enrollCurrentPlacement(config: Config, checkout: string): Promise<void> {
+  mkdirSync(join(checkout, "docs"), { recursive: true });
+  for (const args of [["init", "--quiet", "--template="], ["remote", "add", "origin", "https://github.com/example/current-placement"]]) {
+    const { exitCode, stderr } = Bun.spawnSync(["/usr/bin/git", ...args], {
+      cwd: checkout, env: { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+    });
+    if (exitCode !== 0) throw new Error(stderr.toString());
+  }
+  const repoId = await workerRepositoryIdentity(checkout);
+  if (!repoId) throw new Error("Expected a current-default repository identity");
+  const enrollment = { stateDir: config.stateDir, destination: "test@current.invalid", defaultCurrentRepositoryRoot: checkout };
+  const description = { workerId: "current", stateDir: "/worker/state", platform: "linux" as const, capacity: 1, active: 0,
+    repos: [{ id: repoId, cwd: "/worker/current", currentWorkspace: true as const }] };
+  const describe = async () => description;
+  const describeCurrent = async () => ({ ...description, workspace: { revision: "a".repeat(40), workerCheckout: "1:2/1:3/1:4" } });
+  await addWorker(enrollment, describe, describeCurrent);
+  const result = await addWorker(enrollment, describe, describeCurrent);
+  if (result.status !== "verified") throw new Error("Expected verified current-default enrollment");
+}
+
 describe("remote lane ownership", () => {
+  test.each(["cwd header", "lane_start"] as const)("%s resolves symlink traversal as the worker's local counterpart", async entry => {
+    const f = remoteFixture({ currentDefault: true, busy: true });
+    const expected = join(f.directory, "physical", "repo");
+    mkdirSync(expected, { recursive: true });
+    mkdirSync(join(f.directory, "physical", "bridge"));
+    mkdirSync(join(f.directory, "repo"));
+    symlinkSync(join(f.directory, "physical", "bridge"), join(f.directory, "jump"));
+    const cwd = `${f.directory}/jump/../repo`;
+    await f.runtime.start();
+    const source = entry === "cwd header" ? message("408", route("105"), `cwd: ${cwd}\nInspect this project.`)
+      : headMessage("408", route("105"), "Inspect this project.");
+    await admit(f.runtime, source);
+    if (entry === "lane_start") await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Project",
+      cwd, kickoff: "Inspect the selected directory." });
+    expect(f.store.lanes()).toMatchObject([{ cwd: expected, remote: { workerId: "lab" } }]);
+  });
+
+  test.each([
+    ["ordinary intake", "root"], ["ordinary intake", "subdir"], ["inferred path", "subdir"], ["workspace answer", "subdir"],
+    ["lane_start", "root"], ["lane_start", "subdir"],
+  ] as const)("%s cannot route a replaced current-default %s to local files", async (entry, replaced) => {
+    const f = fixture();
+    const checkout = join(f.directory, "current");
+    const elsewhere = join(f.directory, "elsewhere");
+    mkdirSync(join(elsewhere, "docs"), { recursive: true });
+    await enrollCurrentPlacement(f.config, checkout);
+    const cwd = join(checkout, "docs");
+    const old = replaced === "root" ? checkout : cwd;
+    renameSync(old, `${old}-original`);
+    symlinkSync(replaced === "root" ? elsewhere : join(elsewhere, "docs"), old);
+    await f.runtime.start();
+
+    if (entry === "lane_start") {
+      const source = headMessage("403", route("102"));
+      await admit(f.runtime, source);
+      await expect(f.runtime.startLane({ ...selection, sourceId: source.id, title: "Current workspace", cwd, kickoff: "Verify the checkout." }))
+        .rejects.toThrow("original local checkout");
+    } else {
+      const task = "Inspect the approved workspace.";
+      const text = entry === "ordinary intake" ? `cwd: ${cwd}\n${task}` : entry === "inferred path" ? `/new ${cwd}\n${task}` : `/new ${task}`;
+      const source = message("403", route("102"), text);
+      await admit(f.runtime, source);
+      if (entry === "workspace answer") {
+        const question = f.store.output(`${source.id}:workspace`);
+        if (!question?.remoteId) throw new Error("Expected the original workspace question");
+        await admit(f.runtime, { ...message("404", source.route, `cwd: ${cwd}`),
+          reply: { messageId: question.remoteId, authorId: source.route.accountId, text: question.text } });
+      }
+      expect(f.store.output(`${source.id}:held`)).toMatchObject({ route: source.route, state: "sent" });
+      expect(f.main.prompts).toEqual([]);
+    }
+    expect(f.store.lanes()).toEqual([]);
+    expect(f.launched).toEqual([]);
+  });
+
   test("pending worker assignments remain visible to the next admission when all head slots are occupied", async () => {
-    const queues: Record<string, number>[] = [];
+    const queues: { workerId: string; repoId: string }[][] = [];
     const f = fixture(1, undefined, {
       selectWorkerPlacement: async ({ stateDir }, _cwd, _selector, admission) => {
         if (!admission) throw new Error("Expected head admission accounting");
         const queued = admission.queued();
-        queues.push(Object.fromEntries(queued));
-        const workerId = queued.has("lab-a") ? "lab-b" : "lab-a";
-        admission.reserve(workerId);
-        return { workerId, stateDir: join(stateDir, workerId), repoId: "b".repeat(64), revision: "a".repeat(40), subdir: "" };
+        queues.push(queued.map(({ workerId, repoId }) => ({ workerId, repoId })));
+        const workerId = queued.some(assignment => assignment.workerId === "lab-a") ? "lab-b" : "lab-a";
+        const placement = { workerId, stateDir: join(stateDir, workerId), repoId: "b".repeat(64), revision: "a".repeat(40), subdir: "" };
+        admission.reserve(placement);
+        return placement;
       },
     });
     await f.runtime.start();
@@ -790,13 +872,60 @@ describe("remote lane ownership", () => {
       await f.runtime.startLane({ ...selection, sourceId: id, title: "Queued remote work", cwd: f.directory, kickoff: "Waiting for a slot." });
       await f.runtime.kick();
     }
-    expect(queues).toEqual([{}, { "lab-a": 1 }]);
+    expect(queues).toEqual([[], [{ workerId: "lab-a", repoId: "b".repeat(64) }]]);
     expect(f.store.lanes().map(lane => lane.remote?.workerId).sort()).toEqual(["lab-a", "lab-b"]);
     expect(f.store.lanes().every(lane => lane.generation === 0)).toBe(true);
   });
 
+  test("an open still in flight reserves its remote checkout for the next admission", async () => {
+    const first = headMessage("405", route("103"));
+    const next = headMessage("406", route("104"));
+    const repoId = "b".repeat(64);
+    const start = { ...selection, title: "Queued remote work", kickoff: "Use the queued checkout." };
+    let placedDuringOpen: Lane | undefined;
+    let opening: WorkerLaneRef | undefined;
+    const f = fixture(2, undefined, {
+      selectWorkerPlacement: async ({ stateDir }, _cwd, _selector, admission) => {
+        if (!admission) throw new Error("Expected head admission accounting");
+        const occupied = admission.queued().some(assignment => opening && assignment.workerId === "lab-a"
+          && assignment.laneId === opening.laneId && assignment.generation === opening.generation
+          && assignment.repoId === opening.repoId && assignment.revision === opening.revision && assignment.subdir === opening.subdir);
+        const workerId = occupied ? "lab-b" : "lab-a";
+        const placement = { workerId, stateDir: join(stateDir, workerId), repoId, revision: "a".repeat(40), subdir: "" };
+        admission.reserve(placement);
+        return placement;
+      },
+      lookupWorker: async (_stateDir, remote) => ({
+        destination: "test@worker.invalid", identityFile: "/head/unused-test-identity",
+        description: { workerId: remote.workerId, stateDir: remote.stateDir, capacity: 2, active: 0, platform: "linux",
+          repos: [{ id: repoId, cwd: "/worker/repo" }] },
+      }),
+      workerProbe: async () => ({ socket: false, pidAlive: false, ownerAlive: false, sessionFile: false,
+        uncertain: false, pid: null, sessionId: null }),
+      workerPlacementReady: async () => true,
+      workerOpen: async (_worker, ref) => {
+        if (ref.generation === 1 && !placedDuringOpen) {
+          opening = ref;
+          placedDuringOpen = await f.runtime.startLane({ ...start, sourceId: next.id, cwd: f.directory });
+        }
+        throw new Error("The worker's open acknowledgement has not arrived");
+      },
+    });
+    await f.runtime.start();
+    await admit(f.runtime, first);
+    await admit(f.runtime, next);
+
+    const lane = await f.runtime.startLane({ ...start, sourceId: first.id, cwd: f.directory });
+    await f.runtime.kick();
+
+    expect(placedDuringOpen?.remote?.workerId).toBe("lab-b");
+    expect(f.store.lane(lane.id)).toMatchObject({ generation: 1, sessionId: null, remote: { workerId: "lab-a" } });
+    expect(f.launched).toEqual([]);
+  });
+
   function remoteFixture(options: {
     loseOpenAcknowledgement?: boolean; delayFirstOpen?: boolean; busy?: boolean; stream?: boolean; verifyExit?: boolean;
+    currentDefault?: boolean; maxHosts?: number;
   } = {}) {
     let placement: RemotePlacement | undefined;
     let resident: { ref: WorkerLaneRef; host: HostTransport } | undefined;
@@ -820,7 +949,8 @@ describe("remote lane ownership", () => {
         if (selector?.target === "local") return null;
         if (!availableForPlacement) throw new Error("Paired worker no longer accepts new placements");
         placement = { workerId: "lab", stateDir: join(stateDir, "worker-only"), repoId: "b".repeat(64),
-          revision: "a".repeat(40), subdir: "" };
+          revision: "a".repeat(40), subdir: selector?.currentWorkspace?.subdir ?? "",
+          ...((selector?.currentWorkspace || options.currentDefault && !selector) && { workerCheckout: "4:1/4:2/4:3" }) };
         return placement;
       },
       lookupWorker,
@@ -849,6 +979,7 @@ describe("remote lane ownership", () => {
           ...(teardown ? { sealedGeneration: ref.generation, exitGeneration: ref.generation } : {}) };
       },
       workerOpen: async (worker, ref) => {
+        if (ref.workerCheckout !== placement?.workerCheckout) throw new Error("Worker checkout does not match the placement receipt");
         if (options.delayFirstOpen && !delayedOpen) {
           delayedOpen = ref;
           throw new Error("Lost SSH open before worker admission");
@@ -859,6 +990,7 @@ describe("remote lane ownership", () => {
           throw new Error("Refusing a second worker owner");
         const host = new HostTransport(remoteLanePaths(worker.description, ref.laneId).sessionFile,
           resident?.host.state.sessionId ?? "worker-native-session");
+        host.state = { ...host.state, workerResultVersion: 1 };
         host.local = !(first && options.loseOpenAcknowledgement) && !options.stream;
         host.shutdownDisconnect = true;
         resident = { ref, host };
@@ -876,7 +1008,7 @@ describe("remote lane ownership", () => {
         return resident.host;
       },
     } satisfies Partial<RuntimeAdapters>;
-    const f = fixture(2, undefined, worker);
+    const f = fixture(options.maxHosts ?? 2, undefined, worker);
     return {
       ...f,
       withdrawPlacement: () => { availableForPlacement = false; },
@@ -920,6 +1052,1068 @@ describe("remote lane ownership", () => {
       },
     };
   }
+
+  async function workerInputFixture(settle = true, currentDefault = false) {
+    const f = remoteFixture({ stream: true, maxHosts: 3, currentDefault });
+    await f.runtime.start();
+    const opening = headMessage("5290", route("53"));
+    await admit(f.runtime, opening);
+    const lane = await f.runtime.startLane({ ...selection, sourceId: opening.id, title: "Worker input",
+      cwd: f.directory, kickoff: "Wait for a file.", placement: currentDefault ? undefined : { target: "remote" } });
+    await f.runtime.kick();
+    const host = f.workerHost();
+    if (settle) host.complete("Ready for the file.");
+    f.main.complete("");
+    await f.runtime.kick();
+    const attached = (id: string, count = 1) => ({ ...message(id, lane.route, `Read my files ${id}.`), attachments:
+      Array.from({ length: count }, (_, i) => ({ id: String(81 + i), name: "notes.txt", url: "fixture:file", size: 4 })) });
+    return { ...f, lane, host, attached, handoff: (input: Inbound) => `handoff:${input.id}:${lane.id}` };
+  }
+
+  async function whileWorkerUploadHeld<T>(work: Promise<T>): Promise<T> {
+    const timeout = AbortSignal.timeout(1_000);
+    return Promise.race([work, new Promise<never>((_, reject) =>
+      timeout.addEventListener("abort", () => reject(new Error("Worker upload blocked independent progress")), { once: true }))]);
+  }
+
+  test.each(["pause", "stop", "cancel"] as const)("worker upload interrupted by %s discards the partial batch before another write or prompt", async interruption => {
+    const f = await workerInputFixture();
+    const { host, lane, runtime, store } = f;
+    const writing = Promise.withResolvers<void>();
+    const acknowledge = Promise.withResolvers<unknown>();
+    const request = host.request.bind(host);
+    const batches: Buffer[][] = [];
+    let upload: Buffer[] | undefined;
+    f.messenger.openAttachment = (batch, signal) =>
+      fixtureAttachmentSpool(f.directory, batch, signal, async (_, attachment) => new Response(attachment.id === "81" ? "left" : "rght"));
+    host.request = async (command, id) => {
+      if (command.type === "stage_worker_attachments") {
+        if (command.op === "begin") {
+          if (upload) throw new Error("Worker already has an upload");
+          upload = [];
+          batches.push(upload);
+        } else if (command.op === "write") {
+          if (!upload || typeof command.data !== "string") throw new Error("Worker has no matching batch");
+          upload.push(Buffer.from(command.data, "base64"));
+          if (batches.length === 1 && upload.length === 1) {
+            writing.resolve();
+            return acknowledge.promise;
+          }
+        } else if (command.op === "discard") upload = undefined;
+        return { success: true };
+      }
+      return request(command, id);
+    };
+    const input = f.attached("5291", 2);
+    await runtime.receive(input);
+    await whileWorkerUploadHeld(writing.promise);
+    try {
+      const interrupted = interruption === "pause" ? runtime.pause(lane.id)
+        : interruption === "cancel" ? runtime.closeLane(lane.id, "cancelled", "Owner cancelled this work")
+        : runtime.stop();
+      await whileWorkerUploadHeld(interrupted);
+      expect(batches).toEqual([[Buffer.from("left")]]);
+      expect(upload).toBeUndefined();
+      expect(host.prompts).toHaveLength(1);
+      const persisted = interruption === "stop" ? new Store(join(f.directory, "coordination.sqlite")) : store;
+      try {
+        expect(persisted.input(f.handoff(input))).toMatchObject({
+          state: interruption === "cancel" ? "cancelled" : "pending", requestId: null,
+        });
+      } finally { if (interruption === "stop") persisted.close(); }
+    } finally { acknowledge.resolve({ success: true }); }
+
+    if (interruption === "pause") {
+      await runtime.resume(lane.id);
+      await host.whenPrompts(2);
+      expect(batches).toEqual([[Buffer.from("left")], [Buffer.from("left"), Buffer.from("rght")]]);
+      expect(host.prompts[1]?.command).toMatchObject({ workerAttachments: true });
+      expect(store.input(f.handoff(input))?.state).toBe("submitted");
+    }
+  });
+
+  test("a slow remote attachment steer lets HEAD and another lane advance without duplicate downloads or same-lane overtaking", async () => {
+    const f = await workerInputFixture(false);
+    const local = savedLane(f.store, f.config, "other", route("54"));
+    const started = Promise.withResolvers<void>();
+    const upload = Promise.withResolvers<void>();
+    let downloads = 0;
+    f.messenger.openAttachment = (batch, signal) => {
+      downloads++;
+      return fixtureAttachmentSpool(f.directory, batch, signal, async () => new Response("data"));
+    };
+    const request = f.host.request.bind(f.host);
+    f.host.request = async (command, id) => {
+      if (command.type !== "stage_worker_attachments") return request(command, id);
+      if (command.op === "write") {
+        started.resolve();
+        await upload.promise;
+      }
+      return { success: true };
+    };
+    const input = f.attached("5291");
+    const later = message("5292", f.lane.route, "Apply this later correction.");
+    await f.runtime.receive(input);
+    await whileWorkerUploadHeld(started.promise);
+    try {
+      const head = headMessage("5293", route("55"), "Handle this independent head request.");
+      const independent = message("5294", local.route, "Handle this independent lane request.");
+      await f.runtime.receive(later);
+      await f.runtime.receive(head);
+      await f.runtime.receive(independent);
+      await whileWorkerUploadHeld(f.runtime.kick());
+      await f.runtime.kick();
+      expect(f.main.prompts[1]?.command.message).toContain("Handle this independent head request.");
+      expect(f.store.input(`handoff:${independent.id}:${local.id}`)?.state).toBe("submitted");
+      expect(f.store.input(f.handoff(input))?.state).toBe("pending");
+      expect(f.store.input(f.handoff(later))?.state).toBe("pending");
+      expect(downloads).toBe(1);
+      expect(f.host.prompts).toHaveLength(1);
+    } finally { upload.resolve(); }
+    await f.host.whenPrompts(3);
+    expect(f.host.prompts[1]?.command).toMatchObject({ streamingBehavior: "steer", workerAttachments: true });
+    expect(f.host.prompts[1]?.command.message).toContain("Read my files 5291.");
+    expect(f.host.prompts[2]?.command).toMatchObject({ streamingBehavior: "steer" });
+    expect(f.host.prompts[2]?.command.message).toContain(later.text);
+    expect(downloads).toBe(1);
+  });
+
+  test("unavailable worker attachment route proof leaves the queue held without a self-retry or second download", async () => {
+    const f = await workerInputFixture();
+    const firstCheck = Promise.withResolvers<void>();
+    const attest = f.messenger.assertRoute;
+    let checks = 0;
+    let downloads = 0;
+    f.messenger.openAttachment = (batch, signal) => {
+      downloads++;
+      return fixtureAttachmentSpool(f.directory, batch, signal, async () => new Response("data"));
+    };
+    const request = f.host.request.bind(f.host);
+    f.host.request = (command, id) => command.type === "stage_worker_attachments"
+      ? Promise.resolve({ success: true }) : request(command, id);
+    f.messenger.assertRoute = (route, purpose) => {
+      if (++checks === 1) {
+        firstCheck.resolve();
+        throw new DeliveryError("Original account readback is unavailable", "uncertain");
+      }
+      return attest?.(route, purpose);
+    };
+    const input = f.attached("5291");
+    await f.runtime.receive(input);
+    await firstCheck.promise;
+    await setImmediate();
+    expect(checks).toBe(1);
+    expect(f.host.prompts).toHaveLength(1);
+    expect(f.store.input(f.handoff(input))?.state).toBe("pending");
+
+    await f.runtime.kick();
+    await f.host.whenPrompts(2);
+    expect(checks).toBe(2);
+    expect(downloads).toBe(1);
+    expect(f.store.input(f.handoff(input))?.state).toBe("submitted");
+  });
+
+  test.each(["earlier", "later"] as const)("the %s worker file request cannot bypass an older same-lane input ineligible to steer", async position => {
+    const f = await workerInputFixture(false);
+    let downloads = 0;
+    f.messenger.openAttachment = (batch, signal) => {
+      downloads++;
+      return fixtureAttachmentSpool(f.directory, batch, signal, async () => new Response("data"));
+    };
+    const request = f.host.request.bind(f.host);
+    f.host.request = (command, id) => command.type === "stage_worker_attachments"
+      ? Promise.resolve({ success: true }) : request(command, id);
+    const [first, next] = position === "earlier"
+      ? [{ ...f.attached("5291"), text: "/super-plan Plan the attached work." }, message("5292", f.lane.route)]
+      : [message("5291", f.lane.route, "/super-plan Plan the work."), f.attached("5292")];
+    await admit(f.runtime, first);
+    await admit(f.runtime, next);
+    expect(f.store.input(f.handoff(first))?.state).toBe("pending");
+    expect(f.store.input(f.handoff(next))?.state).toBe("pending");
+    expect(f.host.prompts).toHaveLength(1);
+    expect(downloads).toBe(0);
+
+    f.host.complete("Prior work completed.");
+    await f.host.whenPrompts(2);
+    expect(f.store.input(f.handoff(first))?.state).toBe("submitted");
+    expect(f.store.input(f.handoff(next))?.state).toBe("pending");
+    expect(f.host.prompts[1]?.command.streamingBehavior).toBeUndefined();
+  });
+
+  function workerRefusal(command: "prompt" | "goal", id: string | undefined, code: WorkerDispatchRefusal) {
+    if (!id) throw new Error("The worker command needs a persisted request ID");
+    return { type: "response", id, command, success: false, code,
+      workerDispatch: "not_dispatched", error: "Refused before native dispatch" };
+  }
+
+  test.each(["worker_rpc_forbidden", "worker_attachments_rejected", "lost_reply", "unmarked_reply"] as const)(
+    "worker prompt response %s distinguishes a definitive refusal from an ambiguous submit", async outcome => {
+      const f = await workerInputFixture();
+      const request = f.host.request.bind(f.host);
+      const held = Promise.withResolvers<void>();
+      const ambiguous = outcome === "lost_reply" || outcome === "unmarked_reply";
+      f.messenger.openAttachment = (batch, signal) =>
+        fixtureAttachmentSpool(f.directory, batch, signal, async () => new Response("safe"));
+      f.host.request = async (command, id) => {
+        if (command.type === "stage_worker_attachments") return { success: true };
+        if (command.type === "prompt") {
+          if (ambiguous) {
+            f.host.beforeState = () => held.resolve();
+            if (outcome === "lost_reply") throw new Error("Transport lost the prompt response");
+            const { workerDispatch: _notAttested, ...unmarked } = workerRefusal("prompt", id, "worker_rpc_forbidden");
+            f.host.emit(unmarked);
+            return unmarked;
+          }
+          const refused = workerRefusal("prompt", id, outcome);
+          f.host.emit(refused);
+          return refused;
+        }
+        return request(command, id);
+      };
+      const input = outcome === "worker_rpc_forbidden" ? message("5291", f.lane.route) : f.attached("5291");
+      const inputId = f.handoff(input);
+      await f.runtime.receive(input);
+      const effect = outcome === "worker_attachments_rejected" ? "attachments" : "admission";
+      if (ambiguous) await held.promise;
+      else if (outcome === "worker_rpc_forbidden") await f.runtime.kick();
+      else await waitForOutput(f.messenger, `${inputId}:${effect}`);
+      expect(f.store.input(inputId)?.state).toBe(ambiguous ? "uncertain" : "cancelled");
+      expect(f.host.prompts).toHaveLength(1);
+      f.host.request = request;
+      const next = message("5292", f.lane.route, "Run only if the first prompt did not reach native OMP.");
+      if (ambiguous) {
+        await f.runtime.pause(f.lane.id);
+        await f.runtime.resume(f.lane.id);
+      }
+      await admit(f.runtime, next);
+      if (ambiguous) {
+        expect(f.store.input(inputId)?.state).toBe("uncertain");
+        expect(f.store.input(f.handoff(next))?.state).toBe("pending");
+        expect(f.host.prompts).toHaveLength(1);
+      } else {
+        await f.host.whenPrompts(2);
+        expect(f.host.prompts[1]?.command.message).toContain(next.text);
+      }
+    });
+
+  test.each(["prompt", "goal"] as const)("a definitive checkout refusal holds the worker lane before native %s", async commandType => {
+    const f = await workerInputFixture(true, true);
+    expect(f.lane.remote?.workerCheckout).toBeDefined();
+    const request = f.host.request.bind(f.host);
+    f.host.request = async (command, id) => {
+      if (command.type !== commandType || commandType === "goal" && command.op !== "resume") return request(command, id);
+      const refused = workerRefusal(commandType, id, "worker_checkout_unverified");
+      f.host.emit(refused);
+      return refused;
+    };
+    const source = message("5291", f.lane.route);
+    let inputId = f.handoff(source);
+    if (commandType === "goal") {
+      f.host.state.goal = { enabled: true, mode: "active", goal: { status: "active", id: "fixture-goal" } };
+      await f.runtime.pause(f.lane.id);
+      f.store.receive(source, "main");
+      f.store.settle(source.id, "done");
+      inputId = `resume:${source.id}:${f.lane.id}`;
+      await expect(f.runtime.resume(f.lane.id, source.id)).rejects.toThrow("the native goal was not resumed");
+      expect(f.host.state.goal?.goal?.status).toBe("paused");
+    } else {
+      await admit(f.runtime, source);
+    }
+    expect(f.store.input(inputId)?.state).toBe("cancelled");
+    expect(f.store.lane(f.lane.id)?.workState).toBe("paused");
+    const next = message("5292", f.lane.route, "Do not send this to a changed checkout.");
+    await admit(f.runtime, next);
+    expect(f.store.input(next.id)?.state).toBe("cancelled");
+    expect(f.store.input(f.handoff(next))).toBeNull();
+    expect(f.host.prompts).toHaveLength(1);
+  });
+
+  test.each(["lost", "refused", "acknowledged", "aborted-before-lost-reply"] as const)(
+    "pause before the worker prompt response preserves the original %s outcome", async outcome => {
+      const f = await workerInputFixture();
+      const sent = Promise.withResolvers<void>(), abort = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
+      const request = f.host.request.bind(f.host);
+      f.host.beforeAbort = () => { abort.resolve(); };
+      f.messenger.openAttachment = (batch, signal) =>
+        fixtureAttachmentSpool(f.directory, batch, signal, async () => new Response("data"));
+      f.host.request = async (command, id) => {
+        if (command.type === "stage_worker_attachments") return { success: true };
+        if (command.type !== "prompt") return request(command, id);
+        sent.resolve();
+        await reply.promise;
+        if (outcome === "aborted-before-lost-reply") {
+          f.host.emit({ type: "prompt_result", id, status: "aborted", agentInvoked: true, sessionSettled: true });
+          throw new Error("Reply lost after the worker's terminal receipt");
+        }
+        if (outcome === "lost") throw new Error("Worker prompt acknowledgement lost in transit");
+        if (outcome === "refused") {
+          const refused = workerRefusal("prompt", id, "worker_attachments_rejected");
+          f.host.emit(refused);
+          return refused;
+        }
+        return { type: "response", command: "prompt", id, success: true, data: {} };
+      };
+      const input = f.attached("5291"), next = message("5292", f.lane.route, "Start the next task.");
+      await f.runtime.receive(input);
+      await whileWorkerUploadHeld(sent.promise);
+      const pause = f.runtime.pause(f.lane.id);
+      try {
+        await whileWorkerUploadHeld(abort.promise);
+        expect(f.store.input(f.handoff(input))?.state).toBe("submitted");
+      } finally { reply.resolve(); await pause; }
+      expect(f.store.input(f.handoff(input))?.state).toBe(outcome === "lost" ? "uncertain" : "cancelled");
+      f.host.request = request;
+      await f.runtime.resume(f.lane.id);
+      await admit(f.runtime, next);
+      if (outcome === "lost") {
+        expect(f.store.input(f.handoff(next))?.state).toBe("pending");
+        expect(f.host.prompts).toHaveLength(1);
+      } else {
+        await f.host.whenPrompts(2);
+        expect(f.host.prompts[1]?.command.message).toContain(next.text);
+      }
+    });
+
+  test.each(["prompt", "paused steer", "goal"] as const)(
+    "a worker %s timeout is settled only by the exact late pre-dispatch receipt on the original channel", async mode => {
+      const steer = mode === "paused steer", goal = mode === "goal";
+      const f = await workerInputFixture(!steer, goal);
+      const request = f.host.request.bind(f.host);
+      const input = steer ? f.attached("5291") : message("5291", f.lane.route);
+      const inputId = goal ? `resume:${input.id}:${f.lane.id}` : f.handoff(input);
+      if (goal) {
+        f.host.state.goal = { enabled: true, mode: "active", goal: { status: "active", id: "fixture-goal" } };
+        await f.runtime.pause(f.lane.id);
+        f.store.receive(input, "main");
+        f.store.settle(input.id, "done");
+      }
+      if (steer) f.messenger.openAttachment = (batch, signal) =>
+        fixtureAttachmentSpool(f.directory, batch, signal, async () => new Response("data"));
+      const incoming = new PassThrough(), outgoing = new PassThrough();
+      const channel = new HostChannel(incoming, outgoing);
+      const held = Promise.withResolvers<void>(), entered = Promise.withResolvers<string>();
+      const wire: Record<string, unknown>[] = [];
+      outgoing.on("data", chunk => { wire.push(JSON.parse(String(chunk))); });
+      channel.on("frame", frame => { f.host.emit(frame); });
+      const commandType = goal ? "goal" : "prompt";
+      f.host.request = async (command, id) => {
+        if (command.type === "stage_worker_attachments") return { success: true };
+        if (command.type !== commandType || goal && command.op !== "resume") return request(command, id);
+        if (!id) throw new Error("Expected a persisted worker request ID");
+        if (steer) expect(command.streamingBehavior).toBe("steer");
+        entered.resolve(id);
+        try { return await channel.request(command, id, 5); }
+        catch (error) {
+          if (error instanceof HostRequestTimeout && !goal) f.host.beforeState = () => { held.resolve(); };
+          throw error;
+        }
+      };
+      const deliver = (frame: Record<string, unknown>) => { incoming.write(`${JSON.stringify(frame)}\n`); };
+      try {
+        if (goal) await expect(f.runtime.resume(f.lane.id, input.id)).rejects.toBeInstanceOf(HostRequestTimeout);
+        else {
+          await f.runtime.receive(input);
+          await whileWorkerUploadHeld(held.promise);
+          if (steer) await f.runtime.pause(f.lane.id);
+          else await f.runtime.kick();
+        }
+        const id = await whileWorkerUploadHeld(entered.promise);
+        expect(f.store.input(inputId)?.state).toBe("uncertain");
+        const refused = workerRefusal(commandType, id, goal ? "worker_checkout_unverified" : "worker_admission_fenced");
+        f.main.emit(refused);
+        deliver({ ...refused, id: `${id}-other` });
+        deliver({ ...refused, command: goal ? "prompt" : "goal" });
+        deliver({ ...refused, workerDispatch: undefined });
+        if (goal) deliver({ type: "prompt_result", id, status: "aborted", agentInvoked: true, sessionSettled: true });
+        expect(f.store.input(inputId)?.state).toBe("uncertain");
+        const generation = f.store.input(inputId)?.generation;
+        if (generation == null) throw new Error("Expected the admitted worker generation");
+        expect(f.store.updateLane(f.lane.id, generation, { sessionId: "another-session" })).toBe(true);
+        deliver(refused);
+        expect(f.store.input(inputId)?.state).toBe("uncertain");
+        expect(f.store.updateLane(f.lane.id, generation, { sessionId: f.host.state.sessionId })).toBe(true);
+        f.host.request = request;
+        deliver(refused);
+        deliver(refused);
+        expect(f.store.input(inputId)?.state).toBe("cancelled");
+        expect(wire).toMatchObject([{ id, type: commandType }]);
+        expect(f.host.prompts).toHaveLength(1);
+        if (goal) {
+          expect(f.store.lane(f.lane.id)?.workState).toBe("paused");
+          expect(f.host.state.goal?.goal?.status).toBe("paused");
+        } else {
+          if (steer) await f.runtime.resume(f.lane.id);
+          const next = message("5292", f.lane.route, "Proceed with different work, without replaying the refused input.");
+          await admit(f.runtime, next);
+          await f.host.whenPrompts(2);
+          expect(f.host.prompts[1]?.command.message).toContain(next.text);
+        }
+      } finally { channel.destroy(); }
+    });
+
+  test.each(["during pause", "after resume"] as const)(
+    "a late matched worker abort %s releases only the uncertain steer without replay", async timing => {
+      const f = await workerInputFixture(false);
+      const entered = Promise.withResolvers<string>(), pausing = Promise.withResolvers<void>();
+      const lost = Promise.withResolvers<void>(), held = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+      const request = f.host.request.bind(f.host);
+      f.host.beforeAbort = async () => { pausing.resolve(); await release.promise; };
+      f.messenger.openAttachment = (batch, signal) =>
+        fixtureAttachmentSpool(f.directory, batch, signal, async () => new Response("data"));
+      f.host.request = async (command, id) => {
+        if (command.type === "stage_worker_attachments") return { success: true };
+        if (command.type !== "prompt") return request(command, id);
+        expect(command.streamingBehavior).toBe("steer");
+        if (!id) throw new Error("The worker steer needs a persisted request ID");
+        entered.resolve(id);
+        await lost.promise;
+        f.host.beforeState = () => { held.resolve(); };
+        throw new Error("No worker ACK; same peer remains connected");
+      };
+      const input = f.attached("5291"), inputId = f.handoff(input);
+      await f.runtime.receive(input);
+      const id = await whileWorkerUploadHeld(entered.promise);
+      const pause = f.runtime.pause(f.lane.id);
+      const aborted = { type: "prompt_result", id, agentInvoked: true, status: "aborted", sessionSettled: true };
+      try {
+        await whileWorkerUploadHeld(pausing.promise);
+        lost.resolve();
+        await whileWorkerUploadHeld(held.promise);
+        expect(f.store.input(inputId)?.state).toBe("uncertain");
+        f.host.emit({ ...aborted, id: `${id}-other` });
+        expect(f.store.input(inputId)?.state).toBe("uncertain");
+        if (timing === "during pause") f.host.emit(aborted);
+      } finally { lost.resolve(); release.resolve(); await pause; }
+      f.host.request = request;
+      await f.runtime.resume(f.lane.id);
+      const next = message("5292", f.lane.route, "Continue with this new request.");
+      await admit(f.runtime, next);
+      if (timing === "after resume") {
+        expect(f.store.input(inputId)?.state).toBe("uncertain");
+        expect(f.store.input(f.handoff(next))?.state).toBe("pending");
+        f.host.emit(aborted);
+      }
+      await f.host.whenPrompts(2);
+      expect(f.store.input(inputId)?.state).toBe("cancelled");
+      expect(f.host.prompts[1]?.command.message).toContain(next.text);
+    });
+
+  test.each(["manual resolution", "reconnect", "successor generation"] as const)(
+    "%s discards the original worker's late checkout refusal authority", async mode => {
+      const f = await workerInputFixture(true, true);
+      const request = f.host.request.bind(f.host);
+      f.host.request = async (command, id) => {
+        if (command.type === "prompt") throw new HostRequestTimeout();
+        return request(command, id);
+      };
+      const source = message("5291", f.lane.route), inputId = f.handoff(source);
+      await admit(f.runtime, source);
+      expect(f.store.input(inputId)?.state).toBe("uncertain");
+      const refusal = workerRefusal("prompt", f.store.input(inputId)?.requestId ?? undefined, "worker_checkout_unverified");
+      f.host.request = request;
+      if (mode === "manual resolution") {
+        await admit(f.runtime, message("5292", f.lane.route, `/resolve --lane ${inputId}`));
+        expect(f.store.input(inputId)?.state).toBe("cancelled");
+      } else if (mode === "reconnect") {
+        const replacement = await f.replaceConnection();
+        await f.runtime.resume(f.lane.id);
+        replacement.emit(refusal);
+        expect(replacement.prompts).toEqual([]);
+      } else {
+        f.store.nextGeneration(f.lane.id);
+      }
+      f.host.emit(refusal);
+      expect(f.store.input(inputId)?.state).toBe(mode === "manual resolution" ? "cancelled" : "uncertain");
+      expect(f.store.lane(f.lane.id)?.workState).toBe("open");
+      expect(f.host.prompts).toHaveLength(1);
+    });
+
+  test("native worker acknowledgement rules out a later pre-dispatch refusal without dislodging the run", async () => {
+    const f = await workerInputFixture(true, true);
+    const source = message("5291", f.lane.route), inputId = f.handoff(source);
+    await admit(f.runtime, source);
+    const refusal = workerRefusal("prompt", f.store.input(inputId)?.requestId ?? undefined, "worker_checkout_unverified");
+    f.host.emit({ type: "response", id: refusal.id, command: "prompt", success: true, data: { agentInvoked: true } });
+    f.host.emit(refusal);
+    expect(f.store.input(inputId)?.state).toBe("submitted");
+    f.host.complete("The acknowledged worker request completed.");
+    await waitForOutput(f.messenger, `${inputId}:answer`);
+    f.host.emit(refusal);
+    expect(f.store.input(inputId)?.state).toBe("done");
+    expect(f.store.lane(f.lane.id)?.workState).toBe("open");
+    expect(f.host.prompts).toHaveLength(2);
+  });
+
+  test("a same-size replacement of a staged non-image is never transferred to a remote worker", async () => {
+    const f = await workerInputFixture();
+    const { host, attached } = f;
+    let changeSnapshot = false;
+    f.messenger.openAttachment = async (batch, signal) => {
+      const receipt = await fixtureAttachmentSpool(f.directory, batch, signal, async () => new Response("safe"));
+      const file = receipt.files[0];
+      if (!file) throw new Error("Fixture did not publish an attachment");
+      if (changeSnapshot) writeFileSync(file.path, "leak");
+      return receipt;
+    };
+    const request = host.request.bind(host);
+    const sentData: unknown[] = [];
+    host.request = async (command, id) => {
+      if (command.type !== "stage_worker_attachments") return request(command, id);
+      if (command.op === "write") sentData.push(command.data);
+      return { success: true };
+    };
+    await admit(f.runtime, attached("5291"));
+    await host.whenPrompts(2);
+    host.complete("Read the attachment.");
+    await f.runtime.kick();
+
+    changeSnapshot = true;
+    const followup = attached("5292");
+    await admit(f.runtime, followup);
+    const handoff = f.handoff(followup);
+    await waitForOutput(f.messenger, `${handoff}:attachments`);
+    expect(f.store.input(handoff)?.state).toBe("cancelled");
+    expect(host.prompts).toHaveLength(2);
+    expect(sentData).toEqual([Buffer.from("safe").toString("base64")]);
+  });
+
+  async function remoteResultFixture(messageId: string) {
+    const f = remoteFixture({ stream: true });
+    await f.runtime.start();
+    const open = headMessage("5300", route("53"));
+    await admit(f.runtime, open);
+    const lane = await f.runtime.startLane({ ...selection, sourceId: open.id, title: "Worker result",
+      cwd: f.directory, kickoff: "Prepare the remote result.", placement: { target: "remote" } });
+    await f.runtime.kick();
+    const host = f.workerHost();
+    host.complete("Ready for the result request.");
+    f.main.complete("");
+    await f.runtime.kick();
+    const filename = "report.bin";
+    const original = { ...message(messageId, lane.route, `attach: ${filename}`),
+      id: `discord:${lane.route.accountId}:${messageId}:original` };
+    await admit(f.runtime, original);
+    const nominate = (toolCallId: string, path = filename, sessionId = host.state.sessionId, sourceId = original.id) => {
+      const args = { sourceId, path };
+      host.emit({ type: "tool_execution_start", toolName: "result_attach", toolCallId, args });
+      host.emit({ type: "tool_execution_end", toolName: "result_attach", toolCallId, isError: false,
+        result: { details: { ...args, toolCallId, sessionId, sessionFile: lane.sessionFile } } });
+    };
+    return { ...f, host, lane, filename, original, nominate, outputId: `result-attachment:${original.id}` };
+  }
+
+  test.each(["verified", "legacy", "quote"] as const)(
+    "a Telegram result gets a new worker nomination only with a verified attachment line (%s)", async proof => {
+      const f = remoteFixture({ stream: true });
+      f.config.telegram = { tokenEnv: "TEST_TELEGRAM_TOKEN", ownerId: "1", allowedChatIds: ["-100"] };
+      const thread = route("30", { platform: "telegram", guildId: "-100", channelId: "-100" });
+      await f.runtime.start();
+      const open = headMessage("5290", thread);
+      await admit(f.runtime, open);
+      const lane = await f.runtime.startLane({ ...selection, sourceId: open.id, title: "Worker result",
+        cwd: f.directory, kickoff: "Prepare the remote result.", placement: { target: "remote" } });
+      await f.runtime.kick();
+      const host = f.workerHost();
+      host.complete("Ready for the result request.");
+      f.main.complete("");
+      await f.runtime.kick();
+
+      const path = "report.bin";
+      const line = `attach: ${path}\n`;
+      const text = `${line}Send the completed report.`;
+      const source: Inbound = { ...message("5291", lane.route, text), id: "telegram:2:-100:5291:original",
+        routingText: proof === "quote" ? "\nSend the completed report." : text,
+        ...(proof === "verified" ? { ownerWrittenPrefix: line.length } : proof === "quote" ? { ownerWrittenPrefix: 0 } : {}) };
+      await admit(f.runtime, source);
+      const prompt = host.prompts[1];
+      expect(prompt?.command.message).toContain("Send the completed report.");
+      expect(prompt?.command.workerResult).toEqual(proof === "verified" ? { sourceId: source.id, path } : undefined);
+    },
+  );
+
+  test("a worker's nominated result uses the original topic and cannot retry an uncertain upload", async () => {
+    const f = await remoteResultFixture("5301");
+    const { host, original, filename, outputId } = f;
+    const bytes = Buffer.from([0, 255, 18, 10]);
+    // An identically named local file cannot satisfy a worker nomination.
+    writeFileSync(join(f.directory, filename), "not the worker's result");
+    const copying: unknown[] = [];
+    const copy = Promise.withResolvers<unknown>();
+    const respond = host.request.bind(host);
+    host.request = (command, id) => {
+      if (command.type !== "copy_worker_result_attachment") return respond(command, id);
+      copying.push(command);
+      if (command.op === "reserve") return Promise.resolve({ success: true, data: {} });
+      return copy.promise;
+    };
+    const attempted = Promise.withResolvers<OutputRecord>();
+    f.messenger.beforeSend = async output => {
+      if (output.id !== outputId) return;
+      attempted.resolve(output);
+      throw new DeliveryError("Worker result publication acknowledgement was lost", "uncertain");
+    };
+
+    f.nominate("wrong-session", filename, "foreign-session");
+    f.nominate("wrong-file", "unrequested.bin");
+    expect(copying).toEqual([]);
+    f.nominate("exact-file");
+    f.nominate("concurrent-nomination");
+    // Native settlement can precede a framed SSH reply. Keep the approved
+    // attachment's original admission until its bounded copy has settled.
+    host.emit({ type: "agent_end" });
+    host.complete("Worker result nominated.");
+    try {
+      await f.runtime.kick();
+      expect(f.store.input(`handoff:${original.id}:${f.lane.id}`)?.state).toBe("submitted");
+    } finally { copy.resolve({ success: true, data: { name: filename, total: 8, data: bytes.toString("base64") } }); }
+    const output = await attempted.promise;
+    await f.runtime.kick();
+    f.nominate("retry-after-uncertain");
+    await f.runtime.kick();
+
+    expect(copying).toEqual(["reserve", "begin"].map(op => ({ type: "copy_worker_result_attachment",
+      sourceId: original.id, toolCallId: "exact-file", requestId: host.prompts.at(-1)?.id, op })));
+    expect(output).toMatchObject({ id: outputId, route: original.route, replyTo: { messageId: original.messageId } });
+    const receipt = output.resultAttachment?.payload;
+    if (!isResultAttachmentSnapshot(receipt)) throw new Error("Worker file was not staged as a native snapshot");
+    expect(receipt.sha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+    expect(readFileSync(join(f.config.stateDir, "result-attachments", receipt.snapshotId))).toEqual(bytes);
+    expect(f.store.output(outputId)?.state).toBe("uncertain");
+    expect(f.messenger.attempted.filter(output => output.id === outputId)).toHaveLength(1);
+  });
+
+  test("a worker copy arriving after its lane generation changed never enters the head outbox", async () => {
+    const f = await remoteResultFixture("5302");
+    const copy = Promise.withResolvers<unknown>();
+    const requested = Promise.withResolvers<void>();
+    const respond = f.host.request.bind(f.host);
+    f.host.request = (command, id) => {
+      if (command.type !== "copy_worker_result_attachment") return respond(command, id);
+      if (command.op === "reserve" || command.op === "discard") return Promise.resolve({ success: true, data: {} });
+      requested.resolve();
+      return copy.promise;
+    };
+
+    f.nominate("late-result");
+    await requested.promise;
+    try {
+      const active = f.store.lane(f.lane.id);
+      if (!active?.pid) throw new Error("Expected a resident worker during its copy");
+      const superseding = f.store.nextGeneration(f.lane.id);
+      expect(superseding.generation).toBe(active.generation + 1);
+    } finally { copy.resolve({ success: true, data: { name: f.filename, total: 4, data: "AAEC" } }); }
+    await f.runtime.kick();
+
+    expect(f.errors.map(String)).toContain("ResultAttachmentError: Result attachments require the original owner input in the current native run");
+    expect(f.store.output(f.outputId)).toBeNull();
+    expect(f.messenger.attempted.some(output => output.id === f.outputId)).toBe(false);
+    expect(existsSync(join(f.config.stateDir, "result-attachments"))).toBe(false);
+  });
+
+  test.each(["complete", "lost first receipt"] as const)("a same-topic steer preserves ordered result ownership with a %s transfer", async outcome => {
+    const f = await remoteResultFixture("5303");
+    const { host, lane, original } = f;
+    host.joinSteers = true;
+    const secondPath = "other.bin";
+    const second = { ...message("5304", lane.route, `attach: ${secondPath}`),
+      id: `discord:${lane.route.accountId}:5304:original` };
+    const firstData = Buffer.alloc(WORKER_RESULT_CHUNK, 0x65);
+    const secondData = Buffer.from("independent result file");
+    const first = { source: original, name: f.filename, encoded: firstData.toString("base64") };
+    const next = { source: second, name: secondPath, encoded: secondData.toString("base64") };
+    const firstRead = Promise.withResolvers<void>();
+    const secondReserved = Promise.withResolvers<void>();
+    const unblock = Promise.withResolvers<void>();
+    const delivered = Promise.withResolvers<void>();
+    const operations: Array<[unknown, unknown]> = [];
+    const requests = new Map([[first.source.id, host.prompts.at(-1)?.id]]);
+    const respond = host.request.bind(host);
+    host.request = async (command, id) => {
+      if (command.type !== "copy_worker_result_attachment") return respond(command, id);
+      operations.push([command.sourceId, command.op]);
+      const item = command.sourceId === first.source.id ? first : next;
+      if (!requests.has(item.source.id) || command.requestId !== requests.get(item.source.id)) return { success: false };
+      if (command.op === "reserve") {
+        if (item === next) secondReserved.resolve();
+        return { success: true, data: {} };
+      }
+      if (command.op === "discard") return { success: true, data: {} };
+      if (item === first && command.op === "read") {
+        expect(command.offset).toBe(WORKER_RESULT_CHUNK);
+        firstRead.resolve();
+        await unblock.promise;
+        if (outcome === "lost first receipt") throw new Error("Worker connection lost the first copy receipt");
+      }
+      const offset = command.op === "begin" ? 0 : Number(command.offset);
+      return { success: true, data: { name: item.name, total: item.encoded.length,
+        data: item.encoded.slice(offset, offset + WORKER_RESULT_CHUNK) } };
+    };
+    const ids = [f.outputId, `result-attachment:${second.id}`];
+    const deliveredBytes = new Map<string, Buffer>();
+    f.messenger.beforeSend = async output => {
+      if (!ids.includes(output.id)) return;
+      const payload = output.resultAttachment?.payload;
+      if (!isResultAttachmentSnapshot(payload)) throw new Error("Worker snapshot missing");
+      deliveredBytes.set(output.id, readFileSync(join(f.config.stateDir, "result-attachments", payload.snapshotId)));
+      if (output.id === ids[1]) delivered.resolve();
+    };
+
+    f.nominate("outbound-first");
+    await whileWorkerUploadHeld(firstRead.promise);
+    try {
+      await admit(f.runtime, second);
+      const steer = host.prompts.at(-1);
+      expect(steer?.command.streamingBehavior).toBe("steer");
+      requests.set(second.id, steer?.id);
+      f.nominate("outbound-second", secondPath, host.state.sessionId, second.id);
+      f.nominate("duplicate-second", secondPath, host.state.sessionId, second.id);
+      await whileWorkerUploadHeld(secondReserved.promise);
+      host.emit({ type: "agent_end" });
+      host.complete("Both results are ready.", 1);
+      host.complete("Both results are ready.", 2);
+      await f.runtime.kick();
+      expect(f.store.input(`handoff:${second.id}:${lane.id}`)?.state).toBe("submitted");
+      expect(operations).toEqual([[original.id, "reserve"], [original.id, "begin"], [original.id, "read"], [second.id, "reserve"]]);
+    } finally { unblock.resolve(); }
+    await whileWorkerUploadHeld(delivered.promise);
+    await f.runtime.kick();
+    const copied = outcome === "complete" ? ids : ids.slice(1);
+    expect(f.messenger.attempted.filter(output => ids.includes(output.id)).map(output => output.id)).toEqual(copied);
+    for (const [index, source, bytes] of [[0, original, firstData], [1, second, secondData]] as const) {
+      const id = ids[index] ?? "";
+      const output = f.store.output(id);
+      if (copied.includes(id)) {
+        expect(output).toMatchObject({ replyTo: { messageId: source.messageId }, resultAttachment: { requestId: requests.get(source.id) } });
+        expect(deliveredBytes.get(id)).toEqual(bytes);
+      } else {
+        expect(output).toBeNull();
+        expect(operations.filter(([sourceId, op]) => sourceId === source.id && op !== "discard"))
+          .toEqual([[source.id, "reserve"], [source.id, "begin"], [source.id, "read"]]);
+      }
+    }
+  });
+
+  test("worker-current placement requires the exact original owner directive and persists the worker identity", async () => {
+    const f = remoteFixture({ busy: true });
+    await f.runtime.start();
+    const repoId = "b".repeat(64);
+    const laneStart = { ...selection, title: "Worker workspace", cwd: f.directory, kickoff: "Use the worker checkout in place." };
+    const placement = { worker: "lab", currentWorkspace: { repoId, subdir: "" } };
+    const unrelated = headMessage("5100", route("30"), "Use an independent lane.");
+    await admit(f.runtime, unrelated);
+    await expect(f.runtime.startLane({ ...laneStart, placement, sourceId: unrelated.id })).rejects.toThrow("matching original owner directive");
+    f.main.complete("");
+
+    const source = { ...headMessage("5101", route("31"), `worker-current: lab ${repoId}\nKeep existing worker edits.`),
+      id: "discord:2:5101:original" };
+    await admit(f.runtime, source);
+    const sourceId = source.id;
+    await expect(f.runtime.startLane({ ...laneStart, sourceId, placement: { target: "local" } }))
+      .rejects.toThrow("matching original owner directive");
+    await expect(f.runtime.startLane({ ...laneStart, sourceId, placement: { ...placement, worker: "other-worker" } }))
+      .rejects.toThrow("matching original owner directive");
+    expect(f.store.lanes()).toEqual([]);
+
+    const lane = await f.runtime.startLane({ ...laneStart, sourceId });
+    expect(f.store.lane(lane.id)).toMatchObject({ cwd: f.directory, remote: { workerId: "lab", repoId, workerCheckout: "4:1/4:2/4:3" } });
+    f.confirmWorkspace();
+    await f.runtime.kick();
+    expect(f.openedGenerations).toEqual([1]);
+    expect(f.launched).toEqual([]);
+  });
+
+  test.each([
+    ["matching current checkout", "lab", "notes", "current", true],
+    ["other worker", "elsewhere", "notes", "current", false],
+    ["other subdirectory", "lab", "docs", "current", false],
+    ["exact revision mode", "lab", "", "exact", false],
+    ["local lane", "lab", "", "local", false],
+  ] as const)("lane_message preserves an owner's current-workspace selection: %s", async (_case, worker, subdir, mode, allowed) => {
+    const f = remoteFixture({ busy: true });
+    f.messenger.openAttachment = (batch, signal) => fixtureAttachmentSpool(f.directory, batch, signal, async () => new Response("note"));
+    await f.runtime.start();
+    const repo = "b".repeat(64);
+    const from = route("31");
+    const initial = { ...headMessage("5104", from, mode === "current" ? `worker-current: lab ${repo} notes\nStart here.` : "Start here."),
+      id: "discord:2:5104:original" };
+    await admit(f.runtime, initial);
+    const lane = await f.runtime.startLane({ ...selection, title: "Existing lane", cwd: f.directory, kickoff: "Start here.",
+      sourceId: initial.id, placement: mode === "current" ? { worker: "lab", currentWorkspace: { repoId: repo, subdir: "notes" } }
+        : { target: mode === "local" ? "local" : "remote" } });
+    f.main.complete("");
+    const original = { ...headMessage("5105", from, `worker-current: ${worker} ${repo}${subdir ? ` ${subdir}` : ""}\nReview my note.`),
+      id: "discord:2:5105:original", attachments: [{ id: "81", name: "note.txt", url: "fixture:file", size: 4 }] };
+    await admit(f.runtime, original);
+    const work = f.runtime.messageLane(lane.id, "Review the attachment.", original.id);
+    const handoff = `handoff:${original.id}:${lane.id}`;
+    if (allowed) {
+      await work;
+      expect(f.store.input(handoff)).toMatchObject({ target: lane.id, attachments: original.attachments });
+    } else {
+      await expect(work).rejects.toThrow("durable placement");
+      expect(f.store.input(handoff)).toBeNull();
+    }
+  });
+
+  test.each(["Telegram caption", "Telegram quote", "Telegram edit", "Telegram legacy", "Slack text", "Slack rich quote"] as const)(
+    "worker-current admission follows the physical owner-written prefix: %s", async variant => {
+      const f = remoteFixture({ busy: true });
+      const telegram = variant.startsWith("Telegram");
+      f.config.telegram = { tokenEnv: "TEST_TELEGRAM_TOKEN", ownerId: "1", allowedChatIds: ["-100"] };
+      f.config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CALLOWED"] };
+      const from = telegram
+        ? route("31", { platform: "telegram", guildId: "-100", channelId: "-100" })
+        : route("1750000000.000001", { platform: "slack", accountId: "TTEAM:UBOT", authorityId: "UOWNER", guildId: "TTEAM", channelId: "CALLOWED" });
+      const messageId = telegram ? "5101" : "1750000000.000002";
+      const repoId = "b".repeat(64);
+      const subdir = "notes/R&D";
+      const title = `worker-current: lab ${repoId} ${subdir}\nKeep existing worker edits.`;
+      const raw = telegram ? title : title.replaceAll("&", "&amp;");
+      const original = variant === "Telegram caption" || variant === "Slack text";
+      const revision = variant === "Telegram edit" ? "edit:1750000000:digest" : "original";
+      const source: Inbound = {
+        ...headMessage(messageId, from, raw),
+        id: `${from.platform}:${from.accountId}:${from.channelId}:${messageId}:${revision}`,
+        ...(variant === "Telegram legacy" ? {} : {
+          ownerWrittenPrefix: original || variant === "Telegram edit" ? `/head ${title}`.length : "/head ".length,
+        }),
+        ...(telegram ? { telegramOriginalText: `/head@room_bot ${raw}`, telegramProtectedCommand: false,
+          routingText: variant === "Telegram quote" ? "/head \nKeep existing worker edits." : `/head ${raw}` } : {}),
+        ...(variant === "Telegram caption" ? { attachments: [{ id: "81", name: "input.txt", url: "fixture:file", size: 4 }] } : {}),
+      };
+      f.messenger.openAttachment = (batch, signal) => fixtureAttachmentSpool(f.directory, batch, signal, async () => new Response("safe"));
+      await f.runtime.start();
+      await admit(f.runtime, source);
+
+      const selected = { ...selection, sourceId: source.id, title: "Worker workspace", cwd: f.directory,
+        kickoff: "Use the worker checkout in place.", placement: { worker: "lab", currentWorkspace: { repoId, subdir } } };
+      if (original) {
+        if (!telegram) await expect(f.runtime.startLane({ ...selected,
+          placement: { worker: "lab", currentWorkspace: { repoId, subdir: "notes/R&amp;D" } } })).rejects.toThrow("matching original owner directive");
+        const lane = await f.runtime.startLane(selected);
+        expect(lane.remote).toMatchObject({ workerId: "lab", repoId, subdir });
+        expect(f.store.input(`handoff:${source.id}:lane`)).toMatchObject({ target: lane.id, route: lane.route, attachments: source.attachments });
+      } else {
+        await expect(f.runtime.startLane(selected)).rejects.toThrow("matching original owner directive");
+        expect(f.store.lanes()).toEqual([]);
+      }
+    },
+  );
+
+  test.each([
+    ["a parent opens its proven native child", "parent", "new native", true, true],
+    ["the result directive is protected", "parent", "new native", false, false],
+    ["HEAD selects another channel", "parent", "other channel", true, false],
+    ["HEAD opens a lane in the original thread", "thread", "same route", true, true],
+    ["HEAD opens a fresh handoff in a sibling thread", "thread", "existing thread", true, false],
+    ["HEAD selects an existing thread from its parent", "parent", "existing thread", true, false],
+    ["an ambiguous creation is reconciled to an unproven thread", "parent", "reconciled thread", true, false],
+    ["the native creation receipt describes a different route", "parent", "different receipt", true, false],
+    ["the source is already in the opening logical topic", "logical DM", "same route", true, true],
+    ["a logical topic is replaced by a native child", "logical DM", "new native", true, false],
+    ["an unthreaded DM opens a logical topic without native proof", "DM", "same route", true, false],
+  ] as const)("the initial worker result follows the original route consent when %s", async (_variant, origin, target, authored, consent) => {
+    const f = remoteFixture({ stream: true });
+    f.config.telegram = { tokenEnv: "TEST_TELEGRAM_TOKEN", ownerId: "1", allowedChatIds: ["-100", "-101"] };
+    const dm = origin === "DM" || origin === "logical DM";
+    const parent = route(null, { platform: "telegram", guildId: dm ? null : "-100", channelId: dm ? "1" : "-100" });
+    f.messenger.canCreateThread = async () => target !== "same route";
+    const repoId = "b".repeat(64);
+    const header = `worker-current: lab ${repoId}\n`;
+    const path = "report.bin";
+    const task = `${header}attach: ${path}\nSend the completed report.`;
+    const from = origin === "thread" ? { ...parent, threadId: "30" } : parent;
+    const source: Inbound = { ...headMessage("5350", from, task), id: `telegram:2:${parent.channelId}:5350:original`,
+      telegramOriginalText: `/head@room_bot ${task}`, telegramProtectedCommand: false,
+      routingText: authored ? `/head ${task}` : `/head ${header}\nSend the completed report.`,
+      ownerWrittenPrefix: authored ? `/head ${task}`.length : `/head ${header}`.length };
+    await f.runtime.start();
+    if (origin === "logical DM") await admit(f.runtime, message("5349", parent, "/new"));
+    await admit(f.runtime, source);
+    const args = { sourceId: source.id, path };
+    expect(() => f.runtime.requestResultAttachment({ ...args, toolCallId: "head-must-not-copy",
+      sessionId: f.main.state.sessionId, sessionFile: hostPaths(f.config, "main").sessionFile }))
+      .toThrow("selected worker lane");
+    const start = { ...selection, sourceId: source.id, title: "Worker report",
+      cwd: f.directory, kickoff: "Generate the report on the worker.", placement: { worker: "lab", currentWorkspace: { repoId, subdir: "" } } };
+    if (target === "reconciled thread") {
+      f.messenger.threadFails = true;
+      await expect(f.runtime.startLane(start)).rejects.toThrow("ambiguous remote thread creation");
+    } else if (target === "different receipt") {
+      f.messenger.createThread = async requested => ({ ...requested, guildId: "-101", channelId: "-101", threadId: "32" });
+      await expect(f.runtime.startLane(start)).rejects.toThrow("did not return the exact authorized native conversation identity");
+    }
+    const destination = target === "other channel" ? { ...parent, guildId: "-101", channelId: "-101", threadId: "31" }
+      : target === "existing thread" || target === "reconciled thread" || target === "different receipt"
+        ? { ...parent, threadId: "31" } : undefined;
+    const lane = await f.runtime.startLane({ ...start, destination });
+    const admitted = f.store.input(source.id);
+    if (!admitted) throw new Error("Missing admission for the original request");
+    expect(f.messenger.threads).toEqual(target === "new native" ? [lane.route] : []);
+    expect(f.store.output(`${source.id}:kickoff`)).toMatchObject({ route: destination ?? lane.route, state: "sent" });
+    if (origin === "logical DM") expect(admitted.route.topicId).toMatch(/^topic-/);
+    await f.runtime.kick();
+    const host = f.workerHost();
+    await host.whenPrompts(1);
+    const bytes = Buffer.from("from the selected worker");
+    const encoded = bytes.toString("base64");
+    const copyRequests: unknown[] = [];
+    const request = host.request.bind(host);
+    host.request = async (command, id) => {
+      if (command.type !== "copy_worker_result_attachment") return request(command, id);
+      copyRequests.push({ op: command.op, sourceId: command.sourceId, requestId: command.requestId });
+      if (command.op === "reserve") return { success: true, data: {} };
+      if (command.op === "begin") return { success: true, data: { name: path, data: encoded, total: encoded.length } };
+      throw new Error(`Unexpected result copy operation: ${String(command.op)}`);
+    };
+    expect(host.prompts[0]?.command.workerResult).toEqual(consent ? args : undefined);
+    const toolCallId = "worker-opening-result";
+    host.emit({ type: "tool_execution_start", toolName: "result_attach", toolCallId, args });
+    host.emit({ type: "tool_execution_end", toolName: "result_attach", toolCallId, isError: false,
+      result: { details: { ...args, toolCallId, sessionId: host.state.sessionId, sessionFile: lane.sessionFile } } });
+    const id = `result-attachment:${source.id}`;
+    if (consent) {
+      await waitForOutput(f.messenger, id);
+      expect(f.store.output(id)).toMatchObject({ sourceId: target === "new native" ? `handoff:${source.id}:lane` : source.id,
+        route: target === "new native" ? lane.route : admitted.route, state: "sent",
+        resultAttachment: { sourceId: source.id, requestId: host.prompts[0]?.id, payload: { name: path,
+          sha256: createHash("sha256").update(bytes).digest("hex") } } });
+      expect(copyRequests).toEqual(["reserve", "begin"].map(op => ({ op, sourceId: source.id, requestId: host.prompts[0]?.id })));
+    } else {
+      await f.runtime.kick();
+      expect(copyRequests).toEqual([]);
+      expect(f.store.output(id)).toBeNull();
+    }
+  });
+
+  function emitWorkerResult(host: HostTransport, details: ResultAttachmentIntent, bytes: Buffer): void {
+    const { sourceId, path, toolCallId } = details;
+    const data = bytes.toString("base64");
+    const request = host.request.bind(host);
+    host.request = async (command, id) => {
+      if (command.type !== "copy_worker_result_attachment") return request(command, id);
+      if (command.op === "reserve") return { success: true, data: {} };
+      if (command.op === "begin") return { success: true, data: { name: path, data, total: data.length } };
+      throw new Error(`Unexpected result copy operation: ${String(command.op)}`);
+    };
+    host.emit({ type: "tool_execution_start", toolName: "result_attach", toolCallId, args: { sourceId, path } });
+    host.emit({ type: "tool_execution_end", toolName: "result_attach", toolCallId, isError: false, result: { details } });
+  }
+
+  test.each(["default-current sibling", "default-current new child", "exact remote existing thread"] as const)(
+    "a remote result uses only the owner route or its proven new child: %s", async placement => {
+      const manager = placement === "exact remote existing thread";
+      const sibling = placement === "default-current sibling";
+      const f = remoteFixture({ stream: true, currentDefault: !manager });
+      f.config.telegram = { tokenEnv: "TEST_TELEGRAM_TOKEN", ownerId: "1", allowedChatIds: ["-100"] };
+      const parent = manager ? route(null) : route(null, { platform: "telegram", guildId: "-100", channelId: "-100" });
+      const origin = sibling ? { ...parent, threadId: "30" } : parent;
+      const existingDestination = { ...parent, threadId: "31" };
+      if (sibling) {
+        const oldCwd = join(f.directory, "old-workspace");
+        mkdirSync(oldCwd);
+        savedLane(f.store, { ...f.config, headCwd: oldCwd }, "old-telegram-work", origin);
+      }
+      const path = "report.bin";
+      const text = `${manager ? "/head " : ""}cwd: ${f.directory}\nattach: ${path}\nSend the completed report.`;
+      const source = { ...message("5360", origin, text), ownerWrittenPrefix: text.length,
+        id: manager ? "discord:2:5360:original" : "telegram:2:-100:5360:original" };
+      await f.runtime.start();
+      await admit(f.runtime, source);
+      const lane = manager ? await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Exact worker", cwd: f.directory,
+        kickoff: "Generate the report on the worker.", destination: existingDestination, placement: { target: "remote" } })
+        : f.store.lanes().find(candidate => candidate.remote);
+      if (!lane) throw new Error("No remote lane was placed");
+      await f.runtime.kick();
+      expect(lane.remote?.workerCheckout).toBe(manager ? undefined : "4:1/4:2/4:3");
+      const destination = manager ? existingDestination : { ...parent, threadId: "900" };
+      expect(lane.route).toEqual(destination);
+      const handoffId = `handoff:${source.id}:lane`;
+      const createdChild = placement === "default-current new child";
+      const fileRoute = createdChild ? destination : origin;
+      const outputId = `result-attachment:${source.id}`;
+      const host = f.workerHost();
+      await host.whenPrompts(1);
+      const args = { sourceId: source.id, path };
+      expect(host.prompts[0]?.command.workerResult).toEqual(args);
+      const admitted = f.store.input(handoffId);
+      if (!admitted?.requestId || admitted.generation === null) throw new Error("No native admission to test");
+      const { requestId, generation } = admitted;
+      const bytes = Buffer.from("owner-authorized result");
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const toolCallId = "remote-route-result";
+      const details = { ...args, toolCallId, sessionId: host.state.sessionId, sessionFile: lane.sessionFile };
+      if (!createdChild) {
+        // Both the synthetic source and the native ownership are valid, but
+        // the handoff's text destination does not carry file consent.
+        expect(() => f.store.queueOutput({ id: outputId, sourceId: handoffId, route: destination, text: "",
+          resultAttachment: { sourceId: source.id, inputId: handoffId, requestId,
+            generation, sessionId: details.sessionId, sessionFile: lane.sessionFile, toolCallId,
+            payload: { name: path, sha256, size: bytes.length, snapshotId: "a".repeat(32), fileIdentity: "1:2" } } }))
+          .toThrow("does not match its original native request");
+      }
+      emitWorkerResult(host, details, bytes);
+      await waitForOutput(f.messenger, outputId);
+      expect(f.store.output(outputId)).toMatchObject({ route: fileRoute, sourceId: createdChild ? handoffId : source.id,
+        ...(manager ? { replyTo: { messageId: source.messageId, route: origin } } : {}),
+        resultAttachment: { sourceId: source.id, payload: { name: path, sha256 } } });
+
+      host.complete("The report is ready.");
+      await f.runtime.kick();
+      if (manager) {
+        expect(f.store.input(`report:${handoffId}`)).toMatchObject({ route: destination, target: "main" });
+      } else {
+        await waitForOutput(f.messenger, `${handoffId}:answer`);
+        expect(f.store.output(`${handoffId}:answer`)).toMatchObject({ route: destination, text: "The report is ready." });
+      }
+    },
+  );
+
+  test("an explicit current-workspace continuation can deliver its file to the exact bound topic", async () => {
+    const f = remoteFixture({ stream: true });
+    const repoId = "b".repeat(64);
+    const origin = route("31");
+    const initial = { ...headMessage("5361", origin, `worker-current: lab ${repoId} notes\nStart here.`),
+      id: "discord:2:5361:original" };
+    await f.runtime.start();
+    await admit(f.runtime, initial);
+    const lane = await f.runtime.startLane({ ...selection, sourceId: initial.id, title: "Worker notes",
+      cwd: f.directory, kickoff: "Start in the notes directory." });
+    await f.runtime.kick();
+    const host = f.workerHost();
+    await host.whenPrompts(1);
+    host.complete("Workspace is ready.");
+    f.main.complete("");
+    await f.runtime.kick();
+
+    const path = "notes.bin";
+    const source = { ...headMessage("5362", origin, `worker-current: lab ${repoId} notes\nattach: ${path}\nSend the notes.`),
+      id: "discord:2:5362:original" };
+    await admit(f.runtime, source);
+    await f.runtime.messageLane(lane.id, "Send the notes.", source.id);
+    await host.whenPrompts(2);
+    const args = { sourceId: source.id, path };
+    expect(host.prompts[1]?.command.workerResult).toEqual(args);
+    emitWorkerResult(host, { ...args, toolCallId: "remote-continuation-result", sessionId: host.state.sessionId,
+      sessionFile: lane.sessionFile }, Buffer.from("worker notes"));
+    const outputId = `result-attachment:${source.id}`;
+    await waitForOutput(f.messenger, outputId);
+    expect(f.store.output(outputId)).toMatchObject({ route: origin, sourceId: source.id,
+      replyTo: { messageId: source.messageId, route: origin },
+      resultAttachment: { inputId: `handoff:${source.id}:${lane.id}`, requestId: host.prompts[1]?.id } });
+  });
+
+  test("a default-current binding cannot be reinterpreted as an ordinary exact remote placement", async () => {
+    const f = remoteFixture({ busy: true, currentDefault: true });
+    await f.runtime.start();
+    const source = headMessage("5102", route("31"), "Use the usual workspace.");
+    await admit(f.runtime, source);
+    const start = { ...selection, sourceId: source.id, title: "Default worker workspace", cwd: f.directory, kickoff: "Start in the usual workspace." };
+    const lane = await f.runtime.startLane(start);
+    expect(lane.remote?.workerCheckout).toBe("4:1/4:2/4:3");
+    await expect(f.runtime.startLane({ ...start, placement: { target: "remote" } })).rejects.toThrow("durable placement");
+    expect(f.store.lane(lane.id)?.remote).toEqual(lane.remote);
+  });
 
   test("worker lane fallback evidence comes from its owned native connection, not the controller filesystem", async () => {
     const f = remoteFixture();
@@ -1442,6 +2636,64 @@ describe("explicit outbound result attachments", () => {
     expect(store.output(`result-attachment:${original.id}`)).toBeNull();
   });
 
+  test("a legacy Telegram receipt retains its local result attachment authority", async () => {
+    const { runtime, config, directory, store, main } = fixture();
+    config.telegram = { tokenEnv: "TEST_TELEGRAM_TOKEN", ownerId: "1", allowedChatIds: ["-100"] };
+    config.headCwd = `${directory}-workspace`;
+    mkdirSync(config.headCwd);
+    try {
+      const destination = route("30", { platform: "telegram", guildId: "-100", channelId: "-100" });
+      const path = "report.bin";
+      const text = `/head attach: ${path}\nSend the completed report.`;
+      const source: Inbound = { ...message("5292", destination, text), id: "telegram:2:-100:5292:original", routingText: text };
+      const bytes = Buffer.from("legacy local result");
+      writeFileSync(join(config.headCwd, path), bytes);
+      await runtime.start();
+      await admit(runtime, source);
+      runtime.requestResultAttachment({ sourceId: source.id, path, toolCallId: "legacy-local-result",
+        sessionId: main.state.sessionId, sessionFile: hostPaths(config, "main").sessionFile });
+      await runtime.kick();
+      expect(store.output(`result-attachment:${source.id}`)).toMatchObject({ route: destination, state: "sent",
+        resultAttachment: { sourceId: source.id, payload: { name: path, sha256: createHash("sha256").update(bytes).digest("hex") } } });
+    } finally {
+      rmSync(config.headCwd, { recursive: true, force: true });
+    }
+  });
+
+  test.each(["HEAD", "bound lane", "quote", "legacy"] as const)(
+    "bare Slack attach renders only the verified filename with mrkdwn decoded once (%s)", async target => {
+      const { runtime, config, store, main, hosts } = fixture();
+      config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+        allowedChannelIds: ["CCHANNEL"] };
+      const destination = route(target === "bound lane" ? "1750000000.000001" : null,
+        { platform: "slack", accountId: "TTEAM:UBOT", authorityId: "UOWNER", guildId: "TTEAM", channelId: "CCHANNEL" });
+      const lane = target === "bound lane" ? savedLane(store, config, "slack-bound-result", destination, process.pid) : null;
+      const host = lane ? new HostTransport(lane.sessionFile, `session-${lane.id}`) : main;
+      if (lane) hosts.set(lane.socketPath, host);
+      const ts = "1750000000.000002";
+      const rawPath = "reports &amp;amp; QA/R&amp;D.txt";
+      const path = "reports &amp; QA/R&D.txt";
+      const task = "Keep the literal task bytes &amp;amp; &lt;literal&gt; unchanged.";
+      const verified = target === "HEAD" || target === "bound lane";
+      const text = `attach: ${rawPath}\n${task}`;
+      const source: Inbound = { id: `slack:${destination.accountId}:${destination.channelId}:${ts}:original`,
+        route: destination, messageId: ts, text, receivedAt: 100, attachments: [],
+        ...(verified ? { ownerWrittenPrefix: `attach: ${path}\n`.length }
+          : target === "quote" ? { ownerWrittenPrefix: 0 } : {}) };
+      await runtime.start();
+      await admit(runtime, source);
+
+      const prompt = host.prompts[0]?.command.message;
+      expect(prompt).toContain(`\n\nOriginal source ID: ${source.id}\n\n`);
+      expect(prompt).toEndWith(`\n\nattach: ${verified ? path : rawPath}\n${task}`);
+      if (lane) expect(main.prompts).toEqual([]);
+      if (!verified) expect(() => runtime.requestResultAttachment({ sourceId: source.id, path,
+        toolCallId: "no-written-proof", sessionId: main.state.sessionId,
+        sessionFile: hostPaths(config, "main").sessionFile })).toThrow("exact result file");
+      expect(store.input(source.id)?.text).toBe(text);
+    },
+  );
+
   test("a Slack text command authorizes the same decoded path shown to HEAD and its first lane", async () => {
     const { runtime, config, directory, store, main, hosts } = fixture();
     config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: [] };
@@ -1449,7 +2701,8 @@ describe("explicit outbound result attachments", () => {
     const messageId = "1750000000.000001";
     const rawPath = "reports &amp;amp; QA/R&amp;D.txt";
     const path = "reports &amp; QA/R&D.txt";
-    const source = { ...headMessage(messageId, dm, `attach: ${rawPath}`), id: `slack:${dm.accountId}:${dm.channelId}:${messageId}:original` };
+    const source = { ...headMessage(messageId, dm, `attach: ${rawPath}`), id: `slack:${dm.accountId}:${dm.channelId}:${messageId}:original`,
+      ownerWrittenPrefix: `/head attach: ${path}`.length };
     config.headCwd = `${directory}-workspace`;
     mkdirSync(config.headCwd);
     try {
@@ -17119,6 +18372,48 @@ function historicalAnswer(question: OutputRecord | null, lane: Lane): { number: 
 }
 
 describe("deferred historical topic routing", () => {
+  test.each(["Discord cwd header", "Discord bare path", "Slack !choose path"] as const)(
+    "a %s history choice cannot run on a replacement for its current-default alias", async form => {
+      const { runtime, config, store, directory, errors, launched, main } = historyFixture();
+      const checkout = join(directory, "current-pin");
+      const elsewhere = join(directory, "history-choice");
+      mkdirSync(elsewhere);
+      await enrollCurrentPlacement(config, checkout);
+      const docs = join(checkout, "docs");
+      const alias = join(directory, "workspace-alias");
+      symlinkSync(docs, alias);
+      renameSync(docs, `${docs}-original`);
+      symlinkSync(elsewhere, docs);
+
+      const slack = form.startsWith("Slack");
+      const destination = slack
+        ? route("1750000000.000001", { platform: "slack", guildId: "TTEAM", channelId: "CCHANNEL", accountId: "TTEAM:UBOT", authorityId: "UOWNER" })
+        : route(null, { channelId: "5" });
+      if (slack) {
+        config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
+      }
+      const chosen = historicalLane(store, { ...config, headCwd: elsewhere }, { id: "choice",
+        route: slack ? { ...destination, threadId: "1750000000.000010" } : route("51"), detail: "callback-state" });
+      historicalLane(store, config, { id: "other-choice",
+        route: slack ? { ...destination, threadId: "1750000000.000011" } : route("52"), detail: "device-cookie" });
+      const ownerInput = (id: string, text: string) => ({ ...message(slack ? `slack:TTEAM:UBOT:CCHANNEL:${id}:original` : id, destination, text),
+        messageId: id, receivedAt: historicalNow });
+      const source = ownerInput(slack ? "1750000000.000002" : "731", historicalRequest);
+      await runtime.start();
+      await admit(runtime, source);
+      const { reply } = historicalAnswer(store.output(`${source.id}:workspace`), chosen);
+      const text = slack ? `!choose ${source.messageId} ${alias}` : form === "Discord cwd header" ? `cwd: "${alias}"` : alias;
+      const answer = ownerInput(slack ? "1750000000.000004" : "732", text);
+      await admit(runtime, slack ? answer : { ...answer, reply });
+
+      expect(store.input(answer.id)?.state).toBe("done");
+      expect(launched.map(host => host.cwd)).toEqual([]);
+      expect(store.output(`${source.id}:held`)).toMatchObject({ route: destination, state: "sent" });
+      expect(errors.map(String)).toContainEqual(expect.stringContaining("original local checkout"));
+      expect(main.prompts).toEqual([]);
+    },
+  );
+
   test("Gateway receipt does not wait for the history search, and later inputs keep conversation order", async () => {
     const search = Promise.withResolvers<void>();
     const { runtime, store, destination, current, worker, searches } = historyFixture("available", search.promise);

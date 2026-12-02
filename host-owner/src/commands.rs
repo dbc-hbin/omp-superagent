@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize as _, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, watch};
@@ -8,7 +9,7 @@ use crate::{
     owner::{Barrier, GoalResume, Operation, Owner, ReplyVoice, data},
     projection::MessageUpdates,
     transport::{Channel, Error, LONG_TIMEOUT, Result, new_id},
-    worker_rpc,
+    worker_attachments, worker_rpc,
 };
 
 struct Command {
@@ -16,6 +17,46 @@ struct Command {
     id: String,
     name: String,
     reply_voice: Option<Value>,
+}
+
+enum WorkerDispatchRefusal {
+    Forbidden,
+    Attachments,
+    Checkout,
+    Fenced,
+    ReplyVoice,
+}
+
+impl WorkerDispatchRefusal {
+    fn response(self, pre_dispatch: bool) -> Value {
+        let (code, error) = match self {
+            Self::Forbidden => (
+                "worker_rpc_forbidden",
+                "Command or arguments are not allowed on a remote worker Host",
+            ),
+            Self::Attachments => (
+                "worker_attachments_rejected",
+                "Worker attachments were not safely prepared",
+            ),
+            Self::Checkout => (
+                "worker_checkout_unverified",
+                "Worker-current checkout or Git revision no longer matches the admitted pin",
+            ),
+            Self::Fenced => (
+                "worker_admission_fenced",
+                "Worker command cancelled before native admission",
+            ),
+            Self::ReplyVoice => (
+                "worker_reply_voice_unavailable",
+                "Native reply voice is unavailable before worker submission",
+            ),
+        };
+        let mut response = json!({"success": false, "code": code, "error": error});
+        if pre_dispatch {
+            response["workerDispatch"] = json!("not_dispatched");
+        }
+        response
+    }
 }
 
 impl Command {
@@ -62,6 +103,10 @@ impl Command {
         self.name == "goal" && self.frame["op"] == "resume"
     }
 
+    fn worker_work(&self, worker: bool) -> bool {
+        worker && (self.name == "prompt" || self.goal_resume())
+    }
+
     fn respond(&self, peer: &Channel, response: Value) -> Result<()> {
         if peer.is_closed() {
             return Ok(());
@@ -75,18 +120,12 @@ impl Command {
         peer.send(Value::Object(response))
     }
 
-    fn worker_refusal(&self, peer: &Channel) -> Result<()> {
-        self.respond(
-            peer,
-            json!({
-                "success": false, "code": "worker_rpc_forbidden",
-                "error": "Command or arguments are not allowed on a remote worker Host",
-            }),
-        )
+    fn worker_refusal(&self, peer: &Channel, worker: bool) -> Result<()> {
+        self.respond(peer, WorkerDispatchRefusal::Forbidden.response(self.worker_work(worker)))
     }
 }
 
-pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel) -> Result<()> {
+pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel, peer_id: &str) -> Result<()> {
     let name = frame["type"]
         .as_str()
         .ok_or(Error::Unavailable("Invalid Host command"))?
@@ -99,10 +138,15 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel) -> Result<
         reply_voice: None,
     };
     let worker = owner.is_worker();
+    let worker_work = command.worker_work(worker);
     if (worker && !worker_rpc::allows(&command.name, &command.frame))
         || (command.name == "get_worker_memory" && (!worker || !owner.worker_memory_supported()))
+        || (command.name == "copy_worker_result_attachment"
+            && (!worker || peer.max_response_bytes()? < crate::wire::MAX_REASSEMBLED_BYTES))
+        || (!worker && (command.name == worker_attachments::COMMAND || command.frame.get("workerAttachments").is_some()
+            || command.frame.get("workerResult").is_some()))
     {
-        return command.worker_refusal(peer);
+        return command.worker_refusal(peer, worker);
     }
     if owner.pr_review_only() && !allows_pr_review(&command) {
         return command.respond(
@@ -119,7 +163,11 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel) -> Result<
         if !worker_rpc::reply_voice(&command.name, fields) || !owner.supports_reply_voice() {
             return command.respond(
                 peer,
-                json!({"success": false, "error": "Reply voice requires a supported initial prompt"}),
+                if worker_work {
+                    WorkerDispatchRefusal::ReplyVoice.response(true)
+                } else {
+                    json!({"success": false, "error": "Reply voice requires a supported initial prompt"})
+                },
             );
         }
         command.reply_voice = fields.remove("replyVoice");
@@ -140,13 +188,26 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel) -> Result<
         );
     }
     let mut state = owner.state()?;
+    if command.frame.get("workerResult").is_some() && !state.worker_result_version {
+        return command.worker_refusal(peer, worker);
+    }
+    if command.name == worker_attachments::COMMAND {
+        let generation = state.generation;
+        let accepted = (command.frame["op"] == "discard" || (!state.fenced() && !state.worker_attachment_staging))
+            && worker_attachments::Upload::receive(&mut state.worker_attachments, &command.frame, peer_id, generation);
+        return command.respond(peer, if accepted { json!({"success": true}) } else { WorkerDispatchRefusal::Attachments.response(false) });
+    }
     if command.reply_voice.as_ref().is_some_and(|voice| {
         state.reply_voice_control.is_none()
             || state.reply_voice_control == Some(1) && voice.get("concept").is_some()
     }) {
         return command.respond(
             peer,
-            json!({"success": false, "error": "Native reply voice is unavailable"}),
+            if worker_work {
+                WorkerDispatchRefusal::ReplyVoice.response(true)
+            } else {
+                json!({"success": false, "error": "Native reply voice is unavailable"})
+            },
         );
     }
     match command.name.as_str() {
@@ -157,7 +218,7 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel) -> Result<
                 .position(|frame| frame["id"].as_str() == Some(&command.id))
             {
                 if worker && !worker_rpc::allows_answer(&command.frame, &state.ui[index]) {
-                    return command.worker_refusal(peer);
+                    return command.worker_refusal(peer, worker);
                 }
                 state.invalidate_memory_read();
                 owner.native.send(command.frame)?;
@@ -219,6 +280,9 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel) -> Result<
         && !matches!(command.name.as_str(), "get_state" | "shutdown_host")
         && !command.stop()
     {
+        if worker_work {
+            return command.respond(peer, WorkerDispatchRefusal::Fenced.response(true));
+        }
         return command.respond(
             peer,
             json!({"success": false, "error": "Host admission is fenced"}),
@@ -226,6 +290,57 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel) -> Result<
     }
     // An explicit stock set_event_filter falls through to normal native
     // dispatch, keeping the installed CLI's global behavior.
+    if command.name == "copy_worker_result_attachment" {
+        let request_id = command.frame["requestId"].as_str().ok_or(Error::Unavailable("Worker request is unavailable"))?;
+        let source = command.frame["sourceId"].as_str().ok_or(Error::Unavailable("Worker result source is unavailable"))?;
+        let Some(request_token) = state.worker_result_prompt(request_id, peer_id, source).map(str::to_owned) else {
+            return command.respond(peer, busy("Worker result attachment is unavailable"));
+        };
+        let copying = matches!(command.frame["op"].as_str(), Some("begin" | "read"));
+        if copying && state.worker_result_copy {
+            return command.respond(peer, busy("Worker result attachment is unavailable"));
+        }
+        let capacity = peer.admit_command()?;
+        let request_id = request_id.to_owned();
+        let source = source.to_owned();
+        let peer_id = peer_id.to_owned();
+        let run_ordinal = state.run_ordinal;
+        if copying { state.worker_result_copy = true; }
+        drop(state);
+        let owner = Arc::clone(owner);
+        let peer = peer.clone();
+        tokio::spawn(async move {
+            let _capacity = capacity;
+            // The target carries the private token from this connection's
+            // exact consumed stock input, not a peer-supplied owner identity.
+            if let Some(fields) = command.frame.as_object_mut() {
+                fields.remove("requestId");
+                fields.insert("runOrdinal".to_owned(), json!(run_ordinal));
+                fields.insert("requestToken".to_owned(), json!(request_token));
+            }
+            let result = if peer.is_closed() {
+                Err(Error::Disconnected)
+            } else {
+                owner.copy_worker_result_attachment(std::mem::take(&mut command.frame)).await
+            };
+            let Ok(mut state) = owner.state() else {
+                peer.close();
+                return;
+            };
+            if copying { state.worker_result_copy = false; }
+            let copy = result.ok().filter(|_| {
+                !state.fenced() && state.run_ordinal == run_ordinal
+                    && state.worker_result_prompt(&request_id, &peer_id, &source) == Some(request_token.as_str())
+            });
+            if command.respond(&peer, match copy {
+                Some(data) => json!({"success": true, "data": data}),
+                None => json!({"success": false, "error": "Worker result attachment is unavailable"}),
+            }).is_err() {
+                peer.close();
+            }
+        });
+        return Ok(());
+    }
     if command.name == "get_worker_memory" {
         if state.memory_read.is_some() || state.active_commands != 0 || !state.requests.is_empty() {
             return command.respond(peer, busy("Host is busy (session_busy)"));
@@ -253,6 +368,7 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel) -> Result<
         state.generation = state.generation.checked_add(1).ok_or(Error::Unavailable(
             "Host admission generation is unavailable",
         ))?;
+        state.worker_attachments = None;
         if command.interrupt() {
             owner.clear_reply_voice(&mut state, None)?;
         }
@@ -261,7 +377,7 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel) -> Result<
         command.name.as_str(),
         "shutdown_host" | "set_model_preset" | "set_pr_review_model" | "set_lane_model" | "set_head_fast_mode"
     ) {
-        if state.maintenance_active || state.active_commands != 0 || !state.requests.is_empty() {
+        if state.maintenance_active || state.worker_result_copy || state.active_commands != 0 || !state.requests.is_empty() {
             return command.respond(peer, busy("Host is busy (session_busy)"));
         }
         state.maintenance_active = true;
@@ -352,11 +468,13 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel) -> Result<
         predecessor,
         previous_interrupt,
         dispatch_done,
+        worker_result_peer: command.frame.get("workerResult").is_some().then(|| peer_id.to_owned()),
     };
     let peer = peer.clone();
+    let attachment_peer = (command.frame["workerAttachments"] == true).then(|| peer_id.to_owned());
     tokio::spawn(async move {
         wait(previous_dispatch).await;
-        let result = execute(&admitted, &mut command, &peer, order).await;
+        let result = execute(&admitted, &mut command, &peer, order, attachment_peer.as_deref()).await;
         let response = match result {
             Ok(value) => value,
             Err(error) if error.ambiguous() && !read_only => {
@@ -425,6 +543,7 @@ struct Dispatch {
     predecessor: Option<Barrier>,
     previous_interrupt: Option<Barrier>,
     dispatch_done: Option<watch::Sender<()>>,
+    worker_result_peer: Option<String>,
 }
 
 impl Drop for Admitted {
@@ -573,8 +692,10 @@ async fn execute(
     command: &mut Command,
     peer: &Channel,
     order: Dispatch,
+    attachment_peer: Option<&str>,
 ) -> Result<Value> {
     let owner = &admitted.owner;
+    let worker_work = command.worker_work(owner.is_worker());
     if command.interrupt() {
         wait(order.previous_interrupt).await;
     } else if !command.background() && !command.priority_query() {
@@ -583,6 +704,9 @@ async fn execute(
     if (command.input() || admitted.resume_token.is_some()) && !command.interrupt() {
         let state = owner.state()?;
         if state.generation != order.generation || state.fenced() {
+            if worker_work {
+                return Ok(WorkerDispatchRefusal::Fenced.response(true));
+            }
             let error = if admitted.resume_token.is_some() {
                 "Goal resume cancelled before admission"
             } else {
@@ -613,6 +737,29 @@ async fn execute(
             .await
             .map_err(|_| Error::Unavailable("Durable native observations are unavailable"))?,
         _ => {}
+    }
+    let mut attachment_files = None;
+    if let Some(peer_id) = attachment_peer {
+        let Some(dir) = owner.worker_attachment_directory() else { return Ok(WorkerDispatchRefusal::Attachments.response(true)) };
+        let upload = {
+            let mut state = owner.state()?;
+            if peer.is_closed() || state.generation != order.generation || state.fenced() {
+                return Ok(WorkerDispatchRefusal::Fenced.response(true));
+            }
+            let Some(upload) = worker_attachments::Upload::claim(&mut state.worker_attachments, peer_id, &command.id, order.generation)
+            else { return Ok(WorkerDispatchRefusal::Attachments.response(true)) };
+            state.worker_attachment_staging = true;
+            upload
+        };
+        let dir = dir.to_owned();
+        let files = tokio::task::spawn_blocking(move || upload.materialize(&dir)).await;
+        owner.state()?.worker_attachment_staging = false;
+        let Ok(Ok(mut files)) = files else { return Ok(WorkerDispatchRefusal::Attachments.response(true)) };
+        if let Some(fields) = command.frame.as_object_mut() {
+            fields.remove("workerAttachments");
+        }
+        files.apply(&mut command.frame);
+        attachment_files = Some(files);
     }
     let id = new_id();
     let restore_queue = command.name == "abort_and_restore_queue";
@@ -663,6 +810,20 @@ async fn execute(
     } else {
         None
     };
+    let result_owner = if let Some(peer_id) = order.worker_result_peer {
+        let source = command.frame["workerResult"]["sourceId"].as_str()
+            .ok_or(Error::Unavailable("Worker result source is unavailable"))?.to_owned();
+        let carrier = URL_SAFE_NO_PAD.encode(json!({"token": &id, "sourceId": &source,
+            "path": command.frame["workerResult"]["path"]}).to_string());
+        let message = command.frame["message"].as_str()
+            .ok_or(Error::Unavailable("Worker result input is unavailable"))?;
+        command.frame["message"] = json!(format!("{message}{}{RESULT_MARKER}{carrier}\n```",
+            worker_rpc::RESULT_CONTEXT, RESULT_MARKER = worker_rpc::RESULT_MARKER));
+        if let Some(fields) = command.frame.as_object_mut() { fields.remove("workerResult"); }
+        Some((peer_id, source, carrier))
+    } else {
+        None
+    };
     // Stage at most one voice per native run. The stock-only marker correlates
     // the exact input even when other RPC commands are already awaiting replies.
     let stage = {
@@ -698,23 +859,40 @@ async fn execute(
             _ => {
                 let mut state = owner.state()?;
                 owner.clear_reply_voice(&mut state, Some(&id))?;
+                if worker_work {
+                    return Ok(WorkerDispatchRefusal::ReplyVoice.response(true));
+                }
                 return Err(Error::Unavailable("Native reply voice staging failed before submission"));
             }
         }
     }
+    let checkout_pending = (command.name == "prompt" || admitted.resume_token.is_some())
+        && owner.worker_checkout_pending()?;
+    let checkout_unverified = checkout_pending && owner.attest_worker_checkout().await.is_err();
     let wait = (command.name != "compact").then_some(LONG_TIMEOUT);
-    let request = {
+    let (request, earlier_run) = {
         let mut state = owner.state()?;
         // A priority interrupt can cross the private staging ACK. Check the
         // same admission epoch again and hold it through enqueueing on stock stdin.
-        if command.input()
+        if (command.input() || worker_work)
             && !command.interrupt()
-            && (state.generation != order.generation || state.fenced() || (staged && peer.is_closed()))
+            && (state.generation != order.generation || state.fenced()
+                || ((staged || attachment_files.is_some() || result_owner.is_some()) && peer.is_closed()))
         {
             owner.clear_reply_voice(&mut state, Some(&id))?;
+            if worker_work {
+                return Ok(WorkerDispatchRefusal::Fenced.response(true));
+            }
             return Err(Error::Unavailable("Input cancelled before native admission"));
         }
+        if checkout_unverified {
+            owner.clear_reply_voice(&mut state, Some(&id))?;
+            return Ok(WorkerDispatchRefusal::Checkout.response(true));
+        }
         if !admitted.read_only {
+            if let Some((peer_id, source, carrier)) = result_owner {
+                state.begin_worker_result_prompt(&id, &command.id, peer_id, source, carrier);
+            }
             state.requests.insert(id.clone(), command.id.clone());
         }
         if staged && let Some(message) = command.frame["message"].as_str() {
@@ -724,13 +902,28 @@ async fn execute(
         }
         let result = owner.native.begin_request(std::mem::take(&mut command.frame), &id);
         if result.is_err() {
+            state.retire_worker_result_prompt(&id, false);
             owner.clear_reply_voice(&mut state, Some(&id))?;
         }
-        result?
+        let request = result?;
+        if let Some(files) = &mut attachment_files {
+            // Native steering/queue entries and the persisted transcript can
+            // refer to these files after the controller disconnects.
+            files.preserve();
+        }
+        (request, state.run_ordinal)
     };
-    // Reads and subsequent commands retain their original stock write order.
-    drop(order.dispatch_done);
+    // Hold the first worker work slot until stock acknowledges it. Another
+    // prompt may otherwise check the launch base while that first run edits it.
+    let mut dispatch_done = order.dispatch_done;
+    if !checkout_pending {
+        drop(dispatch_done.take());
+    }
     let response = request.response(wait).await;
+    if checkout_pending {
+        owner.settle_worker_checkout_admission(&response, order.generation, earlier_run)?;
+    }
+    drop(dispatch_done);
     if staged {
         let mut state = owner.state()?;
         if !response.as_ref().is_ok_and(|response| {
@@ -744,6 +937,10 @@ async fn execute(
         }
     }
     let mut response = response?;
+    // Only this owner issues non-dispatch receipts; a stock reply is past enqueue.
+    if worker_work && let Some(fields) = response.as_object_mut() {
+        fields.remove("workerDispatch");
+    }
     if restore_queue && response["success"] == true {
         let fitted = if let Some(restored) = &restored {
             fit(owner, peer, &command.id, restored, &response["data"]).await
@@ -758,7 +955,9 @@ async fn execute(
         if response["success"] != true {
             // Only this continuation receives the first response. A later
             // same-ID error still owes a prompt_result under the caller's ID.
-            owner.state()?.requests.remove(&id);
+            let mut state = owner.state()?;
+            state.requests.remove(&id);
+            state.retire_worker_result_prompt(&id, false);
         } else if response["data"]["agentInvoked"] == false {
             // Native already accepted the command. A lost durable observation
             // is not a rejection and must not invite a replay.

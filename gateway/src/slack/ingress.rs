@@ -315,6 +315,12 @@ impl Inner {
         let admit_fresh = !(text.is_empty() && attachments.is_empty() && has_file)
             && (addressing_allowed || choice && route.thread_id.is_some() && verified_body);
         let routing_text = routing.map(|routing| routing.text.into_owned());
+        let owner_written_prefix = crate::commands::needs_written_prefix(&text).then(|| {
+            if !original || has_content(&source["attachments"]) {
+                return 0;
+            }
+            addressing::written_prefix(source, &text).unwrap_or(0)
+        });
         let input = json!(Inbound {
             id: format!(
                 "slack:{}:{}:{}:{revision}",
@@ -328,6 +334,7 @@ impl Inner {
             text: control_text(text),
             routing_text,
             slack_verified_routing_body: verified_body.then_some(true),
+            owner_written_prefix,
             received_at: json!(age),
             attachments,
             unresolved_reply: unresolved_reply.then_some(true),

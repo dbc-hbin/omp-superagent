@@ -6,14 +6,14 @@ import { dependencies } from "../../package.json";
 import { NATIVE_PROFILE_ENV, bindNativeProfile, type NativeProfileBinding } from "../../src/omp/native-sessions";
 
 /** Materialize a directly executable CLI with the same metadata and native argv boundary. */
-export async function writeStockHostExecutable(file: string, source: string): Promise<void> {
+export async function writeStockHostExecutable(file: string, source: string, extraHelp = ""): Promise<void> {
   // Metadata probes must not load the fake RPC peer, its SDK, or the Gateway.
   const peer = `${file}.peer.ts`;
   await writeFile(peer, source);
   await writeFile(file, `#!${await realpath(process.execPath)} --no-env-file
 if (process.argv[2] === "--version") console.log(${JSON.stringify(`omp/${dependencies["@oh-my-pi/pi-coding-agent"]}`)});
 else if (process.argv[2] === "ps" && process.argv[3] === "--help") console.log("--signal SIGNAL");
-else if (process.argv[2] === "--help") console.log("--mode rpc rpc-ui --resume FILE --extension PATH --model MODEL");
+else if (process.argv[2] === "--help") console.log(${JSON.stringify(`--mode rpc rpc-ui --resume FILE --extension PATH --model MODEL ${extraHelp}`.trimEnd())});
 else await import(${JSON.stringify(peer)});
 `, { mode: 0o700 });
 }

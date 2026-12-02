@@ -10,23 +10,26 @@ import { Value } from "@sinclair/typebox/value";
 import { privateDirectory } from "../config/config";
 import { stagePrivateFile } from "../config/credentials";
 import { parseWorkerDestination } from "./worker-destination";
-import { workerRepositoryHead } from "./worker-repository";
+import { workerRepositoryHead, workerRepositoryLocation } from "./worker-repository";
 import { trustedWorkerPath } from "./worker-trust";
-import { WorkerDescriptionSchema, type WorkerDescription, type WorkerLaneRef, type WorkerRegistration } from "./worker-wire";
+import { WorkerDescriptionSchema, workerDescribeCurrent, type WorkerDefaultRepository, type WorkerDescription,
+  type WorkerLaneRef, type WorkerRegistration } from "./worker-wire";
 
 export class WorkerRegistrationError extends Error {
   override readonly name = "WorkerRegistrationError";
 }
 
+const repoBinding = { root: Type.String(), repoId: Type.String({ pattern: "^[0-9a-f]{64}$" }) };
 const inventory = Type.Array(Type.Object({
   destination: Type.String(),
   identityFile: Type.String(),
   description: WorkerDescriptionSchema,
   default: Type.Optional(Type.Boolean()),
-  defaultRepository: Type.Optional(Type.Object({
-    root: Type.String(),
-    repoId: Type.String({ pattern: "^[0-9a-f]{64}$" }),
-  }, { additionalProperties: false })),
+  defaultRepository: Type.Optional(Type.Union([
+    Type.Object(repoBinding, { additionalProperties: false }),
+    Type.Object({ ...repoBinding, mode: Type.Literal("current"),
+      localCheckout: Type.String({ pattern: "^[0-9a-f]{64}$" }), localPath: Type.Optional(Type.String()) }, { additionalProperties: false }),
+  ])),
 }));
 const fileLimit = 1024 * 1024;
 const controls = /[\u0000-\u001f\u007f]/;
@@ -131,13 +134,38 @@ function validateDescription(value: unknown): WorkerDescription {
     throw new WorkerRegistrationError("Invalid worker description");
   return {
     workerId: value.workerId, platform: value.platform, stateDir: value.stateDir,
-    repos: value.repos.map(({ id, cwd }) => ({ id, cwd })).sort((left, right) => left.id.localeCompare(right.id)),
+    repos: value.repos.map(({ id, cwd, currentWorkspace, trustedCheckout }) => ({
+      id, cwd, ...(currentWorkspace && { currentWorkspace }), ...(trustedCheckout && { trustedCheckout }),
+    })).sort((left, right) => left.id.localeCompare(right.id)),
     capacity: value.capacity, active: value.active,
   };
 }
 
 function canonicalPath(path: string): boolean {
   return isAbsolute(path) && normalize(path) === path && !controls.test(path);
+}
+
+export function defaultCheckoutContains(root: string, path: string): boolean {
+  return path === root || path.startsWith(root === "/" ? "/" : `${root}/`);
+}
+
+/** Preserve traversal through an explicitly selected pathname, including symlink ancestors. */
+export function workerPathSpelling(path: string): string {
+  const absolute = isAbsolute(path) ? path : `${process.cwd()}/${path}`;
+  return `/${absolute.split("/").filter(part => part && part !== ".").join("/")}`;
+}
+
+export async function verifyCurrentDefaultCheckout(checkout: Extract<WorkerDefaultRepository, { mode: "current" }>): Promise<boolean> {
+  const source = await workerRepositoryLocation(checkout.localPath ?? checkout.root);
+  return source !== null && source.root === checkout.root && source.repoId === checkout.repoId
+    && source.subdir === "" && source.localCheckout === checkout.localCheckout;
+}
+
+function conflictingDefault(left: WorkerDefaultRepository, right: WorkerDefaultRepository): boolean {
+  if (!left.mode && !right.mode) return true;
+  const paths = (checkout: WorkerDefaultRepository) => checkout.mode && checkout.localPath
+    ? [checkout.root, checkout.localPath] : [checkout.root];
+  return paths(left).some(a => paths(right).some(b => defaultCheckoutContains(a, b) || defaultCheckoutContains(b, a)));
 }
 
 /** Last verified inventory, not endpoint readiness. Pending keys are not listed. */
@@ -151,18 +179,22 @@ export function listWorkers(stateDir: string): WorkerRegistration[] {
   if (!Value.Check(inventory, parsed)) throw new WorkerRegistrationError("Invalid verified worker inventory");
   const ids = new Set<string>();
   const destinations = new Set<string>();
-  let defaultSeen = false;
+  const defaults: WorkerDefaultRepository[] = [];
   return parsed.map(({ destination, identityFile, description, default: preferred, defaultRepository }) => {
     const verified = validateDescription(description);
     if (!parseWorkerDestination(destination) || identityFile !== endpointFor(stateDir, destination).identityFile ||
         ids.has(verified.workerId) || destinations.has(destination) ||
-        (defaultRepository && (!preferred || defaultSeen || !canonicalPath(defaultRepository.root)
-          || !verified.repos.some(repo => repo.id === defaultRepository.repoId))))
+        (defaultRepository && (!preferred || !canonicalPath(defaultRepository.root)
+          || ("localPath" in defaultRepository && defaultRepository.localPath !== undefined
+            && (!isAbsolute(defaultRepository.localPath) || controls.test(defaultRepository.localPath)
+              || workerPathSpelling(defaultRepository.localPath) !== defaultRepository.localPath))
+          || defaults.some(other => conflictingDefault(other, defaultRepository))
+          || !verified.repos.some(repo => repo.id === defaultRepository.repoId && (!("mode" in defaultRepository) || repo.currentWorkspace)))))
       throw new WorkerRegistrationError("Conflicting verified worker inventory");
     ids.add(verified.workerId);
     destinations.add(destination);
     // Legacy boolean-only entries never authorized disclosure from any local checkout.
-    defaultSeen ||= defaultRepository !== undefined;
+    if (defaultRepository) defaults.push(defaultRepository);
     return { destination, identityFile, description: verified, ...(defaultRepository && { default: true, defaultRepository }) };
   });
 }
@@ -174,11 +206,12 @@ type VerifyWorker = (
 type EnrollmentResult =
   | { readonly status: "pending"; readonly destination: string; readonly publicKey: string; readonly initCommand: string;
       readonly verificationError?: string }
-  | { readonly status: "verified"; readonly destination: string; readonly description: WorkerDescription; readonly default: boolean };
+  | { readonly status: "verified"; readonly destination: string; readonly description: WorkerDescription; readonly default: boolean;
+      readonly defaultCurrent?: true };
 
-function pendingEnrollment(destination: string, publicKey: string, verificationError?: string): EnrollmentResult {
+function pendingEnrollment(destination: string, publicKey: string, current: boolean, verificationError?: string): EnrollmentResult {
   return { status: "pending", destination, publicKey,
-    initCommand: `omp-sa worker init --head-key ${shellWord(publicKey)} --repo /absolute/path/to/repo`, verificationError };
+    initCommand: `omp-sa worker init --head-key ${shellWord(publicKey)} ${current ? "--current-repo" : "--repo"} /absolute/path/to/repo`, verificationError };
 }
 
 function sameEnrollment(before: WorkerDescription, after: WorkerDescription): boolean {
@@ -195,15 +228,27 @@ export function matchWorkerDescription(verified: WorkerDescription, reply: unkno
 
 /** Begin without network I/O; a separate invocation verifies the restricted SSH endpoint. */
 export async function addWorker(
-  options: { readonly stateDir: string; readonly destination: string; readonly defaultRepositoryRoot?: string },
+  options: { readonly stateDir: string; readonly destination: string; readonly defaultRepositoryRoot?: string;
+    readonly defaultCurrentRepositoryRoot?: string },
   describe: VerifyWorker,
+  describeCurrent = workerDescribeCurrent,
 ): Promise<EnrollmentResult> {
-  const { stateDir, destination, defaultRepositoryRoot } = options;
+  const { stateDir, destination, defaultRepositoryRoot, defaultCurrentRepositoryRoot } = options;
   if (!parseWorkerDestination(destination))
-    throw new WorkerRegistrationError("Worker destination must be an explicit user@host with an optional numeric port (user@host:port)");
+    throw new WorkerRegistrationError("Use user@host[:port] or tailscale://user@host[:port]; enclose an IPv6 address in brackets");
+  if (defaultRepositoryRoot !== undefined && defaultCurrentRepositoryRoot !== undefined)
+    throw new WorkerRegistrationError("Choose either an exact or a current default repository");
   const source = defaultRepositoryRoot === undefined ? null : await workerRepositoryHead(defaultRepositoryRoot);
   if (defaultRepositoryRoot !== undefined && (!source || source.subdir !== ""))
     throw new WorkerRegistrationError("A default worker requires the root of a clean head-side Git checkout with a verifiable network origin");
+  const localPath = defaultCurrentRepositoryRoot === undefined ? undefined : workerPathSpelling(defaultCurrentRepositoryRoot);
+  const current = localPath === undefined ? null : await workerRepositoryLocation(localPath);
+  if (localPath !== undefined && (controls.test(localPath) || !current || current.subdir !== "" || !canonicalPath(current.root)))
+    throw new WorkerRegistrationError("A current default worker requires a head-side Git checkout root with a verifiable network origin");
+  const proposed: WorkerDefaultRepository | null = current && localPath !== undefined
+    ? { mode: "current", root: current.root, repoId: current.repoId, localCheckout: current.localCheckout,
+      ...(localPath !== current.root && { localPath }) }
+    : source ? { root: source.root, repoId: source.repoId } : null;
   trustedWorkerPath(stateDir, [], "profile");
   privateDirectory(stateDir);
   const directory = join(stateDir, "workers");
@@ -211,11 +256,12 @@ export async function addWorker(
   return await withWorkerWriteLock(join(directory, "write.lock"), async () => {
     const registrations = listWorkers(stateDir);
     const previous = registrations.find(worker => worker.destination === destination);
-    if (source && registrations.some(worker => worker.defaultRepository && worker !== previous))
-      throw new WorkerRegistrationError("A different verified worker is already the default");
+    if (proposed && registrations.some(worker => worker.defaultRepository && worker !== previous
+      && conflictingDefault(worker.defaultRepository, proposed)))
+      throw new WorkerRegistrationError("A different verified worker is already the default for this checkout or placement mode");
     const endpoint = endpointFor(stateDir, destination);
     if (!previous && !lstatSync(endpoint.identityFile, { throwIfNoEntry: false }))
-      return pendingEnrollment(destination, await createIdentity(endpoint.identityFile, directory));
+      return pendingEnrollment(destination, await createIdentity(endpoint.identityFile, directory), current !== null);
     checkWorkerIdentity(endpoint.identityFile);
 
     let observed: WorkerDescription;
@@ -223,7 +269,7 @@ export async function addWorker(
     catch (cause) {
       const message = "Worker could not be verified using its dedicated key and a known SSH host key";
       if (previous) throw new WorkerRegistrationError(message, { cause });
-      return pendingEnrollment(destination, await identityPublicKey(endpoint.identityFile), message);
+      return pendingEnrollment(destination, await identityPublicKey(endpoint.identityFile), current !== null, message);
     }
     const description = validateDescription(observed);
     if (previous) {
@@ -232,22 +278,30 @@ export async function addWorker(
     } else if (registrations.some(worker => worker.description.workerId === description.workerId)) {
       throw new WorkerRegistrationError("Worker identity is already verified at a different SSH destination");
     }
-    let defaultRepository = previous?.defaultRepository;
-    if (source) {
-      const { root, ...workspace } = source;
-      if (!description.repos.some(repo => repo.id === workspace.repoId))
-        throw new WorkerRegistrationError("Worker is not approved for the default repository identity");
+    if (proposed) {
+      if (!description.repos.some(repo => repo.id === proposed.repoId && (!proposed.mode || repo.currentWorkspace)))
+        throw new WorkerRegistrationError(proposed.mode
+          ? "Worker is not approved for a current default on this repository"
+          : "Worker is not approved for the default repository identity");
       // Do not send the head-side path (or a revision for an unapproved repo).
       let scoped: WorkerDescription;
       checkWorkerIdentity(endpoint.identityFile);
-      try { scoped = validateDescription(await describe(endpoint, workspace)); }
+      try {
+        scoped = validateDescription(source
+          ? await describe(endpoint, { repoId: proposed.repoId, subdir: "", revision: source.revision })
+          : await describeCurrent(endpoint, { repoId: proposed.repoId, subdir: "" }));
+      }
       catch (cause) {
-        throw new WorkerRegistrationError("Worker could not verify the default repository at the requested Git revision", { cause });
+        throw new WorkerRegistrationError(proposed.mode
+          ? "Worker could not verify the current default checkout"
+          : "Worker could not verify the default repository at the requested Git revision", { cause });
       }
       if (!sameEnrollment(description, scoped))
         throw new WorkerRegistrationError("Worker description no longer matches the verified enrollment");
-      defaultRepository = { root, repoId: workspace.repoId };
+      if (proposed.mode === "current" && !await verifyCurrentDefaultCheckout(proposed))
+        throw new WorkerRegistrationError("The selected local checkout changed during current default enrollment");
     }
+    const defaultRepository = proposed ?? previous?.defaultRepository;
     const registration = { ...endpoint, description, ...(defaultRepository && { default: true, defaultRepository }) };
     if (!Bun.deepEquals(registration, previous)) {
       const updated = previous ? registrations.map(worker => worker === previous ? registration : worker)
@@ -260,7 +314,8 @@ export async function addWorker(
         catch (error) { if (!isMissing(error)) throw error; }
       }
     }
-    return { status: "verified", destination, description, default: defaultRepository !== undefined };
+    return { status: "verified", destination, description, default: defaultRepository !== undefined,
+      ...(defaultRepository?.mode === "current" && { defaultCurrent: true }) };
   });
 }
 

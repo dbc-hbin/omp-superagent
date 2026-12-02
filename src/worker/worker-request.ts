@@ -1,7 +1,7 @@
 import { Type, type Static } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { LanePresetSnapshot } from "../contracts";
-import type { WorkerPolicy } from "./worker-wire";
+import { workerCheckoutSchema, workerLaneIdSchema, workerRevisionSchema, type WorkerPolicy } from "./worker-wire";
 
 export class WorkerRefusal extends Error {}
 
@@ -12,15 +12,18 @@ const absolute = Type.String({ maxLength: 4096, pattern: `^/[^\\u0000-\\u001f\\u
 const id = Type.String({ minLength: 1, maxLength: 128, pattern: `^[a-zA-Z0-9][a-zA-Z0-9_-]*${end}` });
 const repoId = Type.String({ pattern: `^[0-9a-f]{64}${end}` });
 const generation = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
+const subdir = Type.String({ maxLength: 2048, pattern: `^[^\\\\\\u0000-\\u001f\\u007f]*${end}` });
 const workspaceFields = {
   repoId,
-  revision: Type.String({ pattern: `^(?:[0-9a-f]{40}|[0-9a-f]{64})${end}` }),
-  subdir: Type.String({ maxLength: 2048, pattern: `^[^\\\\\\u0000-\\u001f\\u007f]*${end}` }),
+  revision: workerRevisionSchema,
+  subdir,
+  workerCheckout: Type.Optional(workerCheckoutSchema),
 };
 const workspace = Type.Object(workspaceFields, strict);
+const currentWorkspace = Type.Object({ repoId, subdir, current: Type.Literal(true) }, strict);
 const laneRefSchema = Type.Object({
   ...workspaceFields, generation,
-  laneId: Type.String({ pattern: `^lane-[A-Za-z0-9_-]{1,48}${end}` }),
+  laneId: workerLaneIdSchema,
 }, strict);
 const role = Type.String({ pattern: `^[a-zA-Z][a-zA-Z0-9_-]{0,127}${end}` });
 type NativeLevel = NonNullable<LanePresetSnapshot["defaultThinkingLevel"]>;
@@ -41,14 +44,18 @@ const launch = Type.Object({
 const envelope = { version: Type.Literal(1) };
 const bound = { ...envelope, workerId: id, ref: laneRefSchema };
 const request = Type.Union([
-  Type.Object({ ...envelope, op: Type.Literal("describe"), workspace: Type.Optional(workspace) }, strict),
+  Type.Object({ ...envelope, op: Type.Literal("describe"), workspace: Type.Optional(Type.Union([workspace, currentWorkspace])) }, strict),
   Type.Object({ ...bound, op: Type.Literal("probe"), reconcile: Type.Optional(Type.Literal(true)) }, strict),
   Type.Object({ ...bound, op: Type.Literal("open"), launch }, strict),
   Type.Object({ ...bound, op: Type.Literal("attach") }, strict),
 ]);
 const policySchema = Type.Object({
   workerId: id, stateDir: absolute,
-  repos: Type.Array(Type.Object({ id: repoId, cwd: absolute }, strict), { minItems: 1, maxItems: 128 }),
+  repos: Type.Array(Type.Object({
+    id: repoId, cwd: absolute,
+    currentWorkspace: Type.Optional(Type.Literal(true)),
+    trustedCheckout: Type.Optional(Type.Literal(true)),
+  }, strict), { minItems: 1, maxItems: 128 }),
   capacity: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
   command: Type.Array(text, { minItems: 1, maxItems: 64 }),
 }, strict);

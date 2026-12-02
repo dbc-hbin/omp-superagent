@@ -14,7 +14,7 @@ import {
   workerHash, workerPublicKey, WorkerRegistrationError,
 } from "./worker-registration";
 import { gitWorkerRepository, workerRepositoryIdentity } from "./worker-repository";
-import { trustedWorkerPath, workerInstallRoot } from "./worker-trust";
+import { trustedWorkerPath, workerCommandPath, workerInstallRoot } from "./worker-trust";
 import type { WorkerPolicy, WorkerRepo } from "./worker-wire";
 
 const policyRoot = ".omp-sa-worker";
@@ -26,9 +26,12 @@ const policySchema = Type.Object({
   fingerprint: Type.String({ pattern: hashPattern }),
   workerId: Type.String({ pattern: "^worker-[0-9a-f-]{36}$" }),
   stateDir: Type.String(),
-  repos: Type.Array(Type.Object({ id: Type.String({ pattern: hashPattern }), cwd: Type.String() }, { additionalProperties: false }),
-    { minItems: 1, maxItems: maxRepositories }),
-  capacity: Type.Literal(1),
+  repos: Type.Array(Type.Object({
+    id: Type.String({ pattern: hashPattern }), cwd: Type.String(),
+    currentWorkspace: Type.Optional(Type.Literal(true)),
+    trustedCheckout: Type.Optional(Type.Literal(true)),
+  }, { additionalProperties: false }), { minItems: 1, maxItems: maxRepositories }),
+  capacity: Type.Integer({ minimum: 1, maximum: maxRepositories }),
   command: Type.Tuple([Type.String()]),
 }, { additionalProperties: false });
 
@@ -40,6 +43,7 @@ function policyAt(path: string) {
       basename(stored.stateDir) !== stored.fingerprint.slice(0, 16) ||
       controls.test(stored.stateDir) || controls.test(stored.workerId) ||
       !isAbsolute(stored.command[0]) || controls.test(stored.command[0]) ||
+      stored.capacity > stored.repos.length ||
       stored.repos.some(repo => !isAbsolute(repo.cwd) || controls.test(repo.cwd) || controls.test(repo.id)) ||
       new Set(stored.repos.map(repo => repo.id)).size !== stored.repos.length)
     throw new WorkerRegistrationError("Invalid target worker policy");
@@ -89,20 +93,27 @@ function appendAuthorization(path: string, expected: string, baseline: Buffer | 
   } finally { closeSync(fd); }
 }
 
-async function targetRepositories(paths: readonly string[], directory: string): Promise<WorkerRepo[]> {
+type EnrollmentCheckout = { readonly path: string; readonly mode: "exact" | "current" | "trusted" };
+
+async function targetRepositories(checkouts: readonly EnrollmentCheckout[], directory: string): Promise<WorkerRepo[]> {
   const repos: WorkerRepo[] = [];
   const inside = (root: string, path: string) => root === path || path.startsWith(root === "/" ? "/" : `${root}/`);
-  for (const path of paths) {
+  for (const { path, mode } of checkouts) {
     const cwd = realpathSync(path);
     if (controls.test(cwd) || !lstatSync(cwd).isDirectory() ||
         await gitWorkerRepository(cwd, ["rev-parse", "--show-toplevel"]) !== `${cwd}\n`)
-      throw new WorkerRegistrationError("Each --repo must be the root of an existing non-bare Git checkout");
+      throw new WorkerRegistrationError("Each enrolled path must be the root of an existing non-bare Git checkout");
     if (inside(cwd, directory) || inside(directory, cwd))
       throw new WorkerRegistrationError("Worker state and enrolled Git checkouts must not overlap");
     const id = await workerRepositoryIdentity(cwd);
     if (!id || repos.some(repo => repo.id === id))
       throw new WorkerRegistrationError("Each enrolled Git checkout needs a distinct verifiable network origin");
-    repos.push({ id, cwd });
+    if (mode === "trusted") trustedWorkerPath(cwd, [], "directory");
+    repos.push({
+      id, cwd,
+      ...(mode !== "exact" && { currentWorkspace: true as const }),
+      ...(mode === "trusted" && { trustedCheckout: true as const }),
+    });
   }
   return repos.sort((left, right) => left.id.localeCompare(right.id));
 }
@@ -110,6 +121,10 @@ async function targetRepositories(paths: readonly string[], directory: string): 
 /** Explicit target-side authorization; the CLI separately checks native prerequisites. */
 export async function enrollWorker(options: {
   readonly home: string; readonly headKey: string; readonly repositories: readonly string[]; readonly executable: string;
+  readonly capacity?: number;
+  readonly currentRepositories?: readonly string[];
+  readonly trustedRepositories?: readonly string[];
+  readonly checkExecutable?: (executable: string, environment: Record<string, string>) => Promise<unknown>;
 }): Promise<WorkerPolicy> {
   const key = workerPublicKey(options.headKey);
   const fingerprint = workerHash(key);
@@ -121,26 +136,43 @@ export async function enrollWorker(options: {
   const ssh = join(home, ".ssh");
   if (controls.test(stateDir) || Buffer.byteLength(join(stateDir, "run", `lane-${"0".repeat(24)}.sock`)) > 100)
     throw new WorkerRegistrationError("Target account home cannot be used for worker Unix sockets");
-  if (!options.repositories.length || options.repositories.length > maxRepositories)
+  const checkouts: EnrollmentCheckout[] = [
+    ...options.repositories.map(path => ({ path, mode: "exact" as const })),
+    ...(options.currentRepositories ?? []).map(path => ({ path, mode: "current" as const })),
+    ...(options.trustedRepositories ?? []).map(path => ({ path, mode: "trusted" as const })),
+  ];
+  if (!checkouts.length || checkouts.length > maxRepositories)
     throw new WorkerRegistrationError(`Target enrollment requires 1–${maxRepositories} Git checkouts`);
-  const repos = await targetRepositories(options.repositories, stateDir);
+  const capacity = options.capacity ?? 1;
+  if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > checkouts.length)
+    throw new WorkerRegistrationError("Worker capacity must be between one and the number of independent enrolled checkouts");
+  const repos = await targetRepositories(checkouts, stateDir);
+  if (capacity > 1) {
+    // Independent slots must not authorize two writers in overlapping directory trees.
+    for (const repo of repos) trustedWorkerPath(repo.cwd, repos.filter(other => other !== repo), "directory");
+  }
   const executable = trustedWorkerPath(realpathSync(options.executable), repos, "file");
   const command = [executable];
   const line = enrollmentAuthorization(path, key, repos);
   // Run every trust check before making policy, lock, or SSH directories.
   trustedWorkerPath(stateDir, repos, "profile");
   trustedWorkerPath(ssh, repos, "profile");
+  if (options.checkExecutable) {
+    const { assertWorkerWorkspaceStartup } = await import("./worker-project-startup");
+    assertWorkerWorkspaceStartup("/", home);
+    await options.checkExecutable(executable, { HOME: home, PATH: workerCommandPath(process.env, repos) });
+  }
   workerDirectory(root, 0o700, true);
   return await withWorkerWriteLock(join(root, "init.lock"), () => {
     workerDirectory(stateDir, 0o700, true);
     workerDirectory(ssh, 0o755, true);
     const previous = policyAt(path);
-    if (previous && (previous.fingerprint !== fingerprint ||
+    if (previous && (previous.fingerprint !== fingerprint || previous.capacity !== capacity ||
         !Bun.deepEquals(previous.repos, repos) || !Bun.deepEquals(previous.command, command)))
       throw new WorkerRegistrationError("Enrollment already has a different policy; no policy or authorization was overwritten");
     const auth = join(ssh, "authorized_keys");
     const snapshot = authorizationSnapshot(auth, key, line, previous !== undefined);
-    const policy: WorkerPolicy = { workerId: previous?.workerId ?? `worker-${randomUUID()}`, stateDir, repos, capacity: 1, command };
+    const policy: WorkerPolicy = { workerId: previous?.workerId ?? `worker-${randomUUID()}`, stateDir, repos, capacity, command };
     if (!previous) {
       const temporary = stagePrivateFile(path, `${JSON.stringify({ fingerprint, ...policy }, null, 2)}\n`);
       try { linkSync(temporary, path); }

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import type { WorkerLaneRef } from "./worker-wire";
+import type { WorkerWorkspace } from "./worker-wire";
 
 const gitOid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const controls = /[\u0000-\u001f\u007f]/;
@@ -120,8 +120,48 @@ function withinTree(path: string): boolean {
     part && part !== ".." && part !== "." && part.toLowerCase() !== ".git"));
 }
 
+/** Match a real local directory to an enrolled repository without reading its changes. */
+export async function workerRepositoryLocation(cwd: string): Promise<(Pick<WorkerWorkspace, "repoId" | "subdir"> & {
+  readonly root: string; readonly localCheckout: string;
+}) | null> {
+  try {
+    const canonical = await realpath(cwd);
+    const root = await checkoutRoot(canonical);
+    if (!root) return null;
+    const subdir = relative(root, canonical);
+    if (subdir.length > 2048 || !withinTree(subdir) || controls.test(subdir) || subdir.includes("\\")) return null;
+    const stamp = async () => {
+      const dirs = await Promise.all([lstat(root, { bigint: true }), lstat(join(root, ".git"), { bigint: true })]);
+      if (dirs.some(stat => !stat.isDirectory())) return null;
+      return createHash("sha256").update(dirs.map(stat => `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`).join("/")).digest("hex");
+    };
+    const localCheckout = await stamp();
+    const repoId = await repositoryIdentity(root);
+    return localCheckout && repoId && await stamp() === localCheckout ? { root, localCheckout, repoId, subdir } : null;
+  } catch (error) {
+    if (unavailablePath(error)) return null;
+    throw error;
+  }
+}
+
+/** Resolve the selected worker's base commit without comparing or reading worktree bytes. */
+export async function workerCurrentRevision(root: string, gitDir: string, cwd: string, repoId: string): Promise<string | null> {
+  try {
+    if (await checkoutRoot(cwd) !== root || join(root, ".git") !== gitDir) return null;
+    const head = [`--git-dir=${gitDir}`, `--work-tree=${root}`, "rev-parse", "--verify", "HEAD^{commit}"];
+    const [origin, output] = await Promise.all([repositoryIdentity(root), gitWorkerRepository(root, head)]);
+    const revision = output?.slice(0, -1);
+    if (origin !== repoId || !revision || !gitOid.test(revision) || output !== `${revision}\n`) return null;
+    const [stableOrigin, stableHead] = await Promise.all([repositoryIdentity(root), gitWorkerRepository(root, head)]);
+    return stableOrigin === origin && stableHead === output ? revision : null;
+  } catch (error) {
+    if (unavailablePath(error)) return null;
+    throw error;
+  }
+}
+
 /** Re-attest only the workspace's identity, without scanning the index or tracked bytes. */
-export async function workerMemoryRepositoryMatches(cwd: string, expected: Pick<WorkerLaneRef, "repoId" | "revision" | "subdir"> & {
+export async function workerMemoryRepositoryMatches(cwd: string, expected: Pick<WorkerWorkspace, "repoId" | "revision" | "subdir"> & {
   readonly repoRoot: string; readonly gitDir: string;
 }): Promise<boolean> {
   try {
@@ -272,15 +312,24 @@ async function* gitRecords(root: string, args: readonly string[]): AsyncGenerato
   }
 }
 
-/** Keep the existing non-submodule boundary without comparing worktree or index contents to HEAD. */
-export async function workerIndexHasOrdinaryFiles(root: string, gitDir: string): Promise<boolean> {
+/** Validate an index without invoking worktree filters; Gitlinks require a separate verifier. */
+export async function workerIndexHasOrdinaryFiles(
+  root: string, gitDir: string, onGitlink?: (path: string) => Promise<boolean>,
+): Promise<boolean> {
   const records = gitRecords(root, [`--git-dir=${gitDir}`, `--work-tree=${root}`, "ls-files", "--stage", "-z"]);
   try {
     for (;;) {
       const record = await records.next();
       if (record.done) return record.value;
       const tab = record.value.indexOf(9);
-      if (tab < 0 || !/^(100644|100755|120000) [0-9a-f]+ [0-3]$/.test(record.value.toString("latin1", 0, tab))) return false;
+      if (tab < 0) return false;
+      const header = record.value.toString("latin1", 0, tab);
+      if (/^(100644|100755|120000) [0-9a-f]+ [0-3]$/.test(header)) continue;
+      if (!onGitlink || !/^160000 (?:[0-9a-f]{40}|[0-9a-f]{64}) 0$/.test(header)) return false;
+      const name = record.value.subarray(tab + 1);
+      const path = name.toString("utf8");
+      if (!path || !withinTree(path) || controls.test(path) || path.includes("\\") || !Buffer.from(path).equals(name)
+        || !await onGitlink(path)) return false;
     }
   } finally { await records.return(false); }
 }
@@ -302,7 +351,7 @@ async function matchesCommit(root: string, gitArgs: readonly string[], revision:
 }
 
 /** Inspect metadata through Git, and read tracked bytes without Git's content converters. */
-export async function workerRepositoryHead(cwd: string): Promise<(Pick<WorkerLaneRef, "repoId" | "revision" | "subdir">
+export async function workerRepositoryHead(cwd: string): Promise<(Pick<WorkerWorkspace, "repoId" | "revision" | "subdir">
   & { readonly root: string }) | null> {
   try {
     const canonical = await realpath(cwd);

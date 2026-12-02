@@ -89,7 +89,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
 
   const route = { platform: "discord" as const, accountId: "2", authorityId: "1", guildId: "3", channelId: "4", threadId: "51" };
   const messenger = new DecisionParityMessenger();
-  messenger.thread = { route, title: "SSH worker project memory", archived: false, requiresTag: false, availableTags: [], appliedTags: [] };
+  messenger.setThread({ route, title: "SSH worker project memory", archived: false, requiresTag: false, availableTags: [], appliedTags: [] });
   const errors: unknown[] = [];
   const wait = async (check: () => boolean, label: string) => {
     const deadline = performance.now() + 30_000;

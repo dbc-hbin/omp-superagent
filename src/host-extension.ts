@@ -4,6 +4,7 @@ import * as net from "node:net";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { Value } from "@sinclair/typebox/value";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { UnitScope } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { cfgDefaultThinkingLevel, cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -36,6 +37,8 @@ import { isWorkerMemoryCursor, isWorkerMemoryStamp } from "./worker/worker-memor
 import { canBeginWorkerFact, isWorkerFactRoot, type WorkerFactCarrier } from "./worker/worker-memory-proofs";
 import { bindWorkerMemorySource } from "./worker/worker-memory-source";
 import { WORKER_MEMORY_ENV, WORKER_MEMORY_PROFILE_ENV } from "./worker/worker-memory-storage";
+import { WorkerResultAttachments } from "./worker/worker-result-attachments";
+import { attestWorkerCheckout, workerCheckoutPinSchema, type WorkerCheckoutPin, type WorkerCheckoutProof } from "./worker/worker-checkout";
 
 const serviceGeneration = ({ owner, id, generation, startedAt, restartCount }: ServiceUnit) =>
   ({ owner, id, generation, startedAt, restartCount });
@@ -93,6 +96,10 @@ export default function hostExtension(pi: ExtensionAPI): void {
   let instanceKey: string | undefined;
   const selectedSuperkit = process.env[MANAGED_ULW_ENV];
   const workerAttempt = process.env.OMP_SUPERAGENT_WORKER_ATTEMPT;
+  const workerWorkspace = process.env.OMP_SUPERAGENT_WORKER_RESULT_WORKSPACE;
+  let workerCheckout: { readonly pin: WorkerCheckoutPin; readonly proof: WorkerCheckoutProof } | undefined;
+  let workerResults = workerAttempt && process.env.OMP_SUPERAGENT_ROLE === "lane" &&
+    workerWorkspace && /^\d+:\d+$/.test(workerWorkspace) ? new WorkerResultAttachments(workerWorkspace) : undefined;
   const memoryLaunch = workerAttempt && process.env.OMP_SUPERAGENT_ROLE === "lane" ? process.env[WORKER_MEMORY_ENV] : undefined;
   const workerMemoryProfileBinding: NativeProfileBinding | null = memoryLaunch
     ? JSON.parse(process.env[WORKER_MEMORY_PROFILE_ENV] ?? "null") : null;
@@ -199,7 +206,15 @@ export default function hostExtension(pi: ExtensionAPI): void {
   const ownerIdentity = ({ id, file, ref, session }: ReturnType<typeof exact>) => ({
     hostPid: process.pid, sessionId: id, sessionFile: file, generation: ref.generation, instanceKey: session.instanceKey,
     ...(workerAttempt ? { workerAttempt, workerCwd: context?.cwd } : {}),
+    ...(workerCheckout && { workerCheckoutProof: workerCheckout.proof }),
   });
+  const confirmWorkerCheckout = async (identity: ReturnType<typeof exact>, pin: WorkerCheckoutPin) => {
+    const cwd = identity.session.sessionManager.getCwd();
+    const proof = await attestWorkerCheckout(cwd, pin);
+    if (exact().ref !== identity.ref || identity.session.sessionManager.getCwd() !== cwd || context?.cwd !== cwd)
+      throw new Error("Native worker session changed during checkout attestation");
+    return proof;
+  };
   const currentNativeProfile = (file: string | undefined) => {
     if (!profileBinding || !nativeProfilePaths || !file) return;
     const { profile, discoveryEntry } = profileBinding;
@@ -694,9 +709,23 @@ export default function hostExtension(pi: ExtensionAPI): void {
         && goalEnabled.get(readOnly(identity.session.settings)) === true)
         await pi.setActiveTools([...new Set([...pi.getActiveTools(), "goal"])]);
       if (nativeProfile && !currentNativeProfile(identity.file)) throw new Error("Native Host profile changed before activation");
+      if (command.workerCheckoutPin !== undefined) {
+        const pin = command.workerCheckoutPin;
+        if (!workerAttempt || !Value.Check(workerCheckoutPinSchema, pin))
+          throw new Error("Native worker-current activation requires a checkout pin");
+        const proof = await confirmWorkerCheckout(identity, pin);
+        workerCheckout = { pin, proof };
+        workerResults = new WorkerResultAttachments(proof.checkoutIdentity.slice(proof.checkoutIdentity.lastIndexOf("/") + 1));
+      }
       pi.events.emit("superagent:host-ready", { sessionId: identity.id, sessionFile: identity.file, pid: process.pid,
         ...(nativeProfile ? { nativeProfile } : {}), ...(command.waking === true ? { waking: true } : {}) } satisfies HostReadyEvent);
-      return {};
+      return workerCheckout ? { ...ownerIdentity(identity), workerResultControlVersion: 1 } : {};
+    }
+    if (command.type === "attest_worker_checkout") {
+      if (!workerCheckout) throw new Error("Native worker-current checkout pin is unavailable");
+      const identity = exact();
+      const proof = await confirmWorkerCheckout(identity, workerCheckout.pin);
+      return { ...ownerIdentity(identity), workerCheckoutProof: proof };
     }
     if (command.type === "observe") {
       if (command.customType !== "rpc_prompt_result") throw new Error("Unsupported native observation");
@@ -708,6 +737,19 @@ export default function hostExtension(pi: ExtensionAPI): void {
       const identity = exact();
       if (observationHeld) throw new Error("Durable native observations are unavailable");
       return { ...ownerIdentity(identity), leafId: identity.session.sessionManager.getLeafId() };
+    }
+    if (command.type === "copy_worker_result_attachment") {
+      const identity = exact();
+      const { id, file, session } = identity;
+      if (!workerResults || !context || !file || command.runOrdinal !== runOrdinal || mutationHeld || observationHeld ||
+          session.isDisposed || session.isSessionTransitioning !== false)
+        throw new Error("Worker result attachment is unavailable");
+      const scope = { cwd: context.cwd, sessionId: id, sessionFile: file, agentDir: session.settings.getAgentDir(), configPath };
+      const copy = command.op === "reserve" ? await workerResults.reserve(command, scope) : workerResults.copy(command, scope);
+      assertSameRoot(identity);
+      if (command.runOrdinal !== runOrdinal || mutationHeld || observationHeld)
+        throw new Error("Worker result attachment is unavailable");
+      return { ...ownerIdentity(identity), copy };
     }
     if (command.type === "get_worker_memory") {
       const { after, unchanged } = command;
@@ -785,6 +827,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
         } : {}),
         journalCursorControlVersion: 1,
         ...(workerMemoryControlVersion && { workerMemoryControlVersion }),
+        ...(workerResults && { workerResultControlVersion: 1 }),
         ...(replyVoice?.available() ? { replyVoiceControlVersion: 2 } : {}),
         ...(running ? { headJobs: { running: running.map(job => job.id), awaitingOnly } } : {}),
         fastMode: headFastMode(ownership.identity.session),
@@ -944,8 +987,18 @@ export default function hostExtension(pi: ExtensionAPI): void {
     }
     throw new Error("Unsupported private native control");
   };
-  pi.on("agent_start", () => {
+  pi.on("agent_start", (_event, ctx) => {
     if (context?.agent.kind === "main") observation("rpc_agent_start", { runOrdinal: ++runOrdinal, hostPid: process.pid });
+    if (ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID && ctx.sessionManager === context?.sessionManager)
+      workerResults?.setActive(true);
+  });
+  pi.on("message_start", (event, ctx) => {
+    if (!workerResults || ctx.agent.kind !== "main" || ctx.agent.id !== pi.pi.MAIN_AGENT_ID ||
+        ctx.sessionManager !== context?.sessionManager || event.message.role !== "user" ||
+        event.message.attribution === "agent" || event.message.synthetic) return;
+    const content = event.message.content;
+    const text = typeof content === "string" ? content : content.find(part => part.type === "text")?.text;
+    if (text) workerResults.observeOwnerInput(text);
   });
   const observeWorkerFact = (tool: string, ctx: ExtensionContext, observe: (source: NonNullable<typeof workerMemory>,
     name: WorkerFactCarrier) => void, input?: unknown) => {
@@ -966,13 +1019,19 @@ export default function hostExtension(pi: ExtensionAPI): void {
     }
   };
   pi.on("tool_execution_start", (event, ctx) => {
+    if (ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID && ctx.sessionManager === context?.sessionManager)
+      workerResults?.observe({ ...event });
     observeWorkerFact(event.toolName, ctx, (source, tool) => source.startFact(tool, event.toolCallId, event.args), event.args);
   });
   pi.on("tool_execution_end", (event, ctx) => {
+    if (ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID && ctx.sessionManager === context?.sessionManager)
+      workerResults?.observe({ ...event });
     observeWorkerFact(event.toolName, ctx, (source, tool) => source.finishFact(tool, event.toolCallId, !event.isError, event.result));
   });
   pi.on("agent_end", (_event, ctx) => {
     if (ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID) workerMemory?.clearFactStarts();
+    if (ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID && ctx.sessionManager === context?.sessionManager)
+      workerResults?.finishRun();
   });
   pi.on("tool_call", async (event, ctx) => {
     if (reviewCwd) return { block: true, reason: "Static PR review does not execute tools" };
@@ -1111,6 +1170,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
         if (ownerChannel !== channel) return;
         ownerChannel = undefined;
         replyVoice?.clear();
+        workerResults?.setActive(false);
       });
       channel.encoder.setProtocolVersion(2);
       channel.on("frame", (command: Frame) => {

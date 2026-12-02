@@ -377,9 +377,13 @@ export default function superagentExtension(pi: ExtensionAPI): void {
         target: Type.Optional(Type.Union([Type.Literal("local"), Type.Literal("remote")])),
         platform: Type.Optional(Type.Union([Type.Literal("linux"), Type.Literal("darwin")])),
         worker: Type.Optional(Type.String({ minLength: 1, description: "Exact paired worker ID, never an address or SSH command." })),
+        currentWorkspace: Type.Optional(Type.Object({
+          repoId: Type.String({ pattern: "^[a-f0-9]{64}$" }),
+          subdir: Type.String({ maxLength: 2048, description: "Exact checkout-relative directory, or an empty string for the root." }),
+        }, { additionalProperties: false, description: "Normally omit: the controller reads the exact worker and workspace from the owner's `/head worker-current: WORKER_ID REPO_ID [SUBDIR]` line. If supplied, these values must match that line. Use the verified local counterpart as cwd; no local changes are sent." })),
       }, {
         additionalProperties: false,
-        description: "Execution location for new work at the verified local cwd. Omit for local or an eligible operator-configured default. Remote, platform, or worker requires an approved paired worker and a clean committed Git checkout, with no local fallback. A bound worker can hold execution until ready. Local opts out and cannot be combined with platform or worker.",
+        description: "Execution location for new work at the verified local cwd. Only omission can select an eligible --default-current worker; an empty object allows ordinary local or exact-default placement. Remote, platform, or worker normally requires an approved paired worker and a clean committed Git checkout, with no local fallback. The explicit currentWorkspace option uses the approved worker-owned checkout instead. A bound worker can hold execution until ready. Local opts out and cannot be combined with remote selectors.",
       })),
       appliedTags: Type.Optional(threadTagsSchema),
       destination: Type.Optional(laneRouteSchema),

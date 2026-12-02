@@ -2264,16 +2264,23 @@ checkout, use the source checkout instructions in [Local preparation](#1-local-p
    Configure the worker account's own OMP provider access (not a shell-command
    API key or remote auth broker) and enable its native
    memory backend (for example `omp config set memory.backend mnemopi` if none
-   is enabled). Prepare a dedicated clean clone of the same Git repository
-   **at the requested commit**. Enable **OpenSSH
+   is enabled). Choose the repository to enroll. For reproducible placement (`--repo`),
+   prepare a clean checkout **at the requested commit**. To work on the worker's
+   existing files, including uncommitted work, choose a current-checkout mode below. Enable **OpenSSH
    server** for this account over your private network (e.g. a tailnet). The
    endpoint must enforce OpenSSH `authorized_keys` forced commands; Tailscale
    SSH's own login policy is not a substitute. No public port, second head,
    `omp-sa setup` or `omp-sa start` is needed on the worker.
 2. **On the head:** verify the worker's SSH host-key fingerprint with its operator
    and trust it in the head account's `known_hosts`. Use a directly resolvable DNS
-   name/IP, not a nickname from `~/.ssh/config`. If Tailscale SSH handles port 22,
-   use a separate OpenSSH listener on the private network, pin its host key as
+   name/IP, not a nickname from `~/.ssh/config`. To route through the head's
+   local Tailscale client instead of system DNS/TCP, use `tailscale://dev@linux-box:2222`.
+   This uses `tailscale nc` as a byte pipe; it is **not** Tailscale SSH login.
+   IPv6 literals use brackets, e.g. `dev@[fd00::42]:2222`. If Tailscale SSH handles port 22,
+   use an OpenSSH port on the private network. Alternatively, an operator can
+   expose an existing loopback OpenSSH listener through a tailnet-only TCP forward
+   (Tailscale Serve), without moving its listening port. Restrict the exposed
+   port to the intended client in the tailnet access policy. Pin the OpenSSH host key as
    `[host]:port` in `known_hosts`, and use `dev@linux-box:port` in both `worker add`
    calls. For the default SSH port:
    ```sh
@@ -2284,6 +2291,18 @@ checkout, use the source checkout instructions in [Local preparation](#1-local-p
    ```sh
    omp-sa worker init --head-key 'ssh-ed25519 …' --repo "$HOME/src/my-app"
    ```
+   Choose a flag **per checkout**, when authorizing the key:
+
+   | Flag | What a new lane can use |
+   | --- | --- |
+   | `--repo PATH` | The exact, clean commit matched to the head. |
+   | `--current-repo PATH` | Also the current contents on the worker, including staged, unstaged and untracked files, without copying or resetting them. Normal startup restrictions apply. |
+   | `--trusted-repo PATH` | Also permits the supported project settings, filters and submodules described below. Use only for code the worker operator trusts. |
+
+   To run simultaneous lanes in **different, non-overlapping** enrolled repositories,
+   pass `--capacity N` here (default `1`, at most the number of repositories).
+   Each physical checkout still admits only one resident writer. A repeated init
+   with a different policy does not broaden an existing key's permissions.
    This authorizes a dedicated forced-command key in that account's
    `~/.ssh/authorized_keys`. Do not copy the head's private key, bot tokens or
    configuration. Use a dedicated OS account if the worker should not have access
@@ -2294,17 +2313,63 @@ checkout, use the source checkout instructions in [Local preparation](#1-local-p
    repeat `worker add` with `--default --local-repo /path/on/head/my-app`.
    Omitting `--local-repo` uses the configured `headCwd`. Other checkouts with
    the same Git origin do not inherit permission to send ordinary tasks there.
+   To work in the **worker's current files by default** instead, use this on the
+   head after enrolling that repository with `--current-repo` or `--trusted-repo`:
+   ```sh
+   omp-sa worker add dev@linux-box --default-current --local-repo /path/on/head/my-app --config ./config.local.json
+   ```
+   New ordinary requests for that physical head checkout now use the worker's
+   files without a special chat directive. You can register a path through a
+   symlink. If you later point it at another checkout, reselect the intended
+   default explicitly; `worker doctor` will report the change. If the binding cannot be verified,
+   placement fails rather than running against other files. Explicit local
+   placement opts out. Existing defaults and previously bound lanes do not change
+   just because the software was upgraded. If an older enrollment recorded only
+   the physical directory, repeat `worker add --default-current` with the alias
+   before retargeting it; its original spelling cannot be recovered from the old record.
 
 Use `omp-sa worker list --config ./config.local.json` to see verified enrollments
 without contacting the workers. To check one now, run
 `omp-sa worker doctor dev@linux-box --config ./config.local.json` using the exact
 enrolled destination, including its port if specified. It checks the worker identity
-and available slots. For a default worker it also verifies the current revision of
-the approved head checkout. A blocked check exits nonzero; neither command starts a lane.
+and available slots. It checks a default's workspace policy: matching commit
+for `--default`, or the original local checkout and currently verified worker
+checkout for `--default-current`. A blocked check exits nonzero; neither command starts a lane.
 
-Now ask for a remote lane or name the required platform in chat. Superagent matches
-the repository by Git origin, not folder name; local edits and ignored files are
-not synchronized. Start with a clean, committed source tree. The worker reserves
+Now ask for a remote lane or name the required platform in chat. Ordinary exact
+placement matches the repository by Git origin, not folder name, and requires a
+clean, committed source tree. To select the worker's own files for a single request,
+send the following to HEAD. Copy the worker ID and repository ID from `worker list`;
+append the relative subdirectory to the first line only if not working at the root.
+
+```text
+/head worker-current: WORKER_ID REPO_ID
+attach: reports/test-results.txt
+Run the tests against the worker's uncommitted changes and send me the report.
+```
+
+The `attach:` line is optional. Write both control lines yourself, not in a
+quote or forward. You can attach input files to the same message. The result
+file is relative to the selected **worker** directory. An already-open lane in
+that worker directory can handle the request; no additional registration or
+second copy of the selector is needed. If an older Slack or
+Telegram receipt cannot show that you wrote the directive, replaying the
+message will not grant permission. Check whether the earlier request ran or
+sent a file before sending a new instruction.
+
+The head needs a verified local directory for the same repository and relative
+subdirectory, but the commits and working files need not match in this mode.
+The lane pins the worker's actual base commit and physical directories. A
+different checkout or base is not a continuation. **This does not sync files.**
+If the changes exist only on the head, send the specific files or a reviewed
+patch as attachments, or prepare the worker checkout through your own authorized
+file-sharing workflow before opening it. For example, attach a reviewed patch
+and ask the lane to run `git apply --check` in its checkout before applying it;
+an overlapping worker edit is a conflict, not permission to overwrite it.
+Send a new untracked file explicitly if it is not in the patch. Do not send
+dotenv, credentials or a whole home directory. An `ovnfs attach` view without a
+physical `.git` directory is not itself an enrollable Git checkout. There is no automatic copy back.
+The worker reserves
 its checkout for one resident lane; it does not fetch, switch branches, or discard
 edits. Follow-ups stay on the same worker and native session; disconnecting SSH
 does not stop that Host. After a verified release, a lane can reopen its same
@@ -2318,14 +2383,27 @@ and that no public socket remains. For a previously attached lane, this also
 requires proof that guarded shutdown confirmed no native work remained. The old
 lane stays held for inspection; its journal and permissions are unchanged.
 Missing proof is not permission to remove a stale-looking checkout claim.
-Chat replies and approval cards use the original route; messenger file transfer
-is not provided across SSH.
+Chat replies and approval cards use the original route. Supported messenger
+attachments travel as verified bytes over the enrolled connection, not as CDN
+links, bot credentials or head-local paths. Use matching builds at both ends.
+To receive a result in an existing worker lane, start the owner message with
+`attach: relative/path` on its own line. The named regular file comes from the worker,
+not a same-name file on the head; the local 8 MiB limit and route checks apply.
 Remote lanes require the normal stock OMP command without extra head-side flags:
 custom tool/profile/approval flags are never silently removed to run remotely.
-Use a dedicated worker OMP profile without ambient plugins. Worker startup
-rejects project execution configuration (such as `.omp/`, `.env` or Git filter
-drivers), linked worktrees and submodules rather than loading or rewriting
-them. An operator who needs a custom model extension can list its trusted,
+Use a dedicated worker OMP profile without ambient plugins. With `--trusted-repo`
+and current placement, owned regular `.env` files may remain for the project's
+own tools; the worker does not load them as Host credentials. The selected
+directory's `.omp/config.yml` or `.omp/settings.json` can provide `modelRoles`
+and `defaultThinkingLevel`. A project role set to `null` inherits the worker
+profile's role, as it does in local OMP. Selecting an exact lane model changes only the
+`default` role; a named preset still supplies its own role map. Local Git
+filters and validated ordinary submodules can remain; verification does not
+execute filters or fetch/update modules.
+Use stored worker model credentials, not provider keys inherited through the
+environment, in this mode. This is **not** permission for ambient project plugins,
+MCP servers, Git hooks/includes, arbitrary `.omp` settings or linked worktrees.
+An operator who needs a custom model extension can list its trusted,
 absolute module path in a private `worker-extensions.json` array in the worker's
 OMP agent directory (`0600`, outside enrolled checkouts).
 Check `omp-sa status --config ./config.local.json` for the saved placement.

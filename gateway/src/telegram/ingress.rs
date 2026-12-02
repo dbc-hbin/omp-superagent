@@ -11,7 +11,7 @@ use super::{
     Core,
     entities::{
         Entity, QualifiedCommand, command_blocked, command_suffix, legacy_suffix, protected_command,
-        routing_text, without_suffix,
+        routing_text, without_suffix, written_prefix,
     },
     files::{Attachment, Media, MediaKind},
     model::{Chat, Identity, Policy, Route, SAFE_INTEGER, Sender},
@@ -106,6 +106,8 @@ pub(super) struct Inbound {
     telegram_protected_command: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     telegram_original_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_written_prefix: Option<usize>,
     received_at: u64,
     attachments: Vec<Attachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -167,8 +169,17 @@ pub(super) fn normalize(policy: &Policy, me: &Identity, message: &Message) -> Op
     let suffix = suffix.unwrap_or(0..0);
     let text = without_suffix(original, &suffix);
     let telegram_original_text = (!suffix.is_empty()).then(|| original.to_owned());
-    let view = routing_text(original, &text, entities, suffix);
+    let view = routing_text(original, &text, entities, suffix.clone());
     let telegram_protected_command = command_blocked(original, entities, view.as_deref());
+    let owner_written_prefix = crate::commands::needs_written_prefix(&text).then(|| {
+        if message.edit_date.is_some() || message.forward_date.is_some()
+            || message.sender_business_bot.is_some() || addressed_elsewhere || telegram_protected_command
+            || view.is_none()
+        {
+            return 0;
+        }
+        written_prefix(original, entities, &suffix).unwrap_or(0)
+    });
     let routing_text = view.unwrap_or_default();
     let photo = message.photo.iter().reduce(|largest, candidate| {
         let area = |media: &Media| u128::from(media.width) * u128::from(media.height);
@@ -241,6 +252,7 @@ pub(super) fn normalize(policy: &Policy, me: &Identity, message: &Message) -> Op
         routing_text,
         telegram_protected_command,
         telegram_original_text,
+        owner_written_prefix,
         received_at,
         attachments,
         reply,
@@ -280,9 +292,12 @@ impl Core {
             }
             return Ok(());
         }
-        let Some(input) = normalize(&self.policy, &me, &message) else {
+        let Some(mut input) = normalize(&self.policy, &me, &message) else {
             return Ok(());
         };
+        if !initial && input.owner_written_prefix.is_some() {
+            input.owner_written_prefix = Some(0);
+        }
         // Verify the immutable receipt before a redelivery can write attachment
         // capabilities or be reinterpreted as a reply to an active card.
         let (original, entities) = message.content();

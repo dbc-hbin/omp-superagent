@@ -41,10 +41,14 @@ generations. An existing directory without that provenance keeps the original
 file-permission checks; old journals are not automatically adopted.
 
 When several workers qualify, placement accounts for both reported free slots
-and head assignments waiting to start. Concurrent admissions reserve their
-selection before the next admission decides, without serializing SSH probes.
-On the target, a failure before native session preparation releases the slot;
-after preparation begins, an uncertain attempt keeps its reservation.
+and the specific checkout reserved by each waiting head assignment. A worker
+with a free slot still cannot start a second lane on a busy checkout. Concurrent
+admissions reserve their selection before the next admission decides, without
+serializing SSH probes.
+On the target, a failure before native session preparation releases the slot.
+If journal preparation has begun but the launcher proves it never spawned the
+stdio owner, the exact attempt can release its checkout and slot without
+adopting the journal. A lost launch response or missing socket is not that proof.
 Worker inventory with a verified workspace, probes and new opens reconcile
 existing reservations on demand. If the journal cannot be trusted, an attempt
 that never admitted a remote attachment can release its checkout using a
@@ -60,7 +64,41 @@ An absent socket alone cannot resolve a pending open: an SSH request may
 still arrive. Explicit close or resume can seal that generation on the worker
 before proceeding. A later open for the sealed generation is refused.
 
-A first placement still matches the exact clean commit on both machines.
+Ordinary first placement matches the exact clean commit on both machines.
+An alternative binds the **worker's current checkout**: the worker operator
+enrolls that specific repository for current placement, and HEAD only selects
+it under current-workspace authority. This can be an exact directive in the
+admitted original owner message, or `--default-current` for one operator-pinned
+physical checkout on HEAD. Only omitted placement uses this new default;
+an empty selector still uses ordinary placement. An explicit owner directive
+selects the workspace for both a new lane and a handoff to an existing lane.
+HEAD does not need to transcribe the selector. It cannot use a handoff to
+substitute another worker, subdirectory, or execution mode.
+If the requested path names that checkout but now resolves elsewhere, placement
+stops; it must not run on the replacement as a local fallback. The local
+directory establishes repository identity and subdirectory, not content
+equivalence. The worker attests its own current base commit and the device/inode
+identities of the root, Git directory and selected directory. That identity
+travels with the durable lane, launch attempt, and generation seal. The worker
+rechecks it at open and against the native session before admitting work.
+On a new Host, the base must still match at the first prompt or goal resume,
+not merely when the Host became ready. If the worker refuses before dispatch,
+HEAD pauses the lane; it does not retry against a different checkout. Later
+commits from the admitted task do not invalidate its original placement.
+Result copies use the admitted directory identity, not a fresh lookup of the
+pathname. A new commit or a replaced checkout is not interchangeable with the
+original on a subsequent launch. No files, Git history or
+credentials move during placement, and this selection cannot authorize a
+cross-workspace project-memory pull.
+
+Enrollment defaults to one resident worker Host. A larger operator-selected
+capacity is bounded by the number of independent enrolled repositories.
+An opening lane occupies one slot, even while HEAD is waiting for the worker's
+acknowledgement. Capacity is a global admission limit within that enrollment, not permission
+to use a busy checkout; the exclusive physical checkout claim still wins races
+between enrollments. Direct SSH and opt-in `tailscale nc` transport enforce the
+same known-host and dedicated-key checks and the same forced-command protocol.
+
 An already released lane may reopen the same verified native session in its
 original physical worker checkout even after ordinary file edits there. The
 worker attests the same enrolled root, Git metadata directory, subdirectory,

@@ -181,6 +181,8 @@ export interface Inbound {
   readonly telegramProtectedCommand?: boolean;
   /** Original Telegram text or caption when an addressed bot suffix was removed. */
   readonly telegramOriginalText?: string;
+  /** UTF-16 end of the adapter-attested owner-written prefix (after Slack entity decoding). */
+  readonly ownerWrittenPrefix?: number;
   receivedAt: number;
   attachments: Attachment[];
   reply?: ReplyContext;
@@ -466,6 +468,8 @@ export interface StorePort {
   laneReplyRoute(input: InputRecord, source: InputRecord): Route;
   /** Exact original owner and authorized delivery route for a topic-owned lane input. */
   topicDelivery(id: string): { readonly source: InputRecord; readonly route: Route; readonly outputSourceId: string } | null;
+  /** Original file recipient or its exact confirmed child for a remote admission; text routing does not grant file consent. */
+  resultAttachmentDelivery(id: string): ReturnType<StorePort["topicDelivery"]>;
   /** Whether an unowned dialog could belong to a durable topic admission on this native generation. */
   hasTopicAdmission(target: string, generation: number): boolean;
   /** A timely owner choice or stop on the original route is durably admitted by Gateway and still awaiting its head receipt. */

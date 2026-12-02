@@ -1,6 +1,24 @@
 use serde_json::{Map, Value};
 
+use crate::worker_attachments;
+
 const MAX_CURSOR: u64 = (1_u64 << 53) - 1;
+pub(crate) const RESULT_MARKER: &str = "omp-superagent-worker-result-v1:";
+pub(crate) const RESULT_CONTEXT: &str = "\n\n```superagent-runtime-context\n";
+pub(crate) const RESULT_CHUNK: usize = 256 * 1024;
+pub(crate) const RESULT_MAX_ENCODED: usize = (8 * 1024 * 1024_usize).div_ceil(3) * 4;
+
+fn result_text(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| {
+        !text.trim().is_empty() && text.encode_utf16().count() <= 1024
+            && !text.chars().any(char::is_control)
+    })
+}
+
+fn result_source(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| fields.len() == 2)
+        && result_text(&value["sourceId"]) && result_text(&value["path"])
+}
 
 fn lower_hex(value: &Value, width: usize) -> bool {
     value.as_str().is_some_and(|text| {
@@ -83,14 +101,30 @@ pub(crate) fn allows(kind: &str, frame: &Value) -> bool {
                         && optional(fields, "unchanged", |stamp| after == 0 && lower_hex(stamp, 64))
                 })
         }
+        "copy_worker_result_attachment" => {
+            exact(&["sourceId", "toolCallId", "requestId", "op", "offset"])
+                && ["sourceId", "toolCallId", "requestId"].iter().all(|key| result_text(&frame[*key]))
+                && match frame["op"].as_str() {
+                    Some("reserve" | "begin" | "discard") => !fields.contains_key("offset"),
+                    Some("read") => frame["offset"].as_u64().and_then(|offset| usize::try_from(offset).ok())
+                        .is_some_and(|offset| offset > 0 && offset < RESULT_MAX_ENCODED && offset % RESULT_CHUNK == 0),
+                    _ => false,
+                }
+        }
         "get_entries" => exact(&["since"]) && optional(fields, "since", nonempty),
         "prompt" => {
-            // Runtime does not transport attachments to remote lanes.
-            exact(&["message", "streamingBehavior", "replyVoice"])
+            exact(&["message", "streamingBehavior", "replyVoice", "workerAttachments", "workerResult"])
                 && frame["message"].as_str().is_some_and(ordinary_prompt)
+                && optional(fields, "workerResult", |result| result_source(result) && result_text(&frame["id"]))
                 && optional(fields, "streamingBehavior", |value| value == "steer")
                 && optional(fields, "replyVoice", |_| reply_voice(kind, fields))
+                && optional(fields, "workerAttachments", |value| {
+                    value == true && worker_attachments::request_id(&frame["id"]).is_some()
+                        // Leave room for the complete inline images, private paths and native correlation.
+                        && serde_json::to_string(&frame["message"]).is_ok_and(|message| message.len() <= 4 * 1024 * 1024)
+                })
         }
+        worker_attachments::COMMAND => worker_attachments::allows(fields, frame),
         "goal" => exact(&["op"]) && matches!(frame["op"].as_str(), Some("pause" | "resume")),
         "cancel_subagent" => exact(&["subagentId"]) && nonempty(&frame["subagentId"]),
         "set_model" | "set_lane_model" => {
@@ -167,7 +201,8 @@ fn ordinary_prompt(message: &str) -> bool {
     let mut words = message
         .split(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
         .filter(|word| !word.is_empty());
-    words.next().is_none_or(|first| !first.starts_with('/'))
+    !message.split(RESULT_CONTEXT).skip(1).any(|suffix| suffix.starts_with(RESULT_MARKER))
+        && words.next().is_none_or(|first| !first.starts_with('/'))
         && !words.any(|word| word.starts_with("/skill:"))
 }
 

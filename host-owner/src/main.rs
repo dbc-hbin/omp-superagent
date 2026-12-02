@@ -11,6 +11,8 @@ mod rpc_chunk;
 mod transport;
 mod wire;
 mod worker_attach;
+mod worker_attachments;
+mod worker_checkout;
 mod worker_reaped;
 mod worker_rpc;
 mod worker_serve;

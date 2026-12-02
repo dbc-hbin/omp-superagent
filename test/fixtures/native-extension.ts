@@ -54,6 +54,18 @@ export default function nativeFixture(pi: ExtensionAPI): void {
       if (memory) return memory;
       const lastUser = context.messages.findLast(message => message.role === "user");
       const input = JSON.stringify(lastUser?.content);
+      const resultSource = /\[native-worker-result:([^\]]+)\]/u.exec(input ?? "")?.[1];
+      if (resultSource) {
+        const id = "native-worker-result-attach";
+        if (!context.messages.some(message => message.role === "toolResult" && message.toolCallId === id)) {
+          return { content: [{ type: "toolCall", id, name: "result_attach",
+            arguments: { sourceId: resultSource, path: "worker-result.bin" } }] };
+        }
+        return { content: ["Native worker result tool finished"] };
+      }
+      if (input?.includes("[native-current-read]") && !context.messages.some(message =>
+        message.role === "toolResult" && message.toolCallId === "native-read-current"))
+        return { content: [{ type: "toolCall", id: "native-read-current", name: "read", arguments: { path: "input.txt" } }] };
       const decision = input?.includes("[native-decision-submit]") ? "submit"
         : input?.includes("[native-decision-cancel]") ? "cancel" : undefined;
       if (decision) {

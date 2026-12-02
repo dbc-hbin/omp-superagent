@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { addWorker, workerHash } from "../src/worker/worker-registration";
 import { workerRepositoryHead } from "../src/worker/worker-repository";
@@ -150,4 +150,73 @@ test("worker doctor reports a default revision refusal without rewriting enrollm
   expect(`${result.stdout}${result.stderr}`).not.toContain(peerMessage);
   expect(result.calls).toEqual([{ version: 1, op: "describe" }, { version: 1, op: "describe", workspace }]);
   expect(readFileSync(inventory, "utf8")).toBe(before);
+});
+
+test.each(["--local-repo", "headCwd", "headCwd through .."] as const)("worker add --default-current pins its %s alias and doctor detects retargeting", async selectedBy => {
+  const { cli, config, root, stateDir, options } = fixture();
+  const configured = selectedBy !== "--local-repo";
+  const dotParent = selectedBy === "headCwd through ..";
+  const sourceParent = dotParent ? join(root, "workspace") : root;
+  const sourceLink = dotParent ? join(sourceParent, "leaf") : root;
+  if (dotParent) mkdirSync(sourceLink, { recursive: true });
+  const source = await defaultCheckout(sourceParent);
+  const alias = join(root, "selected");
+  symlinkSync(sourceLink, alias);
+  const supplied = `selected/${dotParent ? "../" : ""}pinned`;
+  writeFileSync(config, JSON.stringify({
+    stateDir, headCwd: configured ? supplied : root, command: ["/usr/bin/false"],
+    maxHosts: 2, maxSubagents: 2, idleMs: 0,
+    telegram: { tokenEnv: "UNUSED_FIXTURE_TOKEN", ownerId: "123", allowedChatIds: [] },
+  }));
+  writeFileSync(join(source.root, "local-only"), "private uncommitted fixture");
+  const add = ["add", destination, "--config", config, "--default-current",
+    ...(selectedBy === "--local-repo" ? ["--local-repo", supplied] : [])];
+  await expect(addWorker({ ...options, defaultCurrentRepositoryRoot: source.root }, async () => worker))
+    .resolves.toMatchObject({ status: "pending", initCommand: expect.stringContaining("--current-repo") });
+  const invalid = await cli([...add, "--default"], source.description);
+  expect(invalid.code).toBe(1);
+  expect(invalid.contacted).toBe(false);
+
+  const generic = { version: 1, op: "describe" };
+  const scoped = { ...generic, workspace: { repoId: source.repoId, subdir: "", current: true } };
+  const unapproved = await cli(add, source.description);
+  expect(unapproved.code).toBe(1);
+  expect(unapproved.stderr).toContain("not approved for a current default");
+  expect(unapproved.calls).toEqual([generic]);
+  expect(existsSync(join(stateDir, "workers", "verified.json"))).toBe(false);
+
+  const description: WorkerDescription = { ...source.description,
+    repos: source.description.repos.map(repo => ({ ...repo, currentWorkspace: true as const })) };
+  const workspace = { revision: "d".repeat(40), workerCheckout: "1:1/1:2/1:3" };
+  const peer = { ok: true, value: { ...description, workspace } };
+  const approved = await cli(add, description, peer);
+  expect(approved.code).toBe(0);
+  expect(JSON.parse(approved.stdout)).toMatchObject({ status: "verified", default: true, defaultCurrent: true });
+  expect(approved.calls).toEqual([generic, generic, scoped]);
+
+  const refreshed = await cli(["add", destination, "--config", config], description);
+  expect(refreshed.code).toBe(0);
+  expect(JSON.parse(refreshed.stdout)).toMatchObject({ status: "verified", default: true, defaultCurrent: true });
+  expect(refreshed.calls).toEqual([...approved.calls, generic]);
+  const listed = await cli(["list"]);
+  expect(JSON.parse(listed.stdout)).toMatchObject({ workers: [{ default: true,
+    defaultRepository: { root: source.root, repoId: source.repoId, mode: "current" } }] });
+  expect(listed.calls).toEqual(refreshed.calls);
+
+  const diagnostic = await cli(["doctor", destination], description, peer);
+  expect(diagnostic.code).toBe(0);
+  expect(JSON.parse(diagnostic.stdout)).toMatchObject({ status: "ok", workspace: { repoId: source.repoId, subdir: "", ...workspace } });
+  expect(diagnostic.calls).toEqual([...refreshed.calls, generic, scoped]);
+
+  const another = join(root, "another");
+  mkdirSync(another);
+  await defaultCheckout(another);
+  const anotherLink = dotParent ? join(another, "leaf") : another;
+  if (dotParent) mkdirSync(anotherLink);
+  unlinkSync(alias);
+  symlinkSync(anotherLink, alias);
+  const drift = await cli(["doctor", destination], description, peer);
+  expect(drift.code).toBe(1);
+  expect(JSON.parse(drift.stdout)).toMatchObject({ status: "blocked", check: "default-workspace", reason: "local-checkout-unverified" });
+  expect(drift.calls).toEqual([...diagnostic.calls, generic]);
 });

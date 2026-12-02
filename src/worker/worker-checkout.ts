@@ -1,9 +1,19 @@
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import { gitWorkerRepository, workerIndexHasOrdinaryFiles, workerMemoryRepositoryMatches, workerRepositoryHead, workerRepositoryIdentity } from "./worker-repository";
+import { Type, type Static } from "@sinclair/typebox/type";
+import { assertWorkerGitRead, assertWorkerGitStartup } from "./worker-git-startup";
+import { gitWorkerRepository, workerCurrentRevision, workerIndexHasOrdinaryFiles, workerMemoryRepositoryMatches,
+  workerRepositoryHead, workerRepositoryIdentity } from "./worker-repository";
 import { WorkerRefusal } from "./worker-request";
 import { trustedWorkerPath } from "./worker-trust";
-import type { WorkerLaneRef, WorkerPolicy, WorkerRepo } from "./worker-wire";
+import { workerCheckoutSchema, workerRevisionSchema, type WorkerPolicy, type WorkerRepo, type WorkerWorkspace } from "./worker-wire";
+
+export const workerCheckoutPinSchema = Type.Object({
+  repoRoot: Type.String(), gitDir: Type.String(), subdir: Type.String(), repoId: Type.String(),
+  checkoutIdentity: workerCheckoutSchema, revision: workerRevisionSchema,
+}, { additionalProperties: false });
+export type WorkerCheckoutPin = Readonly<Static<typeof workerCheckoutPinSchema>>;
+export type WorkerCheckoutProof = Pick<WorkerCheckoutPin, "checkoutIdentity" | "revision">;
 
 export function privateWorkerDirectory(directory: string, create = false): boolean {
   if (create) mkdirSync(directory, { mode: 0o700, recursive: true });
@@ -61,11 +71,66 @@ export function workerCheckoutIdentity(repoRoot: string, gitDir: string, cwd: st
   }
 }
 
-export async function boundWorkspace(repo: WorkerRepo, ref: Pick<WorkerLaneRef, "revision" | "subdir">,
-  continuation?: { readonly gitDir: string; readonly checkoutIdentity: string }): Promise<string> {
-  const cwd = join(repo.cwd, ref.subdir);
+export function matchesWorkerCheckoutDirectory(cwd: string, pin: WorkerCheckoutPin): boolean {
+  return join(pin.repoRoot, pin.subdir) === cwd && join(pin.repoRoot, ".git") === pin.gitDir
+    && workerCheckoutIdentity(pin.repoRoot, pin.gitDir, cwd) === pin.checkoutIdentity;
+}
+
+/** Re-attest the physical checkout and base commit for the exact native session. */
+export async function attestWorkerCheckout(cwd: string, pin: WorkerCheckoutPin): Promise<WorkerCheckoutProof> {
+  const observe = () => {
+    // "." denotes the directory stock OMP actually entered, even if its
+    // former pathname (still in session metadata) now names another inode.
+    const { dev, ino } = lstatSync(".", { bigint: true });
+    const observed = workerCheckoutIdentity(pin.repoRoot, pin.gitDir, cwd);
+    return observed?.endsWith(`/${dev}:${ino}`) && join(pin.repoRoot, pin.subdir) === cwd ? observed : null;
+  };
+  const checkoutIdentity = observe();
+  if (checkoutIdentity !== pin.checkoutIdentity)
+    throw new WorkerRefusal("Worker-current checkout directories changed during native attestation");
+  await assertWorkerGitRead(pin.repoRoot, pin.gitDir);
+  const revision = await workerCurrentRevision(pin.repoRoot, pin.gitDir, cwd, pin.repoId);
+  if (revision !== pin.revision || observe() !== checkoutIdentity)
+    throw new WorkerRefusal("Worker-current checkout identity or Git revision changed during native attestation");
+  return { checkoutIdentity, revision };
+}
+
+function workspaceDirectory(repo: WorkerRepo, subdir: string): string {
+  const cwd = join(repo.cwd, subdir);
   if (!lstatSync(cwd, { throwIfNoEntry: false })?.isDirectory() || realpathSync(cwd) !== cwd || !within(repo.cwd, cwd))
     throw new WorkerRefusal("Worker subdirectory is not a canonical directory inside its enrolled checkout");
+  return cwd;
+}
+
+/** First placement only reads the worker's physical binding and base commit, not its changed files. */
+export async function workerCurrentCheckout(repo: WorkerRepo, subdir: string, gitDir = join(repo.cwd, ".git")) {
+  if (!repo.currentWorkspace) throw new WorkerRefusal("Worker-current placement is not approved for this repository");
+  const cwd = workspaceDirectory(repo, subdir);
+  const workerCheckout = workerCheckoutIdentity(repo.cwd, gitDir, cwd);
+  if (!workerCheckout) throw new WorkerRefusal("Worker-current requires an owned physical checkout");
+  for (let dir = cwd; dir !== repo.cwd; dir = dirname(dir)) {
+    if (lstatSync(join(dir, ".git"), { throwIfNoEntry: false }))
+      throw new WorkerRefusal("Worker-current placement cannot select a nested Git checkout");
+  }
+  await assertWorkerGitStartup(repo);
+  if (!repo.trustedCheckout && !await workerIndexHasOrdinaryFiles(repo.cwd, gitDir))
+    throw new WorkerRefusal("Worker-current placement requires a verifiable index without submodules");
+  const revision = await workerCurrentRevision(repo.cwd, gitDir, cwd, repo.id);
+  if (!revision || workerCheckout !== workerCheckoutIdentity(repo.cwd, gitDir, cwd))
+    throw new WorkerRefusal("Worker-current checkout identity or Git base could not be verified");
+  return { revision, workerCheckout };
+}
+
+export async function boundWorkspace(repo: WorkerRepo, ref: Pick<WorkerWorkspace, "revision" | "subdir" | "workerCheckout">,
+  continuation?: { readonly gitDir: string; readonly checkoutIdentity: string }): Promise<string> {
+  const cwd = workspaceDirectory(repo, ref.subdir);
+  if (ref.workerCheckout) {
+    const observed = await workerCurrentCheckout(repo, ref.subdir, continuation?.gitDir);
+    if (observed.workerCheckout !== ref.workerCheckout || observed.revision !== ref.revision
+      || continuation && observed.workerCheckout !== continuation.checkoutIdentity)
+      throw new WorkerRefusal("Worker-current placement no longer matches the original checkout and Git revision");
+    return cwd;
+  }
   if (continuation) {
     const { gitDir, checkoutIdentity } = continuation;
     const unchanged = () => workerCheckoutIdentity(repo.cwd, gitDir, cwd) === checkoutIdentity;
@@ -82,7 +147,12 @@ export async function boundWorkspace(repo: WorkerRepo, ref: Pick<WorkerLaneRef, 
 }
 
 const claimName = "omp-sa-checkout.lock";
-type CheckoutClaim = { readonly gitDir: string; readonly attempt: string };
+type CheckoutClaim = { readonly gitDir: string; readonly attempt: string; readonly checkoutIdentity?: string };
+
+/** Occupancy is only a readiness hint; an exclusive claim still arbitrates simultaneous opens. */
+export function checkoutClaimed(gitDir: string): boolean {
+  return !!lstatSync(join(gitDir, claimName), { throwIfNoEntry: false });
+}
 
 function readClaim(gitDir: string) {
   const path = join(gitDir, claimName);
@@ -127,10 +197,17 @@ export function ownsCheckout({ gitDir, attempt }: CheckoutClaim): boolean {
 }
 
 /** Never remove another attempt's claim. The lane ledger serializes release of our own claim. */
-export function releaseCheckout({ gitDir, attempt }: CheckoutClaim): void {
+export function releaseCheckout({ gitDir, attempt, checkoutIdentity }: CheckoutClaim): void {
   if (realpathSync(gitDir) !== gitDir) throw new WorkerRefusal("Checkout reservation directory changed");
   const claim = readClaim(gitDir);
   if (claim?.value !== attempt) return;
+  if (checkoutIdentity) {
+    // A replaced work directory can cause launch to fail without moving the
+    // claim. Match the metadata directory that actually holds the lock.
+    const git = lstatSync(gitDir, { bigint: true });
+    if (`${git.dev}:${git.ino}` !== checkoutIdentity.split("/")[1])
+      throw new WorkerRefusal("Checkout reservation directory changed");
+  }
   const path = join(gitDir, claimName);
   const current = lstatSync(path, { throwIfNoEntry: false });
   if (!current || claim.info.dev !== current.dev || claim.info.ino !== current.ino)

@@ -2,7 +2,7 @@ import { afterEach, expect, jest, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
-import { mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,7 +10,7 @@ import { addWorker, listWorkers } from "../src/worker/worker-registration";
 import { workerRepositoryHead, workerRepositoryIdentity } from "../src/worker/worker-repository";
 import { pullWorkerMemory, verifyMemoryCheckout, workerMemoryStatus } from "../src/runtime/worker-memory";
 import { Store } from "../src/storage/store";
-import type { WorkerDescription, WorkerSelector } from "../src/worker/worker-wire";
+import type { WorkerDescription, WorkerLaneRef, WorkerSelector } from "../src/worker/worker-wire";
 
 const placementModule = fileURLToPath(new URL("../src/worker/worker-placement.ts", import.meta.url));
 const origin = "https://github.com/example/project.git";
@@ -268,30 +268,46 @@ test("replacing the native bank invalidates the scan but preserves forget receip
 async function pair(f: Fixture, worker: {
   readonly id: string;
   readonly platform?: WorkerDescription["platform"];
-  readonly preferred?: boolean;
-  readonly live?: Partial<WorkerDescription>;
+  readonly capacity?: number;
+  readonly repos?: WorkerDescription["repos"];
+  readonly preferred?: boolean | "current";
+  readonly defaultRoot?: string;
+  readonly currentWorkspace?: true;
+  readonly workspace?: { readonly revision: string; readonly workerCheckout: string };
+  readonly live?: Partial<WorkerDescription> & { readonly occupancy?: readonly WorkerLaneRef[] };
   readonly refusal?: string;
 }) {
   const destination = `worker@${worker.id}.example.invalid`;
   const description = {
     workerId: worker.id, platform: worker.platform ?? "linux", stateDir: `/worker/${worker.id}/state`,
-    repos: [{ id: f.repoId, cwd: f.workerRepo }], capacity: 1, active: 0,
+    repos: worker.repos ? [...worker.repos] : [{ id: f.repoId, cwd: f.workerRepo, ...(worker.currentWorkspace && { currentWorkspace: true as const }) }],
+    capacity: worker.capacity ?? 1, active: 0,
   };
-  const add = { stateDir: f.stateDir, destination, ...(worker.preferred && { defaultRepositoryRoot: f.cwd }) };
+  const defaultRoot = worker.defaultRoot ?? f.cwd;
+  const add = { stateDir: f.stateDir, destination, ...(worker.preferred === true && { defaultRepositoryRoot: defaultRoot }),
+    ...(worker.preferred === "current" && { defaultCurrentRepositoryRoot: defaultRoot }) };
+  const current = async () => {
+    if (!worker.workspace) throw new Error("Missing current workspace description for fixture enrollment");
+    return { ...description, workspace: worker.workspace };
+  };
   await addWorker(add, async () => description);
-  await addWorker(add, async () => description);
-  const reply = worker.refusal ? { ok: false, error: worker.refusal } : { ok: true, value: { ...description, ...worker.live } };
+  await addWorker(add, async () => description, current);
+  const reply = worker.refusal ? { ok: false, error: worker.refusal }
+    : { ok: true, value: { ...description, ...worker.live, ...(worker.workspace && { workspace: worker.workspace }) } };
   await writeFile(join(f.replies, `${destination}.json`), `${JSON.stringify(reply)}\n`);
   return { destination, description };
 }
 
-async function place(f: Fixture, cwd: string, selector?: WorkerSelector, count = 1): Promise<unknown> {
+async function place(f: Fixture, cwd: string, selector?: WorkerSelector, options: {
+  readonly count?: number;
+  readonly queued?: readonly (Partial<WorkerLaneRef> & { workerId: string; repoId: string; stateDir?: string })[];
+} = {},
+): Promise<unknown> {
   // Isolate PATH in a child instead of modifying the test runner's environment.
   const child = Bun.spawn([process.execPath, "--no-env-file", "-e", `
     import { selectWorkerPlacement } from ${JSON.stringify(placementModule)};
-    const { stateDir, cwd, selector, count } = JSON.parse(process.env.PLACEMENT_ARGS);
-    const waiting = new Map();
-    const admission = { queued: () => waiting, reserve: id => waiting.set(id, (waiting.get(id) ?? 0) + 1) };
+    const { stateDir, cwd, selector, count = 1, queued = [] } = JSON.parse(process.env.PLACEMENT_ARGS);
+    const admission = { queued: () => queued, reserve: assignment => queued.push(assignment) };
     try {
       const placements = await Promise.all(Array.from({ length: count }, () => selectWorkerPlacement({ stateDir }, cwd, selector, admission)));
       console.log(JSON.stringify({ value: count === 1 ? placements[0] : placements.map(p => p.workerId).sort() }));
@@ -303,7 +319,7 @@ async function place(f: Fixture, cwd: string, selector?: WorkerSelector, count =
     cwd: f.root,
     env: {
       PATH: f.bin, HOME: f.root, DESCRIBE_CALLS: f.calls, DESCRIBE_REPLIES: f.replies,
-      PLACEMENT_ARGS: JSON.stringify({ stateDir: f.stateDir, cwd, selector, count }),
+      PLACEMENT_ARGS: JSON.stringify({ stateDir: f.stateDir, cwd, selector, ...options }),
     },
     stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 10_000, killSignal: "SIGKILL",
   });
@@ -322,7 +338,7 @@ test("pairing a matching worker without a default does not opt ordinary lanes in
 
 test("a verified default pins the exact committed subdirectory without looking at ignored private files", async () => {
   const f = await setup();
-  const { destination, description } = await pair(f, { id: "worker-a", preferred: true });
+  const { destination, description } = await pair(f, { id: "worker-a", preferred: true, currentWorkspace: true });
   git(f.cwd, "remote", "set-url", "origin", "https://user:fixture-only@github.com/example/project.git");
   await writeFile(join(f.cwd, "private.txt"), "ignored secret fixture");
   const revision = git(f.cwd, "rev-parse", "HEAD");
@@ -333,6 +349,171 @@ test("a verified default pins the exact committed subdirectory without looking a
   expect(await readFile(f.calls, "utf8")).toBe(`${destination}\n`);
   expect(JSON.parse(await readFile(`${f.calls}.requests`, "utf8")).workspace)
     .toEqual({ repoId: f.repoId, revision, subdir: "docs" });
+});
+
+test("only the named approved worker can supply its current workspace, without receiving local changes or revision", async () => {
+  const f = await setup();
+  const workerWorkspace = { revision: "d".repeat(40), workerCheckout: "4:1/4:2/4:3" };
+  const { destination, description } = await pair(f, { id: "worker-a", currentWorkspace: true, workspace: workerWorkspace });
+  await pair(f, { id: "worker-b", preferred: true, workspace: workerWorkspace });
+  const cwd = join(f.cwd, "docs");
+  await writeFile(join(cwd, "note"), "uncommitted private value");
+  await writeFile(join(cwd, "private.txt"), "untracked private value");
+  const selection = { repoId: f.repoId, subdir: "docs" };
+
+  expect(await place(f, cwd)).toEqual({ value: null });
+  expect(await place(f, cwd, { currentWorkspace: selection })).toEqual({ error: expect.stringContaining("one exact paired worker") });
+  expect(await place(f, cwd, { worker: "worker-b", currentWorkspace: selection })).toEqual({ error: expect.stringContaining("not approved") });
+  expect(await place(f, f.cwd, { worker: "worker-a", currentWorkspace: selection })).toEqual({ error: expect.stringContaining("subdirectory") });
+  expect(existsSync(f.calls)).toBe(false);
+
+  expect(await place(f, cwd, { worker: "worker-a", currentWorkspace: selection })).toEqual({ value: {
+    workerId: description.workerId, stateDir: description.stateDir, ...selection, ...workerWorkspace,
+  } });
+  expect(await readFile(f.calls, "utf8")).toBe(`${destination}\n`);
+  expect(JSON.parse(await readFile(`${f.calls}.requests`, "utf8"))).toEqual({
+    version: 1, op: "describe", workspace: { ...selection, current: true },
+  });
+});
+
+test("an operator-approved current default uses only its original local checkout and never falls back", async () => {
+  const f = await setup();
+  const workerWorkspace = { revision: "d".repeat(40), workerCheckout: "4:1/4:2/4:3" };
+  const nested = join(f.cwd, "docs");
+  await writeFile(join(nested, "note"), "dirty counterpart, do not copy");
+  const { destination, description } = await pair(f, { id: "worker-current", preferred: "current", currentWorkspace: true, workspace: workerWorkspace });
+  const clone = join(f.root, "same-origin");
+  git(f.root, "clone", "--quiet", "--local", "--no-hardlinks", f.cwd, clone);
+  git(clone, "remote", "set-url", "origin", origin);
+  const alias = join(f.root, "workspace-alias");
+  await symlink(f.cwd, alias);
+
+  expect(await place(f, join(clone, "docs"))).toEqual({ value: null });
+  expect(await place(f, `${f.cwd}/../../same-origin/docs`)).toEqual({ value: null });
+  expect(await place(f, nested, {})).toEqual({ value: null });
+  expect(await place(f, nested, { target: "local" })).toEqual({ value: null });
+  expect(await place(f, nested, { worker: description.workerId })).toEqual({ error: expect.stringContaining("clean Git checkout") });
+  expect(existsSync(f.calls)).toBe(false);
+
+  const docsAlias = join(f.root, "docs-alias");
+  await symlink(join(alias, "docs"), docsAlias);
+  for (const [path, subdir] of [[f.cwd, ""], [nested, "docs"], [join(alias, "docs"), "docs"], [docsAlias, "docs"]] as const) {
+    expect(await place(f, path)).toEqual({ value: {
+      workerId: description.workerId, stateDir: description.stateDir, repoId: f.repoId, subdir, ...workerWorkspace,
+    } });
+  }
+  const requestPath = `${f.calls}.requests`;
+  expect((await readFile(requestPath, "utf8")).trimEnd().split("\n").map(line => JSON.parse(line))).toEqual(
+    ["", "docs", "docs", "docs"].map(subdir => ({ version: 1, op: "describe", workspace: { repoId: f.repoId, subdir, current: true } })),
+  );
+  await writeFile(join(f.replies, `${destination}.json`), JSON.stringify({ ok: false, error: "Not reachable" }) + "\n");
+  expect(await place(f, nested)).toEqual({ error: expect.stringContaining("no lane was placed") });
+
+  // Replacing the checkout at the approved path with a canonical clone of
+  // the same origin cannot silently adopt it, even if the remote is restored.
+  await rename(f.cwd, join(f.root, "original"));
+  await rename(clone, f.cwd);
+  await writeFile(join(f.replies, `${destination}.json`), JSON.stringify({ ok: true, value: { ...description, workspace: workerWorkspace } }) + "\n");
+  const before = await readFile(requestPath, "utf8");
+  expect(await place(f, nested)).toEqual({ error: expect.stringContaining("original local checkout") });
+  expect(await readFile(requestPath, "utf8")).toBe(before);
+});
+
+test.each(["root", "ancestor", "ancestor before .."] as const)("replacing the enrolled current-default %s alias holds placement", async component => {
+  const f = await setup();
+  const alias = join(f.root, "selected");
+  const rootAlias = component === "root";
+  const dotParent = component === "ancestor before ..";
+  const supplied = rootAlias ? alias : `${alias}/${dotParent ? "../" : ""}project`;
+  const target = join(f.root, "other");
+  const otherCheckout = rootAlias ? target : join(target, "project");
+  await repo(otherCheckout, origin);
+  const localParent = join(f.cwd, "..");
+  const localLink = rootAlias ? f.cwd : dotParent ? join(localParent, "leaf") : localParent;
+  const otherLink = dotParent ? join(target, "leaf") : target;
+  if (dotParent) await Promise.all([mkdir(localLink), mkdir(otherLink)]);
+  await symlink(localLink, alias);
+  const workspace = { revision: "d".repeat(40), workerCheckout: "4:1/4:2/4:3" };
+  const { description } = await pair(f, { id: "worker-current", preferred: "current", defaultRoot: supplied,
+    currentWorkspace: true, workspace });
+  const selected = { workerId: description.workerId, stateDir: description.stateDir, repoId: f.repoId, subdir: "docs", ...workspace };
+  expect(await place(f, `${supplied}/docs`)).toEqual({ value: selected });
+
+  const before = await readFile(f.calls, "utf8");
+  await rm(alias);
+  await symlink(otherLink, alias);
+  for (const cwd of [`${supplied}/docs`, join(f.cwd, "docs")]) {
+    expect(await place(f, cwd)).toEqual({ error: expect.stringContaining("original local checkout") });
+  }
+  expect(await place(f, `${supplied}/docs`, { target: "local" })).toEqual({ value: null });
+  expect(await readFile(f.calls, "utf8")).toBe(before);
+});
+
+test.each(["within the same checkout", "to another named default"] as const)(
+  "a symlink substituting a current-default subdirectory %s cannot change its placement", async destination => {
+    const f = await setup();
+    const workspace = { revision: "d".repeat(40), workerCheckout: "4:1/4:2/4:3" };
+    await pair(f, { id: "worker-current", preferred: "current", currentWorkspace: true, workspace });
+    const requested = join(f.root, "workspace-alias");
+    const docs = join(f.cwd, "docs");
+    const target = destination === "within the same checkout" ? join(f.cwd, "next") : join(f.root, "next", "docs");
+    if (destination === "within the same checkout") await mkdir(target);
+    else {
+      const next = join(f.root, "next");
+      await repo(next, origin);
+      await pair(f, { id: "worker-other", preferred: "current", defaultRoot: next, currentWorkspace: true, workspace });
+    }
+    await symlink(docs, requested);
+    await rename(docs, `${docs}-original`);
+    await symlink(target, docs);
+
+    expect(await place(f, requested)).toEqual({ error: expect.stringContaining("original local checkout") });
+    expect(existsSync(f.calls)).toBe(false);
+  },
+);
+
+test.each(["root", "subdir"] as const)("a differently cased current-default %s follows actual filesystem identity", async replaced => {
+  const f = await setup();
+  const workspace = { revision: "d".repeat(40), workerCheckout: "4:1/4:2/4:3" };
+  await pair(f, { id: "worker-current", preferred: "current", currentWorkspace: true, workspace });
+  const alternateRoot = join(f.root, "source", "PROJECT");
+  const alternate = join(alternateRoot, "DOCS");
+
+  if (!existsSync(alternate)) {
+    // A case-sensitive volume can contain both trees, even with the same Git origin.
+    await repo(alternateRoot, origin);
+    await rename(join(alternateRoot, "docs"), alternate);
+    expect(await place(f, alternate)).toEqual({ value: null });
+    expect(existsSync(f.calls)).toBe(false);
+    return;
+  }
+
+  const destination = join(f.root, "different-default");
+  const sibling = join(f.cwd, "next");
+  if (replaced === "root") {
+    await repo(destination, origin);
+    await pair(f, { id: "worker-other", preferred: "current", defaultRoot: destination, currentWorkspace: true, workspace });
+  } else {
+    await mkdir(sibling);
+  }
+  const direct = join(f.root, "SOURCE", "PROJECT", "DOCS");
+  const alias = join(f.root, "spelled-alias");
+  await symlink(alternate, alias);
+  for (const path of [direct, alias, join(f.cwd, "DOCS")]) {
+    expect(await place(f, path)).toEqual({ value: {
+      workerId: "worker-current", stateDir: "/worker/worker-current/state", repoId: f.repoId, subdir: "docs", ...workspace,
+    } });
+  }
+  const before = await readFile(f.calls, "utf8");
+  const original = replaced === "root" ? f.cwd : join(f.cwd, "docs");
+  await rename(original, `${original}-original`);
+  await symlink(replaced === "root" ? destination : sibling, original);
+
+  for (const path of [direct, alias, join(f.cwd, "DOCS")]) {
+    expect(await place(f, path)).toEqual({ error: expect.stringContaining("original local checkout") });
+  }
+  expect(await place(f, alias, { target: "local" })).toEqual({ value: null });
+  expect(await readFile(f.calls, "utf8")).toBe(before);
 });
 
 test.each([false, true])("a same-origin, same-revision second checkout needs explicit remote placement (%s)", async explicit => {
@@ -423,8 +604,52 @@ test("concurrent remote admissions reserve distinct one-slot workers before eith
   const f = await setup();
   await pair(f, { id: "worker-a" });
   await pair(f, { id: "worker-b" });
-  expect(await place(f, f.cwd, { target: "remote" }, 2)).toEqual({ value: ["worker-a", "worker-b"] });
+  expect(await place(f, f.cwd, { target: "remote" }, { count: 2 })).toEqual({ value: ["worker-a", "worker-b"] });
 });
+
+test.each(["same checkout queued", "capacity reserved by another repo"] as const)("multi-slot placement skips a worker with %s", async reason => {
+  const f = await setup();
+  const otherRepoId = "c".repeat(64);
+  const repos = [{ id: f.repoId, cwd: f.workerRepo }, { id: otherRepoId, cwd: join(f.root, "worker", "other") },
+    { id: "d".repeat(64), cwd: join(f.root, "worker", "third") }];
+  const sameCheckout = reason === "same checkout queued";
+  const a = await pair(f, { id: "worker-a", capacity: 2, repos, live: { active: sameCheckout ? 0 : 1 } });
+  const b = await pair(f, { id: "worker-b", capacity: 2, repos });
+  const queued = [
+    { workerId: a.description.workerId, repoId: sameCheckout ? f.repoId : otherRepoId },
+    { workerId: b.description.workerId, repoId: otherRepoId },
+  ];
+
+  expect(await place(f, f.cwd, { target: "remote" }, { queued })).toEqual({ value: {
+    workerId: b.description.workerId, stateDir: b.description.stateDir, repoId: f.repoId, revision: git(f.cwd, "rev-parse", "HEAD"), subdir: "",
+  } });
+});
+
+test.each(["exact occupancy", "another generation", "another lane", "another checkout", "legacy count", "incomplete snapshot", "same checkout queued"] as const)(
+  "scoped capacity accounts for a pending open with %s", async observation => {
+    const f = await setup();
+    const otherRepoId = "c".repeat(64);
+    const revision = git(f.cwd, "rev-parse", "HEAD");
+    const opening: WorkerLaneRef = {
+      laneId: "lane-already-opening", generation: 2, repoId: observation === "same checkout queued" ? f.repoId : otherRepoId,
+      revision, subdir: "",
+    };
+    const occupancy = observation === "legacy count" ? undefined : [{
+      ...opening,
+      ...(observation === "another generation" && { generation: 1 }),
+      ...(observation === "another lane" && { laneId: "lane-different" }),
+      ...(observation === "another checkout" && { repoId: f.repoId }),
+    }];
+    const active = observation === "incomplete snapshot" ? 2 : 1;
+    const { description } = await pair(f, { id: "worker-a", capacity: active + 1, preferred: true, live: { active, occupancy },
+      repos: [{ id: f.repoId, cwd: f.workerRepo }, { id: otherRepoId, cwd: join(f.root, "worker", "other") }] });
+    const { workerId, stateDir } = description;
+
+    expect(await place(f, f.cwd, undefined, { queued: [{ workerId, stateDir, ...opening }] })).toEqual({
+      value: observation === "exact occupancy" ? { workerId, stateDir, repoId: f.repoId, revision, subdir: "" } : null,
+    });
+  },
+);
 
 test("remote placement refuses identical repository basenames under different owners before SSH", async () => {
   const f = await setup();

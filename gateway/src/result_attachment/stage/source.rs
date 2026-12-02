@@ -8,7 +8,7 @@ use std::{
 use nix::{fcntl::{AtFlags, OFlag, openat}, sys::stat::{Mode, SFlag, fstatat}};
 
 use crate::{
-    result_attachment::{READ_ENTRY, entry_type, same_entry, same_file},
+    result_attachment::{READ_ENTRY, entry_type, file_identity, same_entry, same_file},
     server::transport::private_paths::open_directory,
 };
 
@@ -23,6 +23,7 @@ pub(super) struct Source<'a> {
     pub(super) directories: &'a [&'a str],
     pub(super) name: &'a str,
     pub(super) private_paths: &'a [PathBuf],
+    pub(super) workspace_identity: Option<&'a str>,
 }
 
 pub(super) struct OpenSource {
@@ -52,6 +53,10 @@ impl Source<'_> {
             return Err(ROOT_CHANGED);
         }
         let mut directory = File::from(open_directory(self.cwd).map_err(|_| ROOT_CHANGED)?);
+        if let Some(expected) = self.workspace_identity
+            && file_identity(&directory.metadata().map_err(|_| ROOT_CHANGED)?) != expected {
+            return Err(ROOT_CHANGED);
+        }
         let mut path = self.cwd.to_path_buf();
         let leaf = self.directories.iter().fold(path.clone(), |path, name| path.join(name)).join(self.name);
         let mut private = Vec::with_capacity(self.private_paths.len());
