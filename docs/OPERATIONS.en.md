@@ -537,21 +537,25 @@ previous layout still work. To prepare only omp-superkit again, run:
 bun run prepare:ulw
 ```
 
-`upstream/super.json` specifies the official remote and `checkIntervalMs: 3600000` (one hour).
-Installation checks the remote's **default branch HEAD**. A production Gateway needs a
+`upstream/super.json` specifies the official GitHub release source and
+`checkIntervalMs: 3600000` (one hour). Installation checks GitHub's **latest stable
+release** and verifies its packaged ZIP against the published SHA-256. Unreleased
+commits are not installed. A production Gateway needs a
 valid active installation before startup. Once it confirms that, it starts IPC and the
-head first, checks the remote in the background, and then checks hourly for new commits
+head first, checks the remote in the background, and then checks hourly for new releases
 to prepare and activate. A slow or unreachable upstream does not delay startup if the
 Gateway already has a valid active installation. Ordinary code checks for updates; this
 is not a model watchdog, does not run a work lane, and does not authorize messenger bot
-login. Git and dependency downloads need network access. The process does not modify the
+login. Preparation needs `curl`, `git`, and `unzip` on PATH, and network access for
+GitHub and any package dependencies. The process does not modify the
 user's omp-superkit checkout, global OMP installation or configuration, or shared prompt
 sources.
 
 Only an immutable revision that passes preparation and the offline composition probe is
-activated, and activation is atomic. Once a revision is active, only fast-forwards from
-the same remote are allowed. The same check applies to the official `omp-ulw` →
-`omp-superkit` rename. Failures, rewinds, and divergence leave the previous revision active.
+activated, and activation is atomic. An existing commit-based installation remains
+usable. The next release must come from the same remote and tag the active commit or
+a descendant; this also applies across the official `omp-ulw` → `omp-superkit` rename.
+Failures, rewinds, and divergence leave the previous package active.
 See the [design](design/execution.md#managed-omp-superkit-integration) for the lock, staging,
 and probe contracts. Do not bypass them by manually editing the managed pointer or lock.
 If there is no valid active revision, `start` fails before activating adapters. Recover
@@ -564,11 +568,11 @@ To check installation status without network access, run:
 bun run prepare:ulw -- --status
 ```
 
-The Gateway status response's `ulw` fields distinguish `revision`, `packagePath`,
-`upstreamRevision`, `checkedAt`, `error`, and `updating`. `injected` appears only for test
-injection. `revision` and `packagePath` identify the **active package the next new Host
-will use**, not the version of every running Host. `upstreamRevision` is the last observed
-remote result; read it alongside `checkedAt`, `error`, and `updating`. A failed or
+The Gateway status response's `ulw` fields `releaseTag`, `revision`, and `packagePath`
+identify the **active package the next new Host will use**, not the version of every
+running Host. `releaseTag` is null for a legacy commit-based installation.
+`upstreamReleaseTag` and `upstreamRevision` describe the last remote check; read them
+alongside `checkedAt`, `error`, and `updating`. `injected` appears only for test injection. A failed or
 unperformed remote check does not show as a confirmed match with the latest version.
 In `omp-sa status --config FILE`, `gateway.head.loadedSuperkitPath` is the package path
 verified when the connected head's actual OMP session started. If it differs from

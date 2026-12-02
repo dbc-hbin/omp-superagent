@@ -110,7 +110,7 @@ export class GatewayService {
   private monitor?: ReturnType<typeof setInterval>;
   private updateMonitor?: ReturnType<typeof setInterval>;
   private updating?: Promise<void>;
-  private ulw: ManagedUlwStatus = { revision: null, packagePath: null, upstreamRevision: null,
+  private ulw: ManagedUlwStatus = { revision: null, releaseTag: null, packagePath: null, upstreamRevision: null, upstreamReleaseTag: null,
     checkedAt: null, error: null, updating: false };
   private closing?: Promise<void>;
   private stopTask?: Promise<void>;

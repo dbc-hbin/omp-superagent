@@ -22,20 +22,31 @@ const FIXTURE_ROOT: &str = "OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT";
 #[serde(rename_all = "camelCase")]
 struct Manifest {
     repository: String,
-    #[serde(rename = "ref")]
-    reference: String,
+    release_api: String,
     directory: PathBuf,
     check_interval_ms: u64,
     command_timeout_ms: u64,
     probe_timeout_ms: u64,
-    materialize: Value,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct ReleaseIdentity {
+    tag: String,
+    sha256: String,
+}
+
+fn is_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
 }
 
 #[derive(Deserialize)]
 struct Revision {
     revision: String,
     repository: String,
-    branch: String,
+    branch: Option<String>,
+    release: Option<ReleaseIdentity>,
 }
 
 pub(super) struct Ulw {
@@ -61,12 +72,12 @@ impl Ulw {
         let manifest: Manifest = read_json(&config.root.join("upstream/super.json"))?;
         ensure!(
             !manifest.repository.is_empty()
-                && manifest.reference == "HEAD"
+                && (manifest.release_api.starts_with("https://")
+                    || manifest.release_api.starts_with("http://"))
                 && !manifest.directory.as_os_str().is_empty()
                 && manifest.check_interval_ms >= 60_000
                 && manifest.command_timeout_ms >= 1_000
-                && manifest.probe_timeout_ms >= 1_000
-                && (manifest.materialize.is_null() || manifest.materialize.is_string()),
+                && manifest.probe_timeout_ms >= 1_000,
             "Invalid managed ULW manifest"
         );
         let root_fixture = env::var_os(FIXTURE_ROOT)
@@ -111,18 +122,36 @@ impl Ulw {
             .context("Mandatory managed ULW is not installed; run bun run prepare:ulw")?;
         ensure!(
             (40..=64).contains(&active.revision.len())
-                && active
-                    .revision
-                    .bytes()
-                    .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
-                && !active.repository.is_empty()
-                && !active.branch.is_empty(),
+                && is_hex(&active.revision)
+                && !active.repository.is_empty(),
             "Invalid managed ULW active pointer"
         );
-        let directory = self.root.join("revisions").join(&active.revision);
+        let directory = match &active.release {
+            Some(release) => {
+                ensure!(
+                    !release.tag.is_empty()
+                        && release.sha256.len() == 64
+                        && is_hex(&release.sha256),
+                    "Invalid managed ULW active release pointer"
+                );
+                self.root.join("releases").join(&release.sha256)
+            }
+            None => {
+                ensure!(
+                    active
+                        .branch
+                        .as_ref()
+                        .is_some_and(|branch| !branch.is_empty()),
+                    "Invalid managed ULW active pointer"
+                );
+                self.root.join("revisions").join(&active.revision)
+            }
+        };
         let provenance: Revision = read_json(&directory.join("provenance.json"))?;
         ensure!(
-            provenance.revision == active.revision && provenance.repository == active.repository,
+            provenance.revision == active.revision
+                && provenance.repository == active.repository
+                && provenance.release == active.release,
             "Managed ULW provenance does not match its active pointer"
         );
         Ok((active, directory.join("package")))
@@ -138,7 +167,8 @@ impl Ulw {
     pub fn status(&self) -> Result<Value> {
         if let Some(path) = &self.package_fixture {
             return Ok(
-                json!({"revision": null, "packagePath": path, "upstreamRevision": null,
+                json!({"revision": null, "releaseTag": null, "packagePath": path,
+                "upstreamRevision": null, "upstreamReleaseTag": null,
                 "checkedAt": null, "error": null, "updating": false, "injected": true}),
             );
         }
@@ -149,8 +179,10 @@ impl Ulw {
         } else {
             Value::Null
         };
+        let release_tag = active.release.as_ref().map(|release| &release.tag);
         Ok(
-            json!({"revision": active.revision, "packagePath": package, "upstreamRevision": saved["upstreamRevision"],
+            json!({"revision": active.revision, "releaseTag": release_tag, "packagePath": package,
+            "upstreamRevision": saved["upstreamRevision"], "upstreamReleaseTag": saved["upstreamReleaseTag"],
             "checkedAt": saved["checkedAt"], "error": saved["error"], "updating": saved["updating"] == true}),
         )
     }
@@ -214,4 +246,63 @@ fn validate_package(path: &Path) -> Result<PathBuf> {
         "Managed ULW skills are missing"
     );
     Ok(canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn loads_legacy_and_release_packages_and_reports_active_and_observed_tags() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        fs::write(
+            root.join("owner.json"),
+            br#"{"owner":"omp-superagent-managed-ulw-v1"}"#,
+        )?;
+        let ulw = Ulw {
+            root: root.clone(),
+            package_fixture: None,
+            root_fixture: false,
+            interval: Duration::from_secs(3600),
+        };
+        let revision = "a".repeat(40);
+        let digest = "b".repeat(64);
+        let legacy = root.join("revisions").join(&revision);
+        let released = root.join("releases").join(&digest);
+        fs::write(
+            root.join("status.json"),
+            br#"{"upstreamReleaseTag":"v1.2.4"}"#,
+        )?;
+        for (directory, metadata, tag) in [
+            (legacy, json!({"branch": "refs/heads/main"}), Value::Null),
+            (
+                released,
+                json!({"release": {"tag": "v1.2.3", "sha256": digest}}),
+                json!("v1.2.3"),
+            ),
+        ] {
+            let package = directory.join("package");
+            fs::create_dir_all(package.join("skills"))?;
+            fs::write(package.join("index.ts"), "")?;
+            fs::write(
+                package.join("package.json"),
+                br#"{"name":"omp-superkit","omp":{"extensions":["./index.ts"]}}"#,
+            )?;
+            let mut pointer = metadata;
+            pointer["revision"] = json!(revision);
+            pointer["repository"] = json!("https://github.com/dbc-hbin/omp-superkit.git");
+            let bytes = serde_json::to_vec(&pointer)?;
+            fs::write(directory.join("provenance.json"), &bytes)?;
+            fs::write(root.join("active.json"), &bytes)?;
+            assert_eq!(ulw.package()?, package);
+            let status = ulw.status()?;
+            assert_eq!(status["packagePath"], json!(package));
+            assert_eq!(status["releaseTag"], tag);
+            assert_eq!(status["upstreamReleaseTag"], "v1.2.4");
+        }
+        Ok(())
+    }
 }

@@ -705,13 +705,21 @@ does not stand in for its missing canonical command.
 
 [Preparation](../../scripts/prepare-super.ts) runs during `postinstall` or
 `bun run prepare:ulw`, even if OMP is not installed. The
-[declared remote](../../upstream/super.json) is the official `omp-superkit`
-repository. [Managed installation](../../src/omp/managed-super.ts) and duplicate
-detection recognize both `omp-superkit` and the legacy `omp-ulw` package ID.
+[declared source](../../upstream/super.json) is the official `omp-superkit`
+repository's GitHub latest stable release. The installer uses the packaged ZIP,
+not GitHub's source archives or the default branch. The packaging contract was
+verified against [v0.1.0](https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.1.0)
+at `79076625ffc145b757a3b93ece209a0ef667895d`; the ZIP includes the materialized
+frontend references. [Managed installation](../../src/omp/managed-super.ts) and
+duplicate detection recognize both `omp-superkit` and the legacy `omp-ulw` package ID.
 
-Stage the observed revision and its dependencies in a project-owned immutable
-package. Ignore arbitrary dependency lifecycle scripts; run defined
-materialization and an [offline native prompt-composition probe](../../src/managed-super-probe.ts)
+Verify the ZIP against the release asset's SHA-256 and stage it in a project-owned
+immutable package keyed by that digest. Record the release tag, digest and tagged
+commit in the active pointer and provenance. Git resolves the tag and verifies
+ancestry but does not provide installed files. Existing commit-based pointers
+remain readable; the first eligible release is prepared separately, even if it
+tags the same commit. Ignore arbitrary dependency lifecycle scripts and run an
+[offline native prompt-composition probe](../../src/managed-super-probe.ts)
 for ordinary and explicitly activated operation. With identical inputs, the probe
 requires the supported model's instructions to differ from the no-model result,
 without depending on preset wording. For the canonical layout the probe checks
@@ -721,8 +729,9 @@ workflow pointers identify the invoked command and its installed skill. At
 Superkit removed the legacy aliases and switched pointer tags to canonical
 names. Older layouts still use the full legacy skills. Serialize preparation via
 the update lock and atomically publish `active.json` only after validation.
-Once installed, activate only fast-forward revisions from the same source;
-retain the last valid active revision and report failures. Do not delete older
+Once installed, activate only releases from the same source whose tagged commit
+matches or is a descendant of the active commit. Retain the last valid active
+package and report failures. Do not delete older
 packages or rewrite a user's checkout or global settings.
 
 A production Gateway requires a valid active installation before adapter

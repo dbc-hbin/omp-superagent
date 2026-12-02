@@ -464,17 +464,19 @@ export PATH="$PWD/.upstream/toolchain/node_modules/.bin:$PATH"
 bun run prepare:ulw
 ```
 
-설정은 `upstream/super.json`의 공식 원격과 `checkIntervalMs: 3600000`(1시간)이다. 설치 때 원격의
-**기본 브랜치 HEAD**를 확인한다. production Gateway 시작에는 이미 유효한 active 설치가
+`upstream/super.json`에 공식 GitHub 릴리스 주소와 `checkIntervalMs: 3600000`(1시간)이 지정되어 있다.
+설치할 때 GitHub의 **최신 정식 릴리스**를 확인하고 배포 ZIP을 공개된 SHA-256으로 검증한다.
+릴리스되지 않은 커밋은 설치하지 않는다. production Gateway 시작에는 이미 유효한 active 설치가
 필요하다. 이를 확인하면 IPC/head를 먼저 시작하고 startup 원격 확인은 백그라운드로 수행하며,
-이후 매시간 새 커밋을 확인해 준비·활성화한다. 느리거나 접근 불가능한 upstream 때문에 정상
+이후 매시간 새 릴리스를 확인해 준비·활성화한다. 느리거나 접근 불가능한 upstream 때문에 정상
 active가 있는 Gateway 시작을 기다리게 하지 않는다. 이는 일반 코드의 업데이트 확인이지 모델 watchdog·작업 레인 실행이나
-메신저 봇 로그인 허가가 아니다. Git·의존성 다운로드에 네트워크가 필요하며 사용자 omp-superkit
-checkout, 전역 OMP 설치·설정, 공유 프롬프트 원본은 수정하지 않는다.
+메신저 봇 로그인 허가가 아니다. 설치에는 PATH의 `curl`, `git`, `unzip`과 GitHub 및 의존성 다운로드용
+네트워크가 필요하다. 사용자 omp-superkit checkout, 전역 OMP 설치·설정, 공유 프롬프트 원본은 수정하지 않는다.
 
 준비·offline composition probe가 성공한 immutable revision만 원자적으로 활성화한다.
-기존 active 이후에는 같은 원격의 fast-forward만 허용하며, 공식 `omp-ulw` → `omp-superkit`
-이름 변경에도 같은 검사를 적용한다. 실패·rewind·divergence는 이전 active를 보존한다.
+기존 커밋 기반 설치는 그대로 사용할 수 있다. 이후에는 같은 원격에서 기존 활성 커밋이나
+그 후속 커밋을 태그한 릴리스만 활성화한다. 공식 `omp-ulw` → `omp-superkit` 이름 변경에도
+같은 검사를 적용한다. 실패·rewind·divergence는 이전 활성 패키지를 보존한다.
 상세 lock·staging·probe 계약은 [설계](design/execution.md#managed-omp-superkit-integration)를 따른다.
 관리 pointer/lock을 수동 편집해 우회하지 않는다. active가 없거나 무효면 start는 어댑터
 활성화 전에 실패하므로 `bun run prepare:ulw`로 먼저 복구한다. doctor는 원격 최신성이나
@@ -486,10 +488,10 @@ loader 성공을 검사하지 않는다. 이전 revision은 자동 삭제하지 
 bun run prepare:ulw -- --status
 ```
 
-Gateway 상태 응답의 `ulw`는 `revision`, `packagePath`, `upstreamRevision`, `checkedAt`,
-`error`, `updating`을 구분한다(`injected`는 테스트용 주입인 경우에만 표시). `revision`과
-`packagePath`는 **다음 새 Host가 사용할 active package**이며 실행 중 모든 Host의 버전이 아니다.
-`upstreamRevision`은 마지막 확인한 원격 결과이고 `checkedAt`·`error`·`updating`과 함께 읽는다.
+Gateway 상태 응답의 `ulw`에서 `releaseTag`, `revision`, `packagePath`는 **다음 새 Host가 사용할
+활성 패키지**를 가리키며 실행 중 모든 Host의 버전이 아니다. 이전 커밋 기반 설치의 `releaseTag`는
+`null`이다. 마지막 원격 조회의 `upstreamReleaseTag`·`upstreamRevision`은
+`checkedAt`·`error`·`updating`과 함께 읽는다(`injected`는 테스트용 주입인 경우에만 표시).
 원격 조회 실패·미확인을 최신 일치로 표시하지 않는다. `omp-sa status --config FILE`의
 `gateway.head.loadedSuperkitPath`는 연결된 head의 실제 OMP 세션이 시작할 때 확인한 패키지 경로다.
 이 경로와 `gateway.ulw.packagePath`가 다르면 head는 아직 이전 버전을 쓰고 있다.

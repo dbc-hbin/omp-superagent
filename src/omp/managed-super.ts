@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -10,6 +11,8 @@ import type { NativeProfile, NativeProfileBinding, NativeProfilePaths } from "./
 const projectRoot = fileURLToPath(new URL("../../", import.meta.url));
 const ownership = "omp-superagent-managed-ulw-v1";
 const hash = /^[0-9a-f]{40,64}$/;
+const sha256 = /^[0-9a-f]{64}$/;
+const releaseVersion = /^v(\d+\.\d+\.\d+)$/;
 export const MANAGED_ULW_ENV = "OMP_SUPERAGENT_MANAGED_ULW_PATH";
 // Only explicitly injected fixtures propagate. The per-Host revision marker above
 // is informational: a new lane must resolve the current active revision afresh.
@@ -18,23 +21,25 @@ export const MANAGED_ULW_FIXTURE_ROOT_ENV = "OMP_SUPERAGENT_TEST_MANAGED_ULW_ROO
 
 export interface UlwManifest {
   repository: string;
-  ref: "HEAD";
+  releaseApi: string;
   directory: string;
   checkIntervalMs: number;
   commandTimeoutMs: number;
   probeTimeoutMs: number;
-  materialize: string | null;
 }
 export interface ManagedUlwStatus {
   revision: string | null;
+  releaseTag: string | null;
   packagePath: string | null;
   upstreamRevision: string | null;
+  upstreamReleaseTag: string | null;
   checkedAt: string | null;
   error: string | null;
   updating: boolean;
   injected?: boolean;
 }
-interface ActiveRevision { revision: string; repository: string; branch: string; preparedAt: string }
+type ReleaseIdentity = { readonly tag: string; readonly sha256: string };
+interface ActiveRevision { revision: string; repository: string; branch?: string; release?: ReleaseIdentity; preparedAt: string }
 interface PackageManifest {
   name?: string;
   omp?: { extensions?: string[]; skills?: string[]; [key: string]: unknown };
@@ -57,11 +62,10 @@ function matchesUlwRepository(previous: string, current: string): boolean {
 
 export function readUlwManifest(manifestPath = join(projectRoot, "upstream/super.json")): UlwManifest {
   const value = JSON.parse(readFileSync(manifestPath, "utf8")) as UlwManifest;
-  if (!value.repository || value.ref !== "HEAD" || !value.directory ||
+  if (!value.repository || typeof value.releaseApi !== "string" || !/^https?:\/\//.test(value.releaseApi) || !value.directory ||
       !Number.isSafeInteger(value.checkIntervalMs) || value.checkIntervalMs < 60_000 ||
       !Number.isSafeInteger(value.commandTimeoutMs) || value.commandTimeoutMs < 1_000 ||
-      !Number.isSafeInteger(value.probeTimeoutMs) || value.probeTimeoutMs < 1_000 ||
-      !(value.materialize === null || typeof value.materialize === "string"))
+      !Number.isSafeInteger(value.probeTimeoutMs) || value.probeTimeoutMs < 1_000)
     throw new Error("Invalid managed ULW manifest");
   return value;
 }
@@ -78,9 +82,19 @@ function assertOwned(root: string): void {
 function readActive(root: string): ActiveRevision | null {
   try {
     const value = JSON.parse(readFileSync(join(root, "active.json"), "utf8")) as ActiveRevision;
-    if (!hash.test(value.revision) || !value.repository || !value.branch) throw new Error("Invalid managed ULW active pointer");
+    if (!hash.test(value.revision) || !value.repository ||
+        (value.release === undefined ? !value.branch
+          : !value.release || typeof value.release.tag !== "string" || !releaseVersion.test(value.release.tag) ||
+            typeof value.release.sha256 !== "string" || !sha256.test(value.release.sha256)))
+      throw new Error("Invalid managed ULW active pointer");
     return value;
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+}
+function installationDirectory(root: string, active: ActiveRevision): string {
+  return active.release ? join(root, "releases", active.release.sha256) : join(root, "revisions", active.revision);
+}
+function sameRelease(a?: ReleaseIdentity, b?: ReleaseIdentity): boolean {
+  return a?.tag === b?.tag && a?.sha256 === b?.sha256;
 }
 export function readManagedUlwPackage(packagePath: string) {
   if (!isAbsolute(packagePath)) throw new Error("Managed ULW package must have an absolute path");
@@ -109,9 +123,10 @@ export function activeManagedUlw(options: ManagedUlwOptions = {}): string {
   }
   const active = readActive(root);
   if (!active) throw new Error("Mandatory managed ULW is not installed; run bun run prepare:ulw");
-  const revisionRoot = join(root, "revisions", active.revision);
+  const revisionRoot = installationDirectory(root, active);
   const provenance = JSON.parse(readFileSync(join(revisionRoot, "provenance.json"), "utf8")) as ActiveRevision;
-  if (provenance.revision !== active.revision || provenance.repository !== active.repository)
+  if (provenance.revision !== active.revision || provenance.repository !== active.repository ||
+      !sameRelease(provenance.release, active.release))
     throw new Error("Managed ULW provenance does not match its active pointer");
   return validateManagedUlwPackage(join(revisionRoot, "package"));
 }
@@ -121,8 +136,9 @@ export function managedUlwStatus(options: ManagedUlwOptions = {}): ManagedUlwSta
   try { saved = JSON.parse(readFileSync(join(root, "status.json"), "utf8")); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   const active = readActive(root);
-  return { revision: active?.revision ?? null, packagePath: active ? join(root, "revisions", active.revision, "package") : null,
-    upstreamRevision: saved.upstreamRevision ?? null, checkedAt: saved.checkedAt ?? null,
+  return { revision: active?.revision ?? null, releaseTag: active?.release?.tag ?? null,
+    packagePath: active ? join(installationDirectory(root, active), "package") : null,
+    upstreamRevision: saved.upstreamRevision ?? null, upstreamReleaseTag: saved.upstreamReleaseTag ?? null, checkedAt: saved.checkedAt ?? null,
     error: saved.error ?? null, updating: saved.updating ?? false };
 }
 async function atomicJson(path: string, value: unknown): Promise<void> {
@@ -161,6 +177,44 @@ async function run(args: string[], cwd: string, timeout: number, env?: Record<st
   const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   if (exit !== 0) throw new Error(`${args[0]} ${args[1] ?? ""} failed (${exit}): ${stderr.slice(-2000)}`);
   return stdout.trim();
+}
+function download(url: string, cwd: string, timeout: number, ...args: string[]): Promise<string> {
+  return run(["curl", "--disable", "--fail", "--silent", "--show-error", "--location", "--max-redirs", "5",
+    "--proto", "=http,https", "--proto-redir", "=https", ...args, "--", url], cwd, timeout);
+}
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+async function latestRelease(manifest: UlwManifest, root: string): Promise<ReleaseIdentity & { readonly url: string }> {
+  const data: unknown = JSON.parse(await download(manifest.releaseApi, root, manifest.commandTimeoutMs,
+    "--header", "Accept: application/vnd.github+json", "--max-filesize", "2097152"));
+  const tag = record(data) ? data.tag_name : undefined;
+  const version = typeof tag === "string" ? releaseVersion.exec(tag)?.[1] : undefined;
+  if (!record(data) || typeof tag !== "string" || !version || data.draft !== false || data.prerelease !== false ||
+      !Array.isArray(data.assets)) throw new Error("ULW upstream did not advertise a stable GitHub release");
+  const assets: unknown[] = data.assets;
+  const matches = assets.filter(asset => record(asset) && asset.name === `omp-superkit-${version}.zip`);
+  const [asset] = matches;
+  const digest = record(asset) && typeof asset.digest === "string" ? /^sha256:([0-9a-f]{64})$/.exec(asset.digest)?.[1] : undefined;
+  if (matches.length !== 1 || !digest || !record(asset) || typeof asset.browser_download_url !== "string" ||
+      !/^https?:\/\//.test(asset.browser_download_url))
+    throw new Error(`Superkit release ${tag} does not have a unique packaged ZIP with a SHA-256 digest`);
+  return { tag, sha256: digest, url: asset.browser_download_url };
+}
+
+async function unpackRelease(release: ReleaseIdentity & { readonly url: string }, stage: string, timeout: number): Promise<string> {
+  const zip = join(stage, "release.zip");
+  await download(release.url, stage, timeout, "--max-filesize", "67108864", "--output", zip);
+  const checksum = createHash("sha256");
+  for await (const chunk of Bun.file(zip).stream()) checksum.update(chunk);
+  if (checksum.digest("hex") !== release.sha256) throw new Error(`Superkit release ${release.tag} ZIP failed SHA-256 verification`);
+  const unpacked = join(stage, "unpacked");
+  await mkdir(unpacked, { mode: 0o700 });
+  await run(["unzip", "-q", zip, "-d", unpacked], stage, timeout);
+  const packagePath = join(unpacked, "omp-superkit");
+  if (!(await lstat(packagePath)).isDirectory()) throw new Error("Superkit ZIP does not contain an omp-superkit package directory");
+  await checkLinks(packagePath);
+  return packagePath;
 }
 async function immutableTree(directory: string): Promise<void> {
   for (const entry of await readdir(directory, { withFileTypes: true })) {
@@ -581,65 +635,60 @@ export async function updateManagedUlw(options: ManagedUlwOptions = {}): Promise
     }
     let stage: string | undefined;
     let upstreamRevision: string | null = null;
+    let upstreamReleaseTag: string | null = null;
     const checkedAt = new Date().toISOString();
     try {
       await atomicJson(join(root, "status.json"), { ...managedUlwStatus(options), checkedAt, updating: true, error: null });
       const git = (args: string[], cwd = root) => run(["git", "-c", "core.hooksPath=/dev/null", ...args], cwd, manifest.commandTimeoutMs,
         { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root, USERPROFILE: root,
           GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" });
-      const remote = await git(["ls-remote", "--symref", manifest.repository, "HEAD"]);
-      const branch = /^ref: (refs\/heads\/[^\s]+)\s+HEAD$/m.exec(remote)?.[1];
-      upstreamRevision = /^([0-9a-f]{40,64})\s+HEAD$/m.exec(remote)?.[1] ?? null;
-      if (!branch || !upstreamRevision) throw new Error("ULW upstream did not advertise an unambiguous default branch and HEAD commit");
       const active = readActive(root);
-      let nextActive: ActiveRevision | undefined;
       if (active && !matchesUlwRepository(active.repository, manifest.repository))
         throw new Error("Managed ULW source repository changed; explicit operator reconciliation required");
-      if (active?.revision === upstreamRevision) {
+      const latest = await latestRelease(manifest, root);
+      const release = { tag: latest.tag, sha256: latest.sha256 };
+      upstreamReleaseTag = release.tag;
+      const ref = `refs/tags/${release.tag}`;
+      const remote = await git(["ls-remote", "--exit-code", "--", manifest.repository, ref, `${ref}^{}`]);
+      const refs = new Map(remote.split("\n").map(line => {
+        const [revision, name] = line.split("\t");
+        return [name, revision];
+      }));
+      const revision = refs.get(`${ref}^{}`) ?? refs.get(ref);
+      if (!revision || !hash.test(revision)) throw new Error(`ULW upstream did not advertise Git tag ${release.tag}`);
+      upstreamRevision = revision;
+      let selected: ActiveRevision;
+      if (active?.revision === upstreamRevision && sameRelease(active.release, release)) {
         activeManagedUlw(options);
+        selected = active;
       } else {
-        const revisionRoot = join(root, "revisions", upstreamRevision);
+        const provenance: ActiveRevision = { revision: upstreamRevision, repository: manifest.repository, release, preparedAt: new Date().toISOString() };
+        const revisionRoot = installationDirectory(root, provenance);
         let preparedRepository: string | undefined;
         try {
-          const provenance = JSON.parse(await readFile(join(revisionRoot, "provenance.json"), "utf8")) as ActiveRevision;
-          if (provenance.revision !== upstreamRevision || !matchesUlwRepository(provenance.repository, manifest.repository))
+          const prepared = JSON.parse(await readFile(join(revisionRoot, "provenance.json"), "utf8")) as ActiveRevision;
+          if (prepared.revision !== upstreamRevision || !matchesUlwRepository(prepared.repository, manifest.repository) ||
+              !sameRelease(prepared.release, release))
             throw new Error("Existing immutable ULW revision has different provenance");
           validateManagedUlwPackage(join(revisionRoot, "package"));
-          preparedRepository = provenance.repository;
+          preparedRepository = prepared.repository;
         } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-        const provenance: ActiveRevision = { revision: upstreamRevision, repository: manifest.repository, branch, preparedAt: new Date().toISOString() };
         stage = await mkdtemp(join(root, ".stage-"));
-        const source = join(stage, preparedRepository ? "ancestry" : "source");
         const distribution = join(stage, "distribution");
         const packagePath = join(preparedRepository ? revisionRoot : distribution, "package");
-        if (!preparedRepository) await mkdir(packagePath, { recursive: true, mode: 0o700 });
-        // A previously prepared revision may have been active before a remote
-        // rewind. Do not bypass ancestry merely because its files already exist.
-        if (!preparedRepository || active) {
-          await git(["clone", "--no-checkout", "--no-local", manifest.repository, source]);
-          await git(["fetch", "origin", upstreamRevision], source);
-        }
-        if (!preparedRepository) {
-          await git(["checkout", "--detach", upstreamRevision], source);
-          if (await git(["rev-parse", "HEAD"], source) !== upstreamRevision) throw new Error("ULW checkout revision changed while staging");
-        }
-        if (active) {
-          try { await git(["merge-base", "--is-ancestor", active.revision, upstreamRevision], source); }
+        // Use Git only to verify ancestry, never to supply the installed files.
+        if (active && active.revision !== upstreamRevision) {
+          const ancestry = join(stage, "ancestry");
+          await git(["init", "--bare", ancestry]);
+          await git(["fetch", "--no-tags", "--", manifest.repository, ref], ancestry);
+          if (await git(["rev-parse", "FETCH_HEAD^{commit}"], ancestry) !== upstreamRevision)
+            throw new Error("ULW release tag changed during ancestry verification");
+          try { await git(["merge-base", "--is-ancestor", active.revision, upstreamRevision], ancestry); }
           catch { throw new Error("ULW upstream update is not a provable fast-forward; explicit operator reconciliation required"); }
         }
         if (!preparedRepository) {
-          await git(["submodule", "update", "--init", "--recursive", "--depth=1"], source);
-          await checkLinks(source);
-          // Export tracked runtime/resources, not .git, dev node_modules, or the
-          // user's checkout. Gitlinks are only build inputs for materialization.
-          const archive = join(stage, "source.tar");
-          await git(["archive", "--format=tar", `--output=${archive}`, "HEAD"], source);
-          await run(["tar", "-xf", archive, "-C", packagePath], stage, manifest.commandTimeoutMs);
-          if (manifest.materialize) {
-            const materialize = resolve(source, manifest.materialize);
-            if (!materialize.startsWith(source + sep)) throw new Error("ULW materializer leaves source checkout");
-            await run([process.execPath, materialize, "--target-root", join(packagePath, "skills/frontend")], source, manifest.commandTimeoutMs);
-          }
+          await mkdir(distribution, { mode: 0o700 });
+          await rename(await unpackRelease(latest, stage, manifest.commandTimeoutMs), packagePath);
           const pkgPath = join(packagePath, "package.json");
           const pkg = JSON.parse(await readFile(pkgPath, "utf8")) as PackageManifest;
           pkg.omp = { ...pkg.omp, skills: pkg.omp?.skills ?? ["./skills"] };
@@ -654,26 +703,25 @@ export async function updateManagedUlw(options: ManagedUlwOptions = {}): Promise
         if (!preparedRepository) {
           await writeFile(join(distribution, "provenance.json"), JSON.stringify(provenance, null, 2) + "\n", { mode: 0o444 });
           await immutableTree(packagePath);
-          await mkdir(join(root, "revisions"), { recursive: true, mode: 0o700 });
+          await mkdir(dirname(revisionRoot), { recursive: true, mode: 0o700 });
           await rename(distribution, revisionRoot);
         }
-        nextActive = { ...provenance, repository: preparedRepository ?? provenance.repository };
+        selected = { ...provenance, repository: preparedRepository ?? provenance.repository };
       }
       // Finish fallible staging cleanup/status publication before committing the
       // active pointer, so a failed preparation never reports a rollback after
       // it has already activated a new revision.
       if (stage) { await rm(stage, { recursive: true, force: true }); stage = undefined; }
-      await atomicJson(join(root, "status.json"), { upstreamRevision, checkedAt, updating: false, error: null });
-      const selected = nextActive ?? active!;
-      const result: ManagedUlwStatus = { revision: selected.revision,
-        packagePath: join(root, "revisions", selected.revision, "package"), upstreamRevision, checkedAt, updating: false, error: null };
+      await atomicJson(join(root, "status.json"), { upstreamRevision, upstreamReleaseTag, checkedAt, updating: false, error: null });
+      const result: ManagedUlwStatus = { revision: selected.revision, releaseTag: selected.release?.tag ?? null,
+        packagePath: join(installationDirectory(root, selected), "package"), upstreamRevision, upstreamReleaseTag, checkedAt, updating: false, error: null };
       // The only activation write. Old immutable directories are never pruned:
       // running Hosts and their native children may still import from them.
-      if (nextActive) await atomicJson(join(root, "active.json"), nextActive);
+      if (selected !== active) await atomicJson(join(root, "active.json"), selected);
       return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : "Managed ULW update failed";
-      await atomicJson(join(root, "status.json"), { upstreamRevision, checkedAt, updating: false, error: message });
+      await atomicJson(join(root, "status.json"), { upstreamRevision, upstreamReleaseTag, checkedAt, updating: false, error: message });
       throw new Error(`Managed ULW update failed; previous active revision retained: ${message}`, { cause: error });
     } finally {
       // Never delete an immutable revision or any path outside this invocation's
