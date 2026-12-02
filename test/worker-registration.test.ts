@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import {
-  chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
@@ -230,7 +231,8 @@ test.each(["installed inside checkout", "symlinked CLI"] as const)(
     const install = location === "installed inside checkout" ? repo : join(root, "install");
     if (install !== repo) mkdirSync(install);
     const source = join(import.meta.dir, "../src");
-    cpSync(source, join(install, "src"), { recursive: true });
+    // Bun's recursive copy can misclassify directories on an NFS-backed checkout.
+    execFileSync("/bin/cp", ["-R", source, join(install, "src")]);
     symlinkSync(join(import.meta.dir, "../node_modules"), join(install, "node_modules"));
     if (location === "symlinked CLI") {
       const cli = join(install, "src", "cli.ts");
