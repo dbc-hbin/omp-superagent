@@ -7,7 +7,6 @@ import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, r
 import { createConnection } from "node:net";
 import { basename, delimiter, dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
-import { setImmediate } from "node:timers/promises";
 import type { Approval, DialogResponse, GatewayRestartRecord, GatewayRestartRequest, Inbound, Lane, LaneModel, LanePresetSnapshot, ResolvedLanePreset, MessageActivity, MessageReference, Messenger, OutputRecord, Route, ThreadInfo, ThreadUpdate } from "../src/contracts";
 import { physicalRoute, physicalRouteKey, routeKey } from "../src/contracts";
 import { containsMagicKeyword } from "@oh-my-pi/pi-coding-agent/session/magic-keywords";
@@ -1201,7 +1200,7 @@ describe("remote lane ownership", () => {
     const input = f.attached("5291");
     await f.runtime.receive(input);
     await firstCheck.promise;
-    await setImmediate();
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(checks).toBe(1);
     expect(f.host.prompts).toHaveLength(1);
     expect(f.store.input(f.handoff(input))?.state).toBe("pending");
