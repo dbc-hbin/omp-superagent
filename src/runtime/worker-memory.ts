@@ -6,7 +6,7 @@ import type { Lane, StorePort } from "../contracts";
 import type { prepareWorkerMemoryImport } from "../omp/worker-memory-import";
 import { parseWorkerMemoryPage } from "../worker/worker-memory-page";
 import { workerMemoryCheckoutStamp, workerMemoryRepositoryMatches } from "../worker/worker-repository";
-import type { WorkerProbe, WorkerRegistration } from "../worker/worker-wire";
+import { isDirectWorkspace, type WorkerProbe, type WorkerRegistration } from "../worker/worker-wire";
 import { successful, type RuntimeHost } from "./native-frames";
 
 type Destination = NonNullable<ReturnType<typeof prepareWorkerMemoryImport>>;
@@ -55,7 +55,8 @@ export function workerMemoryStatus(store: StorePort, laneId: string) {
 /** Use the same checkout proof before redirecting a fresh worker bank and before importing it. */
 export async function verifyMemoryCheckout(lane: Pick<Lane, "cwd" | "repoRoot" | "remote">) {
   try {
-    if (!lane.remote || !lane.repoRoot) return;
+    // Direct worker directories have no checkout proof and never use a private memory bank.
+    if (!lane.remote || isDirectWorkspace(lane.remote) || !lane.repoRoot) return;
     const checkout = { ...lane.remote, repoRoot: lane.repoRoot, gitDir: join(lane.repoRoot, ".git") };
     const stamp = workerMemoryCheckoutStamp(lane.cwd, checkout);
     if (!stamp || !await workerMemoryRepositoryMatches(lane.cwd, checkout)) return;
@@ -81,7 +82,7 @@ export async function pullWorkerMemory(store: StorePort, lane: Pick<Lane,
   canIndex(): boolean;
 }) {
   const remote = lane.remote;
-  if (!remote || !lane.sessionId || !lane.repoRoot || join(lane.repoRoot, remote.subdir) !== lane.cwd) return;
+  if (!remote || isDirectWorkspace(remote) || !lane.sessionId || !lane.repoRoot || join(lane.repoRoot, remote.subdir) !== lane.cwd) return;
   try {
     const dest = source.destination();
     if (!dest || !source.current()) return;

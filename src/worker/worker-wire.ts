@@ -8,7 +8,7 @@ import { parseDirectWorkerDestination, parseWorkerDestination, validRemoteComman
 
 /** Only the enrollment CLI chooses destinations/keys. Lane prompts never supply SSH argv. */
 export interface WorkerRepo { readonly id: string; readonly cwd: string }
-/** `direct` workers run over the operator's ordinary SSH login instead of a forced-command key. */
+/** `direct` workers run over the operator's ordinary SSH login and open any directory with the native profile. */
 export type WorkerTransport = "direct";
 export interface WorkerDescription {
   readonly workerId: string; readonly platform: "linux" | "darwin"; readonly stateDir: string;
@@ -30,16 +30,27 @@ export interface WorkerPolicy {
   readonly capacity: number; readonly command: string[];
   readonly direct?: true;
 }
-export interface RemotePlacement {
-  readonly workerId: string; readonly repoId: string; readonly revision: string;
-  readonly subdir: string; readonly stateDir: string;
-}
+/** A restricted worker binds an enrolled clean Git checkout; a direct worker binds an absolute worker directory. */
+export interface WorkerRepoWorkspace { readonly repoId: string; readonly revision: string; readonly subdir: string }
+export interface WorkerDirectWorkspace { readonly cwd: string }
+export type WorkerWorkspace = WorkerRepoWorkspace | WorkerDirectWorkspace;
+export type RemotePlacement = { readonly workerId: string; readonly stateDir: string } & WorkerWorkspace;
 export interface WorkerSelector {
   readonly target?: "local" | "remote"; readonly platform?: "linux" | "darwin"; readonly worker?: string;
+  /** Absolute directory on a direct worker. */
+  readonly cwd?: string;
 }
-export interface WorkerLaneRef {
-  readonly laneId: string; readonly generation: number; readonly repoId: string;
-  readonly revision: string; readonly subdir: string;
+export type WorkerLaneRef = { readonly laneId: string; readonly generation: number } & WorkerWorkspace;
+/** The worker ledger's binding; a direct directory is recorded with its own repoId and empty revision/subdir. */
+export type WorkerRepoLaneRef = { readonly laneId: string; readonly generation: number } & WorkerRepoWorkspace;
+
+export function isDirectWorkspace(workspace: WorkerWorkspace): workspace is WorkerDirectWorkspace {
+  return "cwd" in workspace;
+}
+
+export function workerWorkspace(workspace: WorkerWorkspace): WorkerWorkspace {
+  return isDirectWorkspace(workspace) ? { cwd: workspace.cwd }
+    : { repoId: workspace.repoId, revision: workspace.revision, subdir: workspace.subdir };
 }
 export interface WorkerProbe {
   readonly socket: boolean; readonly sessionFile: boolean; readonly pidAlive: boolean; readonly ownerAlive: boolean;
@@ -67,7 +78,7 @@ const text = Type.String({ minLength: 1 });
 const absolute = Type.String({ pattern: "^/[^\\u0000]*$" });
 export const WorkerDescriptionSchema = Type.Object({
   workerId: text, platform: Type.Union([Type.Literal("linux"), Type.Literal("darwin")]),
-  stateDir: absolute, repos: Type.Array(Type.Object({ id: text, cwd: absolute }), { minItems: 1 }),
+  stateDir: absolute, repos: Type.Array(Type.Object({ id: text, cwd: absolute })),
   capacity: positive, active: natural, transport: Type.Optional(Type.Literal("direct")),
 });
 const probe = Type.Object({
@@ -176,7 +187,7 @@ async function exchange<S extends TSchema>(endpoint: Endpoint, request: object, 
   });
   // On attach, the child can exit after this call returns. Its stdout closure
   // then signals detach to the stock RPC client, never native Host death.
-  void exited.catch(() => {});
+  void exited.catch(() => { });
   const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
   const cancel = () => { child.kill("SIGKILL"); };
   signal?.addEventListener("abort", cancel, { once: true });
@@ -199,8 +210,9 @@ async function exchange<S extends TSchema>(endpoint: Endpoint, request: object, 
   }
 }
 
-export async function workerDescribe(endpoint: Endpoint, workspace?: Pick<WorkerLaneRef, "repoId" | "revision" | "subdir">): Promise<WorkerDescription> {
-  return (await exchange(endpoint, { op: "describe", workspace }, WorkerDescriptionSchema, false)).value;
+export async function workerDescribe(endpoint: Endpoint, workspace?: WorkerWorkspace): Promise<WorkerDescription> {
+  return (await exchange(endpoint, { op: "describe", ...(workspace && { workspace: workerWorkspace(workspace) }) },
+    WorkerDescriptionSchema, false)).value;
 }
 
 export async function lookupWorker(stateDir: string, remote: RemotePlacement): Promise<WorkerRegistration> {
@@ -208,7 +220,8 @@ export async function lookupWorker(stateDir: string, remote: RemotePlacement): P
   const matches = (await listWorkers(stateDir)).filter(reg => reg.description.workerId === remote.workerId);
   const [reg] = matches;
   if (matches.length !== 1 || !reg || reg.description.stateDir !== remote.stateDir
-    || !reg.description.repos.some(repo => repo.id === remote.repoId)) {
+    || (isDirectWorkspace(remote) ? reg.transport !== "direct"
+      : reg.transport === "direct" || !reg.description.repos.some(repo => repo.id === remote.repoId))) {
     throw new Error("Remote lane has no matching verified worker registration");
   }
   return reg;
@@ -221,8 +234,7 @@ export function remoteLanePaths(remote: Pick<RemotePlacement, "stateDir">, laneI
 
 export function workerRef(lane: Pick<Lane, "id" | "remote" | "generation">): WorkerLaneRef {
   if (!lane.remote) throw new Error("Lane is not assigned to a worker");
-  const { repoId, revision, subdir } = lane.remote;
-  return { laneId: lane.id, generation: lane.generation, repoId, revision, subdir };
+  return { laneId: lane.id, generation: lane.generation, ...workerWorkspace(lane.remote) };
 }
 
 export async function workerProbe(reg: WorkerRegistration, ref: WorkerLaneRef, reconcile = false, signal?: AbortSignal): Promise<WorkerProbe> {
@@ -243,3 +255,4 @@ export async function workerConnect(reg: WorkerRegistration, ref: WorkerLaneRef)
   }
   return HostConnection.fromWorker(child.stdout, child.stdin, () => child.kill(), value);
 }
+

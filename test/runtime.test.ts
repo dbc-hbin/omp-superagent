@@ -798,7 +798,7 @@ describe("remote lane ownership", () => {
   function remoteFixture(options: {
     loseOpenAcknowledgement?: boolean; delayFirstOpen?: boolean; busy?: boolean; stream?: boolean; verifyExit?: boolean;
   } = {}) {
-    let placement: RemotePlacement | undefined;
+    let placement: Extract<RemotePlacement, { repoId: string }> | undefined;
     let resident: { ref: WorkerLaneRef; host: HostTransport } | undefined;
     let firstExit: "exact" | "other-generation" | "unverified" | "uncertain" | undefined;
     let availableForPlacement = true;
@@ -813,7 +813,7 @@ describe("remote lane ownership", () => {
         throw new Error("No enrolled worker owns that placement");
       return { destination: "test@worker.invalid", identityFile: join(stateDir, "unused-test-identity"),
         description: { workerId: remote.workerId, platform: "linux", stateDir: remote.stateDir,
-          capacity: 1, active: Number(!!resident), repos: [{ id: remote.repoId, cwd: "/worker/repo" }] } };
+          capacity: 1, active: Number(!!resident), repos: [{ id: placement.repoId, cwd: "/worker/repo" }] } };
     };
     const worker = {
       selectWorkerPlacement: async ({ stateDir }, _cwd, selector) => {

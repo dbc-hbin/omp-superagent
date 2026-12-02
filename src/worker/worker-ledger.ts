@@ -6,7 +6,7 @@ import { Value } from "@sinclair/typebox/value";
 import { releaseCheckout } from "./worker-checkout";
 import { workerMemoryBinding, type WorkerMemoryBinding } from "./worker-memory-storage";
 import { WorkerRefusal } from "./worker-request";
-import type { WorkerLaneRef, WorkerPolicy } from "./worker-wire";
+import type { WorkerPolicy, WorkerRepoLaneRef } from "./worker-wire";
 
 export const workerPid = Type.Integer({ minimum: 1, maximum: 0x7fffffff });
 const sessionId = Type.String({ minLength: 1, maxLength: 512 });
@@ -66,7 +66,7 @@ export type WorkerIdentity = Readonly<Static<typeof identity>>;
 type ReservedReceipt = Extract<WorkerReceipt, { phase: "reserved" }>;
 type Retirement = { readonly sessionId: string; readonly clean: boolean; readonly cleanup: () => void }
   | { readonly journalHeld: true; readonly cleanup: () => void };
-type WorkerSeal = Pick<WorkerLaneRef, "generation" | "repoId" | "revision" | "subdir"> & { readonly repoRoot: string };
+type WorkerSeal = Pick<WorkerRepoLaneRef, "generation" | "repoId" | "revision" | "subdir"> & { readonly repoRoot: string };
 const occupied = "phase NOT IN ('released', 'checkout-released')";
 
 function decode(row: { readonly data: string } | null): WorkerReceipt | null {
@@ -135,7 +135,7 @@ export class WorkerLedger {
       .run(value.laneId, value.phase, JSON.stringify(value));
   }
 
-  #sealedGeneration(ref: WorkerLaneRef, repoRoot: string): number | undefined {
+  #sealedGeneration(ref: WorkerRepoLaneRef, repoRoot: string): number | undefined {
     const seal = this.#db.query<WorkerSeal, [string]>(
       "SELECT generation, repoId, revision, subdir, repoRoot FROM worker_seals WHERE id = ?").get(ref.laneId);
     if (seal && (seal.repoId !== ref.repoId || seal.revision !== ref.revision || seal.subdir !== ref.subdir || seal.repoRoot !== repoRoot))
@@ -143,7 +143,7 @@ export class WorkerLedger {
     return seal?.generation;
   }
 
-  confirmRelease(ref: WorkerLaneRef, repoRoot: string, options: {
+  confirmRelease(ref: WorkerRepoLaneRef, repoRoot: string, options: {
     readonly observed: WorkerReceipt | null; readonly reconcile: boolean;
   }): boolean {
     const confirm = this.#db.transaction(() => {
@@ -164,7 +164,7 @@ export class WorkerLedger {
     return options.reconcile ? confirm.immediate() : confirm();
   }
 
-  reserve(ref: WorkerLaneRef, binding: {
+  reserve(ref: WorkerRepoLaneRef, binding: {
     readonly repoRoot: string; readonly gitDir: string; readonly launchDigest: string; readonly memory?: WorkerMemoryBinding;
   }, previous: WorkerReceipt | null): ReservedReceipt {
     return this.#db.transaction(() => {

@@ -10,7 +10,7 @@ import { main } from "../src/cli";
 import { enrollWorker, readWorkerPolicy } from "../src/worker/worker-enrollment";
 import { addWorker, listWorkers } from "../src/worker/worker-registration";
 import { workerRepositoryIdentity } from "../src/worker/worker-repository";
-import type { WorkerDescription, WorkerLaneRef } from "../src/worker/worker-wire";
+import type { WorkerDescription, WorkerRepoWorkspace } from "../src/worker/worker-wire";
 
 const roots: string[] = [];
 const fixturePublicKey = `ssh-ed25519 ${Buffer.concat([
@@ -76,9 +76,9 @@ test("worker add leaves first-phase keys private and registers only a verified r
   expect(pending.initCommand).toContain(`--head-key '${pending.publicKey}'`);
   expect(listWorkers(options.stateDir)).toEqual([]);
 
-  const scoped: Pick<WorkerLaneRef, "repoId" | "revision" | "subdir">[] = [];
+  const scoped: WorkerRepoWorkspace[] = [];
   await addWorker(enroll, async ({ identityFile = "" }, workspace) => {
-    if (workspace) scoped.push(workspace);
+    if (workspace && !("cwd" in workspace)) scoped.push(workspace);
     expect(lstatSync(identityFile).mode & 0o777).toBe(0o600);
     const result = Bun.spawnSync(["ssh-keygen", "-y", "-f", identityFile],
       { stdin: "ignore", stdout: "pipe", stderr: "pipe" });

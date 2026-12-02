@@ -1,6 +1,7 @@
 import { Type, type Static } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { LanePresetSnapshot } from "../contracts";
+import { validDirectCwd } from "./worker-destination";
 import type { WorkerPolicy } from "./worker-wire";
 
 export class WorkerRefusal extends Error {}
@@ -17,11 +18,13 @@ const workspaceFields = {
   revision: Type.String({ pattern: `^(?:[0-9a-f]{40}|[0-9a-f]{64})${end}` }),
   subdir: Type.String({ maxLength: 2048, pattern: `^[^\\\\\\u0000-\\u001f\\u007f]*${end}` }),
 };
-const workspace = Type.Object(workspaceFields, strict);
-const laneRefSchema = Type.Object({
-  ...workspaceFields, generation,
-  laneId: Type.String({ pattern: `^lane-[A-Za-z0-9_-]{1,48}${end}` }),
-}, strict);
+const directFields = { cwd: Type.String({ minLength: 1, maxLength: 4096 }) };
+const laneFields = { generation, laneId: Type.String({ pattern: `^lane-[A-Za-z0-9_-]{1,48}${end}` }) };
+const workspace = Type.Union([Type.Object(workspaceFields, strict), Type.Object(directFields, strict)]);
+const laneRefSchema = Type.Union([
+  Type.Object({ ...workspaceFields, ...laneFields }, strict),
+  Type.Object({ ...directFields, ...laneFields }, strict),
+]);
 const role = Type.String({ pattern: `^[a-zA-Z][a-zA-Z0-9_-]{0,127}${end}` });
 type NativeLevel = NonNullable<LanePresetSnapshot["defaultThinkingLevel"]>;
 // Worker protocol v1 (host-owner/src/worker_rpc.rs), not the installed catalog.
@@ -48,7 +51,7 @@ const request = Type.Union([
 ]);
 const policySchema = Type.Object({
   workerId: id, stateDir: absolute,
-  repos: Type.Array(Type.Object({ id: repoId, cwd: absolute }, strict), { minItems: 1, maxItems: 128 }),
+  repos: Type.Array(Type.Object({ id: repoId, cwd: absolute }, strict), { maxItems: 128 }),
   capacity: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
   command: Type.Array(text, { minItems: 1, maxItems: 64 }),
   direct: Type.Optional(Type.Literal(true)),
@@ -61,14 +64,17 @@ export function parseWorkerRequest(line: Buffer): Static<typeof request> {
   if (!Value.Check(request, payload)) throw new WorkerRefusal("Invalid worker request");
   if ((payload.op === "open" || payload.op === "attach" || payload.op === "probe" && payload.reconcile) && payload.ref.generation === 0)
     throw new WorkerRefusal("Invalid worker generation");
-  const subdir = payload.op === "describe" ? payload.workspace?.subdir : payload.ref.subdir;
-  if (subdir && subdir.split("/").some(part => part === "" || part === "." || part === ".." || part.toLowerCase() === ".git"))
+  const selected = payload.op === "describe" ? payload.workspace : payload.ref;
+  if (selected && "cwd" in selected) {
+    if (!validDirectCwd(selected.cwd))
+      throw new WorkerRefusal("Invalid worker directory");
+  } else if (selected?.subdir && selected.subdir.split("/").some(part => part === "" || part === "." || part === ".." || part.toLowerCase() === ".git"))
     throw new WorkerRefusal("Invalid worker subdirectory");
   return payload;
 }
 
 export function parseWorkerPolicy(value: unknown): WorkerPolicy {
-  if (!Value.Check(policySchema, value) || !value.command[0]?.startsWith("/"))
+  if (!Value.Check(policySchema, value) || !value.command[0]?.startsWith("/") || (value.direct ? value.repos.length : !value.repos.length))
     throw new WorkerRefusal("Invalid worker policy");
   if (new Set(value.repos.map(repo => repo.id)).size !== value.repos.length)
     throw new WorkerRefusal("Worker policy has duplicate repository identities");

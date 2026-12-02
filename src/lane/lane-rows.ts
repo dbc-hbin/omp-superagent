@@ -3,6 +3,7 @@ import { isAbsolute, normalize } from "node:path";
 import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { Lane } from "../contracts";
+import { validDirectCwd } from "../worker/worker-destination";
 import type { RemotePlacement } from "../worker/worker-wire";
 
 export interface LaneRow {
@@ -11,19 +12,33 @@ export interface LaneRow {
   readonly remote?: string | null;
 }
 
-const remoteSchema = Type.Object({
+const workerFields = {
   workerId: Type.String({ pattern: "^[A-Za-z0-9_-]{1,128}$" }),
+  stateDir: Type.String(),
+};
+const remoteSchema = Type.Union([Type.Object({
+  ...workerFields,
   repoId: Type.String({ pattern: "^[a-f0-9]{64}$" }),
   revision: Type.String({ pattern: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$" }),
   subdir: Type.String({ maxLength: 2048 }),
-  stateDir: Type.String(),
-}, { additionalProperties: false });
+}, { additionalProperties: false }), Type.Object({
+  ...workerFields,
+  // A direct worker directory, interpreted on the worker.
+  cwd: Type.String({ maxLength: 4096 }),
+}, { additionalProperties: false })]);
 
 function parseRemote(json: string): RemotePlacement {
   const parsed: unknown = JSON.parse(json);
   if (!Value.Check(remoteSchema, parsed)
-    || !isAbsolute(parsed.stateDir) || normalize(parsed.stateDir) !== parsed.stateDir || /[\r\n\0]/.test(parsed.stateDir)
-    || /[\\\u0000-\u001f\u007f]/.test(parsed.subdir)
+    || !isAbsolute(parsed.stateDir) || normalize(parsed.stateDir) !== parsed.stateDir || /[\r\n\0]/.test(parsed.stateDir)) {
+    throw new Error("Invalid durable remote lane placement");
+  }
+  if ("cwd" in parsed) {
+    if (!validDirectCwd(parsed.cwd))
+      throw new Error("Invalid durable remote lane placement");
+    return parsed;
+  }
+  if (/[\\\u0000-\u001f\u007f]/.test(parsed.subdir)
     || (parsed.subdir && parsed.subdir.split("/").some(part => !part || part === "." || part === ".." || part.toLowerCase() === ".git"))) {
     throw new Error("Invalid durable remote lane placement");
   }

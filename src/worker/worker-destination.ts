@@ -25,3 +25,10 @@ export function parseDirectWorkerDestination(value: string) {
 export function validRemoteCommand(value: string): boolean {
   return value.trim() === value && value.length > 0 && value.length <= 1024 && !/[\u0000-\u001f\u007f]/.test(value);
 }
+
+/** A direct worker directory: absolute, or relative to the worker account's home (`~`, `~/src/app`). */
+export function validDirectCwd(value: string): boolean {
+  const absolute = value.startsWith("/") || value === "~" || value.startsWith("~/");
+  const normalized = value.split("/").every((part, index) => index === 0 ? true : part !== "" && part !== "." && part !== "..");
+  return absolute && value.length <= 4096 && (value === "/" || normalized) && !/[\u0000-\u001f\u007f\\]/.test(value);
+}

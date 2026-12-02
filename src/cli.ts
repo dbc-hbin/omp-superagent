@@ -30,7 +30,7 @@ Usage:
   omp-sa worker add user@host[:port] [--config FILE] [--default [--local-repo PATH]]
   omp-sa worker add HOST --direct [--remote-command CMD] [--config FILE]
   omp-sa worker init --head-key PUBLIC_KEY --repo PATH [--repo PATH ...]
-  omp-sa worker init --direct --repo PATH [--repo PATH ...] [--capacity N]
+  omp-sa worker init --direct [--capacity N]
   omp-sa worker list [--config FILE]
   omp-sa worker doctor DESTINATION [--config FILE]
 
@@ -86,11 +86,11 @@ Remote workers are opt-in:
   worker doctor checks the exact enrolled destination, current slot counts and, for a default worker, the pinned
   checkout's current Git revision. It does not change enrollment, start work, or verify native Host readiness.
   FILE defaults to ./config.local.json for worker add, list and doctor. Use --default only for default remote placement.
-  Direct workers (--direct) use your ordinary SSH login instead of a dedicated forced-command key: an ssh config
-  alias or Tailscale SSH host works. worker init --direct enrolls the worker's checkouts (and its slot count,
-  default 4) without touching authorized_keys; worker add --direct verifies and registers it from the head.
-  CMD is the worker's omp-sa command line (default omp-sa, e.g. ~/.bun/bin/omp-sa when the non-interactive
-  SSH PATH lacks it). Lanes on a direct worker are placed exactly like on an enrolled one.
+  Direct workers (--direct) use your ordinary SSH login instead: an ssh config alias or Tailscale SSH host works,
+  with no dedicated key, authorized_keys entry or enrolled checkout. HEAD opens any worker directory (placement.cwd),
+  committed or not, under the worker's isolated startup profile. CMD is the worker's omp-sa command line (default omp-sa,
+  e.g. ~/.bun/bin/omp-sa when the non-interactive SSH PATH lacks it). worker init --direct optionally sets
+  the worker's slot count (default 4); worker add --direct creates the policy on first contact.
 
 Owner controls in chat (not shell commands):
   Send /help in Discord or Telegram. In Slack messages replace / with ! (e.g. !help, !status);
@@ -241,17 +241,10 @@ async function workerCommand(args: string[]): Promise<void> {
     }
     case "init": {
       if (operands[0] === "--direct") {
-        const usage = "Usage: omp-sa worker init --direct --repo PATH [--repo PATH ...] [--capacity N]";
-        const repositories: string[] = [];
-        let capacity: number | undefined;
-        for (let index = 1; index < operands.length; index += 2) {
-          const [flag, value] = [operands[index], operands[index + 1]];
-          if (!value || value.startsWith("-")) throw new Error(usage);
-          if (flag === "--repo") repositories.push(value);
-          else if (flag === "--capacity" && capacity === undefined && /^[0-9]+$/.test(value)) capacity = Number(value);
-          else throw new Error(usage);
-        }
-        if (!repositories.length || capacity !== undefined && (capacity < 1 || capacity > 64)) throw new Error(usage);
+        const usage = "Usage: omp-sa worker init --direct [--capacity N]";
+        const { values } = commandFlags(operands.slice(1), usage, "", ["--capacity"]);
+        const capacity = values.has("--capacity") ? Number(values.get("--capacity")) : undefined;
+        if (capacity !== undefined && (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 64)) throw new Error(usage);
         if (process.platform !== "darwin" && process.platform !== "linux") throw new Error("Worker init requires macOS or Linux");
         const { initDirectWorker, resolveDirectOmp } = await import("./worker/worker-direct");
         const { activeManagedUlw } = await import("./omp/managed-super");
@@ -260,9 +253,8 @@ async function workerCommand(args: string[]): Promise<void> {
         const found = resolveDirectOmp(homedir());
         if (!found) throw new Error("Stock omp was not found on PATH, ~/.local/bin or ~/.bun/bin");
         const { executable } = await inspectInstalledOmp([found]);
-        const policy = await initDirectWorker(homedir(), { executable, repositories, ...(capacity && { capacity }) });
-        printJson({ status: "initialized", transport: "direct", workerId: policy.workerId, stateDir: policy.stateDir,
-          repos: policy.repos, capacity: policy.capacity, command: executable });
+        const { workerId, stateDir, capacity: slots } = await initDirectWorker(homedir(), { executable, ...(capacity && { capacity }) });
+        printJson({ status: "initialized", transport: "direct", workerId, stateDir, capacity: slots, command: executable });
         return;
       }
       const usage = "Usage: omp-sa worker init --head-key PUBLIC_KEY --repo PATH [--repo PATH ...]";
@@ -290,10 +282,14 @@ async function workerCommand(args: string[]): Promise<void> {
     }
     case "serve": {
       if (operands.length === 1 && operands[0] === "--direct") {
-        // Run by the account's ordinary SSH login; the policy comes from worker init --direct.
-        const { directWorkerPaths, readDirectWorkerPolicy } = await import("./worker/worker-direct");
-        const policy = readDirectWorkerPolicy(homedir());
-        if (!policy) throw new Error("No direct worker policy; run omp-sa worker init --direct --repo PATH on this worker");
+        // Run by the account's ordinary SSH login. Create the policy on first contact.
+        const { directWorkerPaths, initDirectWorker, readDirectWorkerPolicy, resolveDirectOmp } = await import("./worker/worker-direct");
+        let policy = readDirectWorkerPolicy(homedir());
+        if (!policy) {
+          const executable = resolveDirectOmp(homedir());
+          if (!executable) throw new Error("Stock omp was not found on PATH, ~/.local/bin or ~/.bun/bin; run omp-sa worker init --direct");
+          policy = await initDirectWorker(homedir(), { executable });
+        }
         const { execWorkerBridge } = await import("./worker/worker-bridge");
         return execWorkerBridge(policy, directWorkerPaths(homedir()).path);
       }

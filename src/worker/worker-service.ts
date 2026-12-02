@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { lstatSync, type Stats } from "node:fs";
+import { lstatSync, realpathSync, statSync, type Stats } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startHost } from "../omp/host";
@@ -8,16 +9,19 @@ import { absentWorkerHost, attestWorkerHost, inspectWorkerHost, prepareWorkerJou
   WORKER_ATTEMPT_ENV, WORKER_SESSION_ENV, workerPaths } from "./worker-host";
 import { WorkerLedger, type WorkerJournalDirectory, type WorkerReceipt } from "./worker-ledger";
 import { WORKER_MEMORY_WIRE_ENV } from "./worker-memory-storage";
-import { assertWorkerGitStartup, requireWorkerStartupFlags, workerLaunchProfile, workerManagedUlwPath } from "./worker-profile";
+import { assertWorkerDirectoryStartup, assertWorkerGitStartup, requireWorkerStartupFlags, workerLaunchProfile,
+  workerManagedUlwPath } from "./worker-profile";
 import { parseWorkerPolicy, parseWorkerRequest, WorkerRefusal } from "./worker-request";
-import type { WorkerDescription, WorkerLaneRef, WorkerLaunch, WorkerPolicy, WorkerProbe, WorkerRepo } from "./worker-wire";
+import { isDirectWorkspace, type WorkerDescription, type WorkerLaneRef, type WorkerLaunch, type WorkerPolicy, type WorkerProbe,
+  type WorkerRepo, type WorkerRepoLaneRef, type WorkerWorkspace } from "./worker-wire";
 
 type WorkerLane = {
-  readonly ref: WorkerLaneRef;
+  readonly ref: WorkerRepoLaneRef;
   readonly repo: WorkerRepo;
   readonly paths: ReturnType<typeof workerPaths>;
+  /** A direct worker directory: no enrolled checkout, Git pin or startup isolation. */
+  readonly direct: boolean;
 };
-type Workspace = Pick<WorkerLaneRef, "repoId" | "revision" | "subdir">;
 type WorkerFileIdentity = Pick<Stats, "dev" | "ino">;
 type AttachPermit = {
   readonly generation: number; readonly workerAttempt: string;
@@ -43,16 +47,57 @@ function validateStorage(policy: WorkerPolicy): void {
   workerPaths(policy, `lane-${"0".repeat(24)}`);
 }
 
+/** A direct workspace's ledger identity is its requested absolute path. */
+function directRepo(cwd: string): WorkerRepo {
+  return { id: createHash("sha256").update(JSON.stringify(["directory", cwd])).digest("hex"), cwd };
+}
+
+/** Any existing directory the worker account can use, including uncommitted trees. */
+function directWorkspace(cwd: string): string {
+  let real: string;
+  try {
+    const home = homedir();
+    real = realpathSync(cwd === "~" ? home : cwd.startsWith("~/") ? join(home, cwd.slice(2)) : cwd);
+    if (!statSync(real).isDirectory()) throw new WorkerRefusal("Worker directory is not a directory");
+  } catch (error) {
+    if (error instanceof WorkerRefusal) throw error;
+    throw new WorkerRefusal("Worker directory does not exist or is not accessible");
+  }
+  return real;
+}
+
+/** Per-lane reservation directory: a direct directory may host several lanes, as locally. */
+function directClaimDirectory(policy: WorkerPolicy, laneId: string): string {
+  const claims = join(policy.stateDir, "claims");
+  privateWorkerDirectory(claims, true);
+  const path = join(claims, laneId);
+  privateWorkerDirectory(path, true);
+  return path;
+}
+
 function findRepo(policy: WorkerPolicy, repoId: string): WorkerRepo {
   const repo = policy.repos.find(candidate => candidate.id === repoId);
   if (!repo) throw new WorkerRefusal("Worker repository is not enrolled for this key");
   return repo;
 }
 
-async function describeWorker(policy: WorkerPolicy, workspace?: Workspace): Promise<WorkerDescription> {
+async function describeWorker(policy: WorkerPolicy, workspace?: WorkerWorkspace): Promise<WorkerDescription> {
   const platform = process.platform;
   if (platform !== "linux" && platform !== "darwin") throw new WorkerRefusal("Unsupported worker platform");
   const { workerId, stateDir, repos, capacity } = policy;
+  if (policy.direct) {
+    if (workspace && !isDirectWorkspace(workspace)) throw new WorkerRefusal("A direct worker opens a directory, not an enrolled checkout");
+    if (workspace) {
+      directWorkspace(workspace.cwd);
+      if (lstatSync(join(stateDir, "worker.sqlite"), { throwIfNoEntry: false })) {
+        const service = new WorkerService(policy);
+        try { await service.reap(); }
+        finally { service.close(); }
+      }
+    }
+    return { workerId, platform, stateDir, repos: [], capacity, active: WorkerLedger.count(policy), transport: "direct" };
+  }
+  if (workspace && isDirectWorkspace(workspace)) throw new WorkerRefusal("Worker directory placement requires a direct worker");
   if (workspace) {
     const repo = findRepo(policy, workspace.repoId);
     const gitDir = await enrolledRepo(policy, repo);
@@ -66,7 +111,7 @@ async function describeWorker(policy: WorkerPolicy, workspace?: Workspace): Prom
     // Enrollment-wide inventory still validates all its registered checkouts.
     for (const repo of repos) await enrolledRepo(policy, repo);
   }
-  return { workerId, platform, stateDir, repos, capacity, active: WorkerLedger.count(policy), ...(policy.direct && { transport: "direct" as const }) };
+  return { workerId, platform, stateDir, repos, capacity, active: WorkerLedger.count(policy) };
 }
 
 class WorkerService {
@@ -80,8 +125,16 @@ class WorkerService {
 
   close(): void { this.#ledger.close(); }
 
-  #lane(ref: WorkerLaneRef): WorkerLane {
-    return { ref, repo: findRepo(this.#policy, ref.repoId), paths: workerPaths(this.#policy, ref.laneId) };
+  #lane(request: WorkerLaneRef): WorkerLane {
+    const paths = workerPaths(this.#policy, request.laneId);
+    if (isDirectWorkspace(request)) {
+      if (!this.#policy.direct) throw new WorkerRefusal("Worker directory placement requires a direct worker");
+      const repo = directRepo(request.cwd);
+      return { ref: { laneId: request.laneId, generation: request.generation, repoId: repo.id, revision: "", subdir: "" },
+        repo, paths, direct: true };
+    }
+    if (this.#policy.direct) throw new WorkerRefusal("A direct worker opens a directory, not an enrolled checkout");
+    return { ref: request, repo: findRepo(this.#policy, request.repoId), paths, direct: false };
   }
 
   #receipt({ ref, repo }: WorkerLane): WorkerReceipt | null {
@@ -96,7 +149,7 @@ class WorkerService {
   async reap(scope?: Pick<WorkerReceipt, "repoId" | "repoRoot" | "gitDir">): Promise<void> {
     for (const receipt of this.#ledger.active()) {
       if (scope && (scope.repoId !== receipt.repoId || scope.repoRoot !== receipt.repoRoot || scope.gitDir !== receipt.gitDir)) continue;
-      if (!this.#policy.repos.some(repo => repo.id === receipt.repoId && repo.cwd === receipt.repoRoot)) continue;
+      if (!this.#policy.direct && !this.#policy.repos.some(repo => repo.id === receipt.repoId && repo.cwd === receipt.repoRoot)) continue;
       try { await inspectWorkerHost(this.#ledger, workerPaths(this.#policy, receipt.laneId), receipt, false); }
       catch (error) {
         if (!(error instanceof Error)) throw error;
@@ -106,8 +159,9 @@ class WorkerService {
     }
   }
 
-  async probe(ref: WorkerLaneRef, reconcile = false): Promise<WorkerProbe> {
-    const lane = this.#lane(ref);
+  async probe(request: WorkerLaneRef, reconcile = false): Promise<WorkerProbe> {
+    const lane = this.#lane(request);
+    const { ref } = lane;
     const observed = this.#receipt(lane);
     const { exitGeneration, memorySyncVersion, ...probe } = await inspectWorkerHost(this.#ledger, lane.paths, observed);
     // Do not claim ownership or absence for a newer generation unless the current
@@ -122,6 +176,14 @@ class WorkerService {
     // Released with an exact readable session is also valid after an attempt
     // that reached no Host. It does not manufacture an exitGeneration for it.
     if (sealed && released?.phase === "released" && released.attempt === observed?.attempt
+      && probe.sessionId && released.sessionId === probe.sessionId && lane.direct) {
+      // A direct directory has no checkout pin to re-attest, just as a local lane reopens its cwd.
+      try {
+        directWorkspace(lane.repo.cwd);
+        const active = this.#ledger.active().length;
+        if (this.#receipt(lane)?.attempt === released.attempt && active < this.#policy.capacity) reopenActive = active;
+      } catch (error) { if (!(error instanceof WorkerRefusal)) throw error; }
+    } else if (sealed && released?.phase === "released" && released.attempt === observed?.attempt
       && probe.sessionId && released.sessionId === probe.sessionId
       && released.checkoutIdentity) {
       try {
@@ -137,7 +199,7 @@ class WorkerService {
         // Exit is independent of checkout readiness; keep its proof intact.
       }
     }
-    const memoryLaunch = process.env[WORKER_MEMORY_WIRE_ENV] === "1" && absent && !probe.sessionFile && !sealed;
+    const memoryLaunch = process.env[WORKER_MEMORY_WIRE_ENV] === "1" && !lane.direct && absent && !probe.sessionFile && !sealed;
     return { ...probe, ...(sealed && { sealedGeneration: ref.generation }),
       ...(sealed && exitGeneration === ref.generation && { exitGeneration }),
       ...(reopenActive !== undefined && { reopenActive }),
@@ -147,8 +209,9 @@ class WorkerService {
       ...(memorySyncVersion === 1 && observed?.generation === ref.generation && { memorySyncVersion }) };
   }
 
-  async open(ref: WorkerLaneRef, launch: WorkerLaunch): Promise<{ pid: number }> {
-    const lane = this.#lane(ref);
+  async open(request: WorkerLaneRef, launch: WorkerLaunch): Promise<{ pid: number }> {
+    const lane = this.#lane(request);
+    const { ref } = lane;
     const preset = launch.modelPreset;
     const launchDigest = createHash("sha256").update(JSON.stringify([launch.model, launch.subagentConcurrency,
       preset?.name, preset?.preset.defaultThinkingLevel, Object.entries(preset?.preset.modelRoles ?? {}).sort(),
@@ -157,7 +220,7 @@ class WorkerService {
     if (observed?.generation === ref.generation) {
       if (observed.launchDigest !== launchDigest)
         throw new WorkerRefusal("Worker lane generation was opened with different launch settings");
-      const probe = await this.probe(ref);
+      const probe = await this.probe(request);
       if (!probe.uncertain && probe.socket && probe.pidAlive && probe.ownerAlive && probe.pid !== null)
         return { pid: probe.pid };
       throw new WorkerRefusal("Worker lane generation has no verified live Host; it cannot reopen");
@@ -170,11 +233,11 @@ class WorkerService {
       throw new WorkerRefusal("Worker lane has a resident or uncertain launch");
     if (previous && ref.generation <= previous.generation)
       throw new WorkerRefusal("Worker does not reopen a previous lane generation");
-    const gitDir = await enrolledRepo(this.#policy, lane.repo);
+    const gitDir = lane.direct ? directClaimDirectory(this.#policy, ref.laneId) : await enrolledRepo(this.#policy, lane.repo);
     if (previous && previous.gitDir !== gitDir) throw new WorkerRefusal("Worker checkout metadata directory changed");
     const initial = await readWorkerFiles(lane.paths, previous?.journalDirectory);
     if (absentWorkerHost(initial, previous).uncertain) throw new WorkerRefusal("Worker lane has an unverified socket or journal");
-    if (launch.memorySync && process.env[WORKER_MEMORY_WIRE_ENV] !== "1")
+    if (launch.memorySync && (lane.direct || process.env[WORKER_MEMORY_WIRE_ENV] !== "1"))
       throw new WorkerRefusal("Worker memory is not supported by this transport");
     if (launch.memorySync && initial.session && !previous?.memory)
       throw new WorkerRefusal("Worker memory cannot redirect an existing native session");
@@ -187,17 +250,43 @@ class WorkerService {
       ? { gitDir, checkoutIdentity: previous.checkoutIdentity } : undefined;
     const selected = join(lane.repo.cwd, ref.subdir);
     let cwd: string;
-    let target: ReturnType<typeof workerLaunchProfile>;
-    let managedUlwPath: string;
-    try {
+    let host: Pick<Parameters<typeof startHost>[0], "command" | "env" | "worker">;
+    if (lane.direct) {
+      // Any directory, committed or not, under the enrolled checkouts' isolated startup
+      // profile. The directory is the untrusted root: OMP, extensions and the profile
+      // must live outside it, and project configuration is refused rather than loaded.
+      try {
+        reserveCheckout(reservation);
+        cwd = directWorkspace(lane.repo.cwd);
+        await assertWorkerDirectoryStartup(cwd);
+        const untrusted = [{ ...lane.repo, cwd }];
+        const target = workerLaunchProfile({ ...this.#policy, repos: untrusted }, cwd);
+        const managedUlwPath = await workerManagedUlwPath(untrusted);
+        await requireWorkerStartupFlags(target.executable, this.#policy.stateDir, target.env);
+        if (absentWorkerHost(await readWorkerFiles(lane.paths, reservation.journalDirectory), reservation).uncertain)
+          throw new WorkerRefusal("Worker socket or journal changed before launch");
+        privateWorkerDirectory(dirname(lane.paths.socketPath), true);
+        privateWorkerDirectory(dirname(dirname(lane.paths.sessionFile)), true);
+        const directory = prepareWorkerJournalDirectory(lane.paths, reservation.journalDirectory);
+        if (directory && !reservation.journalDirectory) {
+          const prepared = { ...reservation, journalDirectory: directory };
+          if (!this.#ledger.transition(reservation, prepared)) throw new WorkerRefusal("Worker launch reservation is no longer current");
+          reservation = prepared;
+        }
+        host = { command: [target.executable], env: target.env, worker: { ...target.profile, managedUlwPath } };
+      } catch (error) {
+        this.#ledger.retire(reservation);
+        throw error;
+      }
+    } else try {
       reserveCheckout(reservation);
       const checkoutIdentity = workerCheckoutIdentity(lane.repo.cwd, gitDir, selected);
       if (previous?.checkoutIdentity && previous.checkoutIdentity !== checkoutIdentity)
         throw new WorkerRefusal("Worker continuation no longer matches the original checkout directories");
       cwd = await boundWorkspace(lane.repo, ref, continuation);
       await assertWorkerGitStartup(lane.repo);
-      target = workerLaunchProfile(this.#policy, cwd);
-      managedUlwPath = await workerManagedUlwPath(this.#policy.repos);
+      const target = workerLaunchProfile(this.#policy, cwd);
+      const managedUlwPath = await workerManagedUlwPath(this.#policy.repos);
       await requireWorkerStartupFlags(target.executable, this.#policy.stateDir, target.env);
       if (absentWorkerHost(await readWorkerFiles(lane.paths, reservation.journalDirectory), reservation).uncertain)
         throw new WorkerRefusal("Worker socket or journal changed before launch");
@@ -218,6 +307,10 @@ class WorkerService {
         if (!this.#ledger.transition(reservation, prepared)) throw new WorkerRefusal("Worker launch reservation is no longer current");
         reservation = prepared;
       }
+      host = { command: [target.executable], env: target.env,
+        worker: { ...target.profile, managedUlwPath,
+          ...(memoryKey && { memory: { key: memoryKey, previous: previous?.memory,
+            checkout: { repoRoot: lane.repo.cwd, gitDir, repoId: ref.repoId, revision: ref.revision, subdir: ref.subdir } } }) } };
     } catch (error) {
       this.#ledger.retire(reservation);
       throw error;
@@ -227,13 +320,11 @@ class WorkerService {
     try {
       const { memorySync: _memorySync, ...hostLaunch } = launch;
       const { pid } = await startHost({
-        ...hostLaunch, cwd, command: [target.executable], socketPath: lane.paths.socketPath,
+        ...hostLaunch, cwd, command: host.command, socketPath: lane.paths.socketPath,
         sessionFile: lane.paths.sessionFile, logPath: lane.paths.logPath,
         extensionPath: fileURLToPath(new URL("../lane-extension.ts", import.meta.url)),
-        worker: { ...target.profile, managedUlwPath,
-          ...(memoryKey && { memory: { key: memoryKey, previous: previous?.memory,
-            checkout: { repoRoot: lane.repo.cwd, gitDir, repoId: ref.repoId, revision: ref.revision, subdir: ref.subdir } } }) },
-        env: { ...target.env, OMP_SUPERAGENT_ROLE: "lane", OMP_SUPERAGENT_LANE: launching.laneId,
+        ...(host.worker && { worker: host.worker }),
+        env: { ...host.env, OMP_SUPERAGENT_ROLE: "lane", OMP_SUPERAGENT_LANE: launching.laneId,
           [WORKER_ATTEMPT_ENV]: launching.attempt, [WORKER_SESSION_ENV]: launching.sessionId ?? "" },
       }, memory => {
         if (memory) launching = { ...launching, memory, privateMemoryPrepared: true };
@@ -256,8 +347,9 @@ class WorkerService {
     }
   }
 
-  async attach(ref: WorkerLaneRef): Promise<AttachPermit> {
-    const lane = this.#lane(ref);
+  async attach(request: WorkerLaneRef): Promise<AttachPermit> {
+    const lane = this.#lane(request);
+    const { ref } = lane;
     const observed = this.#receipt(lane);
     if (observed?.generation !== ref.generation) throw new WorkerRefusal("No worker launch receipt for this generation");
     const probe = await inspectWorkerHost(this.#ledger, lane.paths, observed, observed.phase === "launching");

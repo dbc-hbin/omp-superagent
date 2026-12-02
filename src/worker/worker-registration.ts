@@ -12,7 +12,7 @@ import { stagePrivateFile } from "../config/credentials";
 import { parseDirectWorkerDestination, parseWorkerDestination, validRemoteCommand } from "./worker-destination";
 import { workerRepositoryHead } from "./worker-repository";
 import { trustedWorkerPath } from "./worker-trust";
-import { WorkerDescriptionSchema, type WorkerDescription, type WorkerLaneRef, type WorkerRegistration } from "./worker-wire";
+import { WorkerDescriptionSchema, type WorkerDescription, type WorkerRegistration, type WorkerWorkspace } from "./worker-wire";
 
 export class WorkerRegistrationError extends Error {
   override readonly name = "WorkerRegistrationError";
@@ -127,6 +127,7 @@ function endpointFor(stateDir: string, destination: string) {
 
 function validateDescription(value: unknown): WorkerDescription {
   if (!Value.Check(WorkerDescriptionSchema, value) || !/^[A-Za-z0-9_-]{1,128}$/.test(value.workerId) ||
+    (value.transport === "direct" ? value.repos.length !== 0 : value.repos.length === 0) ||
     controls.test(value.workerId) || !canonicalPath(value.stateDir) || value.active > value.capacity ||
     value.repos.some(repo => !/^[0-9a-f]{64}$/.test(repo.id) || controls.test(repo.id) || !canonicalPath(repo.cwd)) ||
     new Set(value.repos.map(repo => repo.id)).size !== value.repos.length)
@@ -181,7 +182,7 @@ export function listWorkers(stateDir: string): WorkerRegistration[] {
 
 type VerifyWorker = (
   endpoint: Pick<WorkerRegistration, "destination" | "identityFile" | "transport" | "remoteCommand">,
-  workspace?: Pick<WorkerLaneRef, "repoId" | "revision" | "subdir">,
+  workspace?: WorkerWorkspace,
 ) => Promise<WorkerDescription>;
 type EnrollmentResult =
   | {

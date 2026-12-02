@@ -56,10 +56,10 @@ import type { readPrSnapshot } from "../pr/pr-github";
 import { acknowledgeDecision, decisionRequest, decisionViews, validateDecisionResponse, type DecisionView } from "../lane/decisions";
 import { HEAD_ROTATION_KEY, HEAD_SESSION_FILE_KEY, MIN_HEAD_IDLE_MS, activeHeadSessionFile, hasBoundNativeProfile, readHeadRotation,
   type HeadLifecycleMode, type HeadRotation, type RotationAttestation, type RotationNative, type RotationResident } from "./head-rotation";
-import { selectWorkerPlacement, workerPlacementReady } from "../worker/worker-placement";
+import { selectsWorker, selectWorkerPlacement, workerPlacementReady } from "../worker/worker-placement";
 import { DeferredRoutingDrain, type RecoveryControl } from "./deferred-routing";
 import { pullWorkerMemory, verifyMemoryCheckout, workerMemoryStatus, type MemoryDestination } from "./worker-memory";
-import { lookupWorker, remoteLanePaths, workerConnect, workerOpen, workerProbe, workerRef } from "../worker/worker-wire";
+import { isDirectWorkspace, lookupWorker, remoteLanePaths, workerConnect, workerOpen, workerProbe, workerRef } from "../worker/worker-wire";
 import type { RemotePlacement, WorkerProbe, WorkerRegistration, WorkerSelector } from "../worker/worker-wire";
 import { applySoulUpdate, replyVoiceProfile, soulSourceId, soulUpdateIntent } from "../omp/soul";
 
@@ -3882,9 +3882,12 @@ export class Superagent {
     if (receipt.remote) this.requireRemoteCommandPolicy();
     if (!selector) return;
     const { remote, platform } = receipt;
-    if (selector.target === "local" && (remote || selector.worker !== undefined || selector.platform !== undefined)
-      || (selector.target === "remote" || selector.worker !== undefined || selector.platform !== undefined) && !remote
-      || selector.worker !== undefined && selector.worker !== remote?.workerId) {
+    const direct = remote && isDirectWorkspace(remote);
+    if (selector.target === "local" && (remote || selector.worker !== undefined || selector.platform !== undefined || selector.cwd !== undefined)
+      || (selector.target === "remote" || selector.worker !== undefined || selector.platform !== undefined || selector.cwd !== undefined) && !remote
+      || selector.cwd !== undefined && (!direct || remote.cwd !== selector.cwd)
+      || selector.worker !== undefined && selector.worker !== remote?.workerId
+        && !(direct && selectsWorker(await this.adapters.lookupWorker(this.config.stateDir, remote), selector.worker))) {
       throw new Error("Worker selector conflicts with the lane's durable placement");
     }
     if (remote && selector.platform !== undefined) {
@@ -8398,7 +8401,7 @@ export class Superagent {
     const brief = lane && (lane.brief === writtenTask || lane.brief === originalText || lane.brief === taskText)
       ? "Use the original request/delegated instruction in this envelope." : lane?.brief;
     const priorAssignment = lane ? inertContext(JSON.stringify({ brief, acceptance: lane.acceptance })) : undefined;
-    const location = remote ? `worker: ${remote.workerId}; use the native current working directory` : `cwd: ${lane?.cwd}`;
+    const location = remote ? `worker: ${remote.workerId}; ${isDirectWorkspace(remote) ? `worker cwd: ${remote.cwd}` : "use the native current working directory"}` : `cwd: ${lane?.cwd}`;
     const scope = lane ? [
       `Independent lane ${lane.id}; ${location}`,
       `Delivery mode: ${topicRun ? "topic reply" : "manager handoff"}.`,

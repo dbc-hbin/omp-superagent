@@ -2247,11 +2247,13 @@ bun --no-env-file src/cli.ts uninstall --config config.local.json
 
 Use this when the head should open an ordinary lane on another machine, for example
 when you say **“test this repository on Linux.”** Only the head needs messenger
-credentials. A worker is reached in one of two ways:
+credentials. There are two kinds of worker:
 
-- **Restricted** (the steps below): a dedicated key with an OpenSSH forced command.
-- **Direct** ([Add a direct worker](#add-a-direct-worker)): your ordinary SSH login,
-  such as an `~/.ssh/config` alias or Tailscale SSH, with no forced command or key.
+- A **direct worker** (below, [Add a direct worker](#add-a-direct-worker)) uses your
+  ordinary SSH login, such as an `~/.ssh/config` alias or Tailscale SSH. It opens any
+  directory on that machine, committed or not.
+- A **restricted worker** (the steps in this section) uses a dedicated key with an
+  OpenSSH forced command and only opens enrolled, clean Git checkouts.
  Use a build with `omp-sa worker` on **both** machines (for an unreleased
 checkout, use the source checkout instructions in [Local preparation](#1-local-preparation--does-not-start-the-bot), not an older npm release).
 
@@ -2331,32 +2333,38 @@ worker. That is not a stop command for an already running lane.
 
 #### Add a direct worker
 
-A direct worker uses the same enrolled checkouts, isolated startup profile, placement
-and lifecycle as a restricted one; only the SSH transport differs. The head runs
-`omp-sa worker serve --direct` through your ordinary SSH login, so the worker's own SSH
-access policy (for example Tailscale SSH) decides who may connect. No dedicated key,
-`authorized_keys` entry or OpenSSH forced command is added. Anyone who can log in as
-that account can run its lanes' tools: this is not a sandbox.
+A direct worker needs no OpenSSH forced command, dedicated key, `authorized_keys`
+entry or enrolled checkout. The head runs `omp-sa worker serve --direct` through your
+ordinary SSH login, so the worker's own SSH access policy (for example Tailscale SSH)
+decides who may connect. A direct lane starts with the same isolated worker startup
+profile as a restricted one (step 1 above): only extension modules listed in
+`worker-extensions.json` load, and project `.omp/` or `.env` inputs, linked worktrees,
+submodules and nonstandard local Git configuration are refused. It is not a sandbox:
+anyone who can open a lane can run tools as that account.
 
-1. **On the worker:** prepare the account and its clean checkouts as in step 1 above,
-   without the OpenSSH requirement, then enroll the checkouts:
-   ```sh
-   omp-sa worker init --direct --repo "$HOME/src/my-app" [--capacity 4]
-   ```
-   `--capacity` sets how many lanes may run at once (default 4); each checkout still
-   holds one resident lane. Repeat the command to change the checkouts or capacity.
-2. **On the head:** check that `ssh linux-box true` works without a prompt, then register
+1. **On the worker:** install Bun, stock OMP and an `omp-superagent` build with
+   `omp-sa worker` (see [Local preparation](#1-local-preparation--does-not-start-the-bot)),
+   and prepare the worker OMP profile as in step 1 above, without the OpenSSH requirement.
+   Optionally run `omp-sa worker init --direct --capacity 4` to check the installation
+   and set how many lanes may run at once (default 4).
+2. **On the head:** check that `ssh omarchy true` works without a prompt, then register
    the destination exactly as you type it for `ssh`:
    ```sh
-   omp-sa worker add linux-box --direct --config ./config.local.json
+   omp-sa worker add omarchy --direct --config ./config.local.json
    ```
    If the worker's non-interactive SSH `PATH` lacks `omp-sa`, add
    `--remote-command '~/.bun/bin/omp-sa'` (any command line the worker's login shell can
-   run). Repeat it after re-running `worker init --direct`.
+   run). The first contact creates the worker's private state in
+   `~/.omp-sa-worker/direct`. Repeat the same command after changing the capacity.
 
-Ask for remote work as for a restricted worker; name the direct worker by its worker ID
-from `worker list`. A direct worker cannot be the `--default`. To revoke access, change
-the worker's SSH policy; that does not stop a lane that is already running.
+Ask in chat for work in a worker directory, naming the worker and path (for example
+*“open ~/src/app on omarchy”*). HEAD passes `placement: { worker: "omarchy",
+cwd: "~/src/app" }` to `lane_start`; the worker can be named by its registered SSH
+destination or its worker ID, and `cwd` is an absolute or `~/` path on the worker.
+The directory need not be a Git checkout, and uncommitted edits are used as they are.
+Several lanes may use the same directory, as locally. Messenger attachments are not
+transferred, and a direct lane does not take part in `remoteMemorySync`. To revoke
+access, change the worker's SSH policy; that does not stop a lane that is already running.
 
 **Optional project memory pull.** Before starting a **new** remote lane, set
 `"remoteMemorySync": true` in HEAD's private config if explicit facts retained

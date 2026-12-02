@@ -13,7 +13,7 @@ import { prepareWorkerJournalDirectory, readWorkerFiles, workerPaths } from "../
 import { WorkerLedger } from "../src/worker/worker-ledger";
 import { workerLaunchProfile } from "../src/worker/worker-profile";
 import { workerRepositoryIdentity } from "../src/worker/worker-repository";
-import { remoteLanePaths, type WorkerLaneRef, type WorkerPolicy } from "../src/worker/worker-wire";
+import { remoteLanePaths, type WorkerPolicy, type WorkerRepoLaneRef } from "../src/worker/worker-wire";
 
 async function fixture(startupFile?: string) {
   const root = mkdtempSync(join(realpathSync("/tmp"), "ow-"));
@@ -43,7 +43,7 @@ async function fixture(startupFile?: string) {
     const policy: WorkerPolicy = { stateDir, workerId: "worker-11111111-1111-4111-8111-111111111111",
       capacity: 1, command: ["/usr/bin/false"], repos: [{ cwd, id: repoId }] };
     writeFileSync(join(stateDir, "policy.json"), JSON.stringify({ fingerprint, ...policy }), { mode: 0o600 });
-    const ref: WorkerLaneRef = { laneId: "lane-service-test", repoId, revision: git("rev-parse", "HEAD"), subdir: "src", generation: 1 };
+    const ref: WorkerRepoLaneRef = { laneId: "lane-service-test", repoId, revision: git("rev-parse", "HEAD"), subdir: "src", generation: 1 };
     return { root, cwd, policy, ref };
   } catch (error) {
     rmSync(root, { recursive: true, force: true });
@@ -384,7 +384,7 @@ test.each([
 
 const heldSessionId = "worker-retirement-fixture";
 async function workerExitFixture(options: {
-  readonly root: string; readonly cwd: string; readonly policy: WorkerPolicy; readonly ref: WorkerLaneRef;
+  readonly root: string; readonly cwd: string; readonly policy: WorkerPolicy; readonly ref: WorkerRepoLaneRef;
   readonly mode: "startup-error" | "activation-error" | "guarded" | "unsolicited";
 }) {
   const { root, cwd, policy, ref, mode } = options;

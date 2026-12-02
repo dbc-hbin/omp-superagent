@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { gitWorkerRepository, workerIndexHasOrdinaryFiles, workerMemoryRepositoryMatches, workerRepositoryHead, workerRepositoryIdentity } from "./worker-repository";
 import { WorkerRefusal } from "./worker-request";
 import { trustedWorkerPath } from "./worker-trust";
-import type { WorkerLaneRef, WorkerPolicy, WorkerRepo } from "./worker-wire";
+import type { WorkerPolicy, WorkerRepo, WorkerRepoWorkspace } from "./worker-wire";
 
 export function privateWorkerDirectory(directory: string, create = false): boolean {
   if (create) mkdirSync(directory, { mode: 0o700, recursive: true });
@@ -61,7 +61,7 @@ export function workerCheckoutIdentity(repoRoot: string, gitDir: string, cwd: st
   }
 }
 
-export async function boundWorkspace(repo: WorkerRepo, ref: Pick<WorkerLaneRef, "revision" | "subdir">,
+export async function boundWorkspace(repo: WorkerRepo, ref: Pick<WorkerRepoWorkspace, "revision" | "subdir">,
   continuation?: { readonly gitDir: string; readonly checkoutIdentity: string }): Promise<string> {
   const cwd = join(repo.cwd, ref.subdir);
   if (!lstatSync(cwd, { throwIfNoEntry: false })?.isDirectory() || realpathSync(cwd) !== cwd || !within(repo.cwd, cwd))

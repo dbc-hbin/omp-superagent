@@ -1837,11 +1837,12 @@ bun --no-env-file src/cli.ts uninstall --config config.local.json
 ### 원격 워커 추가
 
 “이 저장소 Linux에서 테스트해”라고 했을 때 다른 머신에 레인을 열 수 있습니다.
-메신저 계정과 봇 토큰은 **헤드에만** 둡니다. 워커에는 두 가지 방식으로 접속합니다.
+메신저 계정과 봇 토큰은 **헤드에만** 둡니다. 워커는 두 종류입니다.
 
-- **제한 워커**(아래 절차): 전용 키와 OpenSSH 지정 명령(forced command)을 씁니다.
 - **direct 워커**([direct 워커 추가](#direct-워커-추가)): `~/.ssh/config` 별칭이나 Tailscale SSH 같은
-  평소 SSH 접속을 그대로 씁니다. 지정 명령이나 전용 키가 필요 없습니다.
+  평소 SSH 접속을 그대로 씁니다. 커밋 여부와 관계없이 그 기기의 어떤 디렉터리든 열 수 있습니다.
+- **제한 워커**(이 절의 절차): 전용 키와 OpenSSH 지정 명령(forced command)을 쓰고, 등록한 깨끗한
+  Git checkout만 엽니다.
  양쪽 모두 `omp-sa worker`가 있는
 빌드를 사용하세요. 아직 배포되지 않은 소스라면 이전 npm 버전 대신 [로컬 준비](#1-로컬-준비--봇은-시작하지-않음)의 소스 설치 방법을 따르세요.
 
@@ -1900,31 +1901,32 @@ SSH가 끊겨도 Host 자체는 종료되지 않습니다. Host가 종료된 뒤
 
 #### direct 워커 추가
 
-direct 워커는 등록한 checkout, 격리된 시작 프로필, 배치, 수명 주기가 제한 워커와 같고 SSH 접속
-방식만 다릅니다. 헤드는 평소 SSH 접속으로 `omp-sa worker serve --direct`를 실행하므로, 누가 접속할 수
-있는지는 워커의 SSH 정책(예: Tailscale SSH)이 정합니다. 전용 키, `authorized_keys` 항목, OpenSSH 지정
-명령은 추가하지 않습니다. 그 계정으로 로그인할 수 있는 사람은 레인의 도구를 실행할 수 있으므로
-샌드박스가 아닙니다.
+direct 워커에는 OpenSSH 지정 명령, 전용 키, `authorized_keys` 항목, 등록한 checkout이 필요 없습니다.
+헤드는 평소 SSH 접속으로 `omp-sa worker serve --direct`를 실행하므로, 누가 접속할 수 있는지는 워커의
+SSH 정책(예: Tailscale SSH)이 정합니다. direct 레인은 제한 워커와 같은 격리된 워커 시작 프로필(위 1단계)로
+시작합니다. `worker-extensions.json`에 적은 확장 모듈만 불러오고, 프로젝트의 `.omp/`·`.env`, 연결된
+worktree, 서브모듈, 비표준 로컬 Git 설정은 거부합니다. 레인을 열 수 있는 사람은 그 계정으로 도구를
+실행할 수 있으므로 샌드박스가 아닙니다.
 
-1. **워커에서:** 위 1단계처럼 계정과 깨끗한 checkout을 준비하되 OpenSSH 조건은 필요 없습니다.
-   그다음 checkout을 등록합니다.
+1. **워커에서:** Bun, 순정 OMP, `omp-sa worker`가 포함된 `omp-superagent` 빌드를 설치하고
+   ([로컬 준비](#1-로컬-준비--봇을-시작하지-않음) 참고), 위 1단계처럼 워커 OMP 프로필을 준비합니다.
+   OpenSSH 조건은 필요 없습니다. 필요하면 `omp-sa worker init --direct --capacity 4`로 설치를 확인하고
+   동시에 돌릴 레인 수(기본 4)를 정합니다.
+2. **헤드에서:** `ssh omarchy true`가 프롬프트 없이 되는지 확인한 뒤, `ssh`에 입력하는 주소 그대로
+   등록합니다.
    ```sh
-   omp-sa worker init --direct --repo "$HOME/src/my-app" [--capacity 4]
-   ```
-   `--capacity`는 동시에 돌릴 레인 수입니다(기본 4). checkout 하나에는 여전히 레인 하나만 상주합니다.
-   checkout이나 레인 수를 바꾸려면 같은 명령을 다시 실행합니다.
-2. **헤드에서:** `ssh linux-box true`가 프롬프트 없이 되는지 확인한 뒤, `ssh`에 입력하는 주소
-   그대로 등록합니다.
-   ```sh
-   omp-sa worker add linux-box --direct --config ./config.local.json
+   omp-sa worker add omarchy --direct --config ./config.local.json
    ```
    워커의 비대화형 SSH `PATH`에 `omp-sa`가 없으면 `--remote-command '~/.bun/bin/omp-sa'`처럼 워커
-   로그인 셸이 실행할 수 있는 명령을 지정합니다. `worker init --direct`를 다시 실행한 뒤에도 이 명령을
-   다시 실행합니다.
+   로그인 셸이 실행할 수 있는 명령을 지정합니다. 첫 접속 때 워커의 `~/.omp-sa-worker/direct`에 비공개
+   상태가 만들어집니다. 레인 수를 바꾼 뒤에는 같은 명령을 다시 실행합니다.
 
-원격 작업은 제한 워커와 같은 방식으로 요청하고, direct 워커는 `worker list`의 워커 ID로 지정합니다.
-direct 워커는 `--default`가 될 수 없습니다. 접근을 철회하려면 워커의 SSH 정책을 바꾸세요. 이미 실행
-중인 레인은 중단되지 않습니다.
+채팅에서 워커와 경로를 밝혀 요청합니다(예: *“omarchy에서 ~/src/app 열어줘”*). HEAD는 `lane_start`에
+`placement: { worker: "omarchy", cwd: "~/src/app" }`를 넘깁니다. 워커는 등록한 SSH 주소나 워커 ID로
+지정하고, `cwd`는 워커의 절대 경로나 `~/` 경로입니다. Git checkout이 아니어도 되고, 커밋하지 않은
+수정도 그대로 씁니다. 로컬처럼 같은 디렉터리를 여러 레인이 쓸 수 있습니다. 메신저 첨부 파일은 전달되지
+않고, direct 레인은 `remoteMemorySync`에 참여하지 않습니다. 접근을 철회하려면 워커의 SSH 정책을
+바꾸세요. 이미 실행 중인 레인은 중단되지 않습니다.
 
 **원격 레인의 프로젝트 메모리 가져오기(선택).** 워커에 명시적으로 저장한 사실을
 HEAD의 프로젝트 메모리에도 남겨도 되는 경우에만, **새 레인**을 열기 전에 HEAD

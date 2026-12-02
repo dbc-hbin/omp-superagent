@@ -381,28 +381,34 @@ test.each([true, false])("the bound checkout's new revision needs a fresh scoped
     .toEqual({ repoId: f.repoId, revision, subdir: "" });
 });
 
-test("a direct worker reached by an ssh alias is placed like an enrolled one, only on explicit request", async () => {
+test("a direct worker opens the requested worker directory without a local Git checkout or enrolled repository", async () => {
   const f = await setup();
+  await pair(f, { id: "worker-a", preferred: true });
   const description = { workerId: "worker-direct", platform: "linux" as const, stateDir: "/home/dev/.omp-sa-worker/direct",
-    repos: [{ id: f.repoId, cwd: f.workerRepo }], capacity: 2, active: 0, transport: "direct" as const };
+    repos: [], capacity: 2, active: 0, transport: "direct" as const };
   await addDirectWorker({ stateDir: f.stateDir, destination: "omarchy" }, async endpoint => {
     expect(endpoint).toEqual({ destination: "omarchy", transport: "direct", remoteCommand: "omp-sa" });
     return description;
   });
-  expect(listWorkers(f.stateDir)).toEqual([{ destination: "omarchy", transport: "direct", remoteCommand: "omp-sa", description }]);
-  await writeFile(join(f.replies, "omarchy.json"), `${JSON.stringify({ ok: true, value: description })}\n`);
+  expect(listWorkers(f.stateDir).find(worker => worker.transport === "direct"))
+    .toEqual({ destination: "omarchy", transport: "direct", remoteCommand: "omp-sa", description });
+  await writeFile(join(f.replies, "omarchy.json"), `${JSON.stringify({ ok: true, value: { ...description, active: 1 } })}\n`);
+  // Uncommitted edits in the head-side directory are irrelevant to a direct placement.
+  await writeFile(join(f.cwd, "dirty.txt"), "uncommitted");
+  const cwd = "/home/dev/scratch dir";
 
-  expect(await place(f, f.cwd)).toEqual({ value: null });
-  expect(existsSync(f.calls)).toBe(false);
-  const revision = git(f.cwd, "rev-parse", "HEAD");
-  expect(await place(f, join(f.cwd, "docs"), { worker: "worker-direct" })).toEqual({ value: {
-    workerId: "worker-direct", stateDir: description.stateDir, repoId: f.repoId, revision, subdir: "docs" } });
-  expect(await readFile(f.calls, "utf8")).toBe("omarchy\n");
-  // A restricted enrollment never silently becomes a direct one at the same destination, or the reverse.
-  await expect(addWorker({ stateDir: f.stateDir, destination: "dev@omarchy" }, async () => description)).resolves.toMatchObject({ status: "pending" });
-  await expect(addDirectWorker({ stateDir: f.stateDir, destination: "-oProxyCommand=x" }, async () => description)).rejects.toThrow("destination");
-  await expect(addDirectWorker({ stateDir: f.stateDir, destination: "omarchy", remoteCommand: "omp-sa\nrm" }, async () => description))
-    .rejects.toThrow("remote omp-sa command");
+  for (const worker of ["omarchy", "worker-direct"]) {
+    expect(await place(f, f.cwd, { worker, cwd })).toEqual({ value: { workerId: "worker-direct", stateDir: description.stateDir, cwd } });
+  }
+  expect(await place(f, f.root, { cwd: "~/src/app" })).toEqual({ value: { workerId: "worker-direct", stateDir: description.stateDir, cwd: "~/src/app" } });
+  expect((await readFile(f.calls, "utf8")).trim().split("\n")).toEqual(["omarchy", "omarchy", "omarchy"]);
+  expect(JSON.parse((await readFile(`${f.calls}.requests`, "utf8")).split("\n")[0]!).workspace).toEqual({ cwd });
+
+  expect(await place(f, f.cwd, { worker: "omarchy" })).toEqual({ error: expect.stringContaining("needs placement.cwd") });
+  expect(await place(f, f.cwd, { target: "local", cwd })).toEqual({ error: expect.stringContaining("Local placement") });
+  expect(await place(f, f.cwd, { worker: "worker-a", cwd })).toEqual({ error: expect.stringContaining("No direct worker") });
+  for (const invalid of ["relative/dir", "/home/dev/../etc", "/home/dev/", "~root/x"])
+    expect(await place(f, f.cwd, { cwd: invalid })).toEqual({ error: expect.stringContaining("placement.cwd") });
 });
 
 test("explicit local placement opts out of a paired default", async () => {

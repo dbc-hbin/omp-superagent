@@ -80,14 +80,22 @@ OpenSSH command restrictions are not an OS sandbox for native agent tools.
 
 #### Direct workers
 
-A direct worker replaces only the SSH transport. The head reaches it through the
-operator's own SSH client configuration (an `ssh_config` alias or Tailscale SSH,
-never a destination supplied by a prompt) and runs `omp-sa worker serve --direct`.
-Who may connect is the worker's SSH policy; no key, `authorized_keys` entry or forced
-command is added, and serve reads the account's private direct policy instead of a path
-named by `authorized_keys`. Enrolled checkouts, placement, the isolated startup profile,
-the native lifecycle and ledger, attach permits and the narrowed worker RPC allowlist
-are those of a restricted worker.
+A direct worker replaces the SSH transport and the enrolled-checkout binding. The head
+reaches it through the operator's own SSH client configuration (an `ssh_config` alias
+or Tailscale SSH, never a destination supplied by a prompt) and runs
+`omp-sa worker serve --direct`. Who may connect is the worker's SSH policy; no key,
+`authorized_keys` entry or forced command is added, and serve reads (or on first
+contact creates) the account's private direct policy. The durable binding is the worker
+and a requested directory (`placement.cwd`, absolute or `~/`) instead of a repository
+identity, revision and subdirectory. The worker resolves it at launch; there is no
+clean-commit preflight, Git pin or checkout lease, and several lanes may share a
+directory. The lane still starts under the isolated worker startup profile, with the
+requested directory as the untrusted root: OMP, listed extensions and the profile must
+live outside it, project inputs are refused, and a Git checkout around it must meet the
+enrolled checkouts' metadata and configuration rules. The same native lifecycle, ledger,
+private sockets and journals, generation seals, exit proofs, attach permits and the
+narrowed worker RPC allowlist apply. A direct lane does not take part in remote memory
+sync.
 
 ### Idle remote memory pull
 

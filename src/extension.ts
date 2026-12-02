@@ -377,9 +377,10 @@ export default function superagentExtension(pi: ExtensionAPI): void {
         target: Type.Optional(Type.Union([Type.Literal("local"), Type.Literal("remote")])),
         platform: Type.Optional(Type.Union([Type.Literal("linux"), Type.Literal("darwin")])),
         worker: Type.Optional(Type.String({ minLength: 1, description: "Exact paired worker ID, never an address or SSH command." })),
+        cwd: Type.Optional(Type.String({ minLength: 1, description: "Absolute directory on a direct worker (lane_list shows transport direct). The lane opens there under the worker's isolated startup profile: uncommitted edits and non-Git directories are allowed; project .omp/.env configuration is refused. The top-level cwd stays an existing head directory for local bookkeeping." })),
       }, {
         additionalProperties: false,
-        description: "Execution location for new work at the verified local cwd. Omit for local or an eligible operator-configured default. Remote, platform, or worker requires an approved paired worker and a clean committed Git checkout, with no local fallback. A bound worker can hold execution until ready. Local opts out and cannot be combined with platform or worker.",
+        description: "Execution location for new work at the verified local cwd. Omit for local or an eligible operator-configured default. A restricted (enrolled) worker requires a clean committed Git checkout matching the local cwd; a direct worker requires placement.cwd instead. No local fallback. A bound worker can hold execution until ready. Local opts out and cannot be combined with platform, worker or cwd.",
       })),
       appliedTags: Type.Optional(threadTagsSchema),
       destination: Type.Optional(laneRouteSchema),
