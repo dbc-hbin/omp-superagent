@@ -50,6 +50,8 @@ test("trusted launch uses passive project settings without reading dotenv into t
   expect(() => workerLaunchProfile(legacy, cwd, env)).toThrow(/project configuration/);
   const current = { ...policy, repos: [{ ...exact, currentWorkspace: true as const }] };
   expect(() => workerLaunchProfile(current, cwd, env)).toThrow(/project configuration/);
+  file(cwd, ".omp/README.md", "# Project configuration notes\n");
+  file(cwd, ".omp/.gitignore", "scratch/\n");
   const launch = workerLaunchProfile(policy, cwd, env);
   expect(launch.profile.config).toMatchObject({
     defaultThinkingLevel: "low", modelRoles: { default: "fixture/project-model" },
@@ -105,6 +107,10 @@ test("trusted Git inventory accepts initialized local submodules and filters wit
   file(cwd, "example.txt", "dirty root content\n");
 
   await expect(assertWorkerGitStartup(exact)).rejects.toThrow(/nonstandard local Git configuration/);
+  git(cwd, "config", "--local", "fetch.prune", "true");
+  git(cwd, "config", "--local", "pull.ff", "only");
+  git(cwd, "config", "--local", "pull.rebase", "false");
+  git(cwd, "config", "--local", "push.default", "simple");
   const repoId = await workerRepositoryIdentity(cwd);
   if (!repoId) throw new Error("Fixture origin identity missing");
   const repo = { ...trusted, id: repoId };

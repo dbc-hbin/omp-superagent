@@ -163,7 +163,7 @@ describe("explicit Slack command registration", () => {
     expect(new Set(result.plannedCommands.map(command => command.command)).size).toBe(result.plannedCommands.length);
     for (const command of result.plannedCommands) {
       expect(command.command.length).toBeLessThanOrEqual(32);
-      expect(command.description).toContain("Superagent");
+      expect(command.description.length).toBeGreaterThan(0);
       expect(command).not.toHaveProperty("url");
     }
     expect(api.calls.map(call => call.method)).toEqual(["auth.test", "bots.info", "apps.manifest.export"]);

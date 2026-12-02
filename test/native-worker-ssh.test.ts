@@ -316,8 +316,10 @@ async function verifyChatLane(config: Config, enrollment: string, path: string, 
     await wait(() => store.input(sourceId)?.state === "done", "HEAD did not settle the combined owner request");
     expect(store.output(resultId)).toBeNull();
     const cardsBefore = messenger.cards.length;
-    const currentLane = await runtime.startLane({ sourceId, title: "Current checkout QA", cwd: current.local, model,
-      modelReason: "Use offline inference.", kickoff: "Opening the requested worker checkout.",
+    const workerModel = { provider: model.provider, id: "worker-only" };
+    expect(await runtime.availableModels()).not.toContainEqual(expect.objectContaining(workerModel));
+    const currentLane = await runtime.startLane({ sourceId, title: "Current checkout QA", cwd: current.local, model: workerModel,
+      kickoff: "Opening the requested worker checkout.",
       brief: `Return the specified report. [native-worker-result:${sourceId}]` });
     expect(currentLane.remote).toMatchObject({ workerId: enrollment, repoId: current.repoId, workerCheckout: expect.any(String) });
     await wait(() => messenger.cards.length > cardsBefore || store.output(resultId) !== null,
@@ -390,6 +392,7 @@ async function verifyCurrentWorker(config: Config, reg: WorkerRegistration, loca
       hostPid: pid,
       workerCheckoutProof: { checkoutIdentity: placement.workerCheckout, revision: placement.revision },
       workerResultVersion: 1,
+      laneModelAvailable: { provider: "socket-host-smoke", id: "local" },
       modelSettings: { modelRoles: { default: launch.model, judge: "fixture/profile-judge", search: "fixture/project-search" } },
     });
     expect(await workerPlacementReady(reg, ref)).toBe(false);

@@ -160,7 +160,10 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel, peer_id: &
     if let Some(fields) = command.frame.as_object_mut()
         && fields.contains_key("replyVoice")
     {
-        if !worker_rpc::reply_voice(&command.name, fields) || !owner.supports_reply_voice() {
+        // Worker admission already checked the sidecar's shape.
+        if (!worker && !worker_rpc::reply_voice(&command.name, fields))
+            || !owner.supports_reply_voice()
+        {
             return command.respond(
                 peer,
                 if worker_work {

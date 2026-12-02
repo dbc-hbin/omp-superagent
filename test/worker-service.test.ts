@@ -156,8 +156,10 @@ test("a scoped describe does not depend on an unrelated enrolled checkout", asyn
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-function allowCurrentWorkspace(policy: WorkerPolicy): WorkerPolicy {
-  const approved: WorkerPolicy = { ...policy, repos: policy.repos.map(repo => ({ ...repo, currentWorkspace: true as const })) };
+function allowCurrentWorkspace(policy: WorkerPolicy, trustedCheckout = false): WorkerPolicy {
+  const approved: WorkerPolicy = { ...policy, repos: policy.repos.map(repo => ({
+    ...repo, currentWorkspace: true as const, ...(trustedCheckout && { trustedCheckout: true as const }),
+  })) };
   writeFileSync(join(policy.stateDir, "policy.json"), JSON.stringify({ fingerprint: "a".repeat(64), ...approved }));
   return approved;
 }
@@ -198,10 +200,11 @@ test("worker-current placement reads a dirty target in place and does not bypass
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test.each([false, true])("a released lane reopens only its prior physical checkout, preserving edits (worker-current: %s)", async current => {
+test.each(["exact", "current", "trusted exact"] as const)("a released %s lane reopens only its prior physical checkout, preserving edits", async mode => {
   const { root, cwd, policy: initialPolicy, ref: initialRef } = await fixture();
   try {
-    const policy = current ? allowCurrentWorkspace(initialPolicy) : initialPolicy;
+    const current = mode === "current";
+    const policy = mode === "exact" ? initialPolicy : allowCurrentWorkspace(initialPolicy, mode === "trusted exact");
     const repo = policy.repos[0]!;
     const gitDir = join(cwd, ".git");
     const workspace = join(cwd, initialRef.subdir);
@@ -224,6 +227,14 @@ test.each([false, true])("a released lane reopens only its prior physical checko
     writeFileSync(join(workspace, "entry.txt"), "edited by another collaborator\n");
     writeFileSync(join(workspace, "notes.txt"), "ordinary untracked notes\n");
     const check = { gitDir, checkoutIdentity };
+    if (mode === "trusted exact") {
+      // The lane staged a standard, not-yet-initialized submodule without advancing HEAD.
+      execFileSync("/usr/bin/git", ["-C", cwd, "update-index", "--add", "--cacheinfo", `160000,${ref.revision},extra`], {
+        env: { PATH: "/usr/bin:/bin", HOME: root, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+      });
+      await expect(boundWorkspace(repo, ref, check)).rejects.toThrow("submodule layout");
+      writeFileSync(join(cwd, ".gitmodules"), '[submodule "extra"]\n\tpath = extra\n\turl = https://example.invalid/group/module.git\n');
+    }
     await expect(boundWorkspace(repo, initialRef)).rejects.toThrow("must be clean");
     expect(await boundWorkspace(repo, ref, check)).toBe(workspace);
     const probe = { op: "probe", workerId: policy.workerId, ref };

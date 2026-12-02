@@ -189,11 +189,9 @@ controls Host capacity.
 
 ## 3. Dispatch with a clear owner and acceptance
 
-Read `model-selection.md` from the packaged HEAD reference directory before
-selecting a substantive lane model, unless already in context. Call `lane_start` with the
-stored source, title, cwd, exactly one of `model` or `preset`,
-nonempty `modelReason`, and `kickoff`: one or two user-language sentences about
-what will be done and how. Runtime confirms kickoff in the work topic before
+Call `lane_start` with the stored source, title, cwd, exactly one of `model`
+or `preset`, and a short `kickoff` in the user's language. Consult
+`model-selection.md` if the choice needs investigation. Runtime confirms kickoff in the work topic before
 execution; failed or uncertain delivery holds execution. A returned lane ID is
 recorded work, not proof of running or completion. Identical retries are not new
 kicks; never retarget a recorded source, model, or workspace by retrying creation.

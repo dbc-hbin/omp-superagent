@@ -116,10 +116,11 @@ export default function nativeFixture(pi: ExtensionAPI): void {
       }
       return { content: ["Socket host smoke response"] };
     } });
+  const modelIds = process.env.OMP_SUPERAGENT_WORKER_ATTEMPT ? [mock.id, "worker-only"] : [mock.id];
   pi.registerProvider("socket-host-smoke", {
     baseUrl: "mock://socket-host-smoke", apiKey: "offline-native-fixture", api: "socket-host-smoke",
-    models: [{ id: mock.id, name: mock.name, reasoning: mock.reasoning, input: mock.input,
-      cost: mock.cost, contextWindow: mock.contextWindow, maxTokens: mock.maxTokens }],
+    models: modelIds.map(id => ({ id, name: mock.name, reasoning: mock.reasoning, input: mock.input,
+      cost: mock.cost, contextWindow: mock.contextWindow, maxTokens: mock.maxTokens })),
     streamSimple: (model, context, options) => mock.stream(model, context, options),
   });
   let agentStarts = 0;

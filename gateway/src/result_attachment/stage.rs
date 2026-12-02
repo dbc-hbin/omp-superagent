@@ -110,22 +110,15 @@ pub(crate) fn stage(state_dir: &Path, cwd: &Path, path: &str, private_paths: &[P
     let (name, directories) = path_parts(path, cwd, private_paths)?;
     let workspace = Source { cwd, directories: &directories, name, private_paths, workspace_identity: None };
     let source = workspace.open()?;
-    ensure_file_size(source.observed.stat.len())?;
     let mut pending = pending_at(state_dir)?;
-    let mut digest = Sha256::new();
-    let size = copy_source(&workspace, source, |bytes| {
-        pending.file.write_all(bytes).map_err(|_| SPOOL_ERROR)?;
-        digest.update(bytes);
-        Ok(())
-    })?;
-    finish_snapshot(&mut pending, workspace.name, size, digest)
+    let size = copy_source(&workspace, source, |bytes| pending.append(bytes))?;
+    pending.publish(name, size).map_err(|_| SPOOL_ERROR)
 }
 
 fn copy_worker(cwd: &Path, workspace_identity: &str, path: &str, private_paths: &[PathBuf]) -> Result<Value, &'static str> {
     let (name, directories) = path_parts(path, cwd, private_paths)?;
     let workspace = Source { cwd, directories: &directories, name, private_paths, workspace_identity: Some(workspace_identity) };
     let source = workspace.open()?;
-    ensure_file_size(source.observed.stat.len())?;
     let mut bytes = Vec::new();
     copy_source(&workspace, source, |chunk| { bytes.extend_from_slice(chunk); Ok(()) })?;
     Ok(json!({"name": workspace.name, "data": BASE64_STANDARD.encode(bytes)}))
@@ -139,10 +132,8 @@ fn import_worker(state_dir: &Path, name: &str, data: &str) -> Result<Snapshot, &
     let size = bytes.len() as u64;
     ensure_file_size(size)?;
     let mut pending = pending_at(state_dir)?;
-    pending.file.write_all(&bytes).map_err(|_| SPOOL_ERROR)?;
-    let mut digest = Sha256::new();
-    digest.update(&bytes);
-    finish_snapshot(&mut pending, name, size, digest)
+    pending.append(&bytes)?;
+    pending.publish(name, size).map_err(|_| SPOOL_ERROR)
 }
 
 fn path_parts<'a>(path: &'a str, cwd: &Path, private_paths: &[PathBuf]) -> Result<(&'a str, Vec<&'a str>), &'static str> {
@@ -197,16 +188,12 @@ fn pending_at(state_dir: &Path) -> Result<Pending, &'static str> {
     Pending::create(directory).map_err(|_| SPOOL_ERROR)
 }
 
-fn finish_snapshot(pending: &mut Pending, name: &str, size: u64, digest: Sha256) -> Result<Snapshot, &'static str> {
-    let (snapshot_id, file_identity) = pending.publish().map_err(|_| SPOOL_ERROR)?;
-    Ok(Snapshot { name: name.to_owned(), size, sha256: hex::encode(digest.finalize()), snapshot_id, file_identity })
-}
-
 struct Pending {
     directory: OwnedFd,
     id: String,
     temporary: String,
     file: File,
+    digest: Sha256,
     linked: bool,
     committed: bool,
 }
@@ -218,10 +205,16 @@ impl Pending {
         let file = File::from(openat(&directory, temporary.as_str(),
             OFlag::O_WRONLY | OFlag::O_CLOEXEC | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW,
             Mode::S_IRUSR | Mode::S_IWUSR)?);
-        Ok(Self { directory, id, temporary, file, linked: false, committed: false })
+        Ok(Self { directory, id, temporary, file, digest: Sha256::new(), linked: false, committed: false })
     }
 
-    fn publish(&mut self) -> Result<(String, String)> {
+    fn append(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        self.file.write_all(bytes).map_err(|_| SPOOL_ERROR)?;
+        self.digest.update(bytes);
+        Ok(())
+    }
+
+    fn publish(mut self, name: &str, size: u64) -> Result<Snapshot> {
         self.file.set_permissions(Permissions::from_mode(0o400))?;
         self.file.sync_all()?;
         linkat(&self.directory, self.temporary.as_str(), &self.directory, self.id.as_str(), LinkatFlags::empty())?;
@@ -229,9 +222,15 @@ impl Pending {
         unlinkat(&self.directory, self.temporary.as_str(), UnlinkatFlags::NoRemoveDir)?;
         // Persist the final entry before returning a receipt.
         nix::unistd::fsync(&self.directory)?;
-        let identity = file_identity(&self.file.metadata()?);
+        let file_identity = file_identity(&self.file.metadata()?);
         self.committed = true;
-        Ok((self.id.clone(), identity))
+        Ok(Snapshot {
+            name: name.to_owned(),
+            size,
+            sha256: hex::encode(self.digest.finalize_reset()),
+            snapshot_id: self.id.clone(),
+            file_identity,
+        })
     }
 }
 

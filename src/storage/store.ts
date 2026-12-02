@@ -1966,11 +1966,11 @@ export class Store implements StorePort {
     this.db.query("DELETE FROM metadata WHERE key = ?").run(key);
   }
 
-  createLane(lane: Lane & { model: LaneModel; modelReason: string }, sourceId: string): Lane {
-    if (!isLaneModel(lane.model) || typeof lane.modelReason !== "string" || !lane.modelReason.trim()
+  createLane(lane: Lane & { model: LaneModel }, sourceId: string): Lane {
+    if (!isLaneModel(lane.model)
       || (lane.modelPreset !== null && (typeof lane.modelPreset !== "string" || !lane.modelPreset.trim() || !lane.modelPresetSnapshot))
       || (lane.modelPreset === null && lane.modelPresetSnapshot !== null)) {
-      throw new Error("A new lane requires an exact model and a nonempty model reason");
+      throw new Error("A new lane requires an exact model and a matching preset snapshot when using a preset");
     }
     return this.db.transaction(() => {
       const source = this.requireInput(sourceId);
@@ -2001,7 +2001,7 @@ export class Store implements StorePort {
       if (!existing) {
         this.db.query("INSERT INTO lanes(id, route_key, generation, data, remote) VALUES (?, ?, ?, ?, ?)")
           .run(lane.id, routeKey(lane.route), lane.generation, laneData({
-            ...lane, model: { provider: lane.model.provider, id: lane.model.id },
+            ...lane, model: { provider: lane.model.provider, id: lane.model.id }, modelReason: lane.modelReason?.trim() || null,
           }), lane.remote ? JSON.stringify(lane.remote) : null);
       }
       this.db.query("INSERT INTO lane_sources(source_id, lane_id) VALUES (?, ?)").run(sourceId, selected.id);
@@ -2130,11 +2130,11 @@ export class Store implements StorePort {
     }).immediate();
   }
 
-  changeLaneModel(id: string, generation: number, expected: LaneModel | null, model: LaneModel, reason: string,
+  changeLaneModel(id: string, generation: number, expected: LaneModel | null, model: LaneModel, reason: Lane["modelReason"],
     preset: ModelPreset | null, snapshot: LanePresetSnapshot | null, metadata: Readonly<Record<string, string>> = {}, operatorSourceId?: string): boolean {
-    if (!isLaneModel(model) || typeof reason !== "string" || !reason.trim()
+    if (!isLaneModel(model) || (reason !== null && (typeof reason !== "string" || !reason.trim()))
       || (preset !== null && (typeof preset !== "string" || !preset.trim() || !snapshot)) || (preset === null && snapshot !== null)) {
-      throw new Error("Explicit model changes require an exact model, nonempty reason, and valid native preset");
+      throw new Error("Invalid lane model selection or preset snapshot");
     }
     return this.db.transaction(() => {
       const lane = this.lane(id);

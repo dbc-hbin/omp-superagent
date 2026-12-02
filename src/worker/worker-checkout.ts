@@ -134,8 +134,11 @@ export async function boundWorkspace(repo: WorkerRepo, ref: Pick<WorkerWorkspace
   if (continuation) {
     const { gitDir, checkoutIdentity } = continuation;
     const unchanged = () => workerCheckoutIdentity(repo.cwd, gitDir, cwd) === checkoutIdentity;
-    // Like the clean preflight, check the exact Git binding after the asynchronous index scan.
-    if (!unchanged() || !await workerIndexHasOrdinaryFiles(repo.cwd, gitDir)
+    if (!unchanged()) throw new WorkerRefusal("Worker continuation no longer matches the original checkout and Git revision");
+    // Trusted startup already verifies the index, including approved submodules.
+    // In either mode, check the exact Git binding after the asynchronous scan.
+    await assertWorkerGitStartup(repo);
+    if ((!repo.trustedCheckout && !await workerIndexHasOrdinaryFiles(repo.cwd, gitDir))
       || !await workerMemoryRepositoryMatches(cwd, { ...ref, repoId: repo.id, repoRoot: repo.cwd, gitDir }) || !unchanged())
       throw new WorkerRefusal("Worker continuation no longer matches the original checkout and Git revision");
     return cwd;

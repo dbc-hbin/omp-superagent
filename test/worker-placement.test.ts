@@ -343,6 +343,8 @@ test("a verified default pins the exact committed subdirectory without looking a
   await writeFile(join(f.cwd, "private.txt"), "ignored secret fixture");
   const revision = git(f.cwd, "rev-parse", "HEAD");
 
+  expect(await place(f, f.cwd, { target: "local" })).toEqual({ value: null });
+  expect(existsSync(f.calls)).toBe(false);
   expect(await place(f, join(f.cwd, "docs"))).toEqual({ value: {
     workerId: description.workerId, stateDir: description.stateDir, repoId: f.repoId, revision, subdir: "docs",
   } });
@@ -560,14 +562,6 @@ test.each([true, false])("the bound checkout's new revision needs a fresh scoped
   } : null });
   expect(JSON.parse(await readFile(`${f.calls}.requests`, "utf8")).workspace)
     .toEqual({ repoId: f.repoId, revision, subdir: "" });
-});
-
-test("explicit local placement opts out of a paired default", async () => {
-  const f = await setup();
-  await pair(f, { id: "worker-a", preferred: true });
-
-  expect(await place(f, f.cwd, { target: "local" })).toEqual({ value: null });
-  expect(existsSync(f.calls)).toBe(false);
 });
 
 test("platform selection deterministically skips stale, full, and changed worker inventory", async () => {

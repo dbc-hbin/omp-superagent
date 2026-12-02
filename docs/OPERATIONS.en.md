@@ -239,9 +239,8 @@ entries that were manually changed or deleted, other presets, and entries shadow
 higher-precedence configuration are not overwritten. Model and preset snapshots held by
 the running head and existing lanes remain unchanged.
 
-The head considers the actual requirements and available native models, then usually
-consults a native judge before choosing the final model and recording its reason.
-Consultation is skill policy, not a runtime gate requiring a receipt for every invocation.
+The head selects an exact model or preset. A judge comparison and a written
+selection note are optional for new lanes; neither is needed to start ordinary work.
 The lane's selection is stored as a full preset snapshot and does not change on later
 preset edits or resume. Availability or identity drift puts the lane on hold without
 automatic substitution. Request an explicit model change for an idle lane only through
@@ -2350,7 +2349,9 @@ Run the tests against the worker's uncommitted changes and send me the report.
 
 The `attach:` line is optional. Write both control lines yourself, not in a
 quote or forward. You can attach input files to the same message. The result
-file is relative to the selected **worker** directory. An already-open lane in
+file is relative to the selected **worker** directory. An exact model ID
+available only in the worker profile can be used there; the worker verifies
+the selected model before starting the request. An already-open lane in
 that worker directory can handle the request; no additional registration or
 second copy of the selector is needed. If an older Slack or
 Telegram receipt cannot show that you wrote the directive, replaying the
@@ -2397,9 +2398,10 @@ own tools; the worker does not load them as Host credentials. The selected
 directory's `.omp/config.yml` or `.omp/settings.json` can provide `modelRoles`
 and `defaultThinkingLevel`. A project role set to `null` inherits the worker
 profile's role, as it does in local OMP. Selecting an exact lane model changes only the
-`default` role; a named preset still supplies its own role map. Local Git
-filters and validated ordinary submodules can remain; verification does not
-execute filters or fetch/update modules.
+`default` role; a named preset still supplies its own role map. `.omp/README.md`
+and `.omp/.gitignore` may remain alongside these settings. Ordinary fetch, pull
+and push preferences, local Git filters and validated submodules do not need to
+be removed; verification does not execute filters or fetch/update modules.
 Use stored worker model credentials, not provider keys inherited through the
 environment, in this mode. This is **not** permission for ambient project plugins,
 MCP servers, Git hooks/includes, arbitrary `.omp` settings or linked worktrees.

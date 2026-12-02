@@ -23,7 +23,7 @@ import { fitAbortAndRestoreQueueResponse } from "@oh-my-pi/pi-coding-agent/modes
 import type { RpcAbortAndRestoreQueueResult, RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { calculateTokensPerSecond } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import type { LanePresetSnapshot } from "./contracts";
+import type { LaneModel, LanePresetSnapshot } from "./contracts";
 import { MANAGED_ULW_ENV } from "./omp/managed-super";
 import { verifyHostSuperkit } from "./omp/host-superkit";
 import { isPrReviewInferenceModel, prReviewModelChoices } from "./pr/pr-review-models";
@@ -125,6 +125,12 @@ export default function hostExtension(pi: ExtensionAPI): void {
     const root = pi.pi.AgentRegistry.global().get(pi.pi.MAIN_AGENT_ID)?.session;
     if (!(root instanceof pi.pi.AgentSession)) throw new Error("Native root session is unavailable");
     return root;
+  };
+  const availableLaneModel = (session: ReturnType<typeof rootSession>, choice: LaneModel) => {
+    const matches = session.getAvailableModels().filter(model => model.provider === choice.provider && model.id === choice.id);
+    const [model] = matches;
+    return matches.length === 1 && model && (model.kind === undefined || model.kind === "chat")
+      && session.modelRegistry.hasConfiguredAuth(model) ? model : undefined;
   };
   const flushLaneModel = (session: ReturnType<typeof rootSession>, previousLeaf: string | null, promoting: boolean) => {
     const journal = session.sessionManager;
@@ -816,7 +822,11 @@ export default function hostExtension(pi: ExtensionAPI): void {
         && !session.hasAdmittedSubmission && !session.hasPostPromptWork && session.queuedMessageCount === 0
         && !session.yieldQueue.has() && !session.getGoalModeState()?.enabled && !mutationHeld && !observationHeld;
       // Only an owner that implements the cursor command can advertise it to peers.
+      const active = session.model;
       return { ...ownerIdentity(ownership.identity), loadedSuperkitPath, prReviewPolicy, settingsScope: "session", modelSettings: snapshot(),
+        ...(process.env.OMP_SUPERAGENT_ROLE === "lane" && !reviewCwd && {
+          laneModelAvailable: active && availableLaneModel(session, active) ? { provider: active.provider, id: active.id } : null,
+        }),
         nativeProfile: currentNativeProfile(ownership.identity.file),
         ...(process.env.OMP_SUPERAGENT_ROLE === "head" ? {
           stockLaunchReplay,
@@ -866,11 +876,9 @@ export default function hostExtension(pi: ExtensionAPI): void {
       if (ownership.unknown || ownership.busy) throw new Error("session_busy");
       // Use the current native catalogue and configured credential source,
       // without resolving a key, refreshing discovery, or probing inference.
-      const candidates = session.getAvailableModels().filter(model =>
-        model.provider === command.provider && model.id === command.modelId);
-      const [model] = candidates;
-      if (candidates.length !== 1 || !model || (model.kind !== undefined && model.kind !== "chat")
-        || !session.modelRegistry.hasConfiguredAuth(model))
+      const model = typeof command.provider === "string" && typeof command.modelId === "string"
+        ? availableLaneModel(session, { provider: command.provider, id: command.modelId }) : undefined;
+      if (!model)
         throw new Error("An available exact chat model with configured auth is required");
       const previousLeaf = session.sessionManager.getLeafId();
       const before = exact();

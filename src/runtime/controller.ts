@@ -264,6 +264,7 @@ interface Live {
   generation: number;
   sessionId: string;
   readonly journalCursorVersion?: 1;
+  readonly nativeModelAvailability: boolean;
   connection: RuntimeHost;
   input?: InputRecord;
   result?: NativePromptResult;
@@ -395,7 +396,7 @@ export interface LaneStart extends LaneModelChoice {
   title: string;
   cwd: string;
   kickoff: string;
-  modelReason: string;
+  modelReason?: string;
   brief?: string;
   acceptance?: string[];
   destination?: Route;
@@ -1449,6 +1450,8 @@ export class Superagent {
     const state = await live.connection.client.getState();
     if (!this.current(live)) throw new Error(`Obsolete host connection: ${live.id}`);
     this.verify(live, state);
+    if (live.nativeModelAvailability && state.laneModelAvailable === undefined)
+      throw new Error(`Lane ${live.id} did not report its native model availability`);
     return state;
   }
 
@@ -1465,11 +1468,10 @@ export class Superagent {
     return leafId;
   }
 
-  private async nativeModelCatalog(): Promise<unknown[]> {
-    const head = this.live.get("main");
-    if (!head || !this.current(head)) throw new Error("The authoritative head model catalog is unavailable");
-    const data = successful(await head.connection.request({ type: "get_available_models" }), "get_available_models");
-    if (!this.current(head)) throw new Error("The authoritative head changed while reading its model catalog");
+  private async nativeModelCatalog(owner = this.live.get("main")): Promise<unknown[]> {
+    if (!owner || !this.current(owner)) throw new Error("The authoritative native model catalog is unavailable");
+    const data = successful(await owner.connection.request({ type: "get_available_models" }), "get_available_models");
+    if (!this.current(owner)) throw new Error("The authoritative native owner changed while reading its model catalog");
     if (!Array.isArray(data.models)) throw new Error("Native available-model response is missing its model list");
     return data.models;
   }
@@ -1635,6 +1637,7 @@ export class Superagent {
 
   private nativeSelectionMatches(state: RuntimeState, intent: Pick<ModelChangeIntent, "model" | "preset" | "snapshot">): boolean {
     return state.settingsScope === "session" && sameLaneModel(state.model, intent.model)
+      && (state.laneModelAvailable === undefined || sameLaneModel(state.laneModelAvailable, intent.model))
       && (intent.preset === null || !!intent.snapshot && this.samePresetSettings(intent.snapshot, state.modelSettings));
   }
 
@@ -1654,9 +1657,9 @@ export class Superagent {
     return restored?.generation === live.generation && this.modelIntent(live.id, "apply") !== null;
   }
 
-  private async nativeDefaultProof(live: Live, catalog: unknown[], model: LaneModel): Promise<string | null> {
+  private async nativeDefaultProof(live: Live, readCatalog: () => Promise<unknown[]>, model: LaneModel): Promise<string | null> {
     const result = successful(await live.connection.request({ type: "get_entries" }), "read native default model journal");
-    const { leaf, selected } = nativeDefaultModelEvidence(result, catalog, live.id);
+    const { leaf, selected } = await nativeDefaultModelEvidence(result, readCatalog, live.id);
     if (await this.readJournalCursor(live, "confirm native default model journal") !== leaf)
       throw new Error(`Lane ${live.id} native model journal changed during selection readback`);
     return typeof leaf === "string" && sameLaneModel(selected, model) ? leaf : null;
@@ -1797,11 +1800,11 @@ export class Superagent {
     if (lane.remote && preset === null && !acceptsRestrictedModelSelector(requested))
       throw new Error("Remote worker model changes require a provider and model ID without whitespace or control characters");
     const reviewOnly = isPrReviewLane(this.store, id);
-    const catalog = reviewOnly ? await this.nativeModelCatalog() : await this.requireAvailableModel(requested);
-    if (reviewOnly) {
+    const reviewCatalog = reviewOnly ? await this.nativeModelCatalog() : undefined;
+    if (reviewCatalog) {
       // A retry can prove the exact model by native readback without calling
       // set_pr_review_model again. That still requires a current eligible pair.
-      const choices = prReviewModelChoices(catalog);
+      const choices = prReviewModelChoices(reviewCatalog);
       if (!choices.some(candidate => sameLaneModel(candidate, requested)))
         throw new PrControlError("Static PR review model selection requires a unique, currently available tool-less inference model");
     }
@@ -1859,6 +1862,10 @@ export class Superagent {
       if (!live?.connection.assertPrReviewOnly) throw new PrControlError("Native review policy is unavailable");
       await live.connection.assertPrReviewOnly(lane.cwd);
     }
+    // An attached managed Host validates the target pair in its own setter;
+    // a no-op still needs exact readback of the active available pair.
+    const legacyCatalog = !reviewOnly && (live ? !live.nativeModelAvailability : !lane.remote)
+      ? await this.requireAvailableModel(requested) : undefined;
     const nativeVersion = live?.nativeVersion;
     if (scoped && operatorSource) {
       const selected = this.scopedLaneModelSelection(operatorSource, this.requireLane(id));
@@ -1869,7 +1876,10 @@ export class Superagent {
     // An ambiguous attempt is complete only if its default change, not just
     // the currently serving model, is on the active native journal branch.
     const persistedDefault = live && intent?.native && this.requiresNativeDefault(live, intent)
-      ? await this.nativeDefaultProof(live, catalog, intent.model) : null;
+      ? await this.nativeDefaultProof(live, () => {
+        const catalog = reviewCatalog ?? legacyCatalog;
+        return catalog ? Promise.resolve(catalog) : this.nativeModelCatalog(lane.remote ? undefined : live);
+      }, intent.model) : null;
     // HEAD identity is independent of target idleness. Read the target last:
     // goals, owned work and UI can become active without a run/version event.
     const idleVersion = live?.modelIdleVersion;
@@ -1965,7 +1975,7 @@ export class Superagent {
     }
   }
 
-  private async confirmRecordedFallback(live: Live, lane: Lane, state: RuntimeState, actual: LaneModel, catalog: unknown[], after?: string):
+  private async confirmRecordedFallback(live: Live, lane: Lane, state: RuntimeState, actual: LaneModel, readCatalog: () => Promise<unknown[]>, after?: string):
     Promise<RuntimeState | null> {
     if (!lane.model || lane.modelPreset !== null || this.modelChanges.has(lane.id)
       || typeof state.hostPid !== "number" || !Number.isSafeInteger(state.hostPid) || state.hostPid <= 0
@@ -1975,7 +1985,7 @@ export class Superagent {
     // The Rust worker relay allows this query on the attached owner only.
     // A remote lane's journal path must never be opened on the controller.
     const evidence = successful(await live.connection.request({ type: "get_entries" }), "read native lane model evidence");
-    const fallback = recordedFallbackEvidence(evidence, { configured: lane.model, actual, catalog }, after);
+    const fallback = await recordedFallbackEvidence(evidence, { configured: lane.model, actual, readCatalog }, after);
     if (!fallback) return null;
     const { leaf, entryId } = fallback;
     const receipt = { sessionId: live.sessionId, generation: live.generation, hostPid: state.hostPid, entryId };
@@ -1993,6 +2003,7 @@ export class Superagent {
       || this.stopped || this.restartFence()
       || confirmedLeaf !== leaf || confirmed.settingsScope !== "session" || confirmed.hostPid !== state.hostPid
       || !sameLaneModel(actual, confirmed.model) || this.modelChanges.has(lane.id) || this.modelIntent(lane.id)
+      || live.nativeModelAvailability && !sameLaneModel(actual, confirmed.laneModelAvailable)
       || this.modelIntent(lane.id, "apply") || current.modelPreset !== null || current.modelReason !== lane.modelReason
       || !sameLaneModel(current.model, lane.model) || this.store.getMeta(laneFallbackKey(lane.id)) !== saved
       || !this.workRoute(current.route)) return null;
@@ -2021,20 +2032,23 @@ export class Superagent {
     };
     try {
       assertCurrentSelection();
-      const catalog = await this.nativeModelCatalog();
+      let lane = this.requireLane(live.id);
+      const catalogOwner = live.nativeModelAvailability && !lane.remote ? live : undefined;
+      let catalog: Promise<unknown[]> | undefined;
+      const readCatalog = () => catalog ??= this.nativeModelCatalog(catalogOwner);
+      const available = live.nativeModelAvailability ? undefined : codingModels(await readCatalog());
       assertCurrentSelection();
-      const available = codingModels(catalog);
       let state = await this.state(live);
       assertCurrentSelection();
       if (this.restartFence()) return state;
       if (state.settingsScope !== "session") throw new Error(`Lane ${live.id} is not using a session-isolated owned native configuration overlay; restart it before managed execution`);
-      let lane = this.requireLane(live.id);
+      lane = this.requireLane(live.id);
       const intent = this.modelIntent(live.id);
       if (intent) {
         this.assertPassiveModelReconciliation(live.id, intent);
-        if (!available.some(candidate => sameLaneModel(candidate, intent.model))) throw new Error(`Lane ${live.id} intended model is no longer available; model change remains held`);
+        if (available && !available.some(candidate => sameLaneModel(candidate, intent.model))) throw new Error(`Lane ${live.id} intended model is no longer available; model change remains held`);
         if (this.requiresNativeDefault(live, intent)) {
-          const proof = await this.nativeDefaultProof(live, catalog, intent.model);
+          const proof = await this.nativeDefaultProof(live, readCatalog, intent.model);
           if (!proof)
             throw new Error(`Lane ${live.id} native default journal has not confirmed its durable intent; explicitly retry source ${intent.sourceId} after inspecting the session`);
           state = await this.state(live);
@@ -2054,7 +2068,7 @@ export class Superagent {
       if (!intent && deferred) {
         if (!sameLaneModel(lane.model, deferred.model) || lane.modelPreset !== deferred.preset
           || !isDeepStrictEqual(lane.modelPresetSnapshot, deferred.snapshot)) throw new Error(`Lane ${live.id} deferred model change no longer matches its committed choice`);
-        if (!available.some(candidate => sameLaneModel(candidate, deferred.model))) throw new Error(`Lane ${live.id} deferred model is no longer available`);
+        if (available && !available.some(candidate => sameLaneModel(candidate, deferred.model))) throw new Error(`Lane ${live.id} deferred model is no longer available`);
         this.assertModelChangeIdle(lane, live, state);
         const { quotaHold: _releasedQuota, ...prior } = deferred;
         const applying: ModelChangeIntent = {
@@ -2076,7 +2090,7 @@ export class Superagent {
       if (!isLaneModel(state.model)) throw new Error(`Lane ${live.id} has no authoritative native model; inspect its native session before resuming`);
       const actual = { provider: state.model.provider, id: state.model.id };
       const expected = lane.model ?? actual;
-      if (!available.some(candidate => sameLaneModel(candidate, expected))) {
+      if (available ? !available.some(candidate => sameLaneModel(candidate, expected)) : !sameLaneModel(state.laneModelAvailable, actual)) {
         throw new Error(`Selected lane model ${laneModelArgument(expected)} is not an available native chat model; restore its availability before resuming`);
       }
       if (!this.current(live)) throw new Error(`Lane ${live.id} generation changed during model validation`);
@@ -2092,8 +2106,8 @@ export class Superagent {
       const boundary = JSON.parse(savedRestore ?? "null") as RestoreModelBoundary | null;
       const restored = boundary?.generation === live.generation ? boundary : null;
       if (!sameLaneModel(lane.model, actual)) {
-        const fallback = (!restored || typeof restored.leaf === "string") && available.some(candidate => sameLaneModel(candidate, actual))
-          ? await this.confirmRecordedFallback(live, lane, state, actual, catalog, restored?.leaf || undefined) : null;
+        const fallback = (!restored || typeof restored.leaf === "string")
+          ? await this.confirmRecordedFallback(live, lane, state, actual, readCatalog, restored?.leaf || undefined) : null;
         assertCurrentSelection();
         if (!fallback) {
           throw new Error(`Lane ${live.id} model drift: expected ${laneModelArgument(lane.model!)}, actual ${laneModelArgument(actual)}; reconcile the native session or start a new explicitly selected lane. No model was reset and no prompt was sent`);
@@ -2115,6 +2129,7 @@ export class Superagent {
           assertCurrentSelection();
           if (version !== live.nativeVersion || this.restartFence() || confirmed.settingsScope !== "session"
             || confirmed.hostPid !== state.hostPid || !sameLaneModel(confirmed.model, actual)
+            || live.nativeModelAvailability && !sameLaneModel(confirmed.laneModelAvailable, actual)
             || !sameLaneModel(this.requireLane(live.id).model, actual)
             || this.modelIntent(live.id) || this.modelIntent(live.id, "apply")) {
             throw new Error(`Lane ${live.id} model or owner changed while recording its restored journal boundary`);
@@ -2130,7 +2145,7 @@ export class Superagent {
         const snapshot = this.frozenPreset(lane.modelPresetSnapshot, state);
         if (!this.samePresetSettings(snapshot, state.modelSettings)) throw new Error(`Lane ${live.id} native preset roles/thinking drift from its frozen snapshot; explicitly select a preset after reconciling native settings`);
         if (!isDeepStrictEqual(snapshot, lane.modelPresetSnapshot)) {
-          if (!this.store.changeLaneModel(lane.id, live.generation, lane.model, lane.model!, lane.modelReason!, lane.modelPreset, snapshot)) throw new Error(`Lane ${live.id} preset snapshot readback raced with another state change`);
+          if (!this.store.changeLaneModel(lane.id, live.generation, lane.model, lane.model!, lane.modelReason, lane.modelPreset, snapshot)) throw new Error(`Lane ${live.id} preset snapshot readback raced with another state change`);
         }
       }
       this.modelHolds.delete(live.id);
@@ -2296,6 +2311,7 @@ export class Superagent {
         throw new Error(`Host ${id} reported an unsupported native journal cursor version`);
       live = {
         id, generation, sessionId: state.sessionId, journalCursorVersion: state.journalCursorVersion,
+        nativeModelAvailability: state.laneModelAvailable !== undefined,
         connection, busy: !state.isSettled,
         lastActivity: Date.now(), text: "", ownedRuns: 0, nativeVersion: 0, modelIdleVersion: 0, modelSelectionVersion: 0,
         admitted: new Map(), running: false, preparing: 0, unsubscribe,
@@ -3968,9 +3984,6 @@ export class Superagent {
       || new Set(input.appliedTags).size !== input.appliedTags.length)) {
       throw new Error("appliedTags must contain at most five unique Discord tag IDs");
     }
-    if (typeof input.modelReason !== "string" || !input.modelReason.trim()) {
-      throw new Error("lane_start requires a nonempty modelReason");
-    }
     if (typeof input.kickoff !== "string" || !input.kickoff.trim()) throw new Error("lane_start requires a concise user-language kickoff");
     // Preset objects belong to the caller. Snapshot the resolved identity before
     // the first asynchronous catalog read so later preset edits cannot retarget it.
@@ -4058,8 +4071,6 @@ export class Superagent {
     if (workflow && this.store.getMeta(`user-source:${original.id}`) !== "true") {
       throw new Error("Workflow selection requires an original authorized user source, not internal data");
     }
-    await this.requireAvailableModel(input.model);
-    this.assertRestartOpen();
     if (this.store.input(original.id)?.state === "cancelled") throw new Error("A cancelled main request cannot create new delegated work");
     let source = original;
     let handoff: Inbound | undefined;
@@ -4132,6 +4143,12 @@ export class Superagent {
       throw new Error("Lane placement conflicts with the original source workspace or binding");
     if (savedPlacement && receipt.remote && !existingBinding) this.placingWorkers.set(original.id, receipt.remote);
     await this.assertLanePlacement(receipt, input.placement);
+    if (!existingBinding) {
+      if (receipt.remote) {
+        if (!acceptsRestrictedModelSelector(input.model))
+          throw new Error("Remote worker models require a provider and model ID without whitespace or control characters");
+      } else await this.requireAvailableModel(input.model);
+    }
     this.assertRestartOpen();
     if (this.stopped || this.store.input(original.id)?.state === "cancelled") throw new Error("Source is no longer available for delegated work");
     if (!savedPlacement) this.store.setMeta(placementKey, JSON.stringify(receipt));
@@ -4252,7 +4269,7 @@ export class Superagent {
     const lane = this.store.createLane({
       id, title: input.title, route: source.route, cwd, repoRoot,
       brief: input.brief ?? this.requestText(original), acceptance: input.acceptance ?? [],
-      model: { provider: input.model.provider, id: input.model.id }, modelReason: input.modelReason,
+      model: { provider: input.model.provider, id: input.model.id }, modelReason: input.modelReason ?? null,
       modelPreset: input.modelPreset,
       modelPresetSnapshot: input.modelPresetSnapshot,
       ...(remote ? { remote } : {}),
@@ -4990,8 +5007,6 @@ export class Superagent {
         if (!live) throw new Error("The native session could not be restored within existing ownership and host limits");
       }
       if (live) await this.checkLaneModel(live);
-      else if (this.modelIntent(id)) await this.requireAvailableModel(this.modelIntent(id)!.model);
-      else if (lane.model !== null) await this.requireAvailableModel(lane.model);
       const state = live ? await this.state(live) : null;
       if ((this.pauseRevisions.get(id) ?? 0) !== pauseRevision) throw new Error("A later pause superseded this resume");
       if (source && this.store.input(source.id)?.state === "cancelled") throw new Error("The resume source was cancelled");
@@ -5326,17 +5341,16 @@ export class Superagent {
         || pendingModelChange.request !== explicitRetry.request || !isDeepStrictEqual(pendingModelChange.snapshot, explicitRetry.snapshot))) {
         throw new Error(`Lane ${lane.id} explicit retry no longer matches its durable model-change intent`);
       }
+      if ((pendingModelChange && pendingModelChange.native !== false || reviewReadback) && !hasTranscript)
+        throw new Error(`Lane ${lane.id} has no transcript for the requested native readback`);
+      const unstartedModel = pendingModelChange?.native === false ? pendingModelChange.model : lane.model;
+      if (!remote && !hasTranscript && unstartedModel !== null) await this.requireAvailableModel(unstartedModel);
       if (pendingModelChange?.native === false) {
-        await this.requireAvailableModel(pendingModelChange.model);
         this.commitModelChange(lane, pendingModelChange);
         lane = this.requireLane(lane.id);
         pendingModelChange = null;
       }
-      if ((pendingModelChange || reviewReadback) && !hasTranscript)
-        throw new Error(`Lane ${lane.id} has no transcript for the requested native readback`);
-      if (pendingModelChange) await this.requireAvailableModel(pendingModelChange.model);
-      else if (lane.model !== null && !reviewReadback) await this.requireAvailableModel(lane.model);
-      else if (!hasTranscript) {
+      if (lane.model === null && !hasTranscript) {
         if (lane.sessionId !== null) throw new Error(`Legacy lane ${lane.id} has a recorded session but no transcript; restore it before resuming`);
         const head = this.live.get("main");
         if (!head) throw new Error("Cannot adopt a legacy lane model without the authoritative head");
@@ -8651,7 +8665,7 @@ export class Superagent {
         generation: bound.generation, sessionId: bound.sessionId, sessionFile: bound.sessionFile, model: bound.model,
         modelPreset: bound.modelPreset, modelHold: this.modelHolds.get(bound.id) ?? null,
         observation: bound.observation ?? null,
-      })}` : "No lane is bound to this conversation. Independent work needs an explicit verified cwd and exact head-selected available native model/preset before lane_start. Native judge is advisory; if unavailable or immaterial, state the exception and choose from verified native capabilities.",
+      })}` : "No lane is bound to this conversation. For independent work, use lane_start with a verified cwd and an exact model or preset.",
     ].join("\n\n");
     const userInput = Boolean(topic) || !sourceId && this.store.getMeta(`user-source:${input.id}`) === "true";
     const literalOwnerText = protectedCommand && (userInput || openingCopy);

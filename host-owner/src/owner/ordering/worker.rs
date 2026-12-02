@@ -253,6 +253,7 @@ async fn worker_peer_refuses_non_head_rpc_before_native_dispatch() {
         json!({"type": "shutdown_host", "headRotation": "inapplicable-head-receipt"}),
         json!({"type": "prompt", "message": "\u{feff}\n  /reload"}),
         json!({"type": "prompt", "message": "Start with /skill:some-skill then continue"}),
+        json!({"type": "prompt", "message": "Do ordinary work", "replyVoice": "arbitrary instructions"}),
         json!({"type": "prompt", "message": "Read this image", "images": [
             {"type": "image", "data": "AA==", "mimeType": "image/png"}
         ]}),

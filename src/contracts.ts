@@ -552,7 +552,7 @@ export interface StorePort {
   /** Settle an in-flight Slack joined notice from its exact durable Gateway receipt. */
   reconcileSlackJoinedOutput(id: string): boolean;
   finishOutput(id: string, state: "sent" | "uncertain" | "failed" | "pending", remoteId?: string, error?: string): void;
-  createLane(lane: Lane & { model: LaneModel; modelReason: string }, sourceId: string): Lane;
+  createLane(lane: Lane & { model: LaneModel }, sourceId: string): Lane;
   lane(id: string): Lane | null;
   laneForRoute(route: Route): Lane | null;
   lanes(): Lane[];
@@ -562,7 +562,7 @@ export interface StorePort {
   retireLocalLaneHost(expected: Pick<Lane, "id" | "generation" | "pid" | "sessionId" | "socketPath" | "localOwner">, orphan?: LocalHostIdentity): boolean;
   nextGeneration(id: string, pickerRestoreSourceId?: string): Lane;
   adoptLaneModel(id: string, generation: number, model: LaneModel, reason: string): boolean;
-  changeLaneModel(id: string, generation: number, expected: LaneModel | null, model: LaneModel, reason: string,
+  changeLaneModel(id: string, generation: number, expected: LaneModel | null, model: LaneModel, reason: Lane["modelReason"],
     preset: ModelPreset | null, snapshot: LanePresetSnapshot | null, metadata?: Readonly<Record<string, string>>, operatorSourceId?: string): boolean;
   recordLaneFallback(id: string, configured: LaneModel, previous: string | null, receipt: LaneFallbackReceipt,
     notice: Pick<OutputRecord, "id" | "sourceId" | "route" | "text">): boolean;

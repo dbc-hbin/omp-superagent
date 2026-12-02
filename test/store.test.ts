@@ -1670,11 +1670,11 @@ describe("durable coordination store", () => {
     expect(open(path).lane(selected.id)).toMatchObject({ model: selected.model, modelReason: selected.modelReason, generation: 1 });
   });
 
-  test("new lane creation cannot introduce legacy nulls or empty selection reasons", () => {
+  test("new lane creation requires an exact model even without a selection note", () => {
     const { store } = fixture();
     store.receive(inbound("source"), null);
     for (const patch of [
-      { model: null, modelReason: null }, { modelReason: "  " },
+      { model: null, modelReason: null },
       { model: { provider: "", id: "capable" } },
     ]) expect(() => store.createLane(lane("invalid", route(), patch as unknown as Partial<SelectedLane>), "source")).toThrow("requires an exact model");
     expect(store.lanes()).toEqual([]);

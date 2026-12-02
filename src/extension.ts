@@ -88,7 +88,6 @@ const workflowSchema = Type.Optional(workflowSelection);
 const laneModelSelection = {
   model: Type.Optional(Type.Object({ provider: Type.String({ minLength: 1 }), id: Type.String({ minLength: 1 }) })),
   preset: Type.Optional(Type.String({ minLength: 1 })),
-  modelReason: Type.String({ minLength: 1 }),
 } as const;
 const threadTagsSchema = Type.Array(Type.String({ pattern: "^[0-9]{1,20}$" }), { maxItems: 5, uniqueItems: true });
 const laneRouteSchema = Type.Object({
@@ -317,7 +316,7 @@ export default function superagentExtension(pi: ExtensionAPI): void {
   });
   pi.registerTool({
     name: "lane_models", label: "Inspect lane model candidates", approval: "read", loadMode: "essential",
-    description: "Inspect the user's native OMP presets/roles plus enabled authenticated chat-model candidates and safe capability/cost metadata. Selectors accept preset:high, preset:middle, preset:low, any other observed native preset name after preset:, native roles such as @smol, or exact provider/model. Omit selectors to list all coding candidates. Consult native eval judge as advisory; the head chooses. No credentials/endpoints or fabricated quality/speed ranks.",
+    description: "Inspect HEAD's native model presets, roles, and available chat models. Selectors accept preset:<name>, a native role such as @smol, or an exact provider/model. Omit selectors for the full coding shortlist. This is not a worker inventory or a performance ranking.",
     parameters: Type.Object({ selectors: Type.Optional(Type.Array(Type.String(), { minItems: 1 })) }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const available = await requireRuntime(ctx).availableModels();
@@ -343,7 +342,7 @@ export default function superagentExtension(pi: ExtensionAPI): void {
         candidates: selected,
         nativePresets: inspection,
         ...(resolutions ? { resolutions } : {}),
-        guidance: "Catalog cost/capability facts are not measured speed, quality, quota, or permission. Consult native judge for substantive/uncertain routing; the head remains responsible for the final choice. Judge usage and fallback belong to native OMP, not this catalog.",
+        guidance: "Catalog fields describe capabilities and prices, not measured performance, quota, or authority to spend.",
       });
     },
   });
@@ -366,11 +365,12 @@ export default function superagentExtension(pi: ExtensionAPI): void {
   });
   pi.registerTool({
     name: "lane_start", label: "Start independent work", loadMode: "essential", approval: "exec",
-    description: "Bind an independent topic to its own OMP session at an explicit cwd. By default create a supported native thread/topic, or reuse the source's existing binding; unsupported private chats use a logical topic. For a clearly new topic inside an existing thread, supply an authorized parent as destination with threadId:null and no topicId to create a sibling. Use the source parent unless discord.allowCrossChannelThreads is enabled. In the same Discord guild, the default scope allows listed parents; explicit guild scope additionally permits a supported parent that the bot can use. Out-of-list placements do not accept new requests there. An existing independent destination binds directly only under the ordinary route policy. Do not ask the user to run /new merely to create a topic. Consult lane_models and native judge; choose exactly one model {provider,id} or native preset name, with concise modelReason. The resolved model and full preset snapshot persist; retries/global edits do not retarget the lane. Optional workflow {name,reason} is explicit head selection within the user's authorized objective, never inferred from brief/report prose. It binds to this source/handoff; conflicting retries reject. Native capability/permissions own activation; selecting SUPER through RPC does not create a goal. Returns queued identity, not completion. Small main work stays direct. sourceId is the original trusted request ID.",
+    description: "Start or reuse a lane at a verified cwd. Choose exactly one model or preset. Use the original sourceId; kickoff must be confirmed before work starts. Keep the original thread by default. For an explicitly separate topic, pass an authorized parent destination with threadId:null and no topicId; permitted cross-channel placement does not expand intake rights. Private chats without native threads use a logical topic. An explicit workflow applies only to this handoff. A returned lane ID is not completion.",
     parameters: Type.Object({
       sourceId: Type.String(), title: Type.String(), cwd: Type.String(),
       kickoff: Type.String({ minLength: 1, description: "A concise message in the user's language stating the concrete approach. Delivered in the work topic before native lane execution; failed or uncertain delivery holds execution." }),
       ...laneModelSelection,
+      modelReason: Type.Optional(Type.String()),
       brief: Type.Optional(Type.String()), acceptance: Type.Optional(Type.Array(Type.String())),
       workflow: workflowSchema,
       placement: Type.Optional(Type.Object({
@@ -499,6 +499,7 @@ export default function superagentExtension(pi: ExtensionAPI): void {
     parameters: Type.Object({
       id: Type.String(), sourceId: Type.String(),
       ...laneModelSelection,
+      modelReason: Type.String({ minLength: 1 }),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) { return result(await requireRuntime(ctx).changeModel(params)); },
   });

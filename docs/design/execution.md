@@ -249,7 +249,7 @@ references](../../skills/head/SKILL.md) for operating policy.
 
 | Tools | Authority and outcome |
 | --- | --- |
-| `lane_start` | Requires a durable user source, title, existing absolute cwd, exact model or native preset, model reason and kickoff. Accepts a bounded brief, acceptance criteria, and an authorized destination or workflow. At most one new lane per source. Returns the durable ID and admission state, including a pending kickoff when delivery is delayed, not an execution or completion receipt. |
+| `lane_start` | Requires a durable user source, title, existing absolute cwd, exact model or native preset, and kickoff. A model selection note, brief, acceptance criteria, destination and workflow are optional. At most one new lane per source. Returns the durable ID and admission state, not completion. |
 | `lane_message` | Explicit follow-up with a real authorized `sourceId` and the target lane. Deduplicate by source and lane; check destination, attachment/quote scope and identity compatibility. For a physical Discord work thread and a source from its exact guild parent, pin the HEAD-reviewed report route to that thread per handoff. This does not rebind the source or resume a paused lane. The same source may reach existing lanes only where those routes and reporting are authorized. |
 | `lane_inspect` | Lists records without a live probe; inspecting a specific lane adds live status where observable, model readback, queue blockers and observed progress. Null actual state is unknown, not a match. |
 | `lane_pause` | Takes a managed lane ID. Persists pause intent and requests an interrupt without claiming owned services or earlier effects are gone. |
@@ -270,8 +270,9 @@ settlement, verified acceptance criteria, and user delivery.
 
 ### Direct lane coordination
 
-The [`lane_report` tool](../../src/lane-extension.ts) records observations in the
-native journal. It hashes selected files in bounded chunks, verifying their identity
+Lanes can work and deliver a final answer without a preliminary workflow read or
+an intermediate status report. The [`lane_report` tool](../../src/lane-extension.ts)
+records selected observations in the native journal. It hashes files in bounded chunks, verifying their identity
 and metadata before accepting the digest, or hashes successful work tool results.
 Tracked decisions and other coordination receipts are not work evidence. Duplicate
 content and repeated waits do not refresh evidence timestamps; ordinary
@@ -530,11 +531,15 @@ resumes an eligible head goal as described in the [restart contract](../../DESIG
 availability and exact provider/model IDs. Model capabilities and prices are
 catalogue fields, not measured quality, total cost or permission to spend.
 The [model-selection skill](../../skills/head/references/model-selection.md)
-normally consults native judge for a meaningful choice, with minimal safe task
-and candidate facts; the head makes and records the decision. Report judge
-unavailability or failure without inventing a receipt or switching providers.
-Judge usage is native. Runtime enforces exact selection, availability and reason,
-not a mandatory judge call.
+can consult native judge when there is a real tradeoff. Starting a lane requires
+an exact selection, not a judge call or a written justification. A subsequent
+explicit model change still records its source and reason.
+
+`lane_models` describes HEAD's profile, not the worker's. For an exact remote
+selection, the lane's Host reports its active, available chat model from its
+own profile. HEAD checks that readback before dispatch; a model absent from
+HEAD need not be installed there. A missing or different worker model is not
+permission to choose a replacement. Named presets still use their stored snapshot.
 
 At startup, [preset initialization](../../src/omp/native-presets.ts) inspects native
 `high`, `middle`, `low` presets. If needed the existing head gets one tracked
@@ -556,7 +561,7 @@ can apply without another config edit. Slow periodic polling also stays
 active whenever any source is uncovered or a watcher errors. These labels
 are preset names, not custom roles or tested performance/cost tiers.
 
-Each lane records a resolved model, selection reason, and the complete native
+Each lane records a resolved model, any selection note, and the complete native
 role/thinking preset snapshot if a preset was selected. A later preset/global
 change does not change that snapshot. Resume and reconnect check native
 readback; unavailability or drift holds dispatch without silently selecting a

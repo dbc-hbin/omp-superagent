@@ -472,8 +472,7 @@ try {
     check("lane_start", { sourceId: "source", title: "title" }, false);
     check("lane_start", { sourceId: "source", title: "title", cwd: workspace }, false);
     check("lane_start", { sourceId: "source", title: "title", cwd: workspace, ...modelChoice }, false);
-    check("lane_start", { sourceId: "source", title: "title", cwd: workspace, kickoff, ...modelChoice, modelReason: "" }, false);
-    check("lane_start", { sourceId: "source", title: "title", cwd: workspace, kickoff, preset: "middle", modelReason: "Native preset selected" }, true);
+    check("lane_start", { sourceId: "source", title: "title", cwd: workspace, kickoff, preset: "middle" }, true);
     check("lane_start", { sourceId: "source", title: "title", cwd: workspace, kickoff, ...modelChoice, destination: { ...destination, platform: "unknown" } }, false);
     check("lane_start", { sourceId: "source", title: "title", cwd: workspace, kickoff, ...modelChoice, appliedTags: ["101"] }, true);
     check("lane_start", { sourceId: "source", title: "title", cwd: workspace, kickoff, ...modelChoice, appliedTags: ["101", "101"] }, false);

@@ -217,7 +217,7 @@ class WorkerService {
       if (previous?.checkoutIdentity && previous.checkoutIdentity !== checkoutIdentity)
         throw new WorkerRefusal("Worker continuation no longer matches the original checkout directories");
       cwd = await boundWorkspace(lane.repo, ref, continuation);
-      if (!ref.workerCheckout) await assertWorkerGitStartup(lane.repo);
+      if (!ref.workerCheckout && !continuation) await assertWorkerGitStartup(lane.repo);
       target = workerLaunchProfile(this.#policy, cwd);
       managedUlwPath = await workerManagedUlwPath(this.#policy.repos);
       await requireWorkerStartupFlags(target.executable, this.#policy.stateDir, target.env);
@@ -228,10 +228,7 @@ class WorkerService {
       // Authorize stock-created modes only after establishing custody of a
       // new private namespace, before either SDK preparation or OMP opens it.
       const directory = prepareWorkerJournalDirectory(lane.paths, reservation.journalDirectory);
-      if (continuation || ref.workerCheckout) {
-        if (!ref.workerCheckout) await assertWorkerGitStartup(lane.repo);
-        await boundWorkspace(lane.repo, ref, continuation);
-      }
+      if (continuation || ref.workerCheckout) await boundWorkspace(lane.repo, ref, continuation);
       const pin = checkoutIdentity && workerCheckoutIdentity(lane.repo.cwd, gitDir, cwd) === checkoutIdentity ? checkoutIdentity : null;
       if (!pin || previous?.checkoutIdentity && pin !== previous.checkoutIdentity || ref.workerCheckout && pin !== ref.workerCheckout)
         throw new WorkerRefusal("Worker checkout directories changed before launch");

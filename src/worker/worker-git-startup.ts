@@ -13,6 +13,8 @@ const gitSettings = [
   /^branch\.[A-Za-z0-9._/-]+\.(remote|merge|rebase|pushremote|description)$/,
   /^user\.(name|email|useconfigonly)$/,
 ];
+// These preferences choose behavior for explicit Git operations, not startup executables.
+const trustedGitPreferences = /^(?:fetch\.prune|pull\.(?:ff|rebase)|push\.default)$/u;
 const filterKey = /^filter\.[A-Za-z0-9._/-]+\.(clean|smudge|process|required)$/u;
 const moduleKey = /^submodule\.(.+)\.(path|url|update|branch|ignore|active|fetchrecursesubmodules|shallow)$/u;
 const moduleUpdates = new Set(["checkout", "rebase", "merge", "none"]);
@@ -60,7 +62,7 @@ async function assertConfig(checkout: GitCheckout, trusted: boolean): Promise<vo
     if (gitSettings.some(allowed => allowed.test(key)))
       return trusted && /^remote\..+\.(url|pushurl)$/u.test(key) && !moduleValue("url", value);
     if (!trusted) return true;
-    if (filterKey.test(key) || key === "submodule.active") return false;
+    if (trustedGitPreferences.test(key) || filterKey.test(key) || key === "submodule.active") return false;
     if (submodule && key === "core.worktree")
       return worktrees.length !== 1 || !value || controls.test(value) || resolve(gitDir, value) !== cwd;
     const [, name, field] = moduleKey.exec(key) ?? [];

@@ -57,7 +57,7 @@ function readProjectOmp(path: string): ProjectSettings {
     const file = join(path, name);
     if (name === "config.yml") yaml = readProjectSettings(file, false);
     else if (name === "settings.json") json = readProjectSettings(file, true);
-    else if (name === "AGENTS.md" || name === "RULES.md") checkWorkerFile(lstatSync(file), 0o644);
+    else if (["AGENTS.md", "RULES.md", "README.md", ".gitignore"].includes(name)) checkWorkerFile(lstatSync(file), 0o644);
     else throw inputRefusal(".omp");
   }
   const { modelRoles: jsonRoles, ...jsonSettings } = json;

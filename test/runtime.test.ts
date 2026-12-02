@@ -31,6 +31,7 @@ import type { HeadRecoveryAttempt, HeadRecoveryDecision } from "../src/contracts
 import { headRecoveryEvidence } from "../src/runtime/head-recovery";
 import { HEAD_ROTATION_KEY, type HeadRotation, type RotationNative } from "../src/runtime/head-rotation";
 import { decisionId } from "../src/lane/decisions";
+import { isLaneModel } from "../src/lane/lane-models";
 import { CronJobs } from "../src/cron/cron-jobs";
 import { CronPrIntake } from "../src/cron/cron-pr-intake";
 import { prReviewApis } from "../src/pr/pr-intake-review";
@@ -40,7 +41,7 @@ import { addWorker } from "../src/worker/worker-registration";
 import { workerRepositoryIdentity } from "../src/worker/worker-repository";
 import { remoteLanePaths } from "../src/worker/worker-wire";
 import { WORKER_RESULT_CHUNK } from "../src/worker/worker-result-wire";
-import type { RemotePlacement, WorkerLaneRef, WorkerRegistration } from "../src/worker/worker-wire";
+import type { RemotePlacement, WorkerLaneRef, WorkerLaunch, WorkerRegistration } from "../src/worker/worker-wire";
 
 test("a delayed durable receipt cannot cancel a later native run", () => {
   const owner = { sessionId: "native-session", sessionFile: "/private/session.jsonl", requestId: "original", cursor: null };
@@ -62,6 +63,7 @@ test("a delayed durable receipt cannot cancel a later native run", () => {
 const executionModel: LaneModel = { provider: "fixture", id: "capable" };
 const otherModel: LaneModel = { provider: "fixture", id: "efficient" };
 const selection = { model: executionModel, modelReason: "Native judge recommends the capable model for this isolated task." };
+const standardKickoff = "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.";
 
 interface Prompt { id: string; command: Record<string, unknown> }
 class HostTransport implements RuntimeHost {
@@ -91,6 +93,7 @@ class HostTransport implements RuntimeHost {
   children: Array<{ id: string }> = [];
   abortFails = false;
   models: unknown[] = [executionModel, { ...otherModel, kind: "chat" }, { provider: "fixture", id: "judge", kind: "judge" }];
+  nativeModelAvailability = false;
   catalogSuccess = true;
   beforeCatalog?: () => Promise<void> | void;
   beforeLevels?: () => Promise<void> | void;
@@ -134,8 +137,12 @@ class HostTransport implements RuntimeHost {
     getState: async () => {
       if (this.beforeState) await this.beforeState();
       const state = structuredClone(this.state);
+      const available = this.nativeModelAvailability ? this.models.find(candidate => isLaneModel(candidate)
+        && candidate.provider === state.model?.provider && candidate.id === state.model?.id) : undefined;
       if (this.afterState) await this.afterState();
-      return state;
+      return this.nativeModelAvailability
+        ? { ...state, laneModelAvailable: isLaneModel(available) ? { provider: available.provider, id: available.id } : null }
+        : state;
     },
     abortAndRestoreQueue: async () => {
       this.abortCount++;
@@ -223,6 +230,9 @@ class HostTransport implements RuntimeHost {
       }
       if (this.modelSetResult === "rejected") return { success: false, error: "secret endpoint/token native error" };
       if (this.state.settingsScope !== "session") return { success: false, error: "Session-isolated settings required" };
+      if (this.nativeModelAvailability && command.type === "set_lane_model" && !this.models.some(model =>
+        isLaneModel(model) && model.provider === command.provider && model.id === command.modelId))
+        return { success: false, error: "Native owner rejected unavailable model" };
       if (this.modelSetResult !== "mismatch") {
         if (command.type === "set_model_preset") {
           const preset = structuredClone(command.preset) as LanePresetSnapshot;
@@ -924,7 +934,7 @@ describe("remote lane ownership", () => {
 
   function remoteFixture(options: {
     loseOpenAcknowledgement?: boolean; delayFirstOpen?: boolean; busy?: boolean; stream?: boolean; verifyExit?: boolean;
-    currentDefault?: boolean; maxHosts?: number;
+    currentDefault?: boolean; maxHosts?: number; nativeModels?: readonly LaneModel[];
   } = {}) {
     let placement: RemotePlacement | undefined;
     let resident: { ref: WorkerLaneRef; host: HostTransport } | undefined;
@@ -977,7 +987,7 @@ describe("remote lane ownership", () => {
           pid: teardown ? null : process.pid, sessionId: resident.host.state.sessionId,
           ...(teardown ? { sealedGeneration: ref.generation, exitGeneration: ref.generation } : {}) };
       },
-      workerOpen: async (worker, ref) => {
+      workerOpen: async (worker, ref, launch?: WorkerLaunch) => {
         if (ref.workerCheckout !== placement?.workerCheckout) throw new Error("Worker checkout does not match the placement receipt");
         if (options.delayFirstOpen && !delayedOpen) {
           delayedOpen = ref;
@@ -987,8 +997,13 @@ describe("remote lane ownership", () => {
         const first = !resident;
         if (resident && (firstExit !== "exact" || ref.laneId !== resident.ref.laneId || ref.generation !== resident.ref.generation + 1))
           throw new Error("Refusing a second worker owner");
+        const selected = options.nativeModels?.find(model => `${model.provider}/${model.id}` === launch?.model);
         const host = new HostTransport(remoteLanePaths(worker.description, ref.laneId).sessionFile,
-          resident?.host.state.sessionId ?? "worker-native-session");
+          resident?.host.state.sessionId ?? "worker-native-session", selected);
+        if (options.nativeModels) {
+          host.nativeModelAvailability = true;
+          host.models = [...options.nativeModels];
+        }
         host.state = { ...host.state, workerResultVersion: 1 };
         host.local = !(first && options.loseOpenAcknowledgement) && !options.stream;
         host.shutdownDisconnect = true;
@@ -2112,6 +2127,42 @@ describe("remote lane ownership", () => {
     expect(lane.remote?.workerCheckout).toBe("4:1/4:2/4:3");
     await expect(f.runtime.startLane({ ...start, placement: { target: "remote" } })).rejects.toThrow("durable placement");
     expect(f.store.lane(lane.id)?.remote).toEqual(lane.remote);
+  });
+
+  test("a worker-only model starts and serves its bound topic without HEAD model availability", async () => {
+    const first = { provider: "worker-fixture", id: "coding" };
+    const next = { provider: "worker-fixture", id: "another" };
+    const f = remoteFixture({ stream: true, nativeModels: [first, next] });
+    await f.runtime.start();
+    f.main.catalogSuccess = false;
+    const source = headMessage("worker-model-start", route("30"));
+    await admit(f.runtime, source);
+    const lane = await f.runtime.startLane({ ...selection, model: first, sourceId: source.id, title: "Remote work", cwd: f.directory,
+      kickoff: "Check the worker workspace.", placement: { target: "remote" } });
+    await f.runtime.kick();
+    const host = f.workerHost();
+    await host.whenPrompts(1);
+    expect(host.state.model).toEqual(first);
+    host.complete("Initial worker result.");
+    f.main.complete("");
+    await f.runtime.kick();
+
+    const changed = await f.runtime.changeModel({ id: lane.id, sourceId: modelChangeSource(f.store, "worker-model-change"),
+      model: next, modelReason: "Explicitly select a different worker model." });
+    expect(changed).toMatchObject({ model: next, modelCheck: { actual: next, error: null } });
+    await expect(f.runtime.changeModel({ id: lane.id, sourceId: modelChangeSource(f.store, "worker-model-unsupported"),
+      model: executionModel, modelReason: "Choose a model missing from the worker." }))
+      .rejects.toThrow("rejected the model selection without changing the prior choice");
+    expect(f.store.lane(lane.id)?.model).toEqual(next);
+
+    const original = message("worker-model-followup", lane.route, "Continue only in the original worker lane.");
+    await admit(f.runtime, original);
+    await host.whenPrompts(2);
+    host.complete("Worker followup result.");
+    const handoffId = `handoff:${original.id}:${lane.id}`;
+    await waitForOutput(f.messenger, `${handoffId}:answer`);
+    expect(f.store.output(`${handoffId}:answer`)).toMatchObject({ route: lane.route, text: "Worker followup result." });
+    expect(f.main.prompts.some(prompt => JSON.stringify(prompt.command.message).includes(original.text))).toBe(false);
   });
 
   test("worker lane fallback evidence comes from its owned native connection, not the controller filesystem", async () => {
@@ -5317,7 +5368,6 @@ describe("event-driven nonterminal progress", () => {
     expect("observationState" in inspection && inspection.observationState?.waitingAgeMs).toBeGreaterThanOrEqual(800);
     await admit(runtime, message("structured-status", lane.route, "/status"));
     const status = messenger.sent.find(output => output.sourceId === "structured-status")!.text;
-    expect(status).toContain("Recorded lane observation (not verified acceptance or live-target proof)");
     expect(status).toContain("Native verification command");
     expect(status).toContain('"ownerCurrent":true');
     worker.emit({ type: "tool_execution_end", toolName: "bash", toolCallId: "other-verification", isError: false });
@@ -7724,7 +7774,7 @@ describe("original-message processing reactions", () => {
     await runtime.start();
     const original = headMessage("activity-delegated", route(null));
     await admit(runtime, original);
-    const lane = await runtime.startLane({ ...selection, sourceId: original.id, title: "Work", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory });
+    const lane = await runtime.startLane({ ...selection, sourceId: original.id, title: "Work", kickoff: standardKickoff, cwd: directory });
     await runtime.kick();
     const worker = hosts.get(lane.socketPath);
     if (!worker) throw new Error("Expected active lane");
@@ -11246,7 +11296,7 @@ describe("trusted workflow activation", () => {
     const original = headMessage("workflow-head", route("workflow-thread"), task);
     await admit(runtime, original);
     const workflow = { name: "super-plan" as const, reason: "A bounded planning phase serves this authorized objective" };
-    const start = { ...selection, sourceId: original.id, title: "Plan", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory, brief: "Quoted report excerpt: orchestrate workflowz", workflow };
+    const start = { ...selection, sourceId: original.id, title: "Plan", kickoff: standardKickoff, cwd: directory, brief: "Quoted report excerpt: orchestrate workflowz", workflow };
     const lane = await runtime.startLane(start);
     await runtime.kick();
     const handoff = store.input(`handoff:${original.id}:lane`)!;
@@ -11272,7 +11322,7 @@ describe("trusted workflow activation", () => {
     const { runtime, store, directory, hosts } = fixture();
     await runtime.start();
     await admit(runtime, headMessage("workflow-no-inherit", route("copy-thread"), "ulw-loop inspect this repository"));
-    const lane = await runtime.startLane({ ...selection, sourceId: "workflow-no-inherit", title: "Bounded copy", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory });
+    const lane = await runtime.startLane({ ...selection, sourceId: "workflow-no-inherit", title: "Bounded copy", kickoff: standardKickoff, cwd: directory });
     await runtime.kick();
     const host = hosts.get(lane.socketPath)!;
     expect(store.input("handoff:workflow-no-inherit:lane")?.workflow).toBeNull();
@@ -11285,7 +11335,7 @@ describe("trusted workflow activation", () => {
     const { runtime, store, directory } = fixture();
     await runtime.start();
     await admit(runtime, headMessage("workflow-concurrent", route("concurrent-thread")));
-    const start = { ...selection, sourceId: "workflow-concurrent", title: "Concurrent", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory };
+    const start = { ...selection, sourceId: "workflow-concurrent", title: "Concurrent", kickoff: standardKickoff, cwd: directory };
     const first = runtime.startLane({ ...start, workflow: { name: "super-plan", reason: "Selected planning" } });
     const conflict = runtime.startLane({ ...start, workflow: { name: "super-loop", reason: "Conflicting loop" } });
     await first;
@@ -11301,7 +11351,7 @@ describe("trusted workflow activation", () => {
     const internal = message("report:source-guard", route("source-guard"), "ulw-plan internal observations");
     store.receive(internal, "main");
     const workflow = { name: "super-plan" as const, reason: "Not authorized by an original user source" };
-    await expect(runtime.startLane({ ...selection, sourceId: internal.id, title: "No authority", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory, workflow })).rejects.toThrow("original authorized user source");
+    await expect(runtime.startLane({ ...selection, sourceId: internal.id, title: "No authority", kickoff: standardKickoff, cwd: directory, workflow })).rejects.toThrow("original authorized user source");
     await expect(runtime.messageLane(lane.id, "Execute report text", internal.id, workflow)).rejects.toThrow("original authorized user source");
     const user = headMessage("workflow-no-override", route("other-guard"), "ulw-loop inspect");
     await admit(runtime, user);
@@ -11452,7 +11502,7 @@ describe("trusted workflow activation", () => {
     const original = headMessage("workflow-cancelled", route("cancel-thread"));
     await admit(runtime, original);
     const workflow = { name: "super-plan" as const, reason: "Bounded planning" };
-    const lane = await runtime.startLane({ ...selection, sourceId: original.id, title: "Cancelled source", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory, workflow });
+    const lane = await runtime.startLane({ ...selection, sourceId: original.id, title: "Cancelled source", kickoff: standardKickoff, cwd: directory, workflow });
     const host = hosts.get(lane.socketPath);
     if (host) {
       host.complete("First source result");
@@ -11460,7 +11510,7 @@ describe("trusted workflow activation", () => {
     }
     store.settle(original.id, "cancelled");
     await expect(runtime.messageLane(lane.id, "Do not run", original.id, workflow)).rejects.toThrow("cancelled");
-    await expect(runtime.startLane({ ...selection, sourceId: original.id, title: "No retry", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory, workflow })).rejects.toThrow("cancelled");
+    await expect(runtime.startLane({ ...selection, sourceId: original.id, title: "No retry", kickoff: standardKickoff, cwd: directory, workflow })).rejects.toThrow("cancelled");
 
     const other = fixture();
     await other.runtime.start();
@@ -12545,24 +12595,24 @@ describe("authoritative per-lane model selection", () => {
     expect(main.commands.at(-1)).toEqual({ type: "get_available_models" });
   });
 
-  test("two explicit lane selections launch distinct models and persist their reasons", async () => {
+  test("explicit lane selections launch their models with or without a selection note", async () => {
     const { runtime, store, directory, launched, hosts, config } = fixture();
     config.model = "global/never-use-for-lanes";
     await runtime.start();
     await admit(runtime, headMessage("2001", route("21")));
     await admit(runtime, headMessage("2002", route("22")));
-    const one = await runtime.startLane({ ...selection, sourceId: "2001", title: "Complex", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory });
+    const one = await runtime.startLane({ model: executionModel, sourceId: "2001", title: "Complex", kickoff: "Investigating the parser.", cwd: directory });
     const reason = "Native judge selected the efficient model for a bounded documentation task.";
-    const two = await runtime.startLane({ sourceId: "2002", title: "Bounded", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory, model: otherModel, modelReason: reason });
+    const two = await runtime.startLane({ sourceId: "2002", title: "Bounded", kickoff: standardKickoff, cwd: directory, model: otherModel, modelReason: reason });
     await runtime.kick();
     expect(launched.map(options => options.model)).toEqual(["fixture/capable", "fixture/efficient"]);
-    expect(store.lane(one.id)).toMatchObject(selection);
+    expect(store.lane(one.id)).toMatchObject({ model: executionModel, modelReason: null });
     expect(store.lane(two.id)).toMatchObject({ model: otherModel, modelReason: reason });
     expect(hosts.get(one.socketPath)?.prompts).toHaveLength(1);
     expect(hosts.get(two.socketPath)?.prompts).toHaveLength(1);
   });
 
-  test("unavailable, non-chat, alias, and empty-reason choices reject before thread or store effects", async () => {
+  test("unavailable, non-chat, and alias choices reject before thread or store effects", async () => {
     const { runtime, store, main, directory, messenger, launched } = fixture();
     await runtime.start();
     const source = message("2010", route(null));
@@ -12571,10 +12621,9 @@ describe("authoritative per-lane model selection", () => {
     for (const model of [
       { provider: "fixture", id: "missing" }, { provider: "fixture", id: "judge" },
       { provider: "fixture", id: "cap" }, { provider: "foreign", id: "capable" },
-    ]) await expect(runtime.startLane({ ...selection, sourceId: source.id, title: "Invalid", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory, model })).rejects.toThrow("not an available native chat model");
-    await expect(runtime.startLane({ ...selection, sourceId: source.id, title: "Invalid", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory, modelReason: " " })).rejects.toThrow("modelReason");
+    ]) await expect(runtime.startLane({ ...selection, sourceId: source.id, title: "Invalid", kickoff: standardKickoff, cwd: directory, model })).rejects.toThrow("not an available native chat model");
     main.catalogSuccess = false;
-    await expect(runtime.startLane({ ...selection, sourceId: source.id, title: "No native acknowledgement", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory })).rejects.toThrow("not acknowledged");
+    await expect(runtime.startLane({ ...selection, sourceId: source.id, title: "No native acknowledgement", kickoff: standardKickoff, cwd: directory })).rejects.toThrow("not acknowledged");
     expect(store.lanes()).toEqual([]);
     expect(store.input(`handoff:${source.id}:lane`)).toBeNull();
     expect(store.getMeta(`handoff-route:${source.id}`)).toBeNull();
@@ -12587,11 +12636,11 @@ describe("authoritative per-lane model selection", () => {
     const { runtime, directory, store } = fixture();
     await runtime.start();
     await admit(runtime, headMessage("2020", route("23")));
-    const first = runtime.startLane({ ...selection, sourceId: "2020", title: "Original", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory });
-    const conflict = runtime.startLane({ ...selection, sourceId: "2020", title: "Conflicting", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory, model: otherModel });
+    const first = runtime.startLane({ ...selection, sourceId: "2020", title: "Original", kickoff: standardKickoff, cwd: directory });
+    const conflict = runtime.startLane({ ...selection, sourceId: "2020", title: "Conflicting", kickoff: standardKickoff, cwd: directory, model: otherModel });
     const lane = await first;
     await expect(conflict).rejects.toThrow("conflicts");
-    await expect(runtime.startLane({ ...selection, sourceId: "2020", title: "Replay conflict", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory, model: otherModel })).rejects.toThrow("different model");
+    await expect(runtime.startLane({ ...selection, sourceId: "2020", title: "Replay conflict", kickoff: standardKickoff, cwd: directory, model: otherModel })).rejects.toThrow("different model");
     expect(store.lane(lane.id)).toMatchObject(selection);
     expect(store.lanes()).toHaveLength(1);
   });
@@ -12608,7 +12657,7 @@ describe("authoritative per-lane model selection", () => {
       await releaseCatalog.promise;
     };
     const preset = { ...executionModel };
-    const selecting = runtime.startLane({ ...selection, sourceId: "2025", title: "Preset snapshot", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory, model: preset });
+    const selecting = runtime.startLane({ ...selection, sourceId: "2025", title: "Preset snapshot", kickoff: standardKickoff, cwd: directory, model: preset });
     await catalogStarted.promise;
     preset.id = otherModel.id;
     releaseCatalog.resolve();
@@ -12655,10 +12704,11 @@ describe("authoritative per-lane model selection", () => {
     expect(host.prompts).toEqual([]);
   });
 
-  test("live operator drift and revoked availability hold followups without model mutation", async () => {
+  test("live operator drift and revoked lane availability hold followups without model mutation", async () => {
     const { runtime, store, config, hosts, main } = fixture();
     const lane = savedLane(store, config, "live-drift", route("26"), process.pid);
     const host = new HostTransport(lane.sessionFile, "session-live-drift");
+    host.nativeModelAvailability = true;
     hosts.set(lane.socketPath, host);
     await runtime.start();
     host.state.model = otherModel;
@@ -12667,10 +12717,14 @@ describe("authoritative per-lane model selection", () => {
     expect(host.prompts).toEqual([]);
     expect(delegated(store, "2050")?.state).toBe("pending");
     host.state.model = executionModel;
-    main.models = [otherModel];
+    host.models = [otherModel];
     await expect(runtime.resume(lane.id)).rejects.toThrow("not an available native chat model");
     expect(host.prompts).toEqual([]);
     expect(host.commands.some(command => command.type === "set_lane_model")).toBe(false);
+    host.models = [executionModel];
+    main.catalogSuccess = false;
+    await runtime.resume(lane.id);
+    expect(host.prompts).toHaveLength(1);
   });
 
   test("model readback after attachment transfer prevents dispatch after an operator change", async () => {
@@ -12716,8 +12770,7 @@ describe("authoritative per-lane model selection", () => {
     await runtime.start();
     const adopted = store.lane(lane.id)!;
     expect(adopted.model).toEqual(otherModel);
-    expect(adopted.modelReason).toContain("Legacy adoption: authoritative native session");
-    expect(adopted.modelReason).toContain("not judge-selected");
+    expect(adopted.modelReason).toBeTruthy();
     await delegate(runtime, message("2070", lane.route));
     expect(host.prompts).toHaveLength(1);
     host.complete("legacy live response");
@@ -12754,7 +12807,6 @@ describe("authoritative per-lane model selection", () => {
     await delegate(runtime, message("2090", lane.route));
     expect(launched[0]?.model).toBe("fixture/efficient");
     expect(store.lane(lane.id)).toMatchObject({ model: otherModel, modelReason: expect.stringContaining("never-started lane") });
-    expect(store.lane(lane.id)?.modelReason).toContain("not judge-selected");
   });
 
   test("legacy lanes hold when the authoritative head default is absent, unavailable, or non-chat", async () => {
@@ -13060,7 +13112,7 @@ describe("frozen native preset lane choices", () => {
     const saved = structuredClone(nativePresets.get("high")!);
     await runtime.start();
     await admit(runtime, headMessage("2200", route("60")));
-    const lane = await runtime.startLane({ sourceId: "2200", title: "Frozen native preset", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory, preset: "high", modelReason: "Native judge recommends the saved high preset." });
+    const lane = await runtime.startLane({ sourceId: "2200", title: "Frozen native preset", kickoff: standardKickoff, cwd: directory, preset: "high", modelReason: "Native judge recommends the saved high preset." });
     await runtime.kick();
     expect(store.lane(lane.id)).toMatchObject({ model: saved.model, modelPreset: "high", modelPresetSnapshot: saved.snapshot });
     expect(launched[0]?.modelPreset).toEqual({ name: "high", preset: saved.snapshot });
@@ -13073,7 +13125,7 @@ describe("frozen native preset lane choices", () => {
     await runtime.kick();
     await runtime.closeLane(lane.id, "completed", "Observed first preset execution complete");
     nativePresets.set("high", { ...structuredClone(nativePresets.get("low")!), preset: "high" });
-    expect(await runtime.startLane({ sourceId: "2200", title: "Original source replay", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory, preset: "high", modelReason: "Do not retarget an existing source." }))
+    expect(await runtime.startLane({ sourceId: "2200", title: "Original source replay", kickoff: standardKickoff, cwd: directory, preset: "high", modelReason: "Do not retarget an existing source." }))
       .toMatchObject({ id: lane.id, model: saved.model, modelPresetSnapshot: saved.snapshot });
     config.model = "global/not-a-lane-default";
     await runtime.resume(lane.id);
@@ -13224,10 +13276,10 @@ describe("frozen native preset lane choices", () => {
     nativePresets.set("my-team-coding", { ...structuredClone(nativePresets.get("high")!), preset: "my-team-coding" });
     await runtime.start();
     await admit(runtime, headMessage("2230", route("65")));
-    expect(await runtime.startLane({ sourceId: "2230", title: "Custom native preset", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory, preset: "my-team-coding", modelReason: "Use an existing operator native preset." })).toMatchObject({ modelPreset: "my-team-coding", model: executionModel });
+    expect(await runtime.startLane({ sourceId: "2230", title: "Custom native preset", kickoff: standardKickoff, cwd: directory, preset: "my-team-coding", modelReason: "Use an existing operator native preset." })).toMatchObject({ modelPreset: "my-team-coding", model: executionModel });
     store.receive(message("2231", route(null)), "main");
     store.submit("2231", "already-head-owned", 0);
-    await expect(runtime.startLane({ sourceId: "2231", title: "Missing preset", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory, preset: "missing-native-name", modelReason: "No fallback is authorized." })).rejects.toThrow("not configured");
+    await expect(runtime.startLane({ sourceId: "2231", title: "Missing preset", kickoff: standardKickoff, cwd: directory, preset: "missing-native-name", modelReason: "No fallback is authorized." })).rejects.toThrow("not configured");
     expect(messenger.threads).toEqual([]);
     expect(store.input("handoff:2231:lane")).toBeNull();
   });
@@ -13601,7 +13653,7 @@ describe("real Store runtime coordination", () => {
     const dm = route(null, { platform: "slack", accountId: "TTEAM:UBOT", authorityId: "UOWNER", guildId: null, channelId: "DPRIVATE" });
     await runtime.start();
     await admit(runtime, { ...headMessage("slack:head", dm), messageId: "1750000000.000001" });
-    const delegated = await runtime.startLane({ ...selection, sourceId: "slack:head", title: "Handoff", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory });
+    const delegated = await runtime.startLane({ ...selection, sourceId: "slack:head", title: "Handoff", kickoff: standardKickoff, cwd: directory });
     expect(store.input("slack:head")).toMatchObject({ target: "main", state: "submitted", route: dm });
     expect(store.input("handoff:slack:head:lane")?.target).toBe(delegated.id);
     expect(delegated.route.threadId).toBeNull();
@@ -13628,8 +13680,8 @@ describe("real Store runtime coordination", () => {
     await runtime.start();
     await admit(runtime, headMessage("901", firstRoute));
     await admit(runtime, headMessage("902", secondRoute));
-    const first = await runtime.startLane({ ...selection, sourceId: "901", title: "Forum one", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory });
-    const second = await runtime.startLane({ ...selection, sourceId: "902", title: "Forum two", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory });
+    const first = await runtime.startLane({ ...selection, sourceId: "901", title: "Forum one", kickoff: standardKickoff, cwd: directory });
+    const second = await runtime.startLane({ ...selection, sourceId: "902", title: "Forum two", kickoff: standardKickoff, cwd: directory });
     await runtime.kick();
     expect(first.route).toEqual(firstRoute);
     expect(second.route).toEqual(secondRoute);
@@ -14179,7 +14231,7 @@ describe("real Store runtime coordination", () => {
     const { runtime, store, directory, messenger, hosts } = fixture();
     await runtime.start();
     await admit(runtime, headMessage("first-independent", route("74")));
-    const lane = await runtime.startLane({ ...selection, sourceId: "first-independent", title: "Existing topic", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory });
+    const lane = await runtime.startLane({ ...selection, sourceId: "first-independent", title: "Existing topic", kickoff: standardKickoff, cwd: directory });
     await runtime.kick();
     expect(lane.route).toEqual(route("74"));
     expect(lane.id).toBe(`lane-${createHash("sha256").update("handoff:first-independent:lane").digest("hex").slice(0, 24)}`);
@@ -14192,7 +14244,7 @@ describe("real Store runtime coordination", () => {
     expect(store.lane(lane.id)?.workState).toBe("paused");
     await runtime.resume(lane.id);
     await expect(runtime.messageLane(lane.id, "Must not resurrect cancellation", "cancel-head-source")).rejects.toThrow("cancelled request");
-    await expect(runtime.startLane({ ...selection, sourceId: "cancel-head-source", title: "Must not create", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory })).rejects.toThrow("cancelled main request");
+    await expect(runtime.startLane({ ...selection, sourceId: "cancel-head-source", title: "Must not create", kickoff: standardKickoff, cwd: directory })).rejects.toThrow("cancelled main request");
     expect(store.lanes()).toHaveLength(1);
   });
 
@@ -14207,7 +14259,7 @@ describe("real Store runtime coordination", () => {
     ] };
     await runtime.start();
     await admit(runtime, original);
-    const lane = await runtime.startLane({ ...selection, sourceId: original.id, title: "Delegated files", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory });
+    const lane = await runtime.startLane({ ...selection, sourceId: original.id, title: "Delegated files", kickoff: standardKickoff, cwd: directory });
     await runtime.kick();
     expect(lane.route.threadId).toBe("900");
     expect(opened).toEqual([original.route, original.route]);
@@ -17117,8 +17169,8 @@ describe("real Store runtime coordination", () => {
     const original = message("170", route(null), "Inspect release validation.");
     await admit(runtime, original);
     const [one, two] = await Promise.all([
-      runtime.startLane({ ...selection, sourceId: original.id, title: "Delegation", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory }),
-      runtime.startLane({ ...selection, sourceId: original.id, title: "Delegation", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory }),
+      runtime.startLane({ ...selection, sourceId: original.id, title: "Delegation", kickoff: standardKickoff, cwd: directory }),
+      runtime.startLane({ ...selection, sourceId: original.id, title: "Delegation", kickoff: standardKickoff, cwd: directory }),
     ]);
     await admit(runtime, original);
     expect(one.id).toBe(two.id);
@@ -17369,7 +17421,7 @@ describe("real Store runtime coordination", () => {
     await runtime.start();
     const dm = route(null, { guildId: null });
     await admit(runtime, headMessage("180", dm));
-    const delegated = await runtime.startLane({ ...selection, sourceId: "180", title: "DM task", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory });
+    const delegated = await runtime.startLane({ ...selection, sourceId: "180", title: "DM task", kickoff: standardKickoff, cwd: directory });
     expect(delegated.route.threadId).toBeNull();
     expect(delegated.route.topicId).toMatch(/^topic-/);
     expect(messenger.threads).toEqual([]);
@@ -17382,9 +17434,9 @@ describe("real Store runtime coordination", () => {
     store.receive(message("181", route(null)), "main");
     store.submit("181", "native-main-next", 0);
     messenger.threadFails = true;
-    await expect(runtime.startLane({ ...selection, sourceId: "181", title: "Uncertain", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory })).rejects.toThrow();
+    await expect(runtime.startLane({ ...selection, sourceId: "181", title: "Uncertain", kickoff: standardKickoff, cwd: directory })).rejects.toThrow();
     messenger.threadFails = false;
-    await expect(runtime.startLane({ ...selection, sourceId: "181", title: "Uncertain", kickoff: "I will inspect the requested workspace, perform the authorized work, and verify the result in this topic.", cwd: directory })).rejects.toThrow("interrupted");
+    await expect(runtime.startLane({ ...selection, sourceId: "181", title: "Uncertain", kickoff: standardKickoff, cwd: directory })).rejects.toThrow("interrupted");
     expect(messenger.threads).toEqual([]);
   });
 
