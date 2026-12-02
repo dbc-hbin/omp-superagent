@@ -7,11 +7,13 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { hostPaths, loadConfig, type Config } from "../src/config/config";
+import type { Messenger } from "../src/contracts";
 import { HostConnection, startHost } from "../src/omp/host";
 import { hostOwnerExecutable } from "../src/omp/host-owner-path";
 import { Superagent } from "../src/runtime/controller";
 import { Store } from "../src/storage/store";
 import { DecisionParityMessenger, verifyWorkerDecisionParity } from "./fixtures/native-worker-decision-parity";
+import { fixtureAttachmentSpool } from "./fixtures/inbound-attachments";
 import { waitForFixtureProcessExit } from "./fixtures/host-fixture-processes";
 import { selectWorkerPlacement } from "../src/worker/worker-placement";
 import { isDirectWorkspace, lookupWorker, remoteLanePaths, workerConnect, workerOpen, workerProbe, workerRef, type WorkerLaneRef,
@@ -504,8 +506,8 @@ async function withDirectWorker(options: {
   }
 }
 
-/** The real head controller opens a non-Git worker directory with project configuration
- * and reopens the session. */
+/** The real head controller opens a non-Git worker directory with project configuration,
+ * stages an image and reopens the session. */
 sshTest("a direct worker opens any directory over an ordinary SSH alias like a local lane", async () => {
   let project = "";
   await withDirectWorker({
@@ -532,6 +534,9 @@ async function verifyDirectChatLane(config: Config, workerId: string, path: stri
   const main = hostPaths(config, "main");
   const store = new Store(join(config.stateDir, "coordination.sqlite"));
   const messenger = new DecisionParityMessenger();
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]);
+  const spool: Messenger["openAttachment"] = (batch, signal) => fixtureAttachmentSpool(config.stateDir, batch, signal, async () => new Response(png));
+  Object.assign(messenger, { openAttachment: spool });
   const errors: unknown[] = [];
   const runtime = new Superagent(config, store, messenger, resolve(import.meta.dir, "../src/lane-extension.ts"), error => errors.push(error));
   const route = { platform: "discord" as const, accountId: "2", authorityId: "1", guildId: "3", channelId: "4", threadId: "60" };
@@ -553,7 +558,8 @@ async function verifyDirectChatLane(config: Config, workerId: string, path: stri
     ownedHead = await HostConnection.connect(main.socketPath);
     await runtime.start();
     messenger.thread = { route, title: "Direct worker QA", archived: false, requiresTag: false, availableTags: [], appliedTags: [] };
-    await messenger.deliver({ route, id: "201", messageId: "201", receivedAt: Date.now(), text: "/head Work on the worker.", attachments: [] });
+    const attachments = [{ id: "shot", name: "shot.png", url: "https://cdn.discordapp.com/attachments/4/60/shot.png", size: png.length }];
+    await messenger.deliver({ route, id: "201", messageId: "201", receivedAt: Date.now(), text: "/head Look at this on the worker.", attachments });
     await wait(() => store.input("201")?.state === "done", "Head did not settle input 201");
     const lane = await runtime.startLane({ sourceId: "201", title: "Direct worker QA", cwd: config.headCwd, model,
       modelReason: "Use the offline native fixture.", kickoff: "Opening the worker directory.",
@@ -562,8 +568,13 @@ async function verifyDirectChatLane(config: Config, workerId: string, path: stri
     await wait(() => messenger.sent.some(output => output.sourceId === "report:handoff:201:lane"), "Missing direct worker result");
     const first = store.lane(lane.id);
     if (!first?.sessionId || !first.pid || !first.remote) throw new Error("Direct lane did not reach its native worker");
-    // The native session runs in the requested directory.
-    expect(await readFile(first.sessionFile, "utf8")).toContain(`"cwd":${JSON.stringify(workerCwd)}`);
+    const journal = await readFile(first.sessionFile, "utf8");
+    // The native session runs in the requested directory and received the image like a local lane.
+    expect(journal).toContain(`"cwd":${JSON.stringify(workerCwd)}`);
+    expect(journal).toContain(png.toString("base64"));
+    const staged = /worker file (\S+shot\.png)/.exec(journal)?.[1];
+    expect(staged && (await readFile(staged)).equals(png)).toBe(true);
+    expect((await stat(staged!)).mode & 0o777).toBe(0o600);
 
     await writeFile(join(workerCwd, "draft.md"), "edited again between generations\n");
     const registration = await lookupWorker(config.stateDir, first.remote);

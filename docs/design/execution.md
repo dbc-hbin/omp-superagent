@@ -95,6 +95,14 @@ private sockets and journals, generation seals, exit proofs, attach permits and 
 narrowed worker RPC allowlist apply. A direct lane does not take part in remote memory
 sync.
 
+**Attachments.** Image attachments that the head has verified against the Gateway's
+SHA-256 receipt travel inline in the prompt RPC to any remote lane; the worker
+allowlist accepts at most ten PNG, JPEG, GIF or WebP images. A direct worker also
+receives every attachment through a separate `omp-sa worker stage --direct` SSH
+command into a private per-lane spool, which rechecks size and SHA-256, so the prompt
+names a worker path as a local lane names a head path. A restricted worker has no
+file channel and refuses a request with a non-image attachment.
+
 ### Idle remote memory pull
 
 `remoteMemorySync` is an opt-in HEAD config setting, not a lane tool. The privacy

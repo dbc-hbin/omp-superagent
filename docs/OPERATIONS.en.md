@@ -2317,8 +2317,9 @@ and that no public socket remains. For a previously attached lane, this also
 requires proof that guarded shutdown confirmed no native work remained. The old
 lane stays held for inspection; its journal and permissions are unchanged.
 Missing proof is not permission to remove a stale-looking checkout claim.
-Chat replies and approval cards use the original route; messenger file transfer
-is not provided across SSH.
+Chat replies and approval cards use the original route. Image attachments (PNG,
+JPEG, GIF, WebP) reach a restricted worker inline in the prompt, as on a local lane;
+other files need a direct worker, and a restricted worker refuses that request.
 Remote lanes require the normal stock OMP command without extra head-side flags:
 custom tool/profile/approval flags are never silently removed to run remotely.
 Use a dedicated worker OMP profile without ambient plugins. Worker startup
@@ -2362,9 +2363,11 @@ cwd: "~/src/app" }` to `lane_start`; the worker can be named by its registered S
 destination or its worker ID, and `cwd` is an absolute or `~/` path on the worker.
 The directory need not be a Git checkout; uncommitted edits, linked worktrees,
 submodules and project configuration are used as they are. Several lanes may use the
-same directory, as locally. Messenger attachments are not
-transferred, and a direct lane does not take part in `remoteMemorySync`. To revoke
-access, change the worker's SSH policy; that does not stop a lane that is already running.
+same directory, as locally. All messenger attachments are copied to a private
+per-lane directory on the worker (`~/.omp-sa-worker/direct/attachments`) after their
+SHA-256 is checked, and images are also sent inline. A direct lane does not take part
+in `remoteMemorySync`. To revoke access, change the worker's SSH policy; that does not
+stop a lane that is already running.
 
 **Optional project memory pull.** Before starting a **new** remote lane, set
 `"remoteMemorySync": true` in HEAD's private config if explicit facts retained

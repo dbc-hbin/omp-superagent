@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { linkSync, realpathSync, renameSync, unlinkSync } from "node:fs";
-import { delimiter, dirname, join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants, fsyncSync, linkSync, openSync, realpathSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { basename, delimiter, dirname, join } from "node:path";
 import { stagePrivateFile } from "../config/credentials";
 import { privateWorkerDirectory } from "./worker-checkout";
 import { readWorkerFile, withWorkerWriteLock, workerDirectory } from "./worker-registration";
@@ -11,6 +11,7 @@ import type { WorkerPolicy } from "./worker-wire";
 const directDirectory = "direct";
 const policyFile = "policy.json";
 export const DEFAULT_DIRECT_CAPACITY = 4;
+const MAX_STAGED_BYTES = 20 * 1024 * 1024;
 
 export function directWorkerPaths(home: string) {
   const root = join(realpathSync(home), ".omp-sa-worker");
@@ -73,4 +74,45 @@ export async function initDirectWorker(home: string, options: { readonly executa
     }
     return policy;
   });
+}
+
+function stagedName(name: string): string {
+  const cleaned = basename(name).replace(/[^\p{L}\p{N}._ -]/gu, "_").replace(/^[.\s]+/, "").slice(0, 128).trim();
+  return cleaned || "attachment";
+}
+
+/** Store one attachment for a lane like the head's own spool: private, verified, never overwritten. */
+export async function stageDirectAttachment(policy: WorkerPolicy, request: {
+  readonly laneId: string; readonly name: string; readonly size: number; readonly sha256: string;
+}, input: ReadableStream<Uint8Array>): Promise<string> {
+  if (!/^lane-[A-Za-z0-9_-]{1,48}$/.test(request.laneId) || !/^[0-9a-f]{64}$/.test(request.sha256)
+    || !Number.isSafeInteger(request.size) || request.size < 0 || request.size > MAX_STAGED_BYTES)
+    throw new WorkerRefusal("Invalid attachment staging request");
+  const attachments = join(policy.stateDir, "attachments");
+  const laneDir = join(attachments, request.laneId);
+  const batch = join(laneDir, randomUUID());
+  for (const dir of [attachments, laneDir, batch]) privateWorkerDirectory(dir, true);
+  const path = join(batch, stagedName(request.name));
+  const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  const hash = createHash("sha256");
+  let size = 0;
+  try {
+    for await (const chunk of input) {
+      size += chunk.byteLength;
+      if (size > request.size) throw new WorkerRefusal("Attachment is larger than declared");
+      hash.update(chunk);
+      for (let offset = 0; offset < chunk.byteLength;) offset += writeSync(fd, chunk, offset);
+    }
+    fsyncSync(fd);
+  } catch (error) {
+    closeSync(fd);
+    unlinkSync(path);
+    throw error;
+  }
+  closeSync(fd);
+  if (size !== request.size || hash.digest("hex") !== request.sha256) {
+    unlinkSync(path);
+    throw new WorkerRefusal("Attachment bytes do not match the head's receipt");
+  }
+  return path;
 }

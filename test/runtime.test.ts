@@ -797,7 +797,9 @@ describe("remote lane ownership", () => {
 
   function remoteFixture(options: {
     loseOpenAcknowledgement?: boolean; delayFirstOpen?: boolean; busy?: boolean; stream?: boolean; verifyExit?: boolean;
+    download?: AttachmentDownload; direct?: boolean;
   } = {}) {
+    const staged: Array<{ laneId: string; name: string; data: string; sha256: string }> = [];
     let placement: Extract<RemotePlacement, { repoId: string }> | undefined;
     let resident: { ref: WorkerLaneRef; host: HostTransport } | undefined;
     let firstExit: "exact" | "other-generation" | "unverified" | "uncertain" | undefined;
@@ -811,6 +813,9 @@ describe("remote lane ownership", () => {
     const lookupWorker = async (stateDir: string, remote: RemotePlacement): Promise<WorkerRegistration> => {
       if (remote.workerId !== placement?.workerId || remote.stateDir !== join(stateDir, "worker-only"))
         throw new Error("No enrolled worker owns that placement");
+      if (options.direct) return { destination: "omarchy", transport: "direct", remoteCommand: "omp-sa",
+        description: { workerId: remote.workerId, platform: "linux", stateDir: remote.stateDir,
+          capacity: 1, active: Number(!!resident), repos: [], transport: "direct" } };
       return { destination: "test@worker.invalid", identityFile: join(stateDir, "unused-test-identity"),
         description: { workerId: remote.workerId, platform: "linux", stateDir: remote.stateDir,
           capacity: 1, active: Number(!!resident), repos: [{ id: placement.repoId, cwd: "/worker/repo" }] } };
@@ -824,6 +829,11 @@ describe("remote lane ownership", () => {
         return placement;
       },
       lookupWorker,
+      workerStage: async (reg, laneId, file) => {
+        if (reg.transport !== "direct") throw new Error("Only a direct worker stages files");
+        staged.push({ laneId, name: file.name, data: Buffer.from(file.data).toString("utf8"), sha256: file.sha256 });
+        return `/home/dev/.omp-sa-worker/direct/attachments/${laneId}/batch/${file.name}`;
+      },
       workerPlacementReady: async () => workspaceReady,
       workerProbe: async (_worker, ref, reconcile) => {
         if (!online) throw new Error("Worker is unreachable");
@@ -876,9 +886,10 @@ describe("remote lane ownership", () => {
         return resident.host;
       },
     } satisfies Partial<RuntimeAdapters>;
-    const f = fixture(2, undefined, worker);
+    const f = fixture(2, options.download, worker);
     return {
       ...f,
+      staged,
       withdrawPlacement: () => { availableForPlacement = false; },
       restoreConnection: () => { online = true; },
       enableSeal: () => { allowSeal = true; },
@@ -920,6 +931,44 @@ describe("remote lane ownership", () => {
       },
     };
   }
+
+  test.each([false, true])("a remote lane receives image attachments inline like a local lane (direct worker: %s)", async direct => {
+    const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]);
+    const f = remoteFixture({ direct, download: async (_route, attachment) =>
+      new Response(attachment.name.endsWith(".png") ? png : "plain notes") });
+    await f.runtime.start();
+    const source = { ...headMessage(`remote-image-${direct}`, route("31"), "Inspect the attached screenshot"),
+      attachments: [{ id: "shot", name: "shot.png", url: "https://cdn.discordapp.com/attachments/4/77/shot.png", size: png.length }] };
+    await admit(f.runtime, source);
+    const lane = await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Remote image", cwd: f.directory,
+      kickoff: "Checking the screenshot on the worker.", placement: { target: "remote" } });
+    await f.runtime.kick();
+    const prompt = f.workerHost().prompts[0]!.command;
+    expect(prompt.images).toEqual([{ type: "image", data: png.toString("base64"), mimeType: "image/png" }]);
+    expect(String(prompt.message)).not.toContain(join(f.directory, "attachments"));
+    if (direct) {
+      expect(f.staged).toEqual([{ laneId: lane.id, name: "shot.png", data: png.toString("utf8"),
+        sha256: createHash("sha256").update(png).digest("hex") }]);
+      expect(prompt.message).toContain(`worker file /home/dev/.omp-sa-worker/direct/attachments/${lane.id}/batch/shot.png`);
+    } else {
+      expect(f.staged).toEqual([]);
+      expect(prompt.message).toContain("provided inline as an image (no file path on the worker)");
+    }
+
+    // A non-image file is copied to a direct worker; a restricted worker has no file channel and holds the request.
+    const notes = { ...message(`remote-notes-${direct}`, lane.route, "Read these notes too"),
+      attachments: [{ id: "notes", name: "notes.txt", url: "https://cdn.discordapp.com/attachments/4/78/notes.txt", size: 11 }] };
+    f.workerHost().complete("");
+    await admit(f.runtime, notes);
+    await f.runtime.kick();
+    if (direct) {
+      expect(f.staged.at(-1)).toMatchObject({ laneId: lane.id, name: "notes.txt", data: "plain notes" });
+      expect(f.workerHost().prompts.at(-1)!.command.message).toContain("worker file /home/dev/.omp-sa-worker/direct/attachments/");
+    } else {
+      expect(f.workerHost().prompts).toHaveLength(1);
+      expect(f.messenger.sent.some(output => output.text.includes("제한 모드(전용 키) 워커"))).toBe(true);
+    }
+  });
 
   test("worker lane fallback evidence comes from its owned native connection, not the controller filesystem", async () => {
     const f = remoteFixture();

@@ -106,8 +106,8 @@ controls Host capacity.
   `placement.worker` to that registered SSH destination (for example `omarchy`) or
   worker ID and `placement.cwd` to the absolute or `~/` directory on the worker,
   taken from the request, not guessed. The lane runs there like a local lane on that
-  machine: uncommitted edits and project configuration are used as they are. The
-  top-level `cwd` remains an existing
+  machine: uncommitted edits and project configuration are used as they are, and
+  attachments are copied to the worker. The top-level `cwd` remains an existing
   local directory (for example the head's own workspace) for bookkeeping only. If no
   direct worker matches, hold and explain; do not substitute another machine.
 - For a restricted worker, continue resolving `cwd` from local evidence. The worker

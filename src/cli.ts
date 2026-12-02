@@ -302,6 +302,19 @@ async function workerCommand(args: string[]): Promise<void> {
       const { execWorkerBridge } = await import("./worker/worker-bridge");
       return execWorkerBridge(policy, path);
     }
+    case "stage": {
+      // Head-to-direct-worker attachment copy over the ordinary SSH login; bytes arrive on stdin.
+      const usage = "Usage: omp-sa worker stage --direct --lane LANE_ID --name NAME --size BYTES --sha256 HEX";
+      const { enabled, values } = commandFlags(operands, usage, "--direct", ["--lane", "--name", "--size", "--sha256"]);
+      const [laneId, name, size, sha256] = ["--lane", "--name", "--size", "--sha256"].map(flag => values.get(flag));
+      if (!enabled || !laneId || !name || !size || !sha256 || !/^[0-9]+$/.test(size)) throw new Error(usage);
+      const { readDirectWorkerPolicy, stageDirectAttachment } = await import("./worker/worker-direct");
+      const policy = readDirectWorkerPolicy(homedir());
+      if (!policy) throw new Error("The direct worker policy is missing");
+      const path = await stageDirectAttachment(policy, { laneId, name, size: Number(size), sha256 }, Bun.stdin.stream());
+      console.log(JSON.stringify({ ok: true, value: { path } }));
+      return;
+    }
     default:
       throw new Error("Usage: omp-sa worker add|init|list|doctor (see omp-sa worker --help)");
   }

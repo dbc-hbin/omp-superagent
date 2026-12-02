@@ -18,9 +18,12 @@ pub(crate) fn memory_page(page: &Value, after: u64) -> bool {
     let Some(records) = page["records"].as_array() else {
         return false;
     };
-    if page["after"].as_u64() != Some(after) || next > MAX_CURSOR || (next != 0 && next <= after)
+    if page["after"].as_u64() != Some(after)
+        || next > MAX_CURSOR
+        || (next != 0 && next <= after)
         || !page.as_object().is_some_and(|fields| fields.len() == 4)
-        || !lower_hex(&page["stamp"], 64) || records.len() > 16
+        || !lower_hex(&page["stamp"], 64)
+        || records.len() > 16
     {
         return false;
     }
@@ -29,10 +32,14 @@ pub(crate) fn memory_page(page: &Value, after: u64) -> bool {
         let Some(at) = record["at"].as_u64() else {
             return false;
         };
-        if at <= previous || at > MAX_CURSOR || (next != 0 && at > next)
+        if at <= previous
+            || at > MAX_CURSOR
+            || (next != 0 && at > next)
             || !record.as_object().is_some_and(|fields| fields.len() == 3)
             || !lower_hex(&record["id"], 16)
-            || records[..index].iter().any(|prior| prior["id"] == record["id"])
+            || records[..index]
+                .iter()
+                .any(|prior| prior["id"] == record["id"])
             || !record["content"].as_str().is_some_and(|text| {
                 text.len() <= 2048 && !text.trim().is_empty() && !text.chars().any(char::is_control)
             })
@@ -67,7 +74,10 @@ pub(crate) fn allows(kind: &str, frame: &Value) -> bool {
         }
         "set_host_message_updates" => {
             exact(&["messageUpdates"])
-                && matches!(frame["messageUpdates"].as_str(), Some("full" | "activity-v1"))
+                && matches!(
+                    frame["messageUpdates"].as_str(),
+                    Some("full" | "activity-v1")
+                )
         }
         "get_state"
         | "get_journal_cursor"
@@ -80,16 +90,19 @@ pub(crate) fn allows(kind: &str, frame: &Value) -> bool {
             exact(&["after", "unchanged"])
                 && frame["after"].as_u64().is_some_and(|after| {
                     after <= MAX_CURSOR
-                        && optional(fields, "unchanged", |stamp| after == 0 && lower_hex(stamp, 64))
+                        && optional(fields, "unchanged", |stamp| {
+                            after == 0 && lower_hex(stamp, 64)
+                        })
                 })
         }
         "get_entries" => exact(&["since"]) && optional(fields, "since", nonempty),
         "prompt" => {
-            // Runtime does not transport attachments to remote lanes.
-            exact(&["message", "streamingBehavior", "replyVoice"])
+            // Image attachments travel inline, exactly as on a local lane.
+            exact(&["message", "streamingBehavior", "replyVoice", "images"])
                 && frame["message"].as_str().is_some_and(ordinary_prompt)
                 && optional(fields, "streamingBehavior", |value| value == "steer")
                 && optional(fields, "replyVoice", |_| reply_voice(kind, fields))
+                && optional(fields, "images", prompt_images)
         }
         "goal" => exact(&["op"]) && matches!(frame["op"].as_str(), Some("pause" | "resume")),
         "cancel_subagent" => exact(&["subagentId"]) && nonempty(&frame["subagentId"]),
@@ -128,12 +141,29 @@ pub(crate) fn reply_voice(kind: &str, fields: &Map<String, Value>) -> bool {
             .and_then(Value::as_object)
             .is_some_and(|voice| {
                 voice.len() == 5 + usize::from(voice.contains_key("concept"))
-                    && optional(voice, "concept", |value| matches!(value.as_str(), Some("plain" | "editorial" | "mentoring")))
-                    && matches!(voice.get("tone").and_then(Value::as_str), Some("direct" | "warm" | "neutral"))
-                    && matches!(voice.get("register").and_then(Value::as_str), Some("natural" | "formal" | "casual"))
-                    && matches!(voice.get("detail").and_then(Value::as_str), Some("balanced" | "brief" | "detailed"))
-                    && matches!(voice.get("structure").and_then(Value::as_str), Some("answer-first" | "evidence-first" | "natural"))
-                    && matches!(voice.get("emoji").and_then(Value::as_str), Some("none" | "light"))
+                    && optional(voice, "concept", |value| {
+                        matches!(value.as_str(), Some("plain" | "editorial" | "mentoring"))
+                    })
+                    && matches!(
+                        voice.get("tone").and_then(Value::as_str),
+                        Some("direct" | "warm" | "neutral")
+                    )
+                    && matches!(
+                        voice.get("register").and_then(Value::as_str),
+                        Some("natural" | "formal" | "casual")
+                    )
+                    && matches!(
+                        voice.get("detail").and_then(Value::as_str),
+                        Some("balanced" | "brief" | "detailed")
+                    )
+                    && matches!(
+                        voice.get("structure").and_then(Value::as_str),
+                        Some("answer-first" | "evidence-first" | "natural")
+                    )
+                    && matches!(
+                        voice.get("emoji").and_then(Value::as_str),
+                        Some("none" | "light")
+                    )
             })
 }
 
@@ -149,6 +179,34 @@ pub(crate) fn lane_model_selection(frame: &Value) -> bool {
                 frame[*key]
                     .as_str()
                     .is_some_and(|text| !text.trim().is_empty() && !text.contains('\0'))
+            })
+    })
+}
+
+// The runtime sends at most 10 verified PNG/JPEG/GIF/WebP images as base64.
+fn prompt_images(images: &Value) -> bool {
+    images.as_array().is_some_and(|images| {
+        !images.is_empty()
+            && images.len() <= 10
+            && images.iter().all(|image| {
+                image.as_object().is_some_and(|fields| {
+                    fields.len() == 3
+                        && fields.get("type").and_then(Value::as_str) == Some("image")
+                        && matches!(
+                            fields.get("mimeType").and_then(Value::as_str),
+                            Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+                        )
+                        && fields
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .is_some_and(|data| {
+                                !data.is_empty()
+                                    && data.bytes().all(|byte| {
+                                        byte.is_ascii_alphanumeric()
+                                            || matches!(byte, b'+' | b'/' | b'=')
+                                    })
+                            })
+                })
             })
     })
 }
@@ -239,9 +297,10 @@ pub(crate) fn allows_answer(response: &Value, request: &Value) -> bool {
         }
         Some("input" | "editor") => request["secret"] != true && response["value"].is_string(),
         Some("ask") => {
-            let (Some(answers), Some(questions)) =
-                (response["answers"].as_array(), request["questions"].as_array())
-            else {
+            let (Some(answers), Some(questions)) = (
+                response["answers"].as_array(),
+                request["questions"].as_array(),
+            ) else {
                 return false;
             };
             answers.len() == questions.len()
@@ -309,5 +368,23 @@ mod tests {
             "stage_reply_voice",
             &json!({"type": "stage_reply_voice", "token": "foreign"})
         ));
+    }
+
+    #[test]
+    fn worker_prompts_accept_only_bounded_inline_images() {
+        let image = json!({"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"});
+        let prompt = |images: serde_json::Value| json!({"type": "prompt", "message": "see attachment", "images": images});
+        assert!(allows("prompt", &prompt(json!([image.clone()]))));
+        assert!(allows("prompt", &prompt(json!(vec![image.clone(); 10]))));
+        assert!(!allows("prompt", &prompt(json!(vec![image.clone(); 11]))));
+        let mut path = image.clone();
+        path["path"] = json!("/etc/passwd");
+        assert!(!allows("prompt", &prompt(json!([path]))));
+        let mut svg = image.clone();
+        svg["mimeType"] = json!("image/svg+xml");
+        assert!(!allows("prompt", &prompt(json!([svg]))));
+        let mut text = image;
+        text["data"] = json!("not base64\n");
+        assert!(!allows("prompt", &prompt(json!([text]))));
     }
 }

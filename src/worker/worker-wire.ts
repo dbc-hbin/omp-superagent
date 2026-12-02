@@ -256,3 +256,33 @@ export async function workerConnect(reg: WorkerRegistration, ref: WorkerLaneRef)
   return HostConnection.fromWorker(child.stdout, child.stdin, () => child.kill(), value);
 }
 
+const staged = Type.Object({ path: absolute });
+
+function quoted(value: string): string {
+  if (/[\r\n\0]/.test(value)) throw new Error("Worker shell arguments must be single-line values");
+  return `'${value.replaceAll("'", "'\"'\"'")}'`;
+}
+
+/** Copy one verified messenger attachment into the direct worker's private lane spool. */
+export async function workerStage(reg: WorkerRegistration, laneId: string,
+  file: { readonly name: string; readonly data: Uint8Array; readonly sha256: string }): Promise<string> {
+  const argv = ["worker", "stage", "--direct", "--lane", laneId, "--name", file.name.replace(/^-+/, "") || "attachment",
+    "--size", String(file.data.byteLength), "--sha256", file.sha256].map(quoted).join(" ");
+  const child = startDirectSSH(reg, argv);
+  const timer = setTimeout(() => child.kill("SIGKILL"), 120_000);
+  try {
+    const exited = new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    const chunks: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
+    // A refused stage can close stdin early; its exit status is the outcome.
+    child.stdin.on("error", () => {});
+    child.stdin.end(file.data);
+    const code = await exited;
+    const line = Buffer.concat(chunks).toString("utf8").split("\n", 1)[0] ?? "";
+    if (code !== 0 || Buffer.byteLength(line) > WORKER_HEADER_BYTES) throw new Error("Worker did not confirm the staged attachment");
+    return decode(Buffer.from(line), staged).path;
+  } finally { clearTimeout(timer); }
+}

@@ -142,7 +142,10 @@ async fn worker_peer_refuses_non_head_rpc_before_native_dispatch() {
         json!({"type": "prompt", "message": "\u{feff}\n  /reload"}),
         json!({"type": "prompt", "message": "Start with /skill:some-skill then continue"}),
         json!({"type": "prompt", "message": "Read this image", "images": [
-            {"type": "image", "data": "AA==", "mimeType": "image/png"}
+            {"type": "image", "data": "AA==", "mimeType": "image/svg+xml"}
+        ]}),
+        json!({"type": "prompt", "message": "Read this image", "images": [
+            {"type": "image", "data": "AA==", "mimeType": "image/png", "path": "/another-checkout/secret.png"}
         ]}),
     ] {
         let mut frame = frame;
@@ -168,6 +171,24 @@ async fn worker_peer_refuses_non_head_rpc_before_native_dispatch() {
     assert_eq!(
         fixture.peer.frame().await,
         json!({"type": "response", "command": "prompt", "id": "admitted", "success": true})
+    );
+
+    // Verified messenger images travel inline, as on a local lane.
+    let images = json!([{"type": "image", "data": "AA==", "mimeType": "image/png"}]);
+    fixture
+        .peer
+        .send(json!({"type": "prompt", "id": "image", "message": "Read this image", "images": images}))
+        .await;
+    let native = fixture.native.frame().await;
+    assert_eq!(native["type"], "prompt");
+    assert_eq!(native["images"], images);
+    fixture
+        .native
+        .reply(&native, json!({"success": true}))
+        .await;
+    assert_eq!(
+        fixture.peer.frame().await,
+        json!({"type": "response", "command": "prompt", "id": "image", "success": true})
     );
 }
 

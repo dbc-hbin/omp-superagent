@@ -1,4 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { parseWorkerRequest } from "../src/worker/worker-request";
@@ -78,6 +79,26 @@ test("direct directory requests stay normalized data, never traversal or options
     version: 1, op: "attach", workerId: "worker-a",
     ref: { ...ref, repoId: "a".repeat(64) }
   })))).toThrow("Invalid worker request");
+});
+
+test("attachment staging stores verified bytes privately under the lane and refuses a mismatched receipt", () => {
+  const home = account();
+  serve(home, { op: "describe" });
+  const data = Buffer.from("\x89PNG\r\n\x1a\nfixture");
+  const sha256 = createHash("sha256").update(data).digest("hex");
+  const stage = (name: string, digest = sha256) => worker(home, ["stage", "--direct", "--lane", "lane-photo",
+    "--name", name, "--size", String(data.length), "--sha256", digest], data);
+  const staged = stage("../shot 1.png");
+  expect(staged.code).toBe(0);
+  const { path } = JSON.parse(staged.stdout).value;
+  expect(path).toStartWith(join(home, ".omp-sa-worker", "direct", "attachments", "lane-photo") + "/");
+  expect(path.endsWith("/shot 1.png")).toBe(true);
+  expect(readFileSync(path)).toEqual(data);
+  expect(lstatSync(path).mode & 0o777).toBe(0o600);
+
+  const rejected = stage("other.png", "0".repeat(64));
+  expect(rejected.code).not.toBe(0);
+  expect(rejected.stdout).toBe("");
 });
 
 test("a direct policy refuses an unsafe state directory instead of repairing it", () => {
