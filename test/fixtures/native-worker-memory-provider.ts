@@ -138,7 +138,9 @@ export function nativeWorkerMemoryTurn(pi: ExtensionAPI, context: Context): Prom
       return { content: ["Stored the control fact in the ordinary worker profile."] };
     }
     if (action === "extend") {
-      if (!turn.succeeded("learn")) return invoke("learn", { memory: f.later });
+      // Real models often write memory from an Eval cell through the stock tool bridge.
+      if (!turn.succeeded("eval")) return invoke("eval", { language: "js",
+        code: `print(await tool.learn(${JSON.stringify({ memory: f.later })}));` });
       return { content: [f.laterReport] };
     }
     if (!turn.succeeded("retain")) return invoke("retain", { items: [{ content: f.retained }] });

@@ -949,7 +949,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
   });
   const observeWorkerFact = (tool: string, ctx: ExtensionContext, observe: (source: NonNullable<typeof workerMemory>,
     name: WorkerFactCarrier) => void, input?: unknown) => {
-    if (!workerMemoryProfile || (tool !== "retain" && tool !== "learn" && tool !== "bash")
+    if (!workerMemoryProfile || (tool !== "retain" && tool !== "learn" && tool !== "bash" && tool !== "eval")
       || ctx.agent.kind !== "main" || ctx.agent.id !== pi.pi.MAIN_AGENT_ID
       || (!workerMemory && !canBeginWorkerFact(tool, input))) return;
     try {
@@ -976,6 +976,12 @@ export default function hostExtension(pi: ExtensionAPI): void {
   });
   pi.on("tool_call", async (event, ctx) => {
     if (reviewCwd) return { block: true, reason: "Static PR review does not execute tools" };
+    // Stock emits this only for dispatches the agent loop never saw, such as the Eval tool bridge.
+    const parent = event.parentToolCallId;
+    if (parent !== undefined && (event.toolName === "retain" || event.toolName === "learn"))
+      observeWorkerFact(event.toolName, ctx, (source, tool) => {
+        if (tool === "retain" || tool === "learn") source.startBridgedFact(tool, event.toolCallId, parent, event.input);
+      }, event.input);
     const input = event.input as Frame;
     if (event.toolName !== "bash") return;
     const name = serviceName(input.name);
@@ -1031,7 +1037,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
       notDispatched ? "not_dispatched" : undefined);
   });
   pi.on("tool_result", async (event, ctx) => {
-    if (!event.isError && event.parentToolCallId === undefined)
+    if (!event.isError)
       observeWorkerFact(event.toolName, ctx, (source, toolName) => source.returnFact({ ...event, toolName }), event.input);
     const owner = serviceOwner(ctx);
     const key = JSON.stringify([owner, event.toolCallId]);

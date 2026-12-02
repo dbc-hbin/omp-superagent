@@ -119,9 +119,15 @@ the root execution start, effective tool result and terminal execution event.
 If stock presents `retain` or `learn` as a Bash command, only a single literal
 foreground invocation with a successful typed native dispatch receipt counts;
 command output, file- or stdin-backed arguments, help, compound commands and
-background jobs do not.
+background jobs do not. A root, built-in `eval` cell can also call them through
+the stock tool bridge, which emits the extension `tool_call` and `tool_result`
+events with the cell's `parentToolCallId`. Such a nested write counts only when
+both events name a cell this root execution started, carry the same input and a
+successful native result, and that cell then ends successfully. Writes from a
+failed or child-agent cell, writes that finish after their cell has ended, and
+Bash commands run through the bridge do not.
 Only matching project text is sealed in the form of a digest, never a second
-copy of the text. Indirect calls without that proof, partial successes, oversized
+copy of the text. Other indirect calls, partial successes, oversized
 batches, skill writes, replaced text and facts predating enrollment remain local.
 The worker caps the witness at 65,536 entries per private bank; after that it
 still retains ordinary native memories but does not attest additional facts.

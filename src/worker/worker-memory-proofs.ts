@@ -5,7 +5,9 @@ import { safeWorkerMemoryText, WORKER_MEMORY_ROWS } from "./worker-memory-page";
 import { WorkerRefusal } from "./worker-request";
 
 export type WorkerFactTool = "retain" | "learn";
-export type WorkerFactCarrier = WorkerFactTool | "bash";
+/** Root tool executions that can carry a native fact write: the tool itself, a mounted
+ * Bash command, or an Eval cell that calls the tool through the stock tool bridge. */
+export type WorkerFactCarrier = WorkerFactTool | "bash" | "eval";
 export type WorkerFactOrigin = { readonly sessionId: string; readonly bank: string };
 type FactBatch = readonly (string | null)[];
 export type WorkerFactEntry =
@@ -102,7 +104,14 @@ export function canBeginWorkerFact(carrier: WorkerFactCarrier, input: unknown): 
   return carrier === "bash" ? mountedWorkerFact(input) !== undefined : record(input);
 }
 
+/** Facts written through the Eval bridge are witnessed from the nested native call, not the cell. */
+export function bridgedWorkerFactEntry(origin: WorkerFactOrigin, tool: WorkerFactTool, input: unknown): WorkerFactEntry | undefined {
+  const batch = workerFactBatch(origin, tool, input);
+  if (batch?.some(digest => digest !== null)) return { kind: "direct", tool, batch };
+}
+
 export function workerFactEntry(origin: WorkerFactOrigin, carrier: WorkerFactCarrier, input: unknown): WorkerFactEntry | undefined {
+  if (carrier === "eval") return;
   if (carrier !== "bash") {
     const batch = workerFactBatch(origin, carrier, input);
     if (batch?.some(digest => digest !== null)) return { kind: "direct", tool: carrier, batch };
