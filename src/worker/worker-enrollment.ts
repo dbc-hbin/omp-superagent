@@ -89,7 +89,7 @@ function appendAuthorization(path: string, expected: string, baseline: Buffer | 
   } finally { closeSync(fd); }
 }
 
-export async function targetRepositories(paths: readonly string[], directory: string): Promise<WorkerRepo[]> {
+async function targetRepositories(paths: readonly string[], directory: string): Promise<WorkerRepo[]> {
   const repos: WorkerRepo[] = [];
   const inside = (root: string, path: string) => root === path || path.startsWith(root === "/" ? "/" : `${root}/`);
   for (const path of paths) {

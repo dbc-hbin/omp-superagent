@@ -110,7 +110,7 @@ controls Host capacity.
   such as `.omp/` or `.env`. The top-level `cwd` remains an existing
   local directory (for example the head's own workspace) for bookkeeping only. If no
   direct worker matches, hold and explain; do not substitute another machine.
-- For an enrolled checkout, continue resolving `cwd` from local evidence. The worker
+- For a restricted worker, continue resolving `cwd` from local evidence. The worker
   needs the same approved repository identity and exact committed revision,
   not a familiar repository name. Tracked, staged, or nonignored untracked
   changes in the source checkout prevent remote placement. Ignored files,
