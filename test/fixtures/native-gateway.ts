@@ -65,9 +65,9 @@ async function until(predicate: () => boolean | Promise<boolean>, label: string)
     interrupted.signal.throwIfAborted();
     await detectNativeFailure?.();
     if (Date.now() >= deadline) throw new Error(`Native Gateway did not reach ${label}`);
-    const drain = Promise.withResolvers<void>();
-    setImmediate(drain.resolve);
-    await drain.promise;
+    // Status checks can read SQLite and the filesystem on every pass. Pace
+    // those observations so the Gateway and native Hosts can make progress.
+    await Bun.sleep(25);
   }
 }
 

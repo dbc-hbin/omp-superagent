@@ -26,7 +26,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   HEAD_MODEL_CONTROL, headRecoveryEffectsSettled, isRetiredScopeInput, laneFallbackKey, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, type Approval, type Inbound, type InputRecord, type Lane, type LaneModel, type ModelPreset, type LanePresetSnapshot,
   type ActiveInputState, type KickoffHold, type OutputRecord, type Route, type SettlementOutput, type StorePort, type WorkflowActivation,
-  type HeadModelChange, type HeadRecoveryAttempt, type HeadRecoveryEffect, type LaneFallbackReceipt, type LaneRecoveryScope,
+  type HeadModelChange, type HeadRecoveryAttempt, type HeadRecoveryEffect, type LaneFallbackReceipt, type LaneRecoveryScope, type LocalHostIdentity,
 } from "../contracts.ts";
 import type { ApprovalResolution } from "../contracts";
 import { captureDecision, resolveDecision } from "../lane/decisions";
@@ -1979,13 +1979,13 @@ export class Store implements StorePort {
   }
 
   updateLane(id: string, generation: number, patch: Partial<Pick<Lane,
-    "workState" | "runtimeState" | "sessionId" | "pid" | "lastActivityAt" | "result"
+    "workState" | "runtimeState" | "sessionId" | "pid" | "lastActivityAt" | "result" | "localOwner"
   >>): boolean {
     return this.db.transaction(() => {
       const lane = this.lane(id);
       if (!lane || lane.generation !== generation) return false;
       // Explicitly copy the contract whitelist; runtime callers cannot change identity.
-      for (const key of ["workState", "runtimeState", "sessionId", "pid", "lastActivityAt", "result"] as const) {
+      for (const key of ["workState", "runtimeState", "sessionId", "pid", "lastActivityAt", "result", "localOwner"] as const) {
         if (patch[key] !== undefined) Object.assign(lane, { [key]: patch[key] });
       }
       return this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?")
@@ -1993,13 +1993,18 @@ export class Store implements StorePort {
     }).immediate();
   }
 
-  retireLocalLaneHost(expected: Pick<Lane, "id" | "generation" | "pid" | "sessionId" | "socketPath">): boolean {
+  retireLocalLaneHost(expected: Pick<Lane, "id" | "generation" | "pid" | "sessionId" | "socketPath" | "localOwner">, orphan?: LocalHostIdentity): boolean {
     return this.db.transaction(() => {
       const lane = this.lane(expected.id);
       if (!lane || lane.remote || expected.pid === null || lane.generation !== expected.generation
-        || lane.pid !== expected.pid || lane.sessionId !== expected.sessionId || lane.socketPath !== expected.socketPath) return false;
+        || lane.pid !== expected.pid || lane.sessionId !== expected.sessionId || lane.socketPath !== expected.socketPath
+        || lane.localOwner?.journalHeld || !isDeepStrictEqual(lane.localOwner, expected.localOwner)) return false;
+      if (orphan) {
+        if (orphan.pid !== lane.pid || orphan.sessionId !== lane.sessionId || orphan.sessionFile !== lane.sessionFile) return false;
+        lane.localOwner = { ...orphan, journalHeld: true };
+      } else delete lane.localOwner;
       lane.pid = null;
-      if (lane.runtimeState !== "unloaded") lane.runtimeState = "interrupted";
+      if (orphan || lane.runtimeState !== "unloaded") lane.runtimeState = "interrupted";
       return this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?")
         .run(laneData(lane), lane.id, lane.generation).changes === 1;
     }).immediate();
@@ -2023,6 +2028,8 @@ export class Store implements StorePort {
   nextGeneration(id: string, pickerRestoreSourceId?: string): Lane {
     return this.db.transaction(() => {
       const lane = this.requireLane(id);
+      if (lane.localOwner?.journalHeld) throw new Error("The original local Host journal is unverified; refusing relaunch");
+      delete lane.localOwner;
       const restoreKey = pickerRestoreSourceId === undefined ? null : laneModelPickerRestoreKey(pickerRestoreSourceId);
       if (pickerRestoreSourceId !== undefined && restoreKey) {
         const source = this.input(pickerRestoreSourceId);

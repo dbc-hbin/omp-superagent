@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { readSessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend";
-import type { Approval, ApprovalResolution, DialogResponse, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, GatewayRestartNotice, GatewayRestartRecord, GatewayRestartRequest, HistoryPlatform, Inbound, InputRecord, Lane, LaneModel, LaneModelChoice, LanePresetSnapshot, ResolvedLanePreset, ModelPreset, Messenger, OutputRecord, Route, SlackContext, SlackPurposeNote, StorePort, ThreadInfo, ThreadUpdate, WorkflowChoice } from "../contracts";
+import type { Approval, ApprovalResolution, DialogResponse, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, GatewayRestartNotice, GatewayRestartRecord, GatewayRestartRequest, HistoryPlatform, Inbound, InputRecord, Lane, LaneModel, LaneModelChoice, LanePresetSnapshot, LocalHostIdentity, ResolvedLanePreset, ModelPreset, Messenger, OutputRecord, Route, SlackContext, SlackPurposeNote, StorePort, ThreadInfo, ThreadUpdate, WorkflowChoice } from "../contracts";
 import { authorizeDiscordPurpose, discordPurposeRequest } from "../messaging/discord-context";
 import { discordWorkThreadKey, discordWorkThreadOwnerKey, discordWorkThreadSource, guildThreadParent } from "../messaging/discord-work-thread";
 import { isObservationRequest } from "./observation-request";
@@ -21,6 +21,7 @@ import { ResultAttachments } from "./result-attachments";
 import { assistantProgress, assistantText, headJobResults, nativePromptResult, record, restartPromptReceipt, successful,
   type NativePromptResult, type RuntimeHost, type RuntimeState } from "./native-frames";
 import { HostConnection, type HostOptions, PR_REVIEW_INPUT_PREFIX, startHost } from "../omp/host";
+import { inspectLocalOrphan, quarantinedSlotFree } from "./local-host-fence";
 import type { FastModeState } from "../omp/host-protocol";
 import { nativeDefaultModelEvidence, recordedFallbackEvidence } from "./model-journal";
 import { DmTimeline, eventOrderId, newLogicalTopicId } from "./dm-timeline";
@@ -205,11 +206,17 @@ function fastModeStatus({ mode, active }: FastModeState): string {
   return `Fast mode: ${mode}; native fast tier ${active ? "active" : "inactive"} for the current model.`;
 }
 
+interface CapacityHold {
+  readonly resident: number;
+  readonly maxHosts: number;
+  readonly unverifiedLocalLaneIds: readonly string[];
+}
+
 export interface RuntimeAdapters extends PresetRoleSyncAdapters {
   topicMemory?: Pick<MemoryRuntimeContext, "status" | "search">;
   workerMemoryDestination?: MemoryDestination;
   connect(path: string): Promise<RuntimeHost>;
-  startHost(options: HostOptions): Promise<{ pid: number }>;
+  startHost(options: HostOptions): Promise<{ pid: number; localIdentity?: LocalHostIdentity }>;
   selectWorkerPlacement: typeof selectWorkerPlacement;
   workerPlacementReady: typeof workerPlacementReady;
   lookupWorker: typeof lookupWorker;
@@ -446,6 +453,7 @@ export class Superagent {
   private readonly live = new Map<string, Live>();
   private readonly connecting = new Set<string>();
   private readonly blocked = new Set<string>();
+  private capacityHolds = new Map<string, CapacityHold>(); // Last completed admission pass, keyed by pending input.
   private readonly modelHolds = new Map<string, string>();
   private readonly cards = new Set<string>();
   private readonly callbacks = new Set<string>();
@@ -620,6 +628,10 @@ export class Superagent {
         && rotation.sessionFile === this.headSessionFile() && rotation.attestation.generation === generation
         && process.ppid > 1 && rotation.replacementOwnerPid === process.ppid;
       for (const lane of this.store.lanes()) {
+        if (lane.localOwner?.journalHeld) {
+          this.blocked.add(lane.id);
+          continue;
+        }
         if (!this.mayOwnHost(lane)) {
           if (this.remoteOpenPending(lane)) {
             this.blocked.add(lane.id);
@@ -1387,6 +1399,7 @@ export class Superagent {
 
   private verify(live: Pick<Live, "id" | "generation" | "sessionId">, state: RuntimeState): void {
     const lane = live.id === "main" ? null : this.requireLane(live.id);
+    if (lane?.localOwner?.journalHeld) throw new Error(`Lane ${live.id}: the original local Host journal is unverified`);
     const expected = lane?.sessionFile ?? this.headSessionFile();
     const expectedId = live.sessionId || (lane ? lane.sessionId : this.store.getMeta("main:sessionId"));
     if (state.sessionFile !== expected || !state.sessionId || (expectedId && state.sessionId !== expectedId)
@@ -1804,7 +1817,7 @@ export class Superagent {
           },
         };
       }
-      live = await this.ensureLane(lane, readback) ?? undefined;
+      live = await this.ensureLane(lane, { modelReadback: readback }) ?? undefined;
       if (!live) throw new Error(`Lane ${id} could not restore its native owner within the host budget; durable intent remains held`);
       lane = this.requireLane(id);
     }
@@ -2104,7 +2117,9 @@ export class Superagent {
   }
 
   private recordLocalExit(lane: Lane): boolean {
-    if (lane.pid !== null && this.pidAlive(lane.pid) || this.localSocketMayExist(lane.socketPath)) return false;
+    if (lane.localOwner?.journalHeld) return false;
+    if (lane.pid !== null && (this.pidAlive(lane.pid) || lane.localOwner && this.pidAlive(lane.localOwner.ownerPid))
+      || this.localSocketMayExist(lane.socketPath)) return false;
     // Forget the verified dead owner before releasing its budget slot. Otherwise
     // reuse of its numeric PID by an unrelated process can claim the slot again.
     return lane.pid === null || this.store.retireLocalLaneHost(lane);
@@ -2181,6 +2196,7 @@ export class Superagent {
   }
 
   private async attachLane(lane: Lane, inspected?: RemoteInspection): Promise<Live> {
+    if (lane.localOwner?.journalHeld) throw new Error(`Lane ${lane.id}: the original local Host journal is unverified`);
     if (!lane.remote) return this.attach(lane.id, lane.generation, () => this.adapters.connect(lane.socketPath));
     this.requireRemoteCommandPolicy();
     const existing = this.live.get(lane.id);
@@ -2230,6 +2246,14 @@ export class Superagent {
       const state = await connection.client.getState();
       if (this.stopped) throw new Error("Controller stopped during connection");
       this.verify({ id, generation, sessionId: "" }, state);
+      const localOwner = connection.localIdentity;
+      if (id !== "main" && localOwner) {
+        const lane = this.requireLane(id);
+        if (lane.remote || localOwner.sessionFile !== lane.sessionFile || localOwner.sessionId !== state.sessionId
+          || localOwner.pid !== state.hostPid || lane.pid !== null && lane.pid !== localOwner.pid
+          || lane.localOwner && !isDeepStrictEqual(lane.localOwner, localOwner))
+          throw new Error(`Refusing changed local Host identity for ${id}`);
+      }
       if (owner && (state.hostPid !== owner.pid || state.sessionId !== owner.sessionId))
         throw new Error(`Refusing a remote Host ${id} that differs from its verified worker owner`);
       if (state.journalCursorVersion !== undefined && state.journalCursorVersion !== 1)
@@ -2294,6 +2318,7 @@ export class Superagent {
       }
       else if (!this.store.updateLane(id, generation, {
         sessionId: state.sessionId, ...(state.hostPid ? { pid: state.hostPid } : {}),
+        ...(localOwner && { localOwner }),
         runtimeState: live.busy ? "running" : "idle",
       })) throw new Error(`Host ${id} generation changed during attachment`);
       if (owner) this.store.setMeta(this.remoteOpenKey(live), "attached");
@@ -4778,6 +4803,7 @@ export class Superagent {
     try {
       let lane = this.requireLane(id);
       if (lane.workState === "cancelled") throw new Error("Cancelled work requires an explicit new/reopened request");
+      if (lane.localOwner?.journalHeld) throw new Error(`Lane ${id}: the original local Host journal is unverified; resume is held`);
       this.authorized(lane.route, "work");
       const source = sourceId ? this.store.input(sourceId) : null;
       if (sourceId && (!source || source.state === "cancelled")) throw new Error("Resume requires a received uncancelled sourceId");
@@ -4815,7 +4841,7 @@ export class Superagent {
           || this.store.inputs(id).some(input => input.state === "submitted" || input.state === "uncertain")) {
           throw new Error("Resolve kickoff delivery and uncertain submissions before restoring the goal");
         }
-        live = await this.ensureLane(lane, undefined, pauseRevision) ?? undefined;
+        live = await this.ensureLane(lane, { authorizedResume: pauseRevision }) ?? undefined;
         if (!live) throw new Error("The native session could not be restored within existing ownership and host limits");
       }
       if (live) await this.checkLaneModel(live);
@@ -5047,7 +5073,12 @@ export class Superagent {
     const remoteShutdown = lane !== null && this.remoteShutdownPending(lane);
     const remoteOpen = lane !== null && this.remoteOpenPending(lane);
     const quota = this.store.getMeta(`lane-quota-hold:${id}`);
-    return { runtimeBlocked: this.blocked.has(id) || remoteShutdown || remoteOpen, uncertainInputIds, ...(quota ? { quota } : {}),
+    const waiting = lane?.workState === "open" && !live && !this.blocked.has(id) && !quota && !kickoff
+      ? inputs.find(input => input.state === "pending" && (!beforeInputId || input.id === beforeInputId) && this.capacityHolds.has(input.id)) : null;
+    const capacity = waiting && this.capacityHolds.get(waiting.id);
+    return { runtimeBlocked: this.blocked.has(id) || remoteShutdown || remoteOpen || !!lane?.localOwner?.journalHeld,
+      uncertainInputIds, ...(quota ? { quota } : {}), ...(capacity && { capacity }),
+      ...(lane?.localOwner?.journalHeld && { localFence: "journal-unverified" }),
       ...(remoteShutdown ? { remoteShutdown: "awaiting verified exit" } : {}),
       ...(remoteOpen ? { remoteOpen: "awaiting verified owner or explicit reconciliation" } : {}), ...(kickoff ? { kickoff } : {}) };
   }
@@ -5069,8 +5100,12 @@ export class Superagent {
     };
   }
 
-  private async ensureLane(lane: Lane, modelReadback?: ModelChangeIntent | "review-readback" | ScopedLaneModelReadback, authorizedResume?: number): Promise<Live | null> {
-    if (this.restartFence()) return null;
+  private async ensureLane(lane: Lane, { modelReadback, authorizedResume, onCapacityHold }: {
+    modelReadback?: ModelChangeIntent | "review-readback" | ScopedLaneModelReadback;
+    authorizedResume?: number;
+    onCapacityHold?: (hold: CapacityHold) => void;
+  } = {}): Promise<Live | null> {
+    if (this.restartFence() || lane.localOwner?.journalHeld) return null;
     const scopedReadback = modelReadback && typeof modelReadback === "object" && "pickerSourceId" in modelReadback ? modelReadback : undefined;
     const explicitRetry = scopedReadback?.intent
       ?? (modelReadback && typeof modelReadback === "object" && "request" in modelReadback ? modelReadback : undefined);
@@ -5079,17 +5114,22 @@ export class Superagent {
     const existing = this.live.get(lane.id);
     if (existing) return existing.releasing || this.remoteShutdownPending(lane) ? null : existing;
     if ((this.blocked.has(lane.id) && !modelReadback && authorizedResume === undefined) || this.connecting.has(lane.id)) return null;
-    const resident = this.residentHosts();
+    let resident = this.residentHosts();
     if (!resident.has(lane.id) && resident.size + Number(this.groups?.running ?? false) >= this.config.maxHosts) {
       const candidates = [...this.live.values()].filter(host => host.id !== "main" && !host.input && !host.busy)
         .sort((left, right) => left.lastActivity - right.lastActivity);
-      let released = false;
-      for (const candidate of candidates) if (await this.release(candidate, "capacity")) { released = true; break; }
-      if (!released) return null;
-      if (this.residentHosts().size + Number(this.groups?.running ?? false) >= this.config.maxHosts) return null;
+      for (const candidate of candidates) if (await this.release(candidate, "capacity")) break;
+      if (candidates.length) resident = this.residentHosts();
+      const count = resident.size + Number(this.groups?.running ?? false);
+      if (!resident.has(lane.id) && count >= this.config.maxHosts) {
+        onCapacityHold?.({ resident: count, maxHosts: this.config.maxHosts, unverifiedLocalLaneIds: this.store.lanes()
+          .filter(other => !other.remote && resident.has(other.id) && !this.connecting.has(other.id)
+            && (!this.live.has(other.id) || this.live.get(other.id)?.lostDuringRelease)).map(other => other.id) });
+        return null;
+      }
     }
     const checked = this.requireLane(lane.id);
-    if (checked.generation !== lane.generation || this.live.has(lane.id) || this.connecting.has(lane.id)) return null;
+    if (checked.localOwner?.journalHeld || checked.generation !== lane.generation || this.live.has(lane.id) || this.connecting.has(lane.id)) return null;
     lane = checked; // Capacity reconciliation may have retired the recorded local PID.
     this.connecting.add(lane.id);
     const restoringResumed = (workState: Lane["workState"]) => (workState === "paused" || workState === "completed")
@@ -5187,14 +5227,22 @@ export class Superagent {
       const memorySync = memoryCheckout?.() && !!this.memoryDestination(beforeLaunch);
       if (memorySync) this.store.setMeta(`worker-memory:requested:${lane.id}`, "1");
       if (remote) this.store.setMeta(this.remoteOpenKey(lane), "pending");
-      const { pid } = remote ? await this.adapters.workerOpen(remote.registration, workerRef(lane), { ...launch, ...(memorySync && { memorySync: true }) })
+      const started: { pid: number; localIdentity?: LocalHostIdentity } = remote
+        ? await this.adapters.workerOpen(remote.registration, workerRef(lane), { ...launch, ...(memorySync && { memorySync: true }) })
         : await this.adapters.startHost({
           ...launch, command: this.config.command, cwd: lane.cwd, sessionFile: lane.sessionFile,
           ...(isPrReviewLane(this.store, lane.id) ? { prReviewOnly: true } : {}),
           socketPath: lane.socketPath, extensionPath: this.extensionPath, env: this.childEnvironment(lane.id),
           logPath: hostPaths(this.config, lane.id).logPath,
         });
-      if (!this.store.updateLane(lane.id, lane.generation, { pid })) throw new Error(`Lane ${lane.id} generation changed during launch`);
+      const { pid, localIdentity } = started;
+      const matches = localIdentity && !remote && localIdentity.pid === pid && localIdentity.sessionFile === lane.sessionFile
+        && !!localIdentity.sessionId && (lane.sessionId === null || localIdentity.sessionId === lane.sessionId);
+      // Even a rejected session has a launched process. Keep its PID against capacity
+      // without adopting its journal, including if the public endpoint disappears.
+      if (!this.store.updateLane(lane.id, lane.generation, { pid, ...(matches && { localOwner: localIdentity, sessionId: localIdentity.sessionId }) }))
+        throw new Error(`Lane ${lane.id} generation changed during launch`);
+      if (localIdentity && !matches) throw new Error(`Lane ${lane.id} launch did not match the expected local session`);
       const live = await this.attachLane({ ...lane, pid });
       if (remote) {
         await this.reconcileUi(live);
@@ -5223,7 +5271,16 @@ export class Superagent {
 
   private residentHosts(): Set<string> {
     return new Set(["main", ...this.live.keys(), ...this.connecting, ...this.store.lanes()
-      .filter(lane => this.mayOwnHost(lane)).map(lane => lane.id)]);
+      .filter(lane => !quarantinedSlotFree(this.config, lane) && this.mayOwnHost(lane)).map(lane => lane.id)]);
+  }
+
+  private async quarantineLocalOrphan(lane: Lane, releasing?: Live): Promise<boolean> {
+    if (lane.remote || lane.pid === null || this.connecting.has(lane.id) || this.live.get(lane.id) !== releasing) return false;
+    const orphan = await inspectLocalOrphan(this.config, lane);
+    if (!orphan || this.stopped || this.restartFence() || this.connecting.has(lane.id) || this.live.get(lane.id) !== releasing
+      || !this.store.retireLocalLaneHost(lane, orphan)) return false;
+    this.blocked.add(lane.id);
+    return true;
   }
 
   private memoryDestination(lane: Lane) {
@@ -5323,11 +5380,17 @@ export class Superagent {
           const { probe } = await this.inspectRemote(lane);
           if (!this.current(live) || !this.recordRemoteExit(lane, probe)) return false;
         } catch (error) { this.report(error); return false; }
-      } else if (this.pidAlive(lane.pid) || this.localSocketMayExist(lane.socketPath)) return false;
+      } else {
+        if (this.pidAlive(lane.pid) || lane.localOwner && this.pidAlive(lane.localOwner.ownerPid)) return false;
+        if (this.localSocketMayExist(lane.socketPath)) {
+          if (!await this.quarantineLocalOrphan(lane, live)) return false;
+        } else if (!this.store.retireLocalLaneHost(lane)) return false;
+      }
       this.live.delete(live.id);
       live.unsubscribe();
       await live.connection.close();
-      if (!lane.remote) this.store.updateLane(live.id, live.generation, { runtimeState: "unloaded", pid: null });
+      if (!lane.remote && !this.requireLane(lane.id).localOwner?.journalHeld)
+        this.store.updateLane(live.id, live.generation, { runtimeState: "unloaded", pid: null });
       return true;
     }
     if (live.id === "main" || live.preparing || this.modelChanges.has(live.id) || this.modelIntent(live.id) || this.modelHolds.has(live.id) || live.input || this.store.approvals(live.id).length
@@ -7598,6 +7661,11 @@ export class Superagent {
       do {
         this.repeat = false;
         if (this.restartFence() || this.headRotationHeld()) return;
+        const capacityHolds = new Map<string, CapacityHold>();
+        for (const id of this.blocked) {
+          const lane = this.store.lane(id);
+          if (lane && !lane.remote && lane.pid !== null && !this.live.has(id)) await this.quarantineLocalOrphan(lane);
+        }
         for (const live of this.live.values()) {
           if (live.releasing) {
             await this.release(live);
@@ -7831,7 +7899,7 @@ export class Superagent {
               // A released SSH transport is separate from the old admission's
               // effect fence. Do not start a replacement for an input still held.
               if (lane.remote && !live && heldTargets.has(input.target)) continue;
-              live = await this.ensureLane(lane) ?? undefined;
+              live = await this.ensureLane(lane, { onCapacityHold: hold => capacityHolds.set(input.id, hold) }) ?? undefined;
             }
             if (!live || live.id === "main" && headWaitingForEvidence) continue;
             const steering = !!live.input;
@@ -7872,6 +7940,7 @@ export class Superagent {
             }
           } catch (error) { this.blocked.add(input.target); this.report(error); }
         }
+        this.capacityHolds = capacityHolds;
         for (const live of [...this.live.values()]) {
           if (live.id === "main" || live.busy || live.input) continue;
           const evicting = Date.now() - live.lastActivity >= this.config.idleMs;

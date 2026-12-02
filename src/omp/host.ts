@@ -14,7 +14,7 @@ import { RPC_GOAL_CONTINUATION_MODE } from "@oh-my-pi/pi-coding-agent/modes/rpc/
 import { HostChannel, PR_REVIEW_GITHUB_ENV, PR_REVIEW_SYSTEM_PROMPT, type HostResponse, type HostState } from "./host-protocol";
 import { requireHostOwner } from "./host-owner-path";
 import { inspectInstalledOmp, resolveOmpCommand } from "./installed-omp";
-import type { DialogResponse, LanePresetSnapshot } from "../contracts";
+import type { DialogResponse, LanePresetSnapshot, LocalHostIdentity } from "../contracts";
 import type { WorkerHostProfile } from "../worker/worker-profile";
 import { WORKER_MEMORY_PROFILE_ENV, type WorkerMemoryBinding } from "../worker/worker-memory-storage";
 import { activeManagedUlw, managedUlwLaunch, MANAGED_ULW_ENV, MANAGED_ULW_FIXTURE_ENV, MANAGED_ULW_FIXTURE_ROOT_ENV, validateManagedUlwPackage } from "./managed-super";
@@ -173,6 +173,8 @@ export class HostConnection {
   readonly exited: Promise<void>;
   readonly #listeners = new Set<(frame: HostFrame) => void>();
   readonly #channel: HostChannel;
+  #localIdentity?: LocalHostIdentity;
+  get localIdentity() { return this.#localIdentity; }
   #close: Promise<void> | undefined;
 
   private constructor(transport: SocketProcess) {
@@ -242,12 +244,14 @@ export class HostConnection {
     try {
       const state = await connection.#handshake();
       const after = await socketIdentity(socketPath);
-      if (before.dev !== after.dev || before.ino !== after.ino) {
+      if (before.dev !== after.dev || before.ino !== after.ino || before.ctimeMs !== after.ctimeMs) {
         throw new Error("RPC socket identity changed while connecting");
       }
       if (messageUpdates === "activity-v1") await connection.#enableActivityUpdates(state);
-      return { connection, state, identity: { pid: state.hostPid, ownerPid: state.adapterOwnerPid,
-        sessionId: state.sessionId, sessionFile: state.sessionFile, dev: after.dev, ino: after.ino } };
+      const identity = { pid: state.hostPid, ownerPid: state.adapterOwnerPid,
+        sessionId: state.sessionId, sessionFile: state.sessionFile, dev: after.dev, ino: after.ino };
+      connection.#localIdentity = { ...identity, ctimeMs: after.ctimeMs };
+      return { connection, state, identity };
     } catch (error) {
       await connection.close();
       throw error;
@@ -391,7 +395,7 @@ function selectManagedUlw(options: HostOptions): string {
 }
 
 /** Launch only a new host. Existing endpoints require the caller's explicit adoption decision. */
-export async function startHost(options: HostOptions, beforeSessionPrepare?: (memory?: WorkerMemoryBinding) => void): Promise<{ pid: number }> {
+export async function startHost(options: HostOptions, beforeSessionPrepare?: (memory?: WorkerMemoryBinding) => void) {
   try { return await launchHost(options, beforeSessionPrepare); }
   catch (cause) {
     // Never read child output into errors: logs can contain credentials or prompt content.
@@ -399,7 +403,7 @@ export async function startHost(options: HostOptions, beforeSessionPrepare?: (me
   }
 }
 
-async function launchHost(options: HostOptions, beforeSessionPrepare?: (memory?: WorkerMemoryBinding) => void): Promise<{ pid: number }> {
+async function launchHost(options: HostOptions, beforeSessionPrepare?: (memory?: WorkerMemoryBinding) => void) {
   // Snapshot once before any awaits; an updater may activate a newer revision
   // during startup, but this Host must load one exact immutable package.
   if (options.prReviewOnly) {
@@ -584,7 +588,7 @@ async function launchHost(options: HostOptions, beforeSessionPrepare?: (memory?:
         }
         if (options.prReviewOnly) await assertPrReviewState(state, options.cwd);
         if (failure) throw failure;
-        return { pid: identity.pid };
+        return { pid: identity.pid, localIdentity: connection.localIdentity };
       } finally { await connection.close(); }
     }
     throw new Error(`OMP host startup timed out; see ${options.logPath}`);

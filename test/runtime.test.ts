@@ -2,7 +2,9 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { createHash } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { basename, delimiter, dirname, join } from "node:path";
 import type { Approval, DialogResponse, GatewayRestartRecord, GatewayRestartRequest, Inbound, Lane, LaneModel, LanePresetSnapshot, ResolvedLanePreset, MessageActivity, MessageReference, Messenger, OutputRecord, Route, ThreadInfo, ThreadUpdate } from "../src/contracts";
 import { physicalRoute, physicalRouteKey, routeKey } from "../src/contracts";
@@ -12975,6 +12977,410 @@ describe("real Store runtime coordination", () => {
     expect(delegated(store, "111")?.state).toBe("submitted");
     expect(delegated(store, "112")?.state).toBe("pending");
     expect(store.lane("two")?.generation).toBe(0);
+  });
+
+  describe("local lane capacity (#78)", () => {
+    const processDeadline = { timeout: 4_000, killSignal: "SIGKILL" } as const;
+
+    function expectExited(pid: number): void {
+      try { process.kill(pid, 0); }
+      catch (error) {
+        expect(error).toMatchObject({ code: "ESRCH" });
+        return;
+      }
+      throw new Error(`Fixture process ${pid} did not exit`);
+    }
+
+    function spawnSocketOwner(socketPath: string, hold: boolean) {
+      // Like the stdio owner, bind the public endpoint with mode 0600. An uncatchable
+      // signal leaves the actual socket inode behind, without any listener or cleanup.
+      return Bun.spawn([process.execPath, "--no-env-file", "-e", `
+        import { chmodSync } from "node:fs";
+        const path = process.argv.at(-1);
+        Bun.listen({ unix: path, socket: { data() {} } });
+        chmodSync(path, 0o600);
+        ${hold ? 'process.stdout.write("ready");' : 'process.kill(process.pid, "SIGKILL");'}
+      `, socketPath], { ...processDeadline, stdout: "pipe", stderr: "inherit" });
+    }
+
+    async function stopFixtureProcess(child: Pick<ReturnType<typeof spawnSocketOwner>, "exitCode" | "signalCode" | "kill" | "exited">) {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await child.exited;
+    }
+
+    async function liveSocket(socketPath: string) {
+      const owner = spawnSocketOwner(socketPath, true);
+      const output = owner.stdout.getReader();
+      try {
+        if ((await output.read()).done) throw new Error(`Fixture process did not bind ${socketPath}`);
+        return owner;
+      } catch (error) {
+        await stopFixtureProcess(owner);
+        throw error;
+      } finally { output.releaseLock(); }
+    }
+
+    async function expectRefusedSocket(path: string): Promise<void> {
+      const probe = createConnection({ path, signal: AbortSignal.timeout(1_000) });
+      try { await expect(once(probe, "connect")).rejects.toMatchObject({ code: "ECONNREFUSED" }); }
+      finally { probe.destroy(); }
+    }
+
+    async function orphanedLane({ store, config }: Pick<ReturnType<typeof fixture>, "store" | "config">,
+      receipt: "current" | "missing" | "older than socket" | "live owner") {
+      const native = Bun.spawn([process.execPath, "--no-env-file", "--version"], { stdout: "ignore" });
+      expect(await native.exited).toBe(0);
+      const { id } = savedLane(store, config, "orphaned-local", route("125"), native.pid);
+      const lane = store.nextGeneration(id);
+      expect(store.updateLane(id, lane.generation, { pid: native.pid, runtimeState: "interrupted", workState: "paused" })).toBe(true);
+      legacyTranscript(lane, executionModel);
+      const { socketPath, sessionFile, sessionId } = lane;
+      mkdirSync(dirname(socketPath), { mode: 0o700 });
+      const owner = spawnSocketOwner(socketPath, false);
+      await owner.exited;
+      expect(owner.signalCode).toBe("SIGKILL");
+      expectExited(native.pid);
+      expectExited(owner.pid);
+      expect(owner.pid).not.toBe(native.pid);
+      const endpoint = lstatSync(socketPath);
+      expect(endpoint.isSocket()).toBe(true);
+      expect(endpoint.mode & 0o777).toBe(0o600);
+      await expectRefusedSocket(socketPath);
+
+      const receiptPath = `${socketPath}.exit.json`;
+      if (receipt !== "missing") {
+        // An unclean native journal receipt can identify the old owner; it must
+        // not serve as proof that the original journal is safe to reopen.
+        writeFileSync(receiptPath, JSON.stringify({
+          pid: native.pid, ownerPid: receipt === "live owner" ? process.pid : owner.pid,
+          sessionId, sessionFile, code: 0, signal: null, persisted: true, observationsFlushed: false,
+        }), { flag: "wx", mode: 0o600 });
+        if (receipt === "older than socket") utimesSync(receiptPath, 1, 1);
+      }
+      return { lane, pid: native.pid, endpoint: { dev: endpoint.dev, ino: endpoint.ino }, receiptPath };
+    }
+
+    async function startUnrelated({ runtime, directory }: Pick<ReturnType<typeof fixture>, "runtime" | "directory">, threadId = "126") {
+      const source = headMessage(`capacity-unrelated-${threadId}`, route(threadId), "Inspect the unrelated workspace.");
+      await admit(runtime, source);
+      const lane = await runtime.startLane({ ...selection, sourceId: source.id, title: "Unrelated work", cwd: directory,
+        kickoff: "I will inspect this workspace.", placement: { target: "local" } });
+      await runtime.kick();
+      return { lane, kickoffId: `${source.id}:kickoff`, handoffId: `handoff:${source.id}:lane` };
+    }
+
+    async function capacityBlockedByResident() {
+      const f = fixture(2);
+      const resident = savedLane(f.store, f.config, "capacity-resident", route("125"), process.pid);
+      const host = new HostTransport(resident.sessionFile, `session-${resident.id}`);
+      host.shutdownAllowed = false;
+      f.hosts.set(resident.socketPath, host);
+      await f.runtime.start();
+      const waiter = await startUnrelated(f);
+      const capacity = { resident: 2, maxHosts: 2, unverifiedLocalLaneIds: [] };
+      expect(f.store.input(waiter.handoffId)?.state).toBe("pending");
+      expect(await f.runtime.inspect(waiter.lane.id)).toMatchObject({ queueHolds: { capacity } });
+      return { ...f, host, waiter, capacity };
+    }
+
+    test("inspection keeps the last capacity hold visible while the next eviction check is suspended", async () => {
+      const { runtime, store, host, waiter, capacity } = await capacityBlockedByResident();
+      const checking = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      host.beforeState = () => {
+        checking.resolve();
+        return release.promise;
+      };
+      const reassessing = runtime.kick();
+      try {
+        expect(await Promise.race([checking.promise.then(() => "checking"), reassessing.then(() => "finished")])).toBe("checking");
+        expect(store.input(waiter.handoffId)?.state).toBe("pending");
+        expect(await runtime.inspect(waiter.lane.id)).toMatchObject({ queueHolds: { capacity } });
+      } finally {
+        host.beforeState = undefined;
+        release.resolve();
+        await reassessing;
+      }
+    });
+
+    test("inspection of a capacity-blocked lane does not retire another lane's recorded PID", async () => {
+      const exited = Bun.spawn([process.execPath, "--no-env-file", "--version"], { stdout: "ignore" });
+      expect(await exited.exited).toBe(0);
+      expectExited(exited.pid);
+      const { runtime, store, config, waiter, capacity } = await capacityBlockedByResident();
+      // Add dead, absent-socket evidence after the last completed admission
+      // decision. Only another reconciliation pass may retire it, not inspection.
+      const unrelated = savedLane(store, config, "capacity-unrelated-pid", route("128"), exited.pid);
+      expect(lstatSync(unrelated.socketPath, { throwIfNoEntry: false })).toBeUndefined();
+      expect(await runtime.inspect(waiter.lane.id)).toMatchObject({ queueHolds: { capacity } });
+      expect(store.lane(unrelated.id)).toMatchObject({ pid: exited.pid, runtimeState: "running" });
+    });
+
+    test("verified launch retains dead-owner proof when the first controller attach fails without a receipt", async () => {
+      const native = Bun.spawn(["/bin/sleep", "60"], { ...processDeadline, stdout: "ignore" });
+      let owner: Awaited<ReturnType<typeof liveSocket>> | undefined;
+      let crashSocket: string | undefined;
+      let failedAttach = false;
+      const f = fixture(2, undefined, {
+        startHost: async options => {
+          f.launched.push(options);
+          const id = basename(options.socketPath, ".sock");
+          const sessionId = `session-${id}`;
+          const { socketPath, sessionFile, cwd } = options;
+          writeFileSync(sessionFile, JSON.stringify({ type: "session", version: 3, id: sessionId, cwd }) + "\n");
+          if (crashSocket) {
+            f.hosts.set(socketPath, new HostTransport(sessionFile, sessionId));
+            return { pid: process.pid };
+          }
+          owner = await liveSocket(socketPath);
+          const { dev, ino, ctimeMs } = lstatSync(socketPath);
+          crashSocket = socketPath;
+          return { pid: native.pid, localIdentity: { pid: native.pid, ownerPid: owner.pid, sessionId, sessionFile, dev, ino, ctimeMs } };
+        },
+        connect: async path => {
+          if (path === crashSocket && owner) {
+            failedAttach = true;
+            await stopFixtureProcess(native);
+            await stopFixtureProcess(owner);
+            throw new Error("Verified launcher lost its Host before the controller attached");
+          }
+          const host = f.hosts.get(path);
+          if (!host) throw new Error("No native Host at endpoint");
+          return host;
+        },
+      });
+      try {
+        await f.runtime.start();
+        const original = await startUnrelated(f, "125");
+        if (!owner) throw new Error("The launcher did not bind the fixture socket");
+        expect(failedAttach).toBe(true);
+        expectExited(native.pid);
+        expectExited(owner.pid);
+        await expectRefusedSocket(original.lane.socketPath);
+        expect(lstatSync(`${original.lane.socketPath}.exit.json`, { throwIfNoEntry: false })).toBeUndefined();
+        const journal = readFileSync(original.lane.sessionFile);
+
+        const next = await startUnrelated(f);
+        expect(f.store.input(next.handoffId)).toMatchObject({ target: next.lane.id, state: "submitted", generation: 1 });
+        expect(f.store.input(original.handoffId)).toMatchObject({ target: original.lane.id, state: "pending" });
+        expect(await f.runtime.inspect(original.lane.id)).toMatchObject({
+          generation: 1, runtimeState: "interrupted",
+          queueHolds: { runtimeBlocked: true, localFence: "journal-unverified" },
+        });
+        expect(readFileSync(original.lane.sessionFile)).toEqual(journal);
+        expect(f.launched.map(options => options.socketPath)).toEqual([original.lane.socketPath, next.lane.socketPath]);
+      } finally {
+        if (owner) await stopFixtureProcess(owner);
+        await stopFixtureProcess(native);
+      }
+    });
+
+    test("a mismatched restore session is rejected without releasing its live native PID's slot", async () => {
+      const native = Bun.spawn(["/bin/sleep", "60"], { ...processDeadline, stdout: "ignore" });
+      const originalId = "capacity-restore";
+      let owner: Awaited<ReturnType<typeof liveSocket>> | undefined;
+      const f = fixture(2, undefined, {
+        startHost: async options => {
+          f.launched.push(options);
+          const { socketPath, sessionFile } = options;
+          if (basename(socketPath, ".sock") !== originalId) {
+            f.hosts.set(socketPath, new HostTransport(sessionFile, `session-${basename(socketPath, ".sock")}`));
+            return { pid: process.pid };
+          }
+          owner = await liveSocket(socketPath);
+          const { dev, ino, ctimeMs } = lstatSync(socketPath);
+          return { pid: native.pid, localIdentity: { pid: native.pid, ownerPid: owner.pid,
+            sessionId: "unexpected-native-session", sessionFile, dev, ino, ctimeMs } };
+        },
+      });
+      try {
+        const original = savedLane(f.store, f.config, originalId, route("125"));
+        const sessionId = `session-${originalId}`;
+        expect(f.store.updateLane(originalId, original.generation, { sessionId })).toBe(true);
+        legacyTranscript(original, executionModel);
+        f.store.receive(message("original-restore-input", original.route), originalId);
+        const inputs = f.store.inputs(originalId);
+        const journal = readFileSync(original.sessionFile);
+        await f.runtime.start();
+
+        // The endpoint no longer accounts for the slot; the child still does.
+        rmSync(original.socketPath);
+        expect(process.kill(native.pid, 0)).toBe(true);
+        const waiter = await startUnrelated(f);
+        expect(f.store.input(waiter.handoffId)).toMatchObject({ target: waiter.lane.id, state: "pending" });
+        expect(await f.runtime.inspect(waiter.lane.id)).toMatchObject({
+          queueHolds: { capacity: { resident: 2, maxHosts: 2, unverifiedLocalLaneIds: [originalId] } },
+        });
+        expect(await f.runtime.inspect(originalId)).toMatchObject({
+          pid: native.pid, sessionId, sessionFile: original.sessionFile, runtimeState: "interrupted", state: null,
+          queueHolds: { runtimeBlocked: true },
+        });
+        expect(f.store.lane(originalId)?.localOwner).toBeUndefined();
+        expect(f.store.inputs(originalId)).toEqual(inputs);
+        expect(readFileSync(original.sessionFile)).toEqual(journal);
+        expect(f.launched.map(options => options.socketPath)).toEqual([original.socketPath]);
+      } finally {
+        if (owner) await stopFixtureProcess(owner);
+        await stopFixtureProcess(native);
+      }
+    });
+
+    test("a refused socket and current dead-owner evidence release only the unrelated slot across restart", async () => {
+      const f = fixture(2);
+      const { runtime, store, config, launched, hosts, directory } = f;
+      const { lane: original, receiptPath } = await orphanedLane(f, "current");
+      const prior = message("orphaned-submission", original.route);
+      store.receive(prior, original.id);
+      store.submit(prior.id, "original-native-request", original.generation);
+      store.settle(prior.id, "uncertain");
+      store.receive(message("orphaned-followup-first", original.route), original.id);
+      store.receive(message("orphaned-followup-second", original.route), original.id);
+      const approval = { id: "orphaned-approval", target: original.id, generation: original.generation, requestId: "original-dialog",
+        route: original.route, request: { method: "confirm" }, state: "pending", remoteId: "original-card" } as const;
+      store.putApproval(approval);
+      const journal = readFileSync(original.sessionFile);
+      const journalStat = lstatSync(original.sessionFile);
+      const inputs = store.inputs(original.id);
+      await runtime.start();
+
+      const { lane, kickoffId, handoffId } = await startUnrelated(f);
+      expect(store.output(kickoffId)?.state).toBe("sent");
+      // Unchanged main reaches this handoff but leaves it pending forever.
+      expect(store.input(handoffId)).toMatchObject({ target: lane.id, state: "submitted", generation: 1 });
+      expect(launched.map(options => options.socketPath)).toEqual([lane.socketPath]);
+      const requestId = store.input(handoffId)?.requestId;
+      if (!requestId) throw new Error("The admitted handoff has no native request ID");
+      expect(hosts.get(lane.socketPath)?.prompts.map(prompt => prompt.id)).toEqual([requestId]);
+
+      const expectPreserved = async (controller: Superagent) => {
+        expect(await controller.inspect(original.id)).toMatchObject({
+          generation: original.generation, sessionId: original.sessionId, sessionFile: original.sessionFile, route: original.route,
+          workState: "paused", runtimeState: "interrupted",
+          queueHolds: { runtimeBlocked: true, localFence: "journal-unverified", uncertainInputIds: [prior.id] },
+        });
+        expect(controller.store.inputs(original.id)).toEqual(inputs);
+        expect(controller.store.approval(approval.id)).toMatchObject(approval);
+        expect(readFileSync(original.sessionFile)).toEqual(journal);
+        expect(lstatSync(original.sessionFile)).toMatchObject({ dev: journalStat.dev, ino: journalStat.ino });
+      };
+      await expectPreserved(runtime);
+      await runtime.stop();
+
+      // The journal fence, unlike the obsolete residency evidence, must not
+      // depend on the old socket and receipt remaining on disk.
+      rmSync(original.socketPath, { force: true });
+      rmSync(receiptPath, { force: true });
+      const head = new HostTransport(hostPaths(config, "main").sessionFile, "session-main");
+      const survivor = new HostTransport(lane.sessionFile, `session-${lane.id}`);
+      const reopened = new Store(join(directory, "coordination.sqlite"));
+      const restarted = new Superagent({ ...config, maxHosts: 3 }, reopened, new MessengerTransport(), join(directory, "extension.ts"),
+        error => f.errors.push(error), {
+          connect: async path => {
+            if (path === hostPaths(config, "main").socketPath) return head;
+            if (path === lane.socketPath) return survivor;
+            throw new Error(`Unexpected attach after restart: ${path}`);
+          },
+          startHost: async options => {
+            launched.push(options);
+            throw new Error(`Unexpected launch after restart: ${options.socketPath}`);
+          },
+        });
+      const cleanup = fixtures.find(entry => entry.runtime === runtime);
+      if (!cleanup) throw new Error("Missing runtime fixture");
+      cleanup.runtime = restarted;
+      await restarted.start();
+      await expect(restarted.resume(original.id)).rejects.toThrow(/journal/i);
+      await expectPreserved(restarted);
+      expect(launched.map(options => options.socketPath)).toEqual([lane.socketPath]);
+    });
+
+    test.each(["missing", "older than socket", "live owner"] as const)(
+      "a refused socket with %s exit evidence retains capacity and explains the unrelated hold",
+      async receipt => {
+        const f = fixture(2);
+        const { lane: original, pid, endpoint } = await orphanedLane(f, receipt);
+        const journal = readFileSync(original.sessionFile);
+        await f.runtime.start();
+        const { lane, kickoffId, handoffId } = await startUnrelated(f);
+
+        expect(f.store.output(kickoffId)?.state).toBe("sent");
+        expect(f.store.input(handoffId)).toMatchObject({ target: lane.id, state: "pending" });
+        expect(f.launched).toEqual([]);
+        expect(await f.runtime.inspect(lane.id)).toMatchObject({
+          generation: 0, runtimeState: "unloaded",
+          queueHolds: { capacity: { resident: 2, maxHosts: 2, unverifiedLocalLaneIds: [original.id] } },
+        });
+        expect(f.store.lane(original.id)).toMatchObject({
+          pid, generation: original.generation, sessionId: original.sessionId, workState: "paused", runtimeState: "interrupted",
+        });
+        expect(lstatSync(original.socketPath)).toMatchObject(endpoint);
+        expect(readFileSync(original.sessionFile)).toEqual(journal);
+      },
+    );
+
+    test("verified attach retires a dead owner without a receipt but a replacement socket counts again", async () => {
+      const f = fixture(2);
+      const { runtime, store, config, hosts, launched } = f;
+      const native = Bun.spawn(["/bin/sleep", "60"], { ...processDeadline, stdout: "ignore" });
+      let owner: Awaited<ReturnType<typeof liveSocket>> | undefined;
+      let replacement: Awaited<ReturnType<typeof liveSocket>> | undefined;
+      try {
+        const { id } = savedLane(store, config, "attached-local", route("125"), native.pid);
+        const original = store.nextGeneration(id);
+        store.updateLane(id, original.generation, { pid: native.pid, runtimeState: "running", workState: "paused" });
+        legacyTranscript(original, executionModel);
+        const { socketPath, sessionFile, sessionId } = original;
+        if (!sessionId) throw new Error("Saved fixture lane has no session identity");
+        mkdirSync(dirname(socketPath), { mode: 0o700 });
+        owner = await liveSocket(socketPath);
+        expect(process.kill(native.pid, 0)).toBe(true);
+        expect(process.kill(owner.pid, 0)).toBe(true);
+        const { dev, ino, ctimeMs } = lstatSync(socketPath);
+        // Only the existing RPC seam is faked. The handshake evidence names
+        // the two live fixture processes and the actual private socket they leave.
+        const host = Object.assign(new HostTransport(sessionFile, sessionId), {
+          localIdentity: { pid: native.pid, ownerPid: owner.pid, sessionId, sessionFile, dev, ino, ctimeMs },
+        });
+        Object.assign(host.state, { hostPid: native.pid, adapterOwnerPid: owner.pid });
+        hosts.set(socketPath, host);
+        await runtime.start();
+        expect(await runtime.inspect(id)).toMatchObject({ state: { hostPid: native.pid, sessionId }, runtimeState: "idle" });
+
+        await stopFixtureProcess(native);
+        await stopFixtureProcess(owner);
+        expectExited(native.pid);
+        expectExited(owner.pid);
+        await expectRefusedSocket(socketPath);
+        expect(lstatSync(`${socketPath}.exit.json`, { throwIfNoEntry: false })).toBeUndefined();
+        hosts.delete(socketPath);
+        await host.close();
+
+        const first = await startUnrelated(f);
+        expect(store.input(first.handoffId)).toMatchObject({ target: first.lane.id, state: "submitted", generation: 1 });
+        expect(await runtime.inspect(id)).toMatchObject({ generation: original.generation, workState: "paused",
+          queueHolds: { runtimeBlocked: true, localFence: "journal-unverified" } });
+
+        // Retain the old inode under a different name while binding its successor.
+        if (lstatSync(socketPath, { throwIfNoEntry: false })) renameSync(socketPath, `${socketPath}.retired`);
+        replacement = await liveSocket(socketPath);
+        const newer = lstatSync(socketPath);
+        expect({ dev: newer.dev, ino: newer.ino, ctimeMs: newer.ctimeMs }).not.toEqual({ dev, ino, ctimeMs });
+
+        const second = await startUnrelated(f, "127");
+        expect(store.input(second.handoffId)).toMatchObject({ target: second.lane.id, state: "pending" });
+        expect(await runtime.inspect(second.lane.id)).toMatchObject({
+          queueHolds: { capacity: { resident: 3, maxHosts: 2, unverifiedLocalLaneIds: [id] } },
+        });
+        expect(await runtime.inspect(id)).toMatchObject({ generation: original.generation, workState: "paused",
+          queueHolds: { runtimeBlocked: true, localFence: "journal-unverified" } });
+        expect(lstatSync(socketPath)).toMatchObject({ dev: newer.dev, ino: newer.ino });
+        expect(launched.map(options => options.socketPath)).toEqual([first.lane.socketPath]);
+      } finally {
+        if (replacement) await stopFixtureProcess(replacement);
+        if (owner) await stopFixtureProcess(owner);
+        await stopFixtureProcess(native);
+      }
+    });
   });
 
   test.each(["message_end", "agent_end-only"] as const)("HEAD retains its latest meaningful answer through a TODO empty tail via %s", async delivery => {

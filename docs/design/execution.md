@@ -357,6 +357,18 @@ journal persistence. An enabled native goal, including a paused one, can prevent
 shutdown. Do not infer eligibility from `agent_end`, an RPC disconnect, a saved
 file, or a lease alone. Release ownership and the slot only after actual native
 exit; a shutdown ACK is not exit. Reload the same native session when authorized.
+
+For a local lane, a socket left on disk is not itself a resident Host. HEAD
+keeps the local handshake's native/owner PIDs, session and socket identity.
+For older lanes without that identity, only a newer private exit receipt for
+the recorded native PID and session can identify the owner. If both PIDs are
+gone and the unchanged private socket refuses a connection, HEAD records a
+durable journal fence and stops charging that inode against `maxHosts`. This
+is not clean-exit or observation-flush proof. HEAD does not unlink the socket,
+restore that journal, settle an input or change the lane's work state. A
+replacement endpoint counts as unresolved; removing the residue does not
+remove the journal fence. Worker retirement uses its own evidence, as above.
+
 A read-only ownership snapshot may resample the full evidence for the same
 root after native child registration and attachment invalidate successive
 reads. After at most two resamples, another change leaves ownership

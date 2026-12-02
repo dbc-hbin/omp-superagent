@@ -237,6 +237,17 @@ export interface LaneObservation {
   lastEvidence: (LaneEvidence & { at: number }) | null;
   waiting: { target: LaneWaitTarget; since: number } | null;
 }
+/** Observed on the verified local stdio connection, never a remote process lookup. */
+export interface LocalHostIdentity {
+  readonly pid: number;
+  readonly ownerPid: number;
+  readonly sessionId: string;
+  readonly sessionFile: string;
+  readonly dev: number;
+  readonly ino: number;
+  readonly ctimeMs: number;
+}
+
 export interface Lane {
   id: string;
   title: string;
@@ -260,6 +271,7 @@ export interface Lane {
   socketPath: string;
   generation: number;
   pid: number | null;
+  localOwner?: LocalHostIdentity & { readonly journalHeld?: true };
   createdAt: number;
   lastActivityAt: number;
   result: string | null;
@@ -541,9 +553,9 @@ export interface StorePort {
   laneForRoute(route: Route): Lane | null;
   lanes(): Lane[];
   updateLane(id: string, generation: number, patch: Partial<Pick<Lane,
-    "workState" | "runtimeState" | "sessionId" | "pid" | "lastActivityAt" | "result"
+    "workState" | "runtimeState" | "sessionId" | "pid" | "lastActivityAt" | "result" | "localOwner"
   >>): boolean;
-  retireLocalLaneHost(expected: Pick<Lane, "id" | "generation" | "pid" | "sessionId" | "socketPath">): boolean;
+  retireLocalLaneHost(expected: Pick<Lane, "id" | "generation" | "pid" | "sessionId" | "socketPath" | "localOwner">, orphan?: LocalHostIdentity): boolean;
   nextGeneration(id: string, pickerRestoreSourceId?: string): Lane;
   adoptLaneModel(id: string, generation: number, model: LaneModel, reason: string): boolean;
   changeLaneModel(id: string, generation: number, expected: LaneModel | null, model: LaneModel, reason: string,

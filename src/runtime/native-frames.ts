@@ -1,4 +1,4 @@
-import type { DialogResponse, LaneModel, LanePresetSnapshot } from "../contracts";
+import type { DialogResponse, LaneModel, LanePresetSnapshot, LocalHostIdentity } from "../contracts";
 import type { FastModeState } from "../omp/host-protocol";
 import { laneQuotaExhausted } from "./head-recovery";
 
@@ -30,6 +30,7 @@ export interface RuntimeState {
 }
 /** The production adapter is HostConnection; tests inject only its transport boundary. */
 export interface RuntimeHost {
+  readonly localIdentity?: LocalHostIdentity;
   assertPrReviewOnly?(cwd: string): Promise<void>;
   client: {
     getState(): Promise<RuntimeState>;

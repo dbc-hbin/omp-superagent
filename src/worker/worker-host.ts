@@ -1,7 +1,8 @@
-import { constants, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, unlinkSync, type Stats } from "node:fs";
+import { lstatSync, mkdirSync, unlinkSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
 import { Value } from "@sinclair/typebox/value";
 import { HostConnection } from "../omp/host";
+import { readExitRecord } from "../omp/exit-record";
 import { NativeJournalFormatError, readNativeSessionId } from "../omp/native-journal";
 import { ownsCheckout, privateWorkerDirectory, syncDirectory } from "./worker-checkout";
 import { workerExit, workerReaped, type WorkerIdentity, type WorkerJournalDirectory, type WorkerLedger, type WorkerReceipt } from "./worker-ledger";
@@ -104,29 +105,6 @@ export async function readWorkerFiles(paths: WorkerPaths, directory?: WorkerJour
     if (!sameFile(session, checkedJournal(paths, directory))) throw new WorkerRefusal("Worker journal changed while reading its identity");
   }
   return { socket, exit, session, sessionId };
-}
-
-function readExitRecord(path: string, expected: Stats | undefined): unknown {
-  if (!expected || expected.size > 4096 || (expected.mode & 0o477) !== 0o400) return null;
-  let fd: number;
-  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
-  catch (error) {
-    if (permissionDenied(error)) return null;
-    throw error;
-  }
-  try {
-    const stat = fstatSync(fd);
-    if (!sameFile(expected, stat) || stat.size !== expected.size || stat.mode !== expected.mode) return null;
-    const bytes = Buffer.alloc(stat.size);
-    if (readSync(fd, bytes) !== bytes.length) return null;
-    const after = fstatSync(fd);
-    if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) return null;
-    try { return JSON.parse(bytes.toString("utf8")); }
-    catch (error) {
-      if (error instanceof SyntaxError) return null;
-      throw error;
-    }
-  } finally { closeSync(fd); }
 }
 
 function matchesExit(paths: WorkerPaths, receipt: WorkerReceipt, proof: {
