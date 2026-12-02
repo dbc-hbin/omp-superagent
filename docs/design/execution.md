@@ -712,6 +712,9 @@ verified against [v0.1.0](https://github.com/dbc-hbin/omp-superkit/releases/tag/
 at `79076625ffc145b757a3b93ece209a0ef667895d`; the ZIP includes the materialized
 frontend references. [Managed installation](../../src/omp/managed-super.ts) and
 duplicate detection recognize both `omp-superkit` and the legacy `omp-ulw` package ID.
+Release metadata is public. CI authenticates that one API request to avoid relying
+on the shared runner's anonymous quota. The token is not sent to asset, Git, or
+dependency downloads, and is removed before CI starts the native test suite.
 
 Verify the ZIP against the release asset's SHA-256 and stage it in a project-owned
 immutable package keyed by that digest. Record the release tag, digest and tagged

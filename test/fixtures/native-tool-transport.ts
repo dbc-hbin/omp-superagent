@@ -27,9 +27,11 @@ export function nativeToolResultJson(result: ToolResultMessage): unknown {
   const wallTimeMs = details?.wallTimeMs;
   if (result.toolName === "bash" && details?.wallTimeNoticeEmitted === true
     && typeof wallTimeMs === "number" && Number.isFinite(wallTimeMs)) {
-    // Match the stock Bash rendering against the same execution's timing.
-    const notice = `\n\nWall time: ${(wallTimeMs / 1_000).toFixed(2)} seconds`;
-    if (text.endsWith(notice)) return JSON.parse(text.slice(0, -notice.length));
+    // Match either stock Bash rendering against the same execution's timing.
+    const seconds = (wallTimeMs / 1_000).toFixed(2);
+    const notice = [`\n\n[took ${seconds}s]`, `\n\nWall time: ${seconds} seconds`]
+      .find(footer => text.endsWith(footer));
+    if (notice) return JSON.parse(text.slice(0, -notice.length));
   }
   return JSON.parse(text);
 }

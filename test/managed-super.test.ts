@@ -26,8 +26,8 @@ async function writable(path: string): Promise<void> {
 }
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); }, { timeout: 45_000 });
 
-async function command(args: string[], cwd: string): Promise<string> {
-  const child = Bun.spawn(args, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+async function command(args: string[], cwd: string, env?: NodeJS.ProcessEnv): Promise<string> {
+  const child = Bun.spawn(args, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   if (exit) throw new Error(`${args[0]} failed: ${stderr}`);
   return stdout.trim();
@@ -96,7 +96,7 @@ evidence for completed criteria and an honest account of blocked requirements.
 
 type FixtureRelease = { readonly tag: string; readonly sha256: string; readonly revision: string; readonly archive: string };
 
-async function fixture(packageName = "omp-ulw") {
+async function fixture(packageName = "omp-ulw", metadataAuthorization: string | null = null) {
   const local = await packageFixture(packageName);
   const { root, remote } = local;
   const managed = join(root, "managed");
@@ -121,6 +121,7 @@ async function fixture(packageName = "omp-ulw") {
       const url = new URL(request.url);
       if (request.method !== "GET") return new Response(null, { status: 405 });
       if (url.pathname === latestPath && latest) {
+        if (request.headers.get("authorization") !== metadataAuthorization) return new Response(null, { status: 403 });
         return Response.json({
           tag_name: latest.tag, draft: false, prerelease: false,
           assets: [{
@@ -130,6 +131,7 @@ async function fixture(packageName = "omp-ulw") {
           }],
         });
       }
+      if (request.headers.has("authorization")) return new Response(null, { status: 403 });
       const archive = archives.get(url.pathname);
       if (archive) {
         const file = Bun.file(archive, { type: "application/zip" });
@@ -160,8 +162,9 @@ async function fixture(packageName = "omp-ulw") {
   await writeFile(manifestPath, JSON.stringify(manifest));
   const options = { manifestPath, root: managed };
   const releasePath = (release: FixtureRelease) => join(managed, "releases", release.sha256, "package");
-  const cli = (...extra: string[]) => command([process.execPath, resolve(import.meta.dir, "../scripts/prepare-super.ts"),
-    "--manifest", manifestPath, "--root", managed, ...extra], root);
+  const cli = (extra: readonly string[] = [], env?: NodeJS.ProcessEnv) => command([
+    process.execPath, resolve(import.meta.dir, "../scripts/prepare-super.ts"), "--manifest", manifestPath, "--root", managed, ...extra,
+  ], root, env);
   return { ...local, managed, options, first, manifest, manifestPath, releasePath, commit, commitUnreleased, selectLatest, cli };
 }
 
@@ -495,7 +498,7 @@ test("real preparation CLI installs the latest published asset, not the newer br
   // Its package scripts also deliberately fail if preparation runs them.
   const output = JSON.parse(await f.cli());
   expect(output).toMatchObject(expected);
-  expect(JSON.parse(await f.cli("--status"))).toMatchObject(expected);
+  expect(JSON.parse(await f.cli(["--status"]))).toMatchObject(expected);
   const installed = activeManagedUlw(f.options);
   expect(installed).toBe(f.releasePath(f.first));
   expect(await readFile(join(installed, "resource.txt"), "utf8")).toBe("resource-v1");
@@ -511,6 +514,32 @@ test("real preparation CLI installs the latest published asset, not the newer br
   expect(await readFile(join(f.remote, "index.ts"), "utf8")).toBe(original);
   expect(await readFile(join(f.remote, "resource.txt"), "utf8")).toBe("unreleased branch bytes");
   expect(await command(["git", "status", "--porcelain"], f.remote)).toBe("");
+}, 60_000);
+
+test("preparation uses the release token only for official GitHub metadata", async () => {
+  const token = "ghs_123_fixture.payload.signature";
+  const f = await fixture("omp-ulw", `Bearer ${token}`);
+  const officialApi = "https://api.github.com/repos/dbc-hbin/omp-superkit/releases/latest";
+  const curl = Bun.which("curl");
+  if (!curl) throw new Error("The managed release test needs curl");
+  const bin = join(f.root, "bin");
+  await mkdir(bin);
+  // Route only the official API URL to the fixture. Real curl sends the HTTP
+  // requests, so the fixture can deny missing metadata auth or asset auth.
+  await writeFile(join(bin, "curl"), `#!/usr/bin/env bun
+const args = process.argv.slice(2);
+if (process.env.OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN || args.some(arg => arg.includes(${JSON.stringify(token)})))
+  throw new Error("Release credential escaped onto a subprocess environment or command line");
+if (args.at(-1) === ${JSON.stringify(officialApi)}) args[args.length - 1] = ${JSON.stringify(f.manifest.releaseApi)};
+process.exit(await Bun.spawn([${JSON.stringify(curl)}, ...args], { stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited);
+`, { mode: 0o700 });
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: token };
+  await expect(f.cli([], env)).rejects.toThrow("returned error: 403");
+  await writeFile(f.manifestPath, JSON.stringify({ ...f.manifest, releaseApi: officialApi }));
+
+  const result = JSON.parse(await f.cli([], env));
+  expect(result).toMatchObject({ releaseTag: f.first.tag, error: null });
+  expect(await readFile(join(activeManagedUlw(f.options), "release-only.txt"), "utf8")).toBe("published asset bytes");
 }, 60_000);
 
 test("a legacy branch installation migrates to the published package at the same commit without rewriting old files", async () => {

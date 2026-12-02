@@ -473,6 +473,10 @@ active가 있는 Gateway 시작을 기다리게 하지 않는다. 이는 일반 
 메신저 봇 로그인 허가가 아니다. 설치에는 PATH의 `curl`, `git`, `unzip`과 GitHub 및 의존성 다운로드용
 네트워크가 필요하다. 사용자 omp-superkit checkout, 전역 OMP 설치·설정, 공유 프롬프트 원본은 수정하지 않는다.
 
+GitHub가 익명 API 요청을 제한하면, 패키지 준비 시 `OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN`에
+공개 릴리스 메타데이터를 읽을 수 있는 GitHub 토큰을 설정할 수 있다. 토큰은 공식 메타데이터
+조회에만 쓰며 ZIP 다운로드에는 보내지 않는다.
+
 준비·offline composition probe가 성공한 immutable revision만 원자적으로 활성화한다.
 기존 커밋 기반 설치는 그대로 사용할 수 있다. 이후에는 같은 원격에서 기존 활성 커밋이나
 그 후속 커밋을 태그한 릴리스만 활성화한다. 공식 `omp-ulw` → `omp-superkit` 이름 변경에도

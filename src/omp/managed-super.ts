@@ -13,6 +13,8 @@ const ownership = "omp-superagent-managed-ulw-v1";
 const hash = /^[0-9a-f]{40,64}$/;
 const sha256 = /^[0-9a-f]{64}$/;
 const releaseVersion = /^v(\d+\.\d+\.\d+)$/;
+const officialReleaseApi = "https://api.github.com/repos/dbc-hbin/omp-superkit/releases/latest";
+const releaseTokenEnv = "OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN";
 export const MANAGED_ULW_ENV = "OMP_SUPERAGENT_MANAGED_ULW_PATH";
 // Only explicitly injected fixtures propagate. The per-Host revision marker above
 // is informational: a new lane must resolve the current active revision afresh.
@@ -172,22 +174,42 @@ async function initialize(root: string): Promise<void> {
   }
   assertOwned(root);
 }
-async function run(args: string[], cwd: string, timeout: number, env?: Record<string, string>): Promise<string> {
-  const child = Bun.spawn(args, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout, killSignal: "SIGKILL" });
+async function run(args: string[], cwd: string, timeout: number, options: {
+  readonly env?: Record<string, string>;
+  readonly input?: Blob;
+} = {}): Promise<string> {
+  const { [releaseTokenEnv]: _token, ...publicEnv } = process.env;
+  const child = Bun.spawn(args, { cwd, env: options.env ?? publicEnv, stdin: options.input ?? "ignore",
+    stdout: "pipe", stderr: "pipe", timeout, killSignal: "SIGKILL" });
   const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   if (exit !== 0) throw new Error(`${args[0]} ${args[1] ?? ""} failed (${exit}): ${stderr.slice(-2000)}`);
   return stdout.trim();
 }
-function download(url: string, cwd: string, timeout: number, ...args: string[]): Promise<string> {
-  return run(["curl", "--disable", "--fail", "--silent", "--show-error", "--location", "--max-redirs", "5",
-    "--proto", "=http,https", "--proto-redir", "=https", ...args, "--", url], cwd, timeout);
+function download(url: string, options: {
+  readonly cwd: string;
+  readonly timeout: number;
+  readonly args: readonly string[];
+  readonly authorization?: Blob;
+}): Promise<string> {
+  // Send authenticated metadata requests directly: never forward the header on
+  // redirects or expose it in curl's arguments or environment.
+  const route = options.authorization ? ["--header", "@-"]
+    : ["--location", "--max-redirs", "5", "--proto-redir", "=https"];
+  return run(["curl", "--disable", "--fail", "--silent", "--show-error", "--proto", "=http,https",
+    ...route, ...options.args, "--", url], options.cwd, options.timeout, { input: options.authorization });
 }
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 async function latestRelease(manifest: UlwManifest, root: string): Promise<ReleaseIdentity & { readonly url: string }> {
-  const data: unknown = JSON.parse(await download(manifest.releaseApi, root, manifest.commandTimeoutMs,
-    "--header", "Accept: application/vnd.github+json", "--max-filesize", "2097152"));
+  const token = manifest.releaseApi === officialReleaseApi ? process.env[releaseTokenEnv] : undefined;
+  // Keep GitHub's access token opaque; only reject characters unsafe in an HTTP header.
+  if (token && /[\p{Cc}\s]/u.test(token)) throw new Error(`Invalid ${releaseTokenEnv}`);
+  const data: unknown = JSON.parse(await download(manifest.releaseApi, {
+    cwd: root, timeout: manifest.commandTimeoutMs,
+    args: ["--header", "Accept: application/vnd.github+json", "--max-filesize", "2097152"],
+    authorization: token ? new Blob([`Authorization: Bearer ${token}\n`]) : undefined,
+  }));
   const tag = record(data) ? data.tag_name : undefined;
   const version = typeof tag === "string" ? releaseVersion.exec(tag)?.[1] : undefined;
   if (!record(data) || typeof tag !== "string" || !version || data.draft !== false || data.prerelease !== false ||
@@ -204,7 +226,7 @@ async function latestRelease(manifest: UlwManifest, root: string): Promise<Relea
 
 async function unpackRelease(release: ReleaseIdentity & { readonly url: string }, stage: string, timeout: number): Promise<string> {
   const zip = join(stage, "release.zip");
-  await download(release.url, stage, timeout, "--max-filesize", "67108864", "--output", zip);
+  await download(release.url, { cwd: stage, timeout, args: ["--max-filesize", "67108864", "--output", zip] });
   const checksum = createHash("sha256");
   for await (const chunk of Bun.file(zip).stream()) checksum.update(chunk);
   if (checksum.digest("hex") !== release.sha256) throw new Error(`Superkit release ${release.tag} ZIP failed SHA-256 verification`);
@@ -242,7 +264,7 @@ async function probe(packagePath: string, stage: string, manifest: UlwManifest):
     XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), CI: "true", NO_COLOR: "1" };
   if (process.env.PI_NATIVES_DIR) env.PI_NATIVES_DIR = process.env.PI_NATIVES_DIR;
   await run([process.execPath, fileURLToPath(new URL("../managed-super-probe.ts", import.meta.url)), packagePath],
-    home, manifest.probeTimeoutMs, env);
+    home, manifest.probeTimeoutMs, { env });
 }
 
 export type ManagedUlwLaunchInput = {
@@ -640,8 +662,8 @@ export async function updateManagedUlw(options: ManagedUlwOptions = {}): Promise
     try {
       await atomicJson(join(root, "status.json"), { ...managedUlwStatus(options), checkedAt, updating: true, error: null });
       const git = (args: string[], cwd = root) => run(["git", "-c", "core.hooksPath=/dev/null", ...args], cwd, manifest.commandTimeoutMs,
-        { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root, USERPROFILE: root,
-          GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" });
+        { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root, USERPROFILE: root,
+          GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
       const active = readActive(root);
       if (active && !matchesUlwRepository(active.repository, manifest.repository))
         throw new Error("Managed ULW source repository changed; explicit operator reconciliation required");

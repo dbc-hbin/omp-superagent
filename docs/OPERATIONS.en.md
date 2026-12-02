@@ -551,6 +551,10 @@ GitHub and any package dependencies. The process does not modify the
 user's omp-superkit checkout, global OMP installation or configuration, or shared prompt
 sources.
 
+If GitHub limits anonymous API requests, set `OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN`
+for preparation to a GitHub token with read access to the public release metadata.
+It is used only for the official metadata endpoint, not the ZIP download.
+
 Only an immutable revision that passes preparation and the offline composition probe is
 activated, and activation is atomic. An existing commit-based installation remains
 usable. The next release must come from the same remote and tag the active commit or
