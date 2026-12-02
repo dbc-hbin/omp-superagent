@@ -2247,7 +2247,12 @@ bun --no-env-file src/cli.ts uninstall --config config.local.json
 
 Use this when the head should open an ordinary lane on another machine, for example
 when you say **“test this repository on Linux.”** Only the head needs messenger
-credentials. Use a build with `omp-sa worker` on **both** machines (for an unreleased
+credentials. A worker is reached in one of two ways:
+
+- **Restricted** (the steps below): a dedicated key with an OpenSSH forced command.
+- **Direct** ([Add a direct worker](#add-a-direct-worker)): your ordinary SSH login,
+  such as an `~/.ssh/config` alias or Tailscale SSH, with no forced command or key.
+ Use a build with `omp-sa worker` on **both** machines (for an unreleased
 checkout, use the source checkout instructions in [Local preparation](#1-local-preparation--does-not-start-the-bot), not an older npm release).
 
 1. **On the worker:** install Git, Bun, stock OMP and `omp-superagent` as described in [Local preparation](#1-local-preparation--does-not-start-the-bot).
@@ -2323,6 +2328,35 @@ OMP agent directory (`0600`, outside enrolled checkouts).
 Check `omp-sa status --config ./config.local.json` for the saved placement.
 To revoke new SSH connections, remove **only this enrollment's key** on the
 worker. That is not a stop command for an already running lane.
+
+#### Add a direct worker
+
+A direct worker uses the same enrolled checkouts, isolated startup profile, placement
+and lifecycle as a restricted one; only the SSH transport differs. The head runs
+`omp-sa worker serve --direct` through your ordinary SSH login, so the worker's own SSH
+access policy (for example Tailscale SSH) decides who may connect. No dedicated key,
+`authorized_keys` entry or OpenSSH forced command is added. Anyone who can log in as
+that account can run its lanes' tools: this is not a sandbox.
+
+1. **On the worker:** prepare the account and its clean checkouts as in step 1 above,
+   without the OpenSSH requirement, then enroll the checkouts:
+   ```sh
+   omp-sa worker init --direct --repo "$HOME/src/my-app" [--capacity 4]
+   ```
+   `--capacity` sets how many lanes may run at once (default 4); each checkout still
+   holds one resident lane. Repeat the command to change the checkouts or capacity.
+2. **On the head:** check that `ssh linux-box true` works without a prompt, then register
+   the destination exactly as you type it for `ssh`:
+   ```sh
+   omp-sa worker add linux-box --direct --config ./config.local.json
+   ```
+   If the worker's non-interactive SSH `PATH` lacks `omp-sa`, add
+   `--remote-command '~/.bun/bin/omp-sa'` (any command line the worker's login shell can
+   run). Repeat it after re-running `worker init --direct`.
+
+Ask for remote work as for a restricted worker; name the direct worker by its worker ID
+from `worker list`. A direct worker cannot be the `--default`. To revoke access, change
+the worker's SSH policy; that does not stop a lane that is already running.
 
 **Optional project memory pull.** Before starting a **new** remote lane, set
 `"remoteMemorySync": true` in HEAD's private config if explicit facts retained

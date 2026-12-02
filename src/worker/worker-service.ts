@@ -66,7 +66,7 @@ async function describeWorker(policy: WorkerPolicy, workspace?: Workspace): Prom
     // Enrollment-wide inventory still validates all its registered checkouts.
     for (const repo of repos) await enrolledRepo(policy, repo);
   }
-  return { workerId, platform, stateDir, repos, capacity, active: WorkerLedger.count(policy) };
+  return { workerId, platform, stateDir, repos, capacity, active: WorkerLedger.count(policy), ...(policy.direct && { transport: "direct" as const }) };
 }
 
 class WorkerService {

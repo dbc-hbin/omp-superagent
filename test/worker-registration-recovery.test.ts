@@ -76,18 +76,18 @@ printf '%s\\n' "$REPLY"
 test("an unavailable key leaves unrelated enrollment, lookup, status and local-by-default placement usable", async () => {
   const { root, stateDir } = fixture();
   const missing = await pair(stateDir, "missing");
-  unlinkSync(missing.identityFile);
+  unlinkSync(missing.identityFile!);
 
   const healthy = await pair(stateDir, "healthy");
   const removedKey = enrollment(stateDir, missing.description.workerId);
   await expect(addWorker(removedKey.options, removedKey.describe)).rejects.toThrow(/identity is unavailable or unsafe/);
-  expect(existsSync(missing.identityFile)).toBe(false);
+  expect(existsSync(missing.identityFile!)).toBe(false);
   expect(await lookupWorker(stateDir, placement(healthy.description))).toEqual(healthy);
   expect(await selectWorkerPlacement({ stateDir }, root)).toBeNull();
   const probe = await probeWithFixtureSsh(root, healthy);
   if (probe.code !== 0) throw new Error(probe.stderr);
   expect(JSON.parse(probe.stdout)).toEqual(sshProbe);
-  expect(probe.calls).toEqual([healthy.identityFile, healthy.destination]);
+  expect(probe.calls).toEqual([healthy.identityFile!, healthy.destination]);
 
   const config = join(root, "config.json");
   writeFileSync(config, JSON.stringify({
@@ -108,7 +108,7 @@ test.each(["missing", "symlink", "hard link", "exposed mode", "writable ancestor
   "SSH does not spawn with a %s on the selected endpoint after lookup", async problem => {
     const { root, ancestor, stateDir } = fixture();
     const registration = await pair(stateDir, "target");
-    const { identityFile } = registration;
+    const identityFile = registration.identityFile!;
     const replacement = join(root, "replacement");
     writeFileSync(replacement, "not the enrolled identity", { mode: 0o600 });
     switch (problem) {

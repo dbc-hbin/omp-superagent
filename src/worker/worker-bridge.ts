@@ -17,5 +17,5 @@ export function workerBridgePaths(repos: WorkerPolicy["repos"]) {
 export function execWorkerBridge(policy: WorkerPolicy, path: string): never {
   const { bin, bun, helper } = workerBridgePaths(policy.repos);
   if (!process.execve) throw new WorkerRefusal("Worker serve requires Bun execve support");
-  return process.execve(bin, [bin, "--worker-serve", bun, helper, path], process.env);
+  return process.execve(bin, [bin, "--worker-serve", bun, helper, path, ...(policy.direct ? ["--direct"] : [])], process.env);
 }

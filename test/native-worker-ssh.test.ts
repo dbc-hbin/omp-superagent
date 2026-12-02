@@ -49,7 +49,7 @@ async function verifyNativeBridge(options: {
   const child = Bun.spawn([ssh, "-F", "/dev/null", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
     "-o", `UserKnownHostsFile=${known}`, "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no",
     "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
-    "-p", `${port}`, "-i", worker.identityFile, `${userInfo().username}@127.0.0.1`, "omp-sa-worker-v1"], {
+    "-p", `${port}`, "-i", worker.identityFile!, `${userInfo().username}@127.0.0.1`, "omp-sa-worker-v1"], {
     stdin: "pipe", stdout: "pipe", stderr: "pipe",
   });
   const diagnostics = new Response(child.stderr).text();
@@ -391,7 +391,7 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
     const memoryHome = join(head, "m");
     const memoryConfigPath = join(memoryHome, "config.json");
     await mkdir(join(memoryHome, "workers"), { recursive: true, mode: 0o700 });
-    await copyFile(reg.identityFile, join(memoryHome, "workers", basename(reg.identityFile)));
+    await copyFile(reg.identityFile!, join(memoryHome, "workers", basename(reg.identityFile!)));
     await writeFile(memoryConfigPath, JSON.stringify({
       ...config, stateDir: memoryHome, headCwd: workspace, remoteMemorySync: true, idleMs: 12_000,
       model: launch.model,
@@ -419,4 +419,195 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
       else console.error(`Private remote-worker fixture retained: ${root}`);
     }
   }
+}, 180_000);
+
+/** A direct worker reached through an ordinary SSH login and a client config alias:
+ * no forced command or dedicated key. `prepare` sets up the worker account and returns
+ * the checkouts that `worker init --direct` enrolls there; `verify` runs with the
+ * registered worker and the head's PATH. */
+async function withDirectWorker(options: {
+  readonly config?: (paths: { readonly head: string; readonly target: string }) => Record<string, unknown>;
+  readonly prepare: (paths: { readonly head: string; readonly target: string; readonly agent: string; readonly repo: string;
+    readonly git: (cwd: string, ...args: string[]) => void }) => Promise<string[]>;
+  readonly verify: (worker: { readonly config: Config; readonly workerId: string; readonly path: string }) => Promise<void>;
+}) {
+  const root = await mkdtemp(join(await realpath("/tmp"), "owd-"));
+  const target = join(root, "w"), head = join(root, "h"), bin = join(root, "bin");
+  const repo = resolve(import.meta.dir, ".."), cli = join(repo, "src/cli.ts"), hostKey = join(root, "hostkey");
+  const managedSuper = join(repo, "test/fixtures/managed-super");
+  const sshdPath = Bun.which("sshd") ?? "/usr/sbin/sshd", ssh = Bun.which("ssh");
+  if (!ssh) throw new Error("OpenSSH client required");
+  const omp = nativeTestArgv()[0];
+  if (!omp) throw new Error("Stock OMP executable required");
+  const path = [dirname(omp), dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin"].join(":");
+  const env = (home: string) => ({ HOME: home, PATH: path, LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1",
+    OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH: managedSuper });
+  const run = (args: string[], home: string, search = path) => execFileSync(args[0]!, args.slice(1),
+    { env: { ...env(home), PATH: search }, cwd: home, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 40_000 });
+  const git = (cwd: string, ...args: string[]) => { run(["git", "-C", cwd, "-c", "core.hooksPath=/dev/null", ...args], root); };
+  await Promise.all([target, head, bin].map(dir => mkdir(dir, { mode: 0o700 })));
+  const agent = join(target, ".omp", "agent");
+  await mkdir(agent, { recursive: true, mode: 0o700 });
+  const repositories = await options.prepare({ head, target, agent, repo, git });
+
+  const clientKey = join(root, "client");
+  run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", hostKey], head);
+  run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", clientKey], head);
+  await mkdir(join(target, ".ssh"), { mode: 0o700 });
+  // An ordinary login key: no restrict option and no forced command.
+  const login = await readFile(`${clientKey}.pub`, "utf8");
+  await writeFile(join(target, ".ssh", "authorized_keys"), login, { mode: 0o600 });
+  const reservation = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+  const port = reservation.port;
+  reservation.stop(true);
+  const known = join(root, "known_hosts");
+  await writeFile(known, `[127.0.0.1]:${port} ${await readFile(`${hostKey}.pub`, "utf8")}`, { mode: 0o600 });
+  const serverConfig = join(root, "sshd_config");
+  await writeFile(serverConfig, [
+    `Port ${port}`, "ListenAddress 127.0.0.1", `HostKey ${hostKey}`, `PidFile ${root}/pid`,
+    `AuthorizedKeysFile ${target}/.ssh/authorized_keys`, "StrictModes no", "UsePAM no",
+    "KbdInteractiveAuthentication no", "PasswordAuthentication no", "AuthenticationMethods publickey",
+    `AllowUsers ${userInfo().username}`, "DisableForwarding yes", "PermitTTY no",
+    `SetEnv "HOME=${target}" "PATH=${path}" "OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH=${managedSuper}"`,
+  ].join("\n") + "\n");
+  // The operator's own client configuration names the worker by an alias.
+  const clientConfig = join(root, "ssh_config");
+  await writeFile(clientConfig, [
+    "Host direct-fixture", "  HostName 127.0.0.1", `  Port ${port}`, `  User ${userInfo().username}`,
+    `  IdentityFile ${clientKey}`, "  IdentitiesOnly yes", "  IdentityAgent none",
+    `  UserKnownHostsFile ${known}`, "  GlobalKnownHostsFile /dev/null", "  UpdateHostKeys no",
+  ].join("\n") + "\n", { mode: 0o600 });
+  await writeFile(join(bin, "ssh"), `#!/bin/sh\nexec "${ssh}" -F "${clientConfig}" "$@"\n`, { mode: 0o700 });
+  const server = Bun.spawn([sshdPath, "-D", "-e", "-f", serverConfig], { env: { HOME: target, PATH: path }, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+  const logs = createInterface({ input: Readable.fromWeb(server.stderr) });
+  const ready = Promise.withResolvers<void>();
+  logs.on("line", line => { if (line.includes("Server listening on 127.0.0.1")) ready.resolve(); });
+  void server.exited.then(code => ready.reject(new Error(`Fixture sshd exited: ${code}`)));
+
+  const configPath = join(head, "config.local.json");
+  await writeFile(configPath, JSON.stringify({ stateDir: head, headCwd: head, command: [omp], maxHosts: 2, maxSubagents: 2,
+    idleMs: 3_600_000, discord: { tokenEnv: "UNUSED_SSH_TEST_TOKEN", ownerId: "1", allowedGuildIds: ["3"], allowedChannelIds: ["4"] },
+    ...options.config?.({ head, target }) }), { mode: 0o600 });
+  const oldPath = process.env.PATH;
+  let success = false;
+  try {
+    await within(ready.promise, "loopback sshd");
+    if (repositories.length) {
+      const init = JSON.parse(run([process.execPath, "--no-env-file", cli, "worker", "init", "--direct",
+        ...repositories.flatMap(repository => ["--repo", repository])], target));
+      expect(init).toMatchObject({ status: "initialized", transport: "direct" });
+    }
+    const add = JSON.parse(run([process.execPath, "--no-env-file", cli, "worker", "add", "direct-fixture", "--direct",
+      "--remote-command", `${process.execPath} --no-env-file ${cli}`, "--config", configPath], head, `${bin}:${path}`));
+    expect(add).toMatchObject({ status: "verified", description: { transport: "direct", stateDir: join(target, ".omp-sa-worker", "direct") } });
+    expect(await readFile(join(target, ".ssh", "authorized_keys"), "utf8")).toBe(login);
+    process.env.PATH = `${bin}:${path}`;
+    await options.verify({ config: await loadConfig(configPath), workerId: add.description.workerId, path });
+    success = true;
+  } finally {
+    if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+    server.kill(); await server.exited;
+    if (success) await rm(root, { recursive: true });
+    else console.error(`Private direct-worker fixture retained: ${root}`);
+  }
+}
+
+/** Real head controller + stock OMP: an explicitly placed direct lane delivers its
+ * result, exits cleanly, and reopens the same native session on the next request. */
+async function verifyDirectLane(config: Config, workerId: string, path: string, options: {
+  readonly placement: NonNullable<Parameters<Superagent["startLane"]>[0]["placement"]>; readonly workerCwd: string;
+  readonly cwd?: string;
+}) {
+  const model = { provider: "socket-host-smoke", id: "local" };
+  const provider = resolve(import.meta.dir, "fixtures/native-extension.ts");
+  const agent = join(config.stateDir, ".omp/agent");
+  await mkdir(agent, { recursive: true, mode: 0o700 });
+  await writeFile(join(agent, "config.yml"), JSON.stringify({ ...offlineMnemopi, disabledProviders: nativeDisabledProviders }));
+  const main = hostPaths(config, "main");
+  const store = new Store(join(config.stateDir, "coordination.sqlite"));
+  const messenger = new DecisionParityMessenger();
+  const errors: unknown[] = [];
+  const runtime = new Superagent(config, store, messenger, resolve(import.meta.dir, "../src/lane-extension.ts"), error => errors.push(error));
+  const route = { platform: "discord" as const, accountId: "2", authorityId: "1", guildId: "3", channelId: "4", threadId: "60" };
+  const wait = async (predicate: () => boolean, message: string) => {
+    const deadline = Date.now() + 35_000;
+    while (!predicate()) {
+      if (errors.length) throw new AggregateError(errors, message);
+      if (Date.now() >= deadline) throw new Error(message);
+      await Bun.sleep(25);
+    }
+  };
+  const submit = async (id: string, text: string) => {
+    await messenger.deliver({ route, id, messageId: id, receivedAt: Date.now(), text, attachments: [] });
+    await wait(() => store.input(id)?.state === "done", `Head did not settle input ${id}`);
+  };
+  let ownedHead: HostConnection | undefined;
+  try {
+    await Promise.all([dirname(main.socketPath), dirname(main.logPath), dirname(main.sessionFile)]
+      .map(dir => mkdir(dir, { recursive: true, mode: 0o700 })));
+    await startHost({ ...main, command: config.command, cwd: config.headCwd, extensionPath: provider,
+      env: { HOME: config.stateDir, PATH: path, PI_CODING_AGENT_DIR: agent }, managedUlwPath: resolve(import.meta.dir, "fixtures/managed-super"),
+      model: `${model.provider}/${model.id}`, subagentConcurrency: 1 });
+    ownedHead = await HostConnection.connect(main.socketPath);
+    await runtime.start();
+    messenger.thread = { route, title: "Direct worker QA", archived: false, requiresTag: false, availableTags: [], appliedTags: [] };
+    await submit("201", "/head Work on the direct worker.");
+    const lane = await runtime.startLane({ sourceId: "201", title: "Direct worker QA", cwd: options.cwd ?? config.headCwd, model,
+      modelReason: "Use the offline native fixture.", kickoff: "Opening the lane on the direct worker.", placement: options.placement });
+    expect(lane.remote?.workerId).toBe(workerId);
+    await wait(() => messenger.sent.some(output => output.sourceId === "report:handoff:201:lane"), "Missing direct worker result");
+    const first = store.lane(lane.id);
+    if (!first?.sessionId || !first.pid || !first.remote) throw new Error("Direct lane did not reach its native worker");
+    expect(await readFile(first.sessionFile, "utf8")).toContain(`"cwd":${JSON.stringify(options.workerCwd)}`);
+
+    const registration = await lookupWorker(config.stateDir, first.remote);
+    const ref = workerRef(first);
+    await shutdownFixture(await workerConnect(registration, ref));
+    await wait(() => store.lane(lane.id)?.runtimeState === "unloaded", "Head did not verify the direct worker exit");
+    expect(await workerProbe(registration, ref)).toMatchObject({ exitGeneration: ref.generation, sessionId: first.sessionId, uncertain: false });
+
+    await submit("202", "/head Continue there.");
+    await runtime.messageLane(lane.id, "Continue on the same direct worker.", "202");
+    await wait(() => messenger.sent.some(output => output.sourceId === `report:handoff:202:${lane.id}`), "Missing direct follow-up after reopen");
+    expect(store.lane(lane.id)).toMatchObject({ sessionId: first.sessionId, generation: first.generation + 1, remote: first.remote });
+  } finally {
+    const lanes = store.lanes();
+    try {
+      await runtime.stop();
+      for (const lane of lanes) {
+        if (!lane.remote || !lane.pid) continue;
+        await shutdownFixture(await workerConnect(await lookupWorker(config.stateDir, lane.remote), workerRef(lane)));
+      }
+    } finally {
+      if (ownedHead) await shutdownFixture(ownedHead);
+      store.close();
+    }
+  }
+}
+
+sshTest("a direct worker serves an enrolled checkout over an ordinary SSH alias without a forced command", async () => {
+  const origin = "https://example.invalid/worker/direct.git";
+  let workspace = "", checkout = "";
+  await withDirectWorker({
+    async prepare({ head, target, agent, repo, git }) {
+      workspace = join(head, "project");
+      checkout = join(target, "project");
+      await mkdir(workspace);
+      git(workspace, "init", "-q");
+      await writeFile(join(workspace, "input.txt"), "pinned contents\n");
+      git(workspace, "add", "input.txt");
+      git(workspace, "-c", "user.name=Direct fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture input");
+      git(workspace, "remote", "add", "origin", origin);
+      git(target, "clone", "-q", "--local", "--no-hardlinks", workspace, checkout);
+      git(checkout, "remote", "set-url", "origin", origin);
+      // The worker keeps the enrolled checkouts' isolated profile: only listed extension modules load.
+      await writeFile(join(agent, "config.yml"), JSON.stringify({ ...offlineMnemopi, models: { offline: true },
+        disabledProviders: nativeDisabledProviders }), { mode: 0o600 });
+      await writeFile(join(agent, "worker-extensions.json"), JSON.stringify([join(repo, "test/fixtures/native-extension.ts")]), { mode: 0o600 });
+      return [checkout];
+    },
+    config: () => ({ headCwd: workspace }),
+    verify: ({ config, workerId, path }) => verifyDirectLane(config, workerId, path,
+      { placement: { worker: workerId }, workerCwd: checkout }),
+  });
 }, 180_000);

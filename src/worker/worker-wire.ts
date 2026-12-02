@@ -4,22 +4,31 @@ import { Type, type Static, type TSchema } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { Lane } from "../contracts";
 import type { HostOptions } from "../omp/host";
-import { parseWorkerDestination } from "./worker-destination";
+import { parseDirectWorkerDestination, parseWorkerDestination, validRemoteCommand } from "./worker-destination";
 
 /** Only the enrollment CLI chooses destinations/keys. Lane prompts never supply SSH argv. */
 export interface WorkerRepo { readonly id: string; readonly cwd: string }
+/** `direct` workers run over the operator's ordinary SSH login instead of a forced-command key. */
+export type WorkerTransport = "direct";
 export interface WorkerDescription {
   readonly workerId: string; readonly platform: "linux" | "darwin"; readonly stateDir: string;
   readonly repos: readonly WorkerRepo[]; readonly capacity: number; readonly active: number;
+  readonly transport?: WorkerTransport;
 }
 export interface WorkerRegistration {
-  readonly destination: string; readonly identityFile: string; readonly description: WorkerDescription;
+  readonly destination: string; readonly description: WorkerDescription;
+  /** Dedicated key of a restricted enrollment; absent for a direct worker. */
+  readonly identityFile?: string;
+  readonly transport?: WorkerTransport;
+  /** Direct workers: the operator's remote `omp-sa` command line, run by the login shell. */
+  readonly remoteCommand?: string;
   readonly default?: boolean;
   readonly defaultRepository?: { readonly root: string; readonly repoId: string };
 }
 export interface WorkerPolicy {
   readonly workerId: string; readonly stateDir: string; readonly repos: readonly WorkerRepo[];
   readonly capacity: number; readonly command: string[];
+  readonly direct?: true;
 }
 export interface RemotePlacement {
   readonly workerId: string; readonly repoId: string; readonly revision: string;
@@ -50,7 +59,7 @@ export interface WorkerProbe {
 }
 export type WorkerLaunch = Pick<HostOptions, "model" | "modelPreset" | "subagentConcurrency"> & { readonly memorySync?: true };
 export const WORKER_HEADER_BYTES = 64 * 1024;
-type Endpoint = Pick<WorkerRegistration, "destination" | "identityFile">;
+type Endpoint = Pick<WorkerRegistration, "destination" | "identityFile" | "transport" | "remoteCommand">;
 
 const natural = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
 const positive = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
@@ -59,7 +68,7 @@ const absolute = Type.String({ pattern: "^/[^\\u0000]*$" });
 export const WorkerDescriptionSchema = Type.Object({
   workerId: text, platform: Type.Union([Type.Literal("linux"), Type.Literal("darwin")]),
   stateDir: absolute, repos: Type.Array(Type.Object({ id: text, cwd: absolute }), { minItems: 1 }),
-  capacity: positive, active: natural,
+  capacity: positive, active: natural, transport: Type.Optional(Type.Literal("direct")),
 });
 const probe = Type.Object({
   socket: Type.Boolean(), sessionFile: Type.Boolean(), pidAlive: Type.Boolean(), ownerAlive: Type.Boolean(),
@@ -83,9 +92,23 @@ function decode<S extends TSchema>(line: Buffer, schema: S): Static<S> {
   return result.value;
 }
 
+/** The operator's ordinary SSH login (ssh config aliases, agent, Tailscale SSH) runs the worker CLI. */
+function startDirectSSH(endpoint: Endpoint, args = "worker serve --direct") {
+  const destination = parseDirectWorkerDestination(endpoint.destination);
+  const command = endpoint.remoteCommand;
+  if (endpoint.transport !== "direct" || !destination || !command || !validRemoteCommand(command))
+    throw new Error("Invalid registered SSH endpoint");
+  const child = spawn("ssh", ["-T", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
+    "-o", "ForwardX11=no", "-o", "ConnectTimeout=8", ...(destination.port ? ["-p", destination.port] : []),
+    "--", destination.host, `${command} ${args}`], { stdio: "pipe" });
+  child.stderr.resume();
+  return child;
+}
+
 function startSSH(endpoint: Endpoint) {
+  if (endpoint.transport === "direct") return startDirectSSH(endpoint);
   const destination = parseWorkerDestination(endpoint.destination);
-  if (!destination || !isAbsolute(endpoint.identityFile)) {
+  if (!destination || !endpoint.identityFile || !isAbsolute(endpoint.identityFile)) {
     throw new Error("Invalid registered SSH endpoint");
   }
   // Never borrow a multiplexed connection authenticated with another key, or
@@ -141,8 +164,10 @@ function readHeader(child: ChildProcessWithoutNullStreams): Promise<Buffer> {
 async function exchange<S extends TSchema>(endpoint: Endpoint, request: object, schema: S, attach: boolean, signal?: AbortSignal) {
   const payload = Buffer.from(`${JSON.stringify({ version: 1, ...request })}\n`);
   if (payload.length > WORKER_HEADER_BYTES) throw new Error("Worker request exceeds header limit");
-  const { checkWorkerIdentity } = await import("./worker-registration");
-  checkWorkerIdentity(endpoint.identityFile);
+  if (endpoint.transport !== "direct") {
+    const { checkWorkerIdentity } = await import("./worker-registration");
+    checkWorkerIdentity(endpoint.identityFile ?? "");
+  }
   signal?.throwIfAborted();
   const child = startSSH(endpoint);
   const exited = new Promise<number | null>((resolve, reject) => {
