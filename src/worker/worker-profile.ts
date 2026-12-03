@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { readWorkerFile } from "./worker-registration";
 import { assertWorkerWorkspaceStartup, workerDotenvFiles } from "./worker-project-startup";
 import { WorkerRefusal } from "./worker-request";
-import { trustedWorkerPath, workerCommandPath, workerInstallRoot, workerPathContains } from "./worker-trust";
+import { trustedWorkerPath, workerCommandPath, workerInstallRoot, workerPathContains, type WorkerTrustRoots } from "./worker-trust";
 import type { WorkerPolicy } from "./worker-wire";
 import type { WorkerMemoryLaunch } from "./worker-memory-storage";
 
@@ -90,7 +90,7 @@ function assertWorkerAuthDatabase(path: string): void {
   if (commandBacked) throw new WorkerRefusal("Worker profile does not allow command-backed auth credentials");
 }
 
-function workerProfileInputs(agent: string, repos: WorkerPolicy["repos"]) {
+function workerProfileInputs(agent: string, repos: WorkerTrustRoots) {
   const disabledProviders = new Set(config.disabledProviders);
   for (const name of ["config.yml", "config.yaml", "models.yml", "models.yaml", "models.json", "settings.json", "auth.json"]) {
     const data = readProfileFile(join(agent, name), 0o644);
@@ -136,13 +136,15 @@ function workerProfileInputs(agent: string, repos: WorkerPolicy["repos"]) {
 }
 
 /** Project checks and target profile checks run before either OMP or the SDK preparation process starts. */
-export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: NodeJS.ProcessEnv = process.env) {
-  const { repos, stateDir, command } = policy;
+export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: NodeJS.ProcessEnv = process.env,
+  directoryRoot?: string) {
+  const { stateDir, command } = policy;
+  const repos = directoryRoot ? [...policy.repos, { cwd: directoryRoot }] : policy.repos;
   const executable = command[0];
   if (command.length !== 1 || executable === undefined)
     throw new WorkerRefusal("Worker startup requires one enrolled stock OMP executable, with no extra arguments");
   const home = trustedWorkerPath(source.HOME ?? "", repos, "directory");
-  const repo = repos.filter(repo => workerPathContains(repo.cwd, cwd))
+  const repo = directoryRoot ? undefined : policy.repos.filter(repo => workerPathContains(repo.cwd, cwd))
     .sort((left, right) => right.cwd.length - left.cwd.length)[0];
   const trustedWorkspaceRoot = repo?.trustedCheckout ? repo.cwd : undefined;
   const projectSettings = assertWorkerWorkspaceStartup(cwd, home, trustedWorkspaceRoot);
@@ -212,7 +214,7 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
   return { env, profile: { config: { ...projectSettings, ...config, disabledProviders }, flags, extensionPaths, trustedWorkspaceRoot }, executable };
 }
 
-export async function workerManagedUlwPath(repos: WorkerPolicy["repos"]): Promise<string> {
+export async function workerManagedUlwPath(repos: WorkerTrustRoots): Promise<string> {
   const { activeManagedUlw } = await import("../omp/managed-super");
   try { return trustedWorkerPath(activeManagedUlw(), repos, "directory"); }
   catch (cause) { throw new WorkerRefusal("Worker requires an active operator-installed managed superkit outside enrolled checkouts", { cause }); }

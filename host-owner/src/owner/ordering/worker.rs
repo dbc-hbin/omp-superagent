@@ -1,4 +1,5 @@
 use super::*;
+use crate::worker_checkout::{DirectoryGitProof, GitCheckoutProof};
 
 fn worker_identity() -> OnceLock<Identity> {
     ordinary_identity(true)
@@ -96,36 +97,63 @@ async fn expect_refusal(peer: &mut Wire, frame: Value) {
 }
 
 #[tokio::test]
-async fn worker_current_peer_rejects_pipelined_work_before_stock_dispatch() {
-    let mut identity = worker_identity();
-    identity.get_mut().unwrap().worker_checkout_proof = Some(CheckoutProof {
-        checkout_identity: "1:2/1:3/1:2".to_owned(),
-        revision: "a".repeat(40),
-    });
-    let mut fixture = Fixture::with_identity(identity).await;
-    // All frames reach the same selected socket before any verification reply.
-    for frame in [
-        json!({"type": "prompt", "id": "first", "message": "Queued owner work"}),
-        json!({"type": "goal", "id": "resume", "op": "resume"}),
-        json!({"type": "get_entries", "id": "recovery"}),
+async fn pinned_worker_peer_rejects_pipelined_work_before_stock_dispatch() {
+    for (pin, replaced_proof) in [
+        (CheckoutProof::Git(GitCheckoutProof {
+            checkout_identity: "1:2/1:3/1:2".to_owned(),
+            revision: "a".repeat(40),
+        }), None),
+        (CheckoutProof::Directory { directory_identity: "1:2".to_owned(), git: None },
+            Some(json!({"directoryIdentity": "1:3"}))),
+        (
+            CheckoutProof::Directory {
+                directory_identity: "1:2".to_owned(),
+                git: Some(DirectoryGitProof {
+                    checkout_identity: "1:2/1:3/1:2".to_owned(),
+                    git_metadata_identity: "1:4".to_owned(),
+                }),
+            },
+            Some(json!({"directoryIdentity": "1:2", "git": {
+                "checkoutIdentity": "1:2/1:3/1:2", "gitMetadataIdentity": "1:5",
+            }})),
+        ),
     ] {
-        fixture.peer.send(frame).await;
+        let mut identity = worker_identity();
+        let owned = identity.get_mut().unwrap();
+        let rejected = match replaced_proof {
+            None => json!({"success": false}),
+            Some(proof) => json!({"success": true, "data": {
+                "sessionId": owned.session_id, "sessionFile": owned.session_file,
+                "hostPid": 1, "workerAttempt": owned.worker_attempt,
+                "workerCheckoutProof": proof,
+            }}),
+        };
+        owned.worker_checkout_proof = Some(pin);
+        let mut fixture = Fixture::with_identity(identity).await;
+        // All frames reach the same selected socket before any verification reply.
+        for frame in [
+            json!({"type": "prompt", "id": "first", "message": "Queued owner work"}),
+            json!({"type": "goal", "id": "resume", "op": "resume"}),
+            json!({"type": "get_entries", "id": "recovery"}),
+        ] {
+            fixture.peer.send(frame).await;
+        }
+        for (id, command) in [("first", "prompt"), ("resume", "goal")] {
+            let proof = fixture.control.frame().await;
+            assert_eq!(proof["type"], "attest_worker_checkout");
+            fixture.control.reply(&proof, rejected.clone()).await;
+            let response = fixture.peer.frame().await;
+            assert_eq!(response["id"], id);
+            assert_eq!(response["command"], command);
+            assert_eq!(response["success"], false);
+            assert_eq!(response["code"], "worker_checkout_unverified");
+            assert_eq!(response["workerDispatch"], "not_dispatched");
+        }
+        let stock = fixture.native.frame().await;
+        assert_eq!(stock["type"], "get_entries");
+        fixture.native.reply(&stock, json!({"success": true, "data": {"entries": []}})).await;
+        assert_eq!(fixture.peer.frame().await["id"], "recovery");
     }
-    for (id, command) in [("first", "prompt"), ("resume", "goal")] {
-        let proof = fixture.control.frame().await;
-        assert_eq!(proof["type"], "attest_worker_checkout");
-        fixture.control.reply(&proof, json!({"success": false})).await;
-        let response = fixture.peer.frame().await;
-        assert_eq!(response["id"], id);
-        assert_eq!(response["command"], command);
-        assert_eq!(response["success"], false);
-        assert_eq!(response["code"], "worker_checkout_unverified");
-        assert_eq!(response["workerDispatch"], "not_dispatched");
-    }
-    let stock = fixture.native.frame().await;
-    assert_eq!(stock["type"], "get_entries");
-    fixture.native.reply(&stock, json!({"success": true, "data": {"entries": []}})).await;
-    assert_eq!(fixture.peer.frame().await["id"], "recovery");
 }
 
 #[tokio::test]
@@ -144,10 +172,10 @@ async fn worker_work_fences_refuse_before_stock_enqueue_even_across_checkout_att
             let mut identity = worker_identity();
             let owned = identity.get_mut().unwrap();
             owned.session_file = directory.join("session.jsonl").to_str().unwrap().to_owned();
-            let pin = CheckoutProof {
+            let pin = CheckoutProof::Git(GitCheckoutProof {
                 checkout_identity: "1:2/1:3/1:2".to_owned(),
                 revision: "a".repeat(40),
-            };
+            });
             let proof = json!({"sessionId": owned.session_id, "sessionFile": owned.session_file,
                 "hostPid": 1, "workerAttempt": owned.worker_attempt, "workerCheckoutProof": pin});
             owned.worker_checkout_proof = Some(pin);

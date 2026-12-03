@@ -2,9 +2,10 @@ import { lstatSync, realpathSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WorkerRefusal } from "./worker-request";
-import type { WorkerPolicy } from "./worker-wire";
+import type { WorkerRepo } from "./worker-wire";
 
 const controls = /[\u0000-\u001f\u007f]/;
+export type WorkerTrustRoots = readonly Pick<WorkerRepo, "cwd">[];
 export const workerInstallRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
 export function workerPathContains(root: string, candidate: string): boolean {
@@ -13,7 +14,7 @@ export function workerPathContains(root: string, candidate: string): boolean {
 }
 
 /** A trusted input is a local account/system path that no enrolled tree or other user can replace. */
-export function trustedWorkerPath(path: string, repos: WorkerPolicy["repos"], kind: "file" | "directory" | "profile"): string {
+export function trustedWorkerPath(path: string, repos: WorkerTrustRoots, kind: "file" | "directory" | "profile"): string {
   const fail = () => new WorkerRefusal(`Worker ${kind} input must be an owned canonical path outside enrolled checkouts`);
   if (!isAbsolute(path) || resolve(path) !== path || controls.test(path) || repos.some(repo => workerPathContains(repo.cwd, path)))
     throw fail();
@@ -36,7 +37,7 @@ export function trustedWorkerPath(path: string, repos: WorkerPolicy["repos"], ki
 }
 
 /** PATH lookup cannot delegate bootstrap to an executable in an enrolled checkout. */
-export function workerCommandPath(source: NodeJS.ProcessEnv, repos: WorkerPolicy["repos"]): string {
+export function workerCommandPath(source: NodeJS.ProcessEnv, repos: WorkerTrustRoots): string {
   const dirs = new Set<string>();
   for (const raw of (source.PATH ?? "").split(delimiter)) {
     if (!isAbsolute(raw) || controls.test(raw)) continue;

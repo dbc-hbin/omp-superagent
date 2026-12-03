@@ -29,3 +29,12 @@ export function parseDirectWorkerDestination(value: string) {
 export function validRemoteCommand(value: string): boolean {
   return value.trim() === value && value.length > 0 && value.length <= 1024 && !/[\u0000-\u001f\u007f]/.test(value);
 }
+
+/** An operator-written path is lexical data until the selected worker resolves it. */
+export function validWorkerDirectory(value: string): boolean {
+  if (value.length > 4096 || /[\\\u0000-\u001f\u007f]/u.test(value)) return false;
+  if (value === "/" || value === "~") return true;
+  if (!value.startsWith("/") && !value.startsWith("~/")) return false;
+  return value.slice(value.startsWith("/") ? 1 : 2).split("/").every(part =>
+    part !== "" && part !== "." && part !== ".." && part.toLowerCase() !== ".git");
+}

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import type { WorkerWorkspace } from "./worker-wire";
+import type { WorkerGitWorkspace } from "./worker-wire";
 
 const gitOid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const controls = /[\u0000-\u001f\u007f]/;
@@ -121,7 +121,7 @@ function withinTree(path: string): boolean {
 }
 
 /** Match a real local directory to an enrolled repository without reading its changes. */
-export async function workerRepositoryLocation(cwd: string): Promise<(Pick<WorkerWorkspace, "repoId" | "subdir"> & {
+export async function workerRepositoryLocation(cwd: string): Promise<(Pick<WorkerGitWorkspace, "repoId" | "subdir"> & {
   readonly root: string; readonly localCheckout: string;
 }) | null> {
   try {
@@ -161,7 +161,7 @@ export async function workerCurrentRevision(root: string, gitDir: string, cwd: s
 }
 
 /** Re-attest only the workspace's identity, without scanning the index or tracked bytes. */
-export async function workerMemoryRepositoryMatches(cwd: string, expected: Pick<WorkerWorkspace, "repoId" | "revision" | "subdir"> & {
+export async function workerMemoryRepositoryMatches(cwd: string, expected: Pick<WorkerGitWorkspace, "repoId" | "revision" | "subdir"> & {
   readonly repoRoot: string; readonly gitDir: string;
 }): Promise<boolean> {
   try {
@@ -351,7 +351,7 @@ async function matchesCommit(root: string, gitArgs: readonly string[], revision:
 }
 
 /** Inspect metadata through Git, and read tracked bytes without Git's content converters. */
-export async function workerRepositoryHead(cwd: string): Promise<(Pick<WorkerWorkspace, "repoId" | "revision" | "subdir">
+export async function workerRepositoryHead(cwd: string): Promise<(Pick<WorkerGitWorkspace, "repoId" | "revision" | "subdir">
   & { readonly root: string }) | null> {
   try {
     const canonical = await realpath(cwd);

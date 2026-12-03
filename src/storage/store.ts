@@ -33,7 +33,7 @@ import { captureDecision, resolveDecision } from "../lane/decisions";
 import { isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
 import { laneData, readLaneRows, toLane, type LaneRow } from "../lane/lane-rows";
 import { compareMessageIds, slackOutputTimestamp, slackWorkspaceQuestionTimestamp } from "../routing/message-order";
-import { hasWorkerCurrentHeader, readWorkerCurrentDirective } from "../messaging/written-directives";
+import { readWorkerPlacementDirective, workerPlacementDirectiveKind } from "../messaging/written-directives";
 import { storedWorkflowName, workflowChoice } from "../lane/workflow";
 import { laneWaitKey, type LaneReport } from "../lane/lane-report";
 import { laneWatchReplySource } from "../lane/lane-watch";
@@ -43,7 +43,7 @@ import { existingWorkspace, matchingSlackHistoryChoice, slackWorkspaceAnswer, TO
 import type { CronUpdate } from "../cron/cron-jobs";
 import { unattendedSource, hasIntakeReplyRoute, intakeThreadKey, intakeWorkId } from "../pr/pr-intake-work";
 import { isPrReviewLane, type ReviewRound } from "../pr/pr-intake-review";
-import { matchesWorkerCurrentPlacement } from "../worker/worker-placement-intent";
+import { matchesWorkerPlacementIntent } from "../worker/worker-placement-intent";
 import { DeferredRoutingQueue, type DeferredChoiceRow } from "./deferred-routing";
 
 const ACTIVE_INPUTS = "state IN ('pending','submitted','uncertain')";
@@ -600,22 +600,22 @@ export class Store implements StorePort {
     const linked = this.getMeta(`handoff-source:${id}`);
     const source = topic?.source ?? (linked === null ? null : this.input(linked));
     if (!input || !source) return null;
-    const current = hasWorkerCurrentHeader(source.text);
-    if (!lane?.remote) return current ? null : topic;
+    const placement = workerPlacementDirectiveKind(source.text);
+    if (!lane?.remote) return placement ? null : topic;
     if (this.getMeta(`user-source:${source.id}`) !== "true" || !isOriginalAttachmentMessage(source)
       || source.state === "cancelled" || source.state === "uncertain") return null;
 
     const destination = topic?.route ?? lane.route;
     const sourceKey = routeKey(source.route);
     const sameRoute = sourceKey === routeKey(destination);
-    const opening = (current || !topic || !sameRoute) && this.confirmedOpening(source, input, lane);
-    if (current || !topic) {
-      const continuation = current && id === `handoff:${source.id}:${lane.id}` && linked === source.id
+    const opening = (placement || !topic || !sameRoute) && this.confirmedOpening(source, input, lane);
+    if (placement || !topic) {
+      const continuation = placement && id === `handoff:${source.id}:${lane.id}` && linked === source.id
         && sourceKey === routeKey(lane.route) && routeKey(input.route) === sourceKey;
       if (source.target !== "main" || !opening && !continuation) return null;
-      if (current) {
-        const directive = readWorkerCurrentDirective(source);
-        if (!directive || !matchesWorkerCurrentPlacement(directive, lane.remote)) return null;
+      if (placement) {
+        const directive = readWorkerPlacementDirective(source);
+        if (!directive || !matchesWorkerPlacementIntent(directive, lane.remote)) return null;
       }
     }
 
@@ -627,9 +627,9 @@ export class Store implements StorePort {
       if (created !== null && isDeepStrictEqual(JSON.parse(created), destination))
         return { source, route: destination, outputSourceId: id };
     }
-    // An explicit worker-current source is tied to its selected same-context
+    // An explicit worker placement is tied to its selected same-context
     // opening or continuation. Ordinary files can return to their own topic.
-    return current && !sameRoute ? null : { source, route: source.route, outputSourceId: source.id };
+    return placement && !sameRoute ? null : { source, route: source.route, outputSourceId: source.id };
   }
 
   hasTopicAdmission(target: string, generation: number): boolean {
@@ -1634,7 +1634,7 @@ export class Store implements StorePort {
           || owner.generation !== attachment.generation || owner.sessionId !== attachment.sessionId
           || owner.sessionFile !== attachment.sessionFile
           || (topic ? topic.source.id !== original.id || topic.outputSourceId !== output.sourceId || routeKey(topic.route) !== routeKey(output.route)
-            : native.target !== "main" || native.id !== original.id || native.id !== output.sourceId || hasWorkerCurrentHeader(original.text))) {
+            : native.target !== "main" || native.id !== original.id || native.id !== output.sourceId || workerPlacementDirectiveKind(original.text))) {
           throw new Error(`Result attachment does not match its original native request: ${output.id}`);
         }
       }

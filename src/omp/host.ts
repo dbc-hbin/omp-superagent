@@ -17,7 +17,7 @@ import { requireHostOwner } from "./host-owner-path";
 import { inspectInstalledOmp, resolveOmpCommand } from "./installed-omp";
 import type { DialogResponse, LanePresetSnapshot, LocalHostIdentity } from "../contracts";
 import type { WorkerHostProfile } from "../worker/worker-profile";
-import { matchesWorkerCheckoutDirectory, type WorkerCheckoutPin } from "../worker/worker-checkout";
+import { matchesWorkerCheckoutDirectory, matchesWorkerCheckoutProof, type WorkerCheckoutPin } from "../worker/worker-checkout";
 import { WORKER_MEMORY_PROFILE_ENV, type WorkerMemoryBinding } from "../worker/worker-memory-storage";
 import { activeManagedUlw, managedUlwLaunch, MANAGED_ULW_ENV, MANAGED_ULW_FIXTURE_ENV, MANAGED_ULW_FIXTURE_ROOT_ENV, validateManagedUlwPackage } from "./managed-super";
 
@@ -55,7 +55,7 @@ export interface HostOptions {
   readonly prReviewOnly?: true;
   /** Target-owned launch policy, never decoded from an SSH request. */
   readonly worker?: WorkerHostProfile;
-  /** Exact target checkout admitted for worker-current placement. */
+  /** Physical workspace admitted for worker-current or explicit directory placement. */
   readonly workerCheckoutPin?: WorkerCheckoutPin;
   /** Admitted cwd inode for result copy on non-current worker lanes. */
   readonly workerResultWorkspace?: string;
@@ -426,8 +426,9 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
   beforeSessionPrepare?: (memory?: WorkerMemoryBinding) => void) {
   const checkoutPin = options.workerCheckoutPin;
   const requirePinnedDirectory = () => {
-    if (checkoutPin && !matchesWorkerCheckoutDirectory(options.cwd, checkoutPin))
-      throw new Error("Worker-current checkout directories changed during Host preparation");
+    if (checkoutPin && !matchesWorkerCheckoutDirectory(options.cwd, checkoutPin, options.env.OMP_SUPERAGENT_WORKER_ATTEMPT))
+      throw new Error("directory" in checkoutPin ? "Worker directory changed during Host preparation"
+        : "Worker-current checkout directories changed during Host preparation");
   };
   requirePinnedDirectory();
   // Snapshot once before any awaits; an updater may activate a newer revision
@@ -631,10 +632,10 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
           throw new Error("Launched RPC host identified a different session file");
         }
         if (options.prReviewOnly) await assertPrReviewState(state, options.cwd);
-        if (checkoutPin && (state.workerCheckoutProof?.checkoutIdentity !== checkoutPin.checkoutIdentity ||
-            state.workerCheckoutProof.revision !== checkoutPin.revision ||
-            !matchesWorkerCheckoutDirectory(options.cwd, checkoutPin))) {
-          throw new Error("Native Host did not confirm the admitted worker-current checkout");
+        requirePinnedDirectory();
+        if (checkoutPin && !matchesWorkerCheckoutProof(checkoutPin, state.workerCheckoutProof)) {
+          throw new Error("directory" in checkoutPin ? "Native Host did not confirm the admitted worker directory"
+            : "Native Host did not confirm the admitted worker-current checkout");
         }
         if (failure) throw failure;
         return { pid: identity.pid, localIdentity: connection.localIdentity };

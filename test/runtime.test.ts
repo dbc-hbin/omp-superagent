@@ -862,12 +862,12 @@ describe("remote lane ownership", () => {
   });
 
   test("pending worker assignments remain visible to the next admission when all head slots are occupied", async () => {
-    const queues: { workerId: string; repoId: string }[][] = [];
+    const queues: { workerId: string; repoId: string | null }[][] = [];
     const f = fixture(1, undefined, {
       selectWorkerPlacement: async ({ stateDir }, _cwd, _selector, admission) => {
         if (!admission) throw new Error("Expected head admission accounting");
         const queued = admission.queued();
-        queues.push(queued.map(({ workerId, repoId }) => ({ workerId, repoId })));
+        queues.push(queued.map(assignment => ({ workerId: assignment.workerId, repoId: "directory" in assignment ? null : assignment.repoId })));
         const workerId = queued.some(assignment => assignment.workerId === "lab-a") ? "lab-b" : "lab-a";
         const placement = { workerId, stateDir: join(stateDir, workerId), repoId: "b".repeat(64), revision: "a".repeat(40), subdir: "" };
         admission.reserve(placement);
@@ -896,7 +896,8 @@ describe("remote lane ownership", () => {
     const f = fixture(2, undefined, {
       selectWorkerPlacement: async ({ stateDir }, _cwd, _selector, admission) => {
         if (!admission) throw new Error("Expected head admission accounting");
-        const occupied = admission.queued().some(assignment => opening && assignment.workerId === "lab-a"
+        const occupied = admission.queued().some(assignment => opening && !("directory" in opening) && !("directory" in assignment)
+          && assignment.workerId === "lab-a"
           && assignment.laneId === opening.laneId && assignment.generation === opening.generation
           && assignment.repoId === opening.repoId && assignment.revision === opening.revision && assignment.subdir === opening.subdir);
         const workerId = occupied ? "lab-b" : "lab-a";
@@ -951,15 +952,20 @@ describe("remote lane ownership", () => {
         throw new Error("No enrolled worker owns that placement");
       return { destination: "test@worker.invalid", identityFile: join(stateDir, "unused-test-identity"),
         description: { workerId: remote.workerId, platform: "linux", stateDir: remote.stateDir,
-          capacity: 1, active: Number(!!resident), repos: [{ id: remote.repoId, cwd: "/worker/repo" }] } };
+          capacity: 1, active: Number(!!resident),
+          ...("directory" in remote ? { repos: [], transport: "direct", pathPlacement: true }
+            : { repos: [{ id: remote.repoId, cwd: "/worker/repo" }] }) } };
     };
     const worker = {
       selectWorkerPlacement: async ({ stateDir }, _cwd, selector) => {
         if (selector?.target === "local") return null;
         if (!availableForPlacement) throw new Error("Paired worker no longer accepts new placements");
-        placement = { workerId: "lab", stateDir: join(stateDir, "worker-only"), repoId: "b".repeat(64),
-          revision: "a".repeat(40), subdir: selector?.currentWorkspace?.subdir ?? "",
-          ...((selector?.currentWorkspace || options.currentDefault && !selector) && { workerCheckout: "4:1/4:2/4:3" }) };
+        const requested = selector?.workerDirectory;
+        const worker = { workerId: "lab", stateDir: join(stateDir, "worker-only") };
+        placement = requested !== undefined
+          ? { ...worker, directory: { requested, cwd: requested.startsWith("~") ? `/worker/home${requested.slice(1)}` : requested, identity: "4:1" } }
+          : { ...worker, repoId: "b".repeat(64), revision: "a".repeat(40), subdir: selector?.currentWorkspace?.subdir ?? "",
+            ...((selector?.currentWorkspace || options.currentDefault && !selector) && { workerCheckout: "4:1/4:2/4:3" }) };
         return placement;
       },
       lookupWorker,
@@ -988,7 +994,10 @@ describe("remote lane ownership", () => {
           ...(teardown ? { sealedGeneration: ref.generation, exitGeneration: ref.generation } : {}) };
       },
       workerOpen: async (worker, ref, launch?: WorkerLaunch) => {
-        if (ref.workerCheckout !== placement?.workerCheckout) throw new Error("Worker checkout does not match the placement receipt");
+        if (!placement || ("directory" in ref
+          ? !("directory" in placement) || ref.directory.identity !== placement.directory.identity
+          : "directory" in placement || ref.workerCheckout !== placement.workerCheckout))
+          throw new Error("Worker workspace does not match the placement receipt");
         if (options.delayFirstOpen && !delayedOpen) {
           delayedOpen = ref;
           throw new Error("Lost SSH open before worker admission");
@@ -1312,7 +1321,7 @@ describe("remote lane ownership", () => {
 
   test.each(["prompt", "goal"] as const)("a definitive checkout refusal holds the worker lane before native %s", async commandType => {
     const f = await workerInputFixture(true, true);
-    expect(f.lane.remote?.workerCheckout).toBeDefined();
+    expect(f.lane.remote).toHaveProperty("workerCheckout");
     const request = f.host.request.bind(f.host);
     f.host.request = async (command, id) => {
       if (command.type !== commandType || commandType === "goal" && command.op !== "resume") return request(command, id);
@@ -1807,7 +1816,7 @@ describe("remote lane ownership", () => {
     }
   });
 
-  test("worker-current placement requires the exact original owner directive and persists the worker identity", async () => {
+  test("worker-current preserves a wrapped original owner directive and persists the worker identity", async () => {
     const f = remoteFixture({ busy: true });
     await f.runtime.start();
     const repoId = "b".repeat(64);
@@ -1818,7 +1827,7 @@ describe("remote lane ownership", () => {
     await expect(f.runtime.startLane({ ...laneStart, placement, sourceId: unrelated.id })).rejects.toThrow("matching original owner directive");
     f.main.complete("");
 
-    const source = { ...headMessage("5101", route("31"), `worker-current: lab ${repoId}\nKeep existing worker edits.`),
+    const source = { ...message("5101", route("31"), `/head\n  worker-current: lab ${repoId}\nKeep existing worker edits.`),
       id: "discord:2:5101:original" };
     await admit(f.runtime, source);
     const sourceId = source.id;
@@ -1835,6 +1844,162 @@ describe("remote lane ownership", () => {
     expect(f.openedGenerations).toEqual([1]);
     expect(f.launched).toEqual([]);
   });
+
+  test.each(["model-only path", "Discord interaction", "Discord edit", "Slack quote", "Kakao trimmed line", "Kakao unverified prefix",
+    "path on next line", "command after blank line", "Discord address on earlier line"] as const)(
+    "worker-path cannot open a lane without a physical owner-written path: %s", async variant => {
+      const f = remoteFixture({ busy: true });
+      f.config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CALLOWED"] };
+      f.config.kakao = { bridgeUrl: "http://127.0.0.1:8080", tokenEnv: "TEST_KAKAO", botUserId: "900", ownerId: "42", chatId: "777" };
+      const requested = "/worker/notes";
+      const task = `worker-path: lab ${requested}\nKeep the existing notes.`;
+      const discord = route("31");
+      const invalidLine = variant === "path on next line" || variant === "command after blank line";
+      const discordText = variant === "path on next line" ? `/head\r\n  ${task}`
+        : variant === "command after blank line" ? `\n/head ${task}`
+        : variant === "model-only path" ? "/head Use an independent lane." : `/head ${task}`;
+      const source: Inbound = variant === "Discord interaction"
+        ? { ...applicationCommand("5101", discord, `/head ${task}`), id: "discord:2:interaction:5101" }
+        : variant === "Slack quote"
+          ? { ...headMessage("1750000000.000002", route("1750000000.000001", { platform: "slack", accountId: "TTEAM:UBOT",
+            authorityId: "UOWNER", guildId: "TTEAM", channelId: "CALLOWED" }), task),
+            id: "slack:TTEAM:UBOT:CALLOWED:1750000000.000002:original", ownerWrittenPrefix: "/head ".length }
+        : variant === "Kakao trimmed line" || variant === "Kakao unverified prefix"
+          ? { ...headMessage("5101", route(null, { platform: "kakao", accountId: "900", authorityId: "42",
+            guildId: null, channelId: "777" }), task), id: "kakao:900:777:5101",
+            ...(variant === "Kakao trimmed line" && { ownerWrittenPrefix: 0 }) }
+          : { ...message("5101", discord, discordText),
+            id: variant === "Discord edit" ? "discord:2:5101:edit:1750000000:digest" : "discord:2:5101:original",
+            ...(variant === "Discord address on earlier line" && { discordOriginalText: `<@2>\n${discordText}` }) };
+      await f.runtime.start();
+      await admit(f.runtime, source);
+
+      await expect(f.runtime.startLane({ ...selection, sourceId: source.id, title: "Worker notes", cwd: f.directory,
+        kickoff: "Read the worker notes.",
+        ...(variant === "model-only path" || invalidLine ? { placement: { worker: "lab", workerDirectory: requested } } : {}) }))
+        .rejects.toThrow("matching original owner directive");
+
+      expect(f.store.lanes()).toEqual([]);
+    },
+  );
+
+  test("worker-path pins the original directory across HEAD restart and ordinary bound followups", async () => {
+    const f = remoteFixture({ busy: true, stream: true });
+    const task = "worker-path: lab ~/written notes\r\nReview my notes in place.";
+    const original = { ...headMessage("5120", route("31"), task),
+      id: "discord:2:5120:original", discordOriginalText: `<@2> /head ${task}` };
+    await f.runtime.start();
+    await admit(f.runtime, original);
+    const start = { ...selection, sourceId: original.id, title: "Worker notes", cwd: f.directory, kickoff: "Review the worker notes." };
+    await expect(f.runtime.startLane({ ...start, placement: { target: "local" } })).rejects.toThrow("matching original owner directive");
+    await expect(f.runtime.startLane({ ...start, placement: { worker: "lab", workerDirectory: "/worker/elsewhere" } }))
+      .rejects.toThrow("matching original owner directive");
+    const lane = await f.runtime.startLane(start);
+    f.main.complete("");
+    const ordinaryHead = headMessage("5121", lane.route, "Keep reviewing the existing notes.");
+    await admit(f.runtime, ordinaryHead);
+    await expect(f.runtime.startLane({ ...start, sourceId: ordinaryHead.id, placement: { target: "remote" } }))
+      .rejects.toThrow("durable placement");
+    f.main.complete("");
+    await f.runtime.kick();
+
+    f.withdrawPlacement();
+    const restarted = await f.restartHead();
+    expect(restarted.store.lane(lane.id)).toMatchObject({ cwd: f.directory, repoRoot: null,
+      remote: { workerId: "lab", directory: { requested: "~/written notes", cwd: "/worker/home/written notes", identity: "4:1" } } });
+    f.confirmWorkspace();
+    await restarted.resume(lane.id);
+    await restarted.kick();
+    const host = f.workerHost();
+    await host.whenPrompts(1);
+    host.complete("Reviewed.");
+    await restarted.kick();
+
+    const followup = message("5122", lane.route, "Summarize the notes without moving them.");
+    await admit(restarted, followup);
+    await host.whenPrompts(2);
+    expect(host.prompts[1]?.command.message).toContain(followup.text);
+    expect(f.launched).toEqual([]);
+  });
+
+  test.each(["~/notes", "/worker/home/notes"] as const)(
+    "worker-path handoff to an existing lane requires its exact original path: %s", async requested => {
+      const f = remoteFixture({ busy: true });
+      const from = route("31");
+      const initial = { ...headMessage("5122", from, "worker-path: lab ~/notes\nStart here."), id: "discord:2:5122:original" };
+      await f.runtime.start();
+      await admit(f.runtime, initial);
+      const lane = await f.runtime.startLane({ ...selection, title: "Worker notes", cwd: f.directory, kickoff: "Start here.", sourceId: initial.id });
+      f.main.complete("");
+      const original = { ...headMessage("5123", from, `worker-path: lab ${requested}\nReview the notes.`), id: "discord:2:5123:original" };
+      await admit(f.runtime, original);
+      const work = f.runtime.messageLane(lane.id, "Review the notes.", original.id);
+      const handoff = `handoff:${original.id}:${lane.id}`;
+
+      if (requested === "~/notes") {
+        await work;
+        expect(f.store.input(handoff)).toMatchObject({ target: lane.id });
+      } else {
+        await expect(work).rejects.toThrow("durable placement");
+        expect(f.store.input(handoff)).toBeNull();
+      }
+    },
+  );
+
+  test.each(["matching pin", "other path", "other worker", "local lane", "derived source", "edited directive"] as const)(
+    "worker-path resume requires the exact original source and pinned worker directory: %s", async variant => {
+      const f = remoteFixture({ stream: true });
+      const from = route("31");
+      const local = variant === "local lane" || variant === "edited directive";
+      const initial = { ...headMessage("5124", from, local ? "Start here." : "worker-path: lab ~/notes\nStart here."),
+        id: "discord:2:5124:original" };
+      await f.runtime.start();
+      await admit(f.runtime, initial);
+      const lane = await f.runtime.startLane({ ...selection, sourceId: initial.id, title: "Existing goal", cwd: f.directory,
+        kickoff: "Start here.", ...(local && { placement: { target: "local" } }) });
+      await f.runtime.kick();
+      const host = local ? f.hosts.get(lane.socketPath) : f.workerHost();
+      if (!host) throw new Error("Expected the executing native lane");
+      await host.whenPrompts(1);
+      host.complete("Ready.");
+      f.main.complete("");
+      await f.runtime.kick();
+      host.state.goal = { enabled: true, mode: "active", goal: { status: "active", id: "notes-goal" } };
+      await f.runtime.pause(lane.id);
+
+      const worker = variant === "other worker" ? "elsewhere" : "lab";
+      const path = variant === "other path" ? "/worker/home/notes" : "~/notes";
+      const original = { ...headMessage("5125", from, `worker-path: ${worker} ${path}\nResume the notes goal.`),
+        id: "discord:2:5125:original" };
+      await admit(f.runtime, original);
+      const edit = { ...headMessage("5125", from, "Resume the notes goal."), id: "discord:2:5125:edit:1750000001:changed" };
+      if (variant === "edited directive") {
+        await admit(f.runtime, edit);
+        expect(f.store.ownerSource(edit.id)?.id).toBe(edit.id);
+      }
+      const sourceId = variant === "derived source" ? `handoff:${initial.id}:lane`
+        : variant === "edited directive" ? edit.id : original.id;
+      if (variant === "derived source") expect(f.store.input(sourceId)?.state).toBe("done");
+      const receiptId = `resume:${sourceId}:${lane.id}`;
+      const resumed = f.runtime.resume(lane.id, sourceId);
+
+      if (variant === "matching pin") {
+        await resumed;
+        await f.runtime.resume(lane.id, sourceId);
+        expect(host.state.goal?.goal?.status).toBe("active");
+        expect(f.store.lane(lane.id)?.workState).toBe("open");
+        expect(f.store.input(receiptId)).toMatchObject({ target: lane.id, state: "submitted" });
+        expect(host.commands.filter(command => command.type === "goal" && command.op === "resume")).toHaveLength(1);
+      } else {
+        await expect(resumed).rejects.toThrow(variant === "derived source" || variant === "edited directive"
+          ? "not a derived input" : "durable placement");
+        expect(host.state.goal?.goal?.status).toBe("paused");
+        expect(f.store.lane(lane.id)?.workState).toBe("paused");
+        expect(f.store.input(receiptId)).toBeNull();
+        expect(host.commands.filter(command => command.type === "goal" && command.op === "resume")).toEqual([]);
+      }
+    },
+  );
 
   test.each([
     ["matching current checkout", "lab", "notes", "current", true],
@@ -2039,7 +2204,8 @@ describe("remote lane ownership", () => {
         : f.store.lanes().find(candidate => candidate.remote);
       if (!lane) throw new Error("No remote lane was placed");
       await f.runtime.kick();
-      expect(lane.remote?.workerCheckout).toBe(manager ? undefined : "4:1/4:2/4:3");
+      if (manager) expect(lane.remote).not.toHaveProperty("workerCheckout");
+      else expect(lane.remote).toHaveProperty("workerCheckout", "4:1/4:2/4:3");
       const destination = manager ? existingDestination : { ...parent, threadId: "900" };
       expect(lane.route).toEqual(destination);
       const handoffId = `handoff:${source.id}:lane`;
@@ -2083,11 +2249,12 @@ describe("remote lane ownership", () => {
     },
   );
 
-  test("an explicit current-workspace continuation can deliver its file to the exact bound topic", async () => {
+  test.each(["worker-current", "worker-path"] as const)("%s continuation can deliver its file to the exact bound topic", async kind => {
     const f = remoteFixture({ stream: true });
     const repoId = "b".repeat(64);
     const origin = route("31");
-    const initial = { ...headMessage("5361", origin, `worker-current: lab ${repoId} notes\nStart here.`),
+    const directive = kind === "worker-current" ? `worker-current: lab ${repoId} notes` : "worker-path: lab ~/notes";
+    const initial = { ...headMessage("5361", origin, `${directive}\nStart here.`),
       id: "discord:2:5361:original" };
     await f.runtime.start();
     await admit(f.runtime, initial);
@@ -2101,7 +2268,7 @@ describe("remote lane ownership", () => {
     await f.runtime.kick();
 
     const path = "notes.bin";
-    const source = { ...headMessage("5362", origin, `worker-current: lab ${repoId} notes\nattach: ${path}\nSend the notes.`),
+    const source = { ...headMessage("5362", origin, `${directive}\nattach: ${path}\nSend the notes.`),
       id: "discord:2:5362:original" };
     await admit(f.runtime, source);
     await f.runtime.messageLane(lane.id, "Send the notes.", source.id);
@@ -2124,7 +2291,7 @@ describe("remote lane ownership", () => {
     await admit(f.runtime, source);
     const start = { ...selection, sourceId: source.id, title: "Default worker workspace", cwd: f.directory, kickoff: "Start in the usual workspace." };
     const lane = await f.runtime.startLane(start);
-    expect(lane.remote?.workerCheckout).toBe("4:1/4:2/4:3");
+    expect(lane.remote).toHaveProperty("workerCheckout", "4:1/4:2/4:3");
     await expect(f.runtime.startLane({ ...start, placement: { target: "remote" } })).rejects.toThrow("durable placement");
     expect(f.store.lane(lane.id)?.remote).toEqual(lane.remote);
   });

@@ -75,12 +75,10 @@ impl AttachPermit {
                 && self.session_file == state.join("sessions").join(lane).join("session.jsonl")
                 && self.pid > 0 && self.owner_pid > 0 && self.pid != self.owner_pid
                 && !self.session_id.is_empty() && !self.worker_attempt.is_empty()
-                && self.checkout_pin.as_ref().map_or(binding.get("workerCheckout").is_none(), |pin| {
-                    binding["workerCheckout"].as_str() == Some(&pin.proof.checkout_identity)
-                        && binding["revision"].as_str() == Some(&pin.proof.revision)
-                        && binding["repoId"].as_str() == Some(&pin.repo_id)
-                        && binding["subdir"].as_str() == Some(&pin.subdir)
-                }),
+                && self.checkout_pin.as_ref().map_or(
+                    binding.get("workerCheckout").is_none() && binding.get("directory").is_none(),
+                    |pin| pin.matches_binding(binding),
+                ),
             "Worker permit does not bind the requested endpoint"
         );
         Ok(())
@@ -88,7 +86,7 @@ impl AttachPermit {
 
     async fn verify_files(&self) -> Result<()> {
         if let Some(pin) = &self.checkout_pin {
-            pin.verify_directories(&pin.cwd()).await?;
+            pin.verify_directories(None, Some(&self.worker_attempt)).await?;
         }
         let socket = fs::symlink_metadata(&self.socket_path).await.context("Worker socket is unavailable")?;
         let journal = fs::symlink_metadata(&self.session_file).await.context("Worker journal is unavailable")?;
@@ -121,7 +119,7 @@ impl AttachPermit {
             && state["workerAttempt"].as_str() == Some(self.worker_attempt.as_str())
             && state["sessionId"].as_str() == Some(self.session_id.as_str())
             && state["sessionFile"].as_str().map(Path::new) == Some(self.session_file.as_path())
-            && self.checkout_pin.as_ref().is_none_or(|pin| pin.proof.matches(&state["workerCheckoutProof"]))
+            && self.checkout_pin.as_ref().is_none_or(|pin| pin.proof().matches(&state["workerCheckoutProof"]))
     }
 
     pub(crate) async fn connect(&self, policy: &Path, header: &[u8]) -> Result<Attached> {

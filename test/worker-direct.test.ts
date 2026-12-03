@@ -59,6 +59,8 @@ test("direct init enrolls checkouts privately, keeps its identity and never touc
     repos: [{ cwd: checkout, id: expect.stringMatching(/^[0-9a-f]{64}$/) }]
   });
   expect(await initDirectWorker(home, { executable: process.execPath, repositories: [checkout] })).toEqual(policy);
+  await expect(initDirectWorker(home, { executable: process.execPath, repositories: [checkout], pathPlacement: true }))
+    .rejects.toThrow("different policy");
   await expect(initDirectWorker(home, { executable: process.execPath, repositories: [checkout], capacity: 2 }))
     .rejects.toThrow("number of independent enrolled checkouts");
   const replacement = join(home, "replacement");
@@ -84,6 +86,17 @@ test("direct init refuses anything but the root of a checkout with a network ori
   await expect(initDirectWorker(home, { executable: process.execPath, repositories: [join(checkout, "..")] })).rejects.toThrow();
   git(checkout, "remote", "remove", "origin");
   await expect(initDirectWorker(home, { executable: process.execPath, repositories: [checkout] })).rejects.toThrow("network origin");
+  expect(lstatSync(join(home, ".omp-sa-worker"), { throwIfNoEntry: false })).toBeUndefined();
+});
+
+test("path-enabled workers with multiple slots cannot enroll nested exact checkouts", async () => {
+  const { home, checkout } = account();
+  const nested = join(checkout, "nested");
+  git(home, "clone", "--quiet", "--local", "--no-hardlinks", checkout, nested);
+  git(nested, "remote", "set-url", "origin", "https://example.invalid/team/nested.git");
+  await expect(initDirectWorker(home, {
+    executable: process.execPath, repositories: [checkout, nested], capacity: 2, pathPlacement: true,
+  })).rejects.toThrow("outside enrolled checkouts");
   expect(lstatSync(join(home, ".omp-sa-worker"), { throwIfNoEntry: false })).toBeUndefined();
 });
 
@@ -119,6 +132,8 @@ test("an ordinary SSH login serves the direct policy without a forced command, w
   });
   const head = await workerRepositoryHead(checkout);
   if (!head) throw new Error("Fixture checkout is not clean");
+  expect(serve(home, { op: "describe", workspace: { requested: checkout } }))
+    .toMatchObject({ ok: false, error: expect.stringContaining("did not authorize direct path placement") });
   const { root: _root, ...workspace } = head;
   expect(serve(home, { op: "describe", workspace })).toMatchObject({ ok: true, value: { transport: "direct" } });
   // The transport changes; the clean enrolled-revision rule does not.

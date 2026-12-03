@@ -1,10 +1,11 @@
 import { lstatSync, readlinkSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { Config } from "../config/config";
+import { validWorkerDirectory } from "./worker-destination";
 import { workerRepositoryHead, workerRepositoryLocation } from "./worker-repository";
 import { defaultCheckoutContains, listWorkers, matchWorkerDescription, verifyCurrentDefaultCheckout, workerPathSpelling } from "./worker-registration";
-import { workerDescribe, workerDescribeCurrent, type RemotePlacement, type WorkerLaneRef, type WorkerRegistration, type WorkerSelector,
-  type WorkerWorkspace } from "./worker-wire";
+import { workerDescribe, workerDescribeCurrent, workerDescribeDirectory, type RemotePlacement, type WorkerDirectory,
+  type WorkerLaneRef, type WorkerRegistration, type WorkerSelector, type WorkerWorkspace } from "./worker-wire";
 
 class WorkerPlacementError extends Error {}
 
@@ -126,19 +127,61 @@ async function verifiedCurrentPlacement(registration: WorkerRegistration, scope:
   throw new WorkerPlacementError("Could not verify the named worker's current checkout; no lane was placed");
 }
 
-async function workerAvailability(registration: WorkerRegistration, { repoId, revision, subdir, workerCheckout }: WorkerWorkspace) {
-  const saved = registration.description;
-  const approved = saved.repos.find(repo => repo.id === repoId);
-  if (!approved || workerCheckout && !approved.currentWorkspace) return null;
+function approvesDirectoryPlacement({ transport, description }: WorkerRegistration): boolean {
+  return transport === "direct" && description.transport === "direct" && description.pathPlacement === true;
+}
+
+async function verifiedDirectoryPlacement(registration: WorkerRegistration, requested: string): Promise<RemotePlacement> {
+  const { workerId, stateDir } = registration.description;
+  if (!approvesDirectoryPlacement(registration))
+    throw new WorkerPlacementError("The paired worker is not approved for ordinary SSH directory placement");
   try {
-    const live = await workerDescribe(registration, { repoId, revision, subdir, ...(workerCheckout && { workerCheckout }) });
-    const inventory = live.repos.filter(repo => repo.id === repoId);
-    const verified = workerCheckout ? matchWorkerDescription(saved, live)
-      : live.workerId === saved.workerId && live.platform === saved.platform && live.stateDir === saved.stateDir
-      && live.transport === saved.transport
-      && inventory.length === 1 && inventory[0]?.cwd === approved.cwd
-      && inventory[0].trustedCheckout === approved.trustedCheckout && inventory[0].currentWorkspace === approved.currentWorkspace;
-    if (!verified) return null;
+    const reply = await workerDescribeDirectory(registration, requested);
+    const { directory } = reply;
+    if (directory.requested === requested && directory.cwd.startsWith("/") && validWorkerDirectory(directory.cwd)
+      && matchWorkerDescription(registration.description, reply))
+      return { workerId, stateDir, directory };
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    throw new WorkerPlacementError("Could not verify the named worker's directory; no lane was placed", { cause: error });
+  }
+  throw new WorkerPlacementError("Could not verify the named worker's directory; no lane was placed");
+}
+
+function sameDirectory(left: WorkerDirectory, right: WorkerDirectory): boolean {
+  return left.requested === right.requested && left.cwd === right.cwd && left.identity === right.identity;
+}
+
+function sameWorkspace(left: WorkerWorkspace, right: WorkerWorkspace): boolean {
+  if ("directory" in left) return "directory" in right && sameDirectory(left.directory, right.directory);
+  return !("directory" in right) && left.repoId === right.repoId && left.revision === right.revision
+    && left.subdir === right.subdir && left.workerCheckout === right.workerCheckout;
+}
+
+async function workerAvailability(registration: WorkerRegistration, workspace: WorkerWorkspace) {
+  const saved = registration.description;
+  try {
+    let live;
+    if ("directory" in workspace) {
+      if (!approvesDirectoryPlacement(registration)) return null;
+      const { directory } = workspace;
+      const reply = await workerDescribe(registration, { directory });
+      if (!sameDirectory(directory, reply.directory) || !matchWorkerDescription(saved, reply)) return null;
+      live = reply;
+    } else {
+      const { repoId, revision, subdir, workerCheckout } = workspace;
+      const approved = saved.repos.find(repo => repo.id === repoId);
+      if (!approved || workerCheckout && !approved.currentWorkspace) return null;
+      const reply = await workerDescribe(registration, { repoId, revision, subdir, ...(workerCheckout && { workerCheckout }) });
+      const inventory = reply.repos.filter(repo => repo.id === repoId);
+      const verified = workerCheckout ? matchWorkerDescription(saved, reply)
+        : reply.workerId === saved.workerId && reply.platform === saved.platform && reply.stateDir === saved.stateDir
+        && reply.transport === saved.transport
+        && inventory.length === 1 && inventory[0]?.cwd === approved.cwd
+        && inventory[0].trustedCheckout === approved.trustedCheckout && inventory[0].currentWorkspace === approved.currentWorkspace;
+      if (!verified) return null;
+      live = reply;
+    }
     const occupancy = live.occupancy && new Map(live.occupancy.map(ref => [ref.laneId, ref]));
     return { free: Math.max(0, Math.min(saved.capacity, live.capacity) - live.active), checkoutBusy: live.checkoutBusy === true,
       occupancy: occupancy?.size === live.active && live.occupancy?.length === live.active ? occupancy : undefined };
@@ -148,7 +191,7 @@ async function workerAvailability(registration: WorkerRegistration, { repoId, re
   }
 }
 
-/** Observe only the enrolled worker; do not open or retarget an unavailable checkout. */
+/** Observe only the enrolled worker; do not open or retarget an unavailable workspace. */
 export async function workerPlacementReady(registration: WorkerRegistration, workspace: WorkerWorkspace): Promise<boolean> {
   const available = await workerAvailability(registration, workspace);
   return available !== null && !available.checkoutBusy && available.free > 0;
@@ -160,13 +203,16 @@ export async function selectWorkerPlacement(
   admission?: { queued(): readonly WorkerAssignment[]; reserve(assignment: WorkerAssignment): void },
 ): Promise<RemotePlacement | null> {
   if (placement?.target === "local") {
-    if (placement.platform !== undefined || placement.worker !== undefined || placement.currentWorkspace) {
-      throw new WorkerPlacementError("Local placement cannot specify a remote worker, worker platform, or current worker checkout");
+    if (placement.platform !== undefined || placement.worker !== undefined || placement.currentWorkspace || placement.workerDirectory !== undefined) {
+      throw new WorkerPlacementError("Local placement cannot specify a remote worker, worker platform, current worker checkout, or worker directory");
     }
     return null;
   }
   const current = placement?.currentWorkspace;
+  const directory = placement?.workerDirectory;
   if (current && !placement?.worker) throw new WorkerPlacementError("Worker-current placement requires one exact paired worker ID");
+  if (directory !== undefined && (!placement?.worker || current || !validWorkerDirectory(directory)))
+    throw new WorkerPlacementError("Worker-path placement requires one exact paired worker ID and a valid worker directory, not a Git workspace");
   const required = placement?.target === "remote" || placement?.platform !== undefined || placement?.worker !== undefined;
   const registered = listWorkers(config.stateDir).filter(({ description, defaultRepository }) =>
     (required || defaultRepository !== undefined) && (placement?.worker === undefined || description.workerId === placement.worker)
@@ -175,6 +221,13 @@ export async function selectWorkerPlacement(
   if (!first) {
     if (!required) return null;
     throw new WorkerPlacementError("No paired worker matches the requested worker or platform");
+  }
+  if (directory !== undefined) {
+    const selected = await verifiedDirectoryPlacement(first, directory);
+    // Capacity may free later. The directory proof, not the free-slot count,
+    // freezes this explicit assignment to one worker and physical workspace.
+    admission?.reserve(selected);
+    return selected;
   }
   if (current) {
     const { repoId, subdir } = current;
@@ -229,12 +282,12 @@ export async function selectWorkerPlacement(
   }
   const ranked = observed.map(({ worker, available }) => {
     const pending = waiting.get(worker.description.workerId) ?? [];
-    const checkoutRank = pending.some(assignment => assignment.repoId === workspace.repoId) || available?.checkoutBusy ? 2 : available ? 0 : 1;
+    const checkoutRank = pending.some(assignment => "repoId" in assignment && assignment.repoId === workspace.repoId)
+      || available?.checkoutBusy ? 2 : available ? 0 : 1;
     const queued = pending.filter(assignment => {
       const counted = assignment.laneId === undefined || assignment.stateDir !== worker.description.stateDir
         ? undefined : available?.occupancy?.get(assignment.laneId);
-      return !counted || counted.generation !== assignment.generation || counted.repoId !== assignment.repoId
-        || counted.revision !== assignment.revision || counted.subdir !== assignment.subdir || counted.workerCheckout !== assignment.workerCheckout;
+      return !counted || counted.generation !== assignment.generation || !sameWorkspace(counted, assignment);
     }).length;
     return { worker, checkoutRank, queued, free: available?.free ?? 0 };
   }).sort((left, right) => {

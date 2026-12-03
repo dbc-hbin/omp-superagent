@@ -1,13 +1,15 @@
 import { Database } from "bun:sqlite";
 import { closeSync, constants, fstatSync, lstatSync, openSync } from "node:fs";
 import { join } from "node:path";
-import { Type, type Static } from "@sinclair/typebox/type";
+import { Type, type Static, type TProperties } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { workerOwnerWasNotSpawned } from "../omp/host";
-import { releaseCheckout } from "./worker-checkout";
+import { releaseCheckout, workerCheckoutIdentity, workerDirectoryIdentity } from "./worker-checkout";
 import { workerMemoryBinding, type WorkerMemoryBinding } from "./worker-memory-storage";
+import { workerPathsOverlap } from "./worker-mount-boundary";
 import { WorkerRefusal } from "./worker-request";
-import { workerCheckoutSchema, type WorkerLaneRef, type WorkerPolicy } from "./worker-wire";
+import { workerCheckoutSchema, workerDirectorySchema, workerWorkspace, type WorkerDirectoryWorkspace,
+  type WorkerGitWorkspace, type WorkerLaneRef, type WorkerPolicy } from "./worker-wire";
 
 export const workerPid = Type.Integer({ minimum: 1, maximum: 0x7fffffff });
 const sessionId = Type.String({ minLength: 1, maxLength: 512 });
@@ -41,12 +43,7 @@ export type WorkerJournalDirectory = Readonly<Static<typeof journalDirectory>>;
 const receiptFields = {
   laneId: Type.String(),
   generation: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
-  repoId: Type.String(),
-  revision: Type.String(),
-  subdir: Type.String(),
-  workerCheckout: Type.Optional(workerCheckoutSchema),
   repoRoot: Type.String(),
-  gitDir: Type.String(),
   launchDigest: Type.String({ pattern: "^[0-9a-f]{64}$" }),
   attempt: Type.String({ pattern: "^[0-9a-f-]{36}$" }),
   launcherPid: workerPid,
@@ -56,23 +53,80 @@ const receiptFields = {
   memory: Type.Optional(workerMemoryBinding),
   privateMemoryPrepared: Type.Optional(Type.Literal(true)),
 };
-const receipt = Type.Union([
-  Type.Object({ ...receiptFields, phase: Type.Literal("reserved") }),
-  Type.Object({ ...receiptFields, phase: Type.Literal("launching") }),
-  Type.Object({ ...receiptFields, phase: Type.Literal("live"), identity }),
-  Type.Object({ ...receiptFields, phase: Type.Literal("released"), exitVerified: Type.Optional(Type.Literal(true)) }),
-  Type.Object({ ...receiptFields, phase: Type.Literal("checkout-released") }),
-]);
+function receiptVariants<Workspace extends TProperties>(workspace: Workspace) {
+  const fields = { ...receiptFields, ...workspace };
+  const strict = { additionalProperties: false };
+  return Type.Union([
+    Type.Object({ ...fields, phase: Type.Literal("reserved") }, strict),
+    Type.Object({ ...fields, phase: Type.Literal("launching") }, strict),
+    Type.Object({ ...fields, phase: Type.Literal("live"), identity }, strict),
+    Type.Object({ ...fields, phase: Type.Literal("released"), exitVerified: Type.Optional(Type.Literal(true)) }, strict),
+    Type.Object({ ...fields, phase: Type.Literal("checkout-released") }, strict),
+  ]);
+}
+
+const gitReceipt = receiptVariants({
+  repoId: Type.String(), revision: Type.String(), subdir: Type.String(),
+  workerCheckout: Type.Optional(workerCheckoutSchema), gitDir: Type.String(),
+});
+const gitMetadata = Type.Object({ path: workerDirectorySchema.properties.cwd, identity: workerDirectorySchema.properties.identity },
+  { additionalProperties: false });
+const directoryReceipt = receiptVariants({
+  directory: workerDirectorySchema, gitDir: Type.Optional(Type.String()), gitMetadata: Type.Optional(gitMetadata),
+});
+const receipt = Type.Union([gitReceipt, directoryReceipt]);
 export type WorkerReceipt = Readonly<Static<typeof receipt>>;
 export type WorkerIdentity = Readonly<Static<typeof identity>>;
 type ReservedReceipt = Extract<WorkerReceipt, { phase: "reserved" }>;
+type ReservationBinding = {
+  readonly repoRoot: string;
+  readonly gitDir?: string;
+  readonly launchDigest: string;
+  readonly checkoutIdentity?: string;
+  readonly memory?: WorkerMemoryBinding;
+};
+type DirectoryReservationBinding = ReservationBinding & { readonly gitMetadata?: Static<typeof gitMetadata> };
+type WorkspaceLease = Pick<ReservationBinding, "repoRoot" | "gitDir" | "checkoutIdentity">
+  & (WorkerDirectoryWorkspace | Pick<WorkerGitWorkspace, "repoId">);
 type Retirement = { readonly sessionId: string; readonly clean: boolean; readonly cleanup: () => void }
   | { readonly journalHeld: true; readonly cleanup: () => void }
   | { readonly unspawnedError: unknown };
-type WorkerSeal = Pick<WorkerLaneRef, "generation" | "repoId" | "revision" | "subdir"> & {
+type WorkerSeal = Readonly<Pick<WorkerGitWorkspace, "repoId" | "revision" | "subdir">> & {
+  readonly generation: number;
   readonly repoRoot: string; readonly workerCheckout: string | null;
 };
 const occupied = "phase NOT IN ('released', 'checkout-released')";
+
+function sealBinding(ref: WorkerLaneRef, repoRoot: string): Omit<WorkerSeal, "generation"> {
+  // Preserve the old Git columns. An empty Git tuple marks a directory binding.
+  if ("directory" in ref) {
+    const { requested, cwd, identity } = ref.directory;
+    // An absent generation has no metadata lease; pin the selected directory.
+    return { repoRoot: cwd, repoId: "", revision: "", subdir: "", workerCheckout: JSON.stringify([requested, cwd, identity]) };
+  }
+  const { repoId, revision, subdir, workerCheckout } = ref;
+  return { repoRoot, repoId, revision, subdir, workerCheckout: workerCheckout ?? null };
+}
+
+function workspacesOverlap(workspace: WorkspaceLease, active: WorkerReceipt, overlaps: ReturnType<typeof workerPathsOverlap>): boolean {
+  // Exact Git placement keeps its registered repository and checkout lease semantics.
+  if ("repoId" in workspace && "repoId" in active) return workspace.repoId === active.repoId;
+
+  const [checkoutRoot, checkoutGit, checkoutCwd] = active.checkoutIdentity?.split("/") ?? [];
+  const activeRoot = "directory" in active && !active.gitDir ? active.directory.identity : checkoutRoot;
+  const candidates = workspace.gitDir ? [workspace.repoRoot, workspace.gitDir] : [workspace.repoRoot];
+  if (!activeRoot || active.gitDir && !checkoutGit) return true;
+  for (const path of candidates) {
+    const identity = workerDirectoryIdentity(path);
+    if (!identity || overlaps({ path: active.repoRoot, identity: activeRoot }, { path, identity })
+      || active.gitDir && checkoutGit && overlaps({ path: active.gitDir, identity: checkoutGit }, { path, identity })) return true;
+  }
+  if (!active.gitDir) return false;
+  const cwd = "directory" in active ? active.directory.cwd : join(active.repoRoot, active.subdir);
+  return workerDirectoryIdentity(cwd) !== checkoutCwd
+    || ("directory" in active && active.gitMetadata !== undefined
+      && workerDirectoryIdentity(active.gitMetadata.path) !== active.gitMetadata.identity);
+}
 
 function decode(row: { readonly data: string } | null): WorkerReceipt | null {
   if (!row) return null;
@@ -84,18 +138,28 @@ function decode(row: { readonly data: string } | null): WorkerReceipt | null {
 export class WorkerLedger {
   readonly #db: Database;
   readonly #capacity: number;
+  readonly #pathPlacement: boolean;
 
   static count(policy: WorkerPolicy): number {
     return WorkerLedger.occupancy(policy).length;
   }
 
   static occupancy(policy: WorkerPolicy): readonly WorkerLaneRef[] {
+    return WorkerLedger.#readActive(policy).map(value => ({
+      laneId: value.laneId, generation: value.generation, ...workerWorkspace(value),
+    }));
+  }
+
+  static workspaceBusy(policy: WorkerPolicy, workspace: WorkspaceLease): boolean {
+    const overlaps = workerPathsOverlap();
+    return WorkerLedger.#readActive(policy).some(active => workspacesOverlap(workspace, active, overlaps));
+  }
+
+  static #readActive(policy: WorkerPolicy): readonly WorkerReceipt[] {
     if (!lstatSync(join(policy.stateDir, "worker.sqlite"), { throwIfNoEntry: false })) return [];
     const ledger = new WorkerLedger(policy, "read");
-    try {
-      return ledger.active().map(({ laneId, generation, repoId, revision, subdir, workerCheckout }) =>
-        ({ laneId, generation, repoId, revision, subdir, ...(workerCheckout && { workerCheckout }) }));
-    } finally { ledger.close(); }
+    try { return ledger.active(); }
+    finally { ledger.close(); }
   }
 
   constructor(policy: WorkerPolicy, mode: "read" | "write" = "write") {
@@ -108,6 +172,7 @@ export class WorkerLedger {
         throw new WorkerRefusal("Worker ledger must be a private regular file (0600)");
     } finally { closeSync(fd); }
     this.#capacity = policy.capacity;
+    this.#pathPlacement = policy.pathPlacement === true;
     this.#db = new Database(path, { strict: true, readonly: mode === "read" });
     try {
       this.#db.exec("PRAGMA busy_timeout = 5000;");
@@ -149,11 +214,11 @@ export class WorkerLedger {
       .run(value.laneId, value.phase, JSON.stringify(value));
   }
 
-  #sealedGeneration(ref: WorkerLaneRef, repoRoot: string): number | undefined {
+  #sealedGeneration(laneId: string, binding: Omit<WorkerSeal, "generation">): number | undefined {
     const seal = this.#db.query<WorkerSeal, [string]>(
-      "SELECT generation, repoId, revision, subdir, repoRoot, workerCheckout FROM worker_seals WHERE id = ?").get(ref.laneId);
-    if (seal && (seal.repoId !== ref.repoId || seal.revision !== ref.revision || seal.subdir !== ref.subdir
-      || seal.repoRoot !== repoRoot || seal.workerCheckout !== (ref.workerCheckout ?? null)))
+      "SELECT generation, repoId, revision, subdir, repoRoot, workerCheckout FROM worker_seals WHERE id = ?").get(laneId);
+    if (seal && (seal.repoId !== binding.repoId || seal.revision !== binding.revision || seal.subdir !== binding.subdir
+      || seal.repoRoot !== binding.repoRoot || seal.workerCheckout !== binding.workerCheckout))
       throw new WorkerRefusal("Worker lane has a different durable checkout binding");
     return seal?.generation;
   }
@@ -164,7 +229,8 @@ export class WorkerLedger {
     const confirm = this.#db.transaction(() => {
       const current = this.get(ref.laneId);
       if (current?.attempt !== options.observed?.attempt || current && current.phase !== "released") return false;
-      const sealed = this.#sealedGeneration(ref, repoRoot);
+      const binding = sealBinding(ref, repoRoot);
+      const sealed = this.#sealedGeneration(ref.laneId, binding);
       if (ref.generation < (sealed ?? 0) || ref.generation < (current?.generation ?? 0))
         throw new WorkerRefusal("Worker lane generation is stale");
       if (sealed === ref.generation || current?.generation === ref.generation) return true;
@@ -173,28 +239,42 @@ export class WorkerLedger {
       // same immediate transaction: either a launch is already admitted, or
       // even an open request that arrives after this reply must refuse.
       this.#db.query("INSERT OR REPLACE INTO worker_seals (id, generation, repoId, revision, subdir, repoRoot, workerCheckout) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        .run(ref.laneId, ref.generation, ref.repoId, ref.revision, ref.subdir, repoRoot, ref.workerCheckout ?? null);
+        .run(ref.laneId, ref.generation, binding.repoId, binding.revision, binding.subdir, binding.repoRoot, binding.workerCheckout);
       return true;
     });
     return options.reconcile ? confirm.immediate() : confirm();
   }
 
-  reserve(ref: WorkerLaneRef, binding: {
-    readonly repoRoot: string; readonly gitDir: string; readonly launchDigest: string; readonly memory?: WorkerMemoryBinding;
-  }, previous: WorkerReceipt | null): ReservedReceipt {
+  reserve(ref: WorkerLaneRef & WorkerGitWorkspace, binding: ReservationBinding & { readonly gitDir: string },
+    previous: WorkerReceipt | null): Extract<ReservedReceipt, WorkerGitWorkspace>;
+  reserve(ref: WorkerLaneRef & WorkerDirectoryWorkspace, binding: DirectoryReservationBinding,
+    previous: WorkerReceipt | null): Extract<ReservedReceipt, WorkerDirectoryWorkspace>;
+  reserve(ref: WorkerLaneRef, binding: DirectoryReservationBinding, previous: WorkerReceipt | null): ReservedReceipt {
+    const { repoRoot, gitDir, gitMetadata, checkoutIdentity, launchDigest, memory } = binding;
+    const lane = "directory" in ref ? { ...ref, ...(gitDir !== undefined && { gitDir }), ...(gitMetadata && { gitMetadata }) }
+      : gitDir !== undefined ? { ...ref, gitDir } : null;
+    if (!lane) throw new WorkerRefusal("Worker Git reservation has no metadata directory");
     return this.#db.transaction(() => {
-      if ((this.#sealedGeneration(ref, binding.repoRoot) ?? 0) >= ref.generation)
+      if ((this.#sealedGeneration(ref.laneId, sealBinding(ref, repoRoot)) ?? 0) >= ref.generation)
         throw new WorkerRefusal("Worker lane generation was sealed and cannot open");
       const current = this.get(ref.laneId);
       if (current && (current.phase !== "released" || current.generation >= ref.generation)
         || current?.attempt !== previous?.attempt || current?.phase !== previous?.phase)
         throw new WorkerRefusal("Worker lane generation is already reserved or no longer current");
-      const active = this.#db.query<{ count: number }, []>(`SELECT count(*) AS count FROM worker_lanes WHERE ${occupied}`).get();
-      if (!active || active.count >= this.#capacity) throw new WorkerRefusal("Worker Host capacity is occupied");
-      const value: ReservedReceipt = { ...ref, ...binding, attempt: crypto.randomUUID(), launcherPid: process.pid,
+      const active = this.active();
+      if (active.length >= this.#capacity) throw new WorkerRefusal("Worker Host capacity is occupied");
+      const workspace = { ...lane, repoRoot };
+      const overlaps = workerPathsOverlap();
+      if (active.some(other => workspacesOverlap(workspace, other, overlaps)))
+        throw new WorkerRefusal("An independent worker lane already reserves an overlapping workspace");
+      // A direct path can compete with exact Git before the external claim exists.
+      const pinnedCheckout = current?.checkoutIdentity ?? checkoutIdentity
+        ?? (this.#pathPlacement && "repoId" in lane ? workerCheckoutIdentity(repoRoot, lane.gitDir, join(repoRoot, lane.subdir)) : null);
+      const value: ReservedReceipt = { ...workspace, launchDigest, ...(memory && { memory }),
+        attempt: crypto.randomUUID(), launcherPid: process.pid,
         phase: "reserved", sessionId: current?.sessionId ?? null,
         ...(current?.journalDirectory && { journalDirectory: current.journalDirectory }),
-        ...(current?.checkoutIdentity && { checkoutIdentity: current.checkoutIdentity }) };
+        ...(pinnedCheckout && { checkoutIdentity: pinnedCheckout }) };
       this.#write(value);
       return value;
     }).immediate();
@@ -220,17 +300,20 @@ export class WorkerLedger {
       // No-owner proof is valid only in the live producer of this exact
       // launch. It says nothing about the journal the SDK was allowed to prepare.
       if (retirement && "unspawnedError" in retirement && (current.phase !== "launching"
-        || current.launcherPid !== process.pid || !current.checkoutIdentity
+        || current.launcherPid !== process.pid || !("directory" in current || current.checkoutIdentity)
         || !workerOwnerWasNotSpawned(retirement.unspawnedError, current.attempt)))
         return null;
       if (retirement && "cleanup" in retirement) retirement.cleanup();
-      releaseCheckout(current);
-      const { laneId, generation, repoId, revision, subdir, workerCheckout, repoRoot, gitDir, attempt, launcherPid, launchDigest,
-        journalDirectory, checkoutIdentity, memory } = current;
+      const { gitDir, attempt, checkoutIdentity } = current;
+      if (gitDir !== undefined) releaseCheckout({ gitDir, attempt, ...(checkoutIdentity && { checkoutIdentity }) });
+      const { laneId, generation, repoRoot, launcherPid, launchDigest, journalDirectory, memory } = current;
+      const workspace = "directory" in current ? { directory: current.directory, ...(gitDir !== undefined && { gitDir }),
+        ...(current.gitMetadata && { gitMetadata: current.gitMetadata }) }
+        : { repoId: current.repoId, revision: current.revision, subdir: current.subdir, gitDir: current.gitDir,
+          ...(current.workerCheckout && { workerCheckout: current.workerCheckout }) };
       const verified = retirement && "sessionId" in retirement ? retirement : undefined;
       const sessionId = verified?.sessionId ?? current.sessionId;
-      const binding = { laneId, generation, repoId, revision, subdir, repoRoot, gitDir, attempt, launcherPid, launchDigest,
-        ...(workerCheckout && { workerCheckout }),
+      const binding = { laneId, generation, ...workspace, repoRoot, attempt, launcherPid, launchDigest,
         sessionId, ...(journalDirectory && { journalDirectory }), ...(checkoutIdentity && { checkoutIdentity }),
         ...(sessionId !== null && memory ? { memory } : {}) };
       if (retirement && !verified) return { ...binding, phase: "checkout-released" };

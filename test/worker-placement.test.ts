@@ -13,6 +13,7 @@ import { Store } from "../src/storage/store";
 import type { WorkerDescription, WorkerLaneRef, WorkerSelector } from "../src/worker/worker-wire";
 
 const placementModule = fileURLToPath(new URL("../src/worker/worker-placement.ts", import.meta.url));
+const registrationModule = fileURLToPath(new URL("../src/worker/worker-registration.ts", import.meta.url));
 const origin = "https://github.com/example/project.git";
 const roots: string[] = [];
 afterEach(async () => {
@@ -300,11 +301,10 @@ async function pair(f: Fixture, worker: {
 
 async function place(f: Fixture, cwd: string, selector?: WorkerSelector, options: {
   readonly count?: number;
-  readonly queued?: readonly (Partial<WorkerLaneRef> & { workerId: string; repoId: string; stateDir?: string })[];
+  readonly queued?: readonly (Partial<WorkerLaneRef> & { workerId: string; stateDir?: string })[];
 } = {},
 ): Promise<unknown> {
-  // Isolate PATH in a child instead of modifying the test runner's environment.
-  const child = Bun.spawn([process.execPath, "--no-env-file", "-e", `
+  return runPlacement(f, `
     import { selectWorkerPlacement } from ${JSON.stringify(placementModule)};
     const { stateDir, cwd, selector, count = 1, queued = [] } = JSON.parse(process.env.PLACEMENT_ARGS);
     const admission = { queued: () => queued, reserve: assignment => queued.push(assignment) };
@@ -315,11 +315,16 @@ async function place(f: Fixture, cwd: string, selector?: WorkerSelector, options
       if (!(error instanceof Error)) throw error;
       console.log(JSON.stringify({ error: error.message }));
     }
-  `], {
+  `, { cwd, selector, ...options });
+}
+
+async function runPlacement(f: Fixture, program: string, args: object): Promise<unknown> {
+  // Isolate PATH in a child instead of modifying the test runner's environment.
+  const child = Bun.spawn([process.execPath, "--no-env-file", "-e", program], {
     cwd: f.root,
     env: {
       PATH: f.bin, HOME: f.root, DESCRIBE_CALLS: f.calls, DESCRIBE_REPLIES: f.replies,
-      PLACEMENT_ARGS: JSON.stringify({ stateDir: f.stateDir, cwd, selector, ...options }),
+      PLACEMENT_ARGS: JSON.stringify({ stateDir: f.stateDir, ...args }),
     },
     stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 10_000, killSignal: "SIGKILL",
   });
@@ -580,6 +585,8 @@ test("a direct worker reached by an ssh alias is placed like an enrolled one, on
   await writeFile(join(f.replies, "omarchy.json"), `${JSON.stringify({ ok: true, value: description })}\n`);
 
   expect(await place(f, f.cwd)).toEqual({ value: null });
+  expect(await place(f, f.root, { worker: description.workerId, workerDirectory: "~/notes" }))
+    .toEqual({ error: expect.stringContaining("not approved for ordinary SSH directory placement") });
   expect(existsSync(f.calls)).toBe(false);
   const revision = git(f.cwd, "rev-parse", "HEAD");
   expect(await place(f, join(f.cwd, "docs"), { worker: "worker-direct" })).toEqual({ value: {
@@ -594,6 +601,71 @@ test("a direct worker reached by an ssh alias is placed like an enrolled one, on
   await expect(addDirectWorker({ stateDir: f.stateDir, destination: "-oProxyCommand=x" }, async () => description)).rejects.toThrow("destination");
   await expect(addDirectWorker({ stateDir: f.stateDir, destination: "omarchy", remoteCommand: "omp-sa\nrm" }, async () => description))
     .rejects.toThrow("remote omp-sa command");
+});
+
+test("worker-path admission pins only the named verified worker's scoped directory even when full", async () => {
+  const f = await setup();
+  const description = { workerId: "worker-direct", platform: "linux" as const, stateDir: "/worker/state",
+    capacity: 1, active: 0, transport: "direct" as const, pathPlacement: true as const, repos: [] };
+  const directory = { requested: "~/work notes", cwd: "/home/dev/work notes", identity: "4:62" };
+  await addDirectWorker({ stateDir: f.stateDir, destination: "omarchy" }, async () => description);
+  await pair(f, { id: "worker-other", preferred: true });
+  const reply = async (proof: object) => writeFile(join(f.replies, "omarchy.json"),
+    `${JSON.stringify({ ok: true, value: { ...description, active: 1, ...proof } })}\n`);
+  const placeDirectory = (selector: WorkerSelector = {}) => place(f, f.root, { workerDirectory: directory.requested, ...selector });
+
+  expect(await placeDirectory()).toEqual({ error: expect.stringContaining("exact paired worker ID") });
+  expect(existsSync(f.calls)).toBe(false);
+  for (const proof of [{}, { directory: { ...directory, requested: directory.cwd } },
+    { directory: { ...directory, cwd: "/home/dev/../work notes" } }, { directory, stateDir: "/other/state" }]) {
+    await reply(proof);
+    expect(await placeDirectory({ worker: description.workerId })).toEqual({ error: expect.stringContaining("no lane was placed") });
+  }
+  await reply({ directory });
+  expect(await placeDirectory({ worker: description.workerId })).toEqual({
+    value: { workerId: description.workerId, stateDir: description.stateDir, directory },
+  });
+  expect(new Set((await readFile(f.calls, "utf8")).trimEnd().split("\n"))).toEqual(new Set(["omarchy"]));
+});
+
+test("a directory lane waits unless the scoped describe proves the durable spelling, path and identity", async () => {
+  const f = await setup();
+  const description = { workerId: "worker-direct", platform: "linux" as const, stateDir: "/worker/state",
+    capacity: 1, active: 0, transport: "direct" as const, pathPlacement: true as const, repos: [] };
+  const directory = { requested: "~/notes", cwd: "/home/dev/notes", identity: "4:62" };
+  await addDirectWorker({ stateDir: f.stateDir, destination: "omarchy" }, async () => description);
+  for (const [proof, expected] of [
+    [{ directory }, true],
+    [{ directory, active: 1 }, false],
+    [{ directory: { ...directory, identity: "4:63" } }, false],
+    [{ directory: { ...directory, cwd: "/home/dev/moved" } }, false],
+    [{ directory: { ...directory, requested: directory.cwd } }, false],
+    [{}, false],
+  ] as const) {
+    await writeFile(join(f.replies, "omarchy.json"), `${JSON.stringify({ ok: true, value: { ...description, ...proof } })}\n`);
+    expect(await runPlacement(f, `
+      import { workerPlacementReady } from ${JSON.stringify(placementModule)};
+      import { listWorkers } from ${JSON.stringify(registrationModule)};
+      const { stateDir, directory } = JSON.parse(process.env.PLACEMENT_ARGS);
+      const [registration] = listWorkers(stateDir);
+      console.log(JSON.stringify(await workerPlacementReady(registration, { directory })));
+    `, { directory })).toBe(expected);
+  }
+});
+
+test.each([true, false])("Git placement accounts for directory opens when the worker can only report a count (pending: %s)", async pending => {
+  const f = await setup();
+  const description = { workerId: "worker-a", platform: "linux" as const, stateDir: "/worker/state",
+    capacity: 2, active: 0, transport: "direct" as const, pathPlacement: true as const,
+    repos: [{ id: f.repoId, cwd: f.workerRepo }] };
+  const directory = { requested: "~/notes", cwd: "/home/dev/notes", identity: "4:62" };
+  const ref = { laneId: "lane-directory", generation: 2, directory };
+  await addDirectWorker({ stateDir: f.stateDir, destination: "omarchy" }, async () => description);
+  await pair(f, { id: "worker-z" });
+  await writeFile(join(f.replies, "omarchy.json"), `${JSON.stringify({ ok: true, value: { ...description, active: 1 } })}\n`);
+  expect(await place(f, f.cwd, { target: "remote" }, {
+    queued: pending ? [{ workerId: description.workerId, stateDir: description.stateDir, ...ref }] : [],
+  })).toMatchObject({ value: { workerId: pending ? "worker-z" : "worker-a" } });
 });
 
 test("platform selection deterministically skips stale, full, and changed worker inventory", async () => {

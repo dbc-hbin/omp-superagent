@@ -378,6 +378,19 @@ fn inbound_requires_exact_owner_identity() -> Result<()> {
     assert!(policy.inbound(&item("777", "42", "05", "hi")).is_none());
     assert!(policy.inbound(&item("777", "42", "5", "   ")).is_none());
     assert!(Policy::new("42", "42", "777").is_err());
+    let directive = "/head worker-path: lab ~/😀\nRead the notes.";
+    let written = policy.inbound(&item("777", "42", "5", &format!(" \t{directive} "))).unwrap();
+    assert_eq!(written["input"]["text"], directive);
+    assert_eq!(written["input"]["ownerWrittenPrefix"], directive.encode_utf16().count());
+    let promoted = policy.inbound(&item("777", "42", "5", &format!("\n{directive}"))).unwrap();
+    assert_eq!(promoted["input"]["text"], directive);
+    assert_eq!(promoted["input"]["ownerWrittenPrefix"], 0);
+    let path_only = "/head worker-path: lab ~/notes";
+    let changed_path = policy.inbound(&item("777", "42", "5", &format!("{path_only} "))).unwrap();
+    assert_eq!(changed_path["input"]["text"], path_only);
+    assert_eq!(changed_path["input"]["ownerWrittenPrefix"], 0);
+    let unchanged_path = policy.inbound(&item("777", "42", "5", &format!("{path_only}\r\n"))).unwrap();
+    assert_eq!(unchanged_path["input"]["ownerWrittenPrefix"], path_only.encode_utf16().count());
     Ok(())
 }
 

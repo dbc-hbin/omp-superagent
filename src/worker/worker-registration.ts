@@ -13,7 +13,7 @@ import { parseDirectWorkerDestination, parseWorkerDestination, validRemoteComman
 import { workerRepositoryHead, workerRepositoryLocation } from "./worker-repository";
 import { trustedWorkerPath } from "./worker-trust";
 import { WorkerDescriptionSchema, workerDescribeCurrent, type WorkerDefaultRepository, type WorkerDescription,
-  type WorkerLaneRef, type WorkerRegistration } from "./worker-wire";
+  type WorkerGitWorkspace, type WorkerRegistration } from "./worker-wire";
 
 export class WorkerRegistrationError extends Error {
   override readonly name = "WorkerRegistrationError";
@@ -131,6 +131,7 @@ function endpointFor(stateDir: string, destination: string) {
 function validateDescription(value: unknown): WorkerDescription {
   if (!Value.Check(WorkerDescriptionSchema, value) || !/^[A-Za-z0-9_-]{1,128}$/.test(value.workerId) ||
     controls.test(value.workerId) || !canonicalPath(value.stateDir) || value.active > value.capacity ||
+    (value.pathPlacement ? value.transport !== "direct" : !value.repos.length) ||
     value.repos.some(repo => !/^[0-9a-f]{64}$/.test(repo.id) || controls.test(repo.id) || !canonicalPath(repo.cwd)) ||
     (value.transport === "direct" && value.repos.some(repo => repo.currentWorkspace || repo.trustedCheckout)) ||
     new Set(value.repos.map(repo => repo.id)).size !== value.repos.length)
@@ -141,6 +142,7 @@ function validateDescription(value: unknown): WorkerDescription {
       id, cwd, ...(currentWorkspace && { currentWorkspace }), ...(trustedCheckout && { trustedCheckout }),
     })).sort((left, right) => left.id.localeCompare(right.id)),
     capacity: value.capacity, active: value.active, ...(value.transport && { transport: value.transport }),
+    ...(value.pathPlacement && { pathPlacement: value.pathPlacement }),
   };
 }
 
@@ -212,7 +214,7 @@ export function listWorkers(stateDir: string): WorkerRegistration[] {
 
 type VerifyWorker = (
   endpoint: Pick<WorkerRegistration, "destination" | "identityFile" | "transport" | "remoteCommand">,
-  workspace?: Pick<WorkerLaneRef, "repoId" | "revision" | "subdir">,
+  workspace?: Pick<WorkerGitWorkspace, "repoId" | "revision" | "subdir">,
 ) => Promise<WorkerDescription>;
 type EnrollmentResult =
   | { readonly status: "pending"; readonly destination: string; readonly publicKey: string; readonly initCommand: string;

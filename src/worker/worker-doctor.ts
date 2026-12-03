@@ -1,8 +1,8 @@
 import { listWorkers, matchWorkerDescription, verifyCurrentDefaultCheckout, WorkerRegistrationError } from "./worker-registration";
 import { workerRepositoryHead } from "./worker-repository";
-import { workerDescribe, workerDescribeCurrent, type WorkerRegistration, type WorkerWorkspace } from "./worker-wire";
+import { workerDescribe, workerDescribeCurrent, type WorkerGitWorkspace, type WorkerRegistration } from "./worker-wire";
 
-type Workspace = WorkerWorkspace | Pick<WorkerWorkspace, "repoId" | "subdir">;
+type Workspace = WorkerGitWorkspace | Pick<WorkerGitWorkspace, "repoId" | "subdir">;
 
 function verifiedWorker({ destination, description, defaultRepository }: WorkerRegistration) {
   const { active: _enrollmentSnapshot, ...verified } = description;

@@ -55,7 +55,7 @@ export function workerMemoryStatus(store: StorePort, laneId: string) {
 /** Use the same checkout proof before redirecting a fresh worker bank and before importing it. */
 export async function verifyMemoryCheckout(lane: Pick<Lane, "cwd" | "repoRoot" | "remote">) {
   try {
-    if (!lane.remote || !lane.repoRoot) return;
+    if (!lane.remote || "directory" in lane.remote || !lane.repoRoot) return;
     const checkout = { ...lane.remote, repoRoot: lane.repoRoot, gitDir: join(lane.repoRoot, ".git") };
     const stamp = workerMemoryCheckoutStamp(lane.cwd, checkout);
     if (!stamp || !await workerMemoryRepositoryMatches(lane.cwd, checkout)) return;
@@ -81,7 +81,7 @@ export async function pullWorkerMemory(store: StorePort, lane: Pick<Lane,
   canIndex(): boolean;
 }) {
   const remote = lane.remote;
-  if (!remote || !lane.sessionId || !lane.repoRoot || join(lane.repoRoot, remote.subdir) !== lane.cwd) return;
+  if (!remote || "directory" in remote || !lane.sessionId || !lane.repoRoot || join(lane.repoRoot, remote.subdir) !== lane.cwd) return;
   try {
     const dest = source.destination();
     if (!dest || !source.current()) return;

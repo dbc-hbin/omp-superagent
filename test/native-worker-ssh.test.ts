@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -17,7 +17,7 @@ import { DecisionParityMessenger, verifyWorkerDecisionParity } from "./fixtures/
 import { fixtureAttachmentSpool } from "./fixtures/inbound-attachments";
 import { waitForFixtureProcessExit } from "./fixtures/host-fixture-processes";
 import { selectWorkerPlacement, workerPlacementReady } from "../src/worker/worker-placement";
-import { lookupWorker, remoteLanePaths, workerConnect, workerOpen, workerProbe, workerRef, type WorkerLaneRef,
+import { lookupWorker, remoteLanePaths, workerConnect, workerDescribe, workerDescribeDirectory, workerOpen, workerProbe, workerRef, type WorkerLaneRef,
   type WorkerRegistration } from "../src/worker/worker-wire";
 import { nativeTestArgv } from "./fixtures/native-command";
 import { nativeDisabledProviders } from "./fixtures/native-extension";
@@ -371,7 +371,7 @@ async function verifyCurrentWorker(config: Config, reg: WorkerRegistration, loca
   const placement = await selectWorkerPlacement(config, local, {
     worker: reg.description.workerId, currentWorkspace: { repoId: approved.id, subdir: "" },
   });
-  assert(placement?.workerCheckout);
+  assert(placement && "repoId" in placement && placement.workerCheckout);
   const ref = workerRef({ id: "lane-current-qa", remote: placement, generation: 1 });
   const launch = { model: "socket-host-smoke/local", subagentConcurrency: 1 };
   expect(await workerPlacementReady(reg, ref)).toBe(true);
@@ -539,7 +539,7 @@ exec nc 127.0.0.1 "$3"
     process.env.PATH = `${bin}:${path}`;
     const config = await loadConfig(configPath);
     const placement = await selectWorkerPlacement(config, workspace);
-    if (!placement) throw new Error("Approved default checkout did not select its ready worker");
+    if (!placement || !("repoId" in placement)) throw new Error("Approved default checkout did not select its ready worker");
     expect(cliJson(head, "worker", "list", "--config", configPath).workers)
       .toMatchObject([{ destination, workerId: placement.workerId, default: true }]);
     expect(cliJson(head, "worker", "doctor", destination, "--config", configPath)).toMatchObject({
@@ -680,6 +680,8 @@ exec nc 127.0.0.1 "$3"
  * the checkouts that `worker init --direct` enrolls there; `verify` runs with the
  * registered worker and the head's PATH. */
 async function withDirectWorker(options: {
+  readonly pathPlacement?: true;
+  readonly capacity?: number;
   readonly config?: (paths: { readonly head: string; readonly target: string }) => Record<string, unknown>;
   readonly prepare: (paths: { readonly head: string; readonly target: string; readonly agent: string; readonly repo: string;
     readonly git: (cwd: string, ...args: string[]) => void }) => Promise<string[]>;
@@ -747,8 +749,9 @@ async function withDirectWorker(options: {
   let success = false;
   try {
     await within(ready.promise, "loopback sshd");
-    if (repositories.length) {
+    if (repositories.length || options.pathPlacement) {
       const init = JSON.parse(run([process.execPath, "--no-env-file", cli, "worker", "init", "--direct",
+        ...(options.pathPlacement ? ["--allow-paths", "--capacity", String(options.capacity ?? 2)] : []),
         ...repositories.flatMap(repository => ["--repo", repository])], target));
       expect(init).toMatchObject({ status: "initialized", transport: "direct" });
     }
@@ -775,6 +778,7 @@ async function withDirectWorker(options: {
 async function verifyDirectLane(config: Config, workerId: string, path: string, options: {
   readonly placement: NonNullable<Parameters<Superagent["startLane"]>[0]["placement"]>; readonly workerCwd: string;
   readonly cwd?: string;
+  readonly requestedDirectory?: string;
 }) {
   const model = { provider: "socket-host-smoke", id: "local" };
   const provider = resolve(import.meta.dir, "fixtures/native-extension.ts");
@@ -807,8 +811,10 @@ async function verifyDirectLane(config: Config, workerId: string, path: string, 
     }
   };
   const submit = async (id: string, text: string, attachments: Inbound["attachments"] = []) => {
-    await messenger.deliver({ route, id, messageId: id, receivedAt: Date.now(), text, attachments });
-    await wait(() => store.input(id)?.state === "done", `Head did not settle input ${id}`);
+    const sourceId = `discord:${route.accountId}:${id}:original`;
+    await messenger.deliver({ route, id: sourceId, messageId: id, receivedAt: Date.now(), text, attachments });
+    await wait(() => store.input(sourceId)?.state === "done", `Head did not settle input ${id}`);
+    return sourceId;
   };
   let ownedHead: HostConnection | undefined;
   try {
@@ -820,29 +826,50 @@ async function verifyDirectLane(config: Config, workerId: string, path: string, 
     ownedHead = await HostConnection.connect(main.socketPath);
     await runtime.start();
     messenger.setThread({ route, title: "Direct worker QA", archived: false, requiresTag: false, availableTags: [], appliedTags: [] });
-    await submit("201", "/head Work on the direct worker.");
-    const lane = await runtime.startLane({ sourceId: "201", title: "Direct worker QA", cwd: options.cwd ?? config.headCwd, model,
+    const sourceId = await submit("201", options.requestedDirectory
+      ? `/head worker-path: ${workerId} ${options.requestedDirectory}\nWork on this directory.` : "/head Work on the direct worker.");
+    const lane = await runtime.startLane({ sourceId, title: "Direct worker QA", cwd: options.cwd ?? config.headCwd, model,
       modelReason: "Use the offline native fixture.", kickoff: "Opening the lane on the direct worker.", placement: options.placement });
     expect(lane.remote?.workerId).toBe(workerId);
-    await wait(() => messenger.sent.some(output => output.sourceId === "report:handoff:201:lane"), "Missing direct worker result");
+    await wait(() => messenger.sent.some(output => output.sourceId === `report:handoff:${sourceId}:lane`), "Missing direct worker result");
     const first = store.lane(lane.id);
     if (!first?.sessionId || !first.pid || !first.remote) throw new Error("Direct lane did not reach its native worker");
     expect(await readFile(first.sessionFile, "utf8")).toContain(`"cwd":${JSON.stringify(options.workerCwd)}`);
 
     const registration = await lookupWorker(config.stateDir, first.remote);
     const ref = workerRef(first);
+    if ("directory" in ref) {
+      const nested = join(options.workerCwd, "nested");
+      await mkdir(nested, { mode: 0o700 });
+      expect(await workerDescribeDirectory(registration, nested)).toMatchObject({ checkoutBusy: true, active: 1, capacity: 2 });
+    }
     await shutdownFixture(await workerConnect(registration, ref));
     await wait(() => store.lane(lane.id)?.runtimeState === "unloaded", "Head did not verify the direct worker exit");
     expect(await workerProbe(registration, ref)).toMatchObject({ exitGeneration: ref.generation, sessionId: first.sessionId, uncertain: false });
 
-    await submit("202", "/head Continue there with this image.", [attachment]);
-    await runtime.messageLane(lane.id, "Continue on the same direct worker.", "202");
-    await wait(() => messenger.sent.some(output => output.sourceId === `report:handoff:202:${lane.id}`), "Missing direct follow-up after reopen");
+    if (options.requestedDirectory) {
+      assert.ok("directory" in ref);
+      const parkedDirectory = `${options.workerCwd}-original`;
+      await rename(options.workerCwd, parkedDirectory);
+      try {
+        await mkdir(options.workerCwd, { mode: 0o700 });
+        await expect(workerPlacementReady(registration, ref)).resolves.toBe(false);
+        await expect(workerOpen(registration, { ...ref, generation: ref.generation + 1 }, { subagentConcurrency: 1 }))
+          .rejects.toThrow("physical binding");
+      } finally {
+        await rm(options.workerCwd, { recursive: true, force: true });
+        await rename(parkedDirectory, options.workerCwd);
+      }
+    }
+    const nextSourceId = await submit("202", "/head Continue there with this image.", [attachment]);
+    const handoff = `handoff:${nextSourceId}:${lane.id}`;
+    await runtime.messageLane(lane.id, "Continue on the same direct worker.", nextSourceId);
+    await wait(() => messenger.sent.some(output => output.sourceId === `report:${handoff}`), "Missing direct follow-up after reopen");
     expect(store.lane(lane.id)).toMatchObject({ sessionId: first.sessionId, generation: first.generation + 1, remote: first.remote });
     const transcript = await readFile(first.sessionFile, "utf8");
     const input = parseSessionEntries(transcript).flatMap(entry =>
       entry.type === "message" && entry.message.role === "user" && Array.isArray(entry.message.content)
-        && entry.message.content.some(block => block.type === "text" && block.text.includes(`Request ID: handoff:202:${lane.id}\n`))
+        && entry.message.content.some(block => block.type === "text" && block.text.includes(`Request ID: ${handoff}\n`))
         ? [entry.message.content] : []);
     expect(input).toHaveLength(1);
     const images = input[0]?.filter(block => block.type === "image");
@@ -851,7 +878,7 @@ async function verifyDirectLane(config: Config, workerId: string, path: string, 
       mimeType: expect.stringMatching(/^image\/(?:png|webp)$/u), data: expect.any(String),
     })]);
     assert.ok(images?.[0]?.data.length, "Stock OMP did not persist any inline image data");
-    const staged = nativeUserText(transcript).find(text => text.includes(`Request ID: handoff:202:${lane.id}\n`))
+    const staged = nativeUserText(transcript).find(text => text.includes(`Request ID: ${handoff}\n`))
       ?.match(/^Attachment file 1: (".*")$/mu)?.[1];
     assert.ok(staged, "No verified worker attachment path in the admitted native input");
     const file: unknown = JSON.parse(staged);
@@ -899,3 +926,143 @@ sshTest("a direct worker serves an enrolled checkout over an ordinary SSH alias 
       { placement: { worker: workerId }, workerCwd: checkout }),
   });
 }, 180_000);
+
+sshTest("opt-in direct SSH opens a non-Git directory, refuses its replacement, and reopens its original session", async () => {
+  const requested = "~/worker notes";
+  let cwd = "", primary = "", linked = "", revision = "";
+  await withDirectWorker({
+    pathPlacement: true,
+    async prepare({ target, agent, repo, git }) {
+      cwd = join(target, "worker notes");
+      await mkdir(cwd, { mode: 0o700 });
+      primary = join(target, "git projects", "local git");
+      linked = join(target, "linked git");
+      await mkdir(primary, { mode: 0o700, recursive: true });
+      git(primary, "init", "-q");
+      git(primary, "remote", "add", "origin", "https://example.invalid/worker/path-metadata.git");
+      git(primary, "-c", "user.name=Direct fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-qm", "Initial");
+      git(primary, "worktree", "add", "--detach", linked, "HEAD");
+      const scratch = join(target, "originless git");
+      await mkdir(scratch, { mode: 0o700 });
+      git(scratch, "init", "-q");
+      git(scratch, "-c", "user.name=Direct fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-qm", "Initial");
+      git(scratch, "worktree", "add", "--detach", join(target, "originless linked"), "HEAD");
+      await writeFile(join(target, "originless linked", "untracked.txt"), "Keep this untracked file.\n");
+      revision = execFileSync("/usr/bin/git", ["-C", primary, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+      await writeFile(join(linked, "untracked.txt"), "An unregistered worker checkout has local changes.\n");
+      await writeFile(join(agent, "config.yml"), JSON.stringify({ ...offlineMnemopi, models: { offline: true },
+        disabledProviders: nativeDisabledProviders }), { mode: 0o600 });
+      await writeFile(join(agent, "worker-extensions.json"), JSON.stringify([join(repo, "test/fixtures/native-extension.ts")]), { mode: 0o600 });
+      return [primary];
+    },
+    async verify({ config, workerId, path }) {
+      const remote = await selectWorkerPlacement(config, config.headCwd, { worker: workerId, workerDirectory: requested });
+      assert.ok(remote && "directory" in remote);
+      const reg = await lookupWorker(config.stateDir, remote);
+      await verifyDirectLane(config, workerId, path, { placement: { worker: workerId }, workerCwd: cwd, requestedDirectory: requested });
+      expect((await workerDescribeDirectory(reg, "~/originless linked")).directory.cwd)
+        .toBe(join(dirname(cwd), "originless linked"));
+
+      const layout = await workerDescribeDirectory(reg, "~/linked git");
+      expect(layout.directory.cwd).toBe(linked);
+      const ref = { laneId: "lane-linked-directory", generation: 1, directory: layout.directory };
+      const approved = reg.description.repos.find(project => project.cwd === primary);
+      assert.ok(approved);
+      const exact = { repoId: approved.id, revision, subdir: "" };
+      await workerOpen(reg, ref, { model: "socket-host-smoke/local", subagentConcurrency: 1 });
+      const host = await workerConnect(reg, ref);
+      const marker = join(linked, ".git");
+      const original = await readFile(marker);
+      try {
+        const metadata = /^gitdir: (.+)\n$/u.exec(original.toString("utf8"))?.[1];
+        assert.ok(metadata, "Expected the fixture's own linked Git metadata");
+        const { dev, ino } = await stat(resolve(linked, metadata), { bigint: true });
+        const state = await host.client.getState();
+        expect(state.workerCheckoutProof).toMatchObject({ directoryIdentity: ref.directory.identity,
+          git: { gitMetadataIdentity: `${dev}:${ino}` } });
+        expect(await workerDescribe(reg, exact)).toMatchObject({ checkoutBusy: true, active: 1 });
+        const configFile = join(primary, ".git", "config");
+        const originalConfig = await readFile(configFile);
+        const refused = { success: false, code: "worker_checkout_unverified" };
+        try {
+          execFileSync("/usr/bin/git", ["config", "--file", configFile, "core.worktree", cwd]);
+          await expect(workerConnect(reg, ref)).rejects.toThrow();
+          expect(await host.request({ type: "prompt", message: "Do not use the redirected worktree." })).toMatchObject(refused);
+        } finally {
+          await writeFile(configFile, originalConfig);
+        }
+        await writeFile(marker, `gitdir: ${join(primary, ".git")}\n`);
+        await expect(workerConnect(reg, ref)).rejects.toThrow();
+        expect(await host.request({ type: "prompt", message: "Do not use the replacement metadata." })).toMatchObject(refused);
+        expect(await host.request({ type: "goal", op: "resume" })).toMatchObject(refused);
+      } finally {
+        await writeFile(marker, original);
+        await shutdownFixture(host);
+      }
+      // Only the exact checkout's readiness inspection reaps this exited path lane.
+      const after = await workerDescribe(reg, exact);
+      expect(after.active).toBe(0);
+      expect(after.checkoutBusy).toBeUndefined();
+
+      const group = (await workerDescribeDirectory(reg, "~/git projects")).directory;
+      const parentRef = { laneId: "lane-enrolled-parent", generation: 1, directory: group };
+      const launch = { model: "socket-host-smoke/local", subagentConcurrency: 1 };
+      const runAndExit = async (ref: WorkerLaneRef) => {
+        await workerOpen(reg, ref, launch);
+        await shutdownFixture(await workerConnect(reg, ref));
+      };
+      await runAndExit(parentRef);
+      expect(await workerDescribe(reg, exact)).toMatchObject({ active: 0 });
+      const parentExit = await workerProbe(reg, parentRef);
+      expect(parentExit).toMatchObject({ exitGeneration: 1, reopenActive: 0, uncertain: false });
+      // A different lane on the same directory exits while neither controller is
+      // observing it. The old pinned lane's probe can retire the competing lease.
+      await runAndExit({ ...parentRef, laneId: "lane-enrolled-parent-other" });
+      expect(await workerProbe(reg, parentRef)).toMatchObject({
+        sessionId: parentExit.sessionId, exitGeneration: 1, reopenActive: 0, uncertain: false,
+      });
+    },
+  });
+}, 180_000);
+
+sshTest("direct path-only SSH enrollment recovers its capacity after a disjoint lane exits", async () => {
+  let selected = "";
+  await withDirectWorker({
+    pathPlacement: true,
+    capacity: 1,
+    async prepare({ target, agent, repo }) {
+      selected = join(target, "notes");
+      await mkdir(selected, { mode: 0o700 });
+      await mkdir(join(target, "other"), { mode: 0o700 });
+      await writeFile(join(agent, "config.yml"), JSON.stringify({ ...offlineMnemopi, models: { offline: true },
+        disabledProviders: nativeDisabledProviders }), { mode: 0o600 });
+      await writeFile(join(agent, "worker-extensions.json"), JSON.stringify([join(repo, "test/fixtures/native-extension.ts")]), { mode: 0o600 });
+      return [];
+    },
+    async verify({ config, workerId }) {
+      const remote = await selectWorkerPlacement(config, config.headCwd, { worker: workerId, workerDirectory: "~/notes" });
+      assert.ok(remote && "directory" in remote);
+      const reg = await lookupWorker(config.stateDir, remote);
+      const notes = await workerDescribeDirectory(reg, "~/notes");
+      expect(notes.directory.cwd).toBe(selected);
+      expect(reg.description.repos).toEqual([]);
+      const first = { laneId: "lane-path-capacity-notes", generation: 1, directory: notes.directory };
+      const launch = { model: "socket-host-smoke/local", subagentConcurrency: 1 };
+      await workerOpen(reg, first, launch);
+      const initial = await workerConnect(reg, first);
+      try {
+        expect(await workerDescribeDirectory(reg, "~/other")).toMatchObject({ capacity: 1, active: 1 });
+      } finally {
+        await shutdownFixture(initial);
+      }
+      const ready = await workerDescribeDirectory(reg, "~/other");
+      expect(ready).toMatchObject({ capacity: 1, active: 0 });
+      const disjoint = { laneId: "lane-path-capacity-other", generation: 1, directory: ready.directory };
+      await workerOpen(reg, disjoint, launch);
+      await shutdownFixture(await workerConnect(reg, disjoint));
+      expect(await workerProbe(reg, first)).toMatchObject({ exitGeneration: 1, reopenActive: 0, uncertain: false });
+    },
+  });
+}, 60_000);

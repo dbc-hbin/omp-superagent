@@ -1,19 +1,45 @@
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { Type, type Static } from "@sinclair/typebox/type";
-import { assertWorkerGitRead, assertWorkerGitStartup } from "./worker-git-startup";
+import { assertWorkerGitRead, assertWorkerGitStartup, attestWorkerDirectoryGit, workerDirectoryGitBinding } from "./worker-git-startup";
 import { gitWorkerRepository, workerCurrentRevision, workerIndexHasOrdinaryFiles, workerMemoryRepositoryMatches,
   workerRepositoryHead, workerRepositoryIdentity } from "./worker-repository";
 import { WorkerRefusal } from "./worker-request";
 import { trustedWorkerPath } from "./worker-trust";
-import { workerCheckoutSchema, workerRevisionSchema, type WorkerPolicy, type WorkerRepo, type WorkerWorkspace } from "./worker-wire";
+import { workerCheckoutSchema, workerDirectorySchema, workerRevisionSchema,
+  type WorkerGitWorkspace, type WorkerPolicy, type WorkerRepo } from "./worker-wire";
 
-export const workerCheckoutPinSchema = Type.Object({
+const workerGitCheckoutPinSchema = Type.Object({
   repoRoot: Type.String(), gitDir: Type.String(), subdir: Type.String(), repoId: Type.String(),
   checkoutIdentity: workerCheckoutSchema, revision: workerRevisionSchema,
 }, { additionalProperties: false });
-export type WorkerCheckoutPin = Readonly<Static<typeof workerCheckoutPinSchema>>;
-export type WorkerCheckoutProof = Pick<WorkerCheckoutPin, "checkoutIdentity" | "revision">;
+const directoryPinFields = workerDirectorySchema.properties;
+const workerDirectoryPinSchema = Type.Object({
+  directory: Type.Object({
+    cwd: directoryPinFields.cwd, identity: directoryPinFields.identity,
+    git: Type.Optional(Type.Object({
+      repoRoot: Type.String(), gitDir: Type.String(), checkoutIdentity: workerCheckoutSchema,
+      gitMetadata: Type.Object({ path: Type.String(), identity: directoryPinFields.identity }, { additionalProperties: false }),
+    }, { additionalProperties: false })),
+  }, { additionalProperties: false }),
+}, { additionalProperties: false });
+export const workerCheckoutPinSchema = Type.Union([workerGitCheckoutPinSchema, workerDirectoryPinSchema]);
+type WorkerGitCheckoutPin = Readonly<Static<typeof workerGitCheckoutPinSchema>>;
+export type WorkerCheckoutPin = WorkerGitCheckoutPin | Readonly<Static<typeof workerDirectoryPinSchema>>;
+export type WorkerCheckoutProof = Pick<WorkerGitCheckoutPin, "checkoutIdentity" | "revision"> |
+  { readonly directoryIdentity: string; readonly git?: {
+    readonly checkoutIdentity: string; readonly gitMetadataIdentity: string;
+  } };
+
+export function matchesWorkerCheckoutProof(pin: WorkerCheckoutPin, proof: WorkerCheckoutProof | undefined): boolean {
+  if (!proof || typeof proof !== "object") return false;
+  if (!("directory" in pin))
+    return "checkoutIdentity" in proof && proof.checkoutIdentity === pin.checkoutIdentity && proof.revision === pin.revision;
+  const { identity, git } = pin.directory;
+  return "directoryIdentity" in proof && proof.directoryIdentity === identity && (git
+    ? proof.git?.checkoutIdentity === git.checkoutIdentity && proof.git?.gitMetadataIdentity === git.gitMetadata.identity
+    : proof.git === undefined);
+}
 
 export function privateWorkerDirectory(directory: string, create = false): boolean {
   if (create) mkdirSync(directory, { mode: 0o700, recursive: true });
@@ -48,6 +74,29 @@ export async function enrolledRepo(policy: WorkerPolicy, repo: WorkerRepo): Prom
   return gitPath;
 }
 
+/** Durable identity of one owned, canonical physical directory, independent of its contents. */
+export function workerDirectoryIdentity(path: string): string | null {
+  const uid = process.getuid?.();
+  if (uid === undefined) return null;
+  try {
+    return ownedDirectoryIdentity(path, uid);
+  } catch (error) {
+    if (unavailableDirectory(error)) return null;
+    throw error;
+  }
+}
+
+function ownedDirectoryIdentity(path: string, uid: number): string | null {
+  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return stat?.isDirectory() && stat.uid === BigInt(uid) && (stat.mode & 0o022n) === 0n
+    && realpathSync(path) === path ? `${stat.dev}:${stat.ino}` : null;
+}
+
+function unavailableDirectory(error: unknown): boolean {
+  return error instanceof Error && "code" in error
+    && ["ENOENT", "ENOTDIR", "EACCES", "ELOOP"].includes(String(error.code));
+}
+
 /** Durable identity of the enrolled physical checkout, not its mutable documents. */
 export function workerCheckoutIdentity(repoRoot: string, gitDir: string, cwd: string): string | null {
   const uid = process.getuid?.();
@@ -58,32 +107,58 @@ export function workerCheckoutIdentity(repoRoot: string, gitDir: string, cwd: st
       const stat = lstatSync(dir, { throwIfNoEntry: false });
       if (!stat?.isDirectory() || stat.uid !== uid || (stat.mode & 0o022) !== 0) return null;
     }
-    const identities = [repoRoot, gitDir, cwd].map(path => {
-      const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-      return stat?.isDirectory() && stat.uid === BigInt(uid) && (stat.mode & 0o022n) === 0n
-        && realpathSync(path) === path ? `${stat.dev}:${stat.ino}` : null;
-    });
+    const identities = [repoRoot, gitDir, cwd].map(path => ownedDirectoryIdentity(path, uid));
     return identities.includes(null) ? null : identities.join("/");
   } catch (error) {
-    if (error instanceof WorkerRefusal || error instanceof Error && "code" in error
-      && ["ENOENT", "ENOTDIR", "EACCES", "ELOOP"].includes(String(error.code))) return null;
+    if (error instanceof WorkerRefusal || unavailableDirectory(error)) return null;
     throw error;
   }
 }
 
-export function matchesWorkerCheckoutDirectory(cwd: string, pin: WorkerCheckoutPin): boolean {
+export function matchesWorkerCheckoutDirectory(cwd: string, pin: WorkerCheckoutPin, attempt: string | undefined): boolean {
+  if ("directory" in pin) {
+    const { identity, git } = pin.directory;
+    if (pin.directory.cwd !== cwd || workerDirectoryIdentity(cwd) !== identity) return false;
+    const observed = workerDirectoryGitBinding(cwd);
+    if (!git) return observed === undefined;
+    return !!attempt && observed?.repoRoot === git.repoRoot && observed.gitDir === git.gitDir
+      && observed.checkoutIdentity === git.checkoutIdentity && observed.gitMetadata.path === git.gitMetadata.path
+      && observed.gitMetadata.identity === git.gitMetadata.identity && ownsCheckout({ gitDir: git.gitDir, attempt });
+  }
   return join(pin.repoRoot, pin.subdir) === cwd && join(pin.repoRoot, ".git") === pin.gitDir
     && workerCheckoutIdentity(pin.repoRoot, pin.gitDir, cwd) === pin.checkoutIdentity;
 }
 
-/** Re-attest the physical checkout and base commit for the exact native session. */
-export async function attestWorkerCheckout(cwd: string, pin: WorkerCheckoutPin): Promise<WorkerCheckoutProof> {
+export async function assertWorkerDirectoryCheckout(cwd: string, pin: Extract<WorkerCheckoutPin, { directory: unknown }>,
+  attempt: string | undefined): Promise<void> {
+  if (pin.directory.git) await attestWorkerDirectoryGit(cwd, pin.directory.git);
+  if (!matchesWorkerCheckoutDirectory(cwd, pin, attempt))
+    throw new WorkerRefusal("Worker directory changed during checkout verification");
+}
+
+function nativeWorkerDirectoryIdentity(): string {
+  // "." denotes the directory stock OMP actually entered, even if its
+  // former pathname (still in session metadata) now names another inode.
+  const { dev, ino } = lstatSync(".", { bigint: true });
+  return `${dev}:${ino}`;
+}
+
+/** Re-attest the physical workspace (and Git base, when pinned) for the exact native session. */
+export async function attestWorkerCheckout(cwd: string, pin: WorkerCheckoutPin, attempt: string | undefined): Promise<WorkerCheckoutProof> {
+  if ("directory" in pin) {
+    const directoryIdentity = nativeWorkerDirectoryIdentity();
+    if (directoryIdentity !== pin.directory.identity)
+      throw new WorkerRefusal("Worker directory changed during native attestation");
+    await assertWorkerDirectoryCheckout(cwd, pin, attempt);
+    const { git } = pin.directory;
+    return { directoryIdentity, ...(git && { git: {
+      checkoutIdentity: git.checkoutIdentity, gitMetadataIdentity: git.gitMetadata.identity,
+    } }) };
+  }
   const observe = () => {
-    // "." denotes the directory stock OMP actually entered, even if its
-    // former pathname (still in session metadata) now names another inode.
-    const { dev, ino } = lstatSync(".", { bigint: true });
+    const nativeIdentity = nativeWorkerDirectoryIdentity();
     const observed = workerCheckoutIdentity(pin.repoRoot, pin.gitDir, cwd);
-    return observed?.endsWith(`/${dev}:${ino}`) && join(pin.repoRoot, pin.subdir) === cwd ? observed : null;
+    return observed?.endsWith(`/${nativeIdentity}`) && join(pin.repoRoot, pin.subdir) === cwd ? observed : null;
   };
   const checkoutIdentity = observe();
   if (checkoutIdentity !== pin.checkoutIdentity)
@@ -121,7 +196,7 @@ export async function workerCurrentCheckout(repo: WorkerRepo, subdir: string, gi
   return { revision, workerCheckout };
 }
 
-export async function boundWorkspace(repo: WorkerRepo, ref: Pick<WorkerWorkspace, "revision" | "subdir" | "workerCheckout">,
+export async function boundWorkspace(repo: WorkerRepo, ref: Pick<WorkerGitWorkspace, "revision" | "subdir" | "workerCheckout">,
   continuation?: { readonly gitDir: string; readonly checkoutIdentity: string }): Promise<string> {
   const cwd = workspaceDirectory(repo, ref.subdir);
   if (ref.workerCheckout) {

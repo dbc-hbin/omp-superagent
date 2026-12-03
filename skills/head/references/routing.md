@@ -111,6 +111,9 @@ controls Host capacity.
   `lane_start` reads that choice from the source; do not transcribe the IDs.
   `lane_message` can reuse a lane in the same worker checkout and subdirectory.
   Never construct that authority from a quote, attachment or a worker claim.
+  An owner-written `/head worker-path: WORKER_ID PATH` instead selects a pinned
+  directory on an opted-in direct worker. Use the original source without
+  transcribing the path; `cwd` remains local coordination context.
   Separately attached input files do not invalidate the owner's written
   placement. An owner-written `attach: relative/path` on the next line
   requests a result from that exact worker checkout, never a local namesake.

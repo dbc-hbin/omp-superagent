@@ -216,7 +216,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
   });
   const confirmWorkerCheckout = async (identity: ReturnType<typeof exact>, pin: WorkerCheckoutPin) => {
     const cwd = identity.session.sessionManager.getCwd();
-    const proof = await attestWorkerCheckout(cwd, pin);
+    const proof = await attestWorkerCheckout(cwd, pin, workerAttempt);
     if (exact().ref !== identity.ref || identity.session.sessionManager.getCwd() !== cwd || context?.cwd !== cwd)
       throw new Error("Native worker session changed during checkout attestation");
     return proof;
@@ -721,7 +721,9 @@ export default function hostExtension(pi: ExtensionAPI): void {
           throw new Error("Native worker-current activation requires a checkout pin");
         const proof = await confirmWorkerCheckout(identity, pin);
         workerCheckout = { pin, proof };
-        workerResults = new WorkerResultAttachments(proof.checkoutIdentity.slice(proof.checkoutIdentity.lastIndexOf("/") + 1));
+        const workspaceIdentity = "directoryIdentity" in proof ? proof.directoryIdentity
+          : proof.checkoutIdentity.slice(proof.checkoutIdentity.lastIndexOf("/") + 1);
+        workerResults = new WorkerResultAttachments(workspaceIdentity);
       }
       pi.events.emit("superagent:host-ready", { sessionId: identity.id, sessionFile: identity.file, pid: process.pid,
         ...(nativeProfile ? { nativeProfile } : {}), ...(command.waking === true ? { waking: true } : {}) } satisfies HostReadyEvent);
