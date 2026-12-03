@@ -70,12 +70,17 @@ export interface WorkerProbe {
   readonly reopenActive?: number;
   /** The wire accepts opt-in on a fresh, absent, unsealed worker lane. */
   readonly memoryLaunchVersion?: 1;
+  /** Verified project for a fresh explicit directory lane, never a Git URL. */
+  readonly memoryProject?: WorkerMemoryProject;
   /** Private storage was prepared for this attempt; readiness can be checked after native init. */
   readonly memoryPreparedVersion?: 1;
   /** The exact live worker generation attests its private native memory source. */
   readonly memorySyncVersion?: 1;
 }
-export type WorkerLaunch = Pick<HostOptions, "model" | "modelPreset" | "subagentConcurrency"> & { readonly memorySync?: true };
+export type WorkerLaunch = Pick<HostOptions, "model" | "modelPreset" | "subagentConcurrency"> & {
+  readonly memorySync?: true;
+  readonly memoryProject?: WorkerMemoryProject;
+};
 export const WORKER_HEADER_BYTES = 64 * 1024;
 type Endpoint = Pick<WorkerRegistration, "destination" | "identityFile" | "transport" | "remoteCommand">;
 
@@ -112,11 +117,17 @@ const currentWorkspaceDescription = Type.Intersect([WorkerDescriptionSchema, Typ
   workspace: Type.Object({ revision: workerRevisionSchema, workerCheckout: workerCheckoutSchema }, { additionalProperties: false }),
 })]);
 const directoryDescription = Type.Intersect([WorkerDescriptionSchema, Type.Object({ directory: workerDirectorySchema })]);
+export const workerMemoryProjectSchema = Type.Object({
+  repoId: Type.String({ pattern: "^[0-9a-f]{64}(?![\\s\\S])" }),
+  subdir: Type.String({ maxLength: 2048, pattern: "^[^\\\\\\u0000-\\u001f\\u007f]*(?![\\s\\S])" }),
+}, { additionalProperties: false });
+export type WorkerMemoryProject = Readonly<Static<typeof workerMemoryProjectSchema>>;
 const probe = Type.Object({
   socket: Type.Boolean(), sessionFile: Type.Boolean(), pidAlive: Type.Boolean(), ownerAlive: Type.Boolean(),
   uncertain: Type.Boolean(), pid: Type.Union([positive, Type.Null()]), sessionId: Type.Union([text, Type.Null()]),
   sealedGeneration: Type.Optional(positive), exitGeneration: Type.Optional(positive), reopenActive: Type.Optional(natural),
   memoryLaunchVersion: Type.Optional(Type.Literal(1)), memoryPreparedVersion: Type.Optional(Type.Literal(1)),
+  memoryProject: Type.Optional(workerMemoryProjectSchema),
   memorySyncVersion: Type.Optional(Type.Literal(1)),
 });
 const opened = Type.Object({ pid: positive });

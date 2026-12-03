@@ -419,6 +419,7 @@ test("worker wire refuses injected launch arguments, traversal and a different e
       { ...open, launch: { ...open.launch, command: ["/usr/bin/false"] } },
       { ...open, launch: { ...open.launch, memorySync: false } },
       { ...open, launch: { ...open.launch, memorySync: true, dbPath: "/foreign-bank.db" } },
+      { ...open, launch: { ...open.launch, memorySync: true, memoryProject: { repoId: ref.repoId, subdir: "" } } },
       { ...open, ref: { ...ref, subdir: "../elsewhere" } },
       { ...open, ref: { ...ref, laneId: `${ref.laneId}\n` } },
       { ...open, workerId: "head-two" },

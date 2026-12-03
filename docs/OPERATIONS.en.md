@@ -2480,8 +2480,11 @@ on that worker may be stored in HEAD's native project bank. The default is
 off. Explicit facts are those the lane's own agent stores with `retain` or
 `learn`: as a direct tool call, a single Bash command, or through a successfully
 completed foreground Eval cell. Background Eval writes, subagent writes and
-automatic memories stay on the worker. Use Mnemopi in `per-project` mode on both ends and place the lane in HEAD's
-own approved repository directory. The new worker lane starts with a private
+automatic memories stay on the worker. Use Mnemopi in `per-project` mode on both
+ends. Exact placement still requires the same revision. A direct
+`/head worker-path:` lane can use a different revision when its ordinary Git
+checkout proves the same network origin and tracked relative path as HEAD's
+workspace. An originless or unrelated directory does not share memory. The new worker lane starts with a private
 bank, without pre-existing shared facts. Existing sessions and other backends are not migrated.
 For text-only search, keep `mnemopi.noEmbeddings: true` in the persistent HEAD
 profile. For vector indexing, HEAD must already use persistent `models.offline: true`

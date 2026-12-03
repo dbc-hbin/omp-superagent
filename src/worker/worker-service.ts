@@ -11,6 +11,7 @@ import { absentWorkerHost, attestWorkerHost, inspectWorkerHost, prepareWorkerJou
 import { WorkerLedger, type WorkerJournalDirectory, type WorkerReceipt } from "./worker-ledger";
 import { workerDirectoryBinding, type WorkerDirectoryBinding } from "./worker-directory";
 import { WORKER_MEMORY_WIRE_ENV } from "./worker-memory-storage";
+import { workerDirectoryMemoryCheckout } from "./worker-repository";
 import { assertWorkerGitStartup } from "./worker-git-startup";
 import { requireWorkerStartupFlags, workerLaunchProfile, workerManagedUlwPath } from "./worker-profile";
 import { parseWorkerPolicy, parseWorkerRequest, WorkerRefusal } from "./worker-request";
@@ -181,6 +182,10 @@ class WorkerService {
         } else if (!("repo" in lane)) {
           const directory = await workerDirectoryBinding(this.#policy, lane.ref.directory);
           ready = this.#sameDirectoryBinding(directory, released);
+          if (ready && released.memory?.project) {
+            const checkout = await workerDirectoryMemoryCheckout(lane.ref.directory.cwd, directory);
+            ready = isDeepStrictEqual(checkout?.project, released.memory.project);
+          }
         }
         if (ready) {
           // Capacity is shared even by disjoint workspaces on a path-enabled worker.
@@ -196,12 +201,23 @@ class WorkerService {
         // Exit is independent of checkout readiness; keep its proof intact.
       }
     }
-    const memoryLaunch = "repoId" in ref && !ref.workerCheckout
-      && process.env[WORKER_MEMORY_WIRE_ENV] === "1" && absent && !probe.sessionFile && !sealed;
+    const freshMemory = process.env[WORKER_MEMORY_WIRE_ENV] === "1" && absent && !probe.sessionFile && !sealed;
+    let memoryProject: WorkerProbe["memoryProject"];
+    if (freshMemory && "directory" in ref && !observed) {
+      try {
+        const binding = await workerDirectoryBinding(this.#policy, ref.directory);
+        const checkout = await workerDirectoryMemoryCheckout(ref.directory.cwd, binding);
+        if (!this.#receipt(lane)) memoryProject = checkout?.project;
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+      }
+    }
+    const memoryLaunch = freshMemory && ("repoId" in ref ? !ref.workerCheckout : memoryProject !== undefined);
     return { ...probe, ...(sealed && { sealedGeneration: ref.generation }),
       ...(sealed && exitGeneration === ref.generation && { exitGeneration }),
       ...(reopenActive !== undefined && { reopenActive }),
       ...(memoryLaunch && { memoryLaunchVersion: 1 }),
+      ...(memoryProject && { memoryProject }),
       ...(!probe.uncertain && probe.socket && observed?.generation === ref.generation
         && observed.privateMemoryPrepared && observed.memory?.proof && { memoryPreparedVersion: 1 }),
       ...(memorySyncVersion === 1 && observed?.generation === ref.generation && { memorySyncVersion }) };
@@ -212,7 +228,8 @@ class WorkerService {
     const preset = launch.modelPreset;
     const launchDigest = createHash("sha256").update(JSON.stringify([launch.model, launch.subagentConcurrency,
       preset?.name, preset?.preset.defaultThinkingLevel, Object.entries(preset?.preset.modelRoles ?? {}).sort(),
-      ...(launch.memorySync ? [true] : [])])).digest("hex");
+      ...(launch.memorySync ? [true] : []),
+      ...(launch.memoryProject ? [launch.memoryProject.repoId, launch.memoryProject.subdir] : [])])).digest("hex");
     const observed = this.#receipt(lane);
     if (observed?.generation === ref.generation) {
       if (observed.launchDigest !== launchDigest)
@@ -240,12 +257,15 @@ class WorkerService {
       throw new WorkerRefusal("Worker checkout metadata or directory binding changed");
     const initial = await readWorkerFiles(lane.paths, previous?.journalDirectory);
     if (absentWorkerHost(initial, previous).uncertain) throw new WorkerRefusal("Worker lane has an unverified socket or journal");
-    if (launch.memorySync && ("directory" in ref || ref.workerCheckout))
+    if (launch.memorySync && "repoId" in ref && ref.workerCheckout)
       throw new WorkerRefusal("Worker-current placement does not authorize synchronization of a different workspace's memory");
     if (launch.memorySync && process.env[WORKER_MEMORY_WIRE_ENV] !== "1")
       throw new WorkerRefusal("Worker memory is not supported by this transport");
     if (launch.memorySync && initial.session && !previous?.memory)
       throw new WorkerRefusal("Worker memory cannot redirect an existing native session");
+    const memoryProject = previous?.memory?.project ?? launch.memoryProject;
+    if (launch.memoryProject && previous?.memory && !isDeepStrictEqual(launch.memoryProject, previous.memory.project))
+      throw new WorkerRefusal("Worker memory project does not match its original binding");
     const memoryKey = previous?.memory?.key ?? (launch.memorySync ? crypto.randomUUID() : undefined);
     // Commit admission before reserving the checkout, publishing any session
     // artifacts, or starting the stock OMP process.
@@ -259,6 +279,7 @@ class WorkerService {
     let cwd = selected;
     let target: ReturnType<typeof workerLaunchProfile>;
     let managedUlwPath: string;
+    let directoryMemory: Awaited<ReturnType<typeof workerDirectoryMemoryCheckout>>;
     try {
       if (gitDir) reserveCheckout({ gitDir, attempt: reservation.attempt });
       const checkoutIdentity = gitDir && workerCheckoutIdentity(repoRoot, gitDir, selected);
@@ -285,6 +306,11 @@ class WorkerService {
         const verified = await workerDirectoryBinding(this.#policy, directory.directory);
         if (!this.#sameDirectoryBinding(verified, reservation))
           throw new WorkerRefusal("Worker directory changed before launch");
+        if (memoryProject) {
+          directoryMemory = await workerDirectoryMemoryCheckout(cwd, verified);
+          if (!directoryMemory || !isDeepStrictEqual(directoryMemory.project, memoryProject))
+            throw new WorkerRefusal("Worker directory does not match the nominated memory project");
+        }
       } else if ("repo" in lane && gitDir) {
         if (continuation || lane.ref.workerCheckout) await boundWorkspace(lane.repo, lane.ref, continuation);
         if (!checkoutIdentity || workerCheckoutIdentity(repoRoot, gitDir, cwd) !== checkoutIdentity
@@ -304,7 +330,9 @@ class WorkerService {
     let launching = { ...reservation, phase: "launching" } as const;
     let launchFenced = false;
     try {
-      const { memorySync: _memorySync, ...hostLaunch } = launch;
+      const { memorySync: _memorySync, memoryProject: _memoryProject, ...hostLaunch } = launch;
+      const memoryCheckout = "repoId" in ref && gitDir
+        ? { repoRoot, gitDir, repoId: ref.repoId, revision: ref.revision, subdir: ref.subdir } : directoryMemory;
       const checkoutPin = workerCheckoutPin(launching);
       // The helper copies from the admitted cwd identity, never one sampled
       // from the same pathname after preparation or native startup.
@@ -314,8 +342,7 @@ class WorkerService {
         sessionFile: lane.paths.sessionFile, logPath: lane.paths.logPath,
         extensionPath: fileURLToPath(new URL("../lane-extension.ts", import.meta.url)),
         worker: { ...target.profile, managedUlwPath,
-          ...(memoryKey && "repoId" in ref && gitDir && { memory: { key: memoryKey, previous: previous?.memory,
-            checkout: { repoRoot, gitDir, repoId: ref.repoId, revision: ref.revision, subdir: ref.subdir } } }) },
+          ...(memoryKey && memoryCheckout && { memory: { key: memoryKey, previous: previous?.memory, checkout: memoryCheckout } }) },
         ...(checkoutPin ? { workerCheckoutPin: checkoutPin } : { workerResultWorkspace }),
         env: { ...target.env, OMP_SUPERAGENT_ROLE: "lane", OMP_SUPERAGENT_LANE: launching.laneId,
           [WORKER_ATTEMPT_ENV]: launching.attempt, [WORKER_SESSION_ENV]: launching.sessionId ?? "" },

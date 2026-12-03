@@ -39,7 +39,8 @@ import { canBeginWorkerFact, isWorkerFactRoot, type WorkerFactCarrier } from "./
 import { bindWorkerMemorySource } from "./worker/worker-memory-source";
 import { WORKER_MEMORY_ENV, WORKER_MEMORY_PROFILE_ENV } from "./worker/worker-memory-storage";
 import { WorkerResultAttachments } from "./worker/worker-result-attachments";
-import { attestWorkerCheckout, workerCheckoutPinSchema, type WorkerCheckoutPin, type WorkerCheckoutProof } from "./worker/worker-checkout";
+import { attestWorkerCheckout, matchesWorkerCheckoutDirectory, workerCheckoutPinSchema,
+  type WorkerCheckoutPin, type WorkerCheckoutProof } from "./worker/worker-checkout";
 
 const serviceGeneration = ({ owner, id, generation, startedAt, restartCount }: ServiceUnit) =>
   ({ owner, id, generation, startedAt, restartCount });
@@ -247,7 +248,13 @@ export default function hostExtension(pi: ExtensionAPI): void {
     // Background native initialization must not delay Host startup or tools.
     // Keep the attested root/profile even if there is not yet a live source.
     if (!workerMemory && session.getMnemopiSessionState?.()) {
-      workerMemory = bindWorkerMemorySource(session, { encoded: memoryLaunch, file, attempt: workerAttempt });
+      workerMemory = bindWorkerMemorySource(session, { encoded: memoryLaunch, file, attempt: workerAttempt,
+        directoryCurrent: () => {
+          const attested = workerCheckout;
+          return !!attested && "directory" in attested.pin
+            && matchesWorkerCheckoutDirectory(session.sessionManager.getCwd(), attested.pin, workerAttempt);
+        },
+      });
     }
     return workerMemory;
   };

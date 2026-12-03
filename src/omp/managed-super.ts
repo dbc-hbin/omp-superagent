@@ -4,8 +4,10 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { WorkerHostProfile } from "../worker/worker-profile";
-import type { WorkerMemoryPlan } from "../worker/worker-memory-storage";
+import type { WorkerMemoryLaunch, WorkerMemoryPlan } from "../worker/worker-memory-storage";
+import type { ManagedMemoryStatus } from "./managed-memory";
 import type { NativeProfile, NativeProfileBinding, NativeProfilePaths } from "./native-sessions";
 
 const projectRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -440,27 +442,36 @@ async function workerLaunchComposition(input: ManagedUlwLaunchInput & {
   const { effectiveManagedMemory, memoryBlockReason } = await import("./managed-memory");
   const memory = await effectiveManagedMemory(settings, null);
   if (memory.status !== "enabled") throw new Error(memoryBlockReason(memory));
-  let workerMemory: WorkerMemoryPlan | undefined;
-  if (input.worker.memory && memory.backend === "mnemopi") {
-    const { cfgMnemopiBank, cfgMnemopiScoping } = await import("@oh-my-pi/pi-coding-agent/mnemopi/settings");
-    const { computeMnemopiBankScope } = await import("@oh-my-pi/pi-coding-agent/mnemopi/config");
-    const configured = settings.rawValue(cfgMnemopiScoping);
-    if ((configured === undefined || cfgMnemopiScoping.accepts(configured)) && cfgMnemopiScoping.get(settings) === "per-project") {
-      const { nativeMemoryProjectCwd, resolveNativeProfile, sdkNativeProfilePaths } = await import("./native-sessions");
-      workerMemory = {
-        bank: computeMnemopiBankScope(cfgMnemopiBank.get(settings), nativeMemoryProjectCwd(input.cwd), "per-project").retainBank,
-        profile: resolveNativeProfile(sdkNativeProfilePaths(parsed.launchAgentDir)),
-      };
-    }
-  }
-  if (input.worker.memory?.previous && memory.backend === "mnemopi" && !workerMemory)
-    throw new Error("Worker memory cannot resume with a different native backend or bank scope");
+  const privateMemory = await workerMemoryComposition(input.worker.memory, settings, memory, input.cwd, parsed.launchAgentDir);
   // Do not enumerate ambient packages/hooks for a worker. The operator pins
   // opt-in modules as files, while managed packages retain their own resources.
   const managed = validateManagedUlwPackage(input.managedUlwPath);
   const extensionPaths = [...new Set([...input.extensionPaths, managed, ...input.worker.extensionPaths])];
-  return { extensionPaths, noExtensions: true, memoryWriteDir: null, workerMemory,
-    ...(input.worker.memory?.previous && memory.backend !== "mnemopi" && { workerMemoryDormant: true }) };
+  return { extensionPaths, noExtensions: true, memoryWriteDir: null, ...privateMemory };
+}
+
+async function workerMemoryComposition(request: WorkerMemoryLaunch | undefined, settings: Settings,
+  memory: ManagedMemoryStatus, cwd: string, launchAgentDir?: string, profile?: NativeProfile
+): Promise<Pick<ManagedUlwLaunchComposition, "workerMemory" | "workerMemoryDormant">> {
+  if (!request) return {};
+  if (memory.status !== "enabled") {
+    if (request.previous) {
+      const { memoryBlockReason } = await import("./managed-memory");
+      throw new Error(memoryBlockReason(memory));
+    }
+    return {};
+  }
+  if (memory.backend !== "mnemopi") return request.previous ? { workerMemoryDormant: true } : {};
+  const { cfgMnemopiBank, cfgMnemopiScoping } = await import("@oh-my-pi/pi-coding-agent/mnemopi/settings");
+  const configured = settings.rawValue(cfgMnemopiScoping);
+  if ((configured !== undefined && !cfgMnemopiScoping.accepts(configured)) || cfgMnemopiScoping.get(settings) !== "per-project") {
+    if (request.previous) throw new Error("Worker memory cannot resume with a different native backend or bank scope");
+    return {};
+  }
+  const { computeMnemopiBankScope } = await import("@oh-my-pi/pi-coding-agent/mnemopi/config");
+  const { nativeMemoryProjectCwd, resolveNativeProfile, sdkNativeProfilePaths } = await import("./native-sessions");
+  const { retainBank: bank } = computeMnemopiBankScope(cfgMnemopiBank.get(settings), nativeMemoryProjectCwd(cwd), "per-project");
+  return { workerMemory: { bank, profile: profile ?? resolveNativeProfile(sdkNativeProfilePaths(launchAgentDir)) } };
 }
 
 async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedUlwLaunchComposition> {
@@ -511,7 +522,7 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
   }
   if (parsed.pluginDirs?.length) await injectPluginDirRoots(homedir(), parsed.pluginDirs, cwd);
   else await preloadPluginRoots(homedir(), cwd);
-  const { ensureManagedMemory, memoryBlockReason } = await import("./managed-memory");
+  const { effectiveManagedMemory, ensureManagedMemory, memoryBlockReason } = await import("./managed-memory");
   const settings = await Settings.loadReadOnly({ cwd, agentDir: getAgentDir(), configFiles: parsed.config })
     .catch(() => { throw new Error(memoryBlockReason({ status: "unknown" })); });
   let composition: { extensionPaths: string[]; noExtensions: boolean };
@@ -628,7 +639,14 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
       composition = { extensionPaths: explicit, noExtensions: true };
     }
   } finally { restore(); }
-  if (input.worker?.nativeProfile) return { ...composition, memoryWriteDir: null, ...roots };
+  if (input.worker?.nativeProfile) {
+    // Read stock settings for the admitted cwd, but keep native project dotenv
+    // in the stock process. The live root must verify the actual bank and scope.
+    const worker = input.worker.memory;
+    const privateMemory = worker
+      ? await workerMemoryComposition(worker, settings, await effectiveManagedMemory(settings, null), cwd, undefined, nativeProfile) : {};
+    return { ...composition, memoryWriteDir: null, ...roots, ...privateMemory };
+  }
   // Discovery can refuse an incompatible launch. Do not persist memory for it.
   const { readNativeSettings } = await import("./native-settings");
   const current = await readNativeSettings(settings).catch(() => { throw new Error(memoryBlockReason({ status: "unknown" })); });

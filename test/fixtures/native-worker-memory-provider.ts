@@ -100,11 +100,12 @@ export function nativeWorkerMemoryTurn(pi: ExtensionAPI, context: Context): Prom
   const f = memoryFixture;
   const role = process.env.OMP_SUPERAGENT_ROLE;
   const request = nativeRequestEnvelope(text);
+  const originalStart = `discord:2:${f.startId}:original`;
   const action = role === "head"
-    ? request?.requestId === f.startId && text.includes(f.start) ? "start"
+    ? (request?.requestId === f.startId || request?.requestId === originalStart) && text.includes(f.start) ? "start"
       : request?.requestId === f.recallId && text.includes(f.recall) ? "recall" : undefined
     : role === "lane"
-      ? request?.sourceId === f.startId && text.includes(f.start) ? "write"
+      ? (request?.sourceId === f.startId || request?.sourceId === originalStart) && text.includes(f.start) ? "write"
         : request?.sourceId === f.extendId && text.includes(f.extend) ? "extend"
         : !request && text.includes(f.seed) ? "seed" : undefined
       : undefined;
@@ -120,7 +121,7 @@ export function nativeWorkerMemoryTurn(pi: ExtensionAPI, context: Context): Prom
       turn.invoke(name, args, `ssh-memory:${action}:${name}:${context.messages.length}`);
     if (action === "start") {
       if (!turn.succeeded("lane_start")) return invoke("lane_start", {
-        sourceId: f.startId, title: "SSH worker project memory", cwd: process.cwd(),
+        sourceId: request?.requestId, title: "SSH worker project memory", cwd: process.cwd(),
         kickoff: "I will retain and learn the fixture's project facts on the enrolled worker.",
         brief: "Explicit project memory writes only.", model: f.model,
         modelReason: "The deterministic offline provider is the only fixture model.",

@@ -7,6 +7,7 @@ import type { NativeProfile } from "../omp/native-sessions";
 import { privateWorkerDirectory } from "./worker-checkout";
 import { reserveWorkerFactProofs, workerFactProofs } from "./worker-memory-proofs";
 import { WorkerRefusal } from "./worker-request";
+import { workerMemoryProjectSchema, workerRevisionSchema } from "./worker-wire";
 
 export const WORKER_MEMORY_WIRE_ENV = "OMP_SUPERAGENT_WORKER_MEMORY_WIRE";
 export const WORKER_MEMORY_ENV = "OMP_SUPERAGENT_WORKER_MEMORY";
@@ -21,15 +22,18 @@ export const workerMemoryBinding = Type.Object({
   bank: bankName,
   file: bankFile,
   proof: Type.Optional(bankFile),
+  project: Type.Optional(workerMemoryProjectSchema),
 }, strict);
 export type WorkerMemoryBinding = Readonly<Static<typeof workerMemoryBinding>>;
-const checkout = Type.Object({
+const checkoutPaths = {
   repoRoot: Type.String({ minLength: 1, maxLength: 4096 }),
   gitDir: Type.String({ minLength: 1, maxLength: 4096 }),
-  repoId: Type.String({ pattern: "^[0-9a-f]{64}(?![\\s\\S])" }),
-  revision: Type.String({ pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})(?![\\s\\S])" }),
-  subdir: Type.String({ maxLength: 2048 }),
-}, strict);
+};
+const checkout = Type.Union([
+  Type.Object({ ...checkoutPaths, repoId: workerMemoryProjectSchema.properties.repoId,
+    revision: workerRevisionSchema, subdir: Type.String({ maxLength: 2048 }) }, strict),
+  Type.Object({ ...checkoutPaths, ...workerMemoryProjectSchema.properties, project: workerMemoryProjectSchema }, strict),
+]);
 export type WorkerMemoryCheckout = Readonly<Static<typeof checkout>>;
 export type WorkerMemoryLaunch = {
   readonly key: string;
@@ -41,9 +45,18 @@ const identity = Type.Object({ key: storageKey, bank: bankName, file: bankFile, 
   agentDir: Type.String(), cwd: Type.String(), checkout }, strict);
 type MemoryIdentity = Readonly<Static<typeof identity>>;
 
+function checkoutProject(binding: WorkerMemoryCheckout) {
+  if (!("project" in binding)) return undefined;
+  const { project, repoId, subdir } = binding;
+  if (project.repoId !== repoId || project.subdir !== subdir)
+    throw new WorkerRefusal("Worker memory checkout does not match its project binding");
+  return project;
+}
+
 export function readWorkerMemoryIdentity(encoded: string): MemoryIdentity {
   const value: unknown = JSON.parse(encoded);
   if (!Value.Check(identity, value)) throw new WorkerRefusal("Worker memory launch identity is invalid");
+  checkoutProject(value.checkout);
   return value;
 }
 
@@ -91,6 +104,10 @@ export function checkWorkerMemoryFiles(paths: ReturnType<typeof workerMemoryPath
 export function prepareWorkerMemory(request: WorkerMemoryLaunch, launch: {
   readonly sessionFile: string; readonly cwd: string;
 }, plan: WorkerMemoryPlan) {
+  if (!Value.Check(checkout, request.checkout)) throw new WorkerRefusal("Worker memory launch checkout is invalid");
+  const project = checkoutProject(request.checkout);
+  if (request.previous && !Bun.deepEquals(request.previous.project, project))
+    throw new WorkerRefusal("Worker memory project binding changed");
   const { bank, profile: { agentDir, dataDir, sessionsDir } } = plan;
   const profile = createHash("sha256").update(JSON.stringify([agentDir, dataDir, sessionsDir])).digest("hex");
   if (request.previous && (request.previous.profile !== profile || request.previous.bank !== bank
@@ -119,7 +136,7 @@ export function prepareWorkerMemory(request: WorkerMemoryLaunch, launch: {
     }
   }
   return {
-    binding: { key: request.key, bank, profile, file, ...(proof && { proof }) },
+    binding: { key: request.key, bank, profile, file, ...(proof && { proof }), ...(project && { project }) },
     config: { mnemopi: { dbPath: paths.base } },
     env: {
       [WORKER_MEMORY_ENV]: JSON.stringify({ key: request.key, bank, file, proof, agentDir, cwd: launch.cwd, checkout: request.checkout }),

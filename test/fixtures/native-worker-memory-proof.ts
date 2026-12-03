@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, rename, rmdir, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { hostPaths, type Config } from "../../src/config/config";
 import { routeKey, type Lane } from "../../src/contracts";
@@ -61,6 +61,9 @@ async function embeddingLabels(file: string): Promise<string[]> {
  * Do not give the in-process chat-parity controller a synthetic sink. */
 export async function verifyNativeWorkerMemory(config: Config, options: {
   readonly workerHome: string; readonly workerCwd: string; readonly workerId: string; readonly path: string;
+  readonly directory?: string;
+  readonly betweenGenerations?: () => void;
+  readonly changeOrigin?: (changed: boolean) => void;
 }): Promise<void> {
   const { workerHome, workerCwd, workerId, path } = options;
   const home = config.stateDir;
@@ -100,7 +103,9 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     }
   };
   const send = (id: string, text: string) =>
-    messenger.deliver({ id, messageId: id, route, text, receivedAt: Date.now(), attachments: [] });
+    messenger.deliver({ id: options.directory && id === f.startId ? `discord:2:${id}:original` : id,
+      messageId: id, route, text, receivedAt: Date.now(), attachments: [] });
+  const startId = options.directory ? `discord:2:${f.startId}:original` : f.startId;
   let head: HostConnection | undefined, worker: HostConnection | undefined, ledger: Database | undefined;
   const laneForRoute = (): Lane | undefined => {
     const row = ledger?.query<LaneRow, [string]>(
@@ -143,11 +148,13 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     expect(imported.all()).toEqual([]);
     expectVectors([]);
 
-    await send(f.startId, `/head Start an enrolled remote lane to store the project fixture facts. ${f.start}`);
+    await send(f.startId, options.directory
+      ? `/head worker-path: ${workerId} ${options.directory}\nStore the project fixture facts. ${f.start}`
+      : `/head Start an enrolled remote lane to store the project fixture facts. ${f.start}`);
     const entered = join(workerMarker, f.entered);
     await wait(() => {
-      const launch = done.get(f.startId)?.state;
-      const handoff = done.get(`handoff:${f.startId}:lane`)?.state;
+      const launch = done.get(startId)?.state;
+      const handoff = done.get(`handoff:${startId}:lane`)?.state;
       if (launch === "uncertain" || launch === "cancelled" || handoff === "uncertain" || handoff === "cancelled") {
         throw new Error(`The native memory opening turn failed (HEAD ${launch}, worker handoff ${handoff})`);
       }
@@ -156,6 +163,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     const lane = laneForRoute();
     assert(lane?.remote && lane.sessionId && lane.pid, "No authenticated remote lane owns the held native turn");
     expect(lane).toMatchObject({ generation: 1, cwd: config.headCwd, remote: { workerId } });
+    if (options.directory) expect(lane.remote).toMatchObject({ directory: { requested: options.directory, cwd: workerCwd } });
     const journalMode = (await stat(lane.sessionFile)).mode & 0o777;
     expect(journalMode & 0o022).toBe(0);
     const registration = await lookupWorker(home, lane.remote);
@@ -199,6 +207,19 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     const first = await page(worker);
     expect(first.next).toBe(0);
     expect(first.records.map(row => row.content)).toEqual([f.retained, f.learned]);
+    if (options.directory) {
+      const moved = `${workerCwd}.original`;
+      await rename(workerCwd, moved);
+      try {
+        await mkdir(workerCwd, { mode: 0o700 });
+        try {
+          const refused = await readSettledMemory(worker);
+          expect(refused).toMatchObject({ success: false, error: "Worker memory is unavailable" });
+          expect(refused).not.toHaveProperty("data");
+        } finally { await rmdir(workerCwd); }
+      } finally { await rename(moved, workerCwd); }
+      expect((await page(worker)).records).toEqual(first.records);
+    }
     // Ordinary lane resume permits this mode in its owned directory, but
     // exporting facts still requires the native journal to reject group writes.
     await chmod(lane.sessionFile, journalMode | 0o020);
@@ -226,8 +247,19 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
       exitGeneration: lane.generation, uncertain: false, socket: false, pidAlive: false, ownerAlive: false,
       pid: null, sessionFile: true, sessionId: lane.sessionId,
     });
+    if (options.changeOrigin) {
+      options.changeOrigin(true);
+      try {
+        const blocked = await workerProbe(registration, ref);
+        expect(blocked).toMatchObject({ exitGeneration: lane.generation, sessionId: lane.sessionId });
+        expect(blocked).not.toHaveProperty("reopenActive");
+        expect(laneForRoute()?.generation).toBe(lane.generation);
+      } finally { options.changeOrigin(false); }
+      expect(await workerProbe(registration, ref)).toMatchObject({ reopenActive: 0, sessionId: lane.sessionId });
+    }
 
     const resumedGeneration = lane.generation + 1;
+    options.betweenGenerations?.();
     await send(f.extendId, `In this same lane, learn the final project fact. ${f.extend}`);
     await wait(() => done.get(f.extendId)?.state === "done"
       && messenger.sent.some(output => output.sourceId === f.extendId && output.text === f.laterReport),
