@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import { dirname, join } from "node:path";
 import { workerDirectoryBinding } from "../src/worker/worker-directory";
+import { attestWorkerDirectoryGit } from "../src/worker/worker-git-startup";
 import type { WorkerPolicy } from "../src/worker/worker-wire";
 
 async function withPolicy(run: (root: string, policy: WorkerPolicy) => Promise<void>): Promise<void> {
@@ -17,14 +18,31 @@ async function withPolicy(run: (root: string, policy: WorkerPolicy) => Promise<v
   }
 }
 
+function runGit(root: string, args: readonly string[]): void {
+  execFileSync("/usr/bin/git", args, {
+    env: { PATH: "/usr/bin:/bin", HOME: root, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    stdio: "pipe",
+  });
+}
+
 test.each([".", "objects"])("direct placement rejects a bare Git repository at %s", async subdir => {
   await withPolicy(async (root, policy) => {
     const bare = join(root, "bare");
-    execFileSync("/usr/bin/git", ["init", "--bare", "--quiet", "--template=", bare], {
-      env: { PATH: "/usr/bin:/bin", HOME: root, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
-      stdio: "pipe",
-    });
+    runGit(root, ["init", "--bare", "--quiet", "--template=", bare]);
     await expect(workerDirectoryBinding(policy, join(bare, subdir))).rejects.toThrow(/bare Git/);
+  });
+});
+
+test("directory Git attestation refuses an admitted worktree that Git now treats as bare", async () => {
+  await withPolicy(async (root, policy) => {
+    const cwd = join(root, "checkout");
+    runGit(root, ["init", "--quiet", "--template=", cwd]);
+    const binding = await workerDirectoryBinding(policy, cwd);
+    if (binding.gitDir === undefined) throw new Error("Expected a Git directory binding for the fixture");
+
+    runGit(root, ["-C", cwd, "config", "--local", "core.bare", "true"]);
+
+    await expect(attestWorkerDirectoryGit(cwd, binding)).rejects.toThrow(/Git layout or physical binding changed/);
   });
 });
 

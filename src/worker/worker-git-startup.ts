@@ -201,11 +201,17 @@ async function assertTrustedModules(checkout: GitCheckout, budget: { left: numbe
   })) throw new WorkerRefusal("Worker startup could not verify the enrolled submodule layout");
 }
 
-/** The admission helpers use Git plumbing only. Explicit native lane work may use enrolled local filters. */
-export async function assertWorkerGitDirectory(cwd: string, gitDir: string): Promise<void> {
-  await assertConfig({ cwd, gitDir }, false);
+/** Verify Git's effective layout with the same config policy at admission and live attestation. */
+export async function attestWorkerDirectoryGit(cwd: string, binding: WorkerDirectoryGitBinding): Promise<void> {
+  const { repoRoot, gitDir, gitMetadata } = binding;
+  await assertConfig({ cwd: repoRoot, gitDir }, false);
+  const layout = await gitWorkerRepository(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel",
+    "--absolute-git-dir", "--git-common-dir"]);
+  if (layout !== `${repoRoot}\n${gitMetadata.path}\n${gitDir}\n`)
+    throw new WorkerRefusal("Worker directory Git layout or physical binding changed");
 }
 
+/** Explicit native lane work may use enrolled local filters. */
 export async function assertWorkerGitStartup(repo: WorkerRepo): Promise<void> {
   const checkout: GitCheckout = { cwd: repo.cwd, gitDir: join(repo.cwd, ".git") };
   await assertConfig(checkout, repo.trustedCheckout === true);

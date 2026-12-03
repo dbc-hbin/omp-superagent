@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { Type, type Static } from "@sinclair/typebox/type";
-import { assertWorkerGitRead, assertWorkerGitStartup, workerDirectoryGitBinding } from "./worker-git-startup";
+import { assertWorkerGitRead, assertWorkerGitStartup, attestWorkerDirectoryGit, workerDirectoryGitBinding } from "./worker-git-startup";
 import { gitWorkerRepository, workerCurrentRevision, workerIndexHasOrdinaryFiles, workerMemoryRepositoryMatches,
   workerRepositoryHead, workerRepositoryIdentity } from "./worker-repository";
 import { WorkerRefusal } from "./worker-request";
@@ -129,6 +129,13 @@ export function matchesWorkerCheckoutDirectory(cwd: string, pin: WorkerCheckoutP
     && workerCheckoutIdentity(pin.repoRoot, pin.gitDir, cwd) === pin.checkoutIdentity;
 }
 
+export async function assertWorkerDirectoryCheckout(cwd: string, pin: Extract<WorkerCheckoutPin, { directory: unknown }>,
+  attempt: string | undefined): Promise<void> {
+  if (pin.directory.git) await attestWorkerDirectoryGit(cwd, pin.directory.git);
+  if (!matchesWorkerCheckoutDirectory(cwd, pin, attempt))
+    throw new WorkerRefusal("Worker directory changed during checkout verification");
+}
+
 function nativeWorkerDirectoryIdentity(): string {
   // "." denotes the directory stock OMP actually entered, even if its
   // former pathname (still in session metadata) now names another inode.
@@ -140,8 +147,9 @@ function nativeWorkerDirectoryIdentity(): string {
 export async function attestWorkerCheckout(cwd: string, pin: WorkerCheckoutPin, attempt: string | undefined): Promise<WorkerCheckoutProof> {
   if ("directory" in pin) {
     const directoryIdentity = nativeWorkerDirectoryIdentity();
-    if (directoryIdentity !== pin.directory.identity || !matchesWorkerCheckoutDirectory(cwd, pin, attempt))
+    if (directoryIdentity !== pin.directory.identity)
       throw new WorkerRefusal("Worker directory changed during native attestation");
+    await assertWorkerDirectoryCheckout(cwd, pin, attempt);
     const { git } = pin.directory;
     return { directoryIdentity, ...(git && { git: {
       checkoutIdentity: git.checkoutIdentity, gitMetadataIdentity: git.gitMetadata.identity,

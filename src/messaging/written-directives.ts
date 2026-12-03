@@ -59,6 +59,9 @@ export function readWorkerPlacementDirective(input: Inbound): (WorkerPlacementIn
   const end = header[0].length + match[0].length;
   if ((!current && !isOriginalMessage(input)) || !hasWrittenDirectivePrefix(input, text.slice(0, end))) return null;
   if (current) return { worker: match[1], repoId: match[2], subdir: writtenDirectiveText(input, match[3] ?? ""), end };
+  const writtenPrefix = input.ownerWrittenPrefix;
+  if (input.route.platform === "kakao" && (writtenPrefix === undefined || !Number.isSafeInteger(writtenPrefix)
+    || writtenPrefix < end || writtenPrefix > text.length)) return null;
   if (input.discordOriginalText !== undefined) {
     // Removing an edge address must not promote a later physical line.
     const lineBreak = /[\r\n\u2028\u2029]/u;

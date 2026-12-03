@@ -185,6 +185,8 @@ struct Inbound<'a> {
     route: Route,
     message_id: &'a str,
     text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_written_prefix: Option<usize>,
     received_at: u64,
     attachments: [Value; 0],
 }
@@ -208,6 +210,14 @@ impl Policy {
             route: self.route(),
             message_id: &item.log_id,
             text,
+            owner_written_prefix: crate::commands::needs_written_prefix(text).then(|| {
+                let leading = &item.text[..item.text.len() - item.text.trim_start().len()];
+                if leading.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
+                    text.encode_utf16().count()
+                } else {
+                    0
+                }
+            }),
             received_at: item.received_at_ms,
             attachments: [],
         };

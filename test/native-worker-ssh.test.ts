@@ -934,14 +934,21 @@ sshTest("opt-in direct SSH opens a non-Git directory, refuses its replacement, a
     async prepare({ target, agent, repo, git }) {
       cwd = join(target, "worker notes");
       await mkdir(cwd, { mode: 0o700 });
-      primary = join(target, "local git");
+      primary = join(target, "git projects", "local git");
       linked = join(target, "linked git");
-      await mkdir(primary, { mode: 0o700 });
+      await mkdir(primary, { mode: 0o700, recursive: true });
       git(primary, "init", "-q");
       git(primary, "remote", "add", "origin", "https://example.invalid/worker/path-metadata.git");
       git(primary, "-c", "user.name=Direct fixture", "-c", "user.email=fixture@example.invalid",
         "commit", "--allow-empty", "-qm", "Initial");
       git(primary, "worktree", "add", "--detach", linked, "HEAD");
+      const scratch = join(target, "originless git");
+      await mkdir(scratch, { mode: 0o700 });
+      git(scratch, "init", "-q");
+      git(scratch, "-c", "user.name=Direct fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-qm", "Initial");
+      git(scratch, "worktree", "add", "--detach", join(target, "originless linked"), "HEAD");
+      await writeFile(join(target, "originless linked", "untracked.txt"), "Keep this untracked file.\n");
       revision = execFileSync("/usr/bin/git", ["-C", primary, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
       await writeFile(join(linked, "untracked.txt"), "An unregistered worker checkout has local changes.\n");
       await writeFile(join(agent, "config.yml"), JSON.stringify({ ...offlineMnemopi, models: { offline: true },
@@ -954,6 +961,8 @@ sshTest("opt-in direct SSH opens a non-Git directory, refuses its replacement, a
       assert.ok(remote && "directory" in remote);
       const reg = await lookupWorker(config.stateDir, remote);
       await verifyDirectLane(config, workerId, path, { placement: { worker: workerId }, workerCwd: cwd, requestedDirectory: requested });
+      expect((await workerDescribeDirectory(reg, "~/originless linked")).directory.cwd)
+        .toBe(join(dirname(cwd), "originless linked"));
 
       const layout = await workerDescribeDirectory(reg, "~/linked git");
       expect(layout.directory.cwd).toBe(linked);
@@ -973,9 +982,18 @@ sshTest("opt-in direct SSH opens a non-Git directory, refuses its replacement, a
         expect(state.workerCheckoutProof).toMatchObject({ directoryIdentity: ref.directory.identity,
           git: { gitMetadataIdentity: `${dev}:${ino}` } });
         expect(await workerDescribe(reg, exact)).toMatchObject({ checkoutBusy: true, active: 1 });
+        const configFile = join(primary, ".git", "config");
+        const originalConfig = await readFile(configFile);
+        const refused = { success: false, code: "worker_checkout_unverified" };
+        try {
+          execFileSync("/usr/bin/git", ["config", "--file", configFile, "core.worktree", cwd]);
+          await expect(workerConnect(reg, ref)).rejects.toThrow();
+          expect(await host.request({ type: "prompt", message: "Do not use the redirected worktree." })).toMatchObject(refused);
+        } finally {
+          await writeFile(configFile, originalConfig);
+        }
         await writeFile(marker, `gitdir: ${join(primary, ".git")}\n`);
         await expect(workerConnect(reg, ref)).rejects.toThrow();
-        const refused = { success: false, code: "worker_checkout_unverified" };
         expect(await host.request({ type: "prompt", message: "Do not use the replacement metadata." })).toMatchObject(refused);
         expect(await host.request({ type: "goal", op: "resume" })).toMatchObject(refused);
       } finally {
@@ -986,6 +1004,43 @@ sshTest("opt-in direct SSH opens a non-Git directory, refuses its replacement, a
       const after = await workerDescribe(reg, exact);
       expect(after.active).toBe(0);
       expect(after.checkoutBusy).toBeUndefined();
+
+      const group = (await workerDescribeDirectory(reg, "~/git projects")).directory;
+      const parentRef = { laneId: "lane-enrolled-parent", generation: 1, directory: group };
+      const launch = { model: "socket-host-smoke/local", subagentConcurrency: 1 };
+      const runAndExit = async (ref: WorkerLaneRef) => {
+        await workerOpen(reg, ref, launch);
+        await shutdownFixture(await workerConnect(reg, ref));
+      };
+      await runAndExit(parentRef);
+      expect(await workerDescribe(reg, exact)).toMatchObject({ active: 0 });
+      const parentExit = await workerProbe(reg, parentRef);
+      expect(parentExit).toMatchObject({ exitGeneration: 1, reopenActive: 0, uncertain: false });
+      // A different lane on the same directory exits while neither controller is
+      // observing it. The old pinned lane's probe can retire the competing lease.
+      await runAndExit({ ...parentRef, laneId: "lane-enrolled-parent-other" });
+      expect(await workerProbe(reg, parentRef)).toMatchObject({
+        sessionId: parentExit.sessionId, exitGeneration: 1, reopenActive: 0, uncertain: false,
+      });
     },
   });
 }, 180_000);
+
+sshTest("direct path-only SSH enrollment advertises an owned directory with no enrolled repository", async () => {
+  let selected = "";
+  await withDirectWorker({
+    pathPlacement: true,
+    async prepare({ target }) {
+      selected = join(target, "notes");
+      await mkdir(selected, { mode: 0o700 });
+      return [];
+    },
+    async verify({ config, workerId }) {
+      const remote = await selectWorkerPlacement(config, config.headCwd, { worker: workerId, workerDirectory: "~/notes" });
+      assert.ok(remote && "directory" in remote);
+      const reg = await lookupWorker(config.stateDir, remote);
+      expect((await workerDescribeDirectory(reg, "~/notes")).directory.cwd).toBe(selected);
+      expect(reg.description.repos).toEqual([]);
+    },
+  });
+}, 60_000);

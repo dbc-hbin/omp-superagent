@@ -4,7 +4,7 @@ import { Value } from "@sinclair/typebox/value";
 import { HostConnection } from "../omp/host";
 import { readExitRecord } from "../omp/exit-record";
 import { NativeJournalFormatError, readNativeSessionId } from "../omp/native-journal";
-import { matchesWorkerCheckoutDirectory, matchesWorkerCheckoutProof, ownsCheckout, privateWorkerDirectory, syncDirectory,
+import { assertWorkerDirectoryCheckout, matchesWorkerCheckoutDirectory, matchesWorkerCheckoutProof, ownsCheckout, privateWorkerDirectory, syncDirectory,
   type WorkerCheckoutPin } from "./worker-checkout";
 import { workerExit, workerReaped, type WorkerIdentity, type WorkerJournalDirectory, type WorkerLedger, type WorkerReceipt } from "./worker-ledger";
 import { WorkerRefusal } from "./worker-request";
@@ -175,10 +175,11 @@ export async function attestWorkerHost(paths: WorkerPaths, files: WorkerFiles, r
   const checkoutPin = workerCheckoutPin(receipt);
   const { connection, identity, state } = await HostConnection.open(paths.socketPath);
   try {
+    if (checkoutPin && "directory" in checkoutPin)
+      await assertWorkerDirectoryCheckout(checkoutPin.directory.cwd, checkoutPin, attempt);
     if (!("workerAttempt" in state) || state.workerAttempt !== receipt.attempt ||
       checkoutPin && (!matchesWorkerCheckoutProof(checkoutPin, state.workerCheckoutProof) ||
-        !matchesWorkerCheckoutDirectory("directory" in checkoutPin ? checkoutPin.directory.cwd
-          : join(checkoutPin.repoRoot, checkoutPin.subdir), checkoutPin, attempt)) ||
+        !("directory" in checkoutPin) && !matchesWorkerCheckoutDirectory(join(checkoutPin.repoRoot, checkoutPin.subdir), checkoutPin, attempt)) ||
       typeof state.loadedSuperkitPath !== "string" || !state.loadedSuperkitPath.startsWith("/") || identity.pid === identity.ownerPid ||
       identity.sessionFile !== paths.sessionFile || identity.sessionId !== files.sessionId ||
       receipt.sessionId !== null && identity.sessionId !== receipt.sessionId || !sameFile(identity, files.socket) ||

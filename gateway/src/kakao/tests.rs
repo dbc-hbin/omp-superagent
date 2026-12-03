@@ -378,6 +378,13 @@ fn inbound_requires_exact_owner_identity() -> Result<()> {
     assert!(policy.inbound(&item("777", "42", "05", "hi")).is_none());
     assert!(policy.inbound(&item("777", "42", "5", "   ")).is_none());
     assert!(Policy::new("42", "42", "777").is_err());
+    let directive = "/head worker-path: lab ~/😀\nRead the notes.";
+    let written = policy.inbound(&item("777", "42", "5", &format!(" \t{directive} "))).unwrap();
+    assert_eq!(written["input"]["text"], directive);
+    assert_eq!(written["input"]["ownerWrittenPrefix"], directive.encode_utf16().count());
+    let promoted = policy.inbound(&item("777", "42", "5", &format!("\n{directive}"))).unwrap();
+    assert_eq!(promoted["input"]["text"], directive);
+    assert_eq!(promoted["input"]["ownerWrittenPrefix"], 0);
     Ok(())
 }
 

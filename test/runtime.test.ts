@@ -1845,11 +1845,12 @@ describe("remote lane ownership", () => {
     expect(f.launched).toEqual([]);
   });
 
-  test.each(["model-only path", "Discord interaction", "Discord edit", "Slack quote",
+  test.each(["model-only path", "Discord interaction", "Discord edit", "Slack quote", "Kakao trimmed line", "Kakao unverified prefix",
     "path on next line", "command after blank line", "Discord address on earlier line"] as const)(
     "worker-path cannot open a lane without a physical owner-written path: %s", async variant => {
       const f = remoteFixture({ busy: true });
       f.config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CALLOWED"] };
+      f.config.kakao = { bridgeUrl: "http://127.0.0.1:8080", tokenEnv: "TEST_KAKAO", botUserId: "900", ownerId: "42", chatId: "777" };
       const requested = "/worker/notes";
       const task = `worker-path: lab ${requested}\nKeep the existing notes.`;
       const discord = route("31");
@@ -1863,6 +1864,10 @@ describe("remote lane ownership", () => {
           ? { ...headMessage("1750000000.000002", route("1750000000.000001", { platform: "slack", accountId: "TTEAM:UBOT",
             authorityId: "UOWNER", guildId: "TTEAM", channelId: "CALLOWED" }), task),
             id: "slack:TTEAM:UBOT:CALLOWED:1750000000.000002:original", ownerWrittenPrefix: "/head ".length }
+        : variant === "Kakao trimmed line" || variant === "Kakao unverified prefix"
+          ? { ...headMessage("5101", route(null, { platform: "kakao", accountId: "900", authorityId: "42",
+            guildId: null, channelId: "777" }), task), id: "kakao:900:777:5101",
+            ...(variant === "Kakao trimmed line" && { ownerWrittenPrefix: 0 }) }
           : { ...message("5101", discord, discordText),
             id: variant === "Discord edit" ? "discord:2:5101:edit:1750000000:digest" : "discord:2:5101:original",
             ...(variant === "Discord address on earlier line" && { discordOriginalText: `<@2>\n${discordText}` }) };
@@ -1941,11 +1946,11 @@ describe("remote lane ownership", () => {
     },
   );
 
-  test.each(["matching pin", "other path", "other worker", "local lane", "derived source"] as const)(
+  test.each(["matching pin", "other path", "other worker", "local lane", "derived source", "edited directive"] as const)(
     "worker-path resume requires the exact original source and pinned worker directory: %s", async variant => {
       const f = remoteFixture({ stream: true });
       const from = route("31");
-      const local = variant === "local lane";
+      const local = variant === "local lane" || variant === "edited directive";
       const initial = { ...headMessage("5124", from, local ? "Start here." : "worker-path: lab ~/notes\nStart here."),
         id: "discord:2:5124:original" };
       await f.runtime.start();
@@ -1967,7 +1972,13 @@ describe("remote lane ownership", () => {
       const original = { ...headMessage("5125", from, `worker-path: ${worker} ${path}\nResume the notes goal.`),
         id: "discord:2:5125:original" };
       await admit(f.runtime, original);
-      const sourceId = variant === "derived source" ? `handoff:${initial.id}:lane` : original.id;
+      const edit = { ...headMessage("5125", from, "Resume the notes goal."), id: "discord:2:5125:edit:1750000001:changed" };
+      if (variant === "edited directive") {
+        await admit(f.runtime, edit);
+        expect(f.store.ownerSource(edit.id)?.id).toBe(edit.id);
+      }
+      const sourceId = variant === "derived source" ? `handoff:${initial.id}:lane`
+        : variant === "edited directive" ? edit.id : original.id;
       if (variant === "derived source") expect(f.store.input(sourceId)?.state).toBe("done");
       const receiptId = `resume:${sourceId}:${lane.id}`;
       const resumed = f.runtime.resume(lane.id, sourceId);
@@ -1980,7 +1991,8 @@ describe("remote lane ownership", () => {
         expect(f.store.input(receiptId)).toMatchObject({ target: lane.id, state: "submitted" });
         expect(host.commands.filter(command => command.type === "goal" && command.op === "resume")).toHaveLength(1);
       } else {
-        await expect(resumed).rejects.toThrow(variant === "derived source" ? "not a derived input" : "durable placement");
+        await expect(resumed).rejects.toThrow(variant === "derived source" || variant === "edited directive"
+          ? "not a derived input" : "durable placement");
         expect(host.state.goal?.goal?.status).toBe("paused");
         expect(f.store.lane(lane.id)?.workState).toBe("paused");
         expect(f.store.input(receiptId)).toBeNull();

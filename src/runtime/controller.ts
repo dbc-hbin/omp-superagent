@@ -3939,7 +3939,9 @@ export class Superagent {
   }
 
   private assertOriginalWorkerPathSource(sourceId: string, original: InputRecord | null): void {
-    if (original && original.id !== sourceId && workerPlacementDirectiveKind(original.text) === "worker-path")
+    if (!original) return;
+    const first = original.messageId === null ? original : this.store.firstAdmittedMessage(original.route, original.messageId) ?? original;
+    if (first.id !== sourceId && workerPlacementDirectiveKind(first.text) === "worker-path")
       throw new Error("Worker-path work requires its original owner source, not a derived input");
   }
 

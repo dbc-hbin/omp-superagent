@@ -1,13 +1,13 @@
 import { Database } from "bun:sqlite";
 import { closeSync, constants, fstatSync, lstatSync, openSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { Type, type Static, type TProperties } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { workerOwnerWasNotSpawned } from "../omp/host";
 import { releaseCheckout, workerCheckoutIdentity, workerDirectoryIdentity } from "./worker-checkout";
 import { workerMemoryBinding, type WorkerMemoryBinding } from "./worker-memory-storage";
+import { workerPathsOverlap } from "./worker-mount-boundary";
 import { WorkerRefusal } from "./worker-request";
-import { workerPathContains } from "./worker-trust";
 import { workerCheckoutSchema, workerDirectorySchema, workerWorkspace, type WorkerDirectoryWorkspace,
   type WorkerGitWorkspace, type WorkerLaneRef, type WorkerPolicy } from "./worker-wire";
 
@@ -108,37 +108,22 @@ function sealBinding(ref: WorkerLaneRef, repoRoot: string): Omit<WorkerSeal, "ge
   return { repoRoot, repoId, revision, subdir, workerCheckout: workerCheckout ?? null };
 }
 
-function sharesAncestor(identity: string, candidate: string): boolean {
-  for (let path = candidate; ; path = dirname(path)) {
-    if (workerDirectoryIdentity(path) === identity) return true;
-    if (dirname(path) === path) return false;
-  }
-}
-
-function conflictsWith(root: string, identity: string | undefined, candidates: readonly string[]): boolean {
-  if (!identity) return true;
-  for (const candidate of candidates) {
-    const candidateIdentity = workerDirectoryIdentity(candidate);
-    if (!candidateIdentity || workerPathContains(root, candidate) || workerPathContains(candidate, root)
-      // realpath can preserve different spellings on a case-insensitive volume.
-      || sharesAncestor(identity, candidate) || sharesAncestor(candidateIdentity, root)) return true;
-  }
-  // A moved or replaced root can now live below an otherwise unrelated path.
-  // Do not declare the paths independent unless the active binding is still there.
-  return workerDirectoryIdentity(root) !== identity;
-}
-
-function workspacesOverlap(workspace: WorkspaceLease, active: WorkerReceipt): boolean {
+function workspacesOverlap(workspace: WorkspaceLease, active: WorkerReceipt, overlaps: ReturnType<typeof workerPathsOverlap>): boolean {
   // Exact Git placement keeps its registered repository and checkout lease semantics.
   if ("repoId" in workspace && "repoId" in active) return workspace.repoId === active.repoId;
 
   const [checkoutRoot, checkoutGit, checkoutCwd] = active.checkoutIdentity?.split("/") ?? [];
   const activeRoot = "directory" in active && !active.gitDir ? active.directory.identity : checkoutRoot;
   const candidates = workspace.gitDir ? [workspace.repoRoot, workspace.gitDir] : [workspace.repoRoot];
-  if (conflictsWith(active.repoRoot, activeRoot, candidates)) return true;
+  if (!activeRoot || active.gitDir && !checkoutGit) return true;
+  for (const path of candidates) {
+    const identity = workerDirectoryIdentity(path);
+    if (!identity || overlaps({ path: active.repoRoot, identity: activeRoot }, { path, identity })
+      || active.gitDir && checkoutGit && overlaps({ path: active.gitDir, identity: checkoutGit }, { path, identity })) return true;
+  }
   if (!active.gitDir) return false;
   const cwd = "directory" in active ? active.directory.cwd : join(active.repoRoot, active.subdir);
-  return conflictsWith(active.gitDir, checkoutGit, candidates) || workerDirectoryIdentity(cwd) !== checkoutCwd
+  return workerDirectoryIdentity(cwd) !== checkoutCwd
     || ("directory" in active && active.gitMetadata !== undefined
       && workerDirectoryIdentity(active.gitMetadata.path) !== active.gitMetadata.identity);
 }
@@ -166,7 +151,12 @@ export class WorkerLedger {
   }
 
   static workspaceBusy(policy: WorkerPolicy, workspace: WorkspaceLease): boolean {
-    return WorkerLedger.#readActive(policy).some(active => workspacesOverlap(workspace, active));
+    const overlaps = workerPathsOverlap();
+    return WorkerLedger.#readActive(policy).some(active => workspacesOverlap(workspace, active, overlaps));
+  }
+
+  static workspacesOverlap(workspace: WorkspaceLease, active: WorkerReceipt): boolean {
+    return workspacesOverlap(workspace, active, workerPathsOverlap());
   }
 
   static #readActive(policy: WorkerPolicy): readonly WorkerReceipt[] {
@@ -278,7 +268,8 @@ export class WorkerLedger {
       const active = this.active();
       if (active.length >= this.#capacity) throw new WorkerRefusal("Worker Host capacity is occupied");
       const workspace = { ...lane, repoRoot };
-      if (active.some(other => workspacesOverlap(workspace, other)))
+      const overlaps = workerPathsOverlap();
+      if (active.some(other => workspacesOverlap(workspace, other, overlaps)))
         throw new WorkerRefusal("An independent worker lane already reserves an overlapping workspace");
       // A direct path can compete with exact Git before the external claim exists.
       const pinnedCheckout = current?.checkoutIdentity ?? checkoutIdentity
