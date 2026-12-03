@@ -1156,7 +1156,7 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
                 && !options.pr_review_only && options.worker_result_workspace.is_none(),
             "Worker-current checkout requires an owned worker launch"
         );
-        pin.verify_directories(Some(&options.cwd)).await?;
+        pin.verify_directories(Some(&options.cwd), worker_attempt.as_deref()).await?;
     }
     // For an enrolled worker the stock CLI receives --cwd explicitly. Start
     // its runtime in private state so eager loader inputs aren't taken from
@@ -1278,7 +1278,7 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
             // A pinned worker Host must not accept even a pipelined prompt
             // until its exact native session has confirmed the admitted pin.
             activate(&owner, &manifest).await?;
-            pin.verify_directories(Some(&options.cwd)).await?;
+            pin.verify_directories(Some(&options.cwd), worker_attempt.as_deref()).await?;
         }
         BoundSocket::listen(&options.socket_path).await
     }

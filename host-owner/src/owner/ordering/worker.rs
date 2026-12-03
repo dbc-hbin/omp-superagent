@@ -1,5 +1,5 @@
 use super::*;
-use crate::worker_checkout::GitCheckoutProof;
+use crate::worker_checkout::{DirectoryGitProof, GitCheckoutProof};
 
 fn worker_identity() -> OnceLock<Identity> {
     ordinary_identity(true)
@@ -98,21 +98,34 @@ async fn expect_refusal(peer: &mut Wire, frame: Value) {
 
 #[tokio::test]
 async fn pinned_worker_peer_rejects_pipelined_work_before_stock_dispatch() {
-    for pin in [
-        CheckoutProof::Git(GitCheckoutProof {
+    for (pin, replaced_proof) in [
+        (CheckoutProof::Git(GitCheckoutProof {
             checkout_identity: "1:2/1:3/1:2".to_owned(),
             revision: "a".repeat(40),
-        }),
-        CheckoutProof::Directory { directory_identity: "1:2".to_owned() },
+        }), None),
+        (CheckoutProof::Directory { directory_identity: "1:2".to_owned(), git: None },
+            Some(json!({"directoryIdentity": "1:3"}))),
+        (
+            CheckoutProof::Directory {
+                directory_identity: "1:2".to_owned(),
+                git: Some(DirectoryGitProof {
+                    checkout_identity: "1:2/1:3/1:2".to_owned(),
+                    git_metadata_identity: "1:4".to_owned(),
+                }),
+            },
+            Some(json!({"directoryIdentity": "1:2", "git": {
+                "checkoutIdentity": "1:2/1:3/1:2", "gitMetadataIdentity": "1:5",
+            }})),
+        ),
     ] {
         let mut identity = worker_identity();
         let owned = identity.get_mut().unwrap();
-        let rejected = match &pin {
-            CheckoutProof::Git(_) => json!({"success": false}),
-            CheckoutProof::Directory { .. } => json!({"success": true, "data": {
+        let rejected = match replaced_proof {
+            None => json!({"success": false}),
+            Some(proof) => json!({"success": true, "data": {
                 "sessionId": owned.session_id, "sessionFile": owned.session_file,
                 "hostPid": 1, "workerAttempt": owned.worker_attempt,
-                "workerCheckoutProof": {"directoryIdentity": "1:3"},
+                "workerCheckoutProof": proof,
             }}),
         };
         owned.worker_checkout_proof = Some(pin);

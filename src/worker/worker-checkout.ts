@@ -1,13 +1,13 @@
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { Type, type Static } from "@sinclair/typebox/type";
-import { assertWorkerGitRead, assertWorkerGitStartup } from "./worker-git-startup";
+import { assertWorkerGitRead, assertWorkerGitStartup, workerDirectoryGitBinding } from "./worker-git-startup";
 import { gitWorkerRepository, workerCurrentRevision, workerIndexHasOrdinaryFiles, workerMemoryRepositoryMatches,
   workerRepositoryHead, workerRepositoryIdentity } from "./worker-repository";
 import { WorkerRefusal } from "./worker-request";
 import { trustedWorkerPath } from "./worker-trust";
 import { workerCheckoutSchema, workerDirectorySchema, workerRevisionSchema,
-  type WorkerDirectory, type WorkerGitWorkspace, type WorkerPolicy, type WorkerRepo } from "./worker-wire";
+  type WorkerGitWorkspace, type WorkerPolicy, type WorkerRepo } from "./worker-wire";
 
 const workerGitCheckoutPinSchema = Type.Object({
   repoRoot: Type.String(), gitDir: Type.String(), subdir: Type.String(), repoId: Type.String(),
@@ -15,25 +15,30 @@ const workerGitCheckoutPinSchema = Type.Object({
 }, { additionalProperties: false });
 const directoryPinFields = workerDirectorySchema.properties;
 const workerDirectoryPinSchema = Type.Object({
-  directory: Type.Object({ cwd: directoryPinFields.cwd, identity: directoryPinFields.identity },
-    { additionalProperties: false }),
+  directory: Type.Object({
+    cwd: directoryPinFields.cwd, identity: directoryPinFields.identity,
+    git: Type.Optional(Type.Object({
+      repoRoot: Type.String(), gitDir: Type.String(), checkoutIdentity: workerCheckoutSchema,
+      gitMetadata: Type.Object({ path: Type.String(), identity: directoryPinFields.identity }, { additionalProperties: false }),
+    }, { additionalProperties: false })),
+  }, { additionalProperties: false }),
 }, { additionalProperties: false });
 export const workerCheckoutPinSchema = Type.Union([workerGitCheckoutPinSchema, workerDirectoryPinSchema]);
 type WorkerGitCheckoutPin = Readonly<Static<typeof workerGitCheckoutPinSchema>>;
-type WorkerDirectoryPin = { readonly directory: Pick<WorkerDirectory, "cwd" | "identity"> };
-export type WorkerCheckoutPin = WorkerGitCheckoutPin | WorkerDirectoryPin;
+export type WorkerCheckoutPin = WorkerGitCheckoutPin | Readonly<Static<typeof workerDirectoryPinSchema>>;
 export type WorkerCheckoutProof = Pick<WorkerGitCheckoutPin, "checkoutIdentity" | "revision"> |
-  { readonly directoryIdentity: string };
-
-export function workerDirectoryPin({ cwd, identity }: WorkerDirectoryPin["directory"]): WorkerDirectoryPin {
-  return { directory: { cwd, identity } };
-}
+  { readonly directoryIdentity: string; readonly git?: {
+    readonly checkoutIdentity: string; readonly gitMetadataIdentity: string;
+  } };
 
 export function matchesWorkerCheckoutProof(pin: WorkerCheckoutPin, proof: WorkerCheckoutProof | undefined): boolean {
   if (!proof || typeof proof !== "object") return false;
-  return "directory" in pin
-    ? "directoryIdentity" in proof && proof.directoryIdentity === pin.directory.identity
-    : "checkoutIdentity" in proof && proof.checkoutIdentity === pin.checkoutIdentity && proof.revision === pin.revision;
+  if (!("directory" in pin))
+    return "checkoutIdentity" in proof && proof.checkoutIdentity === pin.checkoutIdentity && proof.revision === pin.revision;
+  const { identity, git } = pin.directory;
+  return "directoryIdentity" in proof && proof.directoryIdentity === identity && (git
+    ? proof.git?.checkoutIdentity === git.checkoutIdentity && proof.git?.gitMetadataIdentity === git.gitMetadata.identity
+    : proof.git === undefined);
 }
 
 export function privateWorkerDirectory(directory: string, create = false): boolean {
@@ -110,8 +115,16 @@ export function workerCheckoutIdentity(repoRoot: string, gitDir: string, cwd: st
   }
 }
 
-export function matchesWorkerCheckoutDirectory(cwd: string, pin: WorkerCheckoutPin): boolean {
-  if ("directory" in pin) return pin.directory.cwd === cwd && workerDirectoryIdentity(cwd) === pin.directory.identity;
+export function matchesWorkerCheckoutDirectory(cwd: string, pin: WorkerCheckoutPin, attempt: string | undefined): boolean {
+  if ("directory" in pin) {
+    const { identity, git } = pin.directory;
+    if (pin.directory.cwd !== cwd || workerDirectoryIdentity(cwd) !== identity) return false;
+    const observed = workerDirectoryGitBinding(cwd);
+    if (!git) return observed === undefined;
+    return !!attempt && observed?.repoRoot === git.repoRoot && observed.gitDir === git.gitDir
+      && observed.checkoutIdentity === git.checkoutIdentity && observed.gitMetadata.path === git.gitMetadata.path
+      && observed.gitMetadata.identity === git.gitMetadata.identity && ownsCheckout({ gitDir: git.gitDir, attempt });
+  }
   return join(pin.repoRoot, pin.subdir) === cwd && join(pin.repoRoot, ".git") === pin.gitDir
     && workerCheckoutIdentity(pin.repoRoot, pin.gitDir, cwd) === pin.checkoutIdentity;
 }
@@ -124,12 +137,15 @@ function nativeWorkerDirectoryIdentity(): string {
 }
 
 /** Re-attest the physical workspace (and Git base, when pinned) for the exact native session. */
-export async function attestWorkerCheckout(cwd: string, pin: WorkerCheckoutPin): Promise<WorkerCheckoutProof> {
+export async function attestWorkerCheckout(cwd: string, pin: WorkerCheckoutPin, attempt: string | undefined): Promise<WorkerCheckoutProof> {
   if ("directory" in pin) {
     const directoryIdentity = nativeWorkerDirectoryIdentity();
-    if (directoryIdentity !== pin.directory.identity || !matchesWorkerCheckoutDirectory(cwd, pin))
+    if (directoryIdentity !== pin.directory.identity || !matchesWorkerCheckoutDirectory(cwd, pin, attempt))
       throw new WorkerRefusal("Worker directory changed during native attestation");
-    return { directoryIdentity };
+    const { git } = pin.directory;
+    return { directoryIdentity, ...(git && { git: {
+      checkoutIdentity: git.checkoutIdentity, gitMetadataIdentity: git.gitMetadata.identity,
+    } }) };
   }
   const observe = () => {
     const nativeIdentity = nativeWorkerDirectoryIdentity();

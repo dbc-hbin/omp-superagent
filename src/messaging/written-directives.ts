@@ -39,26 +39,32 @@ export function hasWrittenDirectivePrefix(input: Inbound, prefix: string, allowL
     && input.routingText?.startsWith(prefix) === true;
 }
 
-const workerPlacementHeader = /^\s*\/head[ \t\r\n]+(worker-current|worker-path):/u;
+const workerPlacementHeader = /^(?:[ \t]*\/head[ \t]+(?<path>worker-path)|\s*\/head[ \t\r\n]+worker-current):/u;
 
 export function workerPlacementDirectiveKind(text: string): "worker-current" | "worker-path" | null {
   const header = workerPlacementHeader.exec(text);
-  return header ? (header[1] === "worker-current" ? "worker-current" : "worker-path") : null;
+  return header ? (header.groups?.path ? "worker-path" : "worker-current") : null;
 }
 
 export function readWorkerPlacementDirective(input: Inbound): (WorkerPlacementIntent & { readonly end: number }) | null {
   const { text } = input;
   const header = workerPlacementHeader.exec(text);
   if (!header) return null;
-  const current = header[1] === "worker-current";
+  const current = !header.groups?.path;
   const fields = current
     ? /^[ \t]+([A-Za-z0-9_-]{1,128})[ \t]+([a-f0-9]{64})(?:[ \t]+([^\r\n]*\S))?(?:\r?\n|$)/u
-    : /^[ \t]+([A-Za-z0-9_-]{1,128})[ \t]+([^\r\n]+)(?:\r?\n|$)/u;
+    : /^[ \t]+([A-Za-z0-9_-]{1,128})[ \t]+([^\r\n\u2028\u2029]+)(?:\r?\n|$)/u;
   const match = fields.exec(text.slice(header[0].length));
   if (!match?.[1] || !match[2]) return null;
   const end = header[0].length + match[0].length;
   if ((!current && !isOriginalMessage(input)) || !hasWrittenDirectivePrefix(input, text.slice(0, end))) return null;
   if (current) return { worker: match[1], repoId: match[2], subdir: writtenDirectiveText(input, match[3] ?? ""), end };
+  if (input.discordOriginalText !== undefined) {
+    // Removing an edge address must not promote a later physical line.
+    const lineBreak = /[\r\n\u2028\u2029]/u;
+    if (!matchesWrittenCommand({ ...input, text: text.split(lineBreak, 1)[0],
+      discordOriginalText: input.discordOriginalText.split(lineBreak, 1)[0] })) return null;
+  }
   const workerDirectory = writtenDirectiveText(input, match[2]);
   return validWorkerDirectory(workerDirectory) ? { worker: match[1], workerDirectory, end } : null;
 }

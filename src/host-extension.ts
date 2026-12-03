@@ -216,7 +216,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
   });
   const confirmWorkerCheckout = async (identity: ReturnType<typeof exact>, pin: WorkerCheckoutPin) => {
     const cwd = identity.session.sessionManager.getCwd();
-    const proof = await attestWorkerCheckout(cwd, pin);
+    const proof = await attestWorkerCheckout(cwd, pin, workerAttempt);
     if (exact().ref !== identity.ref || identity.session.sessionManager.getCwd() !== cwd || context?.cwd !== cwd)
       throw new Error("Native worker session changed during checkout attestation");
     return proof;

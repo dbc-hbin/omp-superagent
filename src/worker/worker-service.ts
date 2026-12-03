@@ -22,6 +22,7 @@ type WorkerLane = { readonly paths: ReturnType<typeof workerPaths> } &
     | { readonly ref: Extract<WorkerLaneRef, { readonly directory: WorkerDirectory }> });
 type DescribeWorkspace = WorkerWorkspace | { readonly repoId: string; readonly subdir: string; readonly current: true }
   | { readonly requested: string };
+type GitLeaseScope = { readonly repoId: string; readonly repoRoot: string; readonly gitDir: string };
 type WorkerFileIdentity = Pick<Stats, "dev" | "ino">;
 type AttachPermit = {
   readonly generation: number; readonly workerAttempt: string;
@@ -65,36 +66,27 @@ async function describeWorker(policy: WorkerPolicy, workspace?: DescribeWorkspac
   const { workerId, stateDir, repos, capacity } = policy;
   let current: Awaited<ReturnType<typeof workerCurrentCheckout>> | undefined;
   let directory: Awaited<ReturnType<typeof workerDirectoryBinding>> | undefined;
-  let checkoutBusy = false;
+  let gitScope: GitLeaseScope | undefined;
   if (workspace && ("directory" in workspace || "requested" in workspace)) {
     directory = await workerDirectoryBinding(policy, "directory" in workspace ? workspace.directory : workspace.requested);
-    if (lstatSync(join(stateDir, "worker.sqlite"), { throwIfNoEntry: false })) {
-      const service = new WorkerService(policy);
-      try { await service.reap(); }
-      finally { service.close(); }
-    }
-    checkoutBusy = !!directory.gitDir && checkoutClaimed(directory.gitDir);
   } else if (workspace) {
     const repo = findRepo(policy, workspace.repoId);
     const gitDir = await enrolledRepo(policy, repo);
     if ("current" in workspace) current = await workerCurrentCheckout(repo, workspace.subdir, gitDir);
     else await boundWorkspace(repo, workspace);
-    if (lstatSync(join(stateDir, "worker.sqlite"), { throwIfNoEntry: false })) {
-      const service = new WorkerService(policy);
-      try { await service.reap({ repoId: repo.id, repoRoot: repo.cwd, gitDir }); }
-      finally { service.close(); }
-    }
-    checkoutBusy = checkoutClaimed(gitDir);
+    gitScope = { repoId: repo.id, repoRoot: repo.cwd, gitDir };
   } else {
     // Enrollment-wide inventory still validates all its registered checkouts.
     for (const repo of repos) await enrolledRepo(policy, repo);
   }
+  const scope = directory ?? gitScope;
+  if (scope && lstatSync(join(stateDir, "worker.sqlite"), { throwIfNoEntry: false })) {
+    const service = new WorkerService(policy);
+    try { await service.reap(gitScope); }
+    finally { service.close(); }
+  }
   const occupancy = WorkerLedger.occupancy(policy);
-  // The ledger can reserve the workspace before the physical checkout lock is written.
-  if (workspace && "repoId" in workspace && occupancy.some(ref => "repoId" in ref && ref.repoId === workspace.repoId))
-    checkoutBusy = true;
-  if (directory && occupancy.some(ref => "directory" in ref && ref.directory.identity === directory?.directory.identity))
-    checkoutBusy = true;
+  const checkoutBusy = scope && (scope.gitDir && checkoutClaimed(scope.gitDir) || WorkerLedger.workspaceBusy(policy, scope));
   const description = { workerId, platform, stateDir, repos, capacity, active: occupancy.length,
     ...(policy.direct && { transport: "direct" as const }),
     ...(policy.pathPlacement && { pathPlacement: true as const }), ...(directory && { directory: directory.directory }),
@@ -143,12 +135,13 @@ class WorkerService {
   #sameDirectoryBinding(binding: WorkerDirectoryBinding, receipt: WorkerReceipt): boolean {
     return "directory" in receipt && isDeepStrictEqual(binding.directory, receipt.directory)
       && binding.repoRoot === receipt.repoRoot && binding.gitDir === receipt.gitDir
-      && binding.checkoutIdentity === receipt.checkoutIdentity;
+      && binding.checkoutIdentity === receipt.checkoutIdentity && isDeepStrictEqual(binding.gitMetadata, receipt.gitMetadata);
   }
 
-  async reap(scope?: { readonly repoId: string; readonly repoRoot: string; readonly gitDir: string }): Promise<void> {
+  async reap(scope?: GitLeaseScope): Promise<void> {
     for (const receipt of this.#ledger.active()) {
-      if (scope && (!("repoId" in receipt) || scope.repoId !== receipt.repoId || scope.repoRoot !== receipt.repoRoot || scope.gitDir !== receipt.gitDir)) continue;
+      if (scope && (scope.gitDir !== receipt.gitDir
+        || "repoId" in receipt && (scope.repoId !== receipt.repoId || scope.repoRoot !== receipt.repoRoot))) continue;
       if ("repoId" in receipt
         ? !this.#policy.repos.some(repo => repo.id === receipt.repoId && repo.cwd === receipt.repoRoot) : !this.#policy.pathPlacement) continue;
       try { await inspectWorkerHost(this.#ledger, workerPaths(this.#policy, receipt.laneId), receipt, false); }
@@ -193,7 +186,7 @@ class WorkerService {
           const current = this.#receipt(lane);
           const active = this.#ledger.active().length;
           if (current?.attempt === released.attempt && current.phase === "released" && active < this.#policy.capacity
-            && (!released.gitDir || !checkoutClaimed(released.gitDir)))
+            && (!released.gitDir || !checkoutClaimed(released.gitDir)) && !WorkerLedger.workspaceBusy(this.#policy, released))
             reopenActive = active;
         }
       } catch (error) {
@@ -235,6 +228,7 @@ class WorkerService {
       throw new WorkerRefusal("Worker lane has a resident or uncertain launch");
     if (previous && ref.generation <= previous.generation)
       throw new WorkerRefusal("Worker does not reopen a previous lane generation");
+    const selected = "repo" in lane ? join(lane.repo.cwd, lane.ref.subdir) : lane.ref.directory.cwd;
     const directory = "repo" in lane ? null : await workerDirectoryBinding(this.#policy, lane.ref.directory);
     const gitBinding = "repo" in lane ? { repoRoot: lane.repo.cwd, gitDir: await enrolledRepo(this.#policy, lane.repo) } : null;
     const binding = gitBinding ?? directory;
@@ -260,14 +254,13 @@ class WorkerService {
     else throw new WorkerRefusal("No worker workspace binding");
     const continuation = gitDir && previous?.phase === "released" && previous.sessionId && previous.checkoutIdentity
       ? { gitDir, checkoutIdentity: previous.checkoutIdentity } : undefined;
-    const selected = "repo" in lane ? join(lane.repo.cwd, lane.ref.subdir) : lane.ref.directory.cwd;
     let cwd = selected;
     let target: ReturnType<typeof workerLaunchProfile>;
     let managedUlwPath: string;
     try {
       if (gitDir) reserveCheckout({ gitDir, attempt: reservation.attempt });
       const checkoutIdentity = gitDir && workerCheckoutIdentity(repoRoot, gitDir, selected);
-      if (previous?.checkoutIdentity && previous.checkoutIdentity !== checkoutIdentity)
+      if (reservation.checkoutIdentity && reservation.checkoutIdentity !== checkoutIdentity)
         throw new WorkerRefusal("Worker continuation no longer matches the original checkout directories");
       if ("repo" in lane) {
         cwd = await boundWorkspace(lane.repo, lane.ref, continuation);

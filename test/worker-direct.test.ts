@@ -89,6 +89,17 @@ test("direct init refuses anything but the root of a checkout with a network ori
   expect(lstatSync(join(home, ".omp-sa-worker"), { throwIfNoEntry: false })).toBeUndefined();
 });
 
+test("path-enabled workers with multiple slots cannot enroll nested exact checkouts", async () => {
+  const { home, checkout } = account();
+  const nested = join(checkout, "nested");
+  git(home, "clone", "--quiet", "--local", "--no-hardlinks", checkout, nested);
+  git(nested, "remote", "set-url", "origin", "https://example.invalid/team/nested.git");
+  await expect(initDirectWorker(home, {
+    executable: process.execPath, repositories: [checkout, nested], capacity: 2, pathPlacement: true,
+  })).rejects.toThrow("outside enrolled checkouts");
+  expect(lstatSync(join(home, ".omp-sa-worker"), { throwIfNoEntry: false })).toBeUndefined();
+});
+
 test("direct init does not execute an omp found inside its enrolled checkout", () => {
   const { home, checkout } = account();
   const marker = join(home, "was-executed");

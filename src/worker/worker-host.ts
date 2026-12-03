@@ -4,7 +4,7 @@ import { Value } from "@sinclair/typebox/value";
 import { HostConnection } from "../omp/host";
 import { readExitRecord } from "../omp/exit-record";
 import { NativeJournalFormatError, readNativeSessionId } from "../omp/native-journal";
-import { matchesWorkerCheckoutDirectory, matchesWorkerCheckoutProof, ownsCheckout, privateWorkerDirectory, syncDirectory, workerDirectoryPin,
+import { matchesWorkerCheckoutDirectory, matchesWorkerCheckoutProof, ownsCheckout, privateWorkerDirectory, syncDirectory,
   type WorkerCheckoutPin } from "./worker-checkout";
 import { workerExit, workerReaped, type WorkerIdentity, type WorkerJournalDirectory, type WorkerLedger, type WorkerReceipt } from "./worker-ledger";
 import { WorkerRefusal } from "./worker-request";
@@ -156,7 +156,12 @@ export function absentWorkerHost(files: WorkerFiles, receipt: WorkerReceipt | nu
 }
 
 export function workerCheckoutPin(receipt: WorkerReceipt): WorkerCheckoutPin | undefined {
-  if ("directory" in receipt) return workerDirectoryPin(receipt.directory);
+  if ("directory" in receipt) {
+    const { directory: { cwd, identity }, repoRoot, gitDir, checkoutIdentity, gitMetadata } = receipt;
+    if (gitDir === undefined) return { directory: { cwd, identity } };
+    if (!checkoutIdentity || !gitMetadata) throw new WorkerRefusal("Worker directory has no verified Git metadata pin");
+    return { directory: { cwd, identity, git: { repoRoot, gitDir, checkoutIdentity, gitMetadata } } };
+  }
   const { workerCheckout, checkoutIdentity, repoRoot, gitDir, subdir, repoId, revision } = receipt;
   if (!workerCheckout) return;
   if (workerCheckout !== checkoutIdentity) throw new WorkerRefusal("Worker-current launch has no verified checkout pin");
@@ -173,7 +178,7 @@ export async function attestWorkerHost(paths: WorkerPaths, files: WorkerFiles, r
     if (!("workerAttempt" in state) || state.workerAttempt !== receipt.attempt ||
       checkoutPin && (!matchesWorkerCheckoutProof(checkoutPin, state.workerCheckoutProof) ||
         !matchesWorkerCheckoutDirectory("directory" in checkoutPin ? checkoutPin.directory.cwd
-          : join(checkoutPin.repoRoot, checkoutPin.subdir), checkoutPin)) ||
+          : join(checkoutPin.repoRoot, checkoutPin.subdir), checkoutPin, attempt)) ||
       typeof state.loadedSuperkitPath !== "string" || !state.loadedSuperkitPath.startsWith("/") || identity.pid === identity.ownerPid ||
       identity.sessionFile !== paths.sessionFile || identity.sessionId !== files.sessionId ||
       receipt.sessionId !== null && identity.sessionId !== receipt.sessionId || !sameFile(identity, files.socket) ||

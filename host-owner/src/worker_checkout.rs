@@ -1,12 +1,16 @@
 use std::{
+    io::ErrorKind,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::fs;
+use tokio::{fs, io::AsyncReadExt};
+
+const GIT_LAYOUT_FILE_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -15,7 +19,16 @@ pub(crate) enum CheckoutProof {
     Directory {
         #[serde(rename = "directoryIdentity")]
         directory_identity: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        git: Option<DirectoryGitProof>,
     },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DirectoryGitProof {
+    pub(crate) checkout_identity: String,
+    pub(crate) git_metadata_identity: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -29,8 +42,13 @@ impl CheckoutProof {
     pub(crate) fn matches(&self, proof: &Value) -> bool {
         match self {
             Self::Git(pin) => pin.matches(proof),
-            Self::Directory { directory_identity } => {
+            Self::Directory { directory_identity, git } => {
                 proof["directoryIdentity"].as_str() == Some(directory_identity.as_str())
+                    && git.as_ref().map_or_else(
+                        || proof.get("git").is_none(),
+                        |git| proof["git"]["checkoutIdentity"].as_str() == Some(git.checkout_identity.as_str())
+                            && proof["git"]["gitMetadataIdentity"].as_str() == Some(git.git_metadata_identity.as_str()),
+                    )
             }
         }
     }
@@ -47,6 +65,24 @@ pub(crate) enum CheckoutPin {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DirectoryPin {
     cwd: PathBuf,
+    identity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git: Option<DirectoryGitPin>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DirectoryGitPin {
+    repo_root: PathBuf,
+    git_dir: PathBuf,
+    checkout_identity: String,
+    git_metadata: DirectoryMetadata,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DirectoryMetadata {
+    path: PathBuf,
     identity: String,
 }
 
@@ -67,16 +103,11 @@ impl CheckoutPin {
             Self::Git(pin) => CheckoutProof::Git(pin.proof.clone()),
             Self::Directory { directory } => CheckoutProof::Directory {
                 directory_identity: directory.identity.clone(),
+                git: directory.git.as_ref().map(|git| DirectoryGitProof {
+                    checkout_identity: git.checkout_identity.clone(),
+                    git_metadata_identity: git.git_metadata.identity.clone(),
+                }),
             },
-        }
-    }
-
-    pub(crate) fn matches_proof(&self, proof: &Value) -> bool {
-        match self {
-            Self::Git(pin) => pin.proof.matches(proof),
-            Self::Directory { directory } => {
-                proof["directoryIdentity"].as_str() == Some(directory.identity.as_str())
-            }
         }
     }
 
@@ -100,10 +131,10 @@ impl CheckoutPin {
         }
     }
 
-    pub(crate) async fn verify_directories(&self, launch_cwd: Option<&Path>) -> Result<()> {
+    pub(crate) async fn verify_directories(&self, launch_cwd: Option<&Path>, attempt: Option<&str>) -> Result<()> {
         match self {
             Self::Git(pin) => pin.verify_directories(launch_cwd).await,
-            Self::Directory { directory } => directory.verify(launch_cwd).await,
+            Self::Directory { directory } => directory.verify(launch_cwd, attempt).await,
         }
     }
 }
@@ -116,15 +147,89 @@ impl GitCheckoutProof {
 }
 
 impl DirectoryPin {
-    async fn verify(&self, launch_cwd: Option<&Path>) -> Result<()> {
+    async fn verify(&self, launch_cwd: Option<&Path>, attempt: Option<&str>) -> Result<()> {
         ensure!(
             self.cwd.is_absolute() && launch_cwd.is_none_or(|cwd| self.cwd.as_os_str() == cwd.as_os_str()),
             "Invalid worker directory layout"
         );
         let observed = owned_directory_identity(&self.cwd, "Worker directory is not canonical and owned").await?;
         ensure!(observed == self.identity, "Worker directory changed");
+        // Recheck after the admission helper hands over the permit. Check the
+        // nearest marker, not just the pathname of the old lease directory.
+        for root in self.cwd.ancestors() {
+            let marker = root.join(".git");
+            if let Some(git) = self.git.as_ref().filter(|git| git.repo_root == root) {
+                let attempt = attempt.context("Worker Git lease has no launch attempt")?;
+                return git.verify(&marker, &observed, attempt).await;
+            }
+            require_missing(&marker).await?;
+        }
+        ensure!(self.git.is_none(), "Worker directory Git root changed");
         Ok(())
     }
+}
+
+impl DirectoryGitPin {
+    async fn verify(&self, marker: &Path, cwd_identity: &str, attempt: &str) -> Result<()> {
+        let common = owned_directory_identity(&self.git_dir, "Worker Git lease directory is not canonical and owned").await?;
+        let root = owned_directory_identity(&self.repo_root, "Worker Git root is not canonical and owned").await?;
+        let metadata = &self.git_metadata.path;
+        let observed = owned_directory_identity(metadata, "Worker Git metadata is not canonical and owned").await?;
+        ensure!(
+            format!("{root}/{common}/{cwd_identity}") == self.checkout_identity && observed == self.git_metadata.identity,
+            "Worker directory Git binding changed"
+        );
+        require_missing(&self.git_dir.join("commondir")).await?;
+        if metadata == marker {
+            ensure!(self.git_dir == marker, "Worker directory Git lease changed");
+        } else {
+            require_missing(&metadata.join("config.worktree")).await?;
+            let gitfile = read_owned_file(marker, 0o644, GIT_LAYOUT_FILE_LIMIT).await?;
+            let location = gitfile.strip_prefix("gitdir: ")
+                .map(|path| path.strip_suffix('\n').unwrap_or(path))
+                .map(|path| path.strip_suffix('\r').unwrap_or(path))
+                .filter(|path| !path.is_empty() && !path.contains(['\r', '\n', '\0']))
+                .context("Worker directory Git marker changed")?;
+            let worktrees = self.git_dir.join("worktrees");
+            let common_path = read_owned_file(&metadata.join("commondir"), 0o644, GIT_LAYOUT_FILE_LIMIT).await?;
+            let backlink = read_owned_file(&metadata.join("gitdir"), 0o644, GIT_LAYOUT_FILE_LIMIT).await?;
+            ensure!(
+                metadata.parent() == Some(worktrees.as_path())
+                    && fs::canonicalize(self.repo_root.join(location)).await? == *metadata
+                    && common_path.trim_end_matches(['\r', '\n']) == "../.."
+                    && Some(backlink.trim_end_matches([' ', '\t', '\r', '\n', '\x0b', '\x0c'])) == marker.to_str(),
+                "Worker directory linked Git metadata changed"
+            );
+        }
+        ensure!(
+            read_owned_file(&self.git_dir.join("omp-sa-checkout.lock"), 0o600, 128).await? == attempt,
+            "Worker directory no longer owns its Git lease"
+        );
+        Ok(())
+    }
+}
+
+async fn require_missing(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path).await {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => bail!("Worker directory Git layout changed"),
+    }
+}
+
+async fn read_owned_file(path: &Path, mode: u32, limit: u64) -> Result<String> {
+    let flags = i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits())?;
+    let file = fs::OpenOptions::new().read(true).custom_flags(flags).open(path).await?;
+    let stat = file.metadata().await?;
+    ensure!(
+        stat.is_file() && stat.uid() == rustix::process::getuid().as_raw()
+            && stat.mode() & 0o7777 & !mode == 0 && stat.nlink() == 1 && stat.len() <= limit,
+        "Worker Git metadata or lease file is not safely owned"
+    );
+    let mut contents = String::new();
+    file.take(limit + 1).read_to_string(&mut contents).await?;
+    ensure!(u64::try_from(contents.len())? <= limit, "Worker Git metadata or lease file is too large");
+    Ok(contents)
 }
 
 impl GitCheckoutPin {

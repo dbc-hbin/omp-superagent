@@ -1,5 +1,6 @@
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { workerCheckoutIdentity, workerDirectoryIdentity } from "./worker-checkout";
 import { checkWorkerFile, readWorkerFile } from "./worker-registration";
 import { gitWorkerRepository, workerIndexHasOrdinaryFiles } from "./worker-repository";
 import { WorkerRefusal } from "./worker-request";
@@ -22,6 +23,66 @@ const controls = /[\u0000-\u001f\u007f\\]/u;
 
 type ConfigEntry = readonly [key: string, value: string];
 type GitCheckout = { readonly cwd: string; readonly gitDir: string; readonly submodule?: true };
+
+export interface WorkerDirectoryGitBinding {
+  readonly repoRoot: string;
+  readonly gitDir: string;
+  readonly checkoutIdentity: string;
+  readonly gitMetadata: { readonly path: string; readonly identity: string };
+}
+
+function readGitRoute(path: string): string | undefined {
+  const bytes = readWorkerFile(path, 0o644);
+  if (!bytes) return;
+  // A replacement character must not turn an on-disk path into a different lease.
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
+  catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    throw new WorkerRefusal("Worker Git metadata path is not valid UTF-8");
+  }
+}
+
+function gitfilePath(marker: string): string | undefined {
+  return /^gitdir: ([^\r\n]+)\r?\n?$/u.exec(readGitRoute(marker) ?? "")?.[1];
+}
+
+/** Resolve the nearest Git metadata binding without running Git or reading mutable worktree files. */
+export function workerDirectoryGitBinding(cwd: string): WorkerDirectoryGitBinding | undefined {
+  for (let repoRoot = cwd; ; repoRoot = dirname(repoRoot)) {
+    const marker = join(repoRoot, ".git");
+    const entry = lstatSync(marker, { throwIfNoEntry: false });
+    if (!entry) {
+      // Git also discovers metadata rooted directly in an ancestor, with no .git entry.
+      const exists = (name: string) => !!lstatSync(join(repoRoot, name), { throwIfNoEntry: false });
+      if (exists("HEAD") && (exists("commondir") || exists("objects") && exists("refs")))
+        throw new WorkerRefusal("Worker directory does not support bare Git repositories");
+      if (dirname(repoRoot) === repoRoot) return;
+      continue;
+    }
+    let path = marker;
+    let gitDir = marker;
+    if (!entry.isDirectory()) {
+      const location = gitfilePath(marker);
+      if (!location) throw new WorkerRefusal("Worker directory has unverifiable Git metadata");
+      path = trustedWorkerPath(resolve(repoRoot, location), [], "directory");
+      const raw = isAbsolute(location) ? location : `${repoRoot}/${location}`;
+      // Git strips line endings (not spaces) from commondir and follows
+      // symlinks in the raw gitfile path before interpreting parent traversal.
+      const relative = readGitRoute(join(path, "commondir"))?.replace(/[\r\n]+$/u, "");
+      const backlink = readGitRoute(join(path, "gitdir"))?.replace(/[ \t\r\n\v\f]+$/u, "");
+      if (realpathSync.native(raw) !== path || relative !== "../.." || backlink !== marker || basename(dirname(path)) !== "worktrees" ||
+        lstatSync(join(path, "config.worktree"), { throwIfNoEntry: false }))
+        throw new WorkerRefusal("Worker directory is not an independently verified linked worktree");
+      gitDir = dirname(dirname(path));
+    }
+    trustedWorkerPath(gitDir, [], "directory");
+    const checkoutIdentity = workerCheckoutIdentity(repoRoot, gitDir, cwd);
+    const identity = workerDirectoryIdentity(path);
+    if (!checkoutIdentity || !identity || lstatSync(join(gitDir, "commondir"), { throwIfNoEntry: false }))
+      throw new WorkerRefusal("Worker Git metadata is not a canonical physical checkout");
+    return { repoRoot, gitDir, checkoutIdentity, gitMetadata: { path, identity } };
+  }
+}
 
 function safeRelative(path: string): boolean {
   return !!path && !isAbsolute(path) && !controls.test(path) &&
@@ -110,8 +171,7 @@ function initializedModule(parent: GitCheckout, path: string, name: string): Git
   }
   let gitDir = marker;
   if (!metadata.isDirectory()) {
-    const text = readWorkerFile(marker, 0o644)?.toString("utf8");
-    const gitfile = /^gitdir: ([^\r\n]+)\r?\n?$/u.exec(text ?? "")?.[1];
+    const gitfile = gitfilePath(marker);
     if (!gitfile || controls.test(gitfile)) throw new WorkerRefusal("Worker submodule has an invalid Git marker");
     gitDir = resolve(cwd, gitfile);
     if (gitDir !== join(parent.gitDir, "modules", name))

@@ -1816,7 +1816,7 @@ describe("remote lane ownership", () => {
     }
   });
 
-  test("worker-current placement requires the exact original owner directive and persists the worker identity", async () => {
+  test("worker-current preserves a wrapped original owner directive and persists the worker identity", async () => {
     const f = remoteFixture({ busy: true });
     await f.runtime.start();
     const repoId = "b".repeat(64);
@@ -1827,7 +1827,7 @@ describe("remote lane ownership", () => {
     await expect(f.runtime.startLane({ ...laneStart, placement, sourceId: unrelated.id })).rejects.toThrow("matching original owner directive");
     f.main.complete("");
 
-    const source = { ...headMessage("5101", route("31"), `worker-current: lab ${repoId}\nKeep existing worker edits.`),
+    const source = { ...message("5101", route("31"), `/head\n  worker-current: lab ${repoId}\nKeep existing worker edits.`),
       id: "discord:2:5101:original" };
     await admit(f.runtime, source);
     const sourceId = source.id;
@@ -1845,26 +1845,33 @@ describe("remote lane ownership", () => {
     expect(f.launched).toEqual([]);
   });
 
-  test.each(["model-only path", "Discord interaction", "Discord edit", "Slack quote"] as const)(
+  test.each(["model-only path", "Discord interaction", "Discord edit", "Slack quote",
+    "path on next line", "command after blank line", "Discord address on earlier line"] as const)(
     "worker-path cannot open a lane without a physical owner-written path: %s", async variant => {
       const f = remoteFixture({ busy: true });
       f.config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CALLOWED"] };
       const requested = "/worker/notes";
       const task = `worker-path: lab ${requested}\nKeep the existing notes.`;
       const discord = route("31");
+      const invalidLine = variant === "path on next line" || variant === "command after blank line";
+      const discordText = variant === "path on next line" ? `/head\r\n  ${task}`
+        : variant === "command after blank line" ? `\n/head ${task}`
+        : variant === "model-only path" ? "/head Use an independent lane." : `/head ${task}`;
       const source: Inbound = variant === "Discord interaction"
         ? { ...applicationCommand("5101", discord, `/head ${task}`), id: "discord:2:interaction:5101" }
         : variant === "Slack quote"
           ? { ...headMessage("1750000000.000002", route("1750000000.000001", { platform: "slack", accountId: "TTEAM:UBOT",
             authorityId: "UOWNER", guildId: "TTEAM", channelId: "CALLOWED" }), task),
             id: "slack:TTEAM:UBOT:CALLOWED:1750000000.000002:original", ownerWrittenPrefix: "/head ".length }
-          : { ...headMessage("5101", discord, variant === "model-only path" ? "Use an independent lane." : task),
-            id: variant === "Discord edit" ? "discord:2:5101:edit:1750000000:digest" : "discord:2:5101:original" };
+          : { ...message("5101", discord, discordText),
+            id: variant === "Discord edit" ? "discord:2:5101:edit:1750000000:digest" : "discord:2:5101:original",
+            ...(variant === "Discord address on earlier line" && { discordOriginalText: `<@2>\n${discordText}` }) };
       await f.runtime.start();
       await admit(f.runtime, source);
 
       await expect(f.runtime.startLane({ ...selection, sourceId: source.id, title: "Worker notes", cwd: f.directory,
-        kickoff: "Read the worker notes.", ...(variant === "model-only path" && { placement: { worker: "lab", workerDirectory: requested } }) }))
+        kickoff: "Read the worker notes.",
+        ...(variant === "model-only path" || invalidLine ? { placement: { worker: "lab", workerDirectory: requested } } : {}) }))
         .rejects.toThrow("matching original owner directive");
 
       expect(f.store.lanes()).toEqual([]);
@@ -1873,8 +1880,9 @@ describe("remote lane ownership", () => {
 
   test("worker-path pins the original directory across HEAD restart and ordinary bound followups", async () => {
     const f = remoteFixture({ busy: true, stream: true });
-    const original = { ...headMessage("5120", route("31"), "worker-path: lab ~/written notes\nReview my notes in place."),
-      id: "discord:2:5120:original" };
+    const task = "worker-path: lab ~/written notes\r\nReview my notes in place.";
+    const original = { ...headMessage("5120", route("31"), task),
+      id: "discord:2:5120:original", discordOriginalText: `<@2> /head ${task}` };
     await f.runtime.start();
     await admit(f.runtime, original);
     const start = { ...selection, sourceId: original.id, title: "Worker notes", cwd: f.directory, kickoff: "Review the worker notes." };
@@ -1929,6 +1937,54 @@ describe("remote lane ownership", () => {
       } else {
         await expect(work).rejects.toThrow("durable placement");
         expect(f.store.input(handoff)).toBeNull();
+      }
+    },
+  );
+
+  test.each(["matching pin", "other path", "other worker", "local lane", "derived source"] as const)(
+    "worker-path resume requires the exact original source and pinned worker directory: %s", async variant => {
+      const f = remoteFixture({ stream: true });
+      const from = route("31");
+      const local = variant === "local lane";
+      const initial = { ...headMessage("5124", from, local ? "Start here." : "worker-path: lab ~/notes\nStart here."),
+        id: "discord:2:5124:original" };
+      await f.runtime.start();
+      await admit(f.runtime, initial);
+      const lane = await f.runtime.startLane({ ...selection, sourceId: initial.id, title: "Existing goal", cwd: f.directory,
+        kickoff: "Start here.", ...(local && { placement: { target: "local" } }) });
+      await f.runtime.kick();
+      const host = local ? f.hosts.get(lane.socketPath) : f.workerHost();
+      if (!host) throw new Error("Expected the executing native lane");
+      await host.whenPrompts(1);
+      host.complete("Ready.");
+      f.main.complete("");
+      await f.runtime.kick();
+      host.state.goal = { enabled: true, mode: "active", goal: { status: "active", id: "notes-goal" } };
+      await f.runtime.pause(lane.id);
+
+      const worker = variant === "other worker" ? "elsewhere" : "lab";
+      const path = variant === "other path" ? "/worker/home/notes" : "~/notes";
+      const original = { ...headMessage("5125", from, `worker-path: ${worker} ${path}\nResume the notes goal.`),
+        id: "discord:2:5125:original" };
+      await admit(f.runtime, original);
+      const sourceId = variant === "derived source" ? `handoff:${initial.id}:lane` : original.id;
+      if (variant === "derived source") expect(f.store.input(sourceId)?.state).toBe("done");
+      const receiptId = `resume:${sourceId}:${lane.id}`;
+      const resumed = f.runtime.resume(lane.id, sourceId);
+
+      if (variant === "matching pin") {
+        await resumed;
+        await f.runtime.resume(lane.id, sourceId);
+        expect(host.state.goal?.goal?.status).toBe("active");
+        expect(f.store.lane(lane.id)?.workState).toBe("open");
+        expect(f.store.input(receiptId)).toMatchObject({ target: lane.id, state: "submitted" });
+        expect(host.commands.filter(command => command.type === "goal" && command.op === "resume")).toHaveLength(1);
+      } else {
+        await expect(resumed).rejects.toThrow(variant === "derived source" ? "not a derived input" : "durable placement");
+        expect(host.state.goal?.goal?.status).toBe("paused");
+        expect(f.store.lane(lane.id)?.workState).toBe("paused");
+        expect(f.store.input(receiptId)).toBeNull();
+        expect(host.commands.filter(command => command.type === "goal" && command.op === "resume")).toEqual([]);
       }
     },
   );

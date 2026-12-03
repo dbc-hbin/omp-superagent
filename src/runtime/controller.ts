@@ -3907,8 +3907,7 @@ export class Superagent {
     const original = this.store.ownerSource(sourceId);
     if (this.store.getMeta(`topic-owner:${original?.id ?? sourceId}`)) throw new Error("Topic-owned intake cannot authorize a manager handoff; use an explicit HEAD request");
     if (original) this.assertFirstDmHandoffSource(original, sourceId);
-    if (original && original.id !== sourceId && workerPlacementDirectiveKind(original.text) === "worker-path")
-      throw new Error("Worker-path work requires its original owner source, not a derived input");
+    this.assertOriginalWorkerPathSource(sourceId, original);
     if (destination && original && nativeWorkThread(original.route) && this.store.getMeta(`head-routing:${original.id}`) === "true"
       && routeKey(original.route) !== routeKey(destination)) {
       throw new Error("Work from this thread stays in the original thread unless the owner explicitly requests a split");
@@ -3939,6 +3938,11 @@ export class Superagent {
       throw new Error("Remote lanes cannot inherit custom head OMP command flags safely; use local placement");
   }
 
+  private assertOriginalWorkerPathSource(sourceId: string, original: InputRecord | null): void {
+    if (original && original.id !== sourceId && workerPlacementDirectiveKind(original.text) === "worker-path")
+      throw new Error("Worker-path work requires its original owner source, not a derived input");
+  }
+
   private ownerWorkerPlacement(original: InputRecord | null, selector?: WorkerSelector): WorkerPlacementIntent | null {
     const kind = original && workerPlacementDirectiveKind(original.text);
     const requestedDirectory = selector?.workerDirectory;
@@ -3957,6 +3961,14 @@ export class Superagent {
       throw new Error("Worker-current placement requires the matching original owner directive: /head worker-current: WORKER_ID REPO_ID [SUBDIR]");
     }
     return directive;
+  }
+
+  private assertSourceWorkerPlacement(source: InputRecord, lane: Lane): void {
+    const placement = this.ownerWorkerPlacement(source);
+    if (placement && !matchesWorkerPlacementIntent(placement, lane.remote)) {
+      const kind = "workerDirectory" in placement ? "worker-path" : "worker-current";
+      throw new Error(`Original ${kind} request conflicts with the lane's durable placement`);
+    }
   }
 
   private async assertLanePlacement(receipt: LanePlacementReceipt, selector?: WorkerSelector): Promise<void> {
@@ -4358,11 +4370,7 @@ export class Superagent {
     if (!original) throw new Error("sourceId must name a received authorized request");
     if (original.state === "cancelled") throw new Error("A cancelled request cannot delegate new work");
     this.authorizeLaneManagerSource(original, recovery);
-    const placement = this.ownerWorkerPlacement(original);
-    if (placement && !matchesWorkerPlacementIntent(placement, lane.remote)) {
-      const kind = "workerDirectory" in placement ? "worker-path" : "worker-current";
-      throw new Error(`Original ${kind} request conflicts with the lane's durable placement`);
-    }
+    this.assertSourceWorkerPlacement(original, lane);
     this.authorized(lane.route, "work");
     const scopedThread = !authorizeRoute(this.config, lane.route) && discordWorkThreadSource(this.config, this.store, lane.route);
     const scopedOwner = scopedThread && this.store.ownerSource(sourceId);
@@ -4973,17 +4981,21 @@ export class Superagent {
       if (isLaneWatchNotice(sourceId)) throw new Error("Lane watch notices cannot authorize lane resume");
       this.assertWorkSourceNotPrObservation(sourceId);
     }
+    let lane = this.requireLane(id);
+    if (lane.workState === "cancelled") throw new Error("Cancelled work requires an explicit new/reopened request");
+    if (lane.localOwner?.journalHeld) throw new Error(`Lane ${id}: the original local Host journal is unverified; resume is held`);
+    this.authorized(lane.route, "work");
+    const source = sourceId ? this.store.input(sourceId) : null;
+    if (sourceId && (!source || source.state === "cancelled")) throw new Error("Resume requires a received uncancelled sourceId");
+    if (source) {
+      this.authorized(source.route);
+      this.assertOriginalWorkerPathSource(source.id, this.store.ownerSource(source.id));
+      if (workerPlacementDirectiveKind(source.text) === "worker-path") this.assertSourceWorkerPlacement(source, lane);
+      if (this.store.input(`resume:${source.id}:${id}`)) return;
+    }
     const pauseRevision = this.pauseRevisions.get(id) ?? 0;
     this.laneMutations++;
     try {
-      let lane = this.requireLane(id);
-      if (lane.workState === "cancelled") throw new Error("Cancelled work requires an explicit new/reopened request");
-      if (lane.localOwner?.journalHeld) throw new Error(`Lane ${id}: the original local Host journal is unverified; resume is held`);
-      this.authorized(lane.route, "work");
-      const source = sourceId ? this.store.input(sourceId) : null;
-      if (sourceId && (!source || source.state === "cancelled")) throw new Error("Resume requires a received uncancelled sourceId");
-      if (source) this.authorized(source.route);
-      if (source && this.store.input(`resume:${source.id}:${id}`)) return;
       this.assertPassiveModelReconciliation(id, this.modelIntent(id));
       let live = this.live.get(id);
       let remoteTranscript = false;

@@ -47,7 +47,7 @@ export async function initDirectWorker(home: string, options: {
     throw new WorkerRegistrationError("Direct worker path placement requires a capacity between 1 and 128");
   const repos = options.repositories.length || !options.pathPlacement
     ? await targetRepositories(options.repositories.map(path => ({ path, mode: "exact" })), stateDir,
-      options.pathPlacement ? 1 : capacity) : [];
+      options.pathPlacement ? Math.min(capacity, options.repositories.length) : capacity) : [];
   trustedWorkerPath(workerInstallRoot, repos, "directory");
   const executable = trustedWorkerPath(realpathSync(options.executable), repos, "file");
   trustedWorkerPath(stateDir, repos, "profile");

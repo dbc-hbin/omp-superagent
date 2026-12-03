@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { Type, type Static, type TProperties } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { workerOwnerWasNotSpawned } from "../omp/host";
-import { releaseCheckout, workerDirectoryIdentity } from "./worker-checkout";
+import { releaseCheckout, workerCheckoutIdentity, workerDirectoryIdentity } from "./worker-checkout";
 import { workerMemoryBinding, type WorkerMemoryBinding } from "./worker-memory-storage";
 import { WorkerRefusal } from "./worker-request";
 import { workerPathContains } from "./worker-trust";
@@ -69,7 +69,11 @@ const gitReceipt = receiptVariants({
   repoId: Type.String(), revision: Type.String(), subdir: Type.String(),
   workerCheckout: Type.Optional(workerCheckoutSchema), gitDir: Type.String(),
 });
-const directoryReceipt = receiptVariants({ directory: workerDirectorySchema, gitDir: Type.Optional(Type.String()) });
+const gitMetadata = Type.Object({ path: workerDirectorySchema.properties.cwd, identity: workerDirectorySchema.properties.identity },
+  { additionalProperties: false });
+const directoryReceipt = receiptVariants({
+  directory: workerDirectorySchema, gitDir: Type.Optional(Type.String()), gitMetadata: Type.Optional(gitMetadata),
+});
 const receipt = Type.Union([gitReceipt, directoryReceipt]);
 export type WorkerReceipt = Readonly<Static<typeof receipt>>;
 export type WorkerIdentity = Readonly<Static<typeof identity>>;
@@ -81,6 +85,9 @@ type ReservationBinding = {
   readonly checkoutIdentity?: string;
   readonly memory?: WorkerMemoryBinding;
 };
+type DirectoryReservationBinding = ReservationBinding & { readonly gitMetadata?: Static<typeof gitMetadata> };
+type WorkspaceLease = Pick<ReservationBinding, "repoRoot" | "gitDir" | "checkoutIdentity">
+  & (WorkerDirectoryWorkspace | Pick<WorkerGitWorkspace, "repoId">);
 type Retirement = { readonly sessionId: string; readonly clean: boolean; readonly cleanup: () => void }
   | { readonly journalHeld: true; readonly cleanup: () => void }
   | { readonly unspawnedError: unknown };
@@ -101,19 +108,39 @@ function sealBinding(ref: WorkerLaneRef, repoRoot: string): Omit<WorkerSeal, "ge
   return { repoRoot, repoId, revision, subdir, workerCheckout: workerCheckout ?? null };
 }
 
-function sharesAncestor(root: string, candidate: string): boolean {
-  const identity = workerDirectoryIdentity(root);
-  if (!identity) return false;
+function sharesAncestor(identity: string, candidate: string): boolean {
   for (let path = candidate; ; path = dirname(path)) {
     if (workerDirectoryIdentity(path) === identity) return true;
     if (dirname(path) === path) return false;
   }
 }
 
-function rootsOverlap(first: string, second: string): boolean {
-  return workerPathContains(first, second) || workerPathContains(second, first)
-    // realpath can preserve different spellings on a case-insensitive volume.
-    || sharesAncestor(first, second) || sharesAncestor(second, first);
+function conflictsWith(root: string, identity: string | undefined, candidates: readonly string[]): boolean {
+  if (!identity) return true;
+  for (const candidate of candidates) {
+    const candidateIdentity = workerDirectoryIdentity(candidate);
+    if (!candidateIdentity || workerPathContains(root, candidate) || workerPathContains(candidate, root)
+      // realpath can preserve different spellings on a case-insensitive volume.
+      || sharesAncestor(identity, candidate) || sharesAncestor(candidateIdentity, root)) return true;
+  }
+  // A moved or replaced root can now live below an otherwise unrelated path.
+  // Do not declare the paths independent unless the active binding is still there.
+  return workerDirectoryIdentity(root) !== identity;
+}
+
+function workspacesOverlap(workspace: WorkspaceLease, active: WorkerReceipt): boolean {
+  // Exact Git placement keeps its registered repository and checkout lease semantics.
+  if ("repoId" in workspace && "repoId" in active) return workspace.repoId === active.repoId;
+
+  const [checkoutRoot, checkoutGit, checkoutCwd] = active.checkoutIdentity?.split("/") ?? [];
+  const activeRoot = "directory" in active && !active.gitDir ? active.directory.identity : checkoutRoot;
+  const candidates = workspace.gitDir ? [workspace.repoRoot, workspace.gitDir] : [workspace.repoRoot];
+  if (conflictsWith(active.repoRoot, activeRoot, candidates)) return true;
+  if (!active.gitDir) return false;
+  const cwd = "directory" in active ? active.directory.cwd : join(active.repoRoot, active.subdir);
+  return conflictsWith(active.gitDir, checkoutGit, candidates) || workerDirectoryIdentity(cwd) !== checkoutCwd
+    || ("directory" in active && active.gitMetadata !== undefined
+      && workerDirectoryIdentity(active.gitMetadata.path) !== active.gitMetadata.identity);
 }
 
 function decode(row: { readonly data: string } | null): WorkerReceipt | null {
@@ -126,17 +153,27 @@ function decode(row: { readonly data: string } | null): WorkerReceipt | null {
 export class WorkerLedger {
   readonly #db: Database;
   readonly #capacity: number;
+  readonly #pathPlacement: boolean;
 
   static count(policy: WorkerPolicy): number {
     return WorkerLedger.occupancy(policy).length;
   }
 
   static occupancy(policy: WorkerPolicy): readonly WorkerLaneRef[] {
+    return WorkerLedger.#readActive(policy).map(value => ({
+      laneId: value.laneId, generation: value.generation, ...workerWorkspace(value),
+    }));
+  }
+
+  static workspaceBusy(policy: WorkerPolicy, workspace: WorkspaceLease): boolean {
+    return WorkerLedger.#readActive(policy).some(active => workspacesOverlap(workspace, active));
+  }
+
+  static #readActive(policy: WorkerPolicy): readonly WorkerReceipt[] {
     if (!lstatSync(join(policy.stateDir, "worker.sqlite"), { throwIfNoEntry: false })) return [];
     const ledger = new WorkerLedger(policy, "read");
-    try {
-      return ledger.active().map(value => ({ laneId: value.laneId, generation: value.generation, ...workerWorkspace(value) }));
-    } finally { ledger.close(); }
+    try { return ledger.active(); }
+    finally { ledger.close(); }
   }
 
   constructor(policy: WorkerPolicy, mode: "read" | "write" = "write") {
@@ -149,6 +186,7 @@ export class WorkerLedger {
         throw new WorkerRefusal("Worker ledger must be a private regular file (0600)");
     } finally { closeSync(fd); }
     this.#capacity = policy.capacity;
+    this.#pathPlacement = policy.pathPlacement === true;
     this.#db = new Database(path, { strict: true, readonly: mode === "read" });
     try {
       this.#db.exec("PRAGMA busy_timeout = 5000;");
@@ -223,11 +261,11 @@ export class WorkerLedger {
 
   reserve(ref: WorkerLaneRef & WorkerGitWorkspace, binding: ReservationBinding & { readonly gitDir: string },
     previous: WorkerReceipt | null): Extract<ReservedReceipt, WorkerGitWorkspace>;
-  reserve(ref: WorkerLaneRef & WorkerDirectoryWorkspace, binding: ReservationBinding,
+  reserve(ref: WorkerLaneRef & WorkerDirectoryWorkspace, binding: DirectoryReservationBinding,
     previous: WorkerReceipt | null): Extract<ReservedReceipt, WorkerDirectoryWorkspace>;
-  reserve(ref: WorkerLaneRef, binding: ReservationBinding, previous: WorkerReceipt | null): ReservedReceipt {
-    const { repoRoot, gitDir, checkoutIdentity, launchDigest, memory } = binding;
-    const lane = "directory" in ref ? { ...ref, ...(gitDir !== undefined && { gitDir }) }
+  reserve(ref: WorkerLaneRef, binding: DirectoryReservationBinding, previous: WorkerReceipt | null): ReservedReceipt {
+    const { repoRoot, gitDir, gitMetadata, checkoutIdentity, launchDigest, memory } = binding;
+    const lane = "directory" in ref ? { ...ref, ...(gitDir !== undefined && { gitDir }), ...(gitMetadata && { gitMetadata }) }
       : gitDir !== undefined ? { ...ref, gitDir } : null;
     if (!lane) throw new WorkerRefusal("Worker Git reservation has no metadata directory");
     return this.#db.transaction(() => {
@@ -239,10 +277,13 @@ export class WorkerLedger {
         throw new WorkerRefusal("Worker lane generation is already reserved or no longer current");
       const active = this.active();
       if (active.length >= this.#capacity) throw new WorkerRefusal("Worker Host capacity is occupied");
-      if (active.some(other => ("directory" in ref || "directory" in other) && rootsOverlap(repoRoot, other.repoRoot)))
+      const workspace = { ...lane, repoRoot };
+      if (active.some(other => workspacesOverlap(workspace, other)))
         throw new WorkerRefusal("An independent worker lane already reserves an overlapping workspace");
-      const pinnedCheckout = current?.checkoutIdentity ?? checkoutIdentity;
-      const value: ReservedReceipt = { ...lane, repoRoot, launchDigest, ...(memory && { memory }),
+      // A direct path can compete with exact Git before the external claim exists.
+      const pinnedCheckout = current?.checkoutIdentity ?? checkoutIdentity
+        ?? (this.#pathPlacement && "repoId" in lane ? workerCheckoutIdentity(repoRoot, lane.gitDir, join(repoRoot, lane.subdir)) : null);
+      const value: ReservedReceipt = { ...workspace, launchDigest, ...(memory && { memory }),
         attempt: crypto.randomUUID(), launcherPid: process.pid,
         phase: "reserved", sessionId: current?.sessionId ?? null,
         ...(current?.journalDirectory && { journalDirectory: current.journalDirectory }),
@@ -279,7 +320,8 @@ export class WorkerLedger {
       const { gitDir, attempt, checkoutIdentity } = current;
       if (gitDir !== undefined) releaseCheckout({ gitDir, attempt, ...(checkoutIdentity && { checkoutIdentity }) });
       const { laneId, generation, repoRoot, launcherPid, launchDigest, journalDirectory, memory } = current;
-      const workspace = "directory" in current ? { directory: current.directory, ...(gitDir !== undefined && { gitDir }) }
+      const workspace = "directory" in current ? { directory: current.directory, ...(gitDir !== undefined && { gitDir }),
+        ...(current.gitMetadata && { gitMetadata: current.gitMetadata }) }
         : { repoId: current.repoId, revision: current.revision, subdir: current.subdir, gitDir: current.gitDir,
           ...(current.workerCheckout && { workerCheckout: current.workerCheckout }) };
       const verified = retirement && "sessionId" in retirement ? retirement : undefined;

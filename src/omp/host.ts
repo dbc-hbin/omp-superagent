@@ -426,7 +426,7 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
   beforeSessionPrepare?: (memory?: WorkerMemoryBinding) => void) {
   const checkoutPin = options.workerCheckoutPin;
   const requirePinnedDirectory = () => {
-    if (checkoutPin && !matchesWorkerCheckoutDirectory(options.cwd, checkoutPin))
+    if (checkoutPin && !matchesWorkerCheckoutDirectory(options.cwd, checkoutPin, options.env.OMP_SUPERAGENT_WORKER_ATTEMPT))
       throw new Error("directory" in checkoutPin ? "Worker directory changed during Host preparation"
         : "Worker-current checkout directories changed during Host preparation");
   };
@@ -632,8 +632,8 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
           throw new Error("Launched RPC host identified a different session file");
         }
         if (options.prReviewOnly) await assertPrReviewState(state, options.cwd);
-        if (checkoutPin && (!matchesWorkerCheckoutProof(checkoutPin, state.workerCheckoutProof) ||
-            !matchesWorkerCheckoutDirectory(options.cwd, checkoutPin))) {
+        requirePinnedDirectory();
+        if (checkoutPin && !matchesWorkerCheckoutProof(checkoutPin, state.workerCheckoutProof)) {
           throw new Error("directory" in checkoutPin ? "Native Host did not confirm the admitted worker directory"
             : "Native Host did not confirm the admitted worker-current checkout");
         }
