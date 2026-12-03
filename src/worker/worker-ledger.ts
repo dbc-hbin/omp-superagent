@@ -155,10 +155,6 @@ export class WorkerLedger {
     return WorkerLedger.#readActive(policy).some(active => workspacesOverlap(workspace, active, overlaps));
   }
 
-  static workspacesOverlap(workspace: WorkspaceLease, active: WorkerReceipt): boolean {
-    return workspacesOverlap(workspace, active, workerPathsOverlap());
-  }
-
   static #readActive(policy: WorkerPolicy): readonly WorkerReceipt[] {
     if (!lstatSync(join(policy.stateDir, "worker.sqlite"), { throwIfNoEntry: false })) return [];
     const ledger = new WorkerLedger(policy, "read");

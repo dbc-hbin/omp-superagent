@@ -82,7 +82,7 @@ async function describeWorker(policy: WorkerPolicy, workspace?: DescribeWorkspac
   const scope = directory ?? gitScope;
   if (scope && lstatSync(join(stateDir, "worker.sqlite"), { throwIfNoEntry: false })) {
     const service = new WorkerService(policy);
-    try { await service.reap(scope); }
+    try { await service.reap(policy.pathPlacement ? undefined : gitScope); }
     finally { service.close(); }
   }
   const occupancy = WorkerLedger.occupancy(policy);
@@ -138,11 +138,10 @@ class WorkerService {
       && binding.checkoutIdentity === receipt.checkoutIdentity && isDeepStrictEqual(binding.gitMetadata, receipt.gitMetadata);
   }
 
-  async reap(scope?: GitLeaseScope | WorkerDirectoryBinding | WorkerReceipt): Promise<void> {
+  async reap(scope?: GitLeaseScope): Promise<void> {
     for (const receipt of this.#ledger.active()) {
-      if (scope && ("repoId" in scope && "repoId" in receipt
-        ? scope.repoId !== receipt.repoId || scope.repoRoot !== receipt.repoRoot || scope.gitDir !== receipt.gitDir
-        : !WorkerLedger.workspacesOverlap(scope, receipt))) continue;
+      if (scope && (!("repoId" in receipt) || scope.repoId !== receipt.repoId
+        || scope.repoRoot !== receipt.repoRoot || scope.gitDir !== receipt.gitDir)) continue;
       if ("repoId" in receipt
         ? !this.#policy.repos.some(repo => repo.id === receipt.repoId && repo.cwd === receipt.repoRoot) : !this.#policy.pathPlacement) continue;
       try { await inspectWorkerHost(this.#ledger, workerPaths(this.#policy, receipt.laneId), receipt, false); }
@@ -184,7 +183,8 @@ class WorkerService {
           ready = this.#sameDirectoryBinding(directory, released);
         }
         if (ready) {
-          await this.reap(released);
+          // Capacity is shared even by disjoint workspaces on a path-enabled worker.
+          if (this.#policy.pathPlacement) await this.reap();
           const current = this.#receipt(lane);
           const active = this.#ledger.active().length;
           if (current?.attempt === released.attempt && current.phase === "released" && active < this.#policy.capacity

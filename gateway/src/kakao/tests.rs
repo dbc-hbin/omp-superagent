@@ -385,6 +385,12 @@ fn inbound_requires_exact_owner_identity() -> Result<()> {
     let promoted = policy.inbound(&item("777", "42", "5", &format!("\n{directive}"))).unwrap();
     assert_eq!(promoted["input"]["text"], directive);
     assert_eq!(promoted["input"]["ownerWrittenPrefix"], 0);
+    let path_only = "/head worker-path: lab ~/notes";
+    let changed_path = policy.inbound(&item("777", "42", "5", &format!("{path_only} "))).unwrap();
+    assert_eq!(changed_path["input"]["text"], path_only);
+    assert_eq!(changed_path["input"]["ownerWrittenPrefix"], 0);
+    let unchanged_path = policy.inbound(&item("777", "42", "5", &format!("{path_only}\r\n"))).unwrap();
+    assert_eq!(unchanged_path["input"]["ownerWrittenPrefix"], path_only.encode_utf16().count());
     Ok(())
 }
 

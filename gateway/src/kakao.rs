@@ -211,8 +211,11 @@ impl Policy {
             message_id: &item.log_id,
             text,
             owner_written_prefix: crate::commands::needs_written_prefix(text).then(|| {
-                let leading = &item.text[..item.text.len() - item.text.trim_start().len()];
-                if leading.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
+                let written = item.text.trim_start();
+                let leading = &item.text[..item.text.len() - written.len()];
+                if leading.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
+                    && written.lines().next() == text.lines().next()
+                {
                     text.encode_utf16().count()
                 } else {
                     0

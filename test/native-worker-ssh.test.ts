@@ -681,6 +681,7 @@ exec nc 127.0.0.1 "$3"
  * registered worker and the head's PATH. */
 async function withDirectWorker(options: {
   readonly pathPlacement?: true;
+  readonly capacity?: number;
   readonly config?: (paths: { readonly head: string; readonly target: string }) => Record<string, unknown>;
   readonly prepare: (paths: { readonly head: string; readonly target: string; readonly agent: string; readonly repo: string;
     readonly git: (cwd: string, ...args: string[]) => void }) => Promise<string[]>;
@@ -750,7 +751,7 @@ async function withDirectWorker(options: {
     await within(ready.promise, "loopback sshd");
     if (repositories.length || options.pathPlacement) {
       const init = JSON.parse(run([process.execPath, "--no-env-file", cli, "worker", "init", "--direct",
-        ...(options.pathPlacement ? ["--allow-paths", "--capacity", "2"] : []),
+        ...(options.pathPlacement ? ["--allow-paths", "--capacity", String(options.capacity ?? 2)] : []),
         ...repositories.flatMap(repository => ["--repo", repository])], target));
       expect(init).toMatchObject({ status: "initialized", transport: "direct" });
     }
@@ -1026,21 +1027,42 @@ sshTest("opt-in direct SSH opens a non-Git directory, refuses its replacement, a
   });
 }, 180_000);
 
-sshTest("direct path-only SSH enrollment advertises an owned directory with no enrolled repository", async () => {
+sshTest("direct path-only SSH enrollment recovers its capacity after a disjoint lane exits", async () => {
   let selected = "";
   await withDirectWorker({
     pathPlacement: true,
-    async prepare({ target }) {
+    capacity: 1,
+    async prepare({ target, agent, repo }) {
       selected = join(target, "notes");
       await mkdir(selected, { mode: 0o700 });
+      await mkdir(join(target, "other"), { mode: 0o700 });
+      await writeFile(join(agent, "config.yml"), JSON.stringify({ ...offlineMnemopi, models: { offline: true },
+        disabledProviders: nativeDisabledProviders }), { mode: 0o600 });
+      await writeFile(join(agent, "worker-extensions.json"), JSON.stringify([join(repo, "test/fixtures/native-extension.ts")]), { mode: 0o600 });
       return [];
     },
     async verify({ config, workerId }) {
       const remote = await selectWorkerPlacement(config, config.headCwd, { worker: workerId, workerDirectory: "~/notes" });
       assert.ok(remote && "directory" in remote);
       const reg = await lookupWorker(config.stateDir, remote);
-      expect((await workerDescribeDirectory(reg, "~/notes")).directory.cwd).toBe(selected);
+      const notes = await workerDescribeDirectory(reg, "~/notes");
+      expect(notes.directory.cwd).toBe(selected);
       expect(reg.description.repos).toEqual([]);
+      const first = { laneId: "lane-path-capacity-notes", generation: 1, directory: notes.directory };
+      const launch = { model: "socket-host-smoke/local", subagentConcurrency: 1 };
+      await workerOpen(reg, first, launch);
+      const initial = await workerConnect(reg, first);
+      try {
+        expect(await workerDescribeDirectory(reg, "~/other")).toMatchObject({ capacity: 1, active: 1 });
+      } finally {
+        await shutdownFixture(initial);
+      }
+      const ready = await workerDescribeDirectory(reg, "~/other");
+      expect(ready).toMatchObject({ capacity: 1, active: 0 });
+      const disjoint = { laneId: "lane-path-capacity-other", generation: 1, directory: ready.directory };
+      await workerOpen(reg, disjoint, launch);
+      await shutdownFixture(await workerConnect(reg, disjoint));
+      expect(await workerProbe(reg, first)).toMatchObject({ exitGeneration: 1, reopenActive: 0, uncertain: false });
     },
   });
 }, 60_000);
