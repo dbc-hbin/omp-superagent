@@ -2415,7 +2415,10 @@ worker. That is not a stop command for an already running lane.
 **Optional project memory pull.** Before starting a **new** remote lane, set
 `"remoteMemorySync": true` in HEAD's private config if explicit facts retained
 on that worker may be stored in HEAD's native project bank. The default is
-off. Use Mnemopi in `per-project` mode on both ends and place the lane in HEAD's
+off. Explicit facts are those the lane's own agent stores with `retain` or
+`learn`: as a direct tool call, a single Bash command, or through a successfully
+completed foreground Eval cell. Background Eval writes, subagent writes and
+automatic memories stay on the worker. Use Mnemopi in `per-project` mode on both ends and place the lane in HEAD's
 own approved repository directory. The new worker lane starts with a private
 bank, without pre-existing shared facts. Existing sessions and other backends are not migrated.
 For text-only search, keep `mnemopi.noEmbeddings: true` in the persistent HEAD

@@ -8,8 +8,8 @@ import { isWorkerMemoryCursor, isWorkerMemoryStamp, parseWorkerMemoryPage, safeW
   WORKER_MEMORY_PAGE_BYTES, WORKER_MEMORY_ROWS, WORKER_MEMORY_TEXT_BYTES, type WorkerMemoryRecord } from "./worker-memory-page";
 import { checkWorkerMemoryFiles, readWorkerMemoryIdentity, workerMemoryPaths } from "./worker-memory-storage";
 import { ownsCheckout } from "./worker-checkout";
-import { sameWorkerFactEntry, sameWorkerFactResult, workerFactDigest, workerFactEntry, workerFactProofs, workerFactResult,
-  type WorkerFactCarrier, type WorkerFactEntry, type WorkerFactTool } from "./worker-memory-proofs";
+import { bridgedWorkerFactEntry, completedForegroundWorkerEval, sameWorkerFactEntry, sameWorkerFactResult, workerFactDigest,
+  workerFactEntry, workerFactProofs, workerFactResult, type WorkerFactCarrier, type WorkerFactEntry, type WorkerFactTool } from "./worker-memory-proofs";
 import { workerMemoryCheckoutStamp, workerMemoryRepositoryMatches } from "./worker-repository";
 import { WorkerRefusal } from "./worker-request";
 
@@ -24,7 +24,8 @@ type PageRequest = { readonly after: number; readonly unchanged?: string };
 type Proofs = ReturnType<typeof workerFactProofs>;
 type FactBatch = NonNullable<ReturnType<typeof workerFactResult>>;
 type FactReturn = { readonly entry: WorkerFactEntry; readonly batch: FactBatch };
-type FactObservation = { readonly carrier: WorkerFactCarrier; started?: WorkerFactEntry; returned?: FactReturn;
+/** `parent` is the root Eval execution whose bridge dispatched a nested native write. */
+type FactObservation = { readonly carrier: WorkerFactCarrier; readonly parent?: string; started?: WorkerFactEntry; returned?: FactReturn;
   checkout?: { readonly stamp: string; readonly verified: Promise<boolean> } };
 
 function unavailable(): never {
@@ -217,45 +218,91 @@ export function bindWorkerMemorySource(session: AgentSession, binding: { readonl
   // Wrapper tool_result and the root's event stream may be scheduled
   // independently. Hold only bounded digests until the root's terminal event.
   const facts = new Map<string, FactObservation>();
+  // Root Eval executions in progress, with the nested native writes their bridge started.
+  const bridges = new Map<string, string[]>();
   let pending = 0;
   let closed = false;
   const nativeTool = (tool: WorkerFactTool) => session.getAllToolInfos().some(info =>
     info.name === tool && info.sourceInfo.source === "builtin" && info.sourceInfo.path === `<builtin:${tool}>`);
-  const observe = (carrier: WorkerFactCarrier, id: string, event: { readonly started: WorkerFactEntry } | { readonly returned: FactReturn }) => {
+  const observe = (carrier: WorkerFactCarrier, id: string, event: { readonly started: WorkerFactEntry } | { readonly returned: FactReturn },
+    parent?: string) => {
     if (!id || id.length > 256) return;
     const current = facts.get(id);
     if (current) {
-      if (current.carrier !== carrier || ("started" in event ? current.started !== undefined : current.returned !== undefined))
+      if (current.carrier !== carrier || current.parent !== parent
+        || ("started" in event ? current.started !== undefined : current.returned !== undefined))
         facts.delete(id);
       else Object.assign(current, event);
-    } else if (facts.size + pending < WORKER_MEMORY_ROWS) facts.set(id, { carrier, ...event });
+    } else if (facts.size + pending < WORKER_MEMORY_ROWS) facts.set(id, { carrier, ...(parent !== undefined && { parent }), ...event });
+  };
+  const verifyStart = (observation: FactObservation | undefined, entry: WorkerFactEntry, stamp: string) => {
+    if (observation?.started !== entry || pending >= WORKER_MEMORY_ROWS) return false;
+    pending++;
+    observation.checkout = { stamp, verified: verifiedCheckout(stamp).finally(() => { pending--; }) };
+    // An asynchronous metadata read can finish after an interrupted start.
+    void observation.checkout.verified.catch(() => {});
+    return true;
+  };
+  const sealWitnessed = (batch: FactBatch, checkout: NonNullable<FactObservation["checkout"]>) => {
+    if (pending >= WORKER_MEMORY_ROWS || checkoutStamp() !== checkout.stamp) return;
+    validate();
+    pending++;
+    void Promise.all([checkout.verified, verifiedCheckout(checkout.stamp)]).then(([entered, completed]) => {
+      if (closed || !entered || !completed || checkoutStamp() !== checkout.stamp) return;
+      validate();
+      origin.proofs.seal(batch);
+    }).catch(() => { /* An uncertain witness never affects a successful native write. */ })
+      .finally(() => { pending--; });
   };
   let journalFailed = false;
   const unsubscribe = journal.onPersistenceError(() => { journalFailed = true; });
   return {
     validate,
-    close() { closed = true; facts.clear(); unsubscribe(); },
-    clearFactStarts() { facts.clear(); },
+    close() { closed = true; facts.clear(); bridges.clear(); unsubscribe(); },
+    clearFactStarts() { facts.clear(); bridges.clear(); },
     startFact(carrier: WorkerFactCarrier, id: string, input: unknown) {
+      if (carrier === "eval") {
+        // Only a root Eval cell in progress may parent a bridged native write.
+        if (id && id.length <= 256 && !bridges.has(id) && bridges.size < WORKER_MEMORY_ROWS) bridges.set(id, []);
+        return;
+      }
       const entry = workerFactEntry(origin, carrier, input);
       if (!entry || (entry.kind === "mounted" && !nativeTool(entry.tool))) return;
       validate();
       const stamp = checkoutStamp();
       if (!stamp) return;
       observe(carrier, id, { started: entry });
-      const observation = facts.get(id);
-      if (observation?.started === entry && pending < WORKER_MEMORY_ROWS) {
-        pending++;
-        observation.checkout = { stamp, verified: verifiedCheckout(stamp).finally(() => { pending--; }) };
-        // An asynchronous metadata read can finish after an interrupted start.
-        void observation.checkout.verified.catch(() => {});
-      }
+      verifyStart(facts.get(id), entry, stamp);
+    },
+    /** A native retain/learn the root Eval cell `parent` dispatched through the stock tool bridge. */
+    startBridgedFact(tool: WorkerFactTool, id: string, parent: string, input: unknown) {
+      const nested = bridges.get(parent);
+      if (!nested || nested.length >= WORKER_MEMORY_ROWS || !nativeTool(tool)) return;
+      const entry = bridgedWorkerFactEntry(origin, tool, input);
+      if (!entry) return;
+      validate();
+      const stamp = checkoutStamp();
+      if (!stamp) return;
+      observe(tool, id, { started: entry }, parent);
+      if (verifyStart(facts.get(id), entry, stamp)) nested.push(id);
+      else facts.delete(id);
     },
     returnFact(event: {
       readonly toolName: WorkerFactCarrier; readonly toolCallId: string; readonly parentToolCallId?: string;
       readonly isError: boolean; readonly input: unknown; readonly details?: unknown;
     }) {
-      if (event.isError || event.parentToolCallId !== undefined) return;
+      if (event.isError) return;
+      const parent = event.parentToolCallId;
+      if (parent !== undefined) {
+        // A nested result counts only for a write this root cell's bridge was seen to start.
+        if ((event.toolName !== "retain" && event.toolName !== "learn") || !bridges.get(parent)?.includes(event.toolCallId)) return;
+        const entry = bridgedWorkerFactEntry(origin, event.toolName, event.input);
+        const batch = entry && workerFactResult(origin, entry, event.details);
+        if (!entry || !batch) return;
+        validate();
+        observe(event.toolName, event.toolCallId, { returned: { entry, batch } }, parent);
+        return;
+      }
       const entry = workerFactEntry(origin, event.toolName, event.input);
       if (!entry || (entry.kind === "mounted" && !nativeTool(entry.tool))) return;
       const batch = workerFactResult(origin, entry, event.details);
@@ -264,21 +311,29 @@ export function bindWorkerMemorySource(session: AgentSession, binding: { readonl
       observe(event.toolName, event.toolCallId, { returned: { entry, batch } });
     },
     finishFact(carrier: WorkerFactCarrier, id: string, success: boolean, result: unknown) {
+      if (carrier === "eval") {
+        const nested = bridges.get(id) ?? [];
+        bridges.delete(id);
+        const completed = success && completedForegroundWorkerEval(result);
+        for (const child of nested) {
+          const observation = facts.get(child);
+          facts.delete(child);
+          const { started, returned, checkout } = observation ?? {};
+          if (!completed || observation?.parent !== id || !started || !returned || !sameWorkerFactEntry(started, returned.entry)
+            || !nativeTool(started.tool) || !checkout) continue;
+          sealWitnessed(returned.batch, checkout);
+        }
+        return;
+      }
       const observation = facts.get(id);
       facts.delete(id);
       const { started, returned, checkout } = observation ?? {};
-      if (!success || observation?.carrier !== carrier || !started || !returned || !sameWorkerFactEntry(started, returned.entry)
+      if (!success || observation?.carrier !== carrier || observation.parent !== undefined || !started || !returned
+        || !sameWorkerFactEntry(started, returned.entry)
         || (started.kind === "mounted" && !nativeTool(started.tool)) || !result || typeof result !== "object"
         || !("details" in result) || !sameWorkerFactResult(returned.batch, workerFactResult(origin, started, result.details))
-        || !checkout || pending >= WORKER_MEMORY_ROWS || checkoutStamp() !== checkout.stamp) return;
-      validate();
-      pending++;
-      void Promise.all([checkout.verified, verifiedCheckout(checkout.stamp)]).then(([entered, completed]) => {
-        if (closed || !entered || !completed || checkoutStamp() !== checkout.stamp) return;
-        validate();
-        origin.proofs.seal(returned.batch);
-      }).catch(() => { /* An uncertain witness never affects a successful native write. */ })
-        .finally(() => { pending--; });
+        || !checkout) return;
+      sealWitnessed(returned.batch, checkout);
     },
     async verifyCheckout() {
       const stamp = checkoutStamp();

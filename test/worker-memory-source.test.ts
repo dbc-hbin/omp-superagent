@@ -6,8 +6,9 @@ import { join } from "node:path";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi";
 import { managedUlwLaunch } from "../src/omp/managed-super";
 import { parseWorkerMemoryPage } from "../src/worker/worker-memory-page";
-import { canBeginWorkerFact, isWorkerFactRoot, nativeFactSuccess, reserveWorkerFactProofs, sameWorkerFactEntry, sameWorkerFactResult,
-  workerFactBatch, workerFactDigest, workerFactEntry, workerFactProofs, workerFactResult } from "../src/worker/worker-memory-proofs";
+import { bridgedWorkerFactEntry, canBeginWorkerFact, completedForegroundWorkerEval, isWorkerFactRoot, nativeFactSuccess,
+  reserveWorkerFactProofs, sameWorkerFactEntry, sameWorkerFactResult, workerFactBatch, workerFactDigest, workerFactEntry,
+  workerFactProofs, workerFactResult } from "../src/worker/worker-memory-proofs";
 import { readWorkerMemoryPage } from "../src/worker/worker-memory-source";
 import { prepareWorkerMemory, workerMemoryPaths, type WorkerMemoryBinding } from "../src/worker/worker-memory-storage";
 import { workerMemoryCheckoutStamp, workerMemoryRepositoryMatches, workerRepositoryIdentity } from "../src/worker/worker-repository";
@@ -205,6 +206,37 @@ test("mounted retain uses a foreground native execution receipt, never Bash outp
     { toolCommands: [dispatch], async: { state: "running" } },
     { toolCommands: [dispatch], exitCode: 1 },
   ]) expect(workerFactResult(origin, entry, details)).toBeUndefined();
+});
+
+test("an Eval cell is only a carrier; its bridged native write is witnessed from the nested call's own input", () => {
+  const content = "The fixture records facts from an Eval cell.";
+  const cell = { language: "js", code: `await tool.retain({ items: [{ content: ${JSON.stringify(content)} }] })` };
+  expect(canBeginWorkerFact("eval", cell)).toBe(true);
+  // Cell source is never parsed for facts.
+  expect(workerFactEntry(origin, "eval", cell)).toBeUndefined();
+  const entry = bridgedWorkerFactEntry(origin, "retain", { items: [{ content, context: "bridge" }] });
+  expect(entry).toEqual({ kind: "direct", tool: "retain", batch: [workerFactDigest(origin, "retain", content)] });
+  if (entry?.kind !== "direct") throw new Error("Bridged retain entry was not recognized");
+  expect(workerFactResult(origin, entry, { count: 1 })).toEqual(entry.batch);
+  expect(workerFactResult(origin, entry, { count: 0 })).toBeUndefined();
+  expect(bridgedWorkerFactEntry(origin, "learn", { memory: content, scope: "global" })).toBeUndefined();
+  expect(bridgedWorkerFactEntry(origin, "retain", { items: [{ content, scope: "global" }] })).toBeUndefined();
+  const learned = bridgedWorkerFactEntry(origin, "learn", { memory: content });
+  expect(learned && sameWorkerFactEntry(entry, learned)).toBe(false);
+});
+
+test("an Eval bridge write is eligible only after confirmed foreground completion", () => {
+  const cells = [{ index: 0, status: "complete", output: "", code: "await tool.learn(input)" }];
+  const completed = { cells };
+  expect(completedForegroundWorkerEval({ details: completed })).toBe(true);
+  for (const details of [
+    { ...completed, async: { state: "running", type: "eval", jobId: "job-1" } },
+    { ...completed, isError: true },
+    { cells: [{ ...cells[0], status: "running" }] },
+    { cells: [{ ...cells[0], status: "error" }] },
+    { cells: [] },
+    undefined,
+  ]) expect(completedForegroundWorkerEval({ details })).toBe(false);
 });
 
 test("mounted fact evidence belongs to the exact stock root, not a child, advisor or detached capture", () => {
