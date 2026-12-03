@@ -3,6 +3,7 @@ use std::future::ready;
 use super::*;
 use tokio::io::{BufReader, ReadHalf, WriteHalf, split};
 
+mod inventory;
 mod worker;
 
 pub(super) struct Wire {
@@ -64,19 +65,24 @@ impl Fixture {
     }
 
     async fn with_identity(identity: OnceLock<Identity>) -> Self {
+        let helper = Helper {
+            bun: OsString::new(),
+            script: PathBuf::new(),
+            manifest: PathBuf::new(),
+            cwd: PathBuf::new(),
+            inventory: None,
+        };
+        Self::with_helper(identity, helper).await
+    }
+
+    async fn with_helper(identity: OnceLock<Identity>, helper: Helper) -> Self {
         let (native, pump) = Channel::new(Link::Stdio);
         let (control, control_pump) = Channel::new(Link::Control);
         let (observations, queue) = mpsc::channel(OBSERVATION_FRAMES);
         let (progress, observed) = watch::channel(0);
         let owner = Arc::new(Owner {
             native,
-            helper: Helper {
-                bun: OsString::new(),
-                script: PathBuf::new(),
-                manifest: PathBuf::new(),
-                cwd: PathBuf::new(),
-                inventory: None,
-            },
+            helper,
             control: OnceLock::from(control.clone()),
             identity,
             native_pid: 1,
