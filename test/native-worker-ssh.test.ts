@@ -1078,7 +1078,7 @@ sshTest("explicit direct path SSH loads stock project dotenv and extensions on t
     async prepare({ target, agent, repo, git }) {
       cwd = join(target, "notes");
       exactCwd = join(target, "exact");
-      await mkdir(join(cwd, ".omp"), { recursive: true, mode: 0o700 });
+      await mkdir(join(cwd, ".omp", "extensions"), { recursive: true, mode: 0o700 });
       await mkdir(exactCwd, { mode: 0o700 });
       git(exactCwd, "init", "-q");
       git(exactCwd, "remote", "add", "origin", "https://example.invalid/worker/exact-profile.git");
@@ -1088,15 +1088,12 @@ sshTest("explicit direct path SSH loads stock project dotenv and extensions on t
       revision = execFileSync("/usr/bin/git", ["-C", exactCwd, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
       await writeFile(join(exactCwd, ".env"), "OMP_SA_NATIVE_PROJECT_FIXTURE=not-enabled\n");
       await writeFile(join(agent, "config.yml"), JSON.stringify({ ...offlineMnemopi, models: { offline: true },
-        disabledProviders: nativeDisabledProviders,
+        disabledProviders: nativeDisabledProviders, extensions: [join(repo, "test/fixtures/native-extension.ts")],
         modelRoles: { judge: "fixture/account-judge" } }), { mode: 0o600 });
-      await mkdir(join(agent, "extensions"), { mode: 0o700 });
-      await writeFile(join(agent, "extensions", "provider.ts"),
-        `export { default } from ${JSON.stringify(join(repo, "test/fixtures/native-extension.ts"))};\n`, { mode: 0o600 });
       await writeFile(join(cwd, ".omp", "config.yml"), JSON.stringify({
-        extensions: [join(cwd, ".omp", "project.ts")], modelRoles: { search: "fixture/project-search" },
+        modelRoles: { search: "fixture/project-search" },
       }), { mode: 0o600 });
-      await writeFile(join(cwd, ".omp", "project.ts"), `
+      await writeFile(join(cwd, ".omp", "extensions", "project.ts"), `
         import { appendFileSync } from "node:fs";
         export default pi => pi.on("session_start", (_event, ctx) => {
           if (ctx.agent.kind === "main") appendFileSync(${JSON.stringify(join(cwd, "native-observations"))},
