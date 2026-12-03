@@ -2365,10 +2365,10 @@ See the [backend matrix, indexing and privacy limits](design/execution.md#idle-r
   has finished. A shutdown ACK alone does not release the budget or ownership. See
   [Execution budget and Host lifecycle](design/execution.md#execution-budget-and-host-lifecycle).
 - Input attachments on all platforms are limited to 10 per request, 20 MiB per file, and
-  40 MiB total. The streamed bytes must match the response's `Content-Length`; a messenger's
-  declared size only bounds a response without one, because a CDN can serve a different
-  rendition than the metadata describes (Discord declares a pasted image as WebP but serves the
-  original PNG). Redirects are not followed. If Telegram omits `file_size`, the size is stored as unknown (`null`), distinct
+  40 MiB total. The streamed bytes must match the response's `Content-Length`, or the
+  messenger's declared size if the response has no length. A CDN can serve a different
+  rendition than its metadata describes. The Gateway rejects partial responses (`206`)
+  and does not follow redirects. If Telegram omits `file_size`, the size is stored as unknown (`null`), distinct
   from a known size of zero bytes. The actual bytes downloaded still count against the
   per-file, per-request, and image limits. The Gateway saves files in a dedicated directory
   and returns each file's path and SHA-256 once the entire request completes. The head verifies

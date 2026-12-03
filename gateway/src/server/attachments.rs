@@ -1,6 +1,6 @@
 use std::{io, time::Duration};
 
-use axum::http::header;
+use axum::http::{StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -144,7 +144,7 @@ async fn download(
     spool: &mut Spool,
 ) -> WireResult<Download> {
     let status = upstream.status();
-    if !status.is_success() {
+    if !status.is_success() || status == StatusCode::PARTIAL_CONTENT {
         return Err(rejected("Attachment download was rejected"));
     }
     if matches!(status.as_u16(), 204 | 205) {
@@ -166,8 +166,8 @@ async fn download(
         .transpose()?;
     // Messenger metadata can describe a different rendition than the CDN
     // serves (Discord declares a pasted image as webp but serves the original
-    // PNG). The response's own length is authoritative; the declared size only
-    // bounds a response that has none.
+    // PNG). The response's own length is authoritative for a full download;
+    // fall back to the declared size when there is no response length.
     let expected = length.or(size);
     let limit = expected.map_or(cap, |expected| expected.min(cap));
 
