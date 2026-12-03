@@ -94,8 +94,21 @@ function appendAuthorization(path: string, expected: string, baseline: Buffer | 
 }
 
 type EnrollmentCheckout = { readonly path: string; readonly mode: "exact" | "current" | "trusted" };
+type CheckExecutable = (executable: string, environment: Record<string, string>) => Promise<unknown>;
 
-async function targetRepositories(checkouts: readonly EnrollmentCheckout[], directory: string): Promise<WorkerRepo[]> {
+export async function probeEnrolledWorkerExecutable(
+  executable: string, home: string, repos: readonly WorkerRepo[], check: CheckExecutable,
+): Promise<void> {
+  const { assertWorkerWorkspaceStartup } = await import("./worker-project-startup");
+  assertWorkerWorkspaceStartup("/", home);
+  await check(executable, { HOME: home, PATH: workerCommandPath(process.env, repos) });
+}
+
+export async function targetRepositories(checkouts: readonly EnrollmentCheckout[], directory: string, capacity: number): Promise<WorkerRepo[]> {
+  if (!checkouts.length || checkouts.length > maxRepositories)
+    throw new WorkerRegistrationError(`Target enrollment requires 1–${maxRepositories} Git checkouts`);
+  if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > checkouts.length)
+    throw new WorkerRegistrationError("Worker capacity must be between one and the number of independent enrolled checkouts");
   const repos: WorkerRepo[] = [];
   const inside = (root: string, path: string) => root === path || path.startsWith(root === "/" ? "/" : `${root}/`);
   for (const { path, mode } of checkouts) {
@@ -115,6 +128,10 @@ async function targetRepositories(checkouts: readonly EnrollmentCheckout[], dire
       ...(mode === "trusted" && { trustedCheckout: true as const }),
     });
   }
+  if (capacity > 1) {
+    // Independent slots must not authorize two writers in overlapping directory trees.
+    for (const repo of repos) trustedWorkerPath(repo.cwd, repos.filter(other => other !== repo), "directory");
+  }
   return repos.sort((left, right) => left.id.localeCompare(right.id));
 }
 
@@ -124,7 +141,7 @@ export async function enrollWorker(options: {
   readonly capacity?: number;
   readonly currentRepositories?: readonly string[];
   readonly trustedRepositories?: readonly string[];
-  readonly checkExecutable?: (executable: string, environment: Record<string, string>) => Promise<unknown>;
+  readonly checkExecutable?: CheckExecutable;
 }): Promise<WorkerPolicy> {
   const key = workerPublicKey(options.headKey);
   const fingerprint = workerHash(key);
@@ -141,27 +158,15 @@ export async function enrollWorker(options: {
     ...(options.currentRepositories ?? []).map(path => ({ path, mode: "current" as const })),
     ...(options.trustedRepositories ?? []).map(path => ({ path, mode: "trusted" as const })),
   ];
-  if (!checkouts.length || checkouts.length > maxRepositories)
-    throw new WorkerRegistrationError(`Target enrollment requires 1–${maxRepositories} Git checkouts`);
   const capacity = options.capacity ?? 1;
-  if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > checkouts.length)
-    throw new WorkerRegistrationError("Worker capacity must be between one and the number of independent enrolled checkouts");
-  const repos = await targetRepositories(checkouts, stateDir);
-  if (capacity > 1) {
-    // Independent slots must not authorize two writers in overlapping directory trees.
-    for (const repo of repos) trustedWorkerPath(repo.cwd, repos.filter(other => other !== repo), "directory");
-  }
+  const repos = await targetRepositories(checkouts, stateDir, capacity);
   const executable = trustedWorkerPath(realpathSync(options.executable), repos, "file");
   const command = [executable];
   const line = enrollmentAuthorization(path, key, repos);
   // Run every trust check before making policy, lock, or SSH directories.
   trustedWorkerPath(stateDir, repos, "profile");
   trustedWorkerPath(ssh, repos, "profile");
-  if (options.checkExecutable) {
-    const { assertWorkerWorkspaceStartup } = await import("./worker-project-startup");
-    assertWorkerWorkspaceStartup("/", home);
-    await options.checkExecutable(executable, { HOME: home, PATH: workerCommandPath(process.env, repos) });
-  }
+  if (options.checkExecutable) await probeEnrolledWorkerExecutable(executable, home, repos, options.checkExecutable);
   workerDirectory(root, 0o700, true);
   return await withWorkerWriteLock(join(root, "init.lock"), () => {
     workerDirectory(stateDir, 0o700, true);

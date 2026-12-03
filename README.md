@@ -35,7 +35,7 @@
 
 - **Work directly or split by topic.** HEAD can answer and work in place. A lane keeps its own repository, OMP session, and model; ordinary replies stay in the bound topic.
 - **Keep chat connected without keeping a model busy.** The Gateway persists intake and manages HEAD's lifecycle. OMP still owns sessions, tools, authentication, and approvals; no core fork is required.
-- **Run lanes locally or on an [enrolled SSH worker](#add-a-remote-worker).** All configured owners are treated as one trusted operator. This is not a multitenant service or an OS sandbox.
+- **Run lanes locally or on an [enrolled SSH worker](#add-a-remote-worker)**, reached through a dedicated forced-command key or your ordinary SSH login (such as Tailscale SSH). All configured owners are treated as one trusted operator. This is not a multitenant service or an OS sandbox.
 
 ## Architecture
 

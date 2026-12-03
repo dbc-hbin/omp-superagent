@@ -58,6 +58,7 @@ const policySchema = Type.Object({
   }, strict), { minItems: 1, maxItems: 128 }),
   capacity: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
   command: Type.Array(text, { minItems: 1, maxItems: 64 }),
+  direct: Type.Optional(Type.Literal(true)),
 }, strict);
 
 export function parseWorkerRequest(line: Buffer): Static<typeof request> {
@@ -74,7 +75,8 @@ export function parseWorkerRequest(line: Buffer): Static<typeof request> {
 }
 
 export function parseWorkerPolicy(value: unknown): WorkerPolicy {
-  if (!Value.Check(policySchema, value) || !value.command[0]?.startsWith("/"))
+  if (!Value.Check(policySchema, value) || !value.command[0]?.startsWith("/")
+    || value.direct && value.repos.some(repo => repo.currentWorkspace || repo.trustedCheckout))
     throw new WorkerRefusal("Invalid worker policy");
   if (new Set(value.repos.map(repo => repo.id)).size !== value.repos.length)
     throw new WorkerRefusal("Worker policy has duplicate repository identities");

@@ -23,6 +23,7 @@ use tokio::{
 use crate::worker_attach::{AttachPermit, Attached};
 
 const COMMAND: &str = "omp-sa-worker-v1";
+const DIRECT: &str = "--direct";
 const HEADER_BYTES: usize = 64 * 1024;
 const CHUNK_BYTES: usize = 16 * 1024;
 
@@ -34,12 +35,19 @@ enum Preparation {
 }
 
 pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
-    let argv = args.map(PathBuf::from).collect::<Vec<_>>();
+    let mut argv = args.map(PathBuf::from).collect::<Vec<_>>();
+    // A direct worker is started by the account's ordinary SSH login, not an
+    // authorized_keys forced command; its admission helper reads the direct policy.
+    let direct = argv.len() == 4 && argv.last().is_some_and(|flag| flag.as_os_str() == DIRECT);
+    if direct {
+        argv.pop();
+    }
     let [bun, helper, policy] = argv.as_slice() else {
         anyhow::bail!("Invalid worker transport invocation");
     };
     ensure!(
-        argv.iter().all(|path| path.is_absolute()) && env::var("SSH_ORIGINAL_COMMAND").as_deref() == Ok(COMMAND),
+        argv.iter().all(|path| path.is_absolute())
+            && (direct || env::var("SSH_ORIGINAL_COMMAND").as_deref() == Ok(COMMAND)),
         "Worker serve requires the enrolled SSH forced command"
     );
 
@@ -58,7 +66,7 @@ pub(crate) async fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         Ok(Err(error)) => return write_reply(&mut output, refusal(&error.to_string())).await,
         Ok(Ok(request)) => request,
     };
-    match prepare(bun, helper, policy, &header).await? {
+    match prepare(bun, helper, policy, direct, &header).await? {
         Preparation::Reply { reply } => write_reply(&mut output, reply).await,
         Preparation::Attach(permit) => match permit.connect(policy, &header).await {
             Ok(attached) => relay(input, output, attached, &buffered).await,
@@ -95,11 +103,12 @@ async fn read_header(input: &mut (impl AsyncRead + Unpin)) -> Result<(Vec<u8>, V
     }
 }
 
-async fn prepare(bun: &Path, helper: &Path, policy: &Path, header: &[u8]) -> Result<Preparation> {
+async fn prepare(bun: &Path, helper: &Path, policy: &Path, direct: bool, header: &[u8]) -> Result<Preparation> {
     let mut child = Command::new(bun)
         .arg("--no-env-file")
         .arg(helper)
         .arg(policy)
+        .args(direct.then_some(DIRECT))
         .env("OMP_SUPERAGENT_WORKER_MEMORY_WIRE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

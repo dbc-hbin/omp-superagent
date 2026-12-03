@@ -86,7 +86,8 @@ export async function pullWorkerMemory(store: StorePort, lane: Pick<Lane,
     const dest = source.destination();
     if (!dest || !source.current()) return;
     const validEnrollment = (reg: WorkerRegistration) => reg.destination === source.registration.destination
-      && reg.identityFile === source.registration.identityFile && reg.description.workerId === remote.workerId
+      && reg.identityFile === source.registration.identityFile && reg.transport === source.registration.transport
+      && reg.remoteCommand === source.registration.remoteCommand && reg.description.workerId === remote.workerId
       && reg.description.stateDir === remote.stateDir && reg.description.repos.some(repo => repo.id === remote.repoId
         && source.registration.description.repos.some(saved => saved.id === repo.id && saved.cwd === repo.cwd));
     const reg = await source.lookup();

@@ -75,9 +75,11 @@ test("worker add leaves first-phase keys private and registers only a verified r
   const pending = await pendingKey(enroll);
   expect(pending.initCommand).toContain(`--head-key '${pending.publicKey}'`);
   expect(listWorkers(options.stateDir)).toEqual([]);
+  await expect(addWorker(enroll, async () => ({ ...description, transport: "direct" }))).rejects.toThrow("restricted worker");
+  expect(listWorkers(options.stateDir)).toEqual([]);
 
   const scoped: Pick<WorkerLaneRef, "repoId" | "revision" | "subdir">[] = [];
-  await addWorker(enroll, async ({ identityFile }, workspace) => {
+  await addWorker(enroll, async ({ identityFile = "" }, workspace) => {
     if (workspace) scoped.push(workspace);
     expect(lstatSync(identityFile).mode & 0o777).toBe(0o600);
     const result = Bun.spawnSync(["ssh-keygen", "-y", "-f", identityFile],

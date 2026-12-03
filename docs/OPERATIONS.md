@@ -1843,7 +1843,12 @@ bun --no-env-file src/cli.ts uninstall --config config.local.json
 ### 원격 워커 추가
 
 “이 저장소 Linux에서 테스트해”라고 했을 때 다른 머신에 레인을 열 수 있습니다.
-메신저 계정과 봇 토큰은 **헤드에만** 둡니다. 양쪽 모두 `omp-sa worker`가 있는
+메신저 계정과 봇 토큰은 **헤드에만** 둡니다. 워커에는 두 가지 방식으로 접속합니다.
+
+- **제한 워커**(아래 절차): 전용 키와 OpenSSH 지정 명령(forced command)을 씁니다.
+- **direct 워커**([direct 워커 추가](#direct-워커-추가)): `~/.ssh/config` 별칭이나 Tailscale SSH 같은
+  평소 SSH 접속을 그대로 씁니다. 지정 명령이나 전용 키가 필요 없습니다.
+ 양쪽 모두 `omp-sa worker`가 있는
 빌드를 사용하세요. 아직 배포되지 않은 소스라면 이전 npm 버전 대신 [로컬 준비](#1-로컬-준비--봇은-시작하지-않음)의 소스 설치 방법을 따르세요.
 
 1. **워커에서:** [로컬 준비](#1-로컬-준비--봇은-시작하지-않음)에 따라 Git, Bun, stock OMP, `omp-superagent`를 설치합니다.
@@ -1970,6 +1975,34 @@ fetch·pull·push 설정, 로컬 필터, 검증된 서브모듈은 그대로 둘
 등록된 checkout 밖의 신뢰하는 모듈 절대경로를 JSON 배열로 적습니다. 배치된 위치는
 `omp-sa status --config ./config.local.json`에서 확인합니다. 접근을 철회할 때는
 워커에서 **해당 등록 키만** 제거하세요. 키 제거가 이미 실행 중인 레인을 중단하지는 않습니다.
+
+#### direct 워커 추가
+
+direct 워커는 등록한 checkout, 격리된 시작 프로필, 배치, 수명 주기가 제한 워커와 같고 SSH 접속
+방식만 다릅니다. 헤드는 평소 SSH 접속으로 `omp-sa worker serve --direct`를 실행하므로, 누가 접속할 수
+있는지는 워커의 SSH 정책(예: Tailscale SSH)이 정합니다. 전용 키, `authorized_keys` 항목, OpenSSH 지정
+명령은 추가하지 않습니다. 그 계정으로 로그인할 수 있는 사람은 레인의 도구를 실행할 수 있으므로
+샌드박스가 아닙니다.
+
+1. **워커에서:** 위 1단계처럼 계정과 깨끗한 checkout을 준비하되 OpenSSH 조건은 필요 없습니다.
+   그다음 checkout을 등록합니다.
+   ```sh
+   omp-sa worker init --direct --repo "$HOME/src/my-app"
+   ```
+   기본은 슬롯 하나입니다. 여러 슬롯을 쓰려면 `--capacity N`과 서로 겹치지 않는 checkout을
+   N개 이상 등록하세요.
+2. **헤드에서:** SSH 호스트 키를 확인하고 `ssh linux-box true`가 프롬프트 없이 되는지 확인한 뒤, `ssh`에 입력하는 주소
+   그대로 등록합니다.
+   ```sh
+   omp-sa worker add linux-box --direct --config ./config.local.json
+   ```
+   워커의 비대화형 SSH `PATH`에 `omp-sa`가 없으면 `--remote-command '~/.bun/bin/omp-sa'`처럼 워커
+   로그인 셸이 실행할 수 있는 명령을 지정합니다. 같은 정책으로 `worker init --direct`를 다시
+   실행할 수 있지만, 같은 워커 ID로 등록한 checkout, 실행 파일, 슬롯 수를 바꿀 수는 없습니다.
+
+원격 작업은 제한 워커와 같은 방식으로 요청하고, direct 워커는 `worker list`의 워커 ID로 지정합니다.
+direct 워커는 `--default`가 될 수 없습니다. 접근을 철회하려면 워커의 SSH 정책을 바꾸세요. 이미 실행
+중인 레인은 중단되지 않습니다.
 
 **원격 레인의 프로젝트 메모리 가져오기(선택).** 워커에 명시적으로 저장한 사실을
 HEAD의 프로젝트 메모리에도 남겨도 되는 경우에만, **새 레인**을 열기 전에 HEAD
