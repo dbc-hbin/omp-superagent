@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import type { Inbound } from "../contracts";
-import { hasWorkerCurrentHeader, hasWrittenDirectivePrefix, isOriginalMessage, readWorkerCurrentDirective, writtenDirectiveText } from "./written-directives";
+import { hasWrittenDirectivePrefix, isOriginalMessage, readWorkerPlacementDirective, workerPlacementDirectiveKind, writtenDirectiveText } from "./written-directives";
 
 const MAX_RESULT_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 const MAX_COPY_DATA = Math.ceil(MAX_RESULT_ATTACHMENT_BYTES / 3) * 4;
@@ -61,9 +61,9 @@ export function isOriginalAttachmentMessage(input: Inbound): boolean {
 export function readResultAttachmentDirective(input: Inbound, destination: "local" | "worker") {
   if (!isOriginalAttachmentMessage(input)) return null;
   const { text } = input;
-  const workerCurrent = hasWorkerCurrentHeader(text);
-  const placement = workerCurrent ? readWorkerCurrentDirective(input) : null;
-  if (workerCurrent && !placement) return null;
+  const kind = workerPlacementDirectiveKind(text);
+  const placement = kind ? readWorkerPlacementDirective(input) : null;
+  if (kind && !placement) return null;
   const request = placement ? text.slice(placement.end) : text.trimStart().replace(/^\/(?:head|new)(?:\s+|$)/, "");
   const body = placement ? request : request.replace(/^cwd:[ \t]*[^\r\n]*\r?\n/i, "");
   const match = /^([ \t]*attach:[ \t]+)([^\r\n]+)\r?(?:\n|$)/i.exec(body);

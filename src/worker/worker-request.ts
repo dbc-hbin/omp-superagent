@@ -1,7 +1,8 @@
 import { Type, type Static } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { LanePresetSnapshot } from "../contracts";
-import { workerCheckoutSchema, workerLaneIdSchema, workerRevisionSchema, type WorkerPolicy } from "./worker-wire";
+import { validWorkerDirectory } from "./worker-destination";
+import { workerCheckoutSchema, workerDirectorySchema, workerLaneIdSchema, workerRevisionSchema, type WorkerPolicy } from "./worker-wire";
 
 export class WorkerRefusal extends Error {}
 
@@ -21,10 +22,10 @@ const workspaceFields = {
 };
 const workspace = Type.Object(workspaceFields, strict);
 const currentWorkspace = Type.Object({ repoId, subdir, current: Type.Literal(true) }, strict);
-const laneRefSchema = Type.Object({
-  ...workspaceFields, generation,
-  laneId: workerLaneIdSchema,
-}, strict);
+const laneFields = { generation, laneId: workerLaneIdSchema };
+const directoryFields = { directory: workerDirectorySchema };
+const laneRefSchema = Type.Union([Type.Object({ ...workspaceFields, ...laneFields }, strict),
+  Type.Object({ ...directoryFields, ...laneFields }, strict)]);
 const role = Type.String({ pattern: `^[a-zA-Z][a-zA-Z0-9_-]{0,127}${end}` });
 type NativeLevel = NonNullable<LanePresetSnapshot["defaultThinkingLevel"]>;
 // Worker protocol v1 (host-owner/src/worker_rpc.rs), not the installed catalog.
@@ -44,7 +45,9 @@ const launch = Type.Object({
 const envelope = { version: Type.Literal(1) };
 const bound = { ...envelope, workerId: id, ref: laneRefSchema };
 const request = Type.Union([
-  Type.Object({ ...envelope, op: Type.Literal("describe"), workspace: Type.Optional(Type.Union([workspace, currentWorkspace])) }, strict),
+  Type.Object({ ...envelope, op: Type.Literal("describe"), workspace: Type.Optional(Type.Union([
+    workspace, currentWorkspace, Type.Object({ requested: text }, strict), Type.Object(directoryFields, strict),
+  ])) }, strict),
   Type.Object({ ...bound, op: Type.Literal("probe"), reconcile: Type.Optional(Type.Literal(true)) }, strict),
   Type.Object({ ...bound, op: Type.Literal("open"), launch }, strict),
   Type.Object({ ...bound, op: Type.Literal("attach") }, strict),
@@ -55,10 +58,11 @@ const policySchema = Type.Object({
     id: repoId, cwd: absolute,
     currentWorkspace: Type.Optional(Type.Literal(true)),
     trustedCheckout: Type.Optional(Type.Literal(true)),
-  }, strict), { minItems: 1, maxItems: 128 }),
+  }, strict), { maxItems: 128 }),
   capacity: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
   command: Type.Array(text, { minItems: 1, maxItems: 64 }),
   direct: Type.Optional(Type.Literal(true)),
+  pathPlacement: Type.Optional(Type.Literal(true)),
 }, strict);
 
 export function parseWorkerRequest(line: Buffer): Static<typeof request> {
@@ -68,7 +72,12 @@ export function parseWorkerRequest(line: Buffer): Static<typeof request> {
   if (!Value.Check(request, payload)) throw new WorkerRefusal("Invalid worker request");
   if ((payload.op === "open" || payload.op === "attach" || payload.op === "probe" && payload.reconcile) && payload.ref.generation === 0)
     throw new WorkerRefusal("Invalid worker generation");
-  const subdir = payload.op === "describe" ? payload.workspace?.subdir : payload.ref.subdir;
+  const placement = payload.op === "describe" ? payload.workspace : payload.ref;
+  if (placement && ("requested" in placement && !validWorkerDirectory(placement.requested)
+    || "directory" in placement && (!validWorkerDirectory(placement.directory.requested)
+      || !placement.directory.cwd.startsWith("/") || !validWorkerDirectory(placement.directory.cwd))))
+    throw new WorkerRefusal("Invalid worker directory");
+  const subdir = placement && "subdir" in placement ? placement.subdir : undefined;
   if (subdir && subdir.split("/").some(part => part === "" || part === "." || part === ".." || part.toLowerCase() === ".git"))
     throw new WorkerRefusal("Invalid worker subdirectory");
   return payload;
@@ -76,6 +85,7 @@ export function parseWorkerRequest(line: Buffer): Static<typeof request> {
 
 export function parseWorkerPolicy(value: unknown): WorkerPolicy {
   if (!Value.Check(policySchema, value) || !value.command[0]?.startsWith("/")
+    || value.pathPlacement && !value.direct || !value.pathPlacement && !value.repos.length
     || value.direct && value.repos.some(repo => repo.currentWorkspace || repo.trustedCheckout))
     throw new WorkerRefusal("Invalid worker policy");
   if (new Set(value.repos.map(repo => repo.id)).size !== value.repos.length)

@@ -30,7 +30,7 @@ Usage:
   omp-sa worker add user@host[:port] [--config FILE] [--default | --default-current] [--local-repo PATH]
   omp-sa worker add HOST --direct [--remote-command CMD] [--config FILE]
   omp-sa worker init --head-key PUBLIC_KEY [--capacity N] [--repo PATH | --current-repo PATH | --trusted-repo PATH]...
-  omp-sa worker init --direct --repo PATH [--repo PATH ...] [--capacity N]
+  omp-sa worker init --direct [--allow-paths] [--repo PATH ...] [--capacity N]
   omp-sa worker list [--config FILE]
   omp-sa worker doctor DESTINATION [--config FILE]
 
@@ -252,15 +252,22 @@ async function workerCommand(args: string[]): Promise<void> {
     }
     case "init": {
       const direct = operands[0] === "--direct";
-      const usage = direct ? "Usage: omp-sa worker init --direct --repo PATH [--repo PATH ...] [--capacity N]"
+      const usage = direct ? "Usage: omp-sa worker init --direct [--allow-paths] [--repo PATH ...] [--capacity N]"
         : "Usage: omp-sa worker init --head-key PUBLIC_KEY [--capacity N] [--repo PATH | --current-repo PATH | --trusted-repo PATH]...";
       let headKey: string | undefined;
       let slots: number | undefined;
+      let pathPlacement: true | undefined;
       const repositories: string[] = [];
       const currentRepositories: string[] = [];
       const trustedRepositories: string[] = [];
-      for (let index = direct ? 1 : 0; index < operands.length; index += 2) {
+      for (let index = direct ? 1 : 0; index < operands.length;) {
+        if (direct && operands[index] === "--allow-paths" && !pathPlacement) {
+          pathPlacement = true;
+          index++;
+          continue;
+        }
         const [flag, value] = [operands[index], operands[index + 1]];
+        index += 2;
         if (!value || value.startsWith("-")) throw new Error(usage);
         if (!direct && flag === "--head-key" && headKey === undefined) headKey = value;
         else if (flag === "--capacity" && slots === undefined && /^[1-9][0-9]*$/.test(value)) slots = Number(value);
@@ -269,7 +276,7 @@ async function workerCommand(args: string[]): Promise<void> {
         else if (!direct && flag === "--trusted-repo") trustedRepositories.push(value);
         else throw new Error(usage);
       }
-      if ((!direct && !headKey) || !(repositories.length + currentRepositories.length + trustedRepositories.length))
+      if ((!direct && !headKey) || (!pathPlacement && !(repositories.length + currentRepositories.length + trustedRepositories.length)))
         throw new Error(usage);
       if (process.platform !== "darwin" && process.platform !== "linux") throw new Error("Worker init requires macOS or Linux");
       const { workerPublicKey } = await import("./worker/worker-registration");
@@ -282,9 +289,10 @@ async function workerCommand(args: string[]): Promise<void> {
       if (!publicKey) {
         const { initDirectWorker } = await import("./worker/worker-direct");
         const { workerId, stateDir, repos, capacity, command } = await initDirectWorker(homedir(), {
-          executable: discoverInstalledOmp(), repositories, capacity: slots, checkExecutable,
+          executable: discoverInstalledOmp(), repositories, capacity: slots, checkExecutable, pathPlacement,
         });
-        printJson({ status: "initialized", transport: "direct", workerId, stateDir, repos, capacity, command: command[0] });
+        printJson({ status: "initialized", transport: "direct", workerId, stateDir, repos, capacity, command: command[0],
+          ...(pathPlacement && { pathPlacement }) });
         return;
       }
       const { enrollWorker } = await import("./worker/worker-enrollment");

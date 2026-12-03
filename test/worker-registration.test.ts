@@ -10,7 +10,7 @@ import { main } from "../src/cli";
 import { enrollWorker, readWorkerPolicy } from "../src/worker/worker-enrollment";
 import { addWorker, listWorkers } from "../src/worker/worker-registration";
 import { workerRepositoryIdentity } from "../src/worker/worker-repository";
-import type { WorkerDescription, WorkerLaneRef } from "../src/worker/worker-wire";
+import type { WorkerDescription, WorkerGitWorkspace } from "../src/worker/worker-wire";
 
 const roots: string[] = [];
 const fixturePublicKey = `ssh-ed25519 ${Buffer.concat([
@@ -78,7 +78,7 @@ test("worker add leaves first-phase keys private and registers only a verified r
   await expect(addWorker(enroll, async () => ({ ...description, transport: "direct" }))).rejects.toThrow("restricted worker");
   expect(listWorkers(options.stateDir)).toEqual([]);
 
-  const scoped: Pick<WorkerLaneRef, "repoId" | "revision" | "subdir">[] = [];
+  const scoped: Pick<WorkerGitWorkspace, "repoId" | "revision" | "subdir">[] = [];
   await addWorker(enroll, async ({ identityFile = "" }, workspace) => {
     if (workspace) scoped.push(workspace);
     expect(lstatSync(identityFile).mode & 0o777).toBe(0o600);

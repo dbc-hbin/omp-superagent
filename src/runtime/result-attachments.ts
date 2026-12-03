@@ -4,7 +4,7 @@ import { getAgentDir } from "@oh-my-pi/pi-utils";
 import { getAgentDbPath } from "@oh-my-pi/pi-utils/dirs";
 import { authorizeRoute, type Config } from "../config/config";
 import { routeKey, type InputRecord, type Route, type StorePort } from "../contracts";
-import { hasWorkerCurrentHeader } from "../messaging/written-directives";
+import { workerPlacementDirectiveKind } from "../messaging/written-directives";
 import { discordWorkThreadSource } from "../messaging/discord-work-thread";
 import { discardResultAttachment, importWorkerResult, isOriginalAttachmentMessage, pruneResultAttachments, readResultAttachmentDirective,
   readResultAttachmentIntent, readResultAttachmentStart, ResultAttachmentError, stageResultAttachment,
@@ -110,8 +110,8 @@ export class ResultAttachments {
     }
     this.authorizeOwner(source.route);
     this.authorizeOwner(route);
-    if (run.id === "main" && hasWorkerCurrentHeader(source.text))
-      throw new ResultAttachmentError("Worker-current result attachments require the original request on its selected worker lane");
+    if (run.id === "main" && workerPlacementDirectiveKind(source.text))
+      throw new ResultAttachmentError("Explicit worker result attachments require the original request on its selected worker lane");
     if (readResultAttachmentDirective(source, lane?.remote ? "worker" : "local")?.path !== intent.path)
       throw new ResultAttachmentError("The owner did not explicitly request this exact result file in the current message");
     return { id: `result-attachment:${source.id}`, lane, sessionFile, requestId: input.requestId };

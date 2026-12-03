@@ -142,6 +142,10 @@ async function assertTrustedModules(checkout: GitCheckout, budget: { left: numbe
 }
 
 /** The admission helpers use Git plumbing only. Explicit native lane work may use enrolled local filters. */
+export async function assertWorkerGitDirectory(cwd: string, gitDir: string): Promise<void> {
+  await assertConfig({ cwd, gitDir }, false);
+}
+
 export async function assertWorkerGitStartup(repo: WorkerRepo): Promise<void> {
   const checkout: GitCheckout = { cwd: repo.cwd, gitDir: join(repo.cwd, ".git") };
   await assertConfig(checkout, repo.trustedCheckout === true);

@@ -2447,6 +2447,15 @@ Ask for remote work as for a restricted worker; name the direct worker by its wo
 from `worker list`. A direct worker cannot be the `--default`. To revoke access, change
 the worker's SSH policy; that does not stop a lane that is already running.
 
+To work in an unenrolled or non-Git directory on a **new** direct worker, init
+with `omp-sa worker init --direct --allow-paths` and register as above. This
+opt-in permits the account's eligible directories, not just `--repo` checkouts.
+It never broadens an existing enrollment. As the owner, send
+`/head worker-path: WORKER_ID ~/path with spaces` on the first line, with the task
+on the following lines. Use an absolute worker path or `~/`, not a local path
+or a symlink. A later request cannot substitute another directory for that lane.
+Local edits are not copied or reset; isolated startup rules still apply.
+
 **Optional project memory pull.** Before starting a **new** remote lane, set
 `"remoteMemorySync": true` in HEAD's private config if explicit facts retained
 on that worker may be stored in HEAD's native project bank. The default is

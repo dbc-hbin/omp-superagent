@@ -1156,7 +1156,7 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
                 && !options.pr_review_only && options.worker_result_workspace.is_none(),
             "Worker-current checkout requires an owned worker launch"
         );
-        pin.verify_directories(&options.cwd).await?;
+        pin.verify_directories(Some(&options.cwd)).await?;
     }
     // For an enrolled worker the stock CLI receives --cwd explicitly. Start
     // its runtime in private state so eager loader inputs aren't taken from
@@ -1275,10 +1275,10 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
     let listener = async {
         initialize(&owner, &manifest).await?;
         if let Some(pin) = &options.worker_checkout_pin {
-            // A worker-current Host must not accept even a pipelined prompt
+            // A pinned worker Host must not accept even a pipelined prompt
             // until its exact native session has confirmed the admitted pin.
             activate(&owner, &manifest).await?;
-            pin.verify_directories(&options.cwd).await?;
+            pin.verify_directories(Some(&options.cwd)).await?;
         }
         BoundSocket::listen(&options.socket_path).await
     }
@@ -1492,7 +1492,7 @@ async fn initialize(owner: &Arc<Owner>, manifest: &Manifest) -> anyhow::Result<(
             instance_key: identity.get("instanceKey").cloned(),
             generation: identity.get("generation").cloned(),
             worker_attempt,
-            worker_checkout_proof: manifest.options.worker_checkout_pin.as_ref().map(|pin| pin.proof.clone()),
+            worker_checkout_proof: manifest.options.worker_checkout_pin.as_ref().map(CheckoutPin::proof),
             pr_review_only: manifest.options.pr_review_only,
             journal_cursor: identity["journalCursorControlVersion"].as_u64() == Some(1),
             worker_memory,

@@ -28,8 +28,8 @@ import { nativeDefaultModelEvidence, recordedFallbackEvidence } from "./model-jo
 import { DmTimeline, eventOrderId, newLogicalTopicId } from "./dm-timeline";
 import { compareMessageIds, slackWorkspaceQuestionTimestamp } from "../routing/message-order";
 import { decodeSlackMrkdwn, matchesWrittenCommand, messengerCommandText, telegramCommandBlocked } from "../messaging/messenger-commands";
-import { hasWorkerCurrentHeader, readWorkerCurrentDirective } from "../messaging/written-directives";
-import { matchesWorkerCurrentPlacement, type WorkerCurrentIntent } from "../worker/worker-placement-intent";
+import { readWorkerPlacementDirective, workerPlacementDirectiveKind } from "../messaging/written-directives";
+import { matchesWorkerPlacementIntent, type WorkerPlacementIntent } from "../worker/worker-placement-intent";
 import { acceptsRestrictedModelSelector, codingModels, isLaneModel, laneModelArgument, resolveLaneModelChoice, sameLaneModel, type LaneModelCandidate } from "../lane/lane-models";
 import { advertisedLegacyWorkflow, advertisedWorkflow, headWorkflow, ownerWorkflowRequest, workflowChoice, workflowContext, workflowPrompt } from "../lane/workflow";
 import { admitHeadSuperstack, advertisesSuperstack, headSuperstackTaskPrefix, headSuperstackTaskText, recordedHeadSuperstack,
@@ -69,6 +69,7 @@ import { applySoulUpdate, replyVoiceProfile, soulSourceId, soulUpdateIntent } fr
 
 const key = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 24);
 const restoreModelKey = (id: string) => `lane-model:${id}:restore-boundary`;
+const pinnedWorkerWorkspace = (remote: RemotePlacement | null | undefined) => !!remote && ("directory" in remote || !!remote.workerCheckout);
 /** A missing leaf awaits readback, null has no usable branch, and an empty string attests an empty journal. */
 type RestoreModelBoundary = { generation: number; leaf?: string | null };
 
@@ -2209,9 +2210,9 @@ export class Superagent {
     const reopen = lane.sessionId !== null && probe.sessionId === lane.sessionId && probe.sealedGeneration === lane.generation
       && probe.reopenActive !== undefined && probe.reopenActive < registration.description.capacity;
     if (reopen) return true;
-    // A worker-current describe only proves the checkout, not custody of a
+    // A pinned workspace describe only proves the directory, not custody of a
     // prior session. It cannot stand in for the worker's exact reopen receipt.
-    if (lane.remote?.workerCheckout && lane.sessionId !== null) return false;
+    if (pinnedWorkerWorkspace(lane.remote) && lane.sessionId !== null) return false;
     return await this.adapters.workerPlacementReady(registration, workerRef(lane));
   }
 
@@ -3906,6 +3907,8 @@ export class Superagent {
     const original = this.store.ownerSource(sourceId);
     if (this.store.getMeta(`topic-owner:${original?.id ?? sourceId}`)) throw new Error("Topic-owned intake cannot authorize a manager handoff; use an explicit HEAD request");
     if (original) this.assertFirstDmHandoffSource(original, sourceId);
+    if (original && original.id !== sourceId && workerPlacementDirectiveKind(original.text) === "worker-path")
+      throw new Error("Worker-path work requires its original owner source, not a derived input");
     if (destination && original && nativeWorkThread(original.route) && this.store.getMeta(`head-routing:${original.id}`) === "true"
       && routeKey(original.route) !== routeKey(destination)) {
       throw new Error("Work from this thread stays in the original thread unless the owner explicitly requests a split");
@@ -3936,16 +3939,21 @@ export class Superagent {
       throw new Error("Remote lanes cannot inherit custom head OMP command flags safely; use local placement");
   }
 
-  private ownerWorkerCurrent(original: InputRecord | null, selector?: WorkerSelector): WorkerCurrentIntent | null {
-    if (!selector?.currentWorkspace && !(original && hasWorkerCurrentHeader(original.text))) return null;
-    const directive = original && readWorkerCurrentDirective(original);
+  private ownerWorkerPlacement(original: InputRecord | null, selector?: WorkerSelector): WorkerPlacementIntent | null {
+    const kind = original && workerPlacementDirectiveKind(original.text);
+    const requestedDirectory = selector?.workerDirectory;
+    const requestedCurrent = selector?.currentWorkspace;
+    if (!kind && !requestedCurrent && requestedDirectory === undefined) return null;
+    const directive = original && readWorkerPlacementDirective(original);
     const first = original?.messageId ? this.store.firstAdmittedMessage(original.route, original.messageId) : null;
-    const requested = selector?.currentWorkspace;
     if (!original || !directive || original.target !== "main" || !authorizeRoute(this.config, original.route)
       || this.store.getMeta(`user-source:${original.id}`) !== "true"
       || (original.messageId !== null && (!first || first.id !== original.id || routeKey(first.route) !== routeKey(original.route)))
       || selector?.target === "local" || (selector?.worker !== undefined && selector.worker !== directive.worker)
-      || (requested && (requested.repoId !== directive.repoId || requested.subdir !== directive.subdir))) {
+      || (requestedDirectory !== undefined && (!("workerDirectory" in directive) || requestedDirectory !== directive.workerDirectory))
+      || (requestedCurrent && (!("repoId" in directive) || requestedCurrent.repoId !== directive.repoId || requestedCurrent.subdir !== directive.subdir))) {
+      if (kind === "worker-path" || requestedDirectory !== undefined)
+        throw new Error("Worker-path placement requires the matching original owner directive: /head worker-path: WORKER_ID ABSOLUTE_OR_HOME_RELATIVE_PATH");
       throw new Error("Worker-current placement requires the matching original owner directive: /head worker-current: WORKER_ID REPO_ID [SUBDIR]");
     }
     return directive;
@@ -3955,12 +3963,15 @@ export class Superagent {
     if (receipt.remote) this.requireRemoteCommandPolicy();
     if (!selector) return;
     const { remote, platform } = receipt;
-    const remoteRequested = selector.target === "remote" || selector.worker !== undefined || selector.platform !== undefined;
-    if (selector.target === "local" && (remote || selector.worker !== undefined || selector.platform !== undefined || selector.currentWorkspace)
-      || (remoteRequested || selector.currentWorkspace) && !remote
-      || remoteRequested && remote?.workerCheckout && !selector.currentWorkspace
-      || selector.worker !== undefined && selector.worker !== remote?.workerId
-      || selector.currentWorkspace && (!selector.worker || !matchesWorkerCurrentPlacement({ ...selector.currentWorkspace, worker: selector.worker }, remote))) {
+    const { worker, currentWorkspace, workerDirectory } = selector;
+    const remoteRequested = selector.target === "remote" || worker !== undefined || selector.platform !== undefined
+      || currentWorkspace !== undefined || workerDirectory !== undefined;
+    if (selector.target === "local" && (remote || remoteRequested)
+      || remoteRequested && !remote
+      || remoteRequested && pinnedWorkerWorkspace(remote) && !currentWorkspace && workerDirectory === undefined
+      || worker !== undefined && worker !== remote?.workerId
+      || currentWorkspace && (!worker || !matchesWorkerPlacementIntent({ ...currentWorkspace, worker }, remote))
+      || workerDirectory !== undefined && (!worker || !matchesWorkerPlacementIntent({ workerDirectory, worker }, remote))) {
       throw new Error("Worker selector conflicts with the lane's durable placement");
     }
     if (remote && selector.platform !== undefined) {
@@ -3990,10 +4001,11 @@ export class Superagent {
     const selectedWorkflow = workflowChoice(input.workflow);
     const proposed = input.placement ? structuredClone(input.placement) : undefined;
     const original = this.store.input(input.sourceId);
-    const current = this.ownerWorkerCurrent(original, proposed);
     // The physical message selects the worker; the model need not transcribe its ID or path.
-    const placement = current ? { ...proposed, worker: current.worker,
-      currentWorkspace: { repoId: current.repoId, subdir: current.subdir } } : proposed;
+    const owner = this.ownerWorkerPlacement(original, proposed);
+    const placement = !owner ? proposed : { ...proposed, worker: owner.worker,
+      ...("workerDirectory" in owner ? { workerDirectory: owner.workerDirectory }
+        : { currentWorkspace: { repoId: owner.repoId, subdir: owner.subdir } }) };
     const source = this.store.input(`handoff:${input.sourceId}:lane`) ?? this.store.input(input.sourceId);
     const bound = source?.target && source.target !== "main" ? this.store.lane(source.target) : null;
     const resolvePreset = bound?.model && bound.modelPreset === input.preset && bound.modelPresetSnapshot
@@ -4237,7 +4249,7 @@ export class Superagent {
     }
     if (!source.route.threadId && !source.route.topicId) throw new Error("An independent lane needs an explicit platform thread or logical DM topic");
     if (source.state !== "pending" && !this.store.laneForRoute(source.route)) throw new Error("Source is not available for a new lane");
-    const repoRoot = await repositoryRoot(cwd);
+    const repoRoot = receipt.remote && "directory" in receipt.remote ? null : await repositoryRoot(cwd);
     this.assertRestartOpen();
     if (review) {
       this.prReviews.assertActive(review);
@@ -4346,9 +4358,10 @@ export class Superagent {
     if (!original) throw new Error("sourceId must name a received authorized request");
     if (original.state === "cancelled") throw new Error("A cancelled request cannot delegate new work");
     this.authorizeLaneManagerSource(original, recovery);
-    const current = this.ownerWorkerCurrent(original);
-    if (current && !matchesWorkerCurrentPlacement(current, lane.remote)) {
-      throw new Error("Original worker-current request conflicts with the lane's durable placement");
+    const placement = this.ownerWorkerPlacement(original);
+    if (placement && !matchesWorkerPlacementIntent(placement, lane.remote)) {
+      const kind = "workerDirectory" in placement ? "worker-path" : "worker-current";
+      throw new Error(`Original ${kind} request conflicts with the lane's durable placement`);
     }
     this.authorized(lane.route, "work");
     const scopedThread = !authorizeRoute(this.config, lane.route) && discordWorkThreadSource(this.config, this.store, lane.route);
@@ -4829,7 +4842,7 @@ export class Superagent {
     }
     const refusal = workerDispatchRefusal(frame);
     if (!refusal || refusal === "worker_attachments_rejected" && !worker.attachments
-      || refusal === "worker_checkout_unverified" && !lane.remote.workerCheckout) return;
+      || refusal === "worker_checkout_unverified" && !pinnedWorkerWorkspace(lane.remote)) return;
     worker.outcome = refusal;
     live.pausedWorkerAdmissions?.delete(frame.id);
     // A failed checkout stops the rest of the queue. A refused resume of a
@@ -5226,7 +5239,7 @@ export class Superagent {
       ...lane, state: state ? { ...state, model: actual } : null, stateError,
       queueHolds: this.laneQueueHolds(id),
       observationState: this.observationState(lane, state),
-      ...(lane.remote && this.config.remoteMemorySync && { memorySync: workerMemoryStatus(this.store, id)
+      ...(lane.remote && !("directory" in lane.remote) && this.config.remoteMemorySync && { memorySync: workerMemoryStatus(this.store, id)
         ?? { status: this.live.get(id)?.memoryWorker ? "waiting-for-idle" : "not-negotiated" } }),
       modelCheck: { expected: lane.model, actual, error: this.modelHolds.get(id) ?? null },
       modelChange: this.modelIntent(id),
@@ -5382,7 +5395,7 @@ export class Superagent {
       if (restoring) this.store.setMeta(restoreModelKey(lane.id), JSON.stringify({ generation: lane.generation }));
       preflight = false;
       if (!remote) await mkdir(dirname(lane.sessionFile), { recursive: true, mode: 0o700 });
-      const memoryCheckout = remote && !lane.remote?.workerCheckout && !restoring && remote.probe.memoryLaunchVersion === 1
+      const memoryCheckout = remote && !pinnedWorkerWorkspace(lane.remote) && !restoring && remote.probe.memoryLaunchVersion === 1
         && this.config.remoteMemorySync && lane.cwd === this.config.headCwd && this.memoryDestination(lane)
         ? await verifyMemoryCheckout(lane) : undefined;
       const beforeLaunch = this.requireLane(lane.id);

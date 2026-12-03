@@ -36,13 +36,18 @@ export function readDirectWorkerPolicy(home: string): WorkerPolicy | undefined {
 /** Enroll a direct policy without changing the account's SSH authorization. */
 export async function initDirectWorker(home: string, options: {
   readonly executable: string; readonly repositories: readonly string[]; readonly capacity?: number;
+  readonly pathPlacement?: true;
   readonly checkExecutable?: Parameters<typeof probeEnrolledWorkerExecutable>[3];
 }): Promise<WorkerPolicy> {
   const { root, stateDir, path } = directWorkerPaths(home);
   if (Buffer.byteLength(join(stateDir, "run", `lane-${"0".repeat(24)}.sock`)) > 100)
     throw new WorkerRegistrationError("Target account home cannot be used for worker Unix sockets");
   const capacity = options.capacity ?? 1;
-  const repos = await targetRepositories(options.repositories.map(path => ({ path, mode: "exact" })), stateDir, capacity);
+  if (options.pathPlacement && (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 128))
+    throw new WorkerRegistrationError("Direct worker path placement requires a capacity between 1 and 128");
+  const repos = options.repositories.length || !options.pathPlacement
+    ? await targetRepositories(options.repositories.map(path => ({ path, mode: "exact" })), stateDir,
+      options.pathPlacement ? 1 : capacity) : [];
   trustedWorkerPath(workerInstallRoot, repos, "directory");
   const executable = trustedWorkerPath(realpathSync(options.executable), repos, "file");
   trustedWorkerPath(stateDir, repos, "profile");
@@ -52,7 +57,7 @@ export async function initDirectWorker(home: string, options: {
     const previous = readPolicy(path, stateDir);
     const policy: WorkerPolicy = {
       workerId: previous?.workerId ?? `worker-${randomUUID()}`, stateDir, repos,
-      capacity, command: [executable], direct: true,
+      capacity, command: [executable], direct: true, ...(options.pathPlacement && { pathPlacement: true as const }),
     };
     if (previous) {
       if (!Bun.deepEquals(previous, policy))

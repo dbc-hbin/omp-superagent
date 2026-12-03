@@ -4,7 +4,7 @@ import { Value } from "@sinclair/typebox/value";
 import { HostConnection } from "../omp/host";
 import { readExitRecord } from "../omp/exit-record";
 import { NativeJournalFormatError, readNativeSessionId } from "../omp/native-journal";
-import { matchesWorkerCheckoutDirectory, ownsCheckout, privateWorkerDirectory, syncDirectory,
+import { matchesWorkerCheckoutDirectory, matchesWorkerCheckoutProof, ownsCheckout, privateWorkerDirectory, syncDirectory, workerDirectoryPin,
   type WorkerCheckoutPin } from "./worker-checkout";
 import { workerExit, workerReaped, type WorkerIdentity, type WorkerJournalDirectory, type WorkerLedger, type WorkerReceipt } from "./worker-ledger";
 import { WorkerRefusal } from "./worker-request";
@@ -156,6 +156,7 @@ export function absentWorkerHost(files: WorkerFiles, receipt: WorkerReceipt | nu
 }
 
 export function workerCheckoutPin(receipt: WorkerReceipt): WorkerCheckoutPin | undefined {
+  if ("directory" in receipt) return workerDirectoryPin(receipt.directory);
   const { workerCheckout, checkoutIdentity, repoRoot, gitDir, subdir, repoId, revision } = receipt;
   if (!workerCheckout) return;
   if (workerCheckout !== checkoutIdentity) throw new WorkerRefusal("Worker-current launch has no verified checkout pin");
@@ -163,14 +164,16 @@ export function workerCheckoutPin(receipt: WorkerReceipt): WorkerCheckoutPin | u
 }
 
 export async function attestWorkerHost(paths: WorkerPaths, files: WorkerFiles, receipt: WorkerReceipt): Promise<WorkerIdentity> {
-  if (!files.socket || !files.sessionId || !ownsCheckout(receipt)) throw new WorkerRefusal("No owned worker socket/journal/checkout");
+  const { gitDir, attempt, checkoutIdentity } = receipt;
+  if (!files.socket || !files.sessionId || gitDir && !ownsCheckout({ gitDir, attempt, checkoutIdentity }))
+    throw new WorkerRefusal("No owned worker socket/journal/checkout");
   const checkoutPin = workerCheckoutPin(receipt);
   const { connection, identity, state } = await HostConnection.open(paths.socketPath);
   try {
     if (!("workerAttempt" in state) || state.workerAttempt !== receipt.attempt ||
-      checkoutPin && (state.workerCheckoutProof?.checkoutIdentity !== checkoutPin.checkoutIdentity ||
-        state.workerCheckoutProof.revision !== checkoutPin.revision ||
-        !matchesWorkerCheckoutDirectory(join(checkoutPin.repoRoot, checkoutPin.subdir), checkoutPin)) ||
+      checkoutPin && (!matchesWorkerCheckoutProof(checkoutPin, state.workerCheckoutProof) ||
+        !matchesWorkerCheckoutDirectory("directory" in checkoutPin ? checkoutPin.directory.cwd
+          : join(checkoutPin.repoRoot, checkoutPin.subdir), checkoutPin)) ||
       typeof state.loadedSuperkitPath !== "string" || !state.loadedSuperkitPath.startsWith("/") || identity.pid === identity.ownerPid ||
       identity.sessionFile !== paths.sessionFile || identity.sessionId !== files.sessionId ||
       receipt.sessionId !== null && identity.sessionId !== receipt.sessionId || !sameFile(identity, files.socket) ||

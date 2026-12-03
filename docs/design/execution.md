@@ -127,6 +127,15 @@ named by `authorized_keys`. Enrolled checkouts, placement, the isolated startup 
 the native lifecycle and ledger, attach permits and the narrowed worker RPC allowlist
 are those of a restricted worker.
 
+A fresh direct policy may separately authorize explicit directory placement with
+`worker init --direct --allow-paths`. An existing exact-only policy is not upgraded.
+The original authenticated owner names a specific worker and path in
+`/head worker-path: WORKER_ID PATH`; model arguments and defaults do not authorize
+this mode. The worker attests the owned canonical directory's device and inode
+before launch, on reopen, and at the first native prompt or goal resume. Git
+directories keep their metadata lease; the same worker ledger excludes overlapping
+directory work. Startup stays isolated and this mode does not authorize project memory sync.
+
 ### Idle remote memory pull
 
 `remoteMemorySync` is an opt-in HEAD config setting, not a lane tool. The privacy

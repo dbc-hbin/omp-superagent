@@ -16,7 +16,7 @@ import { WorkerLedger } from "../src/worker/worker-ledger";
 import { workerLaunchProfile } from "../src/worker/worker-profile";
 import { workerRepositoryIdentity } from "../src/worker/worker-repository";
 import { prepareWorker } from "../src/worker/worker-service";
-import { remoteLanePaths, type WorkerLaneRef, type WorkerPolicy } from "../src/worker/worker-wire";
+import { remoteLanePaths, type WorkerGitWorkspace, type WorkerLaneRef, type WorkerPolicy } from "../src/worker/worker-wire";
 import { offlineMnemopi } from "./fixtures/native-memory";
 import { writeStockHostExecutable } from "./fixtures/stock-host";
 
@@ -595,7 +595,7 @@ test.each([
 
 const heldSessionId = "worker-retirement-fixture";
 async function workerExitFixture(options: {
-  readonly root: string; readonly cwd: string; readonly policy: WorkerPolicy; readonly ref: WorkerLaneRef;
+  readonly root: string; readonly cwd: string; readonly policy: WorkerPolicy; readonly ref: WorkerLaneRef & WorkerGitWorkspace;
   readonly mode: "startup-error" | "activation-error" | "checkout-identity-error" | "guarded" | "unsolicited";
 }) {
   const { root, cwd, policy, ref, mode } = options;

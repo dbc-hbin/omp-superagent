@@ -59,6 +59,8 @@ test("direct init enrolls checkouts privately, keeps its identity and never touc
     repos: [{ cwd: checkout, id: expect.stringMatching(/^[0-9a-f]{64}$/) }]
   });
   expect(await initDirectWorker(home, { executable: process.execPath, repositories: [checkout] })).toEqual(policy);
+  await expect(initDirectWorker(home, { executable: process.execPath, repositories: [checkout], pathPlacement: true }))
+    .rejects.toThrow("different policy");
   await expect(initDirectWorker(home, { executable: process.execPath, repositories: [checkout], capacity: 2 }))
     .rejects.toThrow("number of independent enrolled checkouts");
   const replacement = join(home, "replacement");
@@ -119,6 +121,8 @@ test("an ordinary SSH login serves the direct policy without a forced command, w
   });
   const head = await workerRepositoryHead(checkout);
   if (!head) throw new Error("Fixture checkout is not clean");
+  expect(serve(home, { op: "describe", workspace: { requested: checkout } }))
+    .toMatchObject({ ok: false, error: expect.stringContaining("did not authorize direct path placement") });
   const { root: _root, ...workspace } = head;
   expect(serve(home, { op: "describe", workspace })).toMatchObject({ ok: true, value: { transport: "direct" } });
   // The transport changes; the clean enrolled-revision rule does not.

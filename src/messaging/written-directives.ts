@@ -1,4 +1,6 @@
 import type { Inbound } from "../contracts";
+import { validWorkerDirectory } from "../worker/worker-destination";
+import type { WorkerPlacementIntent } from "../worker/worker-placement-intent";
 import { decodeSlackMrkdwn, matchesWrittenCommand, telegramCommandBlocked } from "./messenger-commands";
 
 /** Match the native adapters' durable original-revision identities. */
@@ -37,20 +39,26 @@ export function hasWrittenDirectivePrefix(input: Inbound, prefix: string, allowL
     && input.routingText?.startsWith(prefix) === true;
 }
 
-const workerCurrentHeader = /^\s*\/head[ \t\r\n]+worker-current:/u;
+const workerPlacementHeader = /^\s*\/head[ \t\r\n]+(worker-current|worker-path):/u;
 
-export function hasWorkerCurrentHeader(text: string): boolean {
-  return workerCurrentHeader.test(text);
+export function workerPlacementDirectiveKind(text: string): "worker-current" | "worker-path" | null {
+  const header = workerPlacementHeader.exec(text);
+  return header ? (header[1] === "worker-current" ? "worker-current" : "worker-path") : null;
 }
 
-export function readWorkerCurrentDirective(input: Inbound) {
+export function readWorkerPlacementDirective(input: Inbound): (WorkerPlacementIntent & { readonly end: number }) | null {
   const { text } = input;
-  const header = workerCurrentHeader.exec(text)?.[0];
+  const header = workerPlacementHeader.exec(text);
   if (!header) return null;
-  const match = /^[ \t]+([A-Za-z0-9_-]{1,128})[ \t]+([a-f0-9]{64})(?:[ \t]+([^\r\n]*\S))?(?:\r?\n|$)/u
-    .exec(text.slice(header.length));
+  const current = header[1] === "worker-current";
+  const fields = current
+    ? /^[ \t]+([A-Za-z0-9_-]{1,128})[ \t]+([a-f0-9]{64})(?:[ \t]+([^\r\n]*\S))?(?:\r?\n|$)/u
+    : /^[ \t]+([A-Za-z0-9_-]{1,128})[ \t]+([^\r\n]+)(?:\r?\n|$)/u;
+  const match = fields.exec(text.slice(header[0].length));
   if (!match?.[1] || !match[2]) return null;
-  const end = header.length + match[0].length;
-  if (!hasWrittenDirectivePrefix(input, text.slice(0, end))) return null;
-  return { worker: match[1], repoId: match[2], subdir: writtenDirectiveText(input, match[3] ?? ""), end };
+  const end = header[0].length + match[0].length;
+  if ((!current && !isOriginalMessage(input)) || !hasWrittenDirectivePrefix(input, text.slice(0, end))) return null;
+  if (current) return { worker: match[1], repoId: match[2], subdir: writtenDirectiveText(input, match[3] ?? ""), end };
+  const workerDirectory = writtenDirectiveText(input, match[2]);
+  return validWorkerDirectory(workerDirectory) ? { worker: match[1], workerDirectory, end } : null;
 }

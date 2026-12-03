@@ -1617,20 +1617,40 @@ describe("durable coordination store", () => {
     expect(migrated.nextGeneration(legacy.id)).toMatchObject({ id: legacy.id, generation: 1 });
   });
 
-  test("remote placement survives generations, writer reopen, route lookup, and read-only status", () => {
-    const { store, path } = fixture();
-    const remote = { workerId: "paired-linux", repoId: "1".repeat(64), revision: "2".repeat(40),
-      subdir: "pkg/docs", stateDir: "/worker/state" };
-    store.receive(inbound("source"), "main");
-    const selected = store.createLane(lane("remote-lane", route(), { remote }), "source");
-    store.nextGeneration(selected.id);
-    store.close();
-    const reopened = open(path);
-    expect(reopened.laneForRoute(selected.route)).toMatchObject({ remote, generation: 1 });
-    const readonly = new Database(path, { readonly: true });
-    try {
+  const gitPlacement = { workerId: "paired-linux", repoId: "1".repeat(64), revision: "2".repeat(40),
+    subdir: "pkg/docs", stateDir: "/worker/state" };
+  const pathPlacement = { workerId: "paired-linux", stateDir: "/worker/state",
+    directory: { requested: "~/work notes", cwd: "/home/worker/work notes", identity: "3:27" } };
+
+  test.each([["Git", gitPlacement], ["directory", pathPlacement]] as const)(
+    "%s placement survives generations, writer reopen, route lookup, and read-only status", (_kind, remote) => {
+      const { store, path } = fixture();
+      store.receive(inbound("source"), "main");
+      const selected = store.createLane(lane("remote-lane", route(), { remote, ...("directory" in remote && { repoRoot: null }) }), "source");
+      store.nextGeneration(selected.id);
+      store.close();
+      const reopened = open(path);
+      expect(reopened.laneForRoute(selected.route)).toMatchObject({ remote, generation: 1 });
+      using readonly = new Database(path, { readonly: true });
       expect(readLaneRows(readonly).map(lanePlacement)).toEqual([{ target: "remote", ...remote }]);
-    } finally { readonly.close(); }
+    },
+  );
+
+  test.each([
+    ["hybrid with Git fields", { ...gitPlacement, ...pathPlacement }],
+    ["unresolved directory", { ...pathPlacement, directory: { ...pathPlacement.directory, cwd: "~/work notes" } }],
+    ["noncanonical directory", { ...pathPlacement, directory: { ...pathPlacement.directory, cwd: "/home/worker/../work notes" } }],
+    ["malformed directory identity", { ...pathPlacement, directory: { ...pathPlacement.directory, identity: "3:27\n" } }],
+  ] as const)("read-only status rejects a persisted %s placement", (_kind, remote) => {
+    const { store, path } = fixture();
+    store.receive(inbound("source"), "main");
+    const selected = store.createLane(lane("remote-lane", route(), { remote: pathPlacement, repoRoot: null }), "source");
+    store.close();
+    using db = new Database(path);
+    db.query("UPDATE lanes SET remote = ? WHERE id = ?").run(JSON.stringify(remote), selected.id);
+    using readonly = new Database(path, { readonly: true });
+
+    expect(() => readLaneRows(readonly)).toThrow("Invalid durable remote lane placement");
   });
 
   test("lane reuse cannot change the pinned worker or downgrade it to local", () => {

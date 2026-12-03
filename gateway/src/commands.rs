@@ -32,5 +32,6 @@ pub(crate) fn slack_accepts_text(name: &str) -> Option<bool> {
 /// Only these directives consume the adapters' original-body prefix evidence.
 pub(crate) fn needs_written_prefix(text: &str) -> bool {
     text.contains("worker-current:")
+        || text.contains("worker-path:")
         || text.as_bytes().windows(b"attach:".len()).any(|part| part.eq_ignore_ascii_case(b"attach:"))
 }
