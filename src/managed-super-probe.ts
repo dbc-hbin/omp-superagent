@@ -5,6 +5,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { getBundledModel, getBundledProviders } from "@oh-my-pi/pi-catalog";
 import { ModelRegistry, Settings, AuthStorage, SessionManager, createAgentSession } from "@oh-my-pi/pi-coding-agent";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { getSessionSlashCommands } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/get-commands-handler";
 import { listPackageExtensionModules, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { buildAvailableSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
 import { buildSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
@@ -48,7 +49,21 @@ const settings = await Settings.loadIsolated({
   },
 });
 const authStorage = await AuthStorage.create(":memory:");
+let resourceSession: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
 try {
+  // One unstarted SDK session supplies native command discovery and resource
+  // verification without input, MCP/LSP, Python preflight, or a provider turn.
+  const { session: resources, extensionsResult } = await createAgentSession({
+    cwd: home, agentDir, settings, authStorage,
+    modelRegistry: new ModelRegistry(authStorage, join(home, "models.yml"), { settings }),
+    model, sessionManager: SessionManager.inMemory(home),
+    additionalExtensionPaths: [packagePath], disableExtensionDiscovery: true,
+    contextFiles: [], rules: [], promptTemplates: [], slashCommands: [],
+    preloadedCustomToolPaths: [], toolNames: ["read", "task"],
+    enableMCP: false, enableLsp: false, skipPythonPreflight: true,
+  });
+  resourceSession = resources;
+  assert.deepEqual(extensionsResult.errors, [], "Published SDK rejected managed Superkit resources");
   const sessionManager = SessionManager.inMemory(home);
   const loaded = await loadExtensions(modules.map(module => module.path), home);
   assert.deepEqual(loaded.errors, [], "Native OMP rejected managed Superkit");
@@ -78,7 +93,7 @@ try {
     appendEntry: (customType, data) => { sessionManager.appendCustomEntry(customType, data); },
     setLabel: (targetId, label) => { sessionManager.appendLabelChange(targetId, label); },
     getActiveTools: () => [], getAllTools: () => [], setActiveTools: refuseEffect,
-    getCommands: refuseEffect, setModel: refuseEffect,
+    getCommands: () => getSessionSlashCommands(resources), setModel: refuseEffect,
     getThinkingLevel: () => undefined, setThinkingLevel: refuseEffect,
     getServiceTiers: () => ({}), setServiceTier: refuseEffect,
     getSessionName: () => sessionManager.getSessionName(), setSessionName: refuseEffect,
@@ -164,59 +179,45 @@ try {
     }
     assert(sessionManager.getBranch().every(entry => entry.type !== "message"),
       "Workflow activation inspection must not create user/model messages");
-    // An independent, unstarted SDK session proves native tools and skill://
-    // resources without input, MCP/LSP, Python preflight, or a provider turn.
-    const { session: resources, extensionsResult } = await createAgentSession({
-      cwd: home, agentDir, settings, authStorage,
-      modelRegistry: new ModelRegistry(authStorage, join(home, "models.yml"), { settings }),
-      model, sessionManager: SessionManager.inMemory(home),
-      additionalExtensionPaths: [packagePath], disableExtensionDiscovery: true,
-      contextFiles: [], rules: [], promptTemplates: [], slashCommands: [],
-      preloadedCustomToolPaths: [], toolNames: ["read", "task"],
-      enableMCP: false, enableLsp: false, skipPythonPreflight: true,
-    });
     const resourceReads: string[] = [];
-    try {
-      assert.deepEqual(extensionsResult.errors, [], "Published SDK rejected managed Superkit resources");
-      assert.deepEqual(extensionsResult.extensions.filter(extension => !extension.path.startsWith("<inline-"))
-        .map(extension => extension.resolvedPath), loaded.extensions.map(extension => extension.resolvedPath),
+    assert.deepEqual(extensionsResult.extensions.filter(extension => !extension.path.startsWith("<inline-"))
+      .map(extension => extension.resolvedPath), loaded.extensions.map(extension => extension.resolvedPath),
       "Resource inspection must load exactly the candidate modules, apart from SDK-owned inline factories");
-      // Use the same native catalog as get_available_commands. A matching file
-      // template or an extension with a mismatched descriptor is not routable.
-      const commands = await buildAvailableSlashCommands(resources);
-      for (const name of WORKFLOW_NAMES) {
-        if (name !== "jevify") assert(advertisedWorkflow({ commands }, name),
-          `Managed Superkit extension command /${name} is not advertised with its canonical descriptor`);
+    // Use the same native catalog as get_available_commands. A matching file
+    // template or an extension with a mismatched descriptor is not routable.
+    const commands = await buildAvailableSlashCommands(resources);
+    for (const name of WORKFLOW_NAMES) {
+      if (name !== "jevify") assert(advertisedWorkflow({ commands }, name),
+        `Managed Superkit extension command /${name} is not advertised with its canonical descriptor`);
+    }
+    if (!canonicalLayout) {
+      for (const name of ["ulw", ...workflows.map(([, skill]) => skill)]) {
+        assert(commands.some(command => command.name === name && command.source === "extension"),
+          `Managed Superkit legacy extension alias /${name} was not registered`);
       }
-      if (!canonicalLayout) {
-        for (const name of ["ulw", ...workflows.map(([, skill]) => skill)]) {
-          assert(commands.some(command => command.name === name && command.source === "extension"),
-            `Managed Superkit legacy extension alias /${name} was not registered`);
-        }
-      }
-      assert(resources.getEnabledToolNames().includes("read"), "Native read must remain available");
-      assert(resources.getEnabledToolNames().includes("task"), "Native task must remain available");
-      const skills = resources.skills.filter(skill => skill.filePath.startsWith(packagePath + sep));
-      for (const id of canonicalLayout ? canonicalSuperkitSkills : legacySuperkitSkills) {
-        assert.equal(skills.find(skill => skill.name === id)?.filePath, skillPath(id),
-          `Native Superkit skill discovery must retain skill://${id} and its installed path`);
-      }
-      const read = resources.getToolByName("read");
-      assert(read, "Native read tool must be resolvable");
-      for (const skill of skills) {
-        const target = await realpath(skill.filePath);
-        assert(target.startsWith(packagePath + sep), `Managed Superkit skill leaves its package: ${skill.name}`);
-        const uri = `skill://${skill.name}:raw`;
-        const output = await read.execute(`managed-ulw-resource-${resourceReads.length}`, { path: uri });
-        const text = output.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
-        assert.equal(text, await readFile(target, "utf8"), `Native resource differs from ${skill.filePath}`);
-        resourceReads.push(uri);
-      }
-      assert.equal(resources.isStreaming, false);
-      assert(!resources.sessionManager.getBranch().some(entry => entry.type === "message"),
-        "Resource inspection must not activate a model turn");
-      assert.equal(networkAttempts, 0);
-    } finally { await resources.dispose(); }
+    }
+    assert(resources.getEnabledToolNames().includes("read"), "Native read must remain available");
+    assert(resources.getEnabledToolNames().includes("task"), "Native task must remain available");
+    const skills = resources.skills.filter(skill => skill.filePath.startsWith(packagePath + sep));
+    for (const id of canonicalLayout ? canonicalSuperkitSkills : legacySuperkitSkills) {
+      assert.equal(skills.find(skill => skill.name === id)?.filePath, skillPath(id),
+        `Native Superkit skill discovery must retain skill://${id} and its installed path`);
+    }
+    const read = resources.getToolByName("read");
+    assert(read, "Native read tool must be resolvable");
+    for (const skill of skills) {
+      const target = await realpath(skill.filePath);
+      assert(target.startsWith(packagePath + sep), `Managed Superkit skill leaves its package: ${skill.name}`);
+      const uri = `skill://${skill.name}:raw`;
+      const output = await read.execute(`managed-ulw-resource-${resourceReads.length}`, { path: uri });
+      const text = output.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
+      assert.equal(text, await readFile(target, "utf8"), `Native resource differs from ${skill.filePath}`);
+      resourceReads.push(uri);
+    }
+    assert.equal(resources.isStreaming, false);
+    assert(!resources.sessionManager.getBranch().some(entry => entry.type === "message"),
+      "Resource inspection must not activate a model turn");
+    assert.equal(networkAttempts, 0);
     console.log(JSON.stringify({ extensions: loaded.extensions.length,
       compatibility: "published-sdk-prompt-composition", model: `${model.provider}/${model.id}`,
       ordinaryTurns: 2, activatedTurns: 2, tools: ["read", "task"], resourceReads,
@@ -231,5 +232,8 @@ try {
       runner.disposeFileFallbacks();
     }
   }
-} finally { authStorage.close(); }
+} finally {
+  try { await resourceSession?.dispose(); }
+  finally { authStorage.close(); }
+}
 process.exit(0);
