@@ -277,7 +277,7 @@ export type ManagedUlwLaunchInput = {
   commandArgs: string[];
   /** Exact native OMP argv, including the original command's flags and generated Host args; no executable prefix. */
   launchArgs: string[];
-  worker?: Pick<WorkerHostProfile, "extensionPaths" | "memory" | "trustedWorkspaceRoot">;
+  worker?: Pick<WorkerHostProfile, "extensionPaths" | "memory" | "trustedWorkspaceRoot" | "nativeProfile">;
   expectedNativeProfile?: NativeProfile;
 };
 type ManagedUlwLaunchOptions = Omit<ManagedUlwLaunchInput, "managedUlwPath"> & {
@@ -421,7 +421,8 @@ export async function managedUlwLaunch(options: ManagedUlwLaunchOptions, prepare
  * process: it imports SDK modules and mutates process-global discovery state.
  */
 export async function managedUlwLaunchComposition(input: ManagedUlwLaunchInput): Promise<ManagedUlwLaunchComposition> {
-  return input.worker ? workerLaunchComposition({ ...input, worker: input.worker }) : launchComposition(input);
+  return input.worker && !input.worker.nativeProfile
+    ? workerLaunchComposition({ ...input, worker: input.worker }) : launchComposition(input);
 }
 
 async function workerLaunchComposition(input: ManagedUlwLaunchInput & {
@@ -473,8 +474,10 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
     throw new Error("Stock OMP --trusted-extension cannot preserve managed ULW package resources");
   }
   const { applyStartupCwd } = await import("@oh-my-pi/pi-coding-agent/cli/startup-cwd");
-  await applyStartupCwd(parsed);
-  const cwd = getProjectDir();
+  if (!input.worker) await applyStartupCwd(parsed);
+  // The opted-in worker's stock process enters the project at exec. The SDK
+  // helper discovers the same explicit project while staying in private state.
+  const cwd = input.worker ? input.cwd : getProjectDir();
   const { Settings } = await import("@oh-my-pi/pi-coding-agent/config/settings");
   const { discoverSessionExtensionPaths } = await import("@oh-my-pi/pi-coding-agent/sdk");
   const { discoverExtensionPaths, listPackageExtensionModules } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions/loader");
@@ -495,8 +498,8 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
     // offers a preparation manifest or permits native memory fallback writes.
     return { extensionPaths: [], noExtensions: true, memoryWriteDir: null, ...roots };
   }
-  let memoryWriteDir: string | null = parsed.launchAgentDir;
-  if (input.parentConfigPath) {
+  let memoryWriteDir: string | null = input.worker ? null : parsed.launchAgentDir;
+  if (input.parentConfigPath && !input.worker) {
     // A lane inherits its head's post-dotenv environment. It cannot use that
     // environment to enlarge the write authority recorded by the head's launcher.
     const parent: { configPath?: string; memoryWriteDir?: string; nativeProfileBinding?: NativeProfileBinding } | null =
@@ -625,6 +628,7 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
       composition = { extensionPaths: explicit, noExtensions: true };
     }
   } finally { restore(); }
+  if (input.worker?.nativeProfile) return { ...composition, memoryWriteDir: null, ...roots };
   // Discovery can refuse an incompatible launch. Do not persist memory for it.
   const { readNativeSettings } = await import("./native-settings");
   const current = await readNativeSettings(settings).catch(() => { throw new Error(memoryBlockReason({ status: "unknown" })); });

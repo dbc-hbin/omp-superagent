@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
 import { lstatSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { readWorkerFile } from "./worker-registration";
-import { assertWorkerWorkspaceStartup, workerDotenvFiles } from "./worker-project-startup";
+import { assertNativeWorkerProjectEnvironment, assertWorkerWorkspaceStartup, workerDotenvFiles } from "./worker-project-startup";
 import { WorkerRefusal } from "./worker-request";
 import { trustedWorkerPath, workerCommandPath, workerInstallRoot, workerPathContains, type WorkerTrustRoots } from "./worker-trust";
 import type { WorkerPolicy } from "./worker-wire";
@@ -13,6 +13,7 @@ export interface WorkerHostProfile {
   readonly flags: readonly string[];
   readonly extensionPaths: readonly string[];
   readonly managedUlwPath: string;
+  readonly nativeProfile?: true;
   readonly trustedWorkspaceRoot?: string;
   readonly memory?: WorkerMemoryLaunch;
 }
@@ -90,7 +91,7 @@ function assertWorkerAuthDatabase(path: string): void {
   if (commandBacked) throw new WorkerRefusal("Worker profile does not allow command-backed auth credentials");
 }
 
-function workerProfileInputs(agent: string, repos: WorkerTrustRoots) {
+function workerProfileInputs(agent: string, repos: WorkerTrustRoots, nativeProfile: boolean) {
   const disabledProviders = new Set(config.disabledProviders);
   for (const name of ["config.yml", "config.yaml", "models.yml", "models.yaml", "models.json", "settings.json", "auth.json"]) {
     const data = readProfileFile(join(agent, name), 0o644);
@@ -110,7 +111,7 @@ function workerProfileInputs(agent: string, repos: WorkerTrustRoots) {
       if (("auth.broker.url" in parsed && typeof parsed["auth.broker.url"] === "string" && parsed["auth.broker.url"]) ||
           (broker && typeof broker === "object" && "url" in broker && typeof broker.url === "string" && broker.url))
         throw new WorkerRefusal("Worker profile does not allow auth brokers; use locally stored credentials");
-      if ("disabledProviders" in parsed) {
+      if (!nativeProfile && "disabledProviders" in parsed) {
         const configured = parsed.disabledProviders;
         if (Array.isArray(configured) && configured.every(provider => typeof provider === "string")) {
           for (const provider of configured) disabledProviders.add(provider);
@@ -120,6 +121,7 @@ function workerProfileInputs(agent: string, repos: WorkerTrustRoots) {
       }
     }
   }
+  if (nativeProfile) return { disabledProviders: [...disabledProviders], extensionPaths: [] };
   const data = readProfileFile(join(agent, "worker-extensions.json"));
   if (!data) return { disabledProviders: [...disabledProviders], extensionPaths: [] };
   let value: unknown;
@@ -137,7 +139,8 @@ function workerProfileInputs(agent: string, repos: WorkerTrustRoots) {
 
 /** Project checks and target profile checks run before either OMP or the SDK preparation process starts. */
 export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: NodeJS.ProcessEnv = process.env,
-  directoryRoot?: string) {
+  directoryRoot?: string): { readonly executable: string; readonly env: Record<string, string>;
+    readonly profile: Omit<WorkerHostProfile, "managedUlwPath"> } {
   const { stateDir, command } = policy;
   const repos = directoryRoot ? [...policy.repos, { cwd: directoryRoot }] : policy.repos;
   const executable = command[0];
@@ -147,7 +150,9 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
   const repo = directoryRoot ? undefined : policy.repos.filter(repo => workerPathContains(repo.cwd, cwd))
     .sort((left, right) => right.cwd.length - left.cwd.length)[0];
   const trustedWorkspaceRoot = repo?.trustedCheckout ? repo.cwd : undefined;
-  const projectSettings = assertWorkerWorkspaceStartup(cwd, home, trustedWorkspaceRoot);
+  const nativeProfile = policy.nativeProfile === true && directoryRoot !== undefined;
+  const projectSettings = nativeProfile ? {} : assertWorkerWorkspaceStartup(cwd, home, trustedWorkspaceRoot);
+  if (nativeProfile) assertNativeWorkerProjectEnvironment(cwd);
   assertWorkerWorkspaceStartup(stateDir, home);
   trustedWorkerPath(executable, repos, "file");
   trustedWorkerPath(workerInstallRoot, repos, "directory");
@@ -163,7 +168,9 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
   const defaultAgent = join(root, "agent");
   const agent = trustedWorkerPath((profileName ? undefined : source.PI_CODING_AGENT_DIR) || defaultAgent, repos, "profile");
   const env: Record<string, string> = {
-    HOME: home, PATH: workerCommandPath(source, repos), PI_CODING_AGENT_DIR: agent,
+    HOME: home, PATH: workerCommandPath(nativeProfile ? {
+      PATH: [dirname(executable), dirname(realpathSync(process.execPath)), source.PATH].filter(Boolean).join(delimiter),
+    } : source, repos), PI_CODING_AGENT_DIR: agent,
     ...(profileName ? { OMP_PROFILE: profileName } : {}),
     // Stock OMP can also ask Git about the current workspace during startup.
     GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
@@ -172,7 +179,7 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
   };
   // An opted-in project can have local Git filters and ordinary project scripts.
   // Authenticate OMP from its private stored profile, not secrets inherited by subprocesses.
-  const providerEnv = trustedWorkspaceRoot ? [] : providerEnvironment;
+  const providerEnv = trustedWorkspaceRoot || nativeProfile ? [] : providerEnvironment;
   for (const name of ["LANG", "LC_ALL", "LC_CTYPE", "NO_COLOR", ...providerEnv]) {
     const value = source[name];
     if (value && !value.includes("\0")) env[name] = value;
@@ -198,7 +205,7 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
     if ([...workerDotenvFiles, ".bunfig.toml", "bunfig.toml"].some(name => lstatSync(join(dir, name), { throwIfNoEntry: false })))
       throw new WorkerRefusal("Worker startup does not read target dotenv or Bun preload configuration; use the target profile's stored auth");
   }
-  for (const dir of pluginRoots) {
+  for (const dir of nativeProfile ? [] : pluginRoots) {
     const plugins = trustedWorkerPath(join(dir, "plugins"), repos, "profile");
     if (lstatSync(join(plugins, "node_modules"), { throwIfNoEntry: false }))
       throw new WorkerRefusal("Worker OMP profile has ambient plugin code; select a dedicated profile and explicitly allow worker extensions");
@@ -209,8 +216,9 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
       if (lstatSync(path, { throwIfNoEntry: false })) trustedWorkerPath(path, repos, "file");
     }
   }
-  const { disabledProviders, extensionPaths } = workerProfileInputs(agent, repos);
+  const { disabledProviders, extensionPaths } = workerProfileInputs(agent, repos, nativeProfile);
   assertWorkerAuthDatabase(join(authDbRoot, "agent.db"));
+  if (nativeProfile) return { executable, env, profile: { nativeProfile: true, config: {}, flags: [], extensionPaths: [] } };
   return { env, profile: { config: { ...projectSettings, ...config, disabledProviders }, flags, extensionPaths, trustedWorkspaceRoot }, executable };
 }
 

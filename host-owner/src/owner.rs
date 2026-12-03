@@ -39,6 +39,8 @@ use crate::{
     worker_reaped, worker_rpc,
 };
 
+pub(crate) mod native_exec;
+
 const OBSERVATION_BYTES: usize = wire::MAX_REASSEMBLED_BYTES * 2;
 const OBSERVATION_FRAMES: usize = 1024;
 const INVENTORY_QUERIES: usize = 64;
@@ -63,6 +65,8 @@ struct Manifest {
     native_profile_binding: Option<Value>,
     replayable_argv_hash: Option<String>,
     head_hibernation_session_id: Option<String>,
+    #[serde(default)]
+    worker_native_profile: bool,
 }
 
 #[derive(Deserialize)]
@@ -1158,10 +1162,9 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
         );
         pin.verify_directories(Some(&options.cwd), worker_attempt.as_deref()).await?;
     }
-    // For an enrolled worker the stock CLI receives --cwd explicitly. Start
-    // its runtime in private state so eager loader inputs aren't taken from
-    // the checkout before OMP can apply the worker launch policy.
-    let bootstrap_cwd = if env::var_os("OMP_SUPERAGENT_WORKER_ATTEMPT").is_some() {
+    // The owner and SDK helpers always start privately for a worker. Only the
+    // same-PID stock exec enters the opted-in project before eager dotenv loads.
+    let bootstrap_cwd = if worker_attempt.is_some() {
         manifest
             .config_path
             .parent()
@@ -1178,11 +1181,29 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
         cwd: bootstrap_cwd.to_path_buf(),
         inventory,
     };
-    let (program, prefix) = options
-        .command
-        .split_first()
-        .context("Missing native OMP executable")?;
-    let mut command = Command::new(program);
+    let mut command = if manifest.worker_native_profile {
+        manifest.native_worker(worker_attempt.as_deref())?;
+        ensure!(
+            helper.manifest.parent() == Some(bootstrap_cwd),
+            "Native worker manifest must be in the private launch directory"
+        );
+        let name = helper
+            .manifest
+            .file_name()
+            .context("Missing native worker manifest name")?;
+        let mut command =
+            Command::new(env::current_exe().context("Host owner executable is unavailable")?);
+        command.arg(native_exec::MODE).arg(name);
+        command
+    } else {
+        let (program, prefix) = options
+            .command
+            .split_first()
+            .context("Missing native OMP executable")?;
+        let mut command = Command::new(program);
+        command.args(prefix).args(&manifest.args);
+        command
+    };
     command.env_remove("OMP_SUPERAGENT_PR_REVIEW_CWD");
     const WORKER_RESULT_WORKSPACE: &str = "OMP_SUPERAGENT_WORKER_RESULT_WORKSPACE";
     command.env_remove(WORKER_RESULT_WORKSPACE);
@@ -1195,8 +1216,6 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
         command.env("OMP_SUPERAGENT_PR_REVIEW_CWD", &options.cwd);
     }
     let mut child = command
-        .args(prefix)
-        .args(&manifest.args)
         .current_dir(bootstrap_cwd)
         .env("OMP_SUPERAGENT_HOST_SOCKET", &options.socket_path)
         .env("OMP_SUPERAGENT_NATIVE_SOCKET", &manifest.native_socket)

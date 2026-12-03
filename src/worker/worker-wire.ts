@@ -39,6 +39,8 @@ export interface WorkerPolicy {
   readonly capacity: number; readonly command: string[];
   readonly direct?: true;
   readonly pathPlacement?: true;
+  /** Explicit worker-path lanes may run the stock child with the account's own OMP profile. */
+  readonly nativeProfile?: true;
 }
 export interface WorkerGitWorkspace {
   readonly repoId: string; readonly revision: string; readonly subdir: string;

@@ -25,6 +25,7 @@ import { calculateTokensPerSecond } from "@oh-my-pi/pi-coding-agent/utils/token-
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import type { LaneModel, LanePresetSnapshot } from "./contracts";
 import { MANAGED_ULW_ENV } from "./omp/managed-super";
+import { effectiveManagedMemory, memoryBlockReason } from "./omp/managed-memory";
 import { verifyHostSuperkit } from "./omp/host-superkit";
 import { isPrReviewInferenceModel, prReviewModelChoices } from "./pr/pr-review-models";
 import { HEAD_ROTATION_GUARD, HEAD_ROTATION_PROBE, HEAD_SLEEP_PROBE_READY, type HeadLifecycleMode,
@@ -719,6 +720,10 @@ export default function hostExtension(pi: ExtensionAPI): void {
         const pin = command.workerCheckoutPin;
         if (!workerAttempt || !Value.Check(workerCheckoutPinSchema, pin))
           throw new Error("Native worker-current activation requires a checkout pin");
+        if (profileBinding && "directory" in pin) {
+          const memory = await effectiveManagedMemory(readOnly(identity.session.settings), null);
+          if (memory.status !== "enabled") throw new Error(memoryBlockReason(memory));
+        }
         const proof = await confirmWorkerCheckout(identity, pin);
         workerCheckout = { pin, proof };
         const workspaceIdentity = "directoryIdentity" in proof ? proof.directoryIdentity

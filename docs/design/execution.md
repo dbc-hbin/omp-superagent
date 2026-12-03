@@ -123,7 +123,7 @@ operator's own SSH client configuration (an `ssh_config` alias or Tailscale SSH,
 never a destination supplied by a prompt) and runs `omp-sa worker serve --direct`.
 Who may connect is the worker's SSH policy; no key, `authorized_keys` entry or forced
 command is added, and serve reads the account's private direct policy instead of a path
-named by `authorized_keys`. Enrolled checkouts, placement, the isolated startup profile,
+named by `authorized_keys`. Enrolled checkouts, placement, the startup profile,
 the native lifecycle and ledger, attach permits and the narrowed worker RPC allowlist
 are those of a restricted worker.
 
@@ -137,6 +137,23 @@ and at the first native prompt or goal resume. Git directories keep their
 metadata lease and must retain their effective worktree layout. The same worker
 ledger excludes physically overlapping directory work, including Linux mount
 aliases. Startup stays isolated and this mode does not authorize project memory sync.
+
+A fresh direct policy may also opt in to the account's existing native OMP profile
+for explicit worker-path lanes with
+`worker init --direct --allow-paths --native-profile`. Like path placement, the
+flag is recorded in the private policy, requires `--allow-paths` and a fresh
+enrollment, and never widens or narrows an existing policy. It applies only to a
+lane opened with an explicit worker path, even when that path is inside an enrolled
+checkout; exact-checkout lanes and restricted workers keep the isolated startup
+profile. The stock child runs as the same OS user with the account's existing
+settings and locally stored auth and loads the project's stock OMP extensions
+and `.env`. Treat those extensions as ordinary code running on the worker account.
+The project dotenv cannot redirect the managed bootstrap, profile roots, or auth
+broker. Project-specific provider keys follow stock OMP's usual credential
+precedence; provider keys from the SSH login are not inherited. Only stock OMP
+starts in the physically pinned working directory; SDK and Rust lifecycle
+helpers start privately. The stock session must confirm its effective memory
+backend before admission. Checkout verification and lifecycle rules still apply.
 
 ### Idle remote memory pull
 

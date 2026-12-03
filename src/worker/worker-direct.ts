@@ -37,6 +37,7 @@ export function readDirectWorkerPolicy(home: string): WorkerPolicy | undefined {
 export async function initDirectWorker(home: string, options: {
   readonly executable: string; readonly repositories: readonly string[]; readonly capacity?: number;
   readonly pathPlacement?: true;
+  readonly nativeProfile?: true;
   readonly checkExecutable?: Parameters<typeof probeEnrolledWorkerExecutable>[3];
 }): Promise<WorkerPolicy> {
   const { root, stateDir, path } = directWorkerPaths(home);
@@ -45,6 +46,8 @@ export async function initDirectWorker(home: string, options: {
   const capacity = options.capacity ?? 1;
   if (options.pathPlacement && (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 128))
     throw new WorkerRegistrationError("Direct worker path placement requires a capacity between 1 and 128");
+  if (options.nativeProfile && !options.pathPlacement)
+    throw new WorkerRegistrationError("Direct worker native profile requires path placement");
   const repos = options.repositories.length || !options.pathPlacement
     ? await targetRepositories(options.repositories.map(path => ({ path, mode: "exact" })), stateDir,
       options.pathPlacement ? Math.min(capacity, options.repositories.length) : capacity) : [];
@@ -58,6 +61,7 @@ export async function initDirectWorker(home: string, options: {
     const policy: WorkerPolicy = {
       workerId: previous?.workerId ?? `worker-${randomUUID()}`, stateDir, repos,
       capacity, command: [executable], direct: true, ...(options.pathPlacement && { pathPlacement: true as const }),
+      ...(options.nativeProfile && { nativeProfile: true as const }),
     };
     if (previous) {
       if (!Bun.deepEquals(previous, policy))

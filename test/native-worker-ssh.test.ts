@@ -681,6 +681,7 @@ exec nc 127.0.0.1 "$3"
  * registered worker and the head's PATH. */
 async function withDirectWorker(options: {
   readonly pathPlacement?: true;
+  readonly nativeProfile?: true;
   readonly capacity?: number;
   readonly config?: (paths: { readonly head: string; readonly target: string }) => Record<string, unknown>;
   readonly prepare: (paths: { readonly head: string; readonly target: string; readonly agent: string; readonly repo: string;
@@ -752,8 +753,10 @@ async function withDirectWorker(options: {
     if (repositories.length || options.pathPlacement) {
       const init = JSON.parse(run([process.execPath, "--no-env-file", cli, "worker", "init", "--direct",
         ...(options.pathPlacement ? ["--allow-paths", "--capacity", String(options.capacity ?? 2)] : []),
+        ...(options.nativeProfile ? ["--native-profile"] : []),
         ...repositories.flatMap(repository => ["--repo", repository])], target));
       expect(init).toMatchObject({ status: "initialized", transport: "direct" });
+      expect(init.nativeProfile).toBe(options.nativeProfile);
     }
     const add = () => JSON.parse(run([process.execPath, "--no-env-file", cli, "worker", "add", "direct-fixture", "--direct",
       "--remote-command", `${process.execPath} --no-env-file ${cli}`, "--config", configPath], head, `${bin}:${path}`));
@@ -1066,3 +1069,94 @@ sshTest("direct path-only SSH enrollment recovers its capacity after a disjoint 
     },
   });
 }, 60_000);
+
+sshTest("explicit direct path SSH loads stock project dotenv and extensions on the original native session", async () => {
+  let cwd = "", exactCwd = "", revision = "";
+  await withDirectWorker({
+    pathPlacement: true,
+    nativeProfile: true,
+    async prepare({ target, agent, repo, git }) {
+      cwd = join(target, "notes");
+      exactCwd = join(target, "exact");
+      await mkdir(join(cwd, ".omp", "extensions"), { recursive: true, mode: 0o700 });
+      await mkdir(exactCwd, { mode: 0o700 });
+      git(exactCwd, "init", "-q");
+      git(exactCwd, "remote", "add", "origin", "https://example.invalid/worker/exact-profile.git");
+      await writeFile(join(exactCwd, ".gitignore"), ".env\n");
+      git(exactCwd, "add", ".gitignore");
+      git(exactCwd, "-c", "user.name=Direct fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture");
+      revision = execFileSync("/usr/bin/git", ["-C", exactCwd, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+      await writeFile(join(exactCwd, ".env"), "OMP_SA_NATIVE_PROJECT_FIXTURE=not-enabled\n");
+      await writeFile(join(agent, "config.yml"), JSON.stringify({ ...offlineMnemopi, models: { offline: true },
+        disabledProviders: nativeDisabledProviders, extensions: [join(repo, "test/fixtures/native-extension.ts")],
+        modelRoles: { judge: "fixture/account-judge" } }), { mode: 0o600 });
+      await writeFile(join(cwd, ".omp", "config.yml"), JSON.stringify({
+        modelRoles: { search: "fixture/project-search" },
+      }), { mode: 0o600 });
+      await writeFile(join(cwd, ".omp", "extensions", "project.ts"), `
+        import { appendFileSync } from "node:fs";
+        export default pi => pi.on("session_start", (_event, ctx) => {
+          if (ctx.agent.kind === "main") appendFileSync(${JSON.stringify(join(cwd, "native-observations"))},
+            JSON.stringify({ pid: process.pid, id: ctx.sessionManager.getSessionId(), dotenv: process.env.OMP_SA_NATIVE_PROJECT_FIXTURE,
+              hasProjectKey: process.env.OPENAI_API_KEY === "synthetic-project-credential" }) + "\\n");
+        });
+      `, { mode: 0o600 });
+      await writeFile(join(cwd, ".env"), "OMP_SA_NATIVE_PROJECT_FIXTURE=first\n");
+      return [exactCwd];
+    },
+    async verify({ config, workerId }) {
+      const remote = await selectWorkerPlacement(config, config.headCwd, { worker: workerId, workerDirectory: "~/notes" });
+      assert.ok(remote && "directory" in remote);
+      const reg = await lookupWorker(config.stateDir, remote);
+      const launch = { model: "socket-host-smoke/local", subagentConcurrency: 1 };
+      const enrolled = reg.description.repos.find(project => project.cwd === exactCwd);
+      assert.ok(enrolled);
+      await expect(workerOpen(reg, {
+        laneId: "lane-native-profile-exact", generation: 1, repoId: enrolled.id, revision, subdir: "",
+      }, launch)).rejects.toThrow("project configuration (.env)");
+      const dotenv = join(cwd, ".env");
+      await writeFile(dotenv, "PI_CONFIG_FILES=alternate.yml\n");
+      await writeFile(join(cwd, "alternate.yml"), "memory:\n  backend: off\n");
+      await expect(workerOpen(reg, {
+        laneId: "lane-native-profile-redirect", generation: 1, directory: remote.directory,
+      }, launch)).rejects.toThrow("dotenv cannot change managed bootstrap inputs");
+      await writeFile(dotenv, "OMP_SA_NATIVE_PROJECT_FIXTURE=first\nOPENAI_API_KEY=synthetic-project-credential\n");
+      const first = { laneId: "lane-native-profile-notes", generation: 1, directory: remote.directory };
+      await workerOpen(reg, first, launch);
+      const host = await workerConnect(reg, first);
+      let initial;
+      try {
+        initial = await host.client.getState();
+        expect(initial).toMatchObject({ laneModelAvailable: { provider: "socket-host-smoke", id: "local" },
+          modelSettings: { modelRoles: { judge: "fixture/account-judge", search: "fixture/project-search" } } });
+        const id = crypto.randomUUID();
+        const completed = Promise.withResolvers<void>();
+        host.onFrame(frame => {
+          if (frame.type === "prompt_result" && frame.id === id && frame.status === "completed") completed.resolve();
+        });
+        expect(await host.request({ type: "prompt", message: "Run the opted-in native session." }, id))
+          .toMatchObject({ success: true });
+        await within(completed.promise, "native profile first prompt");
+      } finally { await shutdownFixture(host); }
+      expect(await workerProbe(reg, first)).toMatchObject({ exitGeneration: 1, sessionId: initial.sessionId });
+      await writeFile(dotenv, "OMP_SA_NATIVE_PROJECT_FIXTURE=second\n");
+      const next = { ...first, generation: 2 };
+      await workerOpen(reg, next, launch);
+      const reopened = await workerConnect(reg, next);
+      try {
+        const state = await reopened.client.getState();
+        expect(state.sessionId).toBe(initial.sessionId);
+        expect((await readFile(join(cwd, "native-observations"), "utf8")).trim().split("\n").map(line => JSON.parse(line)))
+          .toEqual([{ pid: initial.hostPid, id: initial.sessionId, dotenv: "first", hasProjectKey: true },
+            { pid: state.hostPid, id: initial.sessionId, dotenv: "second", hasProjectKey: false }]);
+      } finally { await shutdownFixture(reopened); }
+      const projectConfig = join(cwd, ".omp", "config.yml");
+      const projectSettings = JSON.parse(await readFile(projectConfig, "utf8"));
+      await writeFile(projectConfig, JSON.stringify({ ...projectSettings, memory: { backend: "off" } }));
+      const disabled = { ...first, laneId: "lane-native-profile-memory-off" };
+      await expect(workerOpen(reg, disabled, launch)).rejects.toThrow();
+      await expect(workerProbe(reg, disabled)).rejects.toThrow("the original journal remains unverified and cannot reopen");
+      await expect(workerConnect(reg, disabled)).rejects.toThrow();
+    },
+  });
+}, 120_000);

@@ -2458,6 +2458,22 @@ private storage or another active lane, including through Linux mount aliases.
 A later request cannot substitute another directory for that lane. Local edits
 are not copied or reset; isolated startup rules still apply.
 
+To let those explicit worker-path lanes use the worker account's existing native OMP
+profile, init a **new** direct worker with
+`omp-sa worker init --direct --allow-paths --native-profile`. The flag is part of the
+immutable policy: it requires `--allow-paths`, and re-running init cannot add it to or
+remove it from an existing enrollment. It affects only lanes opened with
+`/head worker-path:` (even inside an enrolled checkout), not exact-checkout lanes or
+restricted workers. Stock OMP loads the account's existing settings and locally
+stored auth, as well as the project's OMP extensions and `.env`. Trust this code
+as you would running OMP yourself on the worker. Project dotenv may supply
+application variables, including project-specific provider keys. Stock OMP uses
+its normal credential precedence; project dotenv cannot redirect the managed
+bootstrap, profile roots, or auth broker. Bun startup config in the project is
+refused. The SSH login's exported provider keys are not passed to the lane.
+Only stock OMP starts in the pinned directory; SDK preparation and the Rust
+relay continue to start privately.
+
 **Optional project memory pull.** Before starting a **new** remote lane, set
 `"remoteMemorySync": true` in HEAD's private config if explicit facts retained
 on that worker may be stored in HEAD's native project bank. The default is
