@@ -2467,10 +2467,12 @@ remove it from an existing enrollment. It affects only lanes opened with
 restricted workers. Stock OMP loads the account's existing settings and locally
 stored auth, as well as the project's OMP extensions and `.env`. Trust this code
 as you would running OMP yourself on the worker. Project dotenv may supply
-application variables but cannot change the managed bootstrap, profile, or auth
-source. Bun startup config in the project is refused. The SSH login's exported
-provider keys are not passed to the lane. Only stock OMP starts in the pinned
-directory; SDK preparation and the Rust relay continue to start privately.
+application variables, including project-specific provider keys. Stock OMP uses
+its normal credential precedence; project dotenv cannot redirect the managed
+bootstrap, profile roots, or auth broker. Bun startup config in the project is
+refused. The SSH login's exported provider keys are not passed to the lane.
+Only stock OMP starts in the pinned directory; SDK preparation and the Rust
+relay continue to start privately.
 
 **Optional project memory pull.** Before starting a **new** remote lane, set
 `"remoteMemorySync": true` in HEAD's private config if explicit facts retained

@@ -148,11 +148,12 @@ checkout; exact-checkout lanes and restricted workers keep the isolated startup
 profile. The stock child runs as the same OS user with the account's existing
 settings and locally stored auth and loads the project's stock OMP extensions
 and `.env`. Treat those extensions as ordinary code running on the worker account.
-The project dotenv cannot redirect the managed bootstrap, profile, or auth;
-provider keys from the SSH login are not inherited. Only stock OMP starts in
-the physically pinned working directory; SDK and Rust lifecycle helpers start
-privately. The stock session must confirm its effective memory backend before
-admission. Checkout verification, ledger admission and lifecycle rules still apply.
+The project dotenv cannot redirect the managed bootstrap, profile roots, or auth
+broker. Project-specific provider keys follow stock OMP's usual credential
+precedence; provider keys from the SSH login are not inherited. Only stock OMP
+starts in the physically pinned working directory; SDK and Rust lifecycle
+helpers start privately. The stock session must confirm its effective memory
+backend before admission. Checkout verification and lifecycle rules still apply.
 
 ### Idle remote memory pull
 

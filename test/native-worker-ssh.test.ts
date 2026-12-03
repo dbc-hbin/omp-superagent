@@ -1100,7 +1100,8 @@ sshTest("explicit direct path SSH loads stock project dotenv and extensions on t
         import { appendFileSync } from "node:fs";
         export default pi => pi.on("session_start", (_event, ctx) => {
           if (ctx.agent.kind === "main") appendFileSync(${JSON.stringify(join(cwd, "native-observations"))},
-            JSON.stringify({ pid: process.pid, id: ctx.sessionManager.getSessionId(), dotenv: process.env.OMP_SA_NATIVE_PROJECT_FIXTURE }) + "\\n");
+            JSON.stringify({ pid: process.pid, id: ctx.sessionManager.getSessionId(), dotenv: process.env.OMP_SA_NATIVE_PROJECT_FIXTURE,
+              hasProjectKey: process.env.OPENAI_API_KEY === "synthetic-project-credential" }) + "\\n");
         });
       `, { mode: 0o600 });
       await writeFile(join(cwd, ".env"), "OMP_SA_NATIVE_PROJECT_FIXTURE=first\n");
@@ -1122,7 +1123,7 @@ sshTest("explicit direct path SSH loads stock project dotenv and extensions on t
       await expect(workerOpen(reg, {
         laneId: "lane-native-profile-redirect", generation: 1, directory: remote.directory,
       }, launch)).rejects.toThrow("dotenv cannot change managed bootstrap inputs");
-      await writeFile(dotenv, "OMP_SA_NATIVE_PROJECT_FIXTURE=first\n");
+      await writeFile(dotenv, "OMP_SA_NATIVE_PROJECT_FIXTURE=first\nOPENAI_API_KEY=synthetic-project-credential\n");
       const first = { laneId: "lane-native-profile-notes", generation: 1, directory: remote.directory };
       await workerOpen(reg, first, launch);
       const host = await workerConnect(reg, first);
@@ -1149,8 +1150,8 @@ sshTest("explicit direct path SSH loads stock project dotenv and extensions on t
         const state = await reopened.client.getState();
         expect(state.sessionId).toBe(initial.sessionId);
         expect((await readFile(join(cwd, "native-observations"), "utf8")).trim().split("\n").map(line => JSON.parse(line)))
-          .toEqual([{ pid: initial.hostPid, id: initial.sessionId, dotenv: "first" },
-            { pid: state.hostPid, id: initial.sessionId, dotenv: "second" }]);
+          .toEqual([{ pid: initial.hostPid, id: initial.sessionId, dotenv: "first", hasProjectKey: true },
+            { pid: state.hostPid, id: initial.sessionId, dotenv: "second", hasProjectKey: false }]);
       } finally { await shutdownFixture(reopened); }
       const projectConfig = join(cwd, ".omp", "config.yml");
       const projectSettings = JSON.parse(await readFile(projectConfig, "utf8"));
