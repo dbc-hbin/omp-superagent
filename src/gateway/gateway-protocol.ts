@@ -159,7 +159,6 @@ export async function parseInboundAttachmentReceipt(
     if (!file || typeof file !== "object" || !("path" in file) || !("size" in file) || !("mimeType" in file)
       || file.path !== join(directory, String(index)) || typeof file.size !== "number"
       || !Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_GATEWAY_ATTACHMENT
-      || (attachment.size !== null && file.size !== attachment.size)
       || !("sha256" in file) || typeof file.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(file.sha256)
       || typeof file.mimeType !== "string"
       || !["application/octet-stream", "image/png", "image/jpeg", "image/gif", "image/webp"].includes(file.mimeType))

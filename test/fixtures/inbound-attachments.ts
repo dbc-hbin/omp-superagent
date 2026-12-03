@@ -24,10 +24,12 @@ export async function fixtureAttachmentSpool(
       const response = await download(batch.route, attachment, signal);
       if (!response.ok || !response.body) throw new DeliveryError("Attachment download was rejected", "rejected");
       const length = response.headers.get("content-length");
-      const limit = Math.min(attachment.size ?? MAX_GATEWAY_ATTACHMENT, MAX_GATEWAY_ATTACHMENT_BATCH - total);
-      if (length !== null && (!/^\d+$/.test(length) || Number(length) > limit))
+      const cap = Math.min(MAX_GATEWAY_ATTACHMENT, MAX_GATEWAY_ATTACHMENT_BATCH - total);
+      if (length !== null && (!/^\d+$/.test(length) || Number(length) > cap))
         throw new DeliveryError("Attachment response exceeds the size limit", "rejected");
-      const expected = attachment.size ?? (length === null ? null : Number(length));
+      // The response length is authoritative; the declared size only bounds a response without one.
+      const expected = length === null ? attachment.size : Number(length);
+      const limit = expected === null ? cap : Math.min(expected, cap);
       const file = await open(join(staging, String(index)), "wx", 0o600);
       const reader = response.body.getReader();
       const cancel = () => { void reader.cancel().catch(() => {}); };

@@ -1,6 +1,6 @@
 use std::{io, time::Duration};
 
-use axum::http::header;
+use axum::http::{StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -144,13 +144,13 @@ async fn download(
     spool: &mut Spool,
 ) -> WireResult<Download> {
     let status = upstream.status();
-    if !status.is_success() {
+    if !status.is_success() || status == StatusCode::PARTIAL_CONTENT {
         return Err(rejected("Attachment download was rejected"));
     }
     if matches!(status.as_u16(), 204 | 205) {
         return Err(rejected("Attachment response has no body"));
     }
-    let limit = remaining.min(size.unwrap_or(MAX_ATTACHMENT));
+    let cap = remaining.min(MAX_ATTACHMENT);
     let length = upstream
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -160,14 +160,16 @@ async fn download(
                 .ok()
                 .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
                 .and_then(|text| text.parse::<u64>().ok())
-                .filter(|length| *length <= limit)
+                .filter(|length| *length <= cap)
                 .ok_or_else(|| rejected("Attachment response exceeds the size limit"))
         })
         .transpose()?;
-    let expected = size.or(length);
-    if size.zip(length).is_some_and(|(size, length)| size != length) {
-        return Err(rejected("Attachment response differs from declared size"));
-    }
+    // Messenger metadata can describe a different rendition than the CDN
+    // serves (Discord declares a pasted image as webp but serves the original
+    // PNG). The response's own length is authoritative for a full download;
+    // fall back to the declared size when there is no response length.
+    let expected = length.or(size);
+    let limit = expected.map_or(cap, |expected| expected.min(cap));
 
     let mut file = spool.create_file().map_err(spool_error)?;
     let mut bytes = 0_u64;

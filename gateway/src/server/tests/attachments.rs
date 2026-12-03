@@ -136,6 +136,48 @@ async fn attachment_receipts_reuse_an_identical_replay_and_sniff_downloaded_byte
 }
 
 #[tokio::test]
+async fn attachment_response_length_outranks_a_stale_declared_size() -> Result<()> {
+    // Discord declares a pasted image as its webp rendition but serves the original PNG.
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let local_url = format!("http://{}/", upstream.local_addr()?);
+    let served = tokio::spawn(async move {
+        let mut peer = accept_download(&upstream).await?;
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 8\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n").await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let root = SocketDir::new()?;
+    let fixture = GatewayClient::connect(&root, local_url).await?;
+    let response = fixture.call("/attachment", &batch(&[Some(5)])).await?;
+    let file = &response["value"]["files"][0];
+    assert_eq!(file["size"], 8, "{response}");
+    assert_eq!(file["mimeType"], "image/png");
+    timeout(DEADLINE, served).await???;
+    fixture.server.close().await
+}
+
+#[tokio::test]
+async fn attachment_ipc_never_publishes_a_partial_http_response() -> Result<()> {
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let local_url = format!("http://{}/", upstream.local_addr()?);
+    let served = tokio::spawn(async move {
+        let mut peer = accept_download(&upstream).await?;
+        peer.write_all(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/5\r\n\
+              Content-Length: 3\r\nConnection: close\r\n\r\nabc",
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let root = SocketDir::new()?;
+    let fixture = GatewayClient::connect(&root, local_url).await?;
+    let response = fixture.call("/attachment", &batch(&[Some(5)])).await?;
+    assert_eq!(response["certainty"], "rejected", "{response}");
+    assert!(entries(&root.0.join("attachments"))?.is_empty());
+    timeout(DEADLINE, served).await???;
+    fixture.server.close().await
+}
+
+#[tokio::test]
 async fn attachment_ipc_rejects_path_overrides_and_symlinked_spool_roots() -> Result<()> {
     let root = SocketDir::new()?;
     let target = SocketDir::new()?;
