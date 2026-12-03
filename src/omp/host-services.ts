@@ -25,10 +25,14 @@ async function confirmedOffline(): Promise<boolean> {
   finally { socket.destroy(); }
 }
 
+/** How long a lock holder may take to start listening. A cold daemon (new profile or a
+ * just-updated build) can take several seconds; the Host owner bounds the whole query at 10s. */
+const DAEMON_STARTUP_WAIT_MS = 8_000;
+
 /** Authoritative SDK inventory in the Host helper, after profile bootstrap. Never spawns or upgrades the daemon. */
 export async function listServiceUnits(projectDir?: string, key?: string): Promise<ServiceUnit[]> {
   let units: UnitSnapshot[];
-  const deadline = performance.now() + 2_000;
+  const deadline = performance.now() + DAEMON_STARTUP_WAIT_MS;
   for (;;) {
     const client = await probeDaemon();
     if (client) {

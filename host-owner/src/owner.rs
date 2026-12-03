@@ -284,17 +284,9 @@ pub(crate) enum Operation {
 
 impl Helper {
     pub(crate) async fn call(&self, operation: Operation, input: &impl Serialize) -> Result<Value> {
-        let (name, deadline, message) = match operation {
-            Operation::Inventory => (
-                "inventory",
-                Duration::from_secs(8),
-                "Native service ownership is unavailable",
-            ),
-            Operation::Fit => (
-                "fit",
-                REQUEST_TIMEOUT,
-                "Native restored queue response is unavailable",
-            ),
+        let (name, message) = match operation {
+            Operation::Inventory => ("inventory", "Native service ownership is unavailable"),
+            Operation::Fit => ("fit", "Native restored queue response is unavailable"),
         };
         let unavailable = Error::Unavailable(message);
         let bytes = serde_json::to_vec(input).map_err(|_| unavailable)?;
@@ -329,7 +321,14 @@ impl Helper {
             }
             serde_json::from_slice(&output).map_err(|_| unavailable)
         };
-        timeout(deadline, invoke).await.map_err(|_| unavailable)?
+        match operation {
+            // inventory_request already bounds the whole operation, including
+            // queueing, the fast probe, SDK startup and the daemon query.
+            Operation::Inventory => invoke.await,
+            Operation::Fit => timeout(REQUEST_TIMEOUT, invoke)
+                .await
+                .map_err(|_| unavailable)?,
+        }
     }
 }
 

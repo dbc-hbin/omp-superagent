@@ -472,6 +472,9 @@ checks. The configured CLI's advertised process interface selects the read-only
 [OMP 18 broker](../../src/omp/host-broker-services.ts) or [OMP 19 daemon](../../src/omp/host-services.ts)
 observation path. Do not start or take over their services, treat probe failure
 as an empty result, or invent native service generations for old broker records.
+The SDK daemon probe can wait up to eight seconds for a lock-holding daemon
+to listen. The Host bounds the entire inventory request, including queueing,
+helper startup and the probe, to its existing ten-second budget.
 A terminal service row is not confirmation that its native completion was
 delivered. Reconcile exact ownership and matching completion journal evidence
 with the yield queue. Name collision checks do not make service launch atomic
