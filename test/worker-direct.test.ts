@@ -121,6 +121,47 @@ test("direct destinations keep IPv6 address colons separate from an explicit por
   expect(parseWorkerDestination("dev@2001:db8::1")).toBeUndefined();
 });
 
+test("direct init records the native profile immutably and only with path placement", async () => {
+  const { home, checkout } = account();
+  await expect(initDirectWorker(home, { executable: process.execPath, repositories: [checkout], nativeProfile: true }))
+    .rejects.toThrow("requires path placement");
+  expect(lstatSync(join(home, ".omp-sa-worker"), { throwIfNoEntry: false })).toBeUndefined();
+  const policy = await initDirectWorker(home, {
+    executable: process.execPath, repositories: [checkout], pathPlacement: true, nativeProfile: true,
+  });
+  expect(policy).toMatchObject({ direct: true, pathPlacement: true, nativeProfile: true });
+  expect(JSON.parse(readFileSync(join(policy.stateDir, "policy.json"), "utf8"))).toEqual(policy);
+  expect(await initDirectWorker(home, {
+    executable: process.execPath, repositories: [checkout], pathPlacement: true, nativeProfile: true,
+  })).toEqual(policy);
+  // The flag is part of the policy: it cannot be added to or removed from an existing one.
+  await expect(initDirectWorker(home, { executable: process.execPath, repositories: [checkout], pathPlacement: true }))
+    .rejects.toThrow("different policy");
+});
+
+test("a stored native profile without path placement is refused by serve", async () => {
+  const { home, checkout } = account();
+  const policy = await initDirectWorker(home, {
+    executable: process.execPath, repositories: [checkout], pathPlacement: true, nativeProfile: true,
+  });
+  const { pathPlacement: _pathPlacement, ...malformed } = policy;
+  writeFileSync(join(policy.stateDir, "policy.json"), JSON.stringify(malformed));
+  const result = worker(home, ["serve", "--direct"], `${JSON.stringify({ version: 1, op: "describe" })}\n`);
+  expect(result.code).not.toBe(0);
+  expect(result.stdout).toBe("");
+});
+
+test("worker init accepts --native-profile once and only with --allow-paths", () => {
+  const { home, checkout } = account();
+  const usage = "Usage: omp-sa worker init";
+  for (const args of [
+    ["init", "--direct", "--native-profile", "--repo", checkout],
+    ["init", "--direct", "--allow-paths", "--native-profile", "--native-profile"],
+    ["init", "--native-profile", "--repo", checkout],
+  ]) expect(worker(home, args).stderr).toContain(usage);
+  expect(lstatSync(join(home, ".omp-sa-worker"), { throwIfNoEntry: false })).toBeUndefined();
+});
+
 test("an ordinary SSH login serves the direct policy without a forced command, with the enrolled-checkout rules", async () => {
   const { home, checkout } = account();
   const policy = await initDirectWorker(home, { executable: process.execPath, repositories: [checkout] });

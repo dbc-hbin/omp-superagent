@@ -123,7 +123,7 @@ operator's own SSH client configuration (an `ssh_config` alias or Tailscale SSH,
 never a destination supplied by a prompt) and runs `omp-sa worker serve --direct`.
 Who may connect is the worker's SSH policy; no key, `authorized_keys` entry or forced
 command is added, and serve reads the account's private direct policy instead of a path
-named by `authorized_keys`. Enrolled checkouts, placement, the isolated startup profile,
+named by `authorized_keys`. Enrolled checkouts, placement, the startup profile,
 the native lifecycle and ledger, attach permits and the narrowed worker RPC allowlist
 are those of a restricted worker.
 
@@ -137,6 +137,20 @@ and at the first native prompt or goal resume. Git directories keep their
 metadata lease and must retain their effective worktree layout. The same worker
 ledger excludes physically overlapping directory work, including Linux mount
 aliases. Startup stays isolated and this mode does not authorize project memory sync.
+
+A fresh direct policy may also opt in to the account's existing native OMP profile
+for explicit worker-path lanes with
+`worker init --direct --allow-paths --native-profile`. Like path placement, the
+flag is recorded in the private policy, requires `--allow-paths` and a fresh
+enrollment, and never widens or narrows an existing policy. It applies only to a
+lane opened with an explicit worker path, even when that path is inside an enrolled
+checkout; exact-checkout lanes and restricted workers keep the isolated startup
+profile. In such a lane the stock child OMP runs as the same OS user with the
+account's existing config and credentials and the project's stock OMP extensions
+and `.env` as ordinary code. Only the stock child starts with that profile: SDK
+preparation and the Rust relay keep the private worker environment. Checkout
+verification, ledger admission, lane lifecycle and the operator's responsibility
+for this policy are unchanged. This adds no daemon and forwards no raw environment.
 
 ### Idle remote memory pull
 

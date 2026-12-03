@@ -63,6 +63,8 @@ struct Manifest {
     native_profile_binding: Option<Value>,
     replayable_argv_hash: Option<String>,
     head_hibernation_session_id: Option<String>,
+    #[serde(default)]
+    worker_native_profile: bool,
 }
 
 #[derive(Deserialize)]
@@ -1158,10 +1160,16 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
         );
         pin.verify_directories(Some(&options.cwd), worker_attempt.as_deref()).await?;
     }
-    // For an enrolled worker the stock CLI receives --cwd explicitly. Start
-    // its runtime in private state so eager loader inputs aren't taken from
-    // the checkout before OMP can apply the worker launch policy.
-    let bootstrap_cwd = if env::var_os("OMP_SUPERAGENT_WORKER_ATTEMPT").is_some() {
+    ensure!(
+        !manifest.worker_native_profile
+            || worker_attempt.is_some()
+                && matches!(options.worker_checkout_pin, Some(CheckoutPin::Directory { .. }))
+                && manifest.native_profile_binding.is_some(),
+        "Native worker profile requires an owned directory and prepared profile"
+    );
+    // SDK lifecycle helpers always start privately for a worker. Only an
+    // opted-in stock process starts in the project, before eager dotenv loads.
+    let bootstrap_cwd = if worker_attempt.is_some() {
         manifest
             .config_path
             .parent()
@@ -1197,7 +1205,7 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
     let mut child = command
         .args(prefix)
         .args(&manifest.args)
-        .current_dir(bootstrap_cwd)
+        .current_dir(if manifest.worker_native_profile { &options.cwd } else { bootstrap_cwd })
         .env("OMP_SUPERAGENT_HOST_SOCKET", &options.socket_path)
         .env("OMP_SUPERAGENT_NATIVE_SOCKET", &manifest.native_socket)
         .env("OMP_SUPERAGENT_HOST_CONFIG", &manifest.config_path)

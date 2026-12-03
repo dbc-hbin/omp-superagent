@@ -271,7 +271,8 @@ class WorkerService {
       target = workerLaunchProfile(this.#policy, cwd, process.env, directory?.repoRoot);
       managedUlwPath = await workerManagedUlwPath(directory
         ? [...this.#policy.repos, { cwd: directory.repoRoot }] : this.#policy.repos);
-      await requireWorkerStartupFlags(target.executable, this.#policy.stateDir, target.env);
+      if (!target.profile.nativeProfile)
+        await requireWorkerStartupFlags(target.executable, this.#policy.stateDir, target.env);
       if (absentWorkerHost(await readWorkerFiles(lane.paths, reservation.journalDirectory), reservation).uncertain)
         throw new WorkerRefusal("Worker socket or journal changed before launch");
       privateWorkerDirectory(dirname(lane.paths.socketPath), true);

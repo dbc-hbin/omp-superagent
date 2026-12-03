@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { lstatSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { readWorkerFile } from "./worker-registration";
 import { assertWorkerWorkspaceStartup, workerDotenvFiles } from "./worker-project-startup";
 import { WorkerRefusal } from "./worker-request";
@@ -13,6 +13,7 @@ export interface WorkerHostProfile {
   readonly flags: readonly string[];
   readonly extensionPaths: readonly string[];
   readonly managedUlwPath: string;
+  readonly nativeProfile?: true;
   readonly trustedWorkspaceRoot?: string;
   readonly memory?: WorkerMemoryLaunch;
 }
@@ -137,7 +138,8 @@ function workerProfileInputs(agent: string, repos: WorkerTrustRoots) {
 
 /** Project checks and target profile checks run before either OMP or the SDK preparation process starts. */
 export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: NodeJS.ProcessEnv = process.env,
-  directoryRoot?: string) {
+  directoryRoot?: string): { readonly executable: string; readonly env: Record<string, string>;
+    readonly profile: Omit<WorkerHostProfile, "managedUlwPath"> } {
   const { stateDir, command } = policy;
   const repos = directoryRoot ? [...policy.repos, { cwd: directoryRoot }] : policy.repos;
   const executable = command[0];
@@ -147,7 +149,7 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
   const repo = directoryRoot ? undefined : policy.repos.filter(repo => workerPathContains(repo.cwd, cwd))
     .sort((left, right) => right.cwd.length - left.cwd.length)[0];
   const trustedWorkspaceRoot = repo?.trustedCheckout ? repo.cwd : undefined;
-  const projectSettings = assertWorkerWorkspaceStartup(cwd, home, trustedWorkspaceRoot);
+  const nativeProfile = policy.nativeProfile && directoryRoot !== undefined;
   assertWorkerWorkspaceStartup(stateDir, home);
   trustedWorkerPath(executable, repos, "file");
   trustedWorkerPath(workerInstallRoot, repos, "directory");
@@ -163,7 +165,9 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
   const defaultAgent = join(root, "agent");
   const agent = trustedWorkerPath((profileName ? undefined : source.PI_CODING_AGENT_DIR) || defaultAgent, repos, "profile");
   const env: Record<string, string> = {
-    HOME: home, PATH: workerCommandPath(source, repos), PI_CODING_AGENT_DIR: agent,
+    HOME: home, PATH: workerCommandPath(nativeProfile ? {
+      PATH: [dirname(executable), dirname(realpathSync(process.execPath)), source.PATH].filter(Boolean).join(delimiter),
+    } : source, repos), PI_CODING_AGENT_DIR: agent,
     ...(profileName ? { OMP_PROFILE: profileName } : {}),
     // Stock OMP can also ask Git about the current workspace during startup.
     GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
@@ -198,6 +202,8 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
     if ([...workerDotenvFiles, ".bunfig.toml", "bunfig.toml"].some(name => lstatSync(join(dir, name), { throwIfNoEntry: false })))
       throw new WorkerRefusal("Worker startup does not read target dotenv or Bun preload configuration; use the target profile's stored auth");
   }
+  if (nativeProfile) return { executable, env, profile: { nativeProfile: true, config: {}, flags: [], extensionPaths: [] } };
+  const projectSettings = assertWorkerWorkspaceStartup(cwd, home, trustedWorkspaceRoot);
   for (const dir of pluginRoots) {
     const plugins = trustedWorkerPath(join(dir, "plugins"), repos, "profile");
     if (lstatSync(join(plugins, "node_modules"), { throwIfNoEntry: false }))

@@ -394,7 +394,7 @@ export async function buildHostArgs(options: HostOptions, configPath = `${option
     "--mode", "rpc-ui",
     "--session", options.sessionFile, "--cwd", options.cwd,
     ...(options.worker?.flags ?? []),
-    ...(composition?.noExtensions && !options.worker ? ["--no-extensions"] : []),
+    ...(composition?.noExtensions && (!options.worker || options.worker.nativeProfile) ? ["--no-extensions"] : []),
     ...extensions.flatMap(extension => ["-e", extension]),
     "--config", configPath,
   ];
@@ -528,7 +528,7 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
     const { composition, prepared, deadline } = await managedUlwLaunch({ cwd: options.cwd, managedUlwPath,
       extensionPaths, configPath, parentConfigPath: process.env.OMP_SUPERAGENT_HOST_CONFIG, commandArgs: options.command.slice(1),
       ...(options.worker ? { worker: { extensionPaths: options.worker.extensionPaths, memory: options.worker.memory,
-        trustedWorkspaceRoot: options.worker.trustedWorkspaceRoot } } : {}),
+        trustedWorkspaceRoot: options.worker.trustedWorkspaceRoot, nativeProfile: options.worker.nativeProfile } } : {}),
       launchArgs: managedUlwPath === undefined ? [] : [...options.command.slice(1), ...await buildHostArgs(options, configPath)],
       env: options.env, bunCommand: [bun, "--no-env-file"] }, {
       stderr: log.fd, timeoutMs: START_TIMEOUT_MS, beforeManifest: () => {
@@ -550,6 +550,7 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
         }
         manifest = { options: launchOptions, args: await buildHostArgs(options, configPath, composition), configPath,
           memoryWriteDir: composition.memoryWriteDir, processBackend, helperPath,
+          ...(options.worker?.nativeProfile && { workerNativeProfile: true }),
           ...(workerMemory && { workerMemoryProfile: composition.workerMemory?.profile }),
           nativeSocket: path.join(path.dirname(options.socketPath), `.n-${crypto.randomUUID().slice(0, 8)}.sock`) };
         return manifest;
@@ -563,7 +564,7 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
       throw new Error("Native session preparation did not confirm tool selection");
     if (options.prReviewOnly && (flags.emptyToolSelection !== true || flags.noTools || !flags.toolsExplicitlySelected))
       throw new Error("Native launch did not resolve an explicit empty tool selection");
-    if (!options.prReviewOnly && !options.worker && (!composition.nativeProfile
+    if (!options.prReviewOnly && (!options.worker || options.worker.nativeProfile) && (!composition.nativeProfile
       || !isDeepStrictEqual(flags.nativeProfileBinding?.profile, composition.nativeProfile)))
       throw new Error("Native preparation did not bind the local Host's discovery profile");
     await fs.writeFile(manifestPath, JSON.stringify({ ...manifest, toolsExplicitlySelected: flags.toolsExplicitlySelected,

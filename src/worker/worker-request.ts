@@ -63,6 +63,7 @@ const policySchema = Type.Object({
   command: Type.Array(text, { minItems: 1, maxItems: 64 }),
   direct: Type.Optional(Type.Literal(true)),
   pathPlacement: Type.Optional(Type.Literal(true)),
+  nativeProfile: Type.Optional(Type.Literal(true)),
 }, strict);
 
 export function parseWorkerRequest(line: Buffer): Static<typeof request> {
@@ -86,6 +87,7 @@ export function parseWorkerRequest(line: Buffer): Static<typeof request> {
 export function parseWorkerPolicy(value: unknown): WorkerPolicy {
   if (!Value.Check(policySchema, value) || !value.command[0]?.startsWith("/")
     || value.pathPlacement && !value.direct || !value.pathPlacement && !value.repos.length
+    || value.nativeProfile && (!value.direct || !value.pathPlacement)
     || value.direct && value.repos.some(repo => repo.currentWorkspace || repo.trustedCheckout))
     throw new WorkerRefusal("Invalid worker policy");
   if (new Set(value.repos.map(repo => repo.id)).size !== value.repos.length)

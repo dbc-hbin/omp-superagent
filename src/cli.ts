@@ -30,7 +30,7 @@ Usage:
   omp-sa worker add user@host[:port] [--config FILE] [--default | --default-current] [--local-repo PATH]
   omp-sa worker add HOST --direct [--remote-command CMD] [--config FILE]
   omp-sa worker init --head-key PUBLIC_KEY [--capacity N] [--repo PATH | --current-repo PATH | --trusted-repo PATH]...
-  omp-sa worker init --direct [--allow-paths] [--repo PATH ...] [--capacity N]
+  omp-sa worker init --direct [--allow-paths] [--native-profile] [--repo PATH ...] [--capacity N]
   omp-sa worker list [--config FILE]
   omp-sa worker doctor DESTINATION [--config FILE]
 
@@ -95,6 +95,8 @@ Remote workers are opt-in:
   authorized_keys; worker add --direct verifies and registers it from the head.
   CMD is the worker's omp-sa command line (default omp-sa, e.g. ~/.bun/bin/omp-sa when the non-interactive
   SSH PATH lacks it). Lanes on a direct worker match the same clean commit rule.
+  --native-profile is an immutable opt-in on a new --allow-paths enrollment: only explicit worker-path lanes
+  then run the stock child with the account's own OMP config, credentials, project extensions and .env.
 
 Owner controls in chat (not shell commands):
   Send /help in Discord or Telegram. In Slack messages replace / with ! (e.g. !help, !status);
@@ -252,17 +254,23 @@ async function workerCommand(args: string[]): Promise<void> {
     }
     case "init": {
       const direct = operands[0] === "--direct";
-      const usage = direct ? "Usage: omp-sa worker init --direct [--allow-paths] [--repo PATH ...] [--capacity N]"
+      const usage = direct ? "Usage: omp-sa worker init --direct [--allow-paths] [--native-profile] [--repo PATH ...] [--capacity N]"
         : "Usage: omp-sa worker init --head-key PUBLIC_KEY [--capacity N] [--repo PATH | --current-repo PATH | --trusted-repo PATH]...";
       let headKey: string | undefined;
       let slots: number | undefined;
       let pathPlacement: true | undefined;
+      let nativeProfile: true | undefined;
       const repositories: string[] = [];
       const currentRepositories: string[] = [];
       const trustedRepositories: string[] = [];
       for (let index = direct ? 1 : 0; index < operands.length;) {
         if (direct && operands[index] === "--allow-paths" && !pathPlacement) {
           pathPlacement = true;
+          index++;
+          continue;
+        }
+        if (direct && operands[index] === "--native-profile" && !nativeProfile) {
+          nativeProfile = true;
           index++;
           continue;
         }
@@ -278,6 +286,7 @@ async function workerCommand(args: string[]): Promise<void> {
       }
       if ((!direct && !headKey) || (!pathPlacement && !(repositories.length + currentRepositories.length + trustedRepositories.length)))
         throw new Error(usage);
+      if (nativeProfile && !pathPlacement) throw new Error(usage);
       if (process.platform !== "darwin" && process.platform !== "linux") throw new Error("Worker init requires macOS or Linux");
       const { workerPublicKey } = await import("./worker/worker-registration");
       const publicKey = headKey ? workerPublicKey(headKey) : undefined;
@@ -289,10 +298,10 @@ async function workerCommand(args: string[]): Promise<void> {
       if (!publicKey) {
         const { initDirectWorker } = await import("./worker/worker-direct");
         const { workerId, stateDir, repos, capacity, command } = await initDirectWorker(homedir(), {
-          executable: discoverInstalledOmp(), repositories, capacity: slots, checkExecutable, pathPlacement,
+          executable: discoverInstalledOmp(), repositories, capacity: slots, checkExecutable, pathPlacement, nativeProfile,
         });
         printJson({ status: "initialized", transport: "direct", workerId, stateDir, repos, capacity, command: command[0],
-          ...(pathPlacement && { pathPlacement }) });
+          ...(pathPlacement && { pathPlacement }), ...(nativeProfile && { nativeProfile }) });
         return;
       }
       const { enrollWorker } = await import("./worker/worker-enrollment");
