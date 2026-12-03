@@ -2,7 +2,7 @@ import { Type, type Static } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { LanePresetSnapshot } from "../contracts";
 import { validWorkerDirectory } from "./worker-destination";
-import { workerCheckoutSchema, workerDirectorySchema, workerLaneIdSchema, workerRevisionSchema, type WorkerPolicy } from "./worker-wire";
+import { workerCheckoutSchema, workerDirectorySchema, workerLaneIdSchema, workerMemoryProjectSchema, workerRevisionSchema, type WorkerPolicy } from "./worker-wire";
 
 export class WorkerRefusal extends Error {}
 
@@ -41,6 +41,7 @@ const launch = Type.Object({
   }, strict)),
   subagentConcurrency: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
   memorySync: Type.Optional(Type.Literal(true)),
+  memoryProject: Type.Optional(workerMemoryProjectSchema),
 }, strict);
 const envelope = { version: Type.Literal(1) };
 const bound = { ...envelope, workerId: id, ref: laneRefSchema };
@@ -78,7 +79,11 @@ export function parseWorkerRequest(line: Buffer): Static<typeof request> {
     || "directory" in placement && (!validWorkerDirectory(placement.directory.requested)
       || !placement.directory.cwd.startsWith("/") || !validWorkerDirectory(placement.directory.cwd))))
     throw new WorkerRefusal("Invalid worker directory");
-  const subdir = placement && "subdir" in placement ? placement.subdir : undefined;
+  if (payload.op === "open" && (payload.launch.memoryProject && (!payload.launch.memorySync || !("directory" in payload.ref))
+    || "directory" in payload.ref && payload.launch.memorySync && !payload.launch.memoryProject))
+    throw new WorkerRefusal("Worker directory memory requires a matching project nomination");
+  const subdir = payload.op === "open" && payload.launch.memoryProject ? payload.launch.memoryProject.subdir
+    : placement && "subdir" in placement ? placement.subdir : undefined;
   if (subdir && subdir.split("/").some(part => part === "" || part === "." || part === ".." || part.toLowerCase() === ".git"))
     throw new WorkerRefusal("Invalid worker subdirectory");
   return payload;

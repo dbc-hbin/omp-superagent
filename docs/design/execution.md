@@ -136,7 +136,8 @@ owned canonical directory's device and inode before launch, on attach and reopen
 and at the first native prompt or goal resume. Git directories keep their
 metadata lease and must retain their effective worktree layout. The same worker
 ledger excludes physically overlapping directory work, including Linux mount
-aliases. Startup stays isolated and this mode does not authorize project memory sync.
+aliases. Startup stays isolated by default. Directory placement alone does not
+authorize project memory sync.
 
 A fresh direct policy may also opt in to the account's existing native OMP profile
 for explicit worker-path lanes with
@@ -158,8 +159,12 @@ backend before admission. Checkout verification and lifecycle rules still apply.
 ### Idle remote memory pull
 
 `remoteMemorySync` is an opt-in HEAD config setting, not a lane tool. The privacy
-boundary is a newly negotiated, paired worker lane in the **same canonical
-workspace as HEAD**. Both ends must use Mnemopi's `per-project` mode, not
+boundary is a newly negotiated, paired worker lane in the **same project as
+HEAD**. Exact checkout placement retains its revision check. Explicit direct
+directory placement allows different revisions, but both ends must prove the
+same unambiguous network Git origin and tracked relative path in ordinary
+checkouts. Non-Git directories and linked worktrees still run normally without
+this pairing. Both ends must use Mnemopi's `per-project` mode, not
 `per-project-tagged` or `global`. A participating worker lane starts with a private native
 bank and no previously shared project memories. Older sessions keep their
 original native store; neither it nor its contents are moved or removed.

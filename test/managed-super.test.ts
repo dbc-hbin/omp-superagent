@@ -3,6 +3,7 @@ import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, 
 import { join, resolve } from "node:path";
 import { activeManagedUlw, managedUlwLaunch, managedUlwLaunchExtensions, managedUlwStatus, updateManagedUlw, type UlwManifest } from "../src/omp/managed-super";
 import { connect, startHost, type HostOptions } from "../src/omp/host";
+import type { WorkerMemoryBinding } from "../src/worker/worker-memory-storage";
 import { getExtensionNameFromPath } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { stopHostFixtures } from "./fixtures/host-fixture-processes";
 import { writeStockHostExecutable } from "./fixtures/stock-host";
@@ -383,6 +384,48 @@ test("Host memory writes stay within the original launch profile across dotenv a
   expect((await f.launch([], { PI_CODING_AGENT_DIR: profile }, parentConfig)).memoryWriteDir).toBeNull();
   expect(await readFile(config, "utf8")).toBe(enabled);
 }, 60_000);
+
+test("native worker plans private memory from the selected project's effective settings only", async () => {
+  const f = await launchFixture();
+  const cwd = join(f.root, "project");
+  await mkdir(join(cwd, ".omp"), { recursive: true });
+  const profileConfig = join(f.agentDir, "config.yml");
+  const profileBytes = JSON.stringify({ memory: { backend: "off" }, mnemopi: { scoping: "global" } });
+  await writeFile(profileConfig, profileBytes);
+  await writeFile(f.configPath, "{}");
+  const key = crypto.randomUUID();
+  const project = { repoId: "a".repeat(64), subdir: "" };
+  const checkout = { ...project, project, repoRoot: cwd, gitDir: join(cwd, ".git") };
+  const discover = (previous?: WorkerMemoryBinding) => managedUlwLaunchExtensions({
+    cwd, configPath: f.configPath, managedUlwPath: f.remote, extensionPaths: [], commandArgs: [],
+    launchArgs: ["--mode", "rpc-ui", "--allow-home", "-e", f.remote, "--config", f.configPath],
+    env: { PATH: process.env.PATH, HOME: f.home, PI_CODING_AGENT_DIR: f.agentDir },
+    bunCommand: [process.execPath, "--no-env-file"],
+    worker: { nativeProfile: true, extensionPaths: [], memory: { key, previous, checkout } },
+  });
+  const projectConfig = join(cwd, ".omp/config.yml");
+  const configure = (backend: string, scoping: string) =>
+    writeFile(projectConfig, JSON.stringify({ memory: { backend }, mnemopi: { bank: "chosen", scoping } }));
+
+  expect((await discover()).workerMemory).toBeUndefined();
+  await configure("mnemopi", "per-project");
+  const selected = await discover();
+  expect(selected.workerMemory?.bank).toStartWith("chosen-project-");
+  expect(selected.workerMemory?.profile).toEqual(selected.nativeProfile);
+  expect(selected.memoryWriteDir).toBeNull();
+  const previous = { key, project, profile: "a".repeat(64), file: "1:2", bank: selected.workerMemory!.bank };
+
+  await configure("mnemopi", "per-project-tagged");
+  expect((await discover()).workerMemory).toBeUndefined();
+  await expect(discover(previous)).rejects.toThrow("different native backend or bank scope");
+  await configure("local", "global");
+  const dormant = await discover(previous);
+  expect(dormant.workerMemoryDormant).toBe(true);
+  expect(dormant.workerMemory).toBeUndefined();
+  await configure("off", "per-project");
+  await expect(discover(previous)).rejects.toThrow("Effective backend is off (project settings)");
+  expect(await readFile(profileConfig, "utf8")).toBe(profileBytes);
+}, 20_000);
 
 test("combined discovery and preparation publish under the same effective native profile", async () => {
   const f = await launchFixture();

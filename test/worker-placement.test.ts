@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { addDirectWorker, addWorker, listWorkers } from "../src/worker/worker-registration";
 import { workerRepositoryHead, workerRepositoryIdentity } from "../src/worker/worker-repository";
-import { pullWorkerMemory, verifyMemoryCheckout, workerMemoryStatus } from "../src/runtime/worker-memory";
+import { pullWorkerMemory, recordWorkerMemoryRequest, verifyMemoryCheckout, workerMemoryStatus } from "../src/runtime/worker-memory";
 import { Store } from "../src/storage/store";
 import type { WorkerDescription, WorkerLaneRef, WorkerSelector } from "../src/worker/worker-wire";
 
@@ -122,13 +122,13 @@ test("ordinary placement with a Git include does not qualify for a private memor
   const { lane, store, f } = await memoryFixture();
   try {
     const before = await verifyMemoryCheckout(lane);
-    expect(before?.()).toBe(true);
+    expect(before?.unchanged()).toBe(true);
     const extra = join(f.root, "user.gitconfig");
     await writeFile(extra, "[user]\n\tname = Offline Fixture\n");
     git(lane.cwd, "config", "include.path", extra);
     expect(await workerRepositoryIdentity(lane.cwd)).toBe(lane.remote.repoId);
     expect(git(lane.cwd, "rev-parse", "HEAD")).toBe(lane.remote.revision);
-    expect(before?.()).toBe(false);
+    expect(before?.unchanged()).toBe(false);
     expect(await verifyMemoryCheckout(lane)).toBeUndefined();
   } finally { store.close(); }
 });
@@ -154,6 +154,61 @@ test("an enrolled subdirectory replaced by a nested clone of the same revision c
     expect(workerMemoryStatus(store, lane.id)).toBeNull();
   } finally { store.close(); }
 });
+
+test.each(["before the pull", "after the worker replies"] as const)(
+  "directory memory survives a commit and HEAD restart, but not a same-path replacement %s", async when => {
+    const { f, lane, registration, store, probe } = await memoryFixture();
+    const cwd = join(f.cwd, "docs");
+    const directoryLane = { ...lane, cwd, repoRoot: null, remote: { workerId: lane.remote.workerId,
+      stateDir: lane.remote.stateDir, directory: { requested: "~/project/docs", cwd: "/worker/project/docs", identity: "3:7" } } };
+    const direct = { destination: registration.destination, transport: "direct" as const, remoteCommand: "omp-sa worker serve --direct",
+      description: { ...registration.description, pathPlacement: true as const, repos: [] } };
+    // Use the origin of a separate worker checkout and do not compare revisions.
+    const project = { repoId: f.repoId, subdir: "docs" };
+    let opened = store, requests = 0, replaceOnReply = false;
+    const facts: string[] = [];
+    const replaceDirectory = async () => {
+      await rename(cwd, join(f.cwd, "old-docs"));
+      await mkdir(cwd);
+      await writeFile(join(cwd, "note"), "committed text\n");
+    };
+    const read = () => pullWorkerMemory(opened, directoryLane, {
+      registration: direct, lookup: async () => direct, probe, current: () => true, confirmIdleHead: async () => true,
+      ownsStatus: () => true, canIndex: () => true,
+      connection: { request: async () => {
+        requests++;
+        if (replaceOnReply) await replaceDirectory();
+        const stamp = requests === 1 ? "1" : "2";
+        return { success: true, data: { after: 0, next: 0, stamp: stamp.repeat(64),
+          records: [{ at: requests, id: stamp.repeat(16), content: requests === 1 ? "Local build fixture." : "Another fact." }] } };
+      } },
+      destination: () => ({ namespace: "bank", receiptNamespace: "project", importPage(records) {
+        facts.push(...records.map(record => record.content));
+        return { inserted: 1, skipped: 0, rejected: 0, lexical: 1, indexed: 0, disabled: 0, pending: 0, deferred: 0 };
+      } }),
+    });
+    try {
+      await read();
+      expect(requests).toBe(0); // A live-capability probe alone cannot authorize a directory.
+      expect(await verifyMemoryCheckout(directoryLane, { ...project, subdir: "" })).toBeUndefined();
+      expect(await verifyMemoryCheckout(directoryLane, { ...project, repoId: "f".repeat(64) })).toBeUndefined();
+      const proof = await verifyMemoryCheckout(directoryLane, project);
+      if (!proof) throw new Error("Fixture did not prove the matching HEAD project");
+      expect(recordWorkerMemoryRequest(store, directoryLane.id, proof)).toEqual({ memorySync: true, memoryProject: project });
+      git(f.cwd, "commit", "--allow-empty", "-qm", "Different HEAD revision");
+      opened.close();
+      opened = new Store(join(f.stateDir, "coordination.sqlite"));
+      await read();
+      expect(workerMemoryStatus(opened, directoryLane.id)).toMatchObject({ status: "checked", inserted: 1 });
+      expect(facts).toEqual(["Local build fixture."]);
+      if (when === "before the pull") await replaceDirectory();
+      else replaceOnReply = true;
+      await read();
+      expect(requests).toBe(when === "before the pull" ? 1 : 2);
+      expect(facts).toEqual(["Local build fixture."]);
+    } finally { opened.close(); }
+  },
+);
 
 test("only a complete stable scan suppresses retransmission after HEAD reopens its coordination store", async () => {
   const { f, lane, registration, store, probe } = await memoryFixture();

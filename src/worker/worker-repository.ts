@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import type { WorkerGitWorkspace } from "./worker-wire";
+import type { WorkerGitWorkspace, WorkerMemoryProject } from "./worker-wire";
 
 const gitOid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const controls = /[\u0000-\u001f\u007f]/;
@@ -120,6 +120,22 @@ function withinTree(path: string): boolean {
     part && part !== ".." && part !== "." && part.toLowerCase() !== ".git"));
 }
 
+/** Pin physical directory identities without pinning their contents or Git revision. */
+export function workerRepositoryCheckoutFingerprint(root: string, cwd?: string): string | null {
+  try {
+    if (cwd !== undefined && !withinTree(relative(root, cwd))) return null;
+    const paths = [root, join(root, ".git"), ...(cwd === undefined ? [] : [cwd])];
+    const dirs = paths.map(path => {
+      const stat = lstatSync(path, { bigint: true });
+      return stat.isDirectory() && realpathSync(path) === path ? `${stat.dev}:${stat.ino}:${stat.birthtimeNs}` : null;
+    });
+    return dirs.includes(null) ? null : createHash("sha256").update(dirs.join("/")).digest("hex");
+  } catch (error) {
+    if (unavailablePath(error)) return null;
+    throw error;
+  }
+}
+
 /** Match a real local directory to an enrolled repository without reading its changes. */
 export async function workerRepositoryLocation(cwd: string): Promise<(Pick<WorkerGitWorkspace, "repoId" | "subdir"> & {
   readonly root: string; readonly localCheckout: string;
@@ -130,14 +146,11 @@ export async function workerRepositoryLocation(cwd: string): Promise<(Pick<Worke
     if (!root) return null;
     const subdir = relative(root, canonical);
     if (subdir.length > 2048 || !withinTree(subdir) || controls.test(subdir) || subdir.includes("\\")) return null;
-    const stamp = async () => {
-      const dirs = await Promise.all([lstat(root, { bigint: true }), lstat(join(root, ".git"), { bigint: true })]);
-      if (dirs.some(stat => !stat.isDirectory())) return null;
-      return createHash("sha256").update(dirs.map(stat => `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`).join("/")).digest("hex");
-    };
-    const localCheckout = await stamp();
+    const localCheckout = workerRepositoryCheckoutFingerprint(root);
+    if (!localCheckout) return null;
     const repoId = await repositoryIdentity(root);
-    return localCheckout && repoId && await stamp() === localCheckout ? { root, localCheckout, repoId, subdir } : null;
+    return repoId && workerRepositoryCheckoutFingerprint(root) === localCheckout
+      ? { root, localCheckout, repoId, subdir } : null;
   } catch (error) {
     if (unavailablePath(error)) return null;
     throw error;
@@ -160,23 +173,39 @@ export async function workerCurrentRevision(root: string, gitDir: string, cwd: s
   }
 }
 
-/** Re-attest only the workspace's identity, without scanning the index or tracked bytes. */
-export async function workerMemoryRepositoryMatches(cwd: string, expected: Pick<WorkerGitWorkspace, "repoId" | "revision" | "subdir"> & {
+type MemoryRepository = WorkerMemoryProject & {
   readonly repoRoot: string; readonly gitDir: string;
-}): Promise<boolean> {
+};
+export type WorkerDirectoryMemoryCheckout = MemoryRepository & {
+  readonly project: WorkerMemoryProject;
+  readonly revision?: never;
+};
+type ExactMemoryCheckout = MemoryRepository & {
+  readonly revision: string;
+  readonly project?: never;
+};
+
+/** Re-attest only the workspace's identity, without scanning the index or tracked bytes. */
+export async function workerMemoryRepositoryMatches(
+  cwd: string, expected: ExactMemoryCheckout | WorkerDirectoryMemoryCheckout,
+): Promise<boolean> {
   try {
     if (!withinTree(expected.subdir) || relative(expected.repoRoot, cwd) !== expected.subdir
       || join(expected.repoRoot, expected.subdir) !== cwd || join(expected.repoRoot, ".git") !== expected.gitDir
       || await realpath(cwd) !== cwd || !(await lstat(cwd)).isDirectory()) return false;
+    const { revision: pinned, project } = expected;
+    if (pinned === undefined && (!project || project.repoId !== expected.repoId || project.subdir !== expected.subdir)) return false;
     const git = (dir: string, args: readonly string[]) => readWorkerGit(dir, args, 750);
     const args = [`--git-dir=${expected.gitDir}`, `--work-tree=${expected.repoRoot}`];
     const [root, config, revision, type] = await Promise.all([
       checkoutRoot(cwd, git),
       git(expected.repoRoot, ["config", "--file", join(expected.gitDir, "config"), "--no-includes", "--list", "--null"]),
       git(expected.repoRoot, [...args, "rev-parse", "--verify", "HEAD^{commit}"]),
-      expected.subdir ? git(expected.repoRoot, [...args, "cat-file", "-t", `${expected.revision}:${expected.subdir}`]) : "tree\n",
+      expected.subdir ? git(expected.repoRoot, [...args, "cat-file", "-t", `${pinned ?? "HEAD"}:${expected.subdir}`]) : "tree\n",
     ]);
-    if (root !== expected.repoRoot || !config?.endsWith("\0") || revision !== `${expected.revision}\n` || type !== "tree\n") return false;
+    if (root !== expected.repoRoot || !config?.endsWith("\0") || !revision || type !== "tree\n"
+      || (pinned === undefined ? !revision.endsWith("\n") || !gitOid.test(revision.slice(0, -1)) : revision !== `${pinned}\n`))
+      return false;
     const origins: string[] = [];
     for (const entry of config.slice(0, -1).split("\0")) {
       const split = entry.indexOf("\n");
@@ -189,6 +218,22 @@ export async function workerMemoryRepositoryMatches(cwd: string, expected: Pick<
     if (unavailablePath(error)) return false;
     throw error;
   }
+}
+
+/** Verify memory eligibility for the worker's already-admitted physical directory. */
+export async function workerDirectoryMemoryCheckout(
+  cwd: string, binding: { readonly repoRoot: string; readonly gitDir?: string },
+): Promise<WorkerDirectoryMemoryCheckout | undefined> {
+  const { repoRoot, gitDir } = binding;
+  if (gitDir !== join(repoRoot, ".git")) return;
+  const stamp = workerMemoryCheckoutStamp(cwd, { repoRoot, gitDir });
+  if (!stamp) return;
+  const location = await workerRepositoryLocation(cwd);
+  if (location?.root !== repoRoot) return;
+  const project = { repoId: location.repoId, subdir: location.subdir };
+  const checkout = { repoRoot, gitDir, ...project, project };
+  if (await workerMemoryRepositoryMatches(cwd, checkout) && workerMemoryCheckoutStamp(cwd, checkout) === stamp)
+    return checkout;
 }
 
 /** Bounded stat/read proof surrounding asynchronous Git verification and tool execution. */

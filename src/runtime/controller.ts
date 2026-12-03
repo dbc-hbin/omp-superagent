@@ -61,7 +61,8 @@ import { HEAD_ROTATION_KEY, HEAD_SESSION_FILE_KEY, MIN_HEAD_IDLE_MS, activeHeadS
   type HeadLifecycleMode, type HeadRotation, type RotationAttestation, type RotationNative, type RotationResident } from "./head-rotation";
 import { selectWorkerPlacement, workerPlacementReady, type WorkerAssignment } from "../worker/worker-placement";
 import { DeferredRoutingDrain, type RecoveryControl } from "./deferred-routing";
-import { pullWorkerMemory, verifyMemoryCheckout, workerMemoryStatus, type MemoryDestination } from "./worker-memory";
+import { pullWorkerMemory, recordWorkerMemoryRequest, verifyMemoryCheckout, workerMemoryRequested, workerMemoryStatus,
+  type MemoryDestination } from "./worker-memory";
 import { lookupWorker, remoteLanePaths, workerConnect, workerOpen, workerProbe, workerRef } from "../worker/worker-wire";
 import type { RemotePlacement, WorkerProbe, WorkerRegistration, WorkerSelector } from "../worker/worker-wire";
 import type { WorkerResultSource } from "../worker/worker-result-wire";
@@ -2268,7 +2269,7 @@ export class Superagent {
       // Backend initialization can outlive attachment. This records eligibility
       // to probe; a fresh positive attestation is still required for every page.
       if (this.config.remoteMemorySync && (probe.memorySyncVersion === 1 || probe.memoryPreparedVersion === 1)
-        && this.store.getMeta(`worker-memory:requested:${lane.id}`) === "1")
+        && workerMemoryRequested(this.store, lane))
         live.memoryWorker = registration;
       return live;
     })();
@@ -5253,7 +5254,8 @@ export class Superagent {
       ...lane, state: state ? { ...state, model: actual } : null, stateError,
       queueHolds: this.laneQueueHolds(id),
       observationState: this.observationState(lane, state),
-      ...(lane.remote && !("directory" in lane.remote) && this.config.remoteMemorySync && { memorySync: workerMemoryStatus(this.store, id)
+      ...(lane.remote && this.config.remoteMemorySync && (!("directory" in lane.remote) || workerMemoryRequested(this.store, lane))
+        && { memorySync: workerMemoryStatus(this.store, id)
         ?? { status: this.live.get(id)?.memoryWorker ? "waiting-for-idle" : "not-negotiated" } }),
       modelCheck: { expected: lane.model, actual, error: this.modelHolds.get(id) ?? null },
       modelChange: this.modelIntent(id),
@@ -5409,9 +5411,13 @@ export class Superagent {
       if (restoring) this.store.setMeta(restoreModelKey(lane.id), JSON.stringify({ generation: lane.generation }));
       preflight = false;
       if (!remote) await mkdir(dirname(lane.sessionFile), { recursive: true, mode: 0o700 });
-      const memoryCheckout = remote && !pinnedWorkerWorkspace(lane.remote) && !restoring && remote.probe.memoryLaunchVersion === 1
-        && this.config.remoteMemorySync && lane.cwd === this.config.headCwd && this.memoryDestination(lane)
-        ? await verifyMemoryCheckout(lane) : undefined;
+      const directory = lane.remote && "directory" in lane.remote;
+      const memoryCheckout = remote && !restoring && remote.probe.memoryLaunchVersion === 1
+        && this.config.remoteMemorySync && lane.cwd === this.config.headCwd
+        && (directory ? remote.registration.transport === "direct" && remote.registration.description.pathPlacement
+          && remote.probe.memoryProject : !pinnedWorkerWorkspace(lane.remote))
+        && this.memoryDestination(lane)
+        ? await verifyMemoryCheckout(lane, directory ? remote.probe.memoryProject : undefined) : undefined;
       const beforeLaunch = this.requireLane(lane.id);
       if (this.stopped || this.restartFence() || beforeLaunch.generation !== lane.generation
         || (beforeLaunch.workState !== "open" && !modelReadback && !restoringResumed(beforeLaunch.workState))) return null;
@@ -5426,11 +5432,11 @@ export class Superagent {
           : !pendingModelChange && !restoring && lane.model ? { model: laneModelArgument(lane.model) } : {}),
         subagentConcurrency: Math.floor(this.config.maxSubagents / this.config.maxHosts),
       };
-      const memorySync = memoryCheckout?.() && !!this.memoryDestination(beforeLaunch);
-      if (memorySync) this.store.setMeta(`worker-memory:requested:${lane.id}`, "1");
+      const memory = memoryCheckout && this.memoryDestination(beforeLaunch)
+        ? recordWorkerMemoryRequest(this.store, lane.id, memoryCheckout) : undefined;
       if (remote) this.store.setMeta(this.remoteOpenKey(lane), "pending");
       const started: { pid: number; localIdentity?: LocalHostIdentity } = remote
-        ? await this.adapters.workerOpen(remote.registration, workerRef(lane), { ...launch, ...(memorySync && { memorySync: true }) })
+        ? await this.adapters.workerOpen(remote.registration, workerRef(lane), { ...launch, ...memory })
         : await this.adapters.startHost({
           ...launch, command: this.config.command, cwd: lane.cwd, sessionFile: lane.sessionFile,
           ...(isPrReviewLane(this.store, lane.id) ? { prReviewOnly: true } : {}),

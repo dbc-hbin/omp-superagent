@@ -150,7 +150,9 @@ function durableJournalTail(file: string, expectedId: string): boolean {
 }
 
 /** Bind one live root's native memory object, native profile, journal, bank and file inode. */
-export function bindWorkerMemorySource(session: AgentSession, binding: { readonly encoded: string; readonly file: string; readonly attempt: string }) {
+export function bindWorkerMemorySource(session: AgentSession, binding: {
+  readonly encoded: string; readonly file: string; readonly attempt: string; readonly directoryCurrent: () => boolean;
+}) {
   const { encoded, file, attempt } = binding;
   const identity = readWorkerMemoryIdentity(encoded);
   if (!identity.proof) unavailable();
@@ -172,7 +174,8 @@ export function bindWorkerMemorySource(session: AgentSession, binding: { readonl
   if (!state || state.aliasOf || state.session !== session) unavailable();
   const memory = state.getScopedRetainTarget().memory;
   const claim = { gitDir: identity.checkout.gitDir, attempt };
-  const checkoutStamp = () => ownsCheckout(claim) ? workerMemoryCheckoutStamp(origin.cwd, identity.checkout) : null;
+  const checkoutStamp = () => ("project" in identity.checkout ? binding.directoryCurrent() : ownsCheckout(claim))
+    ? workerMemoryCheckoutStamp(origin.cwd, identity.checkout) : null;
   const verifiedCheckout = async (stamp: string) => {
     try {
       return checkoutStamp() === stamp && await workerMemoryRepositoryMatches(origin.cwd, identity.checkout)
@@ -341,17 +344,18 @@ export function bindWorkerMemorySource(session: AgentSession, binding: { readonl
     },
     page(request: PageRequest, hasRun: boolean) {
       validate();
+      const checkout = checkoutStamp();
       const last = journal.getEntriesView().at(-1)?.id ?? origin.sessionId;
       // Stock's first-turn background recall commits synchronously once this
       // flag is set. If a started run has not reached it, absence of work is unknown.
-      if (pending !== 0 || journalFailed || (hasRun && state.config.autoRecall && !state.hasRecalledForFirstTurn)
+      if (!checkout || pending !== 0 || journalFailed || (hasRun && state.config.autoRecall && !state.hasRecalledForFirstTurn)
         || !durableJournalTail(file, last)) unavailable();
       const page = readWorkerMemoryPage(memory, origin, request);
       return {
         page,
         assertCurrent() {
           validate();
-          if (pending !== 0 || journalFailed || memory.beam.pendingExtractions.size !== 0
+          if (checkoutStamp() !== checkout || pending !== 0 || journalFailed || memory.beam.pendingExtractions.size !== 0
             || (journal.getEntriesView().at(-1)?.id ?? origin.sessionId) !== last) unavailable();
         },
       };

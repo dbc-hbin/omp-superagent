@@ -1160,3 +1160,64 @@ sshTest("explicit direct path SSH loads stock project dotenv and extensions on t
     },
   });
 }, 120_000);
+
+sshTest("direct directory SSH syncs explicit project facts across different Git revisions and native reopen", async () => {
+  let workerHome = "", workerCwd = "", headCwd = "", advanceWorker = () => {};
+  let changeOrigin: (changed: boolean) => void;
+  const networkOrigin = "https://example.invalid/worker/project-facts.git";
+  const initProject = async (cwd: string, git: (cwd: string, ...args: string[]) => void, tag: string) => {
+    await mkdir(join(cwd, "docs"), { mode: 0o700, recursive: true });
+    git(cwd, "init", "-q");
+    git(cwd, "remote", "add", "origin", networkOrigin);
+    await writeFile(join(cwd, "docs", "notes.txt"), `${tag}\n`);
+    git(cwd, "add", "docs/notes.txt");
+    git(cwd, "-c", "user.name=Memory fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", tag);
+  };
+  await withDirectWorker({
+    pathPlacement: true,
+    nativeProfile: true,
+    config: () => ({ headCwd, remoteMemorySync: true, idleMs: 12_000 }),
+    async prepare({ target, head, agent, repo, git }) {
+      workerHome = target;
+      const workerRoot = join(target, "project"), headRoot = join(head, "project");
+      await initProject(workerRoot, git, "Worker revision");
+      await initProject(headRoot, git, "HEAD revision");
+      workerCwd = join(workerRoot, "docs");
+      headCwd = join(headRoot, "docs");
+      const models = { default: `${memoryFixture.model.provider}/${memoryFixture.model.id}` };
+      await mkdir(join(target, memoryFixture.directory), { mode: 0o700 });
+      await mkdir(join(head, ".omp", "agent"), { mode: 0o700, recursive: true });
+      await writeFile(join(agent, "config.yml"), JSON.stringify({ ...offlineMnemopi,
+        mnemopi: { ...offlineMnemopi.mnemopi, scoping: "per-project" }, extensions: [join(repo, "test/fixtures/native-extension.ts")],
+        autolearn: { enabled: true, autoContinue: false }, models: { offline: true },
+        disabledProviders: nativeDisabledProviders, modelRoles: models }), { mode: 0o600 });
+      advanceWorker = () => git(workerRoot, "-c", "user.name=Memory fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-qm", "Another revision before reopen");
+      changeOrigin = changed => git(workerRoot, "remote", "set-url", "origin",
+        changed ? "https://example.invalid/worker/different-project.git" : networkOrigin);
+      return [];
+    },
+    async verify({ config, workerId }) {
+      const wanted = "~/project/docs";
+      const placement = await selectWorkerPlacement(config, config.headCwd, { worker: workerId, workerDirectory: wanted });
+      assert.ok(placement && "directory" in placement);
+      const reg = await lookupWorker(config.stateDir, placement);
+      const headRevision = execFileSync("/usr/bin/git", ["-C", headCwd, "rev-parse", "HEAD"], { encoding: "utf8" });
+      const workerRevision = execFileSync("/usr/bin/git", ["-C", workerCwd, "rev-parse", "HEAD"], { encoding: "utf8" });
+      expect(headRevision).not.toBe(workerRevision);
+      const ref = { laneId: "lane-native-memory-negative", generation: 1, directory: placement.directory };
+      const probe = await workerProbe(reg, ref);
+      assert.ok(probe.memoryProject);
+      expect(probe.memoryProject.subdir).toBe("docs");
+      const launch = { subagentConcurrency: 1, memorySync: true as const };
+      await expect(workerOpen(reg, ref, { ...launch, memoryProject: { ...probe.memoryProject, repoId: "f".repeat(64) } }))
+        .rejects.toThrow("does not match the nominated memory project");
+      await expect(workerOpen(reg, { ...ref, laneId: "lane-native-memory-wrong-subdir" },
+        { ...launch, memoryProject: { ...probe.memoryProject, subdir: "" } }))
+        .rejects.toThrow("does not match the nominated memory project");
+      expect((await workerProbe(reg, ref)).sessionFile).toBe(false);
+      await verifyNativeWorkerMemory(config, { workerHome, workerCwd, workerId, path: process.env.PATH!,
+        directory: wanted, betweenGenerations: advanceWorker, changeOrigin });
+    },
+  });
+}, 150_000);
