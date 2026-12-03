@@ -94,6 +94,15 @@ function appendAuthorization(path: string, expected: string, baseline: Buffer | 
 }
 
 type EnrollmentCheckout = { readonly path: string; readonly mode: "exact" | "current" | "trusted" };
+type CheckExecutable = (executable: string, environment: Record<string, string>) => Promise<unknown>;
+
+export async function probeEnrolledWorkerExecutable(
+  executable: string, home: string, repos: readonly WorkerRepo[], check: CheckExecutable,
+): Promise<void> {
+  const { assertWorkerWorkspaceStartup } = await import("./worker-project-startup");
+  assertWorkerWorkspaceStartup("/", home);
+  await check(executable, { HOME: home, PATH: workerCommandPath(process.env, repos) });
+}
 
 export async function targetRepositories(checkouts: readonly EnrollmentCheckout[], directory: string, capacity: number): Promise<WorkerRepo[]> {
   if (!checkouts.length || checkouts.length > maxRepositories)
@@ -132,7 +141,7 @@ export async function enrollWorker(options: {
   readonly capacity?: number;
   readonly currentRepositories?: readonly string[];
   readonly trustedRepositories?: readonly string[];
-  readonly checkExecutable?: (executable: string, environment: Record<string, string>) => Promise<unknown>;
+  readonly checkExecutable?: CheckExecutable;
 }): Promise<WorkerPolicy> {
   const key = workerPublicKey(options.headKey);
   const fingerprint = workerHash(key);
@@ -157,11 +166,7 @@ export async function enrollWorker(options: {
   // Run every trust check before making policy, lock, or SSH directories.
   trustedWorkerPath(stateDir, repos, "profile");
   trustedWorkerPath(ssh, repos, "profile");
-  if (options.checkExecutable) {
-    const { assertWorkerWorkspaceStartup } = await import("./worker-project-startup");
-    assertWorkerWorkspaceStartup("/", home);
-    await options.checkExecutable(executable, { HOME: home, PATH: workerCommandPath(process.env, repos) });
-  }
+  if (options.checkExecutable) await probeEnrolledWorkerExecutable(executable, home, repos, options.checkExecutable);
   workerDirectory(root, 0o700, true);
   return await withWorkerWriteLock(join(root, "init.lock"), () => {
     workerDirectory(stateDir, 0o700, true);

@@ -568,6 +568,10 @@ test("a direct worker reached by an ssh alias is placed like an enrolled one, on
   const f = await setup();
   const description = { workerId: "worker-direct", platform: "linux" as const, stateDir: "/home/dev/.omp-sa-worker/direct",
     repos: [{ id: f.repoId, cwd: f.workerRepo }], capacity: 2, active: 0, transport: "direct" as const };
+  const expanded = { ...description, repos: [{ id: f.repoId, cwd: f.workerRepo, currentWorkspace: true as const }] };
+  await expect(addDirectWorker({ stateDir: f.stateDir, destination: "omarchy" }, async () => expanded))
+    .rejects.toThrow("Invalid worker description");
+  expect(listWorkers(f.stateDir)).toEqual([]);
   await addDirectWorker({ stateDir: f.stateDir, destination: "omarchy" }, async endpoint => {
     expect(endpoint).toEqual({ destination: "omarchy", transport: "direct", remoteCommand: "omp-sa" });
     return description;

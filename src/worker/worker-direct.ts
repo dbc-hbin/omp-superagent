@@ -3,7 +3,7 @@ import { linkSync, realpathSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { stagePrivateFile } from "../config/credentials";
 import { privateWorkerDirectory } from "./worker-checkout";
-import { targetRepositories } from "./worker-enrollment";
+import { probeEnrolledWorkerExecutable, targetRepositories } from "./worker-enrollment";
 import { readWorkerFile, withWorkerWriteLock, workerDirectory, WorkerRegistrationError } from "./worker-registration";
 import { parseWorkerPolicy, WorkerRefusal } from "./worker-request";
 import { trustedWorkerPath, workerInstallRoot } from "./worker-trust";
@@ -36,6 +36,7 @@ export function readDirectWorkerPolicy(home: string): WorkerPolicy | undefined {
 /** Enroll a direct policy without changing the account's SSH authorization. */
 export async function initDirectWorker(home: string, options: {
   readonly executable: string; readonly repositories: readonly string[]; readonly capacity?: number;
+  readonly checkExecutable?: Parameters<typeof probeEnrolledWorkerExecutable>[3];
 }): Promise<WorkerPolicy> {
   const { root, stateDir, path } = directWorkerPaths(home);
   if (Buffer.byteLength(join(stateDir, "run", `lane-${"0".repeat(24)}.sock`)) > 100)
@@ -45,6 +46,7 @@ export async function initDirectWorker(home: string, options: {
   trustedWorkerPath(workerInstallRoot, repos, "directory");
   const executable = trustedWorkerPath(realpathSync(options.executable), repos, "file");
   trustedWorkerPath(stateDir, repos, "profile");
+  if (options.checkExecutable) await probeEnrolledWorkerExecutable(executable, realpathSync(home), repos, options.checkExecutable);
   workerDirectory(root, 0o700, true);
   return await withWorkerWriteLock(join(root, "direct-init.lock"), () => {
     workerDirectory(stateDir, 0o700, true);

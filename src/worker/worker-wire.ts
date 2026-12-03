@@ -130,7 +130,7 @@ function startDirectSSH(endpoint: Endpoint) {
   const child = spawn("ssh", ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
     "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
     "-o", "ForwardX11=no", "-o", "ConnectTimeout=8", ...(destination.port ? ["-p", destination.port] : []),
-    "--", destination.host, `${command} worker serve --direct`], { stdio: "pipe" });
+    "--", destination.login, `${command} worker serve --direct`], { stdio: "pipe" });
   child.stderr.resume();
   return child;
 }

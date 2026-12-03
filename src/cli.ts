@@ -277,18 +277,21 @@ async function workerCommand(args: string[]): Promise<void> {
       const { activeManagedUlw } = await import("./omp/managed-super");
       await requireHostOwner();
       activeManagedUlw();
+      const checkExecutable = (executable: string, env: Record<string, string>) =>
+        inspectInstalledOmp([executable], [], env, "/");
       if (!publicKey) {
         const { initDirectWorker } = await import("./worker/worker-direct");
-        const { executable } = await inspectInstalledOmp([discoverInstalledOmp()]);
-        const { workerId, stateDir, repos, capacity } = await initDirectWorker(homedir(), { executable, repositories, capacity: slots });
-        printJson({ status: "initialized", transport: "direct", workerId, stateDir, repos, capacity, command: executable });
+        const { workerId, stateDir, repos, capacity, command } = await initDirectWorker(homedir(), {
+          executable: discoverInstalledOmp(), repositories, capacity: slots, checkExecutable,
+        });
+        printJson({ status: "initialized", transport: "direct", workerId, stateDir, repos, capacity, command: command[0] });
         return;
       }
       const { enrollWorker } = await import("./worker/worker-enrollment");
       const { workerId, stateDir, repos, capacity } = await enrollWorker({
         home: homedir(), headKey: publicKey, repositories, currentRepositories, trustedRepositories, capacity: slots,
         executable: discoverInstalledOmp(),
-        checkExecutable: (executable, env) => inspectInstalledOmp([executable], [], env, "/"),
+        checkExecutable,
       });
       printJson({ status: "initialized", workerId, stateDir, repos, capacity });
       return;

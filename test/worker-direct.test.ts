@@ -2,6 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { initDirectWorker } from "../src/worker/worker-direct";
+import { parseDirectWorkerDestination, parseWorkerDestination } from "../src/worker/worker-destination";
 import { workerRepositoryHead } from "../src/worker/worker-repository";
 
 const cli = resolve(import.meta.dir, "../src/cli.ts");
@@ -31,10 +32,11 @@ function account() {
 }
 
 // No SSH_ORIGINAL_COMMAND: a direct worker is run by the account's ordinary SSH login.
-function worker(home: string, args: string[], stdin = "") {
+function worker(home: string, args: string[], stdin = "", path?: string) {
   const env: Record<string, string> = {
     ...process.env as Record<string, string>, HOME: home,
-    PATH: ["/usr/bin", "/bin", join(process.execPath, "..")].join(delimiter)
+    PATH: [path, "/usr/bin", "/bin", join(process.execPath, "..")].filter(Boolean).join(delimiter),
+    OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH: resolve(import.meta.dir, "fixtures/managed-super"),
   };
   delete env.SSH_ORIGINAL_COMMAND;
   const child = Bun.spawnSync([process.execPath, "--no-env-file", cli, "worker", ...args],
@@ -78,6 +80,27 @@ test("direct init refuses anything but the root of a checkout with a network ori
   expect(lstatSync(join(home, ".omp-sa-worker"), { throwIfNoEntry: false })).toBeUndefined();
 });
 
+test("direct init does not execute an omp found inside its enrolled checkout", () => {
+  const { home, checkout } = account();
+  const marker = join(home, "was-executed");
+  writeFileSync(join(checkout, "omp"), "#!/bin/sh\n: > \"$HOME/was-executed\"\n", { mode: 0o700 });
+  const result = worker(home, ["init", "--direct", "--repo", checkout], "", checkout);
+  expect(result.code).not.toBe(0);
+  expect(result.stderr).toContain("outside enrolled checkouts");
+  expect(lstatSync(marker, { throwIfNoEntry: false })).toBeUndefined();
+});
+
+test("direct destinations keep IPv6 address colons separate from an explicit port", () => {
+  expect(parseDirectWorkerDestination("dev@2001:db8::1")).toMatchObject({ login: "dev@2001:db8::1", port: undefined });
+  expect(parseDirectWorkerDestination("dev@[2001:db8::1]:2222")).toMatchObject({ login: "dev@2001:db8::1", port: "2222" });
+  expect(parseDirectWorkerDestination("dev@[2001:db8::1]:65536")).toBeUndefined();
+  expect(parseDirectWorkerDestination("tailscale://dev@[2001:db8::1]")).toBeUndefined();
+  expect(parseWorkerDestination("tailscale://dev@[2001:db8::1]:2222")).toEqual({
+    login: "dev@2001:db8::1", port: "2222", tailnet: true,
+  });
+  expect(parseWorkerDestination("dev@2001:db8::1")).toBeUndefined();
+});
+
 test("an ordinary SSH login serves the direct policy without a forced command, with the enrolled-checkout rules", async () => {
   const { home, checkout } = account();
   const policy = await initDirectWorker(home, { executable: process.execPath, repositories: [checkout] });
@@ -94,6 +117,12 @@ test("an ordinary SSH login serves the direct policy without a forced command, w
   // The transport changes; the clean enrolled-revision rule does not.
   writeFileSync(join(checkout, "README.md"), "edited\n");
   expect(serve(home, { op: "describe", workspace })).toMatchObject({ ok: false, error: expect.stringContaining("clean") });
+  writeFileSync(join(policy.stateDir, "policy.json"), JSON.stringify({
+    ...policy, repos: policy.repos.map(repo => ({ ...repo, currentWorkspace: true })),
+  }));
+  const overbroad = worker(home, ["serve", "--direct"], `${JSON.stringify({ version: 1, op: "describe" })}\n`);
+  expect(overbroad.code).not.toBe(0);
+  expect(overbroad.stdout).toBe("");
 });
 
 test("serve --direct refuses without a direct policy or with an unsafe state directory", async () => {
