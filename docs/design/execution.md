@@ -123,9 +123,10 @@ background jobs do not. A root, built-in `eval` cell can also call them through
 the stock tool bridge, which emits the extension `tool_call` and `tool_result`
 events with the cell's `parentToolCallId`. Such a nested write counts only when
 both events name a cell this root execution started, carry the same input and a
-successful native result, and that cell then ends successfully. Writes from a
-failed or child-agent cell, writes that finish after their cell has ended, and
-Bash commands run through the bridge do not.
+successful native result, and the root tool returns a completed foreground cell.
+Background admission is not completion; this witness does not follow background
+jobs. Writes from a failed or child-agent cell, writes that finish after their
+cell has ended, and Bash commands run through the bridge do not count.
 Only matching project text is sealed in the form of a digest, never a second
 copy of the text. Other indirect calls, partial successes, oversized
 batches, skill writes, replaced text and facts predating enrollment remain local.

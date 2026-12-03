@@ -47,6 +47,14 @@ export function nativeFactSuccess(tool: WorkerFactTool, details: unknown, length
     && (tool === "retain" ? details.count === length : details.skill === null);
 }
 
+/** A background handoff is not the root Eval cell's terminal success. */
+export function completedForegroundWorkerEval(result: unknown): boolean {
+  if (!record(result) || !record(result.details)) return false;
+  const { async, cells, isError } = result.details;
+  return async === undefined && isError !== true && Array.isArray(cells) && cells.length > 0
+    && cells.every(cell => record(cell) && cell.status === "complete");
+}
+
 export function isWorkerFactRoot(
   context: { readonly agent: { readonly kind: string; readonly id: string }; readonly sessionManager: object },
   rootAgent: string, rootSession: object,

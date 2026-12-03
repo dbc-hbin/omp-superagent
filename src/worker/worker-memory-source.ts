@@ -8,8 +8,8 @@ import { isWorkerMemoryCursor, isWorkerMemoryStamp, parseWorkerMemoryPage, safeW
   WORKER_MEMORY_PAGE_BYTES, WORKER_MEMORY_ROWS, WORKER_MEMORY_TEXT_BYTES, type WorkerMemoryRecord } from "./worker-memory-page";
 import { checkWorkerMemoryFiles, readWorkerMemoryIdentity, workerMemoryPaths } from "./worker-memory-storage";
 import { ownsCheckout } from "./worker-checkout";
-import { bridgedWorkerFactEntry, sameWorkerFactEntry, sameWorkerFactResult, workerFactDigest, workerFactEntry, workerFactProofs, workerFactResult,
-  type WorkerFactCarrier, type WorkerFactEntry, type WorkerFactTool } from "./worker-memory-proofs";
+import { bridgedWorkerFactEntry, completedForegroundWorkerEval, sameWorkerFactEntry, sameWorkerFactResult, workerFactDigest,
+  workerFactEntry, workerFactProofs, workerFactResult, type WorkerFactCarrier, type WorkerFactEntry, type WorkerFactTool } from "./worker-memory-proofs";
 import { workerMemoryCheckoutStamp, workerMemoryRepositoryMatches } from "./worker-repository";
 import { WorkerRefusal } from "./worker-request";
 
@@ -312,14 +312,14 @@ export function bindWorkerMemorySource(session: AgentSession, binding: { readonl
     },
     finishFact(carrier: WorkerFactCarrier, id: string, success: boolean, result: unknown) {
       if (carrier === "eval") {
-        // Like a mounted Bash command, the carrying root cell itself must succeed.
         const nested = bridges.get(id) ?? [];
         bridges.delete(id);
+        const completed = success && completedForegroundWorkerEval(result);
         for (const child of nested) {
           const observation = facts.get(child);
           facts.delete(child);
           const { started, returned, checkout } = observation ?? {};
-          if (!success || observation?.parent !== id || !started || !returned || !sameWorkerFactEntry(started, returned.entry)
+          if (!completed || observation?.parent !== id || !started || !returned || !sameWorkerFactEntry(started, returned.entry)
             || !nativeTool(started.tool) || !checkout) continue;
           sealWitnessed(returned.batch, checkout);
         }
