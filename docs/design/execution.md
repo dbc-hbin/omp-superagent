@@ -145,12 +145,14 @@ flag is recorded in the private policy, requires `--allow-paths` and a fresh
 enrollment, and never widens or narrows an existing policy. It applies only to a
 lane opened with an explicit worker path, even when that path is inside an enrolled
 checkout; exact-checkout lanes and restricted workers keep the isolated startup
-profile. In such a lane the stock child OMP runs as the same OS user with the
-account's existing config and credentials and the project's stock OMP extensions
-and `.env` as ordinary code. Only the stock child starts with that profile: SDK
-preparation and the Rust relay keep the private worker environment. Checkout
-verification, ledger admission, lane lifecycle and the operator's responsibility
-for this policy are unchanged. This adds no daemon and forwards no raw environment.
+profile. The stock child runs as the same OS user with the account's existing
+settings and locally stored auth and loads the project's stock OMP extensions
+and `.env`. Treat those extensions as ordinary code running on the worker account.
+The project dotenv cannot redirect the managed bootstrap, profile, or auth;
+provider keys from the SSH login are not inherited. Only stock OMP starts in
+the physically pinned working directory; SDK and Rust lifecycle helpers start
+privately. The stock session must confirm its effective memory backend before
+admission. Checkout verification, ledger admission and lifecycle rules still apply.
 
 ### Idle remote memory pull
 

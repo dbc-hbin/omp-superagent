@@ -87,6 +87,19 @@ test("checkout trust does not extend to its surrounding directories or private w
   expect(() => workerLaunchProfile(policy, cwd, { HOME: home })).toThrow(/project configuration \(\.omp\)/);
 });
 
+test("native direct path profiles keep exported provider keys out and reject redirected authentication", () => {
+  const { cwd, home, legacy } = fixture();
+  const policy = { ...legacy, direct: true, pathPlacement: true, nativeProfile: true } as const;
+  const env = { HOME: home, OPENAI_API_KEY: "login-only", SSH_AUTH_SOCK: "/fixture" };
+  file(cwd, ".env", "APP_MODE=project-only\n");
+  const launch = workerLaunchProfile(policy, cwd, env, cwd);
+  expect(launch.env).not.toHaveProperty("OPENAI_API_KEY");
+  expect(launch.env).not.toHaveProperty("SSH_AUTH_SOCK");
+  expect(launch.env).not.toHaveProperty("APP_MODE");
+  file(home, ".omp/agent/config.yml", "auth:\n  broker:\n    url: https://example.invalid/broker\n");
+  expect(() => workerLaunchProfile(policy, cwd, env, cwd)).toThrow("does not allow auth brokers");
+});
+
 test("trusted Git inventory accepts initialized local submodules and filters without running them", async () => {
   const { root, cwd, exact, trusted, policy } = fixture();
   const child = join(root, "child-repo");

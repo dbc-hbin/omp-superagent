@@ -1,5 +1,6 @@
 import { lstatSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { parseEnv } from "node:util";
 import { checkWorkerFile, readWorkerFile } from "./worker-registration";
 import { WorkerRefusal } from "./worker-request";
 import { workerPathContains } from "./worker-trust";
@@ -9,6 +10,7 @@ export const workerDotenvFiles = [".env", ".env.local", ".env.development", ".en
 const projectInputs = [...workerDotenvFiles, ".bunfig.toml", "bunfig.toml", ".omp", ".pi", ".claude", ".codex", ".cursor", ".gemini",
   ".opencode", ".agent", ".agents", ".cline", ".windsurf", ".codeium", ".omp-plugin", ".claude-plugin",
   "mcp.json", ".mcp.json", ".vscode/mcp.json", "opencode.json", "opencode.jsonc", "WATCHDOG.yml", "WATCHDOG.yaml"];
+const workerBootstrapVariable = /^(?:HOME$|PWD$|PATH$|NODE_ENV$|BUN_|XDG_|(?:OMP|PI)_(?:SUPERAGENT_|AUTH_BROKER_|PROFILE$|APP_NAME$|CONFIG_|CODING_AGENT_DIR$|NATIVES_DIR$))/u;
 const thinkingLevels = new Set(["auto", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const rolePattern = /^[a-zA-Z][a-zA-Z0-9_-]{0,127}(?![\s\S])/u;
 const modelPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[^\s\u0000-\u001f\u007f]+(?![\s\S])/u;
@@ -17,6 +19,27 @@ type ProjectSettings<Role extends string | null = string> = { defaultThinkingLev
 
 function inputRefusal(name: string) {
   return new WorkerRefusal(`Worker startup refuses project configuration (${name}); only supported data in an operator-trusted checkout is allowed`);
+}
+
+/** Native project dotenv supplies application values, not alternate managed bootstrap inputs. */
+export function assertNativeWorkerProjectEnvironment(cwd: string): void {
+  for (const name of [".bunfig.toml", "bunfig.toml"]) {
+    if (lstatSync(join(cwd, name), { throwIfNoEntry: false }))
+      throw new WorkerRefusal("Native worker project cannot provide Bun startup configuration");
+  }
+  for (const name of workerDotenvFiles) {
+    const path = join(cwd, name);
+    try {
+      const bytes = readWorkerFile(path, 0o644);
+      if (!bytes) continue;
+      const keys = Object.keys(parseEnv(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+      if (keys.some(key => workerBootstrapVariable.test(key)))
+        throw new WorkerRefusal("Native worker project dotenv cannot change managed bootstrap inputs");
+    } catch (cause) {
+      if (cause instanceof WorkerRefusal) throw cause;
+      throw new WorkerRefusal("Native worker project dotenv is not a verified regular file", { cause });
+    }
+  }
 }
 
 function plainObject(value: unknown): value is Record<string, unknown> {

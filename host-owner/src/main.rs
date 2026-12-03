@@ -26,6 +26,9 @@ async fn main() -> ExitCode {
         eprintln!("Usage: omp-host-owner <absolute owner.json>");
         return ExitCode::FAILURE;
     };
+    if path.as_os_str() == owner::native_exec::MODE {
+        return finish_owner(owner::native_exec::run(args), true).await;
+    }
     if path.as_os_str() == "--worker-serve" {
         return match worker_serve::run(args).await {
             Ok(()) => ExitCode::SUCCESS,

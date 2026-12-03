@@ -2464,12 +2464,13 @@ profile, init a **new** direct worker with
 immutable policy: it requires `--allow-paths`, and re-running init cannot add it to or
 remove it from an existing enrollment. It affects only lanes opened with
 `/head worker-path:` (even inside an enrolled checkout), not exact-checkout lanes or
-restricted workers. There the stock OMP child runs as the same OS user with the
-account's existing config and credentials and the project's stock OMP extensions and
-`.env` as ordinary code. Only that stock child uses the profile; SDK preparation and
-the Rust relay still run privately. Checkout rules, lane lifecycle and your
-responsibility for the policy are unchanged. It starts no daemon and forwards no raw
-environment.
+restricted workers. Stock OMP loads the account's existing settings and locally
+stored auth, as well as the project's OMP extensions and `.env`. Trust this code
+as you would running OMP yourself on the worker. Project dotenv may supply
+application variables but cannot change the managed bootstrap, profile, or auth
+source. Bun startup config in the project is refused. The SSH login's exported
+provider keys are not passed to the lane. Only stock OMP starts in the pinned
+directory; SDK preparation and the Rust relay continue to start privately.
 
 **Optional project memory pull.** Before starting a **new** remote lane, set
 `"remoteMemorySync": true` in HEAD's private config if explicit facts retained

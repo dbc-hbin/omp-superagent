@@ -1116,6 +1116,13 @@ sshTest("explicit direct path SSH loads stock project dotenv and extensions on t
       await expect(workerOpen(reg, {
         laneId: "lane-native-profile-exact", generation: 1, repoId: enrolled.id, revision, subdir: "",
       }, launch)).rejects.toThrow("project configuration (.env)");
+      const dotenv = join(cwd, ".env");
+      await writeFile(dotenv, "PI_CONFIG_FILES=alternate.yml\n");
+      await writeFile(join(cwd, "alternate.yml"), "memory:\n  backend: off\n");
+      await expect(workerOpen(reg, {
+        laneId: "lane-native-profile-redirect", generation: 1, directory: remote.directory,
+      }, launch)).rejects.toThrow("dotenv cannot change managed bootstrap inputs");
+      await writeFile(dotenv, "OMP_SA_NATIVE_PROJECT_FIXTURE=first\n");
       const first = { laneId: "lane-native-profile-notes", generation: 1, directory: remote.directory };
       await workerOpen(reg, first, launch);
       const host = await workerConnect(reg, first);
@@ -1134,7 +1141,7 @@ sshTest("explicit direct path SSH loads stock project dotenv and extensions on t
         await within(completed.promise, "native profile first prompt");
       } finally { await shutdownFixture(host); }
       expect(await workerProbe(reg, first)).toMatchObject({ exitGeneration: 1, sessionId: initial.sessionId });
-      await writeFile(join(cwd, ".env"), "OMP_SA_NATIVE_PROJECT_FIXTURE=second\n");
+      await writeFile(dotenv, "OMP_SA_NATIVE_PROJECT_FIXTURE=second\n");
       const next = { ...first, generation: 2 };
       await workerOpen(reg, next, launch);
       const reopened = await workerConnect(reg, next);
@@ -1145,6 +1152,13 @@ sshTest("explicit direct path SSH loads stock project dotenv and extensions on t
           .toEqual([{ pid: initial.hostPid, id: initial.sessionId, dotenv: "first" },
             { pid: state.hostPid, id: initial.sessionId, dotenv: "second" }]);
       } finally { await shutdownFixture(reopened); }
+      const projectConfig = join(cwd, ".omp", "config.yml");
+      const projectSettings = JSON.parse(await readFile(projectConfig, "utf8"));
+      await writeFile(projectConfig, JSON.stringify({ ...projectSettings, memory: { backend: "off" } }));
+      const disabled = { ...first, laneId: "lane-native-profile-memory-off" };
+      await expect(workerOpen(reg, disabled, launch)).rejects.toThrow();
+      await expect(workerProbe(reg, disabled)).rejects.toThrow("the original journal remains unverified and cannot reopen");
+      await expect(workerConnect(reg, disabled)).rejects.toThrow();
     },
   });
 }, 120_000);

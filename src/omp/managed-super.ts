@@ -628,6 +628,7 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
       composition = { extensionPaths: explicit, noExtensions: true };
     }
   } finally { restore(); }
+  if (input.worker?.nativeProfile) return { ...composition, memoryWriteDir: null, ...roots };
   // Discovery can refuse an incompatible launch. Do not persist memory for it.
   const { readNativeSettings } = await import("./native-settings");
   const current = await readNativeSettings(settings).catch(() => { throw new Error(memoryBlockReason({ status: "unknown" })); });

@@ -1,11 +1,12 @@
 use std::{
+    fs::{File, Metadata},
     io::ErrorKind,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use rustix::fs::OFlags;
+use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{fs, io::AsyncReadExt};
@@ -147,11 +148,35 @@ impl GitCheckoutProof {
 }
 
 impl DirectoryPin {
-    async fn verify(&self, launch_cwd: Option<&Path>, attempt: Option<&str>) -> Result<()> {
+    fn verify_layout(&self, launch_cwd: Option<&Path>) -> Result<()> {
         ensure!(
             self.cwd.is_absolute() && launch_cwd.is_none_or(|cwd| self.cwd.as_os_str() == cwd.as_os_str()),
             "Invalid worker directory layout"
         );
+        Ok(())
+    }
+
+    pub(crate) fn open_for_exec(&self, launch_cwd: &Path) -> Result<File> {
+        self.verify_layout(Some(launch_cwd))?;
+        let directory = File::from(
+            open(
+                &self.cwd,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .context("Could not open the admitted worker directory")?,
+        );
+        let stat = directory
+            .metadata()
+            .context("Could not identify the opened worker directory")?;
+        let observed =
+            directory_identity(&stat).context("Opened worker directory is not safely owned")?;
+        ensure!(observed == self.identity, "Worker directory changed");
+        Ok(directory)
+    }
+
+    async fn verify(&self, launch_cwd: Option<&Path>, attempt: Option<&str>) -> Result<()> {
+        self.verify_layout(launch_cwd)?;
         let observed = owned_directory_identity(&self.cwd, "Worker directory is not canonical and owned").await?;
         ensure!(observed == self.identity, "Worker directory changed");
         // Recheck after the admission helper hands over the permit. Check the
@@ -260,11 +285,12 @@ impl GitCheckoutPin {
 }
 
 async fn owned_directory_identity(path: &Path, error: &'static str) -> Result<String> {
-    let stat = fs::symlink_metadata(path).await?;
-    ensure!(
-        stat.is_dir() && stat.uid() == rustix::process::getuid().as_raw() && stat.mode() & 0o022 == 0
-            && fs::canonicalize(path).await? == path,
-        "{error}"
-    );
-    Ok(format!("{}:{}", stat.dev(), stat.ino()))
+    let identity = directory_identity(&fs::symlink_metadata(path).await?).context(error)?;
+    ensure!(fs::canonicalize(path).await? == path, "{error}");
+    Ok(identity)
+}
+
+fn directory_identity(stat: &Metadata) -> Option<String> {
+    (stat.is_dir() && stat.uid() == rustix::process::getuid().as_raw() && stat.mode() & 0o022 == 0)
+        .then(|| format!("{}:{}", stat.dev(), stat.ino()))
 }

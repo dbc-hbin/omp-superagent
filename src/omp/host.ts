@@ -392,7 +392,8 @@ export async function buildHostArgs(options: HostOptions, configPath = `${option
   ];
   return [
     "--mode", "rpc-ui",
-    "--session", options.sessionFile, "--cwd", options.cwd,
+    "--session", options.sessionFile,
+    ...(options.worker?.nativeProfile ? ["--allow-home"] : ["--cwd", options.cwd]),
     ...(options.worker?.flags ?? []),
     ...(composition?.noExtensions && (!options.worker || options.worker.nativeProfile) ? ["--no-extensions"] : []),
     ...extensions.flatMap(extension => ["-e", extension]),
