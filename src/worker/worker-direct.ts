@@ -46,9 +46,8 @@ export async function initDirectWorker(home: string, options: {
   trustedWorkerPath(workerInstallRoot, repos, "directory");
   const executable = trustedWorkerPath(realpathSync(options.executable), repos, "file");
   trustedWorkerPath(stateDir, repos, "profile");
-  if (options.checkExecutable) await probeEnrolledWorkerExecutable(executable, realpathSync(home), repos, options.checkExecutable);
   workerDirectory(root, 0o700, true);
-  return await withWorkerWriteLock(join(root, "direct-init.lock"), () => {
+  return await withWorkerWriteLock(join(root, "direct-init.lock"), async () => {
     workerDirectory(stateDir, 0o700, true);
     const previous = readPolicy(path, stateDir);
     const policy: WorkerPolicy = {
@@ -60,6 +59,8 @@ export async function initDirectWorker(home: string, options: {
         throw new WorkerRegistrationError("Direct enrollment already has a different policy; the existing policy was not overwritten");
       return previous;
     }
+    if (options.checkExecutable)
+      await probeEnrolledWorkerExecutable(executable, realpathSync(home), repos, options.checkExecutable);
     const temporary = stagePrivateFile(path, `${JSON.stringify(parseWorkerPolicy(policy), null, 2)}\n`);
     try { linkSync(temporary, path); }
     finally { unlinkSync(temporary); }

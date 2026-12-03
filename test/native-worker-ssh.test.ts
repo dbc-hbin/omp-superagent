@@ -715,7 +715,7 @@ async function withDirectWorker(options: {
   const port = reservation.port;
   reservation.stop(true);
   const known = join(root, "known_hosts");
-  await writeFile(known, `[127.0.0.1]:${port} ${await readFile(`${hostKey}.pub`, "utf8")}`, { mode: 0o600 });
+  await writeFile(known, `[127.0.0.1]:${port} ${login}`, { mode: 0o600 });
   const serverConfig = join(root, "sshd_config");
   await writeFile(serverConfig, [
     `Port ${port}`, "ListenAddress 127.0.0.1", `HostKey ${hostKey}`, `PidFile ${root}/pid`,
@@ -729,6 +729,7 @@ async function withDirectWorker(options: {
   await writeFile(clientConfig, [
     "Host direct-fixture", "  HostName 127.0.0.1", `  Port ${port}`, `  User ${userInfo().username}`,
     `  IdentityFile ${clientKey}`, "  IdentitiesOnly yes", "  IdentityAgent none",
+    "  NoHostAuthenticationForLocalhost yes",
     `  UserKnownHostsFile ${known}`, "  GlobalKnownHostsFile /dev/null", "  UpdateHostKeys no",
   ].join("\n") + "\n", { mode: 0o600 });
   await writeFile(join(bin, "ssh"), `#!/bin/sh\nexec "${ssh}" -F "${clientConfig}" "$@"\n`, { mode: 0o700 });
@@ -751,12 +752,15 @@ async function withDirectWorker(options: {
         ...repositories.flatMap(repository => ["--repo", repository])], target));
       expect(init).toMatchObject({ status: "initialized", transport: "direct" });
     }
-    const add = JSON.parse(run([process.execPath, "--no-env-file", cli, "worker", "add", "direct-fixture", "--direct",
+    const add = () => JSON.parse(run([process.execPath, "--no-env-file", cli, "worker", "add", "direct-fixture", "--direct",
       "--remote-command", `${process.execPath} --no-env-file ${cli}`, "--config", configPath], head, `${bin}:${path}`));
-    expect(add).toMatchObject({ status: "verified", description: { transport: "direct", stateDir: join(target, ".omp-sa-worker", "direct") } });
+    expect(add).toThrow("Direct worker could not be verified");
+    await writeFile(known, `[127.0.0.1]:${port} ${await readFile(`${hostKey}.pub`, "utf8")}`);
+    const verified = add();
+    expect(verified).toMatchObject({ status: "verified", description: { transport: "direct", stateDir: join(target, ".omp-sa-worker", "direct") } });
     expect(await readFile(join(target, ".ssh", "authorized_keys"), "utf8")).toBe(login);
     process.env.PATH = `${bin}:${path}`;
-    await options.verify({ config: await loadConfig(configPath), workerId: add.description.workerId, path });
+    await options.verify({ config: await loadConfig(configPath), workerId: verified.description.workerId, path });
     success = true;
   } finally {
     if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;

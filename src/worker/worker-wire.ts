@@ -127,7 +127,7 @@ function startDirectSSH(endpoint: Endpoint) {
   const command = endpoint.remoteCommand;
   if (endpoint.transport !== "direct" || !destination || !command || !validRemoteCommand(command))
     throw new Error("Invalid registered SSH endpoint");
-  const child = spawn("ssh", ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+  const child = spawn("ssh", ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "NoHostAuthenticationForLocalhost=no",
     "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
     "-o", "ForwardX11=no", "-o", "ConnectTimeout=8", ...(destination.port ? ["-p", destination.port] : []),
     "--", destination.login, `${command} worker serve --direct`], { stdio: "pipe" });

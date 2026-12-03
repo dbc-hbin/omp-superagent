@@ -64,7 +64,14 @@ test("direct init enrolls checkouts privately, keeps its identity and never touc
   const replacement = join(home, "replacement");
   git(home, "clone", "--quiet", "--local", "--no-hardlinks", checkout, replacement);
   git(replacement, "remote", "set-url", "origin", "https://example.invalid/team/app.git");
-  await expect(initDirectWorker(home, { executable: process.execPath, repositories: [replacement] })).rejects.toThrow("different policy");
+  const untrustedExecutable = join(checkout, "omp");
+  writeFileSync(untrustedExecutable, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  let probed = false;
+  await expect(initDirectWorker(home, {
+    executable: untrustedExecutable, repositories: [replacement],
+    checkExecutable: async () => { probed = true; },
+  })).rejects.toThrow("different policy");
+  expect(probed).toBe(false);
   expect(lstatSync(stateDir).mode & 0o777).toBe(0o700);
   expect(lstatSync(join(stateDir, "policy.json")).mode & 0o777).toBe(0o600);
   expect(JSON.parse(readFileSync(join(stateDir, "policy.json"), "utf8"))).toEqual(policy);
