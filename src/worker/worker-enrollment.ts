@@ -95,7 +95,11 @@ function appendAuthorization(path: string, expected: string, baseline: Buffer | 
 
 type EnrollmentCheckout = { readonly path: string; readonly mode: "exact" | "current" | "trusted" };
 
-async function targetRepositories(checkouts: readonly EnrollmentCheckout[], directory: string): Promise<WorkerRepo[]> {
+export async function targetRepositories(checkouts: readonly EnrollmentCheckout[], directory: string, capacity: number): Promise<WorkerRepo[]> {
+  if (!checkouts.length || checkouts.length > maxRepositories)
+    throw new WorkerRegistrationError(`Target enrollment requires 1–${maxRepositories} Git checkouts`);
+  if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > checkouts.length)
+    throw new WorkerRegistrationError("Worker capacity must be between one and the number of independent enrolled checkouts");
   const repos: WorkerRepo[] = [];
   const inside = (root: string, path: string) => root === path || path.startsWith(root === "/" ? "/" : `${root}/`);
   for (const { path, mode } of checkouts) {
@@ -114,6 +118,10 @@ async function targetRepositories(checkouts: readonly EnrollmentCheckout[], dire
       ...(mode !== "exact" && { currentWorkspace: true as const }),
       ...(mode === "trusted" && { trustedCheckout: true as const }),
     });
+  }
+  if (capacity > 1) {
+    // Independent slots must not authorize two writers in overlapping directory trees.
+    for (const repo of repos) trustedWorkerPath(repo.cwd, repos.filter(other => other !== repo), "directory");
   }
   return repos.sort((left, right) => left.id.localeCompare(right.id));
 }
@@ -141,16 +149,8 @@ export async function enrollWorker(options: {
     ...(options.currentRepositories ?? []).map(path => ({ path, mode: "current" as const })),
     ...(options.trustedRepositories ?? []).map(path => ({ path, mode: "trusted" as const })),
   ];
-  if (!checkouts.length || checkouts.length > maxRepositories)
-    throw new WorkerRegistrationError(`Target enrollment requires 1–${maxRepositories} Git checkouts`);
   const capacity = options.capacity ?? 1;
-  if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > checkouts.length)
-    throw new WorkerRegistrationError("Worker capacity must be between one and the number of independent enrolled checkouts");
-  const repos = await targetRepositories(checkouts, stateDir);
-  if (capacity > 1) {
-    // Independent slots must not authorize two writers in overlapping directory trees.
-    for (const repo of repos) trustedWorkerPath(repo.cwd, repos.filter(other => other !== repo), "directory");
-  }
+  const repos = await targetRepositories(checkouts, stateDir, capacity);
   const executable = trustedWorkerPath(realpathSync(options.executable), repos, "file");
   const command = [executable];
   const line = enrollmentAuthorization(path, key, repos);

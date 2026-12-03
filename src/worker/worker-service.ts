@@ -82,6 +82,7 @@ async function describeWorker(policy: WorkerPolicy, workspace?: DescribeWorkspac
   // The ledger can reserve the workspace before the physical checkout lock is written.
   if (workspace && occupancy.some(ref => ref.repoId === workspace.repoId)) checkoutBusy = true;
   const description = { workerId, platform, stateDir, repos, capacity, active: occupancy.length,
+    ...(policy.direct && { transport: "direct" as const }),
     ...(current && { workspace: current }), ...(checkoutBusy && { checkoutBusy: true as const }) };
   // Publish identities only as a complete snapshot of the same count. If the
   // full inventory would exceed the wire frame, keep count-only semantics.

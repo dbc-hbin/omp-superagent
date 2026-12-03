@@ -9,7 +9,7 @@ import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { privateDirectory } from "../config/config";
 import { stagePrivateFile } from "../config/credentials";
-import { parseWorkerDestination } from "./worker-destination";
+import { parseDirectWorkerDestination, parseWorkerDestination, validRemoteCommand } from "./worker-destination";
 import { workerRepositoryHead, workerRepositoryLocation } from "./worker-repository";
 import { trustedWorkerPath } from "./worker-trust";
 import { WorkerDescriptionSchema, workerDescribeCurrent, type WorkerDefaultRepository, type WorkerDescription,
@@ -22,7 +22,9 @@ export class WorkerRegistrationError extends Error {
 const repoBinding = { root: Type.String(), repoId: Type.String({ pattern: "^[0-9a-f]{64}$" }) };
 const inventory = Type.Array(Type.Object({
   destination: Type.String(),
-  identityFile: Type.String(),
+  identityFile: Type.Optional(Type.String()),
+  transport: Type.Optional(Type.Literal("direct")),
+  remoteCommand: Type.Optional(Type.String()),
   description: WorkerDescriptionSchema,
   default: Type.Optional(Type.Boolean()),
   defaultRepository: Type.Optional(Type.Union([
@@ -60,7 +62,7 @@ export function isMissing(error: unknown): boolean {
 
 export function checkWorkerFile(stat: Stats, allowedMode: number): void {
   if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1 ||
-      (stat.mode & 0o7777 & ~allowedMode) !== 0 || stat.size > fileLimit)
+    (stat.mode & 0o7777 & ~allowedMode) !== 0 || stat.size > fileLimit)
     throw new WorkerRegistrationError("Worker file must be a bounded, owned regular file with safe permissions");
 }
 
@@ -128,16 +130,16 @@ function endpointFor(stateDir: string, destination: string) {
 
 function validateDescription(value: unknown): WorkerDescription {
   if (!Value.Check(WorkerDescriptionSchema, value) || !/^[A-Za-z0-9_-]{1,128}$/.test(value.workerId) ||
-      controls.test(value.workerId) || !canonicalPath(value.stateDir) || value.active > value.capacity ||
-      value.repos.some(repo => !/^[0-9a-f]{64}$/.test(repo.id) || controls.test(repo.id) || !canonicalPath(repo.cwd)) ||
-      new Set(value.repos.map(repo => repo.id)).size !== value.repos.length)
+    controls.test(value.workerId) || !canonicalPath(value.stateDir) || value.active > value.capacity ||
+    value.repos.some(repo => !/^[0-9a-f]{64}$/.test(repo.id) || controls.test(repo.id) || !canonicalPath(repo.cwd)) ||
+    new Set(value.repos.map(repo => repo.id)).size !== value.repos.length)
     throw new WorkerRegistrationError("Invalid worker description");
   return {
     workerId: value.workerId, platform: value.platform, stateDir: value.stateDir,
     repos: value.repos.map(({ id, cwd, currentWorkspace, trustedCheckout }) => ({
       id, cwd, ...(currentWorkspace && { currentWorkspace }), ...(trustedCheckout && { trustedCheckout }),
     })).sort((left, right) => left.id.localeCompare(right.id)),
-    capacity: value.capacity, active: value.active,
+    capacity: value.capacity, active: value.active, ...(value.transport && { transport: value.transport }),
   };
 }
 
@@ -180,10 +182,20 @@ export function listWorkers(stateDir: string): WorkerRegistration[] {
   const ids = new Set<string>();
   const destinations = new Set<string>();
   const defaults: WorkerDefaultRepository[] = [];
-  return parsed.map(({ destination, identityFile, description, default: preferred, defaultRepository }) => {
+  return parsed.map(({ destination, identityFile, transport, remoteCommand, description, default: preferred, defaultRepository }) => {
     const verified = validateDescription(description);
-    if (!parseWorkerDestination(destination) || identityFile !== endpointFor(stateDir, destination).identityFile ||
-        ids.has(verified.workerId) || destinations.has(destination) ||
+    if (ids.has(verified.workerId) || destinations.has(destination))
+      throw new WorkerRegistrationError("Conflicting verified worker inventory");
+    ids.add(verified.workerId);
+    destinations.add(destination);
+    if (transport === "direct") {
+      if (!parseDirectWorkerDestination(destination) || identityFile !== undefined || !remoteCommand || !validRemoteCommand(remoteCommand)
+        || verified.transport !== "direct" || preferred !== undefined || defaultRepository !== undefined)
+        throw new WorkerRegistrationError("Conflicting verified worker inventory");
+      return { destination, transport, remoteCommand, description: verified };
+    }
+    if (!identityFile || verified.transport !== undefined || remoteCommand !== undefined ||
+        !parseWorkerDestination(destination) || identityFile !== endpointFor(stateDir, destination).identityFile ||
         (defaultRepository && (!preferred || !canonicalPath(defaultRepository.root)
           || ("localPath" in defaultRepository && defaultRepository.localPath !== undefined
             && (!isAbsolute(defaultRepository.localPath) || controls.test(defaultRepository.localPath)
@@ -191,8 +203,6 @@ export function listWorkers(stateDir: string): WorkerRegistration[] {
           || defaults.some(other => conflictingDefault(other, defaultRepository))
           || !verified.repos.some(repo => repo.id === defaultRepository.repoId && (!("mode" in defaultRepository) || repo.currentWorkspace)))))
       throw new WorkerRegistrationError("Conflicting verified worker inventory");
-    ids.add(verified.workerId);
-    destinations.add(destination);
     // Legacy boolean-only entries never authorized disclosure from any local checkout.
     if (defaultRepository) defaults.push(defaultRepository);
     return { destination, identityFile, description: verified, ...(defaultRepository && { default: true, defaultRepository }) };
@@ -200,7 +210,7 @@ export function listWorkers(stateDir: string): WorkerRegistration[] {
 }
 
 type VerifyWorker = (
-  endpoint: Pick<WorkerRegistration, "destination" | "identityFile">,
+  endpoint: Pick<WorkerRegistration, "destination" | "identityFile" | "transport" | "remoteCommand">,
   workspace?: Pick<WorkerLaneRef, "repoId" | "revision" | "subdir">,
 ) => Promise<WorkerDescription>;
 type EnrollmentResult =
@@ -256,6 +266,8 @@ export async function addWorker(
   return await withWorkerWriteLock(join(directory, "write.lock"), async () => {
     const registrations = listWorkers(stateDir);
     const previous = registrations.find(worker => worker.destination === destination);
+    if (previous?.transport === "direct")
+      throw new WorkerRegistrationError("This destination is registered as a direct worker; use worker add --direct");
     if (proposed && registrations.some(worker => worker.defaultRepository && worker !== previous
       && conflictingDefault(worker.defaultRepository, proposed)))
       throw new WorkerRegistrationError("A different verified worker is already the default for this checkout or placement mode");
@@ -272,6 +284,7 @@ export async function addWorker(
       return pendingEnrollment(destination, await identityPublicKey(endpoint.identityFile), current !== null, message);
     }
     const description = validateDescription(observed);
+    if (description.transport !== undefined) throw new WorkerRegistrationError("The endpoint did not answer as a restricted worker");
     if (previous) {
       if (!sameEnrollment(previous.description, description))
         throw new WorkerRegistrationError("Worker description no longer matches the verified enrollment");
@@ -303,19 +316,59 @@ export async function addWorker(
     }
     const defaultRepository = proposed ?? previous?.defaultRepository;
     const registration = { ...endpoint, description, ...(defaultRepository && { default: true, defaultRepository }) };
-    if (!Bun.deepEquals(registration, previous)) {
-      const updated = previous ? registrations.map(worker => worker === previous ? registration : worker)
-        : [...registrations, registration];
-      const path = join(directory, "verified.json");
-      const temporary = stagePrivateFile(path, `${JSON.stringify(updated, null, 2)}\n`);
-      try { renameSync(temporary, path); }
-      finally {
-        try { unlinkSync(temporary); }
-        catch (error) { if (!isMissing(error)) throw error; }
-      }
-    }
+    if (!Bun.deepEquals(registration, previous)) writeInventory(directory, registrations, previous, registration);
     return { status: "verified", destination, description, default: defaultRepository !== undefined,
       ...(defaultRepository?.mode === "current" && { defaultCurrent: true }) };
+  });
+}
+
+function writeInventory(directory: string, registrations: readonly WorkerRegistration[],
+  previous: WorkerRegistration | undefined, registration: WorkerRegistration): void {
+  const updated = previous ? registrations.map(worker => worker === previous ? registration : worker)
+    : [...registrations, registration];
+  const path = join(directory, "verified.json");
+  const temporary = stagePrivateFile(path, `${JSON.stringify(updated, null, 2)}\n`);
+  try { renameSync(temporary, path); }
+  finally {
+    try { unlinkSync(temporary); }
+    catch (error) { if (!isMissing(error)) throw error; }
+  }
+}
+
+/** Register a worker reached through the operator's ordinary SSH login (for example a Tailscale SSH alias).
+ * No key is generated and nothing is written to the worker's authorized_keys: one describe call verifies it. */
+export async function addDirectWorker(
+  options: { readonly stateDir: string; readonly destination: string; readonly remoteCommand?: string },
+  describe: VerifyWorker,
+): Promise<Extract<EnrollmentResult, { status: "verified" }>> {
+  const { stateDir, destination } = options;
+  const remoteCommand = options.remoteCommand ?? "omp-sa";
+  if (!parseDirectWorkerDestination(destination))
+    throw new WorkerRegistrationError("Direct worker destination must be an SSH host or config alias, optionally user@host and :port");
+  if (!validRemoteCommand(remoteCommand)) throw new WorkerRegistrationError("Invalid remote omp-sa command");
+  trustedWorkerPath(stateDir, [], "profile");
+  privateDirectory(stateDir);
+  const directory = join(stateDir, "workers");
+  workerDirectory(directory, 0o700, true);
+  return await withWorkerWriteLock(join(directory, "write.lock"), async () => {
+    const registrations = listWorkers(stateDir);
+    const previous = registrations.find(worker => worker.destination === destination);
+    if (previous && previous.transport !== "direct")
+      throw new WorkerRegistrationError("This destination is a restricted enrollment; direct registration would not replace it");
+    let observed: WorkerDescription;
+    try { observed = await describe({ destination, transport: "direct", remoteCommand }); }
+    catch (cause) {
+      throw new WorkerRegistrationError(`Direct worker could not be verified. Check that \`ssh ${destination}\` works without a prompt and that \`${remoteCommand}\` runs omp-sa on the worker (see --remote-command)`, { cause });
+    }
+    const description = validateDescription(observed);
+    if (description.transport !== "direct") throw new WorkerRegistrationError("The worker did not answer as a direct worker");
+    if (previous && !sameEnrollment(previous.description, description))
+      throw new WorkerRegistrationError("Worker description no longer matches the verified enrollment");
+    if (!previous && registrations.some(worker => worker.description.workerId === description.workerId))
+      throw new WorkerRegistrationError("Worker identity is already verified at a different SSH destination");
+    const registration: WorkerRegistration = { destination, transport: "direct", remoteCommand, description };
+    if (!Bun.deepEquals(registration, previous)) writeInventory(directory, registrations, previous, registration);
+    return { status: "verified", destination, description, default: false };
   });
 }
 

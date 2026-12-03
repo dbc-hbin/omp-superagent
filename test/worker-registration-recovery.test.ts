@@ -39,11 +39,13 @@ function placement(description: WorkerDescription) {
   return { workerId: description.workerId, stateDir: description.stateDir, repoId, revision, subdir: "" };
 }
 
-async function pair(stateDir: string, workerId: string): Promise<WorkerRegistration> {
+async function pair(stateDir: string, workerId: string) {
   const { options, description, describe } = enrollment(stateDir, workerId);
   expect((await addWorker(options, describe)).status).toBe("pending");
   expect((await addWorker(options, describe)).status).toBe("verified");
-  return lookupWorker(stateDir, placement(description));
+  const registration = await lookupWorker(stateDir, placement(description));
+  if (!registration.identityFile) throw new Error("The fixture did not enroll a dedicated worker key");
+  return { ...registration, identityFile: registration.identityFile };
 }
 
 const sshProbe = { socket: false, sessionFile: false, pidAlive: false, ownerAlive: false, uncertain: false, pid: null, sessionId: null };

@@ -135,6 +135,7 @@ async function workerAvailability(registration: WorkerRegistration, { repoId, re
     const inventory = live.repos.filter(repo => repo.id === repoId);
     const verified = workerCheckout ? matchWorkerDescription(saved, live)
       : live.workerId === saved.workerId && live.platform === saved.platform && live.stateDir === saved.stateDir
+      && live.transport === saved.transport
       && inventory.length === 1 && inventory[0]?.cwd === approved.cwd
       && inventory[0].trustedCheckout === approved.trustedCheckout && inventory[0].currentWorkspace === approved.currentWorkspace;
     if (!verified) return null;

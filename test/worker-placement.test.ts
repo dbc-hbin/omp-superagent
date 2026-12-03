@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, utimes, writeF
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { addWorker, listWorkers } from "../src/worker/worker-registration";
+import { addDirectWorker, addWorker, listWorkers } from "../src/worker/worker-registration";
 import { workerRepositoryHead, workerRepositoryIdentity } from "../src/worker/worker-repository";
 import { pullWorkerMemory, verifyMemoryCheckout, workerMemoryStatus } from "../src/runtime/worker-memory";
 import { Store } from "../src/storage/store";
@@ -50,7 +50,7 @@ async function setup() {
   await Promise.all([mkdir(bin), mkdir(replies), repo(cwd, origin)]);
   await writeFile(join(bin, "ssh"), `#!/bin/sh
 while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
-[ "$#" -eq 3 ] && [ "$3" = "omp-sa-worker-v1" ] || exit 11
+[ "$#" -eq 3 ] && { [ "$3" = "omp-sa-worker-v1" ] || [ "$3" = "omp-sa worker serve --direct" ]; } || exit 11
 IFS= read -r request || exit 12
 case "$request" in *'"op":"describe"'*'"workspace":'*) ;; *) exit 13 ;; esac
 printf '%s\\n' "$2" >> "$DESCRIBE_CALLS"
@@ -562,6 +562,34 @@ test.each([true, false])("the bound checkout's new revision needs a fresh scoped
   } : null });
   expect(JSON.parse(await readFile(`${f.calls}.requests`, "utf8")).workspace)
     .toEqual({ repoId: f.repoId, revision, subdir: "" });
+});
+
+test("a direct worker reached by an ssh alias is placed like an enrolled one, only on explicit request", async () => {
+  const f = await setup();
+  const description = { workerId: "worker-direct", platform: "linux" as const, stateDir: "/home/dev/.omp-sa-worker/direct",
+    repos: [{ id: f.repoId, cwd: f.workerRepo }], capacity: 2, active: 0, transport: "direct" as const };
+  await addDirectWorker({ stateDir: f.stateDir, destination: "omarchy" }, async endpoint => {
+    expect(endpoint).toEqual({ destination: "omarchy", transport: "direct", remoteCommand: "omp-sa" });
+    return description;
+  });
+  expect(listWorkers(f.stateDir)).toEqual([{ destination: "omarchy", transport: "direct", remoteCommand: "omp-sa", description }]);
+  await writeFile(join(f.replies, "omarchy.json"), `${JSON.stringify({ ok: true, value: description })}\n`);
+
+  expect(await place(f, f.cwd)).toEqual({ value: null });
+  expect(existsSync(f.calls)).toBe(false);
+  const revision = git(f.cwd, "rev-parse", "HEAD");
+  expect(await place(f, join(f.cwd, "docs"), { worker: "worker-direct" })).toEqual({ value: {
+    workerId: "worker-direct", stateDir: description.stateDir, repoId: f.repoId, revision, subdir: "docs" } });
+  expect(await readFile(f.calls, "utf8")).toBe("omarchy\n");
+  const healthy = await pair(f, { id: "worker-z" });
+  const { transport: _transport, ...restrictedReply } = description;
+  await writeFile(join(f.replies, "omarchy.json"), `${JSON.stringify({ ok: true, value: restrictedReply })}\n`);
+  expect(await place(f, f.cwd, { target: "remote" })).toMatchObject({ value: { workerId: healthy.description.workerId } });
+  // A restricted enrollment never silently becomes a direct one at the same destination, or the reverse.
+  await expect(addWorker({ stateDir: f.stateDir, destination: "dev@omarchy" }, async () => description)).resolves.toMatchObject({ status: "pending" });
+  await expect(addDirectWorker({ stateDir: f.stateDir, destination: "-oProxyCommand=x" }, async () => description)).rejects.toThrow("destination");
+  await expect(addDirectWorker({ stateDir: f.stateDir, destination: "omarchy", remoteCommand: "omp-sa\nrm" }, async () => description))
+    .rejects.toThrow("remote omp-sa command");
 });
 
 test("platform selection deterministically skips stale, full, and changed worker inventory", async () => {

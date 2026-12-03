@@ -58,6 +58,7 @@ const policySchema = Type.Object({
   }, strict), { minItems: 1, maxItems: 128 }),
   capacity: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
   command: Type.Array(text, { minItems: 1, maxItems: 64 }),
+  direct: Type.Optional(Type.Literal(true)),
 }, strict);
 
 export function parseWorkerRequest(line: Buffer): Static<typeof request> {
