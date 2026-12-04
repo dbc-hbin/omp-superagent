@@ -56,7 +56,7 @@ impl Pending {
                 if let Some(marker) = &select.selection_marker {
                     for (index, label) in select.options.iter().enumerate() {
                         let symbol = if index < select.markable_count() {
-                            match (marker, select.checked_indices.contains(&index)) {
+                            match (marker, select.checked_indices().contains(&index)) {
                                 (Marker::Checkbox, true) => "[x]",
                                 (Marker::Checkbox, false) => "[ ]",
                                 (Marker::Radio, true) => "(x)",
@@ -80,16 +80,7 @@ impl Pending {
                     .options
                     .iter()
                     .enumerate()
-                    .map(|(index, label)| {
-                        option(
-                            index,
-                            label,
-                            select
-                                .option_details
-                                .get(index)
-                                .and_then(|detail| detail.description.as_deref()),
-                        )
-                    })
+                    .map(|(index, label)| option(index, label, select.detail(index)))
                     .collect::<Vec<_>>();
                 actions(vec![json!({
                     "type": "static_select", "action_id": self.control("select"),

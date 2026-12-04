@@ -1,6 +1,6 @@
 use std::task::{Context, Poll};
 
-use super::{ordering::Wire, *};
+use super::{ordering::Fixture, *};
 use tokio::io::{ReadBuf, sink};
 
 struct Stdout {
@@ -43,38 +43,9 @@ async fn native_stdout_waits_for_frame_and_byte_capacity_without_losing_observat
                     + 2, // JSONL delimiters
             )
         };
-        let (native, pump) = Channel::new(Link::Stdio);
-        let (control, control_pump) = Channel::new(Link::Control);
-        let (observations, queue) = mpsc::channel(capacity);
-        let (progress, observed) = watch::channel(0);
-        let owner = Arc::new(Owner {
-            native,
-            helper: Helper {
-                bun: OsString::new(),
-                script: PathBuf::new(),
-                manifest: PathBuf::new(),
-                cwd: PathBuf::new(),
-                inventory: None,
-            },
-            control: OnceLock::from(control.clone()),
-            identity: OnceLock::new(),
-            native_pid: 1,
-            state: Mutex::default(),
-            observations,
-            observation_bytes: Arc::new(Semaphore::new(bytes)),
-            observed,
-            inventory_slots: Semaphore::new(1),
-        });
-        let (lifecycle, fake_control) = UnixStream::pair().unwrap();
-        let (input, output) = lifecycle.into_split();
-        let _control_reader = control.start(control_pump, input, output, |_, _| ready(()), ready);
-        let mut lifecycle = Wire::new(fake_control);
-        let (host, client) = UnixStream::pair().unwrap();
-        owner.connect(host).unwrap();
-        let mut peer = Wire::new(client);
-        assert_eq!(peer.frame().await["type"], "ready");
-        let worker = Arc::clone(&owner);
-        let _worker = tokio::spawn(async move { worker.observe(queue, progress).await });
+        let (owner, pump, mut lifecycle) =
+            Fixture::start_control(OnceLock::new(), None, capacity, bytes, 1);
+        let mut peer = Fixture::connect(&owner).await;
 
         owner.native_event(first.clone()).await.unwrap();
         let first_observation = lifecycle.frame().await;

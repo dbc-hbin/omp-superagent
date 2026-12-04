@@ -223,9 +223,15 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
 }
 
 export async function workerManagedUlwPath(repos: WorkerTrustRoots): Promise<string> {
-  const { activeManagedUlw } = await import("../omp/managed-super");
-  try { return trustedWorkerPath(activeManagedUlw(), repos, "directory"); }
-  catch (cause) { throw new WorkerRefusal("Worker requires an active operator-installed managed superkit outside enrolled checkouts", { cause }); }
+  const { activeManagedUlw, MANAGED_ULW_FIXTURE_ROOT_ENV } = await import("../omp/managed-super");
+  try {
+    // Only the local process environment can select an isolated installation.
+    // Neither a worker request nor workspace/profile discovery supplies it.
+    const root = process.env[MANAGED_ULW_FIXTURE_ROOT_ENV];
+    return trustedWorkerPath(activeManagedUlw(root === undefined ? {} : {
+      root: trustedWorkerPath(root, repos, "directory"),
+    }), repos, "directory");
+  } catch (cause) { throw new WorkerRefusal("Worker requires an active operator-installed managed superkit outside enrolled checkouts", { cause }); }
 }
 
 /** Required public launch switches must be advertised by the enrolled binary, not the bundled SDK. */

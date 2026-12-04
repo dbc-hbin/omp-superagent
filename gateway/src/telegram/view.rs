@@ -2,13 +2,9 @@ mod wire;
 
 use std::fmt::Write as _;
 
-use crate::native_dialog::Marker;
+use crate::native_dialog::{Dialog, Marker, Question};
 
-use super::{
-    approval::Progress,
-    dialog::{Dialog, Question},
-    effects::TEXT_LIMIT,
-};
+use super::{approval::Progress, effects::TEXT_LIMIT};
 
 pub(super) const UNSUPPORTED: &str = "Request cancelled: this dialog cannot safely be represented in Telegram. Use the local OMP interface.";
 
@@ -81,11 +77,8 @@ impl Renderer<'_> {
                     if selection.initial_index == Some(index) {
                         text.push_str(" (initial focus)");
                     }
-                    if let Some(description) = selection
-                        .option_details
-                        .get(index)
-                        .and_then(|detail| detail.description.as_deref())
-                        .filter(|text| !text.is_empty())
+                    if let Some(description) =
+                        selection.detail(index).filter(|text| !text.is_empty())
                     {
                         write!(text, " — {description}").ok()?;
                     }

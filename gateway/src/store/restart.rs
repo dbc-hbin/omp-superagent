@@ -4,7 +4,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
-use super::{PHYSICAL_ROUTE_FIELDS, Store, get_meta, json_equal, set_meta, string};
+use super::{Store, get_meta, json_equal, purpose_request::related_route, set_meta, string};
 
 #[derive(Debug)]
 pub(crate) struct AuthorityError(pub &'static str);
@@ -55,10 +55,7 @@ impl Store {
         let destination = &request["route"];
         if source["platform"] != "discord"
             || destination["platform"] != "discord"
-            || PHYSICAL_ROUTE_FIELDS
-                .iter()
-                .any(|key| *key != "threadId" && source[*key] != destination[*key])
-            || !(destination["threadId"].is_null() || destination["threadId"] == source["threadId"])
+            || !related_route(source, destination, true)
         {
             return Err(AuthorityError(
                 "Discord purpose destination is unrelated to the original source",

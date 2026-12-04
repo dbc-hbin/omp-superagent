@@ -10,26 +10,12 @@ import { Store } from "../../src/storage/store";
 import { workflowContext } from "../../src/lane/workflow";
 import { nativeDisabledProviders } from "./native-extension";
 import { autonomyModel } from "./autonomy-native-extension";
-import { nativeTestCommand } from "./native-command";
 import { offlineMnemopi } from "./native-memory";
 import { fixtureAttachmentSpool } from "./inbound-attachments";
+import { fixtureManagedUlw, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./native-subprocess";
 
-async function within<T>(promise: Promise<T>, label: string): Promise<T> {
-  const timeout = Promise.withResolvers<never>();
-  const timer = setTimeout(() => timeout.reject(new Error(`Native autonomy deadline: ${label}`)), 40_000);
-  try { return await Promise.race([promise, timeout.promise]); }
-  finally { clearTimeout(timer); }
-}
-
-async function until(predicate: () => boolean | Promise<boolean>, label: string): Promise<void> {
-  await within((async () => {
-    while (!await predicate()) {
-      const drain = Promise.withResolvers<void>();
-      setImmediate(drain.resolve);
-      await drain.promise;
-    }
-  })(), label);
-}
+const until = (predicate: () => boolean | Promise<boolean>, label: string) =>
+  waitForNativeCondition(predicate, 40_000, `Native autonomy deadline: ${label}`);
 
 class RecordingMessenger implements Messenger {
   readonly sent: OutputRecord[] = [];
@@ -61,39 +47,27 @@ class RecordingMessenger implements Messenger {
 
 /** Real managed Host/role/goal lifecycle with a local deterministic provider and recording transport. */
 export async function nativeAutonomyRuntime(): Promise<void> {
-  const command = await nativeTestCommand();
-  const root = await fs.mkdtemp(path.join(await fs.realpath("/tmp"), "osa-"));
-  const home = path.join(root, "home");
-  const agentDir = path.join(root, "agent");
-  for (const dir of [root, home, agentDir, path.join(root, "run"), path.join(root, "logs"), path.join(root, "sessions/main")])
-    privateDirectory(dir);
+  const { command, root, env: baseEnv, agentDir } = await nativeRuntimeFixture("osa-");
+  const { TMP, TEMP, ...nativeEnv } = baseEnv;
+  const env = { ...nativeEnv, OMP_AUTONOMY_PROGRESS_BARRIER_DIR: root };
   const settingsPath = path.join(agentDir, "config.yml");
   const settings = JSON.stringify({
     ...offlineMnemopi,
     disabledProviders: nativeDisabledProviders,
     compaction: { methodOrder: ["soft"], keepRecentTokens: 1, autoContinue: false },
   });
-  await fs.writeFile(settingsPath, settings, { mode: 0o600 });
-  await fs.writeFile(path.join(agentDir, "models.yml"), "providers: {}\n", { mode: 0o600 });
+  await writeNativeSettings(agentDir, settings);
   const disabledAgent = path.join(root, "disabled-agent");
   privateDirectory(disabledAgent);
-  await fs.writeFile(path.join(disabledAgent, "config.yml"), JSON.stringify({
+  await writeNativeSettings(disabledAgent, JSON.stringify({
     ...offlineMnemopi, disabledProviders: nativeDisabledProviders, goal: { enabled: false },
-  }), { mode: 0o600 });
-  await fs.writeFile(path.join(disabledAgent, "models.yml"), "providers: {}\n", { mode: 0o600 });
+  }));
   const disabledCwd = path.join(root, "disabled-work");
   privateDirectory(disabledCwd);
   const excludedCwd = path.join(root, "excluded-work");
   privateDirectory(excludedCwd);
-  const env: Record<string, string> = {
-    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: agentDir,
-    PI_NO_TITLE: "1", CI: "true", NO_COLOR: "1", TMPDIR: root, OMP_AUTONOMY_PROGRESS_BARRIER_DIR: root,
-    XDG_CONFIG_HOME: path.join(root, "config"), XDG_DATA_HOME: path.join(root, "data"),
-    XDG_CACHE_HOME: path.join(root, "cache"), XDG_STATE_HOME: path.join(root, "state"),
-    ...(process.env.OMP_TEST_NATIVES_DIR ? { PI_NATIVES_DIR: process.env.OMP_TEST_NATIVES_DIR } : {}),
-  };
   const provider = path.resolve(import.meta.dir, "autonomy-native-extension.ts");
-  const managedUlwPath = path.resolve(import.meta.dir, "managed-super");
+  const managedUlwPath = fixtureManagedUlw;
   const config: Config = {
     path: path.join(root, "superagent.json"), stateDir: root, headCwd: root,
     command: [...command, "-e", path.resolve(import.meta.dir, "native-extension.ts"), "-e", provider],
@@ -368,7 +342,7 @@ export async function nativeAutonomyRuntime(): Promise<void> {
     let compactSettled = false;
     const compact = queue.request({ type: "compact", customInstructions: "queue-stop-restoration" },
       "queue-held-compact").finally(() => { compactSettled = true; });
-    const barrierId = await within(barrier.promise, "serial native compact barrier");
+    const barrierId = await within(barrier.promise, 40_000, "Native autonomy deadline: serial native compact barrier");
     serialBarrier = { connection: queue, id: barrierId };
     const queuedResume = queue.request({ type: "goal", op: "resume" }, "queue-old-resume");
     // Stock native state reads share the compact command's serial tail. Observe
@@ -377,10 +351,16 @@ export async function nativeAutonomyRuntime(): Promise<void> {
       pendingGoalResumes: [expect.objectContaining({ id: "queue-old-resume", current: true })],
     } });
     const stopped = queue.client.abortAndRestoreQueue();
-    const restored = await within(stopped, "priority stop while native compaction is held");
+    const restored = await within(stopped, 40_000, "Native autonomy deadline: priority stop while native compaction is held");
     // All three user drafts fit. The agent-authored context belongs in the
     // journal, not in this response; its absence here is not truncation.
-    expect(restored).toEqual({
+    // Newer stock peers include optional editor documents alongside legacy draft text.
+    const verifyDraft = (draft: (typeof restored.steering)[number] & { richText?: unknown }) => {
+      const { richText, ...legacy } = draft;
+      if ("richText" in draft) expect(richText).toEqual([draft.text]);
+      return legacy;
+    };
+    expect({ ...restored, steering: restored.steering.map(verifyDraft), followUp: restored.followUp.map(verifyDraft) }).toEqual({
       steering: [
         { text: "Already admitted steering\nKeep the exact first draft." },
         { text: "Already admitted second steering: preserve ordering." },
@@ -399,7 +379,7 @@ export async function nativeAutonomyRuntime(): Promise<void> {
     detachBarrier();
     await queue.client.goal("drop");
     await queue.request({ type: "shutdown_host" });
-    await within(queue.exited, "queue proof native shutdown");
+    await within(queue.exited, 40_000, "Native autonomy deadline: queue proof native shutdown");
     owned.delete(queuePaths.socketPath);
     const queueJournal = parseSessionEntries(await fs.readFile(queuePaths.sessionFile, "utf8"));
     expect(queueJournal.flatMap(entry => entry.type === "message" && entry.message.role === "user"
@@ -510,7 +490,7 @@ export async function nativeAutonomyRuntime(): Promise<void> {
         await connection.client.abortAndRestoreQueue();
         if (state.goal) await connection.client.goal("drop");
         await connection.request({ type: "shutdown_host" });
-        await within(connection.exited, "owned native shutdown");
+        await within(connection.exited, 40_000, "Native autonomy deadline: owned native shutdown");
       } finally { await connection.close(); }
     }
     for (const connection of connections) await connection.close();

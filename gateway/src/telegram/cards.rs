@@ -2,11 +2,12 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::adapter::EffectError;
+use crate::native_dialog::Dialog;
 
 use super::{
     Core,
     approval::{Approval, Pending, Progress, card_key},
-    dialog::Dialog,
+    dialog,
     effects::message_id,
     model::Identity,
     view::{Keyboard, Renderer, UNSUPPORTED, View},
@@ -107,7 +108,7 @@ impl Core {
             stamp: &stamp,
             owner_context: approval.owner_context.as_deref(),
         };
-        let supported = Dialog::parse(&approval.request)
+        let supported = dialog::parse(&approval.request)
             .filter(|dialog| approval.decision.is_none() || matches!(dialog, Dialog::Ask { .. }));
         let rendered = match supported {
             Some(dialog) if !progress.valid_for(&dialog) => {

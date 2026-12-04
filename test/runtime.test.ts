@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import * as fs from "node:fs";
 import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { basename, delimiter, dirname, join } from "node:path";
@@ -25,6 +26,7 @@ import { compareMessageIds } from "../src/routing/message-order";
 import { readOmpUsage } from "../src/omp/omp-usage";
 import { Superagent, type RuntimeAdapters } from "../src/runtime/controller";
 import type { RuntimeHost, RuntimeState } from "../src/runtime/native-frames";
+import { PresetRoleSync } from "../src/runtime/preset-sync";
 import { Store } from "../src/storage/store";
 import type { LaneReport } from "../src/lane/lane-report";
 import type { HeadRecoveryAttempt, HeadRecoveryDecision } from "../src/contracts";
@@ -328,8 +330,9 @@ class HostTransport implements RuntimeHost {
 }
 
 function advertiseHeadSuperstack(host: HostTransport): void {
+  host.state = { ...host.state, managedSuperkitCommands: [...host.workflowCommands.map(command => command.name), "superstack"] };
   host.workflowCommands.push({ name: "superstack", source: "extension",
-    description: "Enable branch-local skill routing for an optional task, or use off to disable it" });
+    description: "Turn on branch-local skill routing, or turn it off" });
 }
 
 function recordHeadSuperstackBranch(host: HostTransport, enabled: boolean): string {
@@ -458,6 +461,14 @@ afterEach(async () => {
 const route = (threadId: string | null = "10", patch: Partial<Route> = {}): Route => ({
   platform: "discord", accountId: "2", authorityId: "1", guildId: "3", channelId: "4", threadId, ...patch,
 });
+function allowSlackChannel(config: Config, threadId: string | null, requireAddressing?: boolean): Route {
+  config.slack = {
+    botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
+    allowedChannelIds: ["CCHANNEL"], ...(requireAddressing === undefined ? {} : { requireAddressing }),
+  };
+  return route(threadId, { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
+    channelId: "CCHANNEL", authorityId: "UOWNER" });
+}
 const message = (id: string, destination = route(), text = `task ${id}`): Inbound & MessageReference => ({
   id, route: destination, messageId: id, text, receivedAt: 100, attachments: [],
   ...(destination.platform === "slack" ? { slackVerifiedRoutingBody: true } : {}),
@@ -512,6 +523,10 @@ function fixture(maxHosts = 3, downloadAttachment?: AttachmentDownload, adapters
   }
   const main = new HostTransport(hostPaths(config, "main").sessionFile, "session-main");
   const hosts = new Map<string, HostTransport>([[hostPaths(config, "main").socketPath, main]]);
+  const residentLane = (id: string, destination: Route) => {
+    const lane = savedLane(store, config, id, destination, process.pid);
+    return { lane, host: installLaneHost(hosts, lane) };
+  };
   const launched: HostOptions[] = [];
   const launchBehavior: { model?: LaneModel | null; pid?: number; goal?: RuntimeState["goal"]; journalLeaf?: boolean; journalEntries?: unknown[] } = {};
   const nativePresets = new Map<string, ResolvedLanePreset>([
@@ -568,7 +583,32 @@ function fixture(maxHosts = 3, downloadAttachment?: AttachmentDownload, adapters
     ...adapters,
   });
   fixtures.push({ runtime, directory });
-  return { runtime, config, directory, store, messenger, main, hosts, launched, errors, launchBehavior, nativePresets, persistedPresets, presetPersistence };
+  return { runtime, config, directory, store, messenger, main, hosts, residentLane, launched, errors, launchBehavior, nativePresets, persistedPresets, presetPersistence };
+}
+
+async function reopenStoppedFixture(runtime: Superagent, options: {
+  readonly resident?: { readonly lane: Lane; readonly host: HostTransport };
+  readonly refuseLaunch?: string;
+}) {
+  const { config } = runtime;
+  const cleanup = fixtures.find(entry => entry.runtime === runtime);
+  if (!cleanup) throw new Error("Missing runtime fixture");
+  const reopened = new Store(join(cleanup.directory, "coordination.sqlite"));
+  const transport = new MessengerTransport();
+  const paths = hostPaths(config, "main");
+  const head = new HostTransport(paths.sessionFile, "session-main");
+  const { resident, refuseLaunch } = options;
+  const restarted = new Superagent(config, reopened, transport, join(cleanup.directory, "extension.ts"), () => {}, {
+    connect: async path => {
+      if (resident && path === resident.lane.socketPath) return resident.host;
+      if (path === paths.socketPath) return head;
+      throw new Error("Unexpected native adoption");
+    },
+    ...(refuseLaunch && { startHost: async () => { throw new Error(refuseLaunch); } }),
+  });
+  cleanup.runtime = restarted;
+  await restarted.start();
+  return { reopened, transport, head, restarted };
 }
 
 async function gatewayHistoryFixture(alreadyReady: boolean) {
@@ -1093,6 +1133,18 @@ describe("remote lane ownership", () => {
     return { ...f, lane, host, attached, handoff: (input: Inbound) => `handoff:${input.id}:${lane.id}` };
   }
 
+  async function startRemoteLane(
+    { runtime, directory }: ReturnType<typeof remoteFixture>,
+    source: Inbound,
+    assignment: Pick<Parameters<Superagent["startLane"]>[0], "title" | "kickoff" | "model">,
+  ) {
+    await admit(runtime, source);
+    const lane = await runtime.startLane({ ...selection, ...assignment, sourceId: source.id,
+      cwd: directory, placement: { target: "remote" } });
+    await runtime.kick();
+    return lane;
+  }
+
   async function whileWorkerUploadHeld<T>(work: Promise<T>): Promise<T> {
     const timeout = AbortSignal.timeout(1_000);
     return Promise.race([work, new Promise<never>((_, reject) =>
@@ -1600,18 +1652,19 @@ describe("remote lane ownership", () => {
     expect(sentData).toEqual([Buffer.from("safe").toString("base64")]);
   });
 
-  async function remoteResultFixture(messageId: string) {
-    const f = remoteFixture({ stream: true });
+  async function openRemoteResult(f: ReturnType<typeof remoteFixture>, open: Inbound) {
     await f.runtime.start();
-    const open = headMessage("5300", route("53"));
-    await admit(f.runtime, open);
-    const lane = await f.runtime.startLane({ ...selection, sourceId: open.id, title: "Worker result",
-      cwd: f.directory, kickoff: "Prepare the remote result.", placement: { target: "remote" } });
-    await f.runtime.kick();
+    const lane = await startRemoteLane(f, open, { title: "Worker result", kickoff: "Prepare the remote result." });
     const host = f.workerHost();
     host.complete("Ready for the result request.");
     f.main.complete("");
     await f.runtime.kick();
+    return { lane, host };
+  }
+
+  async function remoteResultFixture(messageId: string) {
+    const f = remoteFixture({ stream: true });
+    const { lane, host } = await openRemoteResult(f, headMessage("5300", route("53")));
     const filename = "report.bin";
     const original = { ...message(messageId, lane.route, `attach: ${filename}`),
       id: `discord:${lane.route.accountId}:${messageId}:original` };
@@ -1630,16 +1683,7 @@ describe("remote lane ownership", () => {
       const f = remoteFixture({ stream: true });
       f.config.telegram = { tokenEnv: "TEST_TELEGRAM_TOKEN", ownerId: "1", allowedChatIds: ["-100"] };
       const thread = route("30", { platform: "telegram", guildId: "-100", channelId: "-100" });
-      await f.runtime.start();
-      const open = headMessage("5290", thread);
-      await admit(f.runtime, open);
-      const lane = await f.runtime.startLane({ ...selection, sourceId: open.id, title: "Worker result",
-        cwd: f.directory, kickoff: "Prepare the remote result.", placement: { target: "remote" } });
-      await f.runtime.kick();
-      const host = f.workerHost();
-      host.complete("Ready for the result request.");
-      f.main.complete("");
-      await f.runtime.kick();
+      const { lane, host } = await openRemoteResult(f, headMessage("5290", thread));
 
       const path = "report.bin";
       const line = `attach: ${path}\n`;
@@ -2303,10 +2347,7 @@ describe("remote lane ownership", () => {
     await f.runtime.start();
     f.main.catalogSuccess = false;
     const source = headMessage("worker-model-start", route("30"));
-    await admit(f.runtime, source);
-    const lane = await f.runtime.startLane({ ...selection, model: first, sourceId: source.id, title: "Remote work", cwd: f.directory,
-      kickoff: "Check the worker workspace.", placement: { target: "remote" } });
-    await f.runtime.kick();
+    const lane = await startRemoteLane(f, source, { model: first, title: "Remote work", kickoff: "Check the worker workspace." });
     const host = f.workerHost();
     await host.whenPrompts(1);
     expect(host.state.model).toEqual(first);
@@ -2336,10 +2377,7 @@ describe("remote lane ownership", () => {
     const f = remoteFixture();
     await f.runtime.start();
     const source = headMessage("worker-fallback-evidence", route("30"));
-    await admit(f.runtime, source);
-    const lane = await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Remote work", cwd: f.directory,
-      kickoff: "Check the worker workspace.", placement: { target: "remote" } });
-    await f.runtime.kick();
+    const lane = await startRemoteLane(f, source, { title: "Remote work", kickoff: "Check the worker workspace." });
     const host = f.workerHost();
     expect(existsSync(lane.sessionFile)).toBe(false);
     host.state.model = otherModel;
@@ -2420,10 +2458,7 @@ describe("remote lane ownership", () => {
     const f = remoteFixture({ busy: true });
     await f.runtime.start();
     const source = headMessage("worker-preflight-held", route("32"));
-    await admit(f.runtime, source);
-    const lane = await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Remote-only work", cwd: f.directory,
-      kickoff: "I will use the designated worker.", placement: { target: "remote" } });
-    await f.runtime.kick();
+    const lane = await startRemoteLane(f, source, { title: "Remote-only work", kickoff: "I will use the designated worker." });
     const handoff = `handoff:${source.id}:lane`;
     expect(f.store.lane(lane.id)).toMatchObject({ generation: 0, runtimeState: "unloaded", remote: { workerId: "lab" } });
     expect(f.store.input(handoff)?.state).toBe("pending");
@@ -2513,10 +2548,7 @@ describe("remote lane ownership", () => {
     const f = remoteFixture({ loseOpenAcknowledgement: true, verifyExit: true });
     await f.runtime.start();
     const source = headMessage("worker-offline-cancel", route("36"));
-    await admit(f.runtime, source);
-    const lane = await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Cancel remote work", cwd: f.directory,
-      kickoff: "Check the worker checkout.", placement: { target: "remote" } });
-    await f.runtime.kick();
+    const lane = await startRemoteLane(f, source, { title: "Cancel remote work", kickoff: "Check the worker checkout." });
     const handoffId = `handoff:${source.id}:lane`;
     await expect(f.runtime.closeLane(lane.id, "cancelled", "No longer needed.")).rejects.toThrow("Worker is unreachable");
     expect(f.store.lane(lane.id)).toMatchObject({ workState: "paused", generation: 1 });
@@ -2549,10 +2581,7 @@ describe("remote lane ownership", () => {
       const f = remoteFixture({ delayFirstOpen: true });
       await f.runtime.start();
       const source = headMessage(`worker-delayed-open-${outcome}`, route("39"));
-      await admit(f.runtime, source);
-      const lane = await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Delayed remote open", cwd: f.directory,
-        kickoff: "Check the worker checkout.", placement: { target: "remote" } });
-      await f.runtime.kick();
+      const lane = await startRemoteLane(f, source, { title: "Delayed remote open", kickoff: "Check the worker checkout." });
       const handoffId = `handoff:${source.id}:lane`;
       await expect(f.runtime.closeLane(lane.id, "cancelled", "Stop the old launch.")).rejects.toThrow("unresolved");
       expect(f.store.lane(lane.id)).toMatchObject({ workState: "paused", runtimeState: "interrupted", generation: 1 });
@@ -2589,10 +2618,7 @@ describe("remote lane ownership", () => {
       const f = remoteFixture({ loseOpenAcknowledgement: true });
       await f.runtime.start();
       const source = headMessage(`worker-closed-before-attach-${proof}`, route("37"));
-      await admit(f.runtime, source);
-      const lane = await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Unattached remote work", cwd: f.directory,
-        kickoff: "Check the worker checkout.", placement: { target: "remote" } });
-      await f.runtime.kick();
+      const lane = await startRemoteLane(f, source, { title: "Unattached remote work", kickoff: "Check the worker checkout." });
       const handoffId = `handoff:${source.id}:lane`;
       expect(f.store.lane(lane.id)).toMatchObject({ sessionId: null, generation: 1 });
       await f.exitFirstHost(proof);
@@ -2616,10 +2642,7 @@ describe("remote lane ownership", () => {
     const f = remoteFixture({ loseOpenAcknowledgement: true });
     await f.runtime.start();
     const source = headMessage("worker-restore-first-journal", route("38"));
-    await admit(f.runtime, source);
-    const lane = await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Resume remote work", cwd: f.directory,
-      kickoff: "Check the worker checkout.", placement: { target: "remote" } });
-    await f.runtime.kick();
+    const lane = await startRemoteLane(f, source, { title: "Resume remote work", kickoff: "Check the worker checkout." });
     const handoffId = `handoff:${source.id}:lane`;
     const first = f.workerHost();
     await f.exitFirstHost("exact");
@@ -2640,10 +2663,7 @@ describe("remote lane ownership", () => {
     const f = remoteFixture({ verifyExit });
     await f.runtime.start();
     const source = headMessage("worker-release", route("30"));
-    await admit(f.runtime, source);
-    const lane = await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Remote work", cwd: f.directory,
-      kickoff: "I will check this in the remote workspace.", placement: { target: "remote" } });
-    await f.runtime.kick();
+    const lane = await startRemoteLane(f, source, { title: "Remote work", kickoff: "I will check this in the remote workspace." });
     await f.runtime.closeLane(lane.id, "completed", "Native fixture settled the original request.");
     expect(f.store.lane(lane.id)?.pid).toBe(verifyExit ? null : process.pid);
     const next = headMessage("capacity-after-remote", route("31"));
@@ -2661,10 +2681,7 @@ describe("remote lane ownership", () => {
       const f = remoteFixture({ stream: condition === "admitted" });
       await f.runtime.start();
       const source = headMessage(`worker-detach-${condition}`, route("42"));
-      await admit(f.runtime, source);
-      const lane = await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Remote work", cwd: f.directory,
-        kickoff: "Inspect the remote workspace.", placement: { target: "remote" } });
-      await f.runtime.kick();
+      const lane = await startRemoteLane(f, source, { title: "Remote work", kickoff: "Inspect the remote workspace." });
       const first = f.workerHost();
       const original = `handoff:${source.id}:lane`;
       expect(f.store.input(original)?.state).toBe(condition === "admitted" ? "submitted" : "done");
@@ -2730,10 +2747,7 @@ describe("remote lane ownership", () => {
     const f = remoteFixture({ stream: true });
     await f.runtime.start();
     const source = headMessage("worker-disconnect", route("33"));
-    await admit(f.runtime, source);
-    const lane = await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Remote execution", cwd: f.directory,
-      kickoff: "I will inspect the remote workspace.", placement: { target: "remote" } });
-    await f.runtime.kick();
+    const lane = await startRemoteLane(f, source, { title: "Remote execution", kickoff: "I will inspect the remote workspace." });
     const original = f.workerHost();
     const dialog = { type: "extension_ui_request", id: "original-worker-card", method: "confirm", title: "Proceed?" };
     original.state.pendingUiRequests = [dialog];
@@ -2757,10 +2771,7 @@ describe("remote lane ownership", () => {
     const f = remoteFixture();
     await f.runtime.start();
     const source = headMessage("worker-shutdown-ambiguous", route("34"));
-    await admit(f.runtime, source);
-    const lane = await f.runtime.startLane({ ...selection, sourceId: source.id, title: "Remote work", cwd: f.directory,
-      kickoff: "I will inspect this in the remote workspace.", placement: { target: "remote" } });
-    await f.runtime.kick();
+    const lane = await startRemoteLane(f, source, { title: "Remote work", kickoff: "I will inspect this in the remote workspace." });
     const remote = f.workerHost();
     const respond = remote.request.bind(remote);
     remote.request = async (command, id) => {
@@ -2880,13 +2891,9 @@ describe("explicit outbound result attachments", () => {
   test.each(["HEAD", "bound lane", "quote", "legacy"] as const)(
     "bare Slack attach renders only the verified filename with mrkdwn decoded once (%s)", async target => {
       const { runtime, config, store, main, hosts } = fixture();
-      config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
-        allowedChannelIds: ["CCHANNEL"] };
-      const destination = route(target === "bound lane" ? "1750000000.000001" : null,
-        { platform: "slack", accountId: "TTEAM:UBOT", authorityId: "UOWNER", guildId: "TTEAM", channelId: "CCHANNEL" });
+      const destination = allowSlackChannel(config, target === "bound lane" ? "1750000000.000001" : null);
       const lane = target === "bound lane" ? savedLane(store, config, "slack-bound-result", destination, process.pid) : null;
-      const host = lane ? new HostTransport(lane.sessionFile, `session-${lane.id}`) : main;
-      if (lane) hosts.set(lane.socketPath, host);
+      const host = lane ? installLaneHost(hosts, lane) : main;
       const ts = "1750000000.000002";
       const rawPath = "reports &amp;amp; QA/R&amp;D.txt";
       const path = "reports &amp; QA/R&D.txt";
@@ -4379,9 +4386,7 @@ describe("source-bound Discord topic management", () => {
       const { runtime, config, store, main, launched, messenger } = instance;
       const outOfOrder = scenario.startsWith("older-admitted-last");
       const slack = scenario === "older-admitted-last-slack";
-      if (slack) config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
-      const destination = slack ? route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-        channelId: "CCHANNEL", authorityId: "UOWNER" }) : route("123");
+      const destination = slack ? allowSlackChannel(config, "1750000000.000001") : route("123");
       const f = managedThread(instance, scenario === "prior-uncertain" ? "✅ Original"
         : scenario === "recovered" ? "Original" : "⏳ Original", null, destination);
       const earlier = message("1750000000000000410", f.lane.route);
@@ -4453,8 +4458,7 @@ describe("source-bound Discord topic management", () => {
     const instance = fixture();
     const { runtime, store, hosts, messenger } = instance;
     const f = managedThread(instance, "✅ Original", process.pid);
-    const host = new HostTransport(f.lane.sessionFile, `session-${f.lane.id}`);
-    hosts.set(f.lane.socketPath, host);
+    const host = installLaneHost(hosts, f.lane);
     const saved = message("1750000000000000413", f.lane.route);
     store.receive(saved, f.lane.id);
     store.submit(saved.id, "earlier-completed-run", f.lane.generation);
@@ -6908,9 +6912,7 @@ describe("topic-owned lane delivery", () => {
 
   test("Slack bound work rejects a cwd change; only an original split can create a sibling", async () => {
     const { runtime, config, directory, store, hosts, main, messenger } = fixture();
-    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
-    const thread: Route = { platform: "slack", authorityId: "UOWNER", accountId: "TTEAM:UBOT",
-      guildId: "TTEAM", channelId: "CCHANNEL", threadId: "1750000000.000001" };
+    const thread = allowSlackChannel(config, "1750000000.000001");
     const originalLane = savedLane(store, config, "revision-origin", thread);
     const cwd = join(directory, "sibling-workspace");
     mkdirSync(cwd);
@@ -6997,10 +6999,8 @@ describe("topic-owned lane delivery", () => {
   });
 
   test("an explicit natural-language split starts one sibling and leaves the bound Discord thread intact", async () => {
-    const { runtime, config, store, main, messenger, hosts, launched } = fixture();
-    const current = savedLane(store, config, "split-origin", route("44"), process.pid);
-    const worker = new HostTransport(current.sessionFile, "session-split-origin");
-    hosts.set(current.socketPath, worker);
+    const { runtime, store, main, messenger, hosts, residentLane, launched } = fixture();
+    const { lane: current, host: worker } = residentLane("split-origin", route("44"));
     await runtime.start();
     const task = "Check report formatting.";
     const split = message("1745", current.route, `이건 따로 빼줘: ${task}`);
@@ -7365,9 +7365,7 @@ describe("retired scope approval recovery", () => {
 
   test("an explicitly resumed native goal owns a new approval but never regrants an observed retired dialog", async () => {
     const f = fixture();
-    const lane = savedLane(f.store, f.config, "legacy-correction", route("44"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-legacy-correction");
-    f.hosts.set(lane.socketPath, host);
+    const { lane, host } = f.residentLane("legacy-correction", route("44"));
     host.state.goal = { enabled: false, mode: "active", goal: { id: "original-goal", status: "paused" } };
     const stale = { type: "extension_ui_request", method: "confirm", id: "legacy-uncaptured-ui", title: "Old permission" };
     const fresh = { type: "extension_ui_request", method: "confirm", id: "new-goal-ui", title: "New permission" };
@@ -8332,6 +8330,15 @@ function savedLane(store: Store, config: Config, id: string, destination: Route,
   return lane;
 }
 
+function installLaneHost(hosts: Map<string, HostTransport>, lane: Lane, options: {
+  readonly sessionId?: string;
+  readonly model?: LaneModel | null;
+} = {}): HostTransport {
+  const host = new HostTransport(lane.sessionFile, options.sessionId ?? `session-${lane.id}`, options.model);
+  hosts.set(lane.socketPath, host);
+  return host;
+}
+
 function markMockHostEndpoint(host: HostTransport, path: string): void {
   // The fake connect adapter supplies the transport; its endpoint is observable
   // to residency checks only until the mock Host disconnects at shutdown.
@@ -8415,10 +8422,7 @@ describe("controlled Gateway AND HEAD restart", () => {
   ] as const)(
     "Slack restart acknowledges definitive non-delivery only from proof (%s, Retry-After %s)", async (outcome, retryAfterMs) => {
       const { runtime, config, store, messenger, requests, directory, main } = restartFixture();
-      config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
-        allowedChannelIds: ["CCHANNEL"] };
-      const destination = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-        channelId: "CCHANNEL", authorityId: "UOWNER" });
+      const destination = allowSlackChannel(config, "1750000000.000001");
       const original = { ...message("slack:TTEAM:UBOT:CCHANNEL:1750000000.000002:original", destination, "/restart"),
         messageId: "1750000000.000002" };
       const ackId = `${original.id}:restart-ack`;
@@ -8454,10 +8458,7 @@ describe("controlled Gateway AND HEAD restart", () => {
 
   test.each(["confirmed", "durable", "superseded"] as const)("Slack restart waits for the ordered ACK and hands off only if %s", async outcome => {
     const { runtime, config, store, messenger, requests, handoff, directory } = restartFixture();
-    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
-      allowedChannelIds: ["CCHANNEL"] };
-    const destination = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const destination = allowSlackChannel(config, "1750000000.000001");
     const first = { ...message("slack:TTEAM:UBOT:CCHANNEL:1750000000.000002:original", destination), messageId: "1750000000.000002" };
     store.receive(first, "main", { [`user-source:${first.id}`]: "true" });
     store.settle(first.id, "done");
@@ -8604,10 +8605,8 @@ describe("controlled Gateway AND HEAD restart", () => {
       { hasPendingAsyncWork: undefined }, { hostPid: undefined }, { hostPid: 2_000_000_003 }, { sessionId: "wrong-session" },
     ];
     for (const [index, patch] of cases.entries()) {
-      const { runtime, main, store, config, hosts, messenger, requests } = restartFixture();
-      const lane = savedLane(store, config, `restart-guard-${index}`, route(`guard-${index}`), process.pid);
-      const laneHost = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-      hosts.set(lane.socketPath, laneHost);
+      const { runtime, main, store, residentLane, messenger, requests } = restartFixture();
+      const { host: laneHost } = residentLane(`restart-guard-${index}`, route(`guard-${index}`));
       await runtime.start();
       Object.assign(target === "main" ? main.state : laneHost.state, patch);
       await admit(runtime, message(`restart-guard-owner-${index}`, route(), "/restart"));
@@ -8768,10 +8767,8 @@ describe("controlled Gateway AND HEAD restart", () => {
   });
 
   test("active lane work and its exact approval remain owned while Gateway and HEAD restart", async () => {
-    const { runtime, store, config, hosts, main, requests } = restartFixture();
-    const lane = savedLane(store, config, "restart-active-lane", route("restart-active-lane"), process.pid);
-    const laneHost = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-    hosts.set(lane.socketPath, laneHost);
+    const { runtime, store, residentLane, main, requests } = restartFixture();
+    const { lane, host: laneHost } = residentLane("restart-active-lane", route("restart-active-lane"));
     await runtime.start();
     await delegate(runtime, message("active-lane-request", lane.route));
     store.putApproval({ id: "durable-restart-approval", target: lane.id, generation: 0, requestId: "original-ui", route: lane.route,
@@ -8842,10 +8839,8 @@ describe("controlled Gateway AND HEAD restart", () => {
   });
 
   test.each(["resident-state", "resident-cursor", "final-state"] as const)("a newer HEAD stop cannot be resurrected across the %s checkpoint await", async boundary => {
-    const { runtime, main, store, config, hosts, requests } = restartFixture();
-    const lane = savedLane(store, config, `stop-checkpoint-${boundary}`, route(`stop-${boundary}`), process.pid);
-    const resident = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-    hosts.set(lane.socketPath, resident);
+    const { runtime, main, store, residentLane, requests } = restartFixture();
+    const { lane, host: resident } = residentLane(`stop-checkpoint-${boundary}`, route(`stop-${boundary}`));
     await runtime.start();
     await admit(runtime, headMessage("checkpoint-running-head"));
     await delegate(runtime, message(`checkpoint-running-lane-${boundary}`, lane.route));
@@ -8987,10 +8982,8 @@ describe("controlled Gateway AND HEAD restart", () => {
     expect(instance.store.output(`${restart.inputId}:restart-goal-held`)).not.toBeNull();
   });
   test("a delayed ACK holds handoff and fences direct/lane dispatch and every public lane mutation", async () => {
-    const { runtime, store, main, config, hosts, messenger, directory, requests } = restartFixture();
-    const lane = savedLane(store, config, "restart-fenced-lane", route("restart-fenced-lane"), process.pid);
-    const laneHost = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-    hosts.set(lane.socketPath, laneHost);
+    const { runtime, store, main, residentLane, messenger, directory, requests } = restartFixture();
+    const { lane, host: laneHost } = residentLane("restart-fenced-lane", route("restart-fenced-lane"));
     const started = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     messenger.beforeSend = async output => { if (output.id === "restart-delayed:restart-ack") { started.resolve(); await release.promise; } };
@@ -9266,6 +9259,37 @@ describe("controlled Gateway AND HEAD restart", () => {
     expect(instance.main.prompts).toEqual([]);
   });
 
+  function survivingLaneFixture(input: {
+    readonly laneId: string;
+    readonly destination: Route;
+    readonly inputId: string;
+    readonly requestId: string;
+    readonly entryId: string;
+    readonly upstream?: Inbound;
+  }) {
+    const instance = restartFixture();
+    const { store, residentLane, main } = instance;
+    const { lane, host: native } = residentLane(input.laneId, input.destination);
+    main.local = true;
+    const original = message(input.inputId, lane.route);
+    const source = input.upstream ?? original;
+    if (input.upstream) {
+      store.receive(source, "main", { [`user-source:${source.id}`]: "true" });
+      store.settle(source.id, "done");
+    }
+    store.receive(original, lane.id, input.upstream ? { [`handoff-source:${original.id}`]: source.id } : {});
+    store.submit(original.id, input.requestId, lane.generation);
+    const { restart } = savedRestart(instance);
+    const checkpoint = { ...restart, checkpoint: {
+      goalActive: false, model: executionModel, thinkingLevel: "high",
+      residents: [{ id: lane.id, generation: lane.generation, pid: process.pid, sessionId: native.state.sessionId,
+        inputId: original.id, requestIds: [input.requestId], ownedRuns: 1, entryId: input.entryId }],
+    } };
+    store.setMeta(`head:restart:${restart.inputId}`, JSON.stringify(checkpoint));
+    store.setMeta("head:restart-fence", JSON.stringify(checkpoint));
+    return { ...instance, lane, native, original, source, restart };
+  }
+
   test.each([
     ["journal", ["observation-cursor", undefined]],
     ["buffered", ["observation-cursor", "journal-wait", undefined]],
@@ -9273,25 +9297,12 @@ describe("controlled Gateway AND HEAD restart", () => {
     ["eval-journal", ["observation-source-start", undefined]],
     ["empty-origin", [undefined, undefined]],
   ] as const)("restart restores source-bound lane observations in %s order without resetting clocks or replaying work", async (timing, readCursors) => {
-    const instance = restartFixture();
-    const { store, config, hosts, main, runtime } = instance;
-    const lane = savedLane(store, config, "observation-recovery", route("observation-topic"), process.pid);
-    const native = new HostTransport(lane.sessionFile, `session-${lane.id}`);
+    const { store, runtime, lane, native, original } = survivingLaneFixture({
+      laneId: "observation-recovery", destination: route("observation-topic"), inputId: "observation-original",
+      requestId: "observation-request", entryId: "observation-cursor",
+    });
     native.state.isSettled = false;
     native.state.isStreaming = true;
-    hosts.set(lane.socketPath, native);
-    main.local = true;
-    const original = message("observation-original", lane.route);
-    store.receive(original, lane.id);
-    store.submit(original.id, "observation-request", lane.generation);
-    const { restart } = savedRestart(instance);
-    const checkpoint = { ...restart, checkpoint: {
-      goalActive: false, model: executionModel, thinkingLevel: "high",
-      residents: [{ id: lane.id, generation: lane.generation, pid: process.pid, sessionId: native.state.sessionId,
-        inputId: original.id, requestIds: ["observation-request"], ownedRuns: 1, entryId: "observation-cursor" }],
-    } };
-    store.setMeta(`head:restart:${restart.inputId}`, JSON.stringify(checkpoint));
-    store.setMeta("head:restart-fence", JSON.stringify(checkpoint));
     const toolResult = (id: string, target: string, timestamp: number) => ({
       role: "toolResult", toolName: "lane_report", toolCallId: id, timestamp, details: {
         type: "superagent-lane-report", sessionId: native.state.sessionId, reportId: id,
@@ -9346,29 +9357,12 @@ describe("controlled Gateway AND HEAD restart", () => {
 
   for (const outcome of ["completed", "error", "aborted"] as const)
   test.each(["before-attachment", "after-attachment", "between-state-and-entries", "entries-snapshot", "publication"] as const)(`surviving lane ${outcome} %s is recovered from authoritative runs without replay`, async timing => {
-    const instance = restartFixture();
-    const { store, config, hosts, main, runtime, messenger } = instance;
-    const lane = savedLane(store, config, "restart-surviving-lane", route("surviving-topic"), process.pid);
-    const native = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-    hosts.set(lane.socketPath, native);
-    main.local = true;
     const window = timing !== "before-attachment" && timing !== "after-attachment";
-    const original = message("surviving-original-request", lane.route);
-    const source = window ? message("surviving-parent-user", route("original-window-source")) : original;
-    if (window) {
-      store.receive(source, "main", { [`user-source:${source.id}`]: "true" });
-      store.settle(source.id, "done");
-    }
-    store.receive(original, lane.id, window ? { [`handoff-source:${original.id}`]: source.id } : {});
-    store.submit(original.id, "surviving-native-request", lane.generation);
-    const { restart } = savedRestart(instance);
-    const checkpoint = { ...restart, checkpoint: {
-      goalActive: false, model: executionModel, thinkingLevel: "high",
-      residents: [{ id: lane.id, generation: lane.generation, pid: process.pid, sessionId: native.state.sessionId,
-        inputId: original.id, requestIds: ["surviving-native-request"], ownedRuns: 1, entryId: "snapshot-leaf" }],
-    } };
-    store.setMeta(`head:restart:${restart.inputId}`, JSON.stringify(checkpoint));
-    store.setMeta("head:restart-fence", JSON.stringify(checkpoint));
+    const { store, main, runtime, messenger, lane, native, original, source } = survivingLaneFixture({
+      laneId: "restart-surviving-lane", destination: route("surviving-topic"), inputId: "surviving-original-request",
+      requestId: "surviving-native-request", entryId: "snapshot-leaf",
+      ...(window && { upstream: message("surviving-parent-user", route("original-window-source")) }),
+    });
     native.entries = [{ id: "snapshot-leaf", type: "custom", customType: "checkpoint" }];
     const recordYield = () => {
       const message = { role: "assistant", stopReason: "stop",
@@ -9457,23 +9451,10 @@ describe("controlled Gateway AND HEAD restart", () => {
   });
 
   test.each(["retained", "before-checkpoint", "error", "aborted", "retry"] as const)("surviving lane empty-tail recovery respects its checkpoint boundary: %s", async scenario => {
-    const instance = restartFixture();
-    const { store, config, hosts, main, runtime, messenger } = instance;
-    const lane = savedLane(store, config, "retention-recovery", route("retention-recovery"), process.pid);
-    const native = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-    hosts.set(lane.socketPath, native);
-    main.local = true;
-    const original = message("retention-recovery-original", lane.route);
-    store.receive(original, lane.id);
-    store.submit(original.id, "retention-recovery-native", lane.generation);
-    const { restart } = savedRestart(instance);
-    const checkpoint = { ...restart, checkpoint: {
-      goalActive: false, model: executionModel, thinkingLevel: "high",
-      residents: [{ id: lane.id, generation: lane.generation, pid: process.pid, sessionId: native.state.sessionId,
-        inputId: original.id, requestIds: ["retention-recovery-native"], ownedRuns: 1, entryId: "retention-checkpoint" }],
-    } };
-    store.setMeta(`head:restart:${restart.inputId}`, JSON.stringify(checkpoint));
-    store.setMeta("head:restart-fence", JSON.stringify(checkpoint));
+    const { store, main, runtime, messenger, lane, native, original, restart } = survivingLaneFixture({
+      laneId: "retention-recovery", destination: route("retention-recovery"), inputId: "retention-recovery-original",
+      requestId: "retention-recovery-native", entryId: "retention-checkpoint",
+    });
     const assistant = (text: string, stopReason = "stop") => ({ type: "message", message: {
       role: "assistant", stopReason, content: [{ type: "text", text }],
     } });
@@ -9514,23 +9495,10 @@ describe("controlled Gateway AND HEAD restart", () => {
   });
 
   test.each(["error", "aborted"] as const)("a recovered older %s cannot settle a newer run started during final journal read", async olderOutcome => {
-    const instance = restartFixture();
-    const { store, config, hosts, main, runtime } = instance;
-    const lane = savedLane(store, config, "recovery-newer-run", route("newer-run"), process.pid);
-    const native = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-    hosts.set(lane.socketPath, native);
-    main.local = true;
-    const original = message("newer-run-original", lane.route);
-    store.receive(original, lane.id);
-    store.submit(original.id, "newer-run-native", lane.generation);
-    const { restart } = savedRestart(instance);
-    const checkpoint = { ...restart, checkpoint: {
-      goalActive: false, model: executionModel, thinkingLevel: "high",
-      residents: [{ id: lane.id, generation: lane.generation, pid: process.pid, sessionId: native.state.sessionId,
-        inputId: original.id, requestIds: ["newer-run-native"], ownedRuns: 1, entryId: "newer-run-checkpoint" }],
-    } };
-    store.setMeta(`head:restart:${restart.inputId}`, JSON.stringify(checkpoint));
-    store.setMeta("head:restart-fence", JSON.stringify(checkpoint));
+    const { store, main, runtime, lane, native, original } = survivingLaneFixture({
+      laneId: "recovery-newer-run", destination: route("newer-run"), inputId: "newer-run-original",
+      requestId: "newer-run-native", entryId: "newer-run-checkpoint",
+    });
     const start = () => ({ type: "custom", customType: "rpc_agent_start", data: {
       sessionId: native.state.sessionId, sessionFile: lane.sessionFile,
     } });
@@ -9812,10 +9780,8 @@ describe("messenger head session controls", () => {
   });
 
   test("a bound Discord model card requires an explicit destination and applies HEAD without touching the lane", async () => {
-    const { runtime, config, main, store, messenger, hosts, launched } = fixture();
-    const lane = savedLane(store, config, "picker-head-bound", route("picker-head-bound"), process.pid);
-    const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-    hosts.set(lane.socketPath, worker);
+    const { runtime, main, store, messenger, residentLane, launched } = fixture();
+    const { lane, host: worker } = residentLane("picker-head-bound", route("picker-head-bound"));
     await runtime.start();
     const open = applicationCommand("11010", lane.route, "/model");
     await admit(runtime, open);
@@ -9849,13 +9815,9 @@ describe("messenger head session controls", () => {
   });
 
   test("a Slack thread model card changes its bound lane instead of HEAD", async () => {
-    const { runtime, config, main, store, messenger, hosts } = fixture();
-    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
-    const thread = route("1750000000.000001", { platform: "slack", accountId: "TTEAM:UBOT", authorityId: "UOWNER",
-      guildId: "TTEAM", channelId: "CCHANNEL" });
-    const lane = savedLane(store, config, "slack-model-lane", thread, process.pid);
-    const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-    hosts.set(lane.socketPath, worker);
+    const { runtime, config, main, store, messenger, residentLane } = fixture();
+    const thread = allowSlackChannel(config, "1750000000.000001");
+    const { lane, host: worker } = residentLane("slack-model-lane", thread);
     await runtime.start();
     const open = message("1750000000.000002", thread, "/model");
     await admit(runtime, open);
@@ -9874,10 +9836,8 @@ describe("messenger head session controls", () => {
   });
 
   test("a slow bound lane cannot delay its Discord model menu or unrelated HEAD work", async () => {
-    const { runtime, config, main, store, messenger, hosts } = fixture();
-    const lane = savedLane(store, config, "picker-slow", route("picker-slow"), process.pid);
-    const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-    hosts.set(lane.socketPath, worker);
+    const { runtime, main, store, messenger, residentLane } = fixture();
+    const { lane, host: worker } = residentLane("picker-slow", route("picker-slow"));
     await runtime.start();
     const read = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -10850,9 +10810,7 @@ exit ${code}
   for (const platform of ["slack", "discord"] as const) {
     test(`busy ${platform} slash diagnostics and mutation refusals never prompt, react, or advance message cursors`, async () => {
       const { runtime, config, main, store, messenger } = fixture();
-      if (platform === "slack") config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
-      const destination = platform === "slack"
-        ? route(null, { platform, accountId: "TTEAM:UBOT", authorityId: "UOWNER", guildId: "TTEAM", channelId: "CCHANNEL" }) : route();
+      const destination = platform === "slack" ? allowSlackChannel(config, null) : route();
       const current = platform === "slack"
         ? { ...headMessage("slack-active", destination), messageId: "1750000000.000001" }
         : headMessage("1750000000000000000", destination, "Active owner work");
@@ -11618,8 +11576,11 @@ describe("trusted workflow activation", () => {
     expect(main.commands.some(command => command.type === "goal")).toBe(false);
   });
 
-  test("a HEAD Superstack request is held when the Host advertises SUPER but not Superstack", async () => {
+  test("a HEAD Superstack request is held when another extension owns the advertised command", async () => {
     const { runtime, store, main, messenger } = fixture();
+    main.state = { ...main.state, managedSuperkitCommands: main.workflowCommands.map(command => command.name) };
+    main.workflowCommands.push({ name: "superstack", source: "extension",
+      description: "Enable branch-local skill routing for an optional task, or use off to disable it" });
     await runtime.start();
     const original = headMessage("old-head-stack", route(), "/superstack inspect this");
     await admit(runtime, original);
@@ -11995,10 +11956,8 @@ describe("explicit lane-local model changes", () => {
   });
 
   test.each(["pending", "committed"] as const)("lane_set_model keeps its own readback with a %s later Discord choice", async later => {
-    const { runtime, store, config, hosts, main, messenger } = fixture();
-    const lane = savedLane(store, config, "switch-picker-order", route("40"), process.pid);
-    const host = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane, main, messenger } = fixture();
+    const { lane, host } = residentLane("switch-picker-order", route("40"));
     const alternate = { provider: "fixture", id: "alternate" };
     main.models.push(alternate);
     await runtime.start();
@@ -12056,10 +12015,8 @@ describe("explicit lane-local model changes", () => {
   test.each(["goal during HEAD read", "async work during HEAD read", "dialog during HEAD read",
     "goal after lane snapshot", "dialog after lane snapshot", "source revoked after lane snapshot"] as const)(
     "a scoped Discord model click sends no mutation with %s", async race => {
-      const { runtime, store, config, hosts, main, messenger } = fixture();
-      const lane = savedLane(store, config, "switch-picker-idle", route("40"), process.pid);
-      const host = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-      hosts.set(lane.socketPath, host);
+      const { runtime, store, residentLane, main, messenger } = fixture();
+      const { lane, host } = residentLane("switch-picker-idle", route("40"));
       await runtime.start();
       const open = applicationCommand("11026", lane.route, "/model");
       await admit(runtime, open);
@@ -12141,10 +12098,8 @@ describe("explicit lane-local model changes", () => {
     ["throw-before", executionModel, ["efficient", "efficient"]],
     ["throw-after", otherModel, ["efficient"]],
   ] as const)("a new exact owner command reconciles %s by native readback, not by redelivery", async (transport, nativeModel, mutations) => {
-    const { runtime, store, config, hosts, main } = fixture();
-    const lane = savedLane(store, config, "operator-reconcile", route("40"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-operator-reconcile");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane, main } = fixture();
+    const { lane, host } = residentLane("operator-reconcile", route("40"));
     await runtime.start();
     host.modelSetResult = transport;
     const choice = "/model --lane fixture/efficient";
@@ -12182,10 +12137,8 @@ describe("explicit lane-local model changes", () => {
 
   test.each(["fresh card", "typed selector", "cold card"] as const)(
     "an exact %s reconciles a lost lane model result without changing to a colliding pair", async retry => {
-      const { runtime, store, config, main, hosts, launched, launchBehavior } = fixture();
-      const lane = savedLane(store, config, "operator-collision", route("40"), process.pid);
-      const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-      hosts.set(lane.socketPath, worker);
+      const { runtime, store, main, hosts, residentLane, launched, launchBehavior } = fixture();
+      const { lane, host: worker } = residentLane("operator-collision", route("40"));
       const selected = { provider: "fixture/path", id: "target" };
       const collision = { provider: "fixture", id: "path/target" };
       const selector = "fixture/path/target";
@@ -12266,10 +12219,8 @@ describe("explicit lane-local model changes", () => {
     ["success", "done"],
     ["throw-after", "cancelled"],
   ] as const)("controller restart settles a lost lane-model ACK from its own commit receipt (%s) without holding HEAD", async (transport, outcome) => {
-    const { runtime, directory, store, config, hosts } = fixture();
-    const lane = savedLane(store, config, "operator-restart", route("40"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-operator-restart");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane } = fixture();
+    const { lane, host } = residentLane("operator-restart", route("40"));
     const choice = message("operator-ack-lost", lane.route, "/model --lane fixture/efficient");
     const unrelated = headMessage("unrelated-after-operator-ack", route("41"), "Check the independent invoice.");
     await runtime.start();
@@ -12285,22 +12236,10 @@ describe("explicit lane-local model changes", () => {
     expect(host.commands.filter(command => command.type === "set_lane_model")).toHaveLength(1);
     await runtime.stop();
 
-    const reopened = new Store(join(directory, "coordination.sqlite"));
-    const messenger = new MessengerTransport();
-    const headPaths = hostPaths(config, "main");
-    const head = new HostTransport(headPaths.sessionFile, "session-main");
     const retained = new HostTransport(lane.sessionFile, "session-operator-restart", otherModel);
-    const restarted = new Superagent(config, reopened, messenger, join(directory, "extension.ts"), () => {}, {
-      connect: async path => {
-        if (path === lane.socketPath) return retained;
-        if (path === headPaths.socketPath) return head;
-        throw new Error("Unexpected native owner");
-      },
+    const { reopened, transport: messenger, head, restarted } = await reopenStoppedFixture(runtime, {
+      resident: { lane, host: retained },
     });
-    const tracked = fixtures.find(entry => entry.runtime === runtime);
-    if (!tracked) throw new Error("Missing runtime fixture");
-    tracked.runtime = restarted;
-    await restarted.start();
     await waitForOutput(messenger, `${choice.id}:head-control`);
     await admit(restarted, choice);
     expect(reopened.input(choice.id)?.state).toBe(outcome);
@@ -12318,7 +12257,7 @@ describe("explicit lane-local model changes", () => {
 
   test.each(["first launch", "transcript restore"] as const)(
     "restart acknowledges the original cold lane card after deferred native application on %s", async wake => {
-      const { runtime, directory, store, config, hosts, launched, messenger } = fixture();
+      const { runtime, store, config, hosts, launched, messenger } = fixture();
       const lane = savedLane(store, config, "operator-cold-ack", route("40"));
       if (wake === "transcript restore") {
         legacyTranscript(lane, executionModel);
@@ -12351,22 +12290,10 @@ describe("explicit lane-local model changes", () => {
         .toEqual(wake === "transcript restore" ? [otherModel.id] : []);
       await runtime.stop();
 
-      const reopened = new Store(join(directory, "coordination.sqlite"));
-      const recoveredMessenger = new MessengerTransport();
-      const headPaths = hostPaths(config, "main");
-      const head = new HostTransport(headPaths.sessionFile, "session-main");
       const retained = new HostTransport(lane.sessionFile, worker.state.sessionId, otherModel);
-      const restarted = new Superagent(config, reopened, recoveredMessenger, join(directory, "extension.ts"), () => {}, {
-        connect: async path => {
-          if (path === lane.socketPath) return retained;
-          if (path === headPaths.socketPath) return head;
-          throw new Error("Unexpected native owner");
-        },
+      const { reopened, transport: recoveredMessenger, head, restarted } = await reopenStoppedFixture(runtime, {
+        resident: { lane, host: retained },
       });
-      const tracked = fixtures.find(entry => entry.runtime === runtime);
-      if (!tracked) throw new Error("Missing runtime fixture");
-      tracked.runtime = restarted;
-      await restarted.start();
       await waitForOutput(recoveredMessenger, `${click.id}:head-control`);
       await admit(restarted, click);
       expect(reopened.input(click.id)?.state).toBe("done");
@@ -12463,10 +12390,8 @@ describe("explicit lane-local model changes", () => {
   });
 
   test("a loaded idle switch writes its durable intent before native selection and reads back before committing", async () => {
-    const { runtime, store, config, hosts, main } = fixture();
-    const lane = savedLane(store, config, "switch-live", route("41"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-switch-live");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane, main } = fixture();
+    const { lane, host } = residentLane("switch-live", route("41"));
     await runtime.start();
     const sourceId = modelChangeSource(store, "change-live");
     host.beforeSetModel = () => {
@@ -12500,10 +12425,8 @@ describe("explicit lane-local model changes", () => {
       { isSettled: false, isStreaming: true }, { hasPendingAsyncWork: true }, { hasOwnedRunningWork: true },
       { pendingUiRequests: [{ id: "still-owned-dialog", method: "confirm" }] }, { goal: { enabled: true } },
     ]) {
-      const { runtime, store, config, hosts } = fixture();
-      const lane = savedLane(store, config, "switch-busy", route("43"), process.pid);
-      const host = new HostTransport(lane.sessionFile, "session-switch-busy");
-      hosts.set(lane.socketPath, host);
+      const { runtime, store, residentLane } = fixture();
+      const { lane, host } = residentLane("switch-busy", route("43"));
       await runtime.start();
       Object.assign(host.state, patch);
       const before = structuredClone(host.state);
@@ -12518,10 +12441,8 @@ describe("explicit lane-local model changes", () => {
 
   test("submitted and uncertain lane inputs cannot be bypassed by switching models", async () => {
     for (const uncertain of [false, true]) {
-      const { runtime, store, config, hosts } = fixture();
-      const lane = savedLane(store, config, "switch-held", route("44"), process.pid);
-      const host = new HostTransport(lane.sessionFile, "session-switch-held");
-      hosts.set(lane.socketPath, host);
+      const { runtime, store, residentLane } = fixture();
+      const { lane, host } = residentLane("switch-held", route("44"));
       await runtime.start();
       store.receive(message("held-native-input", lane.route), lane.id);
       store.submit("held-native-input", "unresolved-native-prompt", 0);
@@ -12536,8 +12457,7 @@ describe("explicit lane-local model changes", () => {
     const { runtime, store, config, hosts } = fixture();
     const lane = savedLane(store, config, "switch-queued", route("45"), process.pid);
     store.updateLane(lane.id, 0, { workState: "paused" });
-    const host = new HostTransport(lane.sessionFile, "session-switch-queued");
-    hosts.set(lane.socketPath, host);
+    const host = installLaneHost(hosts, lane);
     await runtime.start();
     store.receive(message("queued-after-switch", lane.route), lane.id);
     await runtime.changeModel({ id: lane.id, sourceId: modelChangeSource(store, "change-queued"), model: otherModel, modelReason: "Use the new choice for queued work." });
@@ -12550,10 +12470,8 @@ describe("explicit lane-local model changes", () => {
   });
 
   test("an ambiguous completed native change reconciles by readback without a second mutation", async () => {
-    const { runtime, store, config, hosts } = fixture();
-    const lane = savedLane(store, config, "switch-ambiguous", route("46"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-switch-ambiguous");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane } = fixture();
+    const { lane, host } = residentLane("switch-ambiguous", route("46"));
     await runtime.start();
     const sourceId = modelChangeSource(store, "change-ambiguous");
     host.modelSetResult = "throw-after";
@@ -12567,10 +12485,8 @@ describe("explicit lane-local model changes", () => {
   });
 
   test("an ambiguous unapplied change holds work and only an explicit same-source retry may apply it", async () => {
-    const { runtime, store, config, hosts } = fixture();
-    const lane = savedLane(store, config, "switch-unapplied", route("47"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-switch-unapplied");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane } = fixture();
+    const { lane, host } = residentLane("switch-unapplied", route("47"));
     await runtime.start();
     const sourceId = modelChangeSource(store, "change-unapplied");
     const change = { id: lane.id, sourceId, model: otherModel, modelReason: "Explicit retry requires the same durable intent." };
@@ -12589,10 +12505,8 @@ describe("explicit lane-local model changes", () => {
   });
 
   test("explicit idle authorization may resolve operator drift, preserving the observed native identity on retry", async () => {
-    const { runtime, store, config, hosts } = fixture();
-    const lane = savedLane(store, config, "switch-drift", route("54"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-switch-drift");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane } = fixture();
+    const { lane, host } = residentLane("switch-drift", route("54"));
     await runtime.start();
     host.state.model = otherModel;
     expect(await runtime.inspect(lane.id)).toMatchObject({ modelCheck: { error: expect.stringContaining("model drift") } });
@@ -12606,10 +12520,8 @@ describe("explicit lane-local model changes", () => {
   });
 
   test("native readback mismatch retains its intent and refuses prompt dispatch", async () => {
-    const { runtime, store, config, hosts } = fixture();
-    const lane = savedLane(store, config, "switch-mismatch", route("48"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-switch-mismatch");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane } = fixture();
+    const { lane, host } = residentLane("switch-mismatch", route("48"));
     await runtime.start();
     host.modelSetResult = "mismatch";
     const sourceId = modelChangeSource(store, "change-mismatch");
@@ -12622,10 +12534,8 @@ describe("explicit lane-local model changes", () => {
 
   test("restart reconciles exact native intent, including unloaded transcript restoration without an override", async () => {
     for (const offline of [false, true]) {
-      const { runtime, store, config, hosts, directory } = fixture();
-      const lane = savedLane(store, config, "switch-restart", route("50"), process.pid);
-      const host = new HostTransport(lane.sessionFile, "session-switch-restart");
-      hosts.set(lane.socketPath, host);
+      const { runtime, store, config, residentLane, directory } = fixture();
+      const { lane, host } = residentLane("switch-restart", route("50"));
       await runtime.start();
       const sourceId = modelChangeSource(store, "change-restart");
       host.modelSetResult = "throw-after";
@@ -12659,10 +12569,8 @@ describe("explicit lane-local model changes", () => {
   });
 
   test("a generation race after native selection retains the intent without committing a stale receipt", async () => {
-    const { runtime, store, config, hosts } = fixture();
-    const lane = savedLane(store, config, "switch-generation", route("51"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-switch-generation");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane } = fixture();
+    const { lane, host } = residentLane("switch-generation", route("51"));
     await runtime.start();
     const sourceId = modelChangeSource(store, "change-generation");
     host.beforeSetModel = () => { store.nextGeneration(lane.id); };
@@ -12674,10 +12582,8 @@ describe("explicit lane-local model changes", () => {
   });
 
   test("unknown sources and unavailable selections never create switch intents or native effects", async () => {
-    const { runtime, store, config, hosts } = fixture();
-    const lane = savedLane(store, config, "switch-invalid", route("52"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-switch-invalid");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane } = fixture();
+    const { lane, host } = residentLane("switch-invalid", route("52"));
     await runtime.start();
     await expect(runtime.changeModel({ id: lane.id, sourceId: "not-received", model: otherModel, modelReason: "Cannot invent source authority." })).rejects.toThrow("received authorized request");
     const sourceId = modelChangeSource(store, "change-invalid");
@@ -12690,8 +12596,7 @@ describe("explicit lane-local model changes", () => {
     const { runtime, store, config, hosts } = fixture();
     const lane = savedLane(store, config, "switch-serialized", route("49"), process.pid);
     store.updateLane(lane.id, 0, { workState: "paused" });
-    const host = new HostTransport(lane.sessionFile, "session-switch-serialized");
-    hosts.set(lane.socketPath, host);
+    const host = installLaneHost(hosts, lane);
     await runtime.start();
     const entered = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
@@ -12712,10 +12617,8 @@ describe("explicit lane-local model changes", () => {
   });
 
   test.each(["catalog", "captured lane state"] as const)("an inspection delayed at %s cannot quarantine a newly committed same-generation switch", async where => {
-    const { runtime, store, config, hosts, main } = fixture();
-    const lane = savedLane(store, config, "switch-inspect-race", route("55"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-switch-inspect-race");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane, main } = fixture();
+    const { lane, host } = residentLane("switch-inspect-race", route("55"));
     await runtime.start();
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -12897,14 +12800,12 @@ describe("authoritative per-lane model selection", () => {
   test("model readback after attachment transfer prevents dispatch after an operator change", async () => {
     const transferring = Promise.withResolvers<void>();
     const downloaded = Promise.withResolvers<void>();
-    const { runtime, store, config, hosts } = fixture(3, async () => {
+    const { runtime, store, residentLane } = fixture(3, async () => {
       transferring.resolve();
       await downloaded.promise;
       return new Response("data", { headers: { "content-length": "4" } });
     });
-    const lane = savedLane(store, config, "download-drift", route("36"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-download-drift");
-    hosts.set(lane.socketPath, host);
+    const { lane, host } = residentLane("download-drift", route("36"));
     await runtime.start();
     const input = { ...message("2055", lane.route), attachments: [{ id: "file", name: "notes.txt", url: "https://example.test/notes", size: 4 }] };
     const admission = delegate(runtime, input);
@@ -12931,8 +12832,7 @@ describe("authoritative per-lane model selection", () => {
   test("legacy live ownership adopts native state once, never the global default", async () => {
     const { runtime, store, config, hosts, launched } = fixture();
     const lane = legacyLane(store, config, "legacy-live", route("28"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-legacy-live", otherModel);
-    hosts.set(lane.socketPath, host);
+    const host = installLaneHost(hosts, lane, { model: otherModel });
     config.model = "global/unrelated";
     await runtime.start();
     const adopted = store.lane(lane.id)!;
@@ -13004,8 +12904,7 @@ describe("authoritative per-lane model selection", () => {
   test("an unavailable legacy live model is never adopted or prompted", async () => {
     const { runtime, store, config, hosts } = fixture();
     const lane = legacyLane(store, config, "legacy-unavailable", route("32"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-legacy-unavailable", { provider: "fixture", id: "judge" });
-    hosts.set(lane.socketPath, host);
+    const host = installLaneHost(hosts, lane, { model: { provider: "fixture", id: "judge" } });
     await runtime.start();
     await delegate(runtime, message("2110", lane.route));
     expect(store.lane(lane.id)).toMatchObject({ model: null, modelReason: null, runtimeState: "interrupted" });
@@ -13028,8 +12927,7 @@ describe("authoritative per-lane model selection", () => {
   test("generation races fence live legacy adoption and prevent prompt dispatch", async () => {
     const { runtime, store, config, main, hosts } = fixture();
     const lane = legacyLane(store, config, "legacy-race", route("34"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-legacy-race", otherModel);
-    hosts.set(lane.socketPath, host);
+    const host = installLaneHost(hosts, lane, { model: otherModel });
     main.beforeCatalog = () => { main.beforeCatalog = undefined; store.nextGeneration(lane.id); };
     await runtime.start();
     await delegate(runtime, message("2130", lane.route));
@@ -13230,10 +13128,8 @@ describe("authoritative per-lane model selection", () => {
   });
 
   test("a model change while reading retry evidence cannot authorize the old readback", async () => {
-    const { runtime, store, config, hosts, messenger } = fixture();
-    const lane = savedLane(store, config, "retry-evidence-race", route("27e"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-retry-evidence-race");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane, messenger } = fixture();
+    const { lane, host } = residentLane("retry-evidence-race", route("27e"));
     await runtime.start();
     host.state.model = otherModel;
     recordedModelChanges(host, [
@@ -13303,10 +13199,8 @@ describe("frozen native preset lane choices", () => {
   });
 
   test("preset changes apply all native roles/thinking and direct choices preserve the remaining native settings", async () => {
-    const { runtime, store, config, nativePresets, hosts, main } = fixture();
-    const lane = savedLane(store, config, "preset-switch", route("61"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-preset-switch");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, nativePresets, residentLane, main } = fixture();
+    const { lane, host } = residentLane("preset-switch", route("61"));
     const presetBefore = structuredClone([...nativePresets]);
     const mainBefore = structuredClone(main.state.modelSettings);
     await runtime.start();
@@ -13329,10 +13223,8 @@ describe("frozen native preset lane choices", () => {
   });
 
   test("full preset lost-ack recovery rejects default-identity-only evidence and explicit retry uses its saved snapshot", async () => {
-    const { runtime, store, config, hosts, nativePresets } = fixture();
-    const lane = savedLane(store, config, "preset-ambiguous", route("62"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-preset-ambiguous");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane, nativePresets } = fixture();
+    const { lane, host } = residentLane("preset-ambiguous", route("62"));
     await runtime.start();
     const sourceId = modelChangeSource(store, "preset-ambiguous-change");
     const change = { id: lane.id, sourceId, preset: "low", modelReason: "Require complete native preset readback." };
@@ -13350,10 +13242,8 @@ describe("frozen native preset lane choices", () => {
   });
 
   test("full preset drift holds execution even when the default model identity still matches", async () => {
-    const { runtime, store, config, hosts } = fixture();
-    const lane = savedLane(store, config, "preset-roles-drift", route("63"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-preset-roles-drift");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane } = fixture();
+    const { lane, host } = residentLane("preset-roles-drift", route("63"));
     await runtime.start();
     await runtime.changeModel({ id: lane.id, sourceId: modelChangeSource(store, "preset-roles-change"), preset: "low", modelReason: "Track the complete preset, not only its default." });
     host.state.modelSettings!.modelRoles.smol = "fixture/capable";
@@ -13364,10 +13254,8 @@ describe("frozen native preset lane choices", () => {
   });
 
   test("an explicit same-source unloaded preset retry may launch its saved snapshot without blind automatic replay", async () => {
-    const { runtime, store, config, hosts, nativePresets, launched } = fixture(2);
-    const lane = savedLane(store, config, "preset-offline-retry", route("68"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-preset-offline-retry");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, hosts, residentLane, nativePresets, launched } = fixture(2);
+    const { lane, host } = residentLane("preset-offline-retry", route("68"));
     legacyTranscript(lane, executionModel);
     await runtime.start();
     const sourceId = modelChangeSource(store, "preset-offline-retry-change");
@@ -13468,10 +13356,8 @@ describe("frozen native preset lane choices", () => {
   });
 
   test("missing full native modelSettings cannot be replaced with guessed preset readback", async () => {
-    const { runtime, store, config, hosts } = fixture();
-    const lane = savedLane(store, config, "missing-preset-settings", route("67"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-missing-preset-settings");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane } = fixture();
+    const { lane, host } = residentLane("missing-preset-settings", route("67"));
     await runtime.start();
     delete host.state.modelSettings;
     await expect(runtime.changeModel({ id: lane.id, sourceId: modelChangeSource(store, "missing-preset-settings-change"), preset: "low", modelReason: "Require authoritative full native settings." })).rejects.toThrow("lacks complete effective modelSettings");
@@ -13555,7 +13441,7 @@ describe("real Store runtime coordination", () => {
   });
 
   test("Slack null-anchor commands and new-request work survive reopen without resetting topics or inventing cursors", async () => {
-    const { runtime, config, directory, store, main, messenger } = fixture();
+    const { runtime, config, store, main, messenger } = fixture();
     config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: [] };
     const dm = route(null, { platform: "slack", accountId: "TTEAM:UBOT", authorityId: "UOWNER", guildId: null, channelId: "DPRIVATE" });
     await runtime.start();
@@ -13569,17 +13455,9 @@ describe("real Store runtime coordination", () => {
     expect(store.getMeta(`cursor:${physicalRouteKey(dm)}`)).toBeNull();
     expect(JSON.parse(store.getMeta(`dm:command-boundaries:${physicalRouteKey(dm)}`)!).map((boundary: { anchorMessageId: null }) => boundary.anchorMessageId)).toEqual([null, null, null]);
     await runtime.stop();
-    const reopened = new Store(join(directory, "coordination.sqlite"));
-    const transport = new MessengerTransport();
-    const head = new HostTransport(hostPaths(config, "main").sessionFile, "session-main");
-    const restarted = new Superagent(config, reopened, transport, join(directory, "extension.ts"), () => {}, {
-      connect: async path => {
-        if (path !== hostPaths(config, "main").socketPath) throw new Error("Unexpected lane adoption");
-        return head;
-      }, startHost: async () => { throw new Error("No lane launch is authorized"); },
+    const { reopened, transport, head, restarted } = await reopenStoppedFixture(runtime, {
+      refuseLaunch: "No lane launch is authorized",
     });
-    fixtures.find(entry => entry.runtime === runtime)!.runtime = restarted;
-    await restarted.start();
     await admit(restarted, { ...first, receivedAt: 12345 });
     expect(reopened.input(first.id)).toMatchObject({ messageId: null, invocationId: first.invocationId, receivedAt: first.receivedAt, route: originalRoute });
     expect(reopened.getMeta(`dm:active:${physicalRouteKey(dm)}`)).toBe("");
@@ -13628,7 +13506,7 @@ describe("real Store runtime coordination", () => {
   });
 
   test("slash origin and original DM binding survive controller reopen and conflicting redelivery is rejected", async () => {
-    const { runtime, config, directory, store, main, messenger } = fixture();
+    const { runtime, store, main, messenger } = fixture();
     const dm = route(null, { guildId: null });
     const original = applicationCommand("1750000000000000200", dm, "/new");
     await runtime.start();
@@ -13640,18 +13518,9 @@ describe("real Store runtime coordination", () => {
     expect(messenger.activities).toEqual([]);
     await runtime.stop();
 
-    const reopened = new Store(join(directory, "coordination.sqlite"));
-    const transport = new MessengerTransport();
-    const head = new HostTransport(hostPaths(config, "main").sessionFile, "session-main");
-    const restarted = new Superagent(config, reopened, transport, join(directory, "extension.ts"), () => {}, {
-      connect: async path => {
-        if (path !== hostPaths(config, "main").socketPath) throw new Error("Unexpected native adoption");
-        return head;
-      },
-      startHost: async () => { throw new Error("No lane launch is authorized"); },
+    const { reopened, transport, head, restarted } = await reopenStoppedFixture(runtime, {
+      refuseLaunch: "No lane launch is authorized",
     });
-    fixtures.find(entry => entry.runtime === runtime)!.runtime = restarted;
-    await restarted.start();
     await admit(restarted, original);
     expect(reopened.input(original.id)).toMatchObject({ route: originalRoute, messageId: null, interactionId: original.interactionId, state: "done" });
     expect(reopened.getMeta(`dm:active:${physicalRouteKey(dm)}`)).toBe("");
@@ -14018,8 +13887,7 @@ describe("real Store runtime coordination", () => {
     const { runtime, store, main, launched, config, messenger } = fixture();
     const slack = kind === "Slack question thread";
     const steering = kind === "steering in a Discord thread";
-    if (slack) config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
-    const thread = slack ? route(null, { platform: "slack", accountId: "TTEAM:UBOT", authorityId: "UOWNER", guildId: "TTEAM", channelId: "CCHANNEL" })
+    const thread = slack ? allowSlackChannel(config, null)
       : kind === "DM" ? route(null, { guildId: null, topicId: "old-work" }) : route("50");
     const original = { ...message("158", thread, "Inspect @previous.txt before release."),
       messageId: slack ? "1750000000.000001" : "158" };
@@ -14063,7 +13931,7 @@ describe("real Store runtime coordination", () => {
       },
     } });
     const other = savedLane(store, config, "prior", route("52"), process.pid);
-    hosts.set(other.socketPath, new HostTransport(other.sessionFile, "session-prior"));
+    installLaneHost(hosts, other);
     const thread = route("51"), original = message("150", thread, "Inspect the rotating credential cache.");
     const owner = `lane-${createHash("sha256").update("handoff:150:lane").digest("hex").slice(0, 24)}`;
     store.receive(original, null, { "user-source:150": "true", "topic-owner:150": owner, "topic-creator:150": "here" });
@@ -14132,7 +14000,7 @@ describe("real Store runtime coordination", () => {
 
   test("a slow HEAD routing lookup does not delay an existing thread or reorder HEAD work", async () => {
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-    const { runtime, config, store, main, hosts } = fixture(3, undefined, { topicMemory: {
+    const { runtime, main, residentLane } = fixture(3, undefined, { topicMemory: {
       status: async () => ({ backend: "mnemopi", active: true, searchable: true, writable: false }),
       search: async query => {
         entered.resolve();
@@ -14140,9 +14008,7 @@ describe("real Store runtime coordination", () => {
         return { backend: "mnemopi", query, items: [], count: 0 };
       },
     } });
-    const lane = savedLane(store, config, "busy-thread", route("50"), process.pid);
-    const worker = new HostTransport(lane.sessionFile, "session-busy-thread");
-    hosts.set(lane.socketPath, worker);
+    const { lane, host: worker } = residentLane("busy-thread", route("50"));
     await runtime.start();
     await runtime.receive(message("154", route(null), "Inspect the login parser."));
     try {
@@ -14907,9 +14773,9 @@ describe("real Store runtime coordination", () => {
     const { runtime, config, main, store, messenger } = fixture();
     const slack = origin.startsWith("Slack");
     const rateLimited = origin === "Slack after rate limit", uncertain = origin === "Slack uncertain";
-    if (slack) config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
-    const opening = slack ? { ...headMessage("201", route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-      channelId: "CCHANNEL", authorityId: "UOWNER" })), messageId: "1750000000.000002" } : headMessage("201");
+    const opening = slack
+      ? { ...headMessage("201", allowSlackChannel(config, "1750000000.000001")), messageId: "1750000000.000002" }
+      : headMessage("201");
     const original: Inbound = origin === "interaction"
       ? { ...opening, id: "discord:2:interaction:201", messageId: null, interactionId: "201" } : opening;
     const joined = { ...message("202", original.route, "Include the second original message."),
@@ -14979,10 +14845,7 @@ describe("real Store runtime coordination", () => {
   test.each(["HTTP rejection", "lost IPC response", "lost success after retry"] as const)(
     "a Slack joined notice holds only its own thread after a preflight 429 (%s)", async transport => {
     const { runtime, config, store, messenger, directory } = fixture();
-    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
-      allowedChannelIds: ["CCHANNEL"] };
-    const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const thread = allowSlackChannel(config, "1750000000.000001");
     const queueNotice = (id: string, ts: string, destination: Route) => {
       const source = { ...message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, destination, `Follow-up ${id}`), messageId: ts };
       store.receive(source, "main", { [`user-source:${source.id}`]: "true" });
@@ -15034,10 +14897,7 @@ describe("real Store runtime coordination", () => {
 
   test.each(["sent", "durably sent", "rejected"] as const)("Slack retry-delayed kickoff holds native execution until it is %s", async outcome => {
     const { runtime, config, store, messenger, directory, hosts } = fixture();
-    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
-      allowedChannelIds: ["CCHANNEL"] };
-    const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const thread = allowSlackChannel(config, "1750000000.000001");
     const first = { ...message("slack:TTEAM:UBOT:CCHANNEL:1750000000.000002:original", thread), messageId: "1750000000.000002" };
     store.receive(first, "main", { [`user-source:${first.id}`]: "true" });
     store.settle(first.id, "done");
@@ -15685,15 +15545,24 @@ describe("real Store runtime coordination", () => {
     expect(worker.prompts).toEqual([]);
   });
 
-  test("explicit resume owns a paused native goal's result without replaying the cancelled prompt", async () => {
-    const { runtime, store, config, hosts, main, messenger } = fixture();
-    const lane = savedLane(store, config, "goal-resume", route("11"));
+  async function pausedGoalFixture(
+    laneId: string,
+    originalId: string,
+    instance = fixture(),
+  ) {
+    const { runtime, store, config, hosts } = instance;
+    const lane = savedLane(store, config, laneId, route("11"));
     await runtime.start();
-    await delegate(runtime, message("goal-original", lane.route));
+    await delegate(runtime, message(originalId, lane.route));
     const host = hosts.get(lane.socketPath);
     if (!host) throw new Error("Expected the executing native lane");
     host.state.goal = { enabled: true, mode: "active", goal: { status: "active" } };
     await runtime.pause(lane.id);
+    return { ...instance, lane, host };
+  }
+
+  test("explicit resume owns a paused native goal's result without replaying the cancelled prompt", async () => {
+    const { runtime, store, main, messenger, lane, host } = await pausedGoalFixture("goal-resume", "goal-original");
     const source = message("goal-resume-source", lane.route, "/resume");
     await admit(runtime, source);
     await waitForOutput(messenger, `${source.id}:control`);
@@ -15722,14 +15591,7 @@ describe("real Store runtime coordination", () => {
 
   test("native goal resume cannot bypass an uncertain earlier submission or an unconfirmed kickoff", async () => {
     for (const hold of ["uncertain", "kickoff"] as const) {
-      const { runtime, store, config, hosts } = fixture();
-      const lane = savedLane(store, config, `resume-${hold}`, route("11"));
-      await runtime.start();
-      await delegate(runtime, message(`original-${hold}`, lane.route));
-      const host = hosts.get(lane.socketPath);
-      if (!host) throw new Error("Expected the executing native lane");
-      host.state.goal = { enabled: true, mode: "active", goal: { status: "active" } };
-      await runtime.pause(lane.id);
+      const { runtime, store, lane, host } = await pausedGoalFixture(`resume-${hold}`, `original-${hold}`);
       const held = message(`held-${hold}`, lane.route);
       store.receive(held, lane.id);
       if (hold === "uncertain") store.settle(held.id, "uncertain");
@@ -15772,17 +15634,11 @@ describe("real Store runtime coordination", () => {
 
   test("one source can resume a goal and deliver its full correction and attachment idempotently", async () => {
     const downloads: Route[] = [];
-    const { runtime, store, config, hosts, main } = fixture(3, async route => {
+    const instance = fixture(3, async route => {
       downloads.push(route);
       return new Response("owner correction");
     });
-    const lane = savedLane(store, config, "resume-correction", route("11"));
-    await runtime.start();
-    await delegate(runtime, message("original-correction", lane.route));
-    const host = hosts.get(lane.socketPath);
-    if (!host) throw new Error("Expected the executing native lane");
-    host.state.goal = { enabled: true, mode: "active", goal: { status: "active" } };
-    await runtime.pause(lane.id);
+    const { runtime, store, main, lane, host } = await pausedGoalFixture("resume-correction", "original-correction", instance);
     const source: Inbound = { ...message("resume-correction-source", lane.route, "Resume, but apply this exact correction."),
       discordOriginalText: "<@2> Resume, but apply this exact correction.",
       attachments: [{ id: "correction", name: "correction.txt", url: "adapter-file:correction", size: 16 }] };
@@ -15836,14 +15692,7 @@ describe("real Store runtime coordination", () => {
 
   for (const outcome of ["error", "aborted", "no-run"] as const) {
     test(`native resume ${outcome} is not a completed objective`, async () => {
-      const { runtime, store, config, hosts, main } = fixture();
-      const lane = savedLane(store, config, `goal-${outcome}`, route("11"));
-      await runtime.start();
-      await delegate(runtime, message(`original-${outcome}`, lane.route));
-      const host = hosts.get(lane.socketPath);
-      if (!host) throw new Error("Expected the executing native lane");
-      host.state.goal = { enabled: true, mode: "active", goal: { status: "active" } };
-      await runtime.pause(lane.id);
+      const { runtime, store, main, lane, host } = await pausedGoalFixture(`goal-${outcome}`, `original-${outcome}`);
       const source = message(`resume-${outcome}`, lane.route);
       store.receive(source, "main");
       store.settle(source.id, "done");
@@ -15883,14 +15732,7 @@ describe("real Store runtime coordination", () => {
   });
 
   test("a later pause supersedes a resume waiting for native model readiness", async () => {
-    const { runtime, store, config, hosts, main } = fixture();
-    const lane = savedLane(store, config, "resume-readiness-race", route("11"));
-    await runtime.start();
-    await delegate(runtime, message("original-readiness-race", lane.route));
-    const host = hosts.get(lane.socketPath);
-    if (!host) throw new Error("Expected the executing native lane");
-    host.state.goal = { enabled: true, mode: "active", goal: { status: "active" } };
-    await runtime.pause(lane.id);
+    const { runtime, store, main, lane, host } = await pausedGoalFixture("resume-readiness-race", "original-readiness-race");
     const source = message("resume-readiness-race", lane.route);
     store.receive(source, "main");
     store.settle(source.id, "done");
@@ -15908,14 +15750,7 @@ describe("real Store runtime coordination", () => {
   });
 
   test("a late native resume acknowledgement cannot restore an admission cancelled by a newer pause", async () => {
-    const { runtime, store, config, hosts, main } = fixture();
-    const lane = savedLane(store, config, "resume-ack-race", route("11"));
-    await runtime.start();
-    await delegate(runtime, message("original-ack-race", lane.route));
-    const host = hosts.get(lane.socketPath);
-    if (!host) throw new Error("Expected the executing native lane");
-    host.state.goal = { enabled: true, mode: "active", goal: { status: "active" } };
-    await runtime.pause(lane.id);
+    const { runtime, store, main, lane, host } = await pausedGoalFixture("resume-ack-race", "original-ack-race");
     const source = message("resume-ack-race", lane.route);
     store.receive(source, "main");
     store.settle(source.id, "done");
@@ -16145,17 +15980,29 @@ describe("real Store runtime coordination", () => {
     expect(main.responses).toEqual([]);
   });
 
-  test("reconnect UI replay rehydrates one durable card and accepts only one native answer", async () => {
-    const { runtime, store, config, hosts, messenger } = fixture();
-    const lane = savedLane(store, config, "one", route("11"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-one");
-    const frame = { type: "extension_ui_request", method: "confirm", id: "native-dialog", title: "Allow?" };
+  function pendingLaneConfirmation(options: {
+    readonly laneId: string;
+    readonly destination: Route;
+    readonly requestId: string;
+    readonly remoteId: string;
+    readonly uiAcknowledges?: boolean;
+  }) {
+    const f = fixture();
+    const lane = savedLane(f.store, f.config, options.laneId, options.destination, process.pid);
+    const host = new HostTransport(lane.sessionFile, `session-${lane.id}`);
+    const frame = { type: "extension_ui_request", method: "confirm", id: options.requestId, title: "Allow?" };
     host.state.pendingUiRequests = [frame];
-    hosts.set(lane.socketPath, host);
-    const id = `a-${createHash("sha256").update("one:0:native-dialog").digest("hex").slice(0, 24)}`;
-    store.putApproval({
-      id, target: lane.id, generation: 0, requestId: frame.id, route: lane.route,
-      request: frame, state: "pending", remoteId: "existing-card",
+    if (options.uiAcknowledges !== undefined) host.uiAcknowledges = options.uiAcknowledges;
+    f.hosts.set(lane.socketPath, host);
+    const id = `a-${createHash("sha256").update(`${lane.id}:${lane.generation}:${frame.id}`).digest("hex").slice(0, 24)}`;
+    f.store.putApproval({ id, target: lane.id, generation: lane.generation, requestId: frame.id, route: lane.route,
+      request: frame, state: "pending", remoteId: options.remoteId });
+    return { ...f, lane, host, frame, id };
+  }
+
+  test("reconnect UI replay rehydrates one durable card and accepts only one native answer", async () => {
+    const { runtime, store, messenger, lane, host, frame, id } = pendingLaneConfirmation({
+      laneId: "one", destination: route("11"), requestId: "native-dialog", remoteId: "existing-card",
     });
     await runtime.start();
     host.emit(frame);
@@ -16175,14 +16022,9 @@ describe("real Store runtime coordination", () => {
   });
 
   test("answer replay reconciles the exact pending native dialog before allowing one retry", async () => {
-    const { runtime, store, config, hosts, messenger } = fixture();
-    const lane = savedLane(store, config, "answer-retry", route("answer-retry"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-answer-retry");
-    const frame = { type: "extension_ui_request", method: "confirm", id: "retry-dialog", title: "Allow?" };
-    host.state.pendingUiRequests = [frame];
-    hosts.set(lane.socketPath, host);
-    const id = `a-${createHash("sha256").update(`${lane.id}:0:${frame.id}`).digest("hex").slice(0, 24)}`;
-    store.putApproval({ id, target: lane.id, generation: 0, requestId: frame.id, route: lane.route, request: frame, state: "pending", remoteId: "original-retry-card" });
+    const { runtime, messenger, lane, host, frame, id } = pendingLaneConfirmation({
+      laneId: "answer-retry", destination: route("answer-retry"), requestId: "retry-dialog", remoteId: "original-retry-card",
+    });
     await runtime.start();
     expect(await messenger.handlers!.reconcileAnswer!(id, lane.route)).toBe("retry");
     expect(host.responses).toEqual([]);
@@ -16194,15 +16036,10 @@ describe("real Store runtime coordination", () => {
   });
 
   test("attempted native approval with lost acknowledgement remains unresolved without response or cancellation replay", async () => {
-    const { runtime, store, config, hosts, messenger } = fixture();
-    const lane = savedLane(store, config, "answer-uncertain", route("answer-uncertain"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-answer-uncertain");
-    const frame = { type: "extension_ui_request", method: "confirm", id: "uncertain-dialog", title: "Allow?" };
-    host.state.pendingUiRequests = [frame];
-    host.uiAcknowledges = false;
-    hosts.set(lane.socketPath, host);
-    const id = `a-${createHash("sha256").update(`${lane.id}:0:${frame.id}`).digest("hex").slice(0, 24)}`;
-    store.putApproval({ id, target: lane.id, generation: 0, requestId: frame.id, route: lane.route, request: frame, state: "pending", remoteId: "original-uncertain-card" });
+    const { runtime, store, messenger, lane, host, frame, id } = pendingLaneConfirmation({
+      laneId: "answer-uncertain", destination: route("answer-uncertain"), requestId: "uncertain-dialog", remoteId: "original-uncertain-card",
+      uiAcknowledges: false,
+    });
     await runtime.start();
     await expect(messenger.handlers!.answer(id, { confirmed: true }, lane.route)).rejects.toMatchObject({ certainty: "uncertain" });
     expect(store.approval(id)?.state).toBe("answered");
@@ -16217,14 +16054,9 @@ describe("real Store runtime coordination", () => {
   });
 
   test("approval replay distinguishes stale identity from unavailable exact native evidence", async () => {
-    const { runtime, store, config, hosts, messenger } = fixture();
-    const lane = savedLane(store, config, "answer-identity", route("answer-identity"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-answer-identity");
-    const frame = { type: "extension_ui_request", method: "confirm", id: "identity-dialog", title: "Allow?" };
-    host.state.pendingUiRequests = [frame];
-    hosts.set(lane.socketPath, host);
-    const id = `a-${createHash("sha256").update(`${lane.id}:0:${frame.id}`).digest("hex").slice(0, 24)}`;
-    store.putApproval({ id, target: lane.id, generation: 0, requestId: frame.id, route: lane.route, request: frame, state: "pending", remoteId: "identity-card" });
+    const { runtime, store, hosts, messenger, lane, host, frame, id } = pendingLaneConfirmation({
+      laneId: "answer-identity", destination: route("answer-identity"), requestId: "identity-dialog", remoteId: "identity-card",
+    });
     await runtime.start();
     expect(await messenger.handlers!.reconcileAnswer!(id, { ...lane.route, threadId: "foreign-thread" })).toBe("rejected");
     host.state.pendingUiRequests = [{ ...frame, title: "Different native dialog" }];
@@ -16243,14 +16075,9 @@ describe("real Store runtime coordination", () => {
   });
 
   test("fresh-head reconciliation preserves answered-but-native-pending requests without implicit cancel", async () => {
-    const { runtime, store, config, hosts, messenger } = fixture();
-    const lane = savedLane(store, config, "answered-restart", route("answered-restart"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-answered-restart");
-    const frame = { type: "extension_ui_request", method: "confirm", id: "answered-restart-dialog", title: "Allow?" };
-    host.state.pendingUiRequests = [frame];
-    hosts.set(lane.socketPath, host);
-    const id = `a-${createHash("sha256").update(`${lane.id}:0:${frame.id}`).digest("hex").slice(0, 24)}`;
-    store.putApproval({ id, target: lane.id, generation: 0, requestId: frame.id, route: lane.route, request: frame, state: "pending", remoteId: "answered-card" });
+    const { runtime, store, messenger, lane, host, id } = pendingLaneConfirmation({
+      laneId: "answered-restart", destination: route("answered-restart"), requestId: "answered-restart-dialog", remoteId: "answered-card",
+    });
     store.resolveApproval(id, 0, "answered");
     await runtime.start();
     expect(host.responses).toEqual([]);
@@ -16260,14 +16087,9 @@ describe("real Store runtime coordination", () => {
   });
 
   test("queued startup approval waits until the original native inventory and card are restored", async () => {
-    const { runtime, store, config, hosts, main, messenger } = fixture();
-    const lane = savedLane(store, config, "one", route("11"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-one");
-    const frame = { type: "extension_ui_request", method: "confirm", id: "queued-native-dialog", title: "Allow?" };
-    host.state.pendingUiRequests = [frame];
-    hosts.set(lane.socketPath, host);
-    const id = `a-${createHash("sha256").update("one:0:queued-native-dialog").digest("hex").slice(0, 24)}`;
-    store.putApproval({ id, target: lane.id, generation: 0, requestId: frame.id, route: lane.route, request: frame, state: "pending", remoteId: "original-card" });
+    const { runtime, store, main, messenger, lane, host, frame, id } = pendingLaneConfirmation({
+      laneId: "one", destination: route("11"), requestId: "queued-native-dialog", remoteId: "original-card",
+    });
     const inventory = Promise.withResolvers<RuntimeState>();
     const intakeStarted = Promise.withResolvers<void>();
     main.client.getState = async () => inventory.promise;
@@ -16414,10 +16236,8 @@ describe("real Store runtime coordination", () => {
   });
 
   test("restart and explicit resume keep later lane inputs behind an unresolved original submission", async () => {
-    const { runtime, store, config, hosts } = fixture();
-    const lane = savedLane(store, config, "uncertain-order", route("uncertain-order"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-uncertain-order");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane } = fixture();
+    const { lane, host } = residentLane("uncertain-order", route("uncertain-order"));
     store.receive(message("ambiguous-first", lane.route), lane.id);
     store.submit("ambiguous-first", "original-native-receipt", 0);
     store.receive(message("pending-later", lane.route), lane.id);
@@ -16439,8 +16259,7 @@ describe("real Store runtime coordination", () => {
     const { runtime, store, config, hosts, launched, messenger, main } = fixture();
     const lane = savedLane(store, config, "survivor", route("11"), process.pid);
     const other = savedLane(store, config, "unrelated", route("12"));
-    const host = new HostTransport(lane.sessionFile, "session-survivor");
-    hosts.set(lane.socketPath, host);
+    const host = installLaneHost(hosts, lane);
     store.receive(message("original-lane-input", lane.route), lane.id);
     store.submit("original-lane-input", "lost-native-receipt", lane.generation);
     await runtime.start();
@@ -16498,10 +16317,8 @@ describe("real Store runtime coordination", () => {
     const { runtime, config, store, hosts } = fixture();
     const lane = savedLane(store, config, "lost-admission", route("11"), process.pid);
     const other = savedLane(store, config, "healthy-sibling", route("12"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-lost-admission");
-    const otherHost = new HostTransport(other.sessionFile, "session-healthy-sibling");
-    hosts.set(lane.socketPath, host);
-    hosts.set(other.socketPath, otherHost);
+    const host = installLaneHost(hosts, lane);
+    const otherHost = installLaneHost(hosts, other);
     await runtime.start();
     host.beforePrompt = () => { throw new Error("Native prompt acknowledgement was lost"); };
     await delegate(runtime, message("lost", lane.route));
@@ -16547,10 +16364,8 @@ describe("real Store runtime coordination", () => {
   });
 
   test("a pending workflow reports a later uncertain steering input in its active lane group", async () => {
-    const { runtime, config, store, hosts } = fixture();
-    const lane = savedLane(store, config, "lane-group", route("11"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-lane-group");
-    hosts.set(lane.socketPath, host);
+    const { runtime, store, residentLane } = fixture();
+    const { lane, host } = residentLane("lane-group", route("11"));
     await runtime.start();
     const activateSource = (id: string) => {
       const source = message(id, lane.route);
@@ -16596,8 +16411,7 @@ describe("real Store runtime coordination", () => {
     const { runtime, store, config, hosts, launched } = fixture(2);
     const one = savedLane(store, config, "shutdown-pid", route("shutdown-pid"), process.pid);
     const two = savedLane(store, config, "shutdown-waiter", route("shutdown-waiter"));
-    const host = new HostTransport(one.sessionFile, "session-shutdown-pid");
-    hosts.set(one.socketPath, host);
+    const host = installLaneHost(hosts, one);
     await runtime.start();
     await delegate(runtime, message("shutdown-waiting", two.route));
     expect(host.commands.filter(command => command.type === "shutdown_host")).toHaveLength(1);
@@ -17698,7 +17512,7 @@ describe("real Store runtime coordination", () => {
   );
 
   test("DM /new without content asks once, survives restart, and never launches an empty model prompt", async () => {
-    const { runtime, config, directory, store, main, messenger } = fixture();
+    const { runtime, store, main, messenger } = fixture();
     const dm = route(null, { guildId: null });
     const boundary = message("500", dm, "/new");
     await runtime.start();
@@ -17713,18 +17527,9 @@ describe("real Store runtime coordination", () => {
     expect(messenger.sent).toHaveLength(1);
     await runtime.stop();
 
-    const reopened = new Store(join(directory, "coordination.sqlite"));
-    const transport = new MessengerTransport();
-    const head = new HostTransport(hostPaths(config, "main").sessionFile, "session-main");
-    const restarted = new Superagent(config, reopened, transport, join(directory, "extension.ts"), () => {}, {
-      connect: async path => {
-        if (path !== hostPaths(config, "main").socketPath) throw new Error("Unexpected native adoption");
-        return head;
-      },
-      startHost: async () => { throw new Error("No lane is authorized before cwd selection"); },
+    const { reopened, transport, head, restarted } = await reopenStoppedFixture(runtime, {
+      refuseLaunch: "No lane is authorized before cwd selection",
     });
-    fixtures.find(entry => entry.runtime === runtime)!.runtime = restarted;
-    await restarted.start();
     expect(reopened.getMeta(`dm:active:${physicalRouteKey(dm)}`)).toBe(topicId);
     expect(head.prompts).toEqual([]);
     await admit(restarted, message("501", dm, "Inspect the requested repository"));
@@ -18133,7 +17938,7 @@ describe("real Store runtime coordination", () => {
   test("wrong session identity is quarantined without duplicate launch", async () => {
     const { runtime, store, config, hosts, launched, errors } = fixture();
     const lane = savedLane(store, config, "one", route("11"), process.pid);
-    hosts.set(lane.socketPath, new HostTransport(lane.sessionFile, "foreign-session"));
+    installLaneHost(hosts, lane, { sessionId: "foreign-session" });
     await runtime.start();
     await delegate(runtime, message("210", lane.route));
     expect(launched).toEqual([]);
@@ -18176,10 +17981,7 @@ test("workspace replies cannot place another thread's pending request or revive 
 test.each(["verified root task", "unverified root task"] as const)(
   "an addressed Slack workspace header preserves task authority for a %s", async kind => {
     const { runtime, config, store, main, hosts, directory } = fixture();
-    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
-      allowedChannelIds: ["CCHANNEL"], requireAddressing: true };
-    const channel = route(null, { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const channel = allowSlackChannel(config, null, true);
     const ts = "1750000000.000002";
     const workspace = join(directory, "Research & Design &lt;");
     mkdirSync(workspace);
@@ -18207,10 +18009,7 @@ test.each(["verified root task", "unverified root task"] as const)(
 
 test("an addressed Slack follow-up steers after its nonauthoritative workflow selector is removed", async () => {
   const { runtime, config, store, hosts, directory } = fixture();
-  config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
-    allowedChannelIds: ["CCHANNEL"], requireAddressing: true };
-  const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-    channelId: "CCHANNEL", authorityId: "UOWNER" });
+  const thread = allowSlackChannel(config, "1750000000.000001", true);
   const input = (ts: string, task: string): Inbound => {
     const routingText = `cwd: ${directory}\n${task}`;
     return { ...message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, thread, `<@UBOT> ${routingText}`), messageId: ts, routingText };
@@ -18227,14 +18026,9 @@ test("an addressed Slack follow-up steers after its nonauthoritative workflow se
 });
 
 test.each(["cwd only", "written !new and cwd"] as const)("a Slack %s wrapper cannot grant a native workflow to its unverified task", async shape => {
-  const { runtime, config, store, directory, hosts, messenger } = fixture();
-  config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
-    allowedChannelIds: ["CCHANNEL"] };
-  const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-    channelId: "CCHANNEL", authorityId: "UOWNER" });
-  const lane = savedLane(store, config, "slack-unverified-cwd-body", thread, process.pid);
-  const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-  hosts.set(lane.socketPath, worker);
+  const { runtime, config, store, directory, hosts, residentLane, messenger } = fixture();
+  const thread = allowSlackChannel(config, "1750000000.000001");
+  const { lane } = residentLane("slack-unverified-cwd-body", thread);
   const ts = "1750000000.000002";
   const task = "/super-plan jevify Inspect the docs.";
   const { slackVerifiedRoutingBody: _inferredProof, ...input } = message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, thread,
@@ -18254,14 +18048,9 @@ test.each(["cwd only", "written !new and cwd"] as const)("a Slack %s wrapper can
 
 test.each(["workspace and code", "code only", "legacy header only", "legacy addressed prose", "verified raw", "unverified raw"] as const)(
   "a Slack address splits only on verified body prose (%s) without granting a workflow", async variant => {
-    const { runtime, config, store, directory, hosts, messenger } = fixture();
-    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
-      allowedChannelIds: ["CCHANNEL"], requireAddressing: true };
-    const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-      channelId: "CCHANNEL", authorityId: "UOWNER" });
-    const original = savedLane(store, config, "before-slack-split", thread, process.pid);
-    const active = new HostTransport(original.sessionFile, `session-${original.id}`);
-    hosts.set(original.socketPath, active);
+    const { runtime, config, store, directory, hosts, residentLane, messenger } = fixture();
+    const thread = allowSlackChannel(config, "1750000000.000001", true);
+    const { lane: original, host: active } = residentLane("before-slack-split", thread);
     const ts = "1750000000.000002";
     const cwd = join(directory, "Research & Design &lt;");
     mkdirSync(cwd);
@@ -18297,9 +18086,7 @@ test.each(["workspace and code", "code only", "legacy header only", "legacy addr
 
 test("a first-seen Slack edit cannot confirm a workspace for a pending sibling", async () => {
   const { runtime, config, store, directory, messenger, main } = fixture();
-  config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
-  const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-    channelId: "CCHANNEL", authorityId: "UOWNER" });
+  const thread = allowSlackChannel(config, "1750000000.000001");
   const split = { ...message("slack:TTEAM:UBOT:CCHANNEL:1750000000.000002:original", thread, "/new Repair the ledger"), messageId: "1750000000.000002" };
   const edit = { ...message("slack:TTEAM:UBOT:CCHANNEL:1750000000.000003:edit:1750000000.000004:abc", thread, directory),
     messageId: "1750000000.000003" };
@@ -18319,16 +18106,11 @@ test("a first-seen Slack edit cannot confirm a workspace for a pending sibling",
 
 test.each(["direct", "behind a question reply"] as const)(
   "a bound Slack lane stops while an unrelated question send is in flight (%s)", async intake => {
-    const { runtime, config, store, messenger, hosts, directory } = fixture();
-    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
-      allowedChannelIds: ["CCHANNEL"] };
-    const parent = route(null, { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const { runtime, config, store, messenger, residentLane, directory } = fixture();
+    const parent = allowSlackChannel(config, null);
     const thread = { ...parent, threadId: "1750000000.000010" };
     const questionRoot = { ...parent, threadId: "1750000000.000013" };
-    const lane = savedLane(store, config, "existing-slack-lane", thread, process.pid);
-    const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-    hosts.set(lane.socketPath, worker);
+    const { lane, host: worker } = residentLane("existing-slack-lane", thread);
     const owner = (ts: string, text: string, destination: Route) => ({
       ...message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, destination, text), messageId: ts, receivedAt: Number(ts) * 1000,
     });
@@ -18377,9 +18159,7 @@ test.each(["direct", "behind a question reply"] as const)(
 
 test("Slack workspace confirmations name one of several delivered questions in the same thread", async () => {
   const { runtime, config, store, directory, messenger } = fixture();
-  config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
-  const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-    channelId: "CCHANNEL", authorityId: "UOWNER" });
+  const thread = allowSlackChannel(config, "1750000000.000001");
   const ownerMessage = (ts: string, text: string, destination = thread): Inbound =>
     ({ ...message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, destination, text), messageId: ts });
   const first = ownerMessage("1750000000.000002", "/new Inspect report A");
@@ -18421,11 +18201,9 @@ test.each([
 ] as const)(
   "Slack preserves a %s workspace receipt for the queued %s answer", async (outcome, spelling) => {
     const { runtime, config, store, directory, messenger } = fixture();
-    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
-      allowedChannelIds: ["CCHANNEL"], requireAddressing: true };
     const dm = spelling.startsWith("DM-root");
-    const thread = route("1750000000.000001", { platform: "slack", guildId: dm ? null : "TTEAM", accountId: "TTEAM:UBOT",
-      channelId: dm ? "DPRIVATE" : "CCHANNEL", authorityId: "UOWNER" });
+    const channel = allowSlackChannel(config, "1750000000.000001", true);
+    const thread = dm ? { ...channel, guildId: null, channelId: "DPRIVATE" } : channel;
     const ownerMessage = (ts: string, text: string, destination = thread): Inbound => ({
       ...message(`slack:TTEAM:UBOT:${thread.channelId}:${ts}:original`, destination, text), messageId: ts, receivedAt: Number(ts) * 1000,
     });
@@ -18497,10 +18275,7 @@ test.each([
 test.each(["completed", "incomplete"] as const)(
   "Slack restart resolves a waiting choice only from a %s exact Gateway send receipt", async outcome => {
     const { runtime, config, store, directory, messenger } = fixture();
-    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
-      allowedChannelIds: ["CCHANNEL"] };
-    const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-      channelId: "CCHANNEL", authorityId: "UOWNER" });
+    const thread = allowSlackChannel(config, "1750000000.000001");
     const owner = (ts: string, text: string) => ({ ...message(`slack:TTEAM:UBOT:CCHANNEL:${ts}:original`, thread, text),
       messageId: ts, receivedAt: Number(ts) * 1000 });
     const original = owner("1750000000.000002", "/new Inspect documentation.");
@@ -18555,9 +18330,7 @@ function historyFixture(recall: "available" | "unavailable" = "available", searc
   if (!f.config.discord) throw new Error("Missing Discord fixture config");
   f.config.discord.allowedChannelIds.push("5");
   const destination = route("53", { channelId: "5" });
-  const current = savedLane(f.store, f.config, "current", destination, process.pid);
-  const worker = new HostTransport(current.sessionFile, "session-current");
-  f.hosts.set(current.socketPath, worker);
+  const { lane: current, host: worker } = f.residentLane("current", destination);
   return { ...f, current, destination, worker, searches, topicMemory };
 }
 
@@ -18679,8 +18452,7 @@ describe("deferred historical topic routing", () => {
     expect(reopened.deferredRouting.input(first.id)).toEqual(first);
     expect(reopened.input(first.id)).toBeNull();
     const head = new HostTransport(hostPaths(config, "main").sessionFile, "session-main");
-    const worker = new HostTransport(current.sessionFile, "session-current");
-    hosts.set(current.socketPath, worker);
+    const worker = installLaneHost(hosts, current);
     const restarted = new Superagent(config, reopened, new MessengerTransport(), join(directory, "extension.ts"), error => errors.push(error), {
       topicMemory, connect: async path => path === hostPaths(config, "main").socketPath ? head : hosts.get(path)!,
     });
@@ -18978,8 +18750,7 @@ describe("deferred historical topic routing", () => {
     const reopened = new Store(join(directory, "coordination.sqlite"));
     expect(reopened.input(resume.id)?.state).toBe("pending");
     const head = new HostTransport(hostPaths(config, "main").sessionFile, "session-main");
-    const worker = new HostTransport(current.sessionFile, "session-current");
-    hosts.set(current.socketPath, worker);
+    const worker = installLaneHost(hosts, current);
     const messenger = new MessengerTransport();
     const restarted = new Superagent(config, reopened, messenger, join(directory, "extension.ts"), error => errors.push(error), {
       topicMemory: { ...topicMemory!, search: async query => {
@@ -19067,14 +18838,9 @@ describe("deferred historical topic routing", () => {
 describe("historical continuation in an existing Discord work thread", () => {
   test.each(["number", "addressed cwd", "bare path", "bare name", "addressed name", "number before the post"] as const)(
     "Slack historical choice uses the physical question order for %s during send confirmation", async kind => {
-      const { runtime, config, store, directory, hosts, messenger } = historyFixture();
-      config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
-        allowedChannelIds: ["CCHANNEL"], requireAddressing: kind.startsWith("addressed") };
-      const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-        channelId: "CCHANNEL", authorityId: "UOWNER" });
-      const lane = savedLane(store, config, "slack-waiting-history", thread, process.pid);
-      const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-      hosts.set(lane.socketPath, worker);
+      const { runtime, config, store, directory, residentLane, messenger } = historyFixture();
+      const thread = allowSlackChannel(config, "1750000000.000001", kind.startsWith("addressed"));
+      const { host: worker } = residentLane("slack-waiting-history", thread);
       const cwd = join(directory, "chosen-history");
       mkdirSync(cwd);
       historicalLane(store, config, { id: "slack-early-local", route: { ...thread, threadId: "1750000000.000010" }, detail: "callback-state" });
@@ -19127,14 +18893,9 @@ describe("historical continuation in an existing Discord work thread", () => {
     });
 
   test("a verified Slack bot address does not change English historical continuation", async () => {
-    const { runtime, config, store, hosts, searches, main } = historyFixture();
-    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM",
-      allowedChannelIds: ["CCHANNEL"], requireAddressing: true };
-    const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-      channelId: "CCHANNEL", authorityId: "UOWNER" });
-    const lane = savedLane(store, config, "slack-addressed-history", thread, process.pid);
-    const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-    hosts.set(lane.socketPath, worker);
+    const { runtime, config, store, residentLane, searches, main } = historyFixture();
+    const thread = allowSlackChannel(config, "1750000000.000001", true);
+    const { host: worker } = residentLane("slack-addressed-history", thread);
     const prior = historicalLane(store, config, { id: "slack-addressed-prior",
       route: { ...thread, threadId: "1750000000.000010" }, detail: "callback-state" });
     const ts = `${Math.floor(historicalNow / 1000)}.000002`;
@@ -19152,14 +18913,10 @@ describe("historical continuation in an existing Discord work thread", () => {
   });
 
   test("recently expired Slack choices cannot start new work, but a later number reaches the bound thread", async () => {
-    const { runtime, config, store, hosts, messenger } = historyFixture();
+    const { runtime, config, store, residentLane, messenger } = historyFixture();
     config.idleMs = 60 * 60_000;
-    config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
-    const thread = route("1750000000.000001", { platform: "slack", guildId: "TTEAM", accountId: "TTEAM:UBOT",
-      channelId: "CCHANNEL", authorityId: "UOWNER" });
-    const lane = savedLane(store, config, "slack-history-current", thread, process.pid);
-    const worker = new HostTransport(lane.sessionFile, `session-${lane.id}`);
-    hosts.set(lane.socketPath, worker);
+    const thread = allowSlackChannel(config, "1750000000.000001");
+    const { lane, host: worker } = residentLane("slack-history-current", thread);
     for (const [index, detail] of ["callback-state", "device-cookie"].entries())
       historicalLane(store, config, { id: `slack-history-${index}`, route: { ...thread, threadId: `1750000000.00010${index}` }, detail });
     const inbound = (receivedAt: number, ordinal: number, text: string): Inbound => {
@@ -19725,8 +19482,7 @@ test("explicit placement with ambiguous repository names waits for the owner's s
 
 test("a reply in a Slack workspace question's thread selects the repository for the parent request only", async () => {
   const { runtime, config, directory, store, messenger, hosts } = fixture();
-  config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CCHANNEL"] };
-  const parent: Route = { platform: "slack", authorityId: "UOWNER", accountId: "TTEAM:UBOT", guildId: "TTEAM", channelId: "CCHANNEL", threadId: null };
+  const parent = allowSlackChannel(config, null);
   const stamp = "1750000000.000001", question = "1750000001.000002";
   const send = messenger.send.bind(messenger);
   messenger.send = async output => {
@@ -20435,26 +20191,142 @@ describe("preset role watcher and HEAD rotation threshold", () => {
   test("stops retrying after the bounded retry limit on persistent sync failures", async () => {
     const watchDir = realpathSync(mkdtempSync("/tmp/sa-preset-cap-"));
     const configFile = join(watchDir, "config.yml");
-    writeFileSync(configFile, "v1");
-    let attempts = 0;
+    writeFileSync(configFile, "v1", { mode: 0o600 });
+    const seen: string[] = [];
     const { runtime, errors } = fixture(3, undefined, {
       presetRolePaths: () => [configFile],
       syncPresetRoles: async () => {
-        attempts++;
+        seen.push(readFileSync(configFile, "utf8"));
         throw new Error("persistent failure");
       },
     });
+    // Freeze the stat timestamps across a real same-size in-place write. This
+    // reproduces the ambiguous FSEvents boundary on any filesystem.
+    const originalStat = fs.statSync;
+    const { mtimeNs, ctimeNs } = originalStat(configFile, { bigint: true });
+    const stat = spyOn(fs, "statSync").mockImplementation(new Proxy(originalStat, {
+      apply(target, _receiver, [path, options]: Parameters<typeof originalStat>) {
+        const info = target(path, options);
+        if (path === configFile && info && "mtimeNs" in info) Object.assign(info, { mtimeNs, ctimeNs });
+        return info;
+      },
+    }));
+    const watch = spyOn(fs, "watch");
+    const nextTurn = setImmediate;
+    const advance = async (ms: number) => {
+      jest.advanceTimersByTime(ms);
+      await new Promise<void>(resolve => nextTurn(resolve));
+    };
+    jest.useFakeTimers();
     try {
       await runtime.start();
-      // Initial sync (1) + post-watcher reconcile (2) both ran; retry 1..5 run at 100+200+400+800+1600ms = 3100ms.
-      await Bun.sleep(3_600);
-      expect(attempts).toBe(7);
+      expect(seen).toEqual(["v1", "v1"]); // Initial sync and post-watch reconciliation.
+      for (const delay of [100, 200, 400]) await advance(delay);
+      expect(seen).toEqual(Array(5).fill("v1"));
+      const notify = watch.mock.calls.find(([path]) => path === watchDir)?.at(-1);
+      if (typeof notify !== "function") throw new Error("Missing preset configuration watch callback");
+      // A watch event can name the current file even when no configuration changed.
+      notify("rename", basename(configFile));
+      await advance(150);
+      expect(seen).toEqual(Array(5).fill("v1"));
+      await advance(650);
+      await advance(1_600);
+      await advance(1_600); // A sixth retry would fire here if the cap were exceeded.
+      expect(seen).toEqual(Array(7).fill("v1"));
       expect(errors).toHaveLength(7);
+
+      writeFileSync(configFile, "v2");
+      notify("change", basename(configFile));
+      await advance(150);
+      expect(seen).toEqual([...Array(7).fill("v1"), "v2"]);
+      await advance(100);
+      expect(seen).toEqual([...Array(7).fill("v1"), "v2", "v2"]); // Fresh retry budget.
+      expect(errors).toHaveLength(9);
+
+      // Permission changes can affect reconciliation even when the source is
+      // still readable. Wake it before the next retry without editing bytes.
+      fs.chmodSync(configFile, 0o400);
+      notify("change", basename(configFile));
+      await advance(150);
+      expect(seen).toEqual([...Array(7).fill("v1"), "v2", "v2", "v2"]);
     } finally {
-      await runtime.stop();
-      rmSync(watchDir, { recursive: true, force: true });
+      try { await runtime.stop(); }
+      finally {
+        jest.useRealTimers();
+        watch.mockRestore();
+        stat.mockRestore();
+        rmSync(watchDir, { recursive: true, force: true });
+      }
     }
   }, 10_000);
+
+  test("preset watcher stop cancels armed timers and cannot revive deferred work with an open write gate", async () => {
+    const watchDir = realpathSync(mkdtempSync("/tmp/sa-preset-stop-"));
+    const configFile = join(watchDir, "config.yml");
+    writeFileSync(configFile, "v1");
+    let seen = "";
+    const sync = new PresetRoleSync({
+      presetRolePaths: () => [configFile],
+      syncPresetRoles: async () => {
+        seen = readFileSync(configFile, "utf8");
+        return "deferred";
+      },
+    }, { canWrite: () => true, report: () => {} });
+    const watch = spyOn(fs, "watch");
+    jest.useFakeTimers();
+    try {
+      const idleTimers = jest.getTimerCount();
+      await sync.start();
+      expect(seen).toBe("v1");
+      const notify = watch.mock.calls.find(([path]) => path === watchDir)?.at(-1);
+      if (typeof notify !== "function") throw new Error("Missing preset configuration watch callback");
+      writeFileSync(configFile, "v2");
+      notify("change", basename(configFile));
+      expect(sync.pendingWork).toBe(true);
+      expect(jest.getTimerCount()).not.toBe(idleTimers);
+
+      sync.stop();
+      expect(jest.getTimerCount()).toBe(idleTimers);
+      jest.advanceTimersByTime(1_600);
+      await sync.pending;
+      expect(seen).toBe("v1");
+
+      jest.advanceTimersByTime(120_000);
+      sync.tick(); // Maintenance would otherwise retry the deferred source.
+      await sync.pending;
+      expect(seen).toBe("v1");
+    } finally {
+      sync.stop();
+      jest.useRealTimers();
+      watch.mockRestore();
+      rmSync(watchDir, { recursive: true, force: true });
+    }
+  });
+
+  test.each(["startup", "watch reconciliation"] as const)("preset watcher stop revokes in-flight %s write authority", async phase => {
+    const sourceRead = Promise.withResolvers<void>();
+    const finishSync = Promise.withResolvers<void>();
+    let applied = "";
+    const gate = { canStart: () => true, canWrite: () => true };
+    const sync = new PresetRoleSync({
+      syncPresetRoles: async canWrite => {
+        if (canWrite()) applied = "v1";
+        sourceRead.resolve();
+        await finishSync.promise;
+        if (canWrite()) applied = "v2";
+      },
+    }, { canWrite: gate.canWrite, report: () => {} });
+    const running = phase === "startup" ? sync.initialize(false, gate) : sync.start();
+    try {
+      await sourceRead.promise;
+      expect(applied).toBe("v1");
+    } finally {
+      sync.stop();
+      finishSync.resolve();
+      await running;
+    }
+    expect(applied).toBe("v1");
+  });
 
   test("keeps a healthy watch's deferred sync pending until the model becomes available", async () => {
     const watchDir = realpathSync(mkdtempSync("/tmp/sa-preset-deferred-"));

@@ -745,6 +745,10 @@ or report is not the selection field. Preserve the original text and native
 keyword interpretation; keep generated metadata fenced. Selection is
 serialized, not injected as steering. A conflict or missing advertised
 capability does not silently downgrade a selected SUPER request to ordinary work.
+New managed Hosts attest which registered commands actually resolve to a loaded
+Superkit module. Dispatch requires that attestation and the native extension
+advertisement, not the command's human help wording. A resident Host without
+the attestation still uses the legacy description checks.
 
 HEAD supports native Superstack as a separate branch-local mode, based on
 [omp-superkit `12d19ec96eb44e87acec9492269cbe638392cbef`](https://github.com/dbc-hbin/omp-superkit/tree/12d19ec96eb44e87acec9492269cbe638392cbef).
@@ -804,14 +808,19 @@ does not stand in for its missing canonical command.
 `bun run prepare:ulw`, even if OMP is not installed. The
 [declared source](../../upstream/super.json) is the official `omp-superkit`
 repository's GitHub latest stable release. The installer uses the packaged ZIP,
-not GitHub's source archives or the default branch. The packaging contract was
+not GitHub's source archives or the default branch. It accepts a renamed sole
+ZIP asset and finds the package manifest at the archive root or under one wrapper
+directory. The packaging contract was
 verified against [v0.1.0](https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.1.0)
 at `79076625ffc145b757a3b93ece209a0ef667895d`; the ZIP includes the materialized
 frontend references. [Managed installation](../../src/omp/managed-super.ts) and
 duplicate detection recognize both `omp-superkit` and the legacy `omp-ulw` package ID.
-Release metadata is public. CI authenticates that one API request to avoid relying
-on the shared runner's anonymous quota. The token is not sent to asset, Git, or
-dependency downloads, and is removed before CI starts the native test suite.
+Release metadata is public. CI authenticates only the metadata request to the
+official latest or exact stable tag endpoint to avoid the shared runner's
+anonymous quota. The token is not sent to asset, Git, or dependency downloads,
+and is removed before CI starts the native test suite. Source checks prepare one
+isolated package. Every CI run uses the production latest-release selector
+once and passes its exact tag and digest to the source and packaged installers.
 
 Verify the ZIP against the release asset's SHA-256 and stage it in a project-owned
 immutable package keyed by that digest. Record the release tag, digest and tagged
@@ -820,14 +829,22 @@ ancestry but does not provide installed files. Existing commit-based pointers
 remain readable; the first eligible release is prepared separately, even if it
 tags the same commit. Ignore arbitrary dependency lifecycle scripts and run an
 [offline native prompt-composition probe](../../src/managed-super-probe.ts)
-for ordinary and explicitly activated operation. With identical inputs, the probe
-requires the supported model's instructions to differ from the no-model result,
-without depending on preset wording. For the canonical layout the probe checks
-that native discovery resolves the canonical commands and skills, and that
-workflow pointers identify the invoked command and its installed skill. At
+for ordinary and explicitly activated operation. One unstarted SDK session
+provides the native base prompt, bound extensions and read-only command, tool
+and skill discovery. The probe prohibits model turns and effectful session
+actions. CI passes the selected package root, so native discovery loads all
+advertised modules in manifest order rather than requiring one entry file.
+With identical inputs, the probe requires the supported model's instructions
+to differ from the no-model result,
+without depending on preset wording. The probe checks that native discovery
+resolves the canonical commands and skills, and that workflow pointers
+identify the invoked command and its discovered skill rather than a fixed
+directory name. At
 [upstream `7078efa`](https://github.com/dbc-hbin/omp-superkit/commit/7078efa148)
 Superkit removed the legacy aliases and switched pointer tags to canonical
-names. Older layouts still use the full legacy skills. Serialize preparation via
+names. [v0.2.2](https://github.com/dbc-hbin/omp-superkit/tree/93982d9fe30e2a68611c82b8f87fbdeb82dc635e)
+also uses native command discovery to resolve enabled skills during prompt
+composition. Older layouts still use the full legacy skills. Serialize preparation via
 the update lock and atomically publish `active.json` only after validation.
 Once installed, activate only releases from the same source whose tagged commit
 matches or is a descendant of the active commit. Retain the last valid active

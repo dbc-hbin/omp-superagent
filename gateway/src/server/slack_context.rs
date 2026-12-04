@@ -1,12 +1,13 @@
 use serde_json::{Value, json};
 
-use crate::store::slack_context::Request;
+use crate::store::purpose_request::ContextRequest;
 
-use super::super::{Hub, protocol::WireResult};
+use super::super::{Hub, protocol::{WireResult, rejected}};
 
 impl Hub {
     pub(super) async fn slack_context_effect(&self, operation: &str, data: &Value) -> WireResult<Value> {
-        let request = Request::parse(operation, data).map_err(anyhow::Error::from)?;
+        let request = ContextRequest::parse(operation, data)
+            .ok_or_else(|| rejected("Invalid Slack context request"))?;
         self.store.validate_slack_context_source(&request)?;
         // Both effects require the same authenticated membership read. Only
         // local SQLite metadata changes; Slack itself is never written.

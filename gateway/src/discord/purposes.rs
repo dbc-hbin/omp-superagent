@@ -54,9 +54,7 @@ impl Purpose {
         let (source, route) = self.source();
         !source.trim().is_empty()
             && utf16(source) <= 1000
-            && route.topic_id.is_none()
-            && route.platform == "discord"
-            && (route.guild_id.is_some() || route.thread_id.is_none())
+            && valid_route(route)
             && match self {
                 Self::Set { purpose, .. } => valid_note(purpose),
                 Self::List { .. } | Self::Clear { .. } => true,
@@ -100,11 +98,14 @@ fn valid_note(purpose: &str) -> bool {
     !purpose.trim().is_empty() && utf16(purpose) <= 4000
 }
 
+fn valid_route(route: &Route) -> bool {
+    route.platform == "discord"
+        && route.topic_id.is_none()
+        && (route.guild_id.is_some() || route.thread_id.is_none())
+}
+
 fn received_note(note: &Note) -> bool {
-    note.route.platform == "discord"
-        && note.route.topic_id.is_none()
-        && (note.route.guild_id.is_some() || note.route.thread_id.is_none())
-        && valid_note(&note.purpose)
+    valid_route(&note.route) && valid_note(&note.purpose)
 }
 
 impl State {
@@ -146,9 +147,11 @@ impl State {
         }
         let _guard = self.purpose_lock.lock().await;
         let mut stored = self.read_purposes()?;
-        if let Purpose::List { .. } = request {
-            return Ok(json!(stored.notes(route)));
-        }
+        let purpose = match &request {
+            Purpose::List { .. } => return Ok(json!(stored.notes(route))),
+            Purpose::Clear { .. } => None,
+            Purpose::Set { purpose, .. } => Some(purpose),
+        };
         let receipt_key = request.key();
         if let Some(saved) = stored.receipts.get(&receipt_key) {
             if saved.request != request {
@@ -158,20 +161,17 @@ impl State {
             }
             return Ok(json!(saved.result));
         }
-        match &request {
-            Purpose::List { .. } => (),
-            Purpose::Clear { .. } => {
-                stored.notes.remove(&route.key());
-            }
-            Purpose::Set { purpose, .. } => {
-                stored.notes.insert(
-                    route.key(),
-                    Note {
-                        route: route.clone(),
-                        purpose: purpose.clone(),
-                    },
-                );
-            }
+        let key = route.key();
+        if let Some(purpose) = purpose {
+            stored.notes.insert(
+                key,
+                Note {
+                    route: route.clone(),
+                    purpose: purpose.clone(),
+                },
+            );
+        } else {
+            stored.notes.remove(&key);
         }
         let result = stored.notes(route);
         let value = json!(result);

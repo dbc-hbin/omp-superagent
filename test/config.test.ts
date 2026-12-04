@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { authorizeRoute, configuredPlatforms, credentialEnvNames, loadConfig, requireMessengerCredentials } from "../src/config/config";
+import { authorizeRoute, configuredPlatforms, credentialEnvNames, loadConfig, parseConfig, requireMessengerCredentials } from "../src/config/config";
 import { main } from "../src/cli";
 import { loadCredentials } from "../src/config/credentials";
 import { discoverInstalledOmp, inspectInstalledOmp } from "../src/omp/installed-omp";
@@ -26,6 +26,30 @@ async function config(patch: Record<string, unknown> = {}) {
   return path;
 }
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+
+test("the shipped configuration works with all transports or only Discord", async () => {
+  const file = await config();
+  const example = await Bun.file(new URL("../config.example.json", import.meta.url)).text();
+  let exampleId = 1234;
+  const sample: unknown = JSON.parse(example
+    .replace("/Users/REPLACE_ME/.omp-sa", "state")
+    .replace("/absolute/path/to/workspace", ".")
+    .replace("REPLACE_WITH_BRIDGE_PORT", "7890")
+    .replace("REPLACE_WITH_SLACK_OWNER_ID", "U1234")
+    .replace("REPLACE_WITH_SLACK_TEAM_ID", "T5678")
+    .replace("REPLACE_WITH_SLACK_CHANNEL_ID", "C9012")
+    .replace(/REPLACE_WITH_[A-Z_]+_ID/g, () => String(++exampleId)));
+  if (!sample || typeof sample !== "object" || Array.isArray(sample)) throw new Error("Expected a configuration object");
+  const all = parseConfig(sample, file);
+  expect(configuredPlatforms(all)).toEqual(["discord", "telegram", "slack", "kakao"]);
+  expect(credentialEnvNames(all)).toEqual([
+    "DISCORD_BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "KAKAO_SUPERAGENT_TOKEN",
+  ]);
+  const discordOnly = Object.fromEntries(Object.entries(sample).filter(([key]) =>
+    key !== "telegram" && key !== "slack" && key !== "kakao"));
+  expect(configuredPlatforms(parseConfig(discordOnly, file))).toEqual(["discord"]);
+});
+
 describe("operator execution limits", () => {
   const voiceDiscord = { tokenEnv: "DISCORD_TOKEN", ownerId: "1", allowedGuildIds: ["2"], allowedChannelIds: ["3"] };
   const voiceSession = { textChannelId: "3", channelId: "4", voice: "selected", maxSessionSeconds: 60 };

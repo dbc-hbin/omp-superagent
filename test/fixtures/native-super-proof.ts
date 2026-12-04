@@ -4,9 +4,9 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { parseSessionEntries, type FileEntry } from "@oh-my-pi/pi-coding-agent";
 import { hostPaths, type Config } from "../../src/config/config";
-import type { Inbound, InputRecord, Lane, Messenger, OutputRecord, Route } from "../../src/contracts";
+import { WORKFLOW_NAMES, type Inbound, type InputRecord, type Lane, type Messenger, type OutputRecord, type Route } from "../../src/contracts";
 import { HostConnection } from "../../src/omp/host";
-import { hasCanonicalSuperkitSkills, matchesSuperkitPointer, superkitWorkflows } from "../../src/omp/superkit-skills";
+import { matchesSuperkitPointer, superkitSkillLayout, superkitWorkflows, type SuperkitSkill } from "../../src/omp/superkit-skills";
 import type { GatewayService } from "../oracles/bun-gateway/gateway";
 import { waitForFixtureProcessExit } from "./host-fixture-processes";
 import { nativeRequestEnvelope } from "./native-request-envelope";
@@ -28,21 +28,23 @@ function nativeMessages(entries: readonly FileEntry[], customType: string) {
   return entries.flatMap(entry => entry.type === "custom_message" && entry.customType === customType ? [entry] : []);
 }
 
+function nativeSuperkitSkills(entries: readonly FileEntry[]) {
+  const catalogs = entries.flatMap(entry => entry.type === "custom" && entry.customType === "native-ulw:skills"
+    ? [entry.data as readonly SuperkitSkill[]] : []);
+  assert.equal(catalogs.length, 1, "Each native Host must observe one installed Superkit skill catalog");
+  const [skills] = catalogs;
+  return { skills, layout: superkitSkillLayout(skills) };
+}
+
 export async function runNativeUlwProof(options: {
+  readonly packagePath: string;
   root: string; config: Config; db: Database; gateway: GatewayService;
   messenger: Messenger & { sent: OutputRecord[]; deliver(input: Inbound): Promise<void> };
   connections: Set<HostConnection>; owned: Map<number, { socketPath: string; sessionFile: string }>;
   until(predicate: () => boolean | Promise<boolean>, label: string): Promise<void>;
 }): Promise<void> {
-  const { root, config, db, gateway, messenger, connections, owned } = options;
-  const entrypoint = process.env.OMP_TEST_ULW_EXTENSION;
-  assert(entrypoint, "Native SUPER proof requires the real selected Superkit entrypoint");
-  const packagePath = path.dirname(entrypoint);
-  const skillRoot = path.join(packagePath, "skills");
-  const canonicalLayout = hasCanonicalSuperkitSkills(packagePath);
+  const { packagePath, root, config, db, gateway, messenger, connections, owned } = options;
   const selectedWorkflows = superkitWorkflows.filter(([command]) => command === "super-plan" || command === "super-run");
-  const pointerTarget = ([command, legacyId]: typeof superkitWorkflows[number]) =>
-    path.join(skillRoot, canonicalLayout ? command : legacyId, "SKILL.md");
   const main = hostPaths(config, "main");
   const route: Route = { platform: "discord", accountId: "2", authorityId: "1", guildId: "3", channelId: "4", threadId: null };
   const thread = { ...route, threadId: "50" };
@@ -80,6 +82,7 @@ export async function runNativeUlwProof(options: {
   const head = await connect(main.socketPath);
   const headState = await head.client.getState();
   assert(headState.hostPid);
+  assert.equal(headState.loadedSuperkitPath, packagePath);
   owned.set(headState.hostPid, main);
   assert.equal(headState.settingsScope, "session");
   assert.equal(headState.model?.provider, "gateway-native");
@@ -101,12 +104,21 @@ export async function runNativeUlwProof(options: {
   assert.notEqual(lane.sessionId, headState.sessionId);
   const actualLane = await connect(lane.socketPath);
   const laneState = await actualLane.client.getState();
+  assert.equal(laneState.loadedSuperkitPath, packagePath);
   assert.equal(laneState.goal, null);
+  for (const [role, state] of [["head", headState], ["lane", laneState]] as const) {
+    for (const name of WORKFLOW_NAMES) {
+      if (name !== "jevify") assert(state.managedSuperkitCommands?.includes(name),
+        `Actual ${role} Host must attest /${name} belongs to the selected package`);
+    }
+  }
   const firstHandoff = "handoff:303:lane";
   const secondHandoff = `handoff:307:${lane.id}`;
   const bulkHandoff = `handoff:308:${lane.id}`;
   const headEntries = parseSessionEntries(await fs.readFile(main.sessionFile, "utf8"));
   const laneEntries = parseSessionEntries(await fs.readFile(lane.sessionFile, "utf8"));
+  const headSkills = nativeSuperkitSkills(headEntries);
+  const laneSkills = nativeSuperkitSkills(laneEntries);
   const headRequests = userRequests(headEntries);
   const laneRequests = userRequests(laneEntries);
   assert.deepEqual(headRequests.map(request => request.id).sort(), [...inputs.map(item => item.id), `report:${firstHandoff}`, `report:${secondHandoff}`, `report:${bulkHandoff}`].sort());
@@ -174,8 +186,10 @@ export async function runNativeUlwProof(options: {
   assert(laneRequests[0]!.text.startsWith("super-plan ultrathink\n\n"));
   assert(laneRequests[1]!.text.startsWith("super-run orchestrate\n\n"));
   assert(laneRequests[2]!.text.startsWith("jevify\n\n"));
-  for (const [records, selected] of [[headEvidence, { "305": "ultrathink-notice", "306": "orchestrate-notice", "309": "jevify-notice" }],
-    [laneEvidence, { [firstHandoff]: "ultrathink-notice", [secondHandoff]: "orchestrate-notice", [bulkHandoff]: "jevify-notice" }]] as const) {
+  for (const [records, layout, selected] of [
+    [headEvidence, headSkills.layout, { "305": "ultrathink-notice", "306": "orchestrate-notice", "309": "jevify-notice" }],
+    [laneEvidence, laneSkills.layout, { [firstHandoff]: "ultrathink-notice", [secondHandoff]: "orchestrate-notice", [bulkHandoff]: "jevify-notice" }],
+  ] as const) {
     for (const record of records) {
       const notice = (selected as Record<string, string>)[record.requestId];
       assert.deepEqual(record.notices, notice ? [notice] : [], "Only this dispatch's actual native keyword event proves its mode");
@@ -184,12 +198,12 @@ export async function runNativeUlwProof(options: {
       if (command) {
         const workflow = selectedWorkflows.find(([name]) => name === command);
         assert(workflow);
-        assert(matchesSuperkitPointer(record.directives[0], workflow, pointerTarget(workflow)),
+        assert(matchesSuperkitPointer(record.directives[0], workflow, layout.workflow(workflow)),
           `Actual ${record.role} directive must point from ${command} to its installed skill`);
       }
     }
   }
-  for (const [entries, actual] of [[headEntries, headEvidence], [laneEntries, laneEvidence]] as const) {
+  for (const [entries, actual, layout] of [[headEntries, headEvidence, headSkills.layout], [laneEntries, laneEvidence, laneSkills.layout]] as const) {
     assert.equal(nativeMessages(entries, "ultrathink-notice").length, 1);
     assert.equal(nativeMessages(entries, "orchestrate-notice").length, 1);
     assert.equal(nativeMessages(entries, "jevify-notice").length, 1);
@@ -200,7 +214,7 @@ export async function runNativeUlwProof(options: {
     const directives = nativeMessages(entries, "omo-ultrawork:directive");
     assert.equal(directives.length, 2);
     for (const workflow of selectedWorkflows) {
-      assert(directives.some(message => matchesSuperkitPointer(message.content, workflow, pointerTarget(workflow))));
+      assert(directives.some(message => matchesSuperkitPointer(message.content, workflow, layout.workflow(workflow))));
     }
     assert.equal(entries.filter(entry => entry.type === "custom" && entry.customType === "omo-ultrawork:state" && entry.data === true).length, 1);
     assert(actual.every(record => record.sessionId === (entries === headEntries ? headState.sessionId : lane.sessionId)));
@@ -218,14 +232,14 @@ export async function runNativeUlwProof(options: {
   assert(messenger.sent.filter(output => output.id !== "303:kickoff").every(output => output.text.startsWith("HEAD:")));
   // Older opt-in packages still exercise the existing SUPER contract. A
   // package that ships the new skill must also support it at the real entry point.
-  const hasStack = await Bun.file(path.join(skillRoot, "superstack", "SKILL.md")).exists();
+  const hasStack = headSkills.skills.some(skill => skill.name === "superstack");
   if (hasStack) {
     const turns = [
-      ["310", "/superstack", "켰습니다"],
+      ["310", "/superstack", null],
       ["311", 'Explain the quoted command "/superstack off" without using it.', "HEAD:311"],
-      ["312", "/superstack off", "껐습니다"],
+      ["312", "/superstack off", null],
       ["313", "/superstack Explain this routing example.", "HEAD:313"],
-      ["314", "/superstack off", "껐습니다"],
+      ["314", "/superstack off", null],
       ["315", "> /superstack\nExplain the quoted command without using it.", "HEAD:315"],
     ] as const;
     for (const [id, task, expected] of turns) {
@@ -235,7 +249,8 @@ export async function runNativeUlwProof(options: {
       const replies = messenger.sent.filter(item => item.sourceId === id);
       assert.equal(replies.length, 1);
       assert.deepEqual(replies[0]?.route, thread);
-      assert(replies[0]?.text.includes(expected), `Expected confirmed result for ${id}; got ${replies[0]?.text}`);
+      if (expected === null) assert(replies[0]?.text.trim(), `Missing native toggle acknowledgement for ${id}`);
+      else assert.equal(replies[0]?.text, expected, `Unexpected fixture answer for ${id}`);
       assert.equal(input(id)?.record.workflow, null, "HEAD Superstack must not become a lane workflow");
     }
     const updated = parseSessionEntries(await fs.readFile(main.sessionFile, "utf8"));

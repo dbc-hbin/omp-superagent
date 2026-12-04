@@ -850,6 +850,11 @@ impl Owner {
             .remove("workerMemoryControlVersion")
             .is_some_and(|value| value.as_u64() == Some(1));
         native.remove("prReviewPolicy");
+        // Command ownership is attested by private lifecycle control, never stock RPC.
+        native.remove("managedSuperkitCommands");
+        if identity.pr_review_only {
+            owned.remove("managedSuperkitCommands");
+        }
         native.extend(owned);
         // Only publish the capability attested by this owner's private launch control.
         native.remove("journalCursorControlVersion");

@@ -51,7 +51,7 @@ impl Wire {
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     owner: Arc<Owner>,
     native: Wire,
     control: Wire,
@@ -65,52 +65,68 @@ impl Fixture {
     }
 
     async fn with_identity(identity: OnceLock<Identity>) -> Self {
-        let helper = Helper {
-            bun: OsString::new(),
-            script: PathBuf::new(),
-            manifest: PathBuf::new(),
-            cwd: PathBuf::new(),
-            inventory: None,
-        };
-        Self::with_helper(identity, helper).await
+        Self::with_helper(identity, None).await
     }
 
-    async fn with_helper(identity: OnceLock<Identity>, helper: Helper) -> Self {
-        let (native, pump) = Channel::new(Link::Stdio);
-        let (control, control_pump) = Channel::new(Link::Control);
-        let (observations, queue) = mpsc::channel(OBSERVATION_FRAMES);
-        let (progress, observed) = watch::channel(0);
-        let owner = Arc::new(Owner {
-            native,
-            helper,
-            control: OnceLock::from(control.clone()),
+    async fn with_helper(identity: OnceLock<Identity>, helper: Option<Helper>) -> Self {
+        let (owner, pump, control) = Self::start_control(
             identity,
-            native_pid: 1,
-            state: Mutex::default(),
-            observations,
-            observation_bytes: Arc::new(Semaphore::new(OBSERVATION_BYTES)),
-            observed,
-            inventory_slots: Semaphore::new(INVENTORY_CONCURRENCY),
-        });
+            helper,
+            OBSERVATION_FRAMES,
+            OBSERVATION_BYTES,
+            INVENTORY_CONCURRENCY,
+        );
         let (stock, fake_native) = UnixStream::pair().unwrap();
         let (input, output) = stock.into_split();
         let native_drain = owner.start_native(pump, input, output);
-        let (lifecycle, fake_control) = UnixStream::pair().unwrap();
-        let (input, output) = lifecycle.into_split();
-        let _control_reader = control.start(control_pump, input, output, |_, _| ready(()), ready);
-        let worker = Arc::clone(&owner);
-        tokio::spawn(async move { worker.observe(queue, progress).await });
         let peer = Self::connect(&owner).await;
         Self {
             owner,
             native: Wire::new(fake_native),
-            control: Wire::new(fake_control),
+            control,
             peer,
             native_drain,
         }
     }
 
-    async fn connect(owner: &Arc<Owner>) -> Wire {
+    pub(super) fn start_control(
+        identity: OnceLock<Identity>,
+        helper: Option<Helper>,
+        frames: usize,
+        bytes: usize,
+        inventory_slots: usize,
+    ) -> (Arc<Owner>, Pump, Wire) {
+        let (native, pump) = Channel::new(Link::Stdio);
+        let (control, control_pump) = Channel::new(Link::Control);
+        let (observations, queue) = mpsc::channel(frames);
+        let (progress, observed) = watch::channel(0);
+        let owner = Arc::new(Owner {
+            native,
+            helper: helper.unwrap_or_else(|| Helper {
+                bun: OsString::new(),
+                script: PathBuf::new(),
+                manifest: PathBuf::new(),
+                cwd: PathBuf::new(),
+                inventory: None,
+            }),
+            control: OnceLock::from(control.clone()),
+            identity,
+            native_pid: 1,
+            state: Mutex::default(),
+            observations,
+            observation_bytes: Arc::new(Semaphore::new(bytes)),
+            observed,
+            inventory_slots: Semaphore::new(inventory_slots),
+        });
+        let (lifecycle, fake_control) = UnixStream::pair().unwrap();
+        let (input, output) = lifecycle.into_split();
+        let _control_reader = control.start(control_pump, input, output, |_, _| ready(()), ready);
+        let worker = Arc::clone(&owner);
+        tokio::spawn(async move { worker.observe(queue, progress).await });
+        (owner, pump, Wire::new(fake_control))
+    }
+
+    pub(super) async fn connect(owner: &Arc<Owner>) -> Wire {
         let (host, client) = UnixStream::pair().unwrap();
         owner.connect(host).unwrap();
         let mut peer = Wire::new(client);
@@ -202,7 +218,7 @@ async fn native_forms_are_cancelled_without_a_peer_and_never_forwarded_or_reansw
 }
 
 #[tokio::test]
-async fn stock_state_cannot_advertise_an_unattested_journal_cursor() {
+async fn stock_state_cannot_advertise_unattested_owner_capabilities() {
     let mut fixture = Fixture::new().await;
     assert!(
         fixture
@@ -221,29 +237,34 @@ async fn stock_state_cannot_advertise_an_unattested_journal_cursor() {
             })
             .is_ok()
     );
-    fixture.admit(json!({"type": "get_state", "id": "state"}));
-    let stock = fixture.native.frame().await;
-    fixture
-        .native
-        .reply(
-            &stock,
-            json!({"success": true, "data": {"sessionId": "session", "sessionFile": "/session.jsonl",
-                "journalCursorControlVersion": 1, "journalCursorVersion": 1}}),
-        )
-        .await;
-    let snapshot = fixture.control.frame().await;
-    fixture
-        .control
-        .reply(
-            &snapshot,
-            json!({"success": true, "data": {"hostPid": 1, "sessionId": "session", "sessionFile": "/session.jsonl",
-                "hasOwnedRunningWork": false}}),
-        )
-        .await;
-    let response = fixture.peer.frame().await;
-    assert_eq!(response["success"], true);
-    assert!(response["data"].get("journalCursorVersion").is_none());
-    assert!(response["data"].get("journalCursorControlVersion").is_none());
+    for (id, commands) in [("old-control", None), ("known-absence", Some(json!([])))] {
+        fixture.admit(json!({"type": "get_state", "id": id}));
+        let stock = fixture.native.frame().await;
+        fixture
+            .native
+            .reply(
+                &stock,
+                json!({"success": true, "data": {"sessionId": "session", "sessionFile": "/session.jsonl",
+                    "journalCursorControlVersion": 1, "journalCursorVersion": 1,
+                    "managedSuperkitCommands": ["super"]}}),
+            )
+            .await;
+        let snapshot = fixture.control.frame().await;
+        let mut control_state = json!({"hostPid": 1, "sessionId": "session", "sessionFile": "/session.jsonl",
+            "hasOwnedRunningWork": false});
+        if let Some(commands) = &commands {
+            control_state["managedSuperkitCommands"] = commands.clone();
+        }
+        fixture
+            .control
+            .reply(&snapshot, json!({"success": true, "data": control_state}))
+            .await;
+        let response = fixture.peer.frame().await;
+        assert_eq!(response["success"], true);
+        assert!(response["data"].get("journalCursorVersion").is_none());
+        assert!(response["data"].get("journalCursorControlVersion").is_none());
+        assert_eq!(response["data"].get("managedSuperkitCommands"), commands.as_ref());
+    }
 
     fixture.admit(json!({"type": "get_journal_cursor", "id": "lookup"}));
     let response = fixture.peer.frame().await;

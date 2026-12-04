@@ -1,11 +1,11 @@
 use crate::adapter::EffectError;
-use crate::native_dialog::Answer;
+use crate::native_dialog::{Answer, Dialog};
 
 use super::{
     Core,
     answer_commit::{AnswerEvent, AnswerResponse, ClosedAnswer, answer_key},
     approval::{Pending, Progress, card_key},
-    dialog::Dialog,
+    dialog::matches_answer,
     effects::message_id,
     ingress::{Callback, Inbound, Message},
     model::Identity,
@@ -107,7 +107,7 @@ fn step(pending: &Pending, action: Action) -> Step {
                 selected_options: progress.selected.clone(),
                 custom_input: progress.custom_input.clone(),
             };
-            if pending.approval.decision.is_some() && !question.matches_answer(&answer) {
+            if pending.approval.decision.is_some() && !matches_answer(question, &answer) {
                 return Step::MissingChoice;
             }
             let mut next = progress.clone();

@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { nativeTestCommand } from "./fixtures/native-command";
+import { nativeTestCommand, nativeTestUlwPackage } from "./fixtures/native-command";
 import { dependencies } from "../package.json";
 
 const testedVersion = dependencies["@oh-my-pi/pi-coding-agent"];
@@ -91,4 +91,21 @@ test("native tests require a standalone installation when PATH contains only a d
   mkdirSync(shim, { recursive: true });
   symlinkSync(dependency.executable, join(shim, "omp"));
   await expect(nativeTestCommand({ PATH: shim })).rejects.toThrow("installed stock OMP");
+});
+
+test.each([
+  { OMP_TEST_ULW_EXTENSION: "/retired/superkit-extension" },
+  { OMP_TEST_ULW_EXTENSION: "", OMP_TEST_ULW_PACKAGE: "/selected/omp-superkit" },
+])("a retired Superkit selector fails direct native proof invocation instead of skipping: %j", async selection => {
+  const child = Bun.spawn(
+    [process.execPath, "--no-env-file", "test", join(import.meta.dir, "native-super.test.ts")],
+    { env: { PATH: process.env.PATH, ...selection }, stdout: "ignore", stderr: "pipe" },
+  );
+  const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+  expect(code).toBe(1);
+  expect(stderr).toMatch(/^\w*Error: OMP_TEST_ULW_EXTENSION.*OMP_TEST_ULW_PACKAGE/m);
+});
+
+test.each(["", "./omp-superkit"])("an explicit malformed Superkit directory %j cannot become an opt-out", path => {
+  expect(() => nativeTestUlwPackage({ OMP_TEST_ULW_PACKAGE: path })).toThrow("must be an absolute package directory");
 });

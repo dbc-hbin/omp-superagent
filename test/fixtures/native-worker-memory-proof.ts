@@ -61,6 +61,7 @@ async function embeddingLabels(file: string): Promise<string[]> {
  * Do not give the in-process chat-parity controller a synthetic sink. */
 export async function verifyNativeWorkerMemory(config: Config, options: {
   readonly workerHome: string; readonly workerCwd: string; readonly workerId: string; readonly path: string;
+  readonly managedUlwPath: string;
   readonly directory?: string;
   readonly betweenGenerations?: () => void;
   readonly changeOrigin?: (changed: boolean) => void;
@@ -119,7 +120,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     return row ? JSON.parse(row.value) : null;
   };
   const gateway = await startGateway(config, {
-    messenger, onError: error => errors.push(error), managedUlwPath: join(import.meta.dir, "managed-super"),
+    messenger, onError: error => errors.push(error), managedUlwPath: options.managedUlwPath,
     headEnvironment: { HOME: home, USERPROFILE: home, PATH: path, LC_ALL: "C", PI_CODING_AGENT_DIR: agent, GIT_CONFIG_NOSYSTEM: "1" },
   });
   try {

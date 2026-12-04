@@ -17,11 +17,12 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { nativeDisabledProviders } from "./native-extension";
 import { modelAbortMarker, modelCompactAbortInstructions, modelCompactInstructions, modelCompactMarker, modelCompactSummary,
   modelFixtureModels, modelFixtureProvider, modelHeadJobFixture, modelJudgeMarker, modelRolesMarker } from "./model-selection-extension";
+import { nativeTestUlwPackage } from "./native-command";
 import { requestIds } from "./native-request-envelope";
-import { nativeTestCommand } from "./native-command";
 import { offlineMnemopi } from "./native-memory";
-import { within } from "./native-subprocess";
+import { fixtureManagedUlw, nativeProcessAlive, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./native-subprocess";
 
+const managedUlwPath = nativeTestUlwPackage() ?? fixtureManagedUlw;
 const selectionProviderFixture = path.resolve(import.meta.dir, "model-selection-extension.ts");
 const networkGuardFixture = path.resolve(import.meta.dir, "native-extension.ts");
 const reply = "Socket host smoke response";
@@ -67,36 +68,8 @@ export class RecordingMessenger implements Messenger {
   async stop(): Promise<void> { this.handlers = undefined; }
 }
 
-async function waitFor(predicate: () => boolean, label: string): Promise<void> {
-  const deadline = Date.now() + 40_000;
-  // Native RPC completion and durable SQLite settlement are separate events.
-  // Cooperative drains observe the real condition without relying on filesystem
-  // notifications for native SQLite writes, which this platform does not emit.
-  while (!predicate()) {
-    if (Date.now() >= deadline) throw new Error(`Native runtime did not reach: ${label}`);
-    const drain = Promise.withResolvers<void>();
-    setImmediate(drain.resolve);
-    await drain.promise;
-  }
-}
-
-function alive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-    throw error;
-  }
-}
-
-async function processExited(pid: number): Promise<void> {
-  const deadline = Date.now() + 10_000;
-  while (alive(pid)) {
-    if (Date.now() >= deadline) throw new Error(`Owned native process ${pid} did not exit`);
-    const drain = Promise.withResolvers<void>();
-    setImmediate(drain.resolve);
-    await drain.promise;
-  }
-}
+const processExited = (pid: number) =>
+  waitForNativeCondition(() => !nativeProcessAlive(pid), 10_000, `Owned native process ${pid} did not exit`);
 
 async function nativeModelRoles(connection: HostConnection, token: string): Promise<Record<string, unknown>> {
   const result = Promise.withResolvers<Record<string, unknown>>();
@@ -128,19 +101,10 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
   const modelReason = modelSelection
     ? "The native judge advised the head model; the head independently selected this available text chat model for the isolated lane."
     : "Use the available deterministic local text chat model for the native lifecycle proof.";
-  const nativeCommand = await nativeTestCommand();
-  const natives = process.env.OMP_TEST_NATIVES_DIR;
-  if (natives && !path.isAbsolute(natives)) throw new Error("OMP_TEST_NATIVES_DIR must be absolute");
-  const managedUlwPath = process.env.OMP_TEST_ULW_EXTENSION
-    ? path.dirname(await fs.realpath(path.resolve(process.env.OMP_TEST_ULW_EXTENSION)))
-    : path.resolve(import.meta.dir, "managed-super");
-  const root = await fs.mkdtemp(path.join(await fs.realpath("/tmp"), "osr-"));
-  await fs.chmod(root, 0o700);
-  const home = path.join(root, "home");
-  const agent = path.join(root, "agent");
+  const { command: nativeCommand, root, env: baseEnv, agentDir: agent } = await nativeRuntimeFixture("osr-");
   const headCwd = path.join(root, "head");
   const laneCwd = path.join(root, "topic");
-  for (const directory of [home, agent, headCwd, laneCwd]) privateDirectory(directory);
+  for (const directory of [headCwd, laneCwd]) privateDirectory(directory);
   const middlePreset: LanePresetSnapshot = {
     modelRoles: { default: `${laneModel.provider}/${laneModel.id}`, smol: `${mainModel.provider}/${mainModel.id}`,
       judge: `${modelFixtureProvider}/${modelFixtureModels.judge.id}` }, defaultThinkingLevel: Effort.Minimal,
@@ -174,26 +138,18 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
       compaction: { methodOrder: ["soft"], keepRecentTokens: 1, autoContinue: false },
     } : {}),
   };
-  await fs.writeFile(path.join(agent, "config.yml"), JSON.stringify(agentConfig), { mode: 0o600 });
-  await fs.writeFile(path.join(agent, "models.yml"), JSON.stringify({ providers: modelSelection ? {
+  await writeNativeSettings(agent, JSON.stringify(agentConfig), JSON.stringify({ providers: modelSelection ? {
     [fastModel.provider]: {
       api: "openai-responses", apiKey: "local-test-only", baseUrl: "http://127.0.0.1:1/v1",
       models: [{ id: fastModel.id, name: fastModel.id, contextWindow: 32768, maxTokens: 4096 }],
     },
-  } : {} }), { mode: 0o600 });
+  } : {} }));
   const nativeSettings = new Map(await Promise.all(["config.yml", "models.yml"].map(async name =>
     [name, await fs.readFile(path.join(agent, name))] as const)));
   const unchangedNativeSettings = async () => {
     for (const [name, bytes] of nativeSettings) expect(await fs.readFile(path.join(agent, name))).toEqual(bytes);
   };
-  const env: Record<string, string> = {
-    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, USERPROFILE: home,
-    PI_CODING_AGENT_DIR: agent, PI_NO_TITLE: "1", CI: "true", NO_COLOR: "1",
-    XDG_CONFIG_HOME: path.join(root, "config"), XDG_DATA_HOME: path.join(root, "data"),
-    XDG_CACHE_HOME: path.join(root, "cache"), XDG_STATE_HOME: path.join(root, "state"),
-    OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH: managedUlwPath,
-    TMPDIR: root, TMP: root, TEMP: root, ...(natives ? { PI_NATIVES_DIR: natives } : {}),
-  };
+  const env = { ...baseEnv, OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH: managedUlwPath };
   // Isolate provider credentials without an env -i wrapper, which would discard
   // the pipe owner's private native-control endpoint.
   const command = [...nativeCommand, "-e", networkGuardFixture];
@@ -203,7 +159,6 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
     discord: { tokenEnv: "NATIVE_RUNTIME_DISCORD_TOKEN", ownerId: "1", allowedGuildIds: ["3"], allowedChannelIds: modelSelection ? ["4"] : ["4", "5"] },
   };
   await fs.writeFile(config.path, JSON.stringify(config), { mode: 0o600 });
-  for (const directory of ["run", "sessions/main", "logs"]) privateDirectory(path.join(root, directory));
   const mainPaths = hostPaths(config, "main");
   const headOptions: HostOptions = {
     ...mainPaths, command, cwd: headCwd, env: { ...env, OMP_SUPERAGENT_ROLE: "head" }, extensionPath: providerFixture, managedUlwPath,
@@ -249,10 +204,10 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
   const outbox = () => ledger.query("SELECT id, source_id, route, text, state, remote_id, error FROM outputs ORDER BY sequence").all() as Array<{
     id: string; source_id: string; route: string; text: string; state: string; remote_id: string | null; error: string | null;
   }>;
-  const until = (predicate: () => boolean, label: string) => waitFor(() => {
+  const until = (predicate: () => boolean, label: string) => waitForNativeCondition(() => {
     if (errors.length) throw new AggregateError(errors, "Production runtime reported an error");
     return predicate();
-  }, label);
+  }, 40_000, `Native runtime did not reach: ${label}`);
   const delivered = (id: string) => store.input(id)?.state === "done" && outbox().some(row => row.source_id === id && row.state === "sent");
   const firstHandoff = "handoff:102:lane";
   const report = (id: string) => `report:${id}`;
@@ -773,7 +728,7 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
       expect(store.input(blocked.id)).toMatchObject({ state: "cancelled", target: "main", requestId: cancelledRequestId });
       expect(await initial.client.getState()).toMatchObject({ hostPid: child.pid, sessionId: headState.sessionId, isSettled: true,
         isStreaming: false, hasOwnedRunningWork: false, queuedMessageCount: 0, pendingUiRequests: [] });
-      expect(alive(child.pid!)).toBe(true);
+      expect(nativeProcessAlive(child.pid!)).toBe(true);
       expect(messenger.handlers).toBeDefined();
       expect(store.lane(finalLane.id)).toEqual(laneBeforeStop);
       expect(await runtime.inspect(finalLane.id)).toMatchObject({ state: { hostPid: finalLane.pid, sessionId: firstLane.sessionId, isSettled: true } });
@@ -857,7 +812,7 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
       expect((await nativeModelRoles(initial, "after-lane-stop")).calls).toEqual(beforeLaneStop.calls);
       expect(nativeResults.length).toBe(laneStopResults);
       expect(messenger.handlers).toBeDefined();
-      expect(alive(child.pid!)).toBe(true);
+      expect(nativeProcessAlive(child.pid!)).toBe(true);
       await unchangedNativeSettings();
 
       // The bound paused lane can change its exact model without a prompt or
@@ -1234,7 +1189,7 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
         if (lane.pid) owned.set(lane.id, { socketPath: lane.socketPath, sessionFile: lane.sessionFile, pid: lane.pid });
       }
       for (const host of owned.values()) {
-        if (!alive(host.pid)) continue;
+        if (!nativeProcessAlive(host.pid)) continue;
         let connection: HostConnection | undefined;
         let foreign = false;
         try {
@@ -1251,13 +1206,13 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
           await processExited(host.pid);
         } catch (error) {
           if (foreign) throw error;
-          if (alive(host.pid)) process.kill(host.pid, "SIGKILL");
+          if (nativeProcessAlive(host.pid)) process.kill(host.pid, "SIGKILL");
           await processExited(host.pid);
         } finally { await connection?.close(); }
       }
     } finally {
       for (const connection of connections) await connection.close();
-      if (child?.pid && alive(child.pid)) process.kill(child.pid, "SIGKILL");
+      if (child?.pid && nativeProcessAlive(child.pid)) process.kill(child.pid, "SIGKILL");
       ledger.close();
       store.close();
       presetSettings?.cancelPendingSaves();

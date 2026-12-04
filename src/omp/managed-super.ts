@@ -16,6 +16,7 @@ const hash = /^[0-9a-f]{40,64}$/;
 const sha256 = /^[0-9a-f]{64}$/;
 const releaseVersion = /^v(\d+\.\d+\.\d+)$/;
 const officialReleaseApi = "https://api.github.com/repos/dbc-hbin/omp-superkit/releases/latest";
+const officialTagApi = /^https:\/\/api\.github\.com\/repos\/dbc-hbin\/omp-superkit\/releases\/tags\/(v[0-9]+\.[0-9]+\.[0-9]+)$/;
 const releaseTokenEnv = "OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN";
 export const MANAGED_ULW_ENV = "OMP_SUPERAGENT_MANAGED_ULW_PATH";
 // Only explicitly injected fixtures propagate. The per-Host revision marker above
@@ -50,7 +51,12 @@ interface PackageManifest {
   dependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
 }
-export interface ManagedUlwOptions { manifestPath?: string; root?: string }
+export interface ManagedUlwOptions {
+  manifestPath?: string;
+  root?: string;
+  releaseTag?: string;
+  releaseSha256?: string;
+}
 
 function isManagedUlwPackageName(name: string | undefined): boolean {
   return name === "omp-superkit" || name === "omp-ulw";
@@ -204,7 +210,8 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 async function latestRelease(manifest: UlwManifest, root: string): Promise<ReleaseIdentity & { readonly url: string }> {
-  const token = manifest.releaseApi === officialReleaseApi ? process.env[releaseTokenEnv] : undefined;
+  const pinnedTag = officialTagApi.exec(manifest.releaseApi)?.[1];
+  const token = manifest.releaseApi === officialReleaseApi || pinnedTag ? process.env[releaseTokenEnv] : undefined;
   // Keep GitHub's access token opaque; only reject characters unsafe in an HTTP header.
   if (token && /[\p{Cc}\s]/u.test(token)) throw new Error(`Invalid ${releaseTokenEnv}`);
   const data: unknown = JSON.parse(await download(manifest.releaseApi, {
@@ -216,17 +223,30 @@ async function latestRelease(manifest: UlwManifest, root: string): Promise<Relea
   const version = typeof tag === "string" ? releaseVersion.exec(tag)?.[1] : undefined;
   if (!record(data) || typeof tag !== "string" || !version || data.draft !== false || data.prerelease !== false ||
       !Array.isArray(data.assets)) throw new Error("ULW upstream did not advertise a stable GitHub release");
+  if (pinnedTag && tag !== pinnedTag) throw new Error(`Expected Superkit release ${pinnedTag}, got ${tag}`);
   const assets: unknown[] = data.assets;
-  const matches = assets.filter(asset => record(asset) && asset.name === `omp-superkit-${version}.zip`);
+  const zips = assets.filter((asset): asset is Record<string, unknown> & { name: string } =>
+    record(asset) && typeof asset.name === "string" && /\.zip$/i.test(asset.name));
+  const standard = zips.filter(asset => asset.name === `omp-superkit-${version}.zip`);
+  // Prefer the published convention when there are also auxiliary ZIPs.
+  // Otherwise a unique attached ZIP can be renamed; its contents still have
+  // to pass package identity, checksum, and native compatibility verification.
+  const matches = standard.length ? standard : zips;
   const [asset] = matches;
-  const digest = record(asset) && typeof asset.digest === "string" ? /^sha256:([0-9a-f]{64})$/.exec(asset.digest)?.[1] : undefined;
-  if (matches.length !== 1 || !digest || !record(asset) || typeof asset.browser_download_url !== "string" ||
+  const digest = typeof asset?.digest === "string" ? /^sha256:([0-9a-f]{64})$/.exec(asset.digest)?.[1] : undefined;
+  if (matches.length !== 1 || !digest || typeof asset?.browser_download_url !== "string" ||
       !/^https?:\/\//.test(asset.browser_download_url))
     throw new Error(`Superkit release ${tag} does not have a unique packaged ZIP with a SHA-256 digest`);
   return { tag, sha256: digest, url: asset.browser_download_url };
 }
 
-async function unpackRelease(release: ReleaseIdentity & { readonly url: string }, stage: string, timeout: number): Promise<string> {
+/** Resolve the same release identity the installer would select, without writing anything. */
+export async function managedUlwLatestIdentity(manifestPath?: string): Promise<ReleaseIdentity> {
+  const { tag, sha256: digest } = await latestRelease(readUlwManifest(manifestPath), process.cwd());
+  return { tag, sha256: digest };
+}
+
+async function unpackRelease(release: ReleaseIdentity & { readonly url: string }, stage: string, timeout: number) {
   const zip = join(stage, "release.zip");
   await download(release.url, { cwd: stage, timeout, args: ["--max-filesize", "67108864", "--output", zip] });
   const checksum = createHash("sha256");
@@ -235,10 +255,19 @@ async function unpackRelease(release: ReleaseIdentity & { readonly url: string }
   const unpacked = join(stage, "unpacked");
   await mkdir(unpacked, { mode: 0o700 });
   await run(["unzip", "-q", zip, "-d", unpacked], stage, timeout);
-  const packagePath = join(unpacked, "omp-superkit");
-  if (!(await lstat(packagePath)).isDirectory()) throw new Error("Superkit ZIP does not contain an omp-superkit package directory");
-  await checkLinks(packagePath);
-  return packagePath;
+  const entries = await readdir(unpacked, { withFileTypes: true });
+  const candidates = [unpacked, ...entries.filter(entry => entry.isDirectory()).map(entry => join(unpacked, entry.name))]
+    .flatMap(packagePath => {
+      const path = join(packagePath, "package.json");
+      if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return [];
+      const pkg = JSON.parse(readFileSync(path, "utf8")) as PackageManifest;
+      return isManagedUlwPackageName(pkg?.name) ? [{ packagePath, pkg }] : [];
+    });
+  const [candidate] = candidates;
+  if (candidates.length !== 1 || !candidate)
+    throw new Error("Superkit ZIP must contain one package at its root or under one wrapper directory");
+  await checkLinks(candidate.packagePath);
+  return candidate;
 }
 async function immutableTree(directory: string): Promise<void> {
   for (const entry of await readdir(directory, { withFileTypes: true })) {
@@ -259,13 +288,14 @@ async function checkLinks(directory: string, root = directory): Promise<void> {
   }
 }
 async function probe(packagePath: string, stage: string, manifest: UlwManifest): Promise<void> {
-  const home = join(stage, "probe-home");
-  await mkdir(home, { mode: 0o700 });
+  const probeHome = join(stage, "probe-home");
+  await mkdir(probeHome, { mode: 0o700 });
+  const home = await realpath(probeHome);
   const env: Record<string, string> = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, USERPROFILE: home,
     PI_CODING_AGENT_DIR: join(home, "agent"), XDG_CONFIG_HOME: join(home, "config"),
     XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), CI: "true", NO_COLOR: "1" };
   if (process.env.PI_NATIVES_DIR) env.PI_NATIVES_DIR = process.env.PI_NATIVES_DIR;
-  await run([process.execPath, fileURLToPath(new URL("../managed-super-probe.ts", import.meta.url)), packagePath],
+  await run([process.execPath, "--no-env-file", fileURLToPath(new URL("../managed-super-probe.ts", import.meta.url)), packagePath],
     home, manifest.probeTimeoutMs, { env });
 }
 
@@ -663,6 +693,13 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
 /** Serialized source preparation only. No Gateway, account adapter, or Host starts here. */
 export async function updateManagedUlw(options: ManagedUlwOptions = {}): Promise<ManagedUlwStatus> {
   const manifest = readUlwManifest(options.manifestPath);
+  if (options.releaseTag !== undefined) {
+    if (!releaseVersion.test(options.releaseTag) || manifest.releaseApi !== officialReleaseApi)
+      throw new Error("A Superkit test release must be an exact stable tag from the official repository");
+    manifest.releaseApi = new URL(`tags/${options.releaseTag}`, officialReleaseApi).href;
+  }
+  if (options.releaseSha256 !== undefined && !sha256.test(options.releaseSha256))
+    throw new Error("Expected a SHA-256 for the selected Superkit release");
   const root = rootFor(options, manifest);
   await mkdir(dirname(root), { recursive: true });
   await initialize(root);
@@ -692,6 +729,8 @@ export async function updateManagedUlw(options: ManagedUlwOptions = {}): Promise
       const latest = await latestRelease(manifest, root);
       const release = { tag: latest.tag, sha256: latest.sha256 };
       upstreamReleaseTag = release.tag;
+      if (options.releaseSha256 !== undefined && release.sha256 !== options.releaseSha256)
+        throw new Error(`Superkit release ${release.tag} does not match the selected test ZIP digest`);
       const ref = `refs/tags/${release.tag}`;
       const remote = await git(["ls-remote", "--exit-code", "--", manifest.repository, ref, `${ref}^{}`]);
       const refs = new Map(remote.split("\n").map(line => {
@@ -732,15 +771,16 @@ export async function updateManagedUlw(options: ManagedUlwOptions = {}): Promise
         }
         if (!preparedRepository) {
           await mkdir(distribution, { mode: 0o700 });
-          await rename(await unpackRelease(latest, stage, manifest.commandTimeoutMs), packagePath);
+          const unpacked = await unpackRelease(latest, stage, manifest.commandTimeoutMs);
+          await rename(unpacked.packagePath, packagePath);
           const pkgPath = join(packagePath, "package.json");
-          const pkg = JSON.parse(await readFile(pkgPath, "utf8")) as PackageManifest;
+          const { pkg } = unpacked;
           pkg.omp = { ...pkg.omp, skills: pkg.omp?.skills ?? ["./skills"] };
           await writeFile(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+          validateManagedUlwPackage(packagePath);
           if (Object.keys(pkg.dependencies ?? {}).length || Object.keys(pkg.optionalDependencies ?? {}).length) {
             await run([process.execPath, "install", "--production", "--ignore-scripts", "--frozen-lockfile"], packagePath, manifest.commandTimeoutMs);
           }
-          validateManagedUlwPackage(packagePath);
           await checkLinks(packagePath);
         }
         await probe(packagePath, stage, manifest);

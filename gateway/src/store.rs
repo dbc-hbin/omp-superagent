@@ -16,9 +16,10 @@ mod discord_intake;
 pub(crate) mod discord_presence;
 mod hibernation;
 mod ingress;
+pub(crate) mod purpose_request;
 mod restart;
 mod rotation;
-pub(crate) mod slack_context;
+mod slack_context;
 #[cfg(test)]
 mod tests;
 
@@ -49,30 +50,19 @@ impl Store {
             .context("Acquiring Gateway ownership lock")?;
         let mut db = Connection::open(&path)?;
         db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch(
+        db.execute_batch(concat!(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS gateway_events (
-               sequence INTEGER PRIMARY KEY AUTOINCREMENT, identity TEXT NOT NULL UNIQUE,
-               data TEXT NOT NULL, received_at INTEGER NOT NULL,
-               delivered_at INTEGER, delivery_error TEXT, attempted_at INTEGER
-             );
-             CREATE INDEX IF NOT EXISTS gateway_events_pending ON gateway_events(delivered_at, sequence);
-             CREATE INDEX IF NOT EXISTS gateway_events_group_day ON gateway_events(
+             PRAGMA synchronous = FULL;",
+            include_str!("store/schema.sql"),
+            "CREATE INDEX IF NOT EXISTS gateway_events_group_day ON gateway_events(
                json_extract(data,'$.request.route.platform'),
                json_extract(data,'$.request.route.guildId'),
                json_extract(data,'$.request.route.channelId'), received_at
              ) WHERE identity LIKE 'group:%';
-             CREATE TABLE IF NOT EXISTS gateway_effects (
-               id TEXT PRIMARY KEY, operation TEXT NOT NULL, arguments TEXT NOT NULL,
-               state TEXT NOT NULL CHECK(state IN ('attempted','complete')),
-               result TEXT
-             );
              CREATE INDEX IF NOT EXISTS gateway_effects_send_output ON gateway_effects(
                CASE WHEN json_valid(arguments) THEN json_extract(arguments, '$[0].id') END
              ) WHERE operation = 'send';",
-        )?;
+        ))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempted: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('gateway_events') WHERE name='attempted_at')",
@@ -80,18 +70,9 @@ impl Store {
             |row| row.get(0),
         )?;
         if !attempted {
-            tx.execute_batch(
-                "ALTER TABLE gateway_events ADD COLUMN attempted_at INTEGER;
-                 UPDATE gateway_events SET attempted_at=received_at
-                 WHERE delivered_at IS NULL AND identity LIKE 'answer:%';",
-            )?;
+            tx.execute_batch(include_str!("store/ingress/add_attempted_at.sql"))?;
         }
-        tx.execute(
-            "UPDATE gateway_events SET attempted_at=COALESCE(attempted_at,delivered_at,received_at),
-             delivered_at=NULL,delivery_error='unresolved' WHERE delivery_error='Head rejected admitted event'",
-            [],
-        )?;
-        ingress::recovery::create(&tx)?;
+        ingress::recovery::upgrade(&tx)?;
         tx.commit()?;
         discord_intake::create(&db)?;
         discord_presence::create(&db)?;

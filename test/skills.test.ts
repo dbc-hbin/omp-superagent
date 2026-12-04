@@ -1,8 +1,9 @@
 import { test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { nativeTestUlwPackage } from "./fixtures/native-command";
 
-const ulwPath = process.env.OMP_TEST_ULW_EXTENSION ? path.resolve(process.env.OMP_TEST_ULW_EXTENSION) : undefined;
+const ulwPath = nativeTestUlwPackage();
 // Each composition run already verifies the default tool selection. Keep the
 // standalone run for explicit exclusions and native prompts without Superkit.
 const defaultOrders = ulwPath ? ["ulw-first", "superagent-first"] as const : ["standalone"] as const;

@@ -26,7 +26,7 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import type { LaneModel, LanePresetSnapshot } from "./contracts";
 import { MANAGED_ULW_ENV } from "./omp/managed-super";
 import { effectiveManagedMemory, memoryBlockReason } from "./omp/managed-memory";
-import { verifyHostSuperkit } from "./omp/host-superkit";
+import { managedSuperkitCommandNames, verifyHostSuperkit } from "./omp/host-superkit";
 import { isPrReviewInferenceModel, prReviewModelChoices } from "./pr/pr-review-models";
 import { HEAD_ROTATION_GUARD, HEAD_ROTATION_PROBE, HEAD_SLEEP_PROBE_READY, type HeadLifecycleMode,
   type HeadSleepProbeReadyEvent, type RotationGuardEvent, type RotationNative, type RotationProbeEvent } from "./runtime/head-rotation";
@@ -838,6 +838,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
       // Only an owner that implements the cursor command can advertise it to peers.
       const active = session.model;
       return { ...ownerIdentity(ownership.identity), loadedSuperkitPath, prReviewPolicy, settingsScope: "session", modelSettings: snapshot(),
+        ...(!reviewCwd && loadedSuperkitPath && { managedSuperkitCommands: managedSuperkitCommandNames(session, loadedSuperkitPath) }),
         ...(process.env.OMP_SUPERAGENT_ROLE === "lane" && !reviewCwd && {
           laneModelAvailable: active && availableLaneModel(session, active) ? { provider: active.provider, id: active.id } : null,
         }),

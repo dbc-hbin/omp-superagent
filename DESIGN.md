@@ -245,21 +245,26 @@ surface. Do not patch or build OMP, use the in-tree SDK as the CLI, or use a
 runtime wrapper in place of the native CLI.
 
 [CI](https://github.com/dbc-hbin/omp-superagent/actions/workflows/ci.yml)
-selects one latest official OMP tag per run for the Linux x64 and macOS ARM64
-source tests, including the weekly schedule and manual `source_only` runs.
-A full rerun repeats the lookup and can select a different tag under the same
-Actions run ID. CI does not fall back or change SDK pins. Full runs also build and
-verify a fresh install of the current npm payload on Linux and macOS on both
-architectures. They do not reinstall a historical npm release; see the
+selects the latest stable official OMP and Superkit once at the start of every
+run, including PRs and `main`. Both source runners and the SSH worker use the
+selected pair. Superkit selection uses the packaged installer's [release
+source](upstream/super.json) and checks the same ZIP digest in every job.
+Outside the schedule and manual source-only mode, CI also builds, link-checks
+and installs the npm payload on all four platforms. Postinstall receives the
+selected identity rather than resolving a second latest release midway through
+the run. Failed compatibility checks do not fall back or change the SDK pin.
+CI does not reinstall a historical npm release; see the
 [packaging procedure](docs/OPERATIONS.en.md#source-and-npm-releases).
 Locally, `bun run test:ci` uses the installed CLI, `bun run test:baseline` downloads
-and verifies the SDK-matched official binary, and `bash scripts/test-omp.sh <release-tag>`
-reproduces checks for a particular release, including older releases such as OMP 18.
+the SDK-matched official binary, and `bash scripts/test-omp.sh <release-tag>`
+selects an explicit OMP version. All three prepare the latest stable Superkit
+in a temporary root by default.
 These local fixtures cover native RPC/Host, Gateway and setup surfaces; they do not
 prove live messenger accounts, provider requests or costs, or login/reboot behavior.
 Treat CI configuration as a test matrix, not a test result. For the exact commit
 or project tag, record the Actions run ID and attempt number and the OMP tag
-printed on the `Testing stock OMP` log line. Past evidence, such as the
+printed on the `Testing stock OMP` log line and the Superkit release tag and
+revision printed during preparation. Past evidence, such as the
 [v0.1.3 tag run](https://github.com/dbc-hbin/omp-superagent/actions/runs/44695941397),
 applies only to that release's configured checks, not to later OMP versions.
 

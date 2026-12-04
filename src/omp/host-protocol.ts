@@ -30,6 +30,8 @@ export type HostState = RpcSessionState & {
   adapterOwnerPid: number;
   adapterProtocol: "owned-stock-stdio-v1";
   readonly loadedSuperkitPath?: string;
+  /** Missing on old Hosts; an empty list attests that no supported command is currently owned. */
+  readonly managedSuperkitCommands?: readonly string[];
   readonly workerCheckoutProof?: WorkerCheckoutProof;
   readonly prReviewPolicy?: { readonly version: 1; readonly cwd: string; readonly modelApi: string };
   readonly journalCursorVersion?: 1;

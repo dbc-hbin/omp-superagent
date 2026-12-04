@@ -3,9 +3,10 @@ use std::collections::HashSet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::native_dialog::{Dialog, Question};
 use crate::picker::PREFIX;
 
-use super::dialogs::{Dialog, PAGE, Question};
+use super::dialogs::PAGE;
 use super::model::{ComponentRow, Interaction, utf16};
 use super::rest::broken;
 use super::{
@@ -66,7 +67,7 @@ impl Callback {
 }
 
 fn selected_labels(question: &Question, values: &[String]) -> Effect<Vec<String>> {
-    if (!question.multi.unwrap_or_default() && values.len() > 1)
+    if (!question.multi && values.len() > 1)
         || values.iter().collect::<HashSet<_>>().len() != values.len()
     {
         return Err(invalid());
@@ -84,7 +85,7 @@ fn selected_labels(question: &Question, values: &[String]) -> Effect<Vec<String>
 
 fn answer(question: &Question, draft: &Draft, decision: bool) -> Effect<Value> {
     if decision
-        && !question.multi.unwrap_or_default()
+        && !question.multi
         && (draft.selected.len() + usize::from(draft.custom_input.is_some()) != 1)
     {
         return Err(invalid());
@@ -329,7 +330,7 @@ impl State {
                 let single = match &pending.dialog {
                     Dialog::Ask { questions } => questions
                         .get(pending.draft.question)
-                        .is_some_and(|q| !q.multi.unwrap_or_default()),
+                        .is_some_and(|question| !question.multi),
                     Dialog::Confirm { .. }
                     | Dialog::Input(_)
                     | Dialog::Editor(_)

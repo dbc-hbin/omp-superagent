@@ -1,11 +1,15 @@
 use serde_json::{Value, json};
 
-use crate::{adapter::EffectError, native_dialog::Answer, store::answer_digest};
+use crate::{
+    adapter::EffectError,
+    native_dialog::{Answer, Dialog},
+    store::answer_digest,
+};
 
 use super::{
     Core,
     approval::{AnswerBinding, Pending, card_key},
-    dialog::Dialog,
+    dialog::matches_answer,
     model::Route,
 };
 
@@ -39,7 +43,7 @@ impl AnswerResponse {
                         && answers
                             .iter()
                             .zip(questions)
-                            .all(|(answer, question)| question.matches_answer(answer)) => {}
+                            .all(|(answer, question)| matches_answer(question, answer)) => {}
                 _ => return Err(invalid()),
             }
         }
