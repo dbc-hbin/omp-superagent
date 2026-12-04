@@ -244,6 +244,12 @@ are unchanged. Failures are never reused. Host initialization checks the real RP
 surface. Do not patch or build OMP, use the in-tree SDK as the CLI, or use a
 runtime wrapper in place of the native CLI.
 
+The opt-in [`omp-update` operator command](src/operator/omp-update.ts) stages official
+stable binaries under a private directory, verifies the release digest and CLI
+capabilities, and atomically switches `omp` to the selected version. Existing
+processes keep the executable they launched; new Hosts follow the link.
+Superagent neither schedules updates nor restarts a Host to activate one.
+
 [CI](https://github.com/dbc-hbin/omp-superagent/actions/workflows/ci.yml)
 selects the latest stable official OMP and Superkit once at the start of every
 run, including PRs and `main`. Both source runners and the SSH worker use the

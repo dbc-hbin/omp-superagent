@@ -24,6 +24,7 @@ Usage:
   omp-sa group [REQUEST_ID] --config FILE
   omp-sa stop [main|LANE_ID] --config FILE
   omp-sa doctor --config FILE
+  omp-sa omp-update --directory ABSOLUTE_DIR
   omp-sa discord-commands --config FILE [--apply]
   omp-sa telegram-commands --config FILE [--language CODE] [--apply]
   omp-sa slack-commands --config FILE --manifest-token-env NAME [--apply]
@@ -42,6 +43,7 @@ Setup and service lifecycle:
   On first setup, if no native Judge model is configured, setup explains how to select one in ordinary OMP
   (/models > Roles > Judge); it does not choose a model for you.
   doctor checks native prerequisites, the effective memory backend and credential presence without changing settings or logging in.
+  omp-update selects a verified stable OMP for future Host starts; it does not change the config or restart a Host.
   start launches a detached Gateway and one HEAD, activating ALL configured messengers. No autostart is installed.
   start can return before HEAD can accept work. Check head.ready and head.initialization in the start response
   (gateway.head in status); initial high/middle/low model presets must be verified before queued work runs.
@@ -340,6 +342,14 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   if (args[0] === "worker") { await workerCommand(args.slice(1)); return; }
   if (!args.length || args.includes("--help") || args[0] === "help") { console.log(HELP); return; }
   const [command] = args;
+  if (command === "omp-update") {
+    const [, flag, directory] = args;
+    if (args.length !== 3 || flag !== "--directory" || !directory || !isAbsolute(directory))
+      throw new Error("Usage: omp-sa omp-update --directory ABSOLUTE_DIR");
+    const { updateOmp } = await import("./operator/omp-update");
+    printJson(await updateOmp(directory));
+    return;
+  }
   if (!["setup", "start", "install", "uninstall", "status", "group", "stop", "doctor", "discord-commands", "telegram-commands", "slack-commands"].includes(command!)) throw new Error(`Unknown command: ${command}`);
   const configAt = args.indexOf("--config");
   const configFile = args[configAt + 1];
