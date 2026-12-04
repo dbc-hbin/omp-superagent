@@ -357,33 +357,50 @@ async fn rich_sideband_drafts_with_unusable_text_receive_no_text_results() {
 #[tokio::test]
 async fn sideband_heartbeat_survives_select_cancellation_and_requires_a_pong() {
     let (socket, mut peer) = socket_pair().await;
-    tokio::time::pause();
     let mut client = control(socket);
-
-    let mut receive = Box::pin(client.recv());
-    let ping = tokio::select! {
-        message = peer.next() => message.unwrap().unwrap(),
-        result = &mut receive => panic!("sideband terminated before first ping: {result:?}"),
+    // Advance deadlines explicitly, but never let Tokio auto-advance a pong
+    // deadline while the kernel still has a loopback frame to deliver.
+    let elapse = |duration| async move {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
     };
+
+    elapse(PING_INTERVAL).await;
+    let mut receive = Box::pin(client.recv());
+    let ping = bounded(async {
+        tokio::select! {
+            message = peer.next() => message.unwrap().unwrap(),
+            result = &mut receive => panic!("sideband terminated before first ping: {result:?}"),
+        }
+    })
+    .await;
     assert!(matches!(ping, Message::Ping(_)));
     // Tungstenite queues a matching pong on the server when the ping is read.
     // Cancel the in-flight recv before flushing it, as the media select can.
     drop(receive);
     bounded(peer.flush()).await.unwrap();
+    send(&mut peer, json!({"type":"session.started"})).await;
+    // Observing the following frame proves the client consumed the pong in
+    // wire order before the clock is moved to the next heartbeat.
+    assert_eq!(bounded(client.recv()).await.unwrap(), ControlEvent::Started);
 
+    elapse(PING_INTERVAL).await;
     let mut receive = Box::pin(client.recv());
-    let next_ping = tokio::select! {
-        message = peer.next() => message.unwrap().unwrap(),
-        result = &mut receive => panic!("matching pong did not renew the sideband: {result:?}"),
-    };
+    let next_ping = bounded(async {
+        tokio::select! {
+            message = peer.next() => message.unwrap().unwrap(),
+            result = &mut receive => panic!("matching pong did not renew the sideband: {result:?}"),
+        }
+    })
+    .await;
     assert!(matches!(next_ping, Message::Ping(_)));
     assert_ne!(ping, next_ping);
 
     // Do not flush the automatic second pong.
-    let error = timeout(PONG_TIMEOUT + Duration::from_secs(1), receive)
-        .await
-        .expect("missing pong was not detected by the configured deadline")
-        .unwrap_err();
+    drop(receive);
+    elapse(PONG_TIMEOUT).await;
+    let error = bounded(client.recv()).await.unwrap_err();
     assert!(error.to_string().contains("heartbeat timed out"));
 }
 
