@@ -222,6 +222,117 @@ saves the discovered absolute path. For another installation, put its executable
 `command[0]`; a relative path containing a slash is resolved against the configuration file's
 directory. Installing or running Superagent does not download OMP or build it from source.
 
+### Opt In to Stable OMP Updates
+
+On macOS or Linux (arm64 or x64), run `omp-sa omp-update --directory ABSOLUTE_DIR` explicitly
+to install the latest official stable OMP release. Choose a dedicated absolute directory
+with an existing parent; the command creates the directory privately if it is missing.
+It verifies the GitHub asset's size and SHA-256 and checks the OMP CLI's metadata and
+capabilities before pointing `<DIR>/omp` at the immutable versioned executable. Earlier
+releases stay in place. The command does not edit configuration or restart anything.
+
+To switch an existing installation, use the [upgrade runbook](#update-an-existing-installation)
+to stop and verify the affected Gateway/HEAD and Hosts. Set only `command[0]` to the printed
+`<DIR>/omp` symlink path, not its versioned target; keep all existing arguments. Run
+`omp-sa doctor --config FILE`, then [restore only previously running Gateways](#restore-only-what-was-running).
+After this cutover, later updates take effect for newly started Hosts, including a waking
+HEAD. A resident Host keeps running its original version until it exits.
+
+#### Optional macOS schedule
+
+After the manual cutover, you can schedule the same command as an unprivileged LaunchAgent.
+Create `~/Library/LaunchAgents` if needed and save the plist below there as
+`local.omp-sa.omp-update.plist`. Replace the example paths with the fixed absolute paths
+to your existing Bun executable, the installed package's (or checkout's) `src/cli.ts`, and
+the same update directory. launchd does not expand `~` or shell variables inside `ProgramArguments`.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.omp-sa.omp-update</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/absolute/path/to/bin/bun</string>
+    <string>--no-env-file</string>
+    <string>/absolute/path/to/omp-superagent/src/cli.ts</string>
+    <string>omp-update</string>
+    <string>--directory</string>
+    <string>/absolute/path/to/omp-stable</string>
+  </array>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>StartInterval</key>
+  <integer>1800</integer>
+  <key>StandardErrorPath</key>
+  <string>/absolute/path/to/omp-stable/update.log</string>
+</dict>
+</plist>
+```
+
+From the logged-in operator account, load it with:
+
+```sh
+/bin/launchctl bootstrap "gui/$(/usr/bin/id -u)" \
+  "$HOME/Library/LaunchAgents/local.omp-sa.omp-update.plist"
+```
+
+Loading registers a 30-minute interval; it does not request an immediate install
+or a Gateway restart. `omp-sa setup` does not install OMP, and neither `setup` nor
+`omp-update` installs a LaunchAgent. If a scheduled update fails, the active
+executable stays in place; see `update.log` in the private update directory.
+To stop future runs, boot out the job and remove only its plist so it will not load
+again at login. Leave the symlink and all downloaded releases in place.
+
+```sh
+/bin/launchctl bootout "gui/$(/usr/bin/id -u)/local.omp-sa.omp-update" &&
+  /bin/rm "$HOME/Library/LaunchAgents/local.omp-sa.omp-update.plist"
+```
+
+#### Optional Linux schedule
+
+On a Linux system with a running user systemd manager, save these two units in
+`~/.config/systemd/user/` after the manual cutover. Keep the absolute paths to Bun,
+the installed `src/cli.ts`, and the same private update directory. Quote paths
+that contain spaces inside `ExecStart`. Do not run the units as root.
+
+`omp-sa-omp-update.service`:
+
+```ini
+[Unit]
+Description=Check for a stable OMP release for Superagent
+
+[Service]
+Type=oneshot
+ExecStart=/absolute/path/to/bin/bun --no-env-file /absolute/path/to/omp-superagent/src/cli.ts omp-update --directory /absolute/path/to/omp-stable
+```
+
+`omp-sa-omp-update.timer`:
+
+```ini
+[Timer]
+OnActiveSec=30min
+OnUnitActiveSec=30min
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now omp-sa-omp-update.timer
+systemctl --user list-timers omp-sa-omp-update.timer
+```
+
+The first check is scheduled for 30 minutes after activation. The timer only
+runs while that account's systemd user manager is active; running after logout
+requires the machine's normal policy for persistent user services. Review any
+failure with `journalctl --user -u omp-sa-omp-update.service`. Disable future
+checks with `systemctl --user disable --now omp-sa-omp-update.timer`; this keeps
+the selected binary and does not stop any Host.
+
 ### Update an Existing Installation
 
 **Do not replace files while an affected process can still use them.** Schedule a quiet
@@ -1172,7 +1283,8 @@ Relative paths for state and working directories, and relative executable paths 
 in `command[0]`, are resolved relative to the configuration file. The rest of the `command`
 arguments are not rewritten this way. An absolute executable path is recommended.
 Do not point to an OMP CLI in a source checkout or a locally patched binary. Use a supported,
-separately installed stock CLI.
+separately installed stock CLI. If you [opt in to stable OMP updates](#opt-in-to-stable-omp-updates),
+use the printed symlink.
 
 The example values `maxHosts: 4`, `maxSubagents: 8`, and `idleMs: 300000` are adjustable examples,
 not hard-coded defaults. This example budgets up to three lanes in addition to the head, with task
