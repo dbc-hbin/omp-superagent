@@ -2203,7 +2203,8 @@ CI·기준판 테스트·릴리즈 스크립트는 소스 checkout 전용이며 
 `bun pm pack --ignore-scripts`로 준비된 npm 패키지를 만든다. 네이티브 파일·고지와 실행
 권한을 확인하며 `dist/omp-superagent-<version>.tar.gz`, `.tgz`와 각각의 `.sha256`을
 만든다. 인자 없는 명령은 게시하지 않는다.
-승인받은 새 버전 태그를 원격에 푸시하면 CI가 최신 공식 OMP와 고정된 Superkit으로 Linux/macOS 소스 테스트를 실행한다.
+승인받은 새 버전 태그를 원격에 푸시하면 CI가 해당 실행에 사용할 최신 공식 OMP와 Superkit을 한 번 선택한다.
+Linux/macOS 소스 테스트와 네 플랫폼의 npm 패키지 설치 검증은 같은 Superkit 릴리스를 사용한다.
 과거 npm 릴리즈를 다시 설치하거나 그 버전에서의 제자리 업그레이드를 재현하지는 않는다.
 이 테스트와 네 플랫폼에서 OMP 없이 현재 npm 패키지를 새로 설치하는 검증이 모두 통과하면
 `bun run release --publish`로 **검증한 배포 파일을 다시 빌드하지 않고** GitHub Release에 게시한다.

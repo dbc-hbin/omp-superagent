@@ -2685,9 +2685,10 @@ notices and verifies executable permissions. It produces `dist/omp-superagent-<v
 and `dist/omp-superagent-<version>.tgz`, plus a `.sha256` for each. The command without arguments
 does not publish anything.
 
-After an approved new version tag is pushed to the remote, CI must pass the Linux and macOS
-source tests with the latest official OMP and pinned Superkit baseline and a fresh installation of the current npm
-package without OMP on all four platforms. CI does not install a historical npm predecessor
+After an approved new version tag is pushed to the remote, CI selects the latest
+official OMP and Superkit releases once for that run. The Linux and macOS source
+tests and the fresh npm package installs without OMP on all four platforms must pass
+with that Superkit release. CI does not install a historical npm predecessor
 or replay an in-place npm upgrade. CI then runs `bun run release --publish` to publish
 **the verified artifacts without rebuilding them** to GitHub Releases. A separate npm job
 downloads the same `.tgz` from that release, verifies
