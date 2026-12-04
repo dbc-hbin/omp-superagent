@@ -1,4 +1,5 @@
-import { statSync, watch, type FSWatcher } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import type { PresetSyncOutcome } from "../omp/native-presets";
 import { presetWatchState } from "./preset-watch-paths";
 
@@ -25,8 +26,9 @@ export class PresetRoleSync {
   private presetSyncRetryCount = 0;
   private presetWatchPaths: readonly string[] = [];
   private presetWatchSnapshot = "";
+  private presetWatchContents = "";
   private readonly presetWatchers: FSWatcher[] = [];
-  private presetWatchFingerprint?: string;
+  private presetWatchMetadata?: string;
 
   constructor(private readonly adapters: PresetRoleSyncAdapters, private readonly lifecycle: {
     readonly canWrite: () => boolean;
@@ -43,13 +45,14 @@ export class PresetRoleSync {
     readonly canStart: () => boolean;
     readonly canWrite: () => boolean;
   }): Promise<void | PresetSyncOutcome> | undefined {
+    if (this.stopped) return;
     if (preserveSelection) {
       this.nextPresetSync = Date.now() + presetSyncFallbackIntervalMs;
       return;
     }
     if (!this.adapters.syncPresetRoles || !gate.canStart()) return;
     this.nextPresetSync = Date.now() + presetSyncFallbackIntervalMs;
-    return this.adapters.syncPresetRoles(gate.canWrite).catch(this.lifecycle.report);
+    return this.adapters.syncPresetRoles(() => !this.stopped && gate.canWrite()).catch(this.lifecycle.report);
   }
 
   async start(): Promise<void> {
@@ -61,8 +64,10 @@ export class PresetRoleSync {
   }
 
   tick(): void {
-    if (this.presetWatchFingerprint !== undefined && !this.presetWatchDebounce
-      && this.readPresetWatchFingerprint() !== this.presetWatchFingerprint) this.queuePresetWatchSync();
+    // Bun registers Darwin FSEvents streams asynchronously without replay. Keep
+    // ordinary ticks to stat calls on the configured files, following links.
+    if (this.presetWatchMetadata !== undefined && !this.presetWatchDebounce
+      && this.readPresetWatchFingerprint("metadata") !== this.presetWatchMetadata) this.queuePresetWatchSync();
     this.observe();
   }
 
@@ -78,13 +83,15 @@ export class PresetRoleSync {
     }
   }
 
-  private readPresetWatchFingerprint(): string {
-    // Bun registers Darwin FSEvents streams asynchronously without replay. Stat
-    // the configured files (following links), not every directory in the watch tree.
+  private readPresetWatchFingerprint(kind: "metadata" | "contents"): string {
     return this.presetWatchPaths.map(path => {
       try {
         const info = statSync(path, { bigint: true, throwIfNoEntry: false });
-        return info ? `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}` : "missing";
+        if (!info) return "missing";
+        const access = `${info.mode}:${info.uid}:${info.gid}`;
+        if (kind === "metadata") return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}:${access}`;
+        if (!info.isFile()) return "not-file";
+        return `${access}:${createHash("sha256").update(readFileSync(path)).digest("hex")}`;
       } catch (error) {
         if (error instanceof Error && "code" in error) return "unavailable";
         throw error;
@@ -98,10 +105,15 @@ export class PresetRoleSync {
       this.presetWatchDebounce = undefined;
       void (async () => {
         if (this.stopped) return;
-        if (this.presetWatchFingerprint !== undefined) this.presetWatchFingerprint = this.readPresetWatchFingerprint();
-        if (this.presetWatchPaths.length
-          && presetWatchState(this.presetWatchPaths).snapshot !== this.presetWatchSnapshot) {
+        if (presetWatchState(this.presetWatchPaths).snapshot !== this.presetWatchSnapshot) {
           await this.startPresetWatcher();
+        } else {
+          if (this.presetWatchMetadata !== undefined) this.presetWatchMetadata = this.readPresetWatchFingerprint("metadata");
+          // An event can name an unchanged file, or a real edit with identical
+          // metadata. Only a source or topology change renews the retry budget.
+          const contents = this.readPresetWatchFingerprint("contents");
+          if (contents === this.presetWatchContents) return;
+          this.presetWatchContents = contents;
         }
         if (this.stopped) return;
         this.presetSyncRetryCount = 0;
@@ -133,7 +145,8 @@ export class PresetRoleSync {
       return;
     }
     this.presetWatchPaths = paths;
-    if (process.platform === "darwin") this.presetWatchFingerprint = this.readPresetWatchFingerprint();
+    if (process.platform === "darwin") this.presetWatchMetadata = this.readPresetWatchFingerprint("metadata");
+    this.presetWatchContents = this.readPresetWatchFingerprint("contents");
     const state = presetWatchState(paths);
     this.presetWatchSnapshot = state.snapshot;
     let uncovered = state.uncovered;
@@ -173,7 +186,7 @@ export class PresetRoleSync {
 
   private stopPresetWatcher(clearRetry = true): void {
     if (clearRetry) this.clearPresetSyncRetry();
-    this.presetWatchFingerprint = undefined;
+    this.presetWatchMetadata = undefined;
     if (this.presetWatchDebounce) {
       clearTimeout(this.presetWatchDebounce);
       this.presetWatchDebounce = undefined;
@@ -186,7 +199,7 @@ export class PresetRoleSync {
 
   observe(): void {
     const sync = this.adapters.syncPresetRoles;
-    const canWrite = this.lifecycle.canWrite;
+    const canWrite = () => !this.stopped && this.lifecycle.canWrite();
     if (!sync || this.presetSync || !canWrite()) return;
     const now = Date.now();
     const dueFallback = this.presetWatchFallback && now >= this.nextPresetSync;

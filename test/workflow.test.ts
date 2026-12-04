@@ -131,6 +131,13 @@ describe("native workflow input boundaries", () => {
     expect(advertisedWorkflow({}, "super-plan")).toBe(false);
   });
 
+  test("accepts reworded managed commands, not another extension with the original wording", () => {
+    const command = { name: "super-plan", source: "extension", description: "Plan this task before making changes" };
+    expect(advertisedWorkflow({ commands: [command] }, "super-plan", ["super-plan"])).toBe(true);
+    expect(advertisedWorkflow({ commands: [{ ...command, source: "skill" }] }, "super-plan", ["super-plan"])).toBe(false);
+    expect(advertisedWorkflow({ commands: [{ ...command, description: "Run the super-plan workflow" }] }, "super-plan", [])).toBe(false);
+  });
+
   test("an old Host must advertise its own extension registration; graph fallback cannot arm plain policy", () => {
     const oldCommand = { name: "mass-ulw", source: "extension", description: "Run the OMP-adapted mass-ulw workflow" };
     expect(advertisedLegacyWorkflow({ commands: [oldCommand] }, "super-graph")).toBe("mass-ulw");

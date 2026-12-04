@@ -4,12 +4,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::adapter::{EffectError, approval_token};
-use crate::native_dialog::Answer;
+use crate::native_dialog::{Answer, Dialog};
 
 use super::{
     Core,
     api::ApiError,
-    dialog::Dialog,
     effects::topic_payload,
     ingress::Message,
     model::{Identity, Route, hash},

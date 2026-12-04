@@ -1,7 +1,9 @@
 use serde_json::{Value, json};
 
+use crate::native_dialog::{Dialog, Marker, Select};
+
 use super::approvals::Pending;
-use super::dialogs::{Dialog, MENU_TEXT, PAGE, Select};
+use super::dialogs::{MENU_TEXT, PAGE};
 use super::model::utf16;
 
 pub(super) fn control_id(token: &str, action: &str) -> String {
@@ -59,6 +61,25 @@ fn menu_text(value: &str) -> String {
     result
 }
 
+fn select_marker(select: &Select, index: usize) -> Option<&'static str> {
+    match select
+        .selection_marker
+        .as_ref()
+        .filter(|_| index < select.markable_count())?
+    {
+        Marker::Radio => Some("⚪"),
+        Marker::Checkbox
+            if select
+                .checked_indices
+                .as_ref()
+                .is_some_and(|indices| indices.contains(&index)) =>
+        {
+            Some("☑️")
+        }
+        Marker::Checkbox => Some("⬜"),
+    }
+}
+
 fn select_view(pending: &Pending, select: &Select) -> (String, Value) {
     let page = pending
         .page
@@ -90,7 +111,7 @@ fn select_view(pending: &Pending, select: &Select) -> (String, Value) {
         } else {
             label.clone()
         };
-        let marker = select.marker(index);
+        let marker = select_marker(select, index);
         let detail = select.detail(index).filter(|s| !s.is_empty());
         if numbered || select.selection_marker.is_some() {
             content.push('\n');
@@ -168,7 +189,7 @@ pub(super) fn view(pending: &Pending) -> Option<(String, Value)> {
             let index = pending.draft.question;
             let question = questions.get(index)?;
             let final_question = index + 1 == questions.len();
-            let multi = question.multi.unwrap_or_default();
+            let multi = question.multi;
             let mut controls = Vec::with_capacity(2);
             if !question.options.is_empty() {
                 let options = question

@@ -112,8 +112,10 @@ async function isolatedModel(state: string, selector: string): Promise<string> {
       !Number.isSafeInteger(contextWindow) || contextWindow < 1024 || contextWindow > 2_000_000 ||
       typeof maxTokens !== "number" || !Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens >= contextWindow)
       throw new RestrictedRunError("Invalid restricted model limits");
-    return JSON.stringify({ providers: { [provider]: { api, apiKey, baseUrl: url.href, auth: "apiKey",
-      models: [{ id: model, name, reasoning: reasoning === true, input: ["text"], contextWindow,
+    // This profile names exactly one model. A provider-level OpenAI API
+    // declaration would also opt the provider into OMP's endpoint detection.
+    return JSON.stringify({ providers: { [provider]: { apiKey, baseUrl: url.href, auth: "apiKey",
+      models: [{ id: model, api, name, reasoning: reasoning === true, input: ["text"], contextWindow,
         maxTokens: Math.min(maxTokens, 8192), cost: rates }],
     } } });
   } finally { await file.close(); }

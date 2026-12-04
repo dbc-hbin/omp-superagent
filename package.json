@@ -41,7 +41,7 @@
     "check": "tsc --noEmit",
     "test": "bun run build:native && bun run test:suite",
     "test:suite": "operator=$(bun --no-env-file test/fixtures/operator.ts) && OMP_TEST_OPERATOR_LOOPBACK_BIN=\"$operator\" bun --no-env-file test --parallel=2 test",
-    "test:ci": "bun run build:native && bun --no-env-file scripts/ci.ts",
+    "test:ci": "bash scripts/test-omp.sh --installed",
     "test:baseline": "bash scripts/test-omp.sh",
     "release": "bun --no-env-file scripts/release.ts",
     "start": "bun --no-env-file src/cli.ts start",

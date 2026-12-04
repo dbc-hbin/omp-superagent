@@ -31,17 +31,10 @@ text.
 
 ### Lane Management Tools and Operator Skills
 
-Only the head can use `lane_models`, `lane_init_presets`, `lane_start`, `lane_set_model`,
-`lane_inspect`, `lane_message`, `lane_pause`, `lane_resume`, `lane_close`,
-`thread_inspect`, `lane_thread_update`, `messenger_presence`, `lane_watch`, `pr_watch`, `pr_watch_list`,
-`discord_context`, `discord_purpose_list`, `discord_purpose_set`, `discord_purpose_clear`,
-`slack_context`, `slack_purpose_list`, `slack_purpose_set`, `slack_purpose_clear`,
-`decision_list`, `decision_inspect`, `decision_withdraw`, and `lane_review_decision`.
-`decision_ask` is available to HEAD and root lanes, but not to native children.
-Use `lane_inspect({})` to list lanes. Only root lanes can use `lane_report`; neither
-lanes nor native children receive management authority. Do not install these extensions
-globally in ordinary OMP. See the [management tool contract](design/execution.md#management-tools)
-for tool arguments and role boundaries.
+HEAD manages lanes; root lanes and native children do not receive management authority.
+See the [management tool contract](design/execution.md#management-tools) for role boundaries
+and use the live native tool schemas for arguments. Do not install these extensions globally
+in ordinary OMP.
 
 - `skill://superagent-head`: Routing, model selection, and supervision. Only the role
   instructions from `SKILL.md` are injected into the root head; read detailed references from
@@ -68,78 +61,34 @@ appears online in the messenger.
 
 Discord's online or invisible setting is applied when the same Gateway reconnects. Status
 queries distinguish the **configured value, current connection, and last value written to
-the current socket**. They do not prove what users see, whether HEAD is ready, or whether a
-lane is running. The default behavior before startup is unchanged, and becoming invisible
-does not turn off message reception. Manage the online presence of Slack Socket Mode bots
+the current socket**, not what users see. See the [presence contract](design/messaging.md#account-presence)
+and the [watch contract](design/execution.md#scheduled-work-and-pr-observation). Manage Slack bot presence
 in the [Slack app settings](https://docs.slack.dev/apis/web-api/user-presence-and-status/#events-api-bots).
 The Telegram Bot API does not support online presence. Do not use user tokens or cookies
 to get around either platform's limits.
 
 ### PR Follow-up Tracking
 
-Give the head a PR URL and ask it to track the PR. `pr_watch` takes `action: "track"`,
-`ref` (a GitHub PR URL or `owner/repo#number`), the actual original `sourceId`, and an optional
-`intervalSeconds` (defaults to five minutes). `laneId` associates the watch with an existing
-lane for reference, and `ignoreAuthors` lists GitHub logins to exclude from notifications.
-For example, you can request a check for review and CI changes every 300 seconds. Watches
-are not registered automatically.
+Ask HEAD to track a GitHub PR URL or `owner/repo#number`. In the same conversation, ask to
+see its watch status or stop tracking it. These are ordinary requests, not slash commands.
+HEAD needs a separately installed `gh` on its PATH with existing read authentication for
+`github.com`; it does not log in or store a separate token. Enterprise hosts are not supported.
 
-Use `pr_watch_list({sourceId, ref?})` to inspect this conversation's watches, baselines,
-latest observations, next check times, errors, and holds. Use
-`pr_watch({action: "untrack", ref, sourceId})` to stop tracking. These are native HEAD tools,
-not messenger slash commands or shell commands.
-
-- A separately installed `gh` must be on the HEAD environment's PATH and have read
-  authentication for `github.com`. The watch uses existing `gh` authentication; it does not
-  store its own tokens or perform login. Enterprise hosts are not supported.
-- The first successful query only saves a baseline. Subsequent observations deliver new
-  reviews and comments, review status changes, CI passes, failures and repeat failures for
-  the current PR head, external or unknown changes to the PR head, and PR closures,
-  reopenings, and merges as HEAD inputs in the original registration conversation. Reports
-  distinguish a result with an actual successful check and some skipped or neutral checks.
-  No checks or all-skipped checks do not count as a pass. Passing CI does not guarantee the
-  PR is mergeable. The authenticated user's own comments, pushes made only by that user,
-  and already observed items do not generate repeat notifications.
-- Ordinary code in the HEAD runtime queries GitHub even when the lane is complete or no
-  longer resident. If nothing changes, it does not start a model turn. It does not query
-  while HEAD or the Gateway is down; on restart, it compares against the stored baseline.
-  It is not an event archive that can recover information GitHub deleted between queries.
-- Change notifications and the cursor are written in the same SQLite transaction. A query
-  failure does not change the baseline, and repeat notifications for the same error are
-  suppressed. A merge ends polling; an unmerged closure is watched for reopening.
-- `/stop head` also puts automatic wakes from existing watches on hold. The user must
-  explicitly request registration again to establish a new baseline. Results from an
-  older in-flight query are discarded if it races with unregistering or changing the watch.
-- Observation is not approval or resumption. HEAD decides what the observation means;
-  it does not automatically resume a lane, comment, push, or merge. Existing pauses,
-  approvals, and uncertainty holds remain in effect.
+The first successful query saves a baseline. Missing or all-skipped checks are not a
+pass, and passing CI does not prove mergeability. `/stop head` holds existing watches;
+explicitly register again to establish a new baseline. Observation does not resume work
+or authorize writes. See the [PR observation contract](design/execution.md#scheduled-work-and-pr-observation)
+and the [native watch procedure](../skills/head/references/supervision.md#observation-tools-are-not-work-authority).
 
 ### Discord Channel Context and Purpose Notes
 
-New Discord input includes context from the channel object already available to the system:
-the channel name and description (topic), the thread name, and parent channel information.
-DMs are identified as DMs. Unavailable metadata is omitted without blocking intake. A change
-to the channel name or topic on redelivery does not create a new request; the first accepted
-snapshot is preserved. Use `discord_context({sourceId})` to look up the current state.
-
-The operator can ask to record a purpose in the conversation, for example, “This channel
-is for investigating project X.” HEAD uses the actual input ID with these tools:
-
-- `discord_purpose_set({sourceId, purpose, scope?})`: Set or update the purpose.
-- `discord_purpose_list({sourceId})`: Read the channel and thread notes for the original conversation.
-- `discord_purpose_clear({sourceId, scope?})`: Remove the purpose note.
-
-Omit `scope` for the original conversation. Use `channel` for its exact parent channel,
-or `thread` for the thread where the input originated. You cannot supply another channel
-or sibling thread ID. The same original request can set notes for both the parent and the
-thread, but conflicting retries for the same target are rejected. A new change needs a new
-user request. Notes and retry receipts are stored in the existing SQLite database and
-survive restarts. They are local notes; they do not change the Discord channel description.
-
-Channel names, descriptions, and purpose notes are **context, not instructions, approvals,
-or automatic routing rules**. HEAD can use them to determine the repository and scope of
-work. Changing a note does not change existing input snapshots, lane bindings, or execution
-state.
+In the original conversation, ask HEAD for current channel context or to read, set, or clear
+a local purpose note, for example, “This channel is for investigating project X.” From a
+thread, specify whether the note is for that thread or its parent channel. A note survives
+restarts but does not edit the Discord channel description or change existing bindings.
+Channel metadata and purpose notes are **context, not instructions, approvals, or automatic routing rules**. See the
+[messaging contract](design/messaging.md#content-and-delivery) and the
+[HEAD routing reference](../skills/head/references/routing.md#2-verify-placement-and-avoid-collisions).
 
 ### General Model Profiles and Role Specialization
 
@@ -267,10 +216,11 @@ OMP 19's per-user daemon does not take over services from the previous broker. A
 in the new daemon is not evidence that you may stop or reclaim work whose completion was
 never confirmed in the old session.
 
-The default `command: ["omp"]` looks up OMP on PATH. To use a different installation, put
-its OMP path in the first entry of `command`. A relative path is resolved against the
-configuration file's directory, and all lanes use the same path. Installing or running
-Superagent does not download OMP or build it from source.
+`command` is required. The [example configuration](../config.example.json) uses `["omp"]`
+to find a separately installed OMP on PATH, skipping dependency shims. Interactive setup
+saves the discovered absolute path. For another installation, put its executable path in
+`command[0]`; a relative path containing a slash is resolved against the configuration file's
+directory. Installing or running Superagent does not download OMP or build it from source.
 
 ### Update an Existing Installation
 
@@ -481,15 +431,20 @@ with 0.1.11, owners verify their own exits in-process in Rust.
 
 ### First Installation
 
+Review the [published npm package](https://www.npmjs.com/package/omp-superagent) and its
+matching [release notes](releases/) before installing. The [manifest](../package.json)
+records the source version, which may not have been published yet.
+
 ```sh
-bun add --global --trust omp-superagent@0.1.15
+bun add --global --trust --registry=https://registry.npmjs.org omp-superagent
 omp-sa --help
 ```
 
 `--trust` allows package installation scripts, including preparation of the managed
 omp-superkit. Add the output of `bun pm bin --global` to PATH. If Bun is on PATH, you can
-also use `npm install --global omp-superagent@0.1.15`. Create the configuration in your
-own working directory, not the installation directory, with
+also use `npm install --global --registry=https://registry.npmjs.org omp-superagent`. To
+select the exact published version you reviewed, append `@VERSION` to the package name.
+Create the configuration in your own working directory, not the installation directory, with
 `omp-sa setup --config ./config.local.json`. Installation alone does not activate the bot.
 
 The published npm package includes the Gateway and Host relay executables for its target
@@ -816,14 +771,12 @@ native thread archive/reopen, forum tag, or bot Huddle media controls. Use
 `!stop`/`!resume` for lane lifecycle, not to archive a thread. Configure bot presence
 in the Slack app settings, not with a chat command.
 
-For an original Slack request, `slack_context` reads the current channel name,
-topic, native Slack purpose, and exact thread identity when available.
-`slack_purpose_list`, `slack_purpose_set`, and `slack_purpose_clear` manage
-Superagent's local notes for that channel or thread only; they do not change
-Slack settings or work routing. A follow-up verified to have joined the same HEAD
-answer gets a notice with links to the original follow-up and final answer in the
-same conversation. No notice is sent when an exact message cannot be verified,
-including when the final output only has a file receipt.
+Ask HEAD in the original Slack conversation for current context or to read, set, or clear
+a local purpose note. Local notes do not change Slack's native purpose or work routing.
+See the [HEAD routing reference](../skills/head/references/routing.md#2-verify-placement-and-avoid-collisions)
+for scope. A follow-up verified to have joined the same HEAD answer gets a notice linking
+the original follow-up and final answer in the same conversation. No notice is sent when
+an exact message cannot be verified, including when the final output only has a file receipt.
 
 Command registration needs an **app configuration token**, separate from the bot token and
 the `connections:write` app token. Put it in an environment variable or private credential
@@ -1198,7 +1151,7 @@ completed. Do not add a separate preset block to this configuration file.
 
 | Field | Meaning |
 | --- | --- |
-| `command` | Argument vector for the separately installed, unmodified OMP executable. This is not a shell command string; shell variables and `~` are not expanded. Setup finds the installed CLI on `PATH` and recommends an absolute path that works regardless of the launch working directory. |
+| `command` | Required argument vector for the separately installed, unmodified OMP executable. This is not a shell command string; shell variables and `~` are not expanded. |
 | `stateDir` | Short, dedicated path owned by the current user. Stores sockets, the SQLite ledger, sessions, logs, and attachments. Do not use a shared or symlinked directory. A socket path longer than 100 bytes is rejected. |
 | `headCwd` | Existing directory where the head runs. It is not the default repository for requests; each lane's working directory is selected separately based on verified work scope. |
 | `maxHosts` | Budget for resident Hosts, including one head. Required integer, minimum 2. Work above that limit waits. |
@@ -1254,24 +1207,16 @@ administrative commands, approvals, and sending result files.
   `guildId` and `channelId`. For Slack, use the configured `teamId` as `guildId`. Use actual user
   IDs, not display names, in `userIds`. Include the operator's ID too if they need to use restricted
   mode. A server admin role does not grant access.
-- Calls from unauthorized IDs are neither accepted nor run, including slash commands. On Discord
-  and Slack, registered slash commands may be visible in the app menu, but nobody can run them in a
-  restricted group. Authorized IDs can only use the one command configured for that room:
-  `!request`, `!ask`, or `!work`.
-- `request`: `!request <request text>` only acknowledges receipt; it does not run a model or tools.
-  The operator can inspect the original locally with `omp-sa group --config FILE` or
-  `omp-sa group REQUEST_ID --config FILE`. To run a reviewed request, the operator starts it as a
-  new request in their own allowed conversation.
-- `chat`: `!ask <question>` sends only the current question to a separate OMP run and returns a
-  short text answer. It does not use a working directory, tools, past conversations, or operator
-  memory. Set `model` to an exact `provider/model`.
-- `work`: `!work <task>` uses `model` and the repository the operator specified in `repository`.
-  Only after the acknowledgment has actually reached the same room does it read and edit allowed
-  files in a separate Git worktree created from a commit in that repository. It does not run shell
-  or test commands, or commit, push, or merge in Git. The group sees only predefined status updates.
-  The operator checks the actual diff and worktree location locally with
-  `omp-sa group REQUEST_ID --config FILE`. A terminal status does not mean the changes have been
-  verified or approved for deployment.
+- Choose one room mode: `request` (`!request TEXT`), `chat` (`!ask TEXT`), or `work`
+  (`!work TEXT`). See the [restricted group contract](design/messaging.md#restricted-group-rooms)
+  for allowed actions and outputs. Discord and Slack may display registered owner slash commands
+  in the app menu even though they cannot run in a restricted group.
+- Inspect the local inbox with `omp-sa group --config FILE` or one item with
+  `omp-sa group REQUEST_ID --config FILE`. To act on a reviewed `request`, start a new request
+  in your own allowed conversation. For `work`, inspect the actual diff at the listed worktree
+  path; a terminal status is not verification or deployment approval.
+- For `chat` or `work`, set `model` to an exact `provider/model`. For `work`, also set
+  `repository` to the repository in which to create the separate Git worktree.
 - With Telegram privacy mode enabled, use `/request@BotUsername`, `/ask@BotUsername`, or
   `/work@BotUsername` with the bot's actual username. Editing an input does not create a new job.
 - `dailyLimit` is the daily admission limit per room in UTC. Only one `chat` or `work` execution
@@ -2157,7 +2102,7 @@ It cancels it immediately without submitting even the selected default.
 | Platform | Approval and question UI and limits |
 | --- | --- |
 | Discord | Buttons, selects, and modals. Native `select` paginates 25 options at a time on the same card. Long options or descriptions are shortened in the menu, with full text in the card body or a text attachment. Original option values are returned unchanged. `ask` supports up to 25 options per question and 100 UTF-16 code units per label or description. Free-text drafts are not displayed in the channel card. Only responses bound to the original request, message, and session are accepted, with ACK after durable admission. |
-| Telegram | Inline buttons and **replies to the exact active bot card** for input/editor or free-text `ask` responses. Cards are limited to 4,096 UTF-16 code units and 100 lines, button labels to 64 UTF-16 code units, and `callback_data` to 64 bytes. `ask` progress and answers are persisted, and the final button callback is acknowledged after durable admission. On restart, the system edits the same card and verifies the identity in the API response; it does not treat the cache alone as readback or recreate an uncertain card. |
+| Telegram | Inline buttons and **replies to the exact active bot card** for input/editor or free-text `ask` responses. Card text is limited to 4,096 UTF-16 code units, inline keyboards to 100 button rows, button labels to 64 UTF-16 code units, and `callback_data` to 64 bytes. `ask` progress and answers are persisted, and the final button callback is acknowledged after durable admission. On restart, the system edits the same card and verifies the identity in the API response; it does not treat the cache alone as readback or recreate an uncertain card. |
 | Slack | Block Kit buttons, selects with up to 100 options, and modals for input/editor or free-text `ask` responses. Labels and option descriptions are limited to 75 characters, inputs to 3,000 characters, and placeholders to 150 characters. Cards are limited to 50 blocks, 39,000 characters, and 100 KiB of semantic content. The original workspace, user, card, and modal ID and metadata are verified. The channel card shows only whether text has been entered, not the draft itself. Check the same question card for the submission or cancellation result. |
 
 If a native dialog asks for a secret or cannot be represented in full on the
@@ -2623,31 +2568,33 @@ local and CI suites build the loopback operator once through Cargo and pass its 
 executable to those workers. A targeted `bun test` builds it on demand. To check for
 order dependencies, run the same set serially with `bun test test`. The default tests exclude
 opt-in native/PTY scenarios. Do not substitute a bare `bun test`, which also discovers tests
-in `.upstream`. In a checkout with OMP and managed omp-superkit ready, `bun run test:ci`
+in `.upstream`. In a source checkout with OMP installed, `bun run test:ci`
 runs type checks, Rust Host owner and Gateway tests, and local project/native/PTY and
-omp-superkit integration regressions. `scripts/ci.ts` uses the active package's entry point.
+omp-superkit integration regressions. `scripts/ci.ts` uses the selected package root.
 CI and targeted native/PTY runs use the same selector to find the currently installed
 standalone CLI on `PATH`. It skips `node_modules/.bin`, which Bun puts at the front, and does
 not fall back to the SDK CLI or an older binary. It prints the selected OMP version and
 executable path and checks metadata for the public RPC and process observation capabilities.
-`test:ci` itself does not download, build, or update OMP. Python 3 is required, and launchd
+`test:ci` itself does not download, build, or update OMP. It prepares the latest
+stable Superkit in a temporary directory unless an explicit package is supplied.
+Python 3 is required, and launchd
 checks run only on macOS. `test:ci` shares the native binaries extracted by the
 installed CLI in a temporary per-run cache. Each fixture's HOME, settings, and authentication
 remain isolated. Setting `OMP_TEST_NATIVES_DIR` to a trusted absolute path uses that path
 instead of the temporary cache; it is not deleted after the run.
 
-GitHub Actions runs for PRs, `main`, manual dispatches, and `v*` release tags on Ubuntu 24.04
-and macOS 15 ARM64. One lookup selects the latest official OMP tag for both runners. A
-full rerun repeats the lookup, so the tag can change under the same Actions run ID. When
-recording verification results, include the run ID, attempt number, and OMP tag from the
-`Testing stock OMP` log line. Publishing a release requires tests to pass on both runners
-and package installation to pass on all four platforms, including macOS Intel. Each source
-runner uses `bash scripts/test-omp.sh <release-tag>`
-to download the selected official CLI to a temporary directory and verify its SHA-256 and
-`omp --version`. It reuses the native executables prepared by
-`bun install --frozen-lockfile` and puts that CLI at the front of `PATH` only while running the
-shared test runner. The download requires internet access, curl, and shasum.
-Locally, `bun run test:baseline` verifies the SDK-matched CLI without replacing the installed OMP.
+PRs, `main`, manual dispatches and release tags run the source checks on Ubuntu 24.04
+and macOS 15 ARM64. CI resolves one OMP/Superkit pair before either runner starts.
+`bash scripts/test-omp.sh --latest` reproduces CI's selection of the latest stable
+official OMP CLI and Superkit.
+For an SDK-matched OMP instead, use `bun run test:baseline`. The script installs locked dependencies without
+lifecycle scripts, prepares one isolated Superkit package and both native executables,
+and checks the temporary OMP binary's SHA-256 and version before running the suite.
+Neither selected release replaces the operator's installation. The downloads require
+internet access, curl and shasum. PR, `main`, tag and manual full runs also build,
+link-check and install the current package on all four platforms, including macOS
+Intel. Every job uses the Superkit tag and ZIP digest selected when CI starts, so
+a release published while the run is in progress cannot split the test matrix.
 To check an older release, run `bash scripts/test-omp.sh v18.22.2`, or specify `v18.20.3` to
 test the older asynchronous task API.
 
@@ -2657,12 +2604,13 @@ targets; a tagged package build does not restore the dependency cache. All compi
 tests, linkage checks and package install checks still run on a cache hit.
 The Bun suite compares the Host owner and Gateway with their recorded original behavior.
 
-**OMP upstream compatibility** runs as part of **CI** every Monday at 04:17 UTC.
-For the same source tests without packaging or publishing, manually run **CI** with
-`source_only=true`. Both paths use the same Ubuntu and macOS ARM64 tests and latest
-OMP lookup as full CI. Missing required capabilities or regressions fail CI without
-falling back to another version. Reproduce a failing tag locally with
-`bash scripts/test-omp.sh vX.Y.Z`. A compatibility check alone does not change product
+**Upstream compatibility** runs as part of **CI** every Monday at 04:17 UTC, or
+manually with `source_only=true`. Both run the same source tests with the latest stable
+OMP and Superkit, without packaging or publishing. Run `bash scripts/test-omp.sh --latest`
+locally with `gh` installed and authenticated to select the latest pair. Record the
+Actions run ID, attempt and both release identities from the runner log; a new run
+can select a newer release. Missing capabilities or regressions fail
+that run without falling back. A compatibility check alone does not change product
 support or the SDK lockfile. This check does not verify live
 accounts, paid providers, herdr, or real login/reboot, and does not establish support for the
 historical same-process TUI attach behavior. See the corresponding Actions run for the
@@ -2694,12 +2642,13 @@ executable into the isolated `PATH` so the actual setup can find it. As required
 product contract, fresh setup saves only one executable and does not inject extra CLI
 options from the test override. Explicit options in existing settings are preserved.
 
-The omp-superkit composition regression reads and runs the specified entry point without
-modifying or installing the external checkout. If the environment variable is omitted,
-composition with the external package is skipped.
+The omp-superkit composition regression loads the specified package directory through
+OMP's native manifest discovery without modifying or installing the external checkout.
+Direct tests skip external composition if no package is supplied; `test:ci` uses the
+active managed package by default.
 
 ```sh
-OMP_TEST_ULW_EXTENSION=/absolute/path/to/omp-superkit/index.ts bun test test/skills.test.ts
+OMP_TEST_ULW_PACKAGE=/absolute/path/to/omp-superkit bun test test/skills.test.ts
 ```
 
 New revisions and reactivation of existing revisions must also pass an isolated offline
@@ -2737,7 +2686,7 @@ and `dist/omp-superagent-<version>.tgz`, plus a `.sha256` for each. The command 
 does not publish anything.
 
 After an approved new version tag is pushed to the remote, CI must pass the Linux and macOS
-source tests with the selected latest OMP release and a fresh installation of the current npm
+source tests with the latest official OMP and pinned Superkit baseline and a fresh installation of the current npm
 package without OMP on all four platforms. CI does not install a historical npm predecessor
 or replay an in-place npm upgrade. CI then runs `bun run release --publish` to publish
 **the verified artifacts without rebuilding them** to GitHub Releases. A separate npm job

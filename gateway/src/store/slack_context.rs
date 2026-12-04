@@ -4,28 +4,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    AuthorityError, PHYSICAL_ROUTE_FIELDS, Store, get_meta, js_trim, json_equal,
+    AuthorityError, PHYSICAL_ROUTE_FIELDS, Store, get_meta, json_equal,
+    purpose_request::{Action, ContextRequest, related_route},
     restart::original_owner_context_source, set_meta,
 };
 
-const INVALID: AuthorityError = AuthorityError("Invalid Slack context request");
 const SOURCE: AuthorityError =
     AuthorityError("Slack context requires an original received owner message or command");
 const SCOPE: AuthorityError = AuthorityError("Slack context destination is unrelated to its source");
 const CONFLICT: AuthorityError = AuthorityError("Slack purpose source identity conflict");
-
-enum Action<'a> {
-    Inspect,
-    List,
-    Change(Option<&'a str>),
-}
-
-pub(crate) struct Request<'a> {
-    source_id: &'a str,
-    route: &'a Value,
-    raw: &'a Value,
-    action: Action<'a>,
-}
 
 #[derive(Deserialize, Serialize)]
 struct Receipt {
@@ -45,42 +32,7 @@ impl Note {
     }
 }
 
-fn bounded(value: &Value, max: usize) -> Option<&str> {
-    value.as_str().filter(|text| {
-        !js_trim(text).is_empty() && text.encode_utf16().count() <= max
-    })
-}
-
-impl<'a> Request<'a> {
-    pub(crate) fn parse(operation: &str, value: &'a Value) -> Result<Self, AuthorityError> {
-        let data = value.as_object().ok_or(INVALID)?;
-        let source_id = bounded(&value["sourceId"], 1000).ok_or(INVALID)?;
-        let route = &value["route"];
-        let fields = route.as_object().ok_or(INVALID)?;
-        if fields.len() != PHYSICAL_ROUTE_FIELDS.len()
-            || route["platform"] != "slack"
-            || ["accountId", "authorityId", "channelId"].into_iter()
-                .any(|key| route[key].as_str().is_none_or(str::is_empty))
-            || ["guildId", "threadId"].into_iter().any(|key| {
-                !fields.get(key).is_some_and(|value| {
-                    value.is_null() || value.as_str().is_some_and(|id| !id.is_empty())
-                })
-            })
-        {
-            return Err(INVALID);
-        }
-        let action = match (operation, value["action"].as_str(), data.len()) {
-            ("inspectSlackContext", None, 2) => Action::Inspect,
-            ("slackPurpose", Some("list"), 3) => Action::List,
-            ("slackPurpose", Some("clear"), 3) => Action::Change(None),
-            ("slackPurpose", Some("set"), 4) => {
-                Action::Change(Some(bounded(&value["purpose"], 4000).ok_or(INVALID)?))
-            }
-            _ => return Err(INVALID),
-        };
-        Ok(Self { source_id, route, raw: value, action })
-    }
-
+impl ContextRequest<'_> {
     fn check_source(&self, db: &Connection) -> Result<()> {
         let input = original_owner_context_source(db, self.source_id, SOURCE)?;
         let source = &input["route"];
@@ -93,18 +45,10 @@ impl<'a> Request<'a> {
         {
             return Err(SOURCE.into());
         }
-        if PHYSICAL_ROUTE_FIELDS.into_iter().filter(|key| *key != "threadId")
-            .any(|key| source[key] != self.route[key])
-            || source["threadId"] != self.route["threadId"]
-                && (matches!(self.action, Action::Inspect) || !self.route["threadId"].is_null())
-        {
+        if !related_route(source, self.route, !self.is_inspection()) {
             return Err(SCOPE.into());
         }
         Ok(())
-    }
-
-    pub(crate) fn is_inspection(&self) -> bool {
-        matches!(self.action, Action::Inspect)
     }
 }
 
@@ -129,12 +73,12 @@ fn notes(db: &Connection, route: &Value) -> Result<Vec<Note>> {
 }
 
 impl Store {
-    pub(crate) fn validate_slack_context_source(&self, request: &Request<'_>) -> Result<()> {
+    pub(crate) fn validate_slack_context_source(&self, request: &ContextRequest<'_>) -> Result<()> {
         let db = self.db()?;
         request.check_source(&db)
     }
 
-    pub(crate) fn slack_context_notes(&self, request: &Request<'_>) -> Result<Vec<Note>> {
+    pub(crate) fn slack_context_notes(&self, request: &ContextRequest<'_>) -> Result<Vec<Note>> {
         let mut db = self.db()?;
         let behavior = match request.action {
             Action::Inspect | Action::List => TransactionBehavior::Deferred,

@@ -11,6 +11,7 @@ import { hostPaths, loadConfig, type Config } from "../src/config/config";
 import type { Inbound, InboundAttachmentBatch } from "../src/contracts";
 import { HostConnection, startHost } from "../src/omp/host";
 import { hostOwnerExecutable } from "../src/omp/host-owner-path";
+import { activeManagedUlw, MANAGED_ULW_FIXTURE_ROOT_ENV, validateManagedUlwPackage } from "../src/omp/managed-super";
 import { Superagent } from "../src/runtime/controller";
 import { Store } from "../src/storage/store";
 import { DecisionParityMessenger, verifyWorkerDecisionParity } from "./fixtures/native-worker-decision-parity";
@@ -19,12 +20,20 @@ import { waitForFixtureProcessExit } from "./fixtures/host-fixture-processes";
 import { selectWorkerPlacement, workerPlacementReady } from "../src/worker/worker-placement";
 import { lookupWorker, remoteLanePaths, workerConnect, workerDescribe, workerDescribeDirectory, workerOpen, workerProbe, workerRef, type WorkerLaneRef,
   type WorkerRegistration } from "../src/worker/worker-wire";
-import { nativeTestArgv } from "./fixtures/native-command";
+import { nativeTestArgv, nativeTestUlwPackage } from "./fixtures/native-command";
 import { nativeDisabledProviders } from "./fixtures/native-extension";
 import { offlineMnemopi } from "./fixtures/native-memory";
 import { nativeJournalDispatches } from "./fixtures/native-tool-transport";
 import { verifyNativeWorkerMemory } from "./fixtures/native-worker-memory-proof";
 import { memoryFixture } from "./fixtures/native-worker-memory-provider";
+
+function workerTestSuperkit() {
+  const selected = nativeTestUlwPackage();
+  const root = process.env[MANAGED_ULW_FIXTURE_ROOT_ENV];
+  const packagePath = activeManagedUlw(root === undefined ? {} : { root });
+  if (selected !== undefined) expect(packagePath).toBe(validateManagedUlwPackage(selected));
+  return { root, packagePath };
+}
 
 async function within<T>(promise: Promise<T>, label: string): Promise<T> {
   const deadline = Promise.withResolvers<never>();
@@ -107,7 +116,7 @@ async function verifyNativeBridge(options: {
 /** Real head controller + stock OMP; only the external messenger and inference
  * provider are fixtures. Head and worker have different homes and checkouts. */
 async function verifyChatLane(config: Config, enrollment: string, path: string, workerCwd: string,
-  current: { repoId: string; local: string; remote: string }) {
+  current: { repoId: string; local: string; remote: string }, managedUlwPath: string) {
   const model = { provider: "socket-host-smoke", id: "local" };
   const provider = resolve(import.meta.dir, "fixtures/native-extension.ts");
   const agent = join(config.stateDir, ".omp/agent");
@@ -158,7 +167,7 @@ async function verifyChatLane(config: Config, enrollment: string, path: string, 
     await Promise.all([dirname(main.socketPath), dirname(main.logPath), dirname(main.sessionFile)]
       .map(dir => mkdir(dir, { recursive: true, mode: 0o700 })));
     await startHost({ ...main, command: config.command, cwd: config.headCwd, extensionPath: provider,
-      env: { HOME: config.stateDir, PATH: path, PI_CODING_AGENT_DIR: agent }, managedUlwPath: resolve(import.meta.dir, "fixtures/managed-super"),
+      env: { HOME: config.stateDir, PATH: path, PI_CODING_AGENT_DIR: agent }, managedUlwPath,
       model: `${model.provider}/${model.id}`, subagentConcurrency: 1 });
     ownedHead = await HostConnection.connect(main.socketPath);
     await runtime.start();
@@ -439,19 +448,20 @@ async function verifyCurrentWorker(config: Config, reg: WorkerRegistration, loca
 // authorized_keys, provider account, messenger, or existing ssh-agent is used.
 const sshTest = process.env.OMP_SUPERAGENT_WORKER_SSH_TEST === "1" ? test : test.skip;
 sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project facts into native HEAD", async () => {
+  const { root: managedRoot, packagePath: installedSuperkit } = workerTestSuperkit();
   const root = await mkdtemp(join(await realpath("/tmp"), "ow-"));
   const target = join(root, "w"), head = join(root, "h"), bin = join(root, "bin");
   const repo = resolve(import.meta.dir, ".."), workspace = join(head, "project"), checkout = join(target, "project");
-  const managedSuper = join(repo, "test/fixtures/managed-super");
   const cli = join(repo, "src/cli.ts"), hostKey = join(root, "hostkey");
   const sshdPath = Bun.which("sshd") ?? "/usr/sbin/sshd", ssh = Bun.which("ssh");
   if (!ssh) throw new Error("OpenSSH client required");
   const omp = nativeTestArgv()[0];
   if (!omp) throw new Error("Stock OMP executable required");
   const path = [dirname(omp), dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin"].join(":");
+  const installEnv = managedRoot === undefined ? {} : { [MANAGED_ULW_FIXTURE_ROOT_ENV]: managedRoot };
   const env = (home: string) => ({
     HOME: home, PATH: path, LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1",
-    OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH: managedSuper,
+    ...installEnv,
   });
   const command = (name: string, args: string[], home: string, search = path) => execFileSync(name, args,
     { env: { ...env(home), PATH: search }, cwd: home, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 40_000 });
@@ -507,7 +517,8 @@ sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project 
     `AuthorizedKeysFile ${target}/.ssh/authorized_keys`, "StrictModes no", "UsePAM no",
     "KbdInteractiveAuthentication no", "PasswordAuthentication no", "AuthenticationMethods publickey",
     `AllowUsers ${userInfo().username}`, "DisableForwarding yes", "PermitTTY no",
-    `SetEnv "HOME=${target}" "PATH=${path}" "PI_CODING_AGENT_DIR=${agent}" "OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH=${managedSuper}"`,
+    `SetEnv "HOME=${target}" "PATH=${path}" "PI_CODING_AGENT_DIR=${agent}"${
+      managedRoot === undefined ? "" : ` "${MANAGED_ULW_FIXTURE_ROOT_ENV}=${managedRoot}"`}`,
   ].join("\n") + "\n");
   // Isolate the host-key store. The real client must use the enrolled port.
   await writeFile(join(bin, "ssh"), `#!/bin/sh\nexec "${ssh}" -o UserKnownHostsFile="${known}" -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no "$@"\n`,
@@ -575,7 +586,8 @@ exec nc 127.0.0.1 "$3"
     await verifyNativeBridge({ ssh, known, port, worker: reg, ref, pid });
     live = await workerConnect(reg, ref);
     const first = await live.client.getState();
-    expect(first).toMatchObject({ hostPid: pid, sessionFile: owned.sessionFile, model: { provider: "socket-host-smoke", id: "local" } });
+    expect(first).toMatchObject({ hostPid: pid, sessionFile: owned.sessionFile, loadedSuperkitPath: installedSuperkit,
+      model: { provider: "socket-host-smoke", id: "local" } });
     expect(await live.request({ type: "prompt", message: "/help" })).toMatchObject({ success: false });
     expect(await live.request({ type: "get_state", unexpected: true })).toMatchObject({ success: false });
     await live.close();
@@ -635,7 +647,7 @@ exec nc 127.0.0.1 "$3"
       const approved = reg.description.repos.find(repo => repo.cwd === targetCurrent && repo.currentWorkspace);
       assert.ok(approved);
       await verifyChatLane(config, placement.workerId, path, checkout,
-        { repoId: approved.id, local: localCurrent, remote: targetCurrent });
+        { repoId: approved.id, local: localCurrent, remote: targetCurrent }, installedSuperkit);
     } finally {
       if (original !== undefined) await writeFile(authorizedKeys, original);
     }
@@ -654,6 +666,7 @@ exec nc 127.0.0.1 "$3"
       .toMatchObject({ status: "verified", default: true });
     await verifyNativeWorkerMemory(await loadConfig(memoryConfigPath), {
       workerHome: target, workerCwd: checkout, workerId: placement.workerId, path: `${bin}:${path}`,
+      managedUlwPath: installedSuperkit,
     });
     success = true;
   } finally {
@@ -686,19 +699,21 @@ async function withDirectWorker(options: {
   readonly config?: (paths: { readonly head: string; readonly target: string }) => Record<string, unknown>;
   readonly prepare: (paths: { readonly head: string; readonly target: string; readonly agent: string; readonly repo: string;
     readonly git: (cwd: string, ...args: string[]) => void }) => Promise<string[]>;
-  readonly verify: (worker: { readonly config: Config; readonly workerId: string; readonly path: string }) => Promise<void>;
+  readonly verify: (worker: {
+    readonly config: Config; readonly workerId: string; readonly path: string; readonly managedUlwPath: string;
+  }) => Promise<void>;
 }) {
+  const { root: managedRoot, packagePath: managedUlwPath } = workerTestSuperkit();
   const root = await mkdtemp(join(await realpath("/tmp"), "owd-"));
   const target = join(root, "w"), head = join(root, "h"), bin = join(root, "bin");
   const repo = resolve(import.meta.dir, ".."), cli = join(repo, "src/cli.ts"), hostKey = join(root, "hostkey");
-  const managedSuper = join(repo, "test/fixtures/managed-super");
   const sshdPath = Bun.which("sshd") ?? "/usr/sbin/sshd", ssh = Bun.which("ssh");
   if (!ssh) throw new Error("OpenSSH client required");
   const omp = nativeTestArgv()[0];
   if (!omp) throw new Error("Stock OMP executable required");
   const path = [dirname(omp), dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin"].join(":");
   const env = (home: string) => ({ HOME: home, PATH: path, LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1",
-    OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH: managedSuper });
+    ...(managedRoot === undefined ? {} : { [MANAGED_ULW_FIXTURE_ROOT_ENV]: managedRoot }) });
   const run = (args: string[], home: string, search = path) => execFileSync(args[0]!, args.slice(1),
     { env: { ...env(home), PATH: search }, cwd: home, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 40_000 });
   const git = (cwd: string, ...args: string[]) => { run(["git", "-C", cwd, "-c", "core.hooksPath=/dev/null", ...args], root); };
@@ -725,7 +740,8 @@ async function withDirectWorker(options: {
     `AuthorizedKeysFile ${target}/.ssh/authorized_keys`, "StrictModes no", "UsePAM no",
     "KbdInteractiveAuthentication no", "PasswordAuthentication no", "AuthenticationMethods publickey",
     `AllowUsers ${userInfo().username}`, "DisableForwarding yes", "PermitTTY no",
-    `SetEnv "HOME=${target}" "PATH=${path}" "OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH=${managedSuper}"`,
+    `SetEnv "HOME=${target}" "PATH=${path}"${
+      managedRoot === undefined ? "" : ` "${MANAGED_ULW_FIXTURE_ROOT_ENV}=${managedRoot}"`}`,
   ].join("\n") + "\n");
   // The operator's own client configuration names the worker by an alias.
   const clientConfig = join(root, "ssh_config");
@@ -766,7 +782,7 @@ async function withDirectWorker(options: {
     expect(verified).toMatchObject({ status: "verified", description: { transport: "direct", stateDir: join(target, ".omp-sa-worker", "direct") } });
     expect(await readFile(join(target, ".ssh", "authorized_keys"), "utf8")).toBe(login);
     process.env.PATH = `${bin}:${path}`;
-    await options.verify({ config: await loadConfig(configPath), workerId: verified.description.workerId, path });
+    await options.verify({ config: await loadConfig(configPath), workerId: verified.description.workerId, path, managedUlwPath });
     success = true;
   } finally {
     if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
@@ -780,6 +796,7 @@ async function withDirectWorker(options: {
  * result, exits cleanly, and reopens the same native session on the next request. */
 async function verifyDirectLane(config: Config, workerId: string, path: string, options: {
   readonly placement: NonNullable<Parameters<Superagent["startLane"]>[0]["placement"]>; readonly workerCwd: string;
+  readonly managedUlwPath: string;
   readonly cwd?: string;
   readonly requestedDirectory?: string;
 }) {
@@ -824,7 +841,7 @@ async function verifyDirectLane(config: Config, workerId: string, path: string, 
     await Promise.all([dirname(main.socketPath), dirname(main.logPath), dirname(main.sessionFile)]
       .map(dir => mkdir(dir, { recursive: true, mode: 0o700 })));
     await startHost({ ...main, command: config.command, cwd: config.headCwd, extensionPath: provider,
-      env: { HOME: config.stateDir, PATH: path, PI_CODING_AGENT_DIR: agent }, managedUlwPath: resolve(import.meta.dir, "fixtures/managed-super"),
+      env: { HOME: config.stateDir, PATH: path, PI_CODING_AGENT_DIR: agent }, managedUlwPath: options.managedUlwPath,
       model: `${model.provider}/${model.id}`, subagentConcurrency: 1 });
     ownedHead = await HostConnection.connect(main.socketPath);
     await runtime.start();
@@ -925,8 +942,8 @@ sshTest("a direct worker serves an enrolled checkout over an ordinary SSH alias 
       return [checkout];
     },
     config: () => ({ headCwd: workspace }),
-    verify: ({ config, workerId, path }) => verifyDirectLane(config, workerId, path,
-      { placement: { worker: workerId }, workerCwd: checkout }),
+    verify: ({ config, workerId, path, managedUlwPath }) => verifyDirectLane(config, workerId, path,
+      { placement: { worker: workerId }, workerCwd: checkout, managedUlwPath }),
   });
 }, 180_000);
 
@@ -960,11 +977,13 @@ sshTest("opt-in direct SSH opens a non-Git directory, refuses its replacement, a
       await writeFile(join(agent, "worker-extensions.json"), JSON.stringify([join(repo, "test/fixtures/native-extension.ts")]), { mode: 0o600 });
       return [primary];
     },
-    async verify({ config, workerId, path }) {
+    async verify({ config, workerId, path, managedUlwPath }) {
       const remote = await selectWorkerPlacement(config, config.headCwd, { worker: workerId, workerDirectory: requested });
       assert.ok(remote && "directory" in remote);
       const reg = await lookupWorker(config.stateDir, remote);
-      await verifyDirectLane(config, workerId, path, { placement: { worker: workerId }, workerCwd: cwd, requestedDirectory: requested });
+      await verifyDirectLane(config, workerId, path, {
+        placement: { worker: workerId }, workerCwd: cwd, requestedDirectory: requested, managedUlwPath,
+      });
       expect((await workerDescribeDirectory(reg, "~/originless linked")).directory.cwd)
         .toBe(join(dirname(cwd), "originless linked"));
 
@@ -1197,7 +1216,7 @@ sshTest("direct directory SSH syncs explicit project facts across different Git 
         changed ? "https://example.invalid/worker/different-project.git" : networkOrigin);
       return [];
     },
-    async verify({ config, workerId }) {
+    async verify({ config, workerId, managedUlwPath }) {
       const wanted = "~/project/docs";
       const placement = await selectWorkerPlacement(config, config.headCwd, { worker: workerId, workerDirectory: wanted });
       assert.ok(placement && "directory" in placement);
@@ -1217,7 +1236,7 @@ sshTest("direct directory SSH syncs explicit project facts across different Git 
         .rejects.toThrow("does not match the nominated memory project");
       expect((await workerProbe(reg, ref)).sessionFile).toBe(false);
       await verifyNativeWorkerMemory(config, { workerHome, workerCwd, workerId, path: process.env.PATH!,
-        directory: wanted, betweenGenerations: advanceWorker, changeOrigin });
+        managedUlwPath, directory: wanted, betweenGenerations: advanceWorker, changeOrigin });
     },
   });
 }, 150_000);

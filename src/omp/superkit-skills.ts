@@ -1,5 +1,7 @@
-import { lstatSync } from "node:fs";
-import { join } from "node:path";
+import assert from "node:assert/strict";
+import { readFileSync, realpathSync } from "node:fs";
+import { sep } from "node:path";
+import type { Skill } from "@oh-my-pi/pi-coding-agent";
 
 // Canonical skill IDs match the commands. Older revisions used the legacy IDs
 // as aliases and as pointer tags, including during the canonical skill rollout.
@@ -11,25 +13,56 @@ export const superkitWorkflows = [
   ["super-research", "ulw-research"],
 ] as const;
 
-export const canonicalSuperkitSkills = ["super", ...superkitWorkflows.map(([command]) => command)] as const;
-export const legacySuperkitSkills = ["ultrawork", ...superkitWorkflows.map(([, id]) => id)] as const;
+const canonicalSuperkitSkills = ["super", ...superkitWorkflows.map(([command]) => command)] as const;
+const legacySuperkitSkills = ["ultrawork", ...superkitWorkflows.map(([, id]) => id)] as const;
 
-// Select the layout for the whole revision: the probe rejects incomplete
-// canonical packages rather than falling back to individual legacy aliases.
-export function hasCanonicalSuperkitSkills(packagePath: string): boolean {
-  return canonicalSuperkitSkills.some(id =>
-    lstatSync(join(packagePath, "skills", id, "SKILL.md"), { throwIfNoEntry: false }) !== undefined);
+export type SuperkitSkill = Readonly<Pick<Skill, "name" | "filePath">>;
+
+export function packageSuperkitSkills(skills: readonly SuperkitSkill[], packagePath: string): SuperkitSkill[] {
+  return skills.filter(({ name, filePath }) => {
+    if (!filePath.startsWith(packagePath + sep)) return false;
+    assert(realpathSync(filePath).startsWith(packagePath + sep), `Managed Superkit skill leaves its package: ${name}`);
+    return true;
+  });
 }
 
-export function matchesSuperkitPointer(content: unknown, [command, legacyId]: typeof superkitWorkflows[number], target: string): boolean {
+export function superkitSkillLayout(skills: readonly SuperkitSkill[]) {
+  const byId = new Map(skills.map(skill => [skill.name, skill]));
+  // Select one complete vocabulary from native IDs, not directory names. A
+  // partially migrated package must not fall back to individual legacy skills.
+  const canonical = canonicalSuperkitSkills.some(id => byId.has(id));
+  const ids = canonical ? canonicalSuperkitSkills : legacySuperkitSkills;
+  const requireSkill = (id: string) => {
+    const skill = byId.get(id);
+    assert(skill, `Native Superkit skill discovery must retain skill://${id} and its installed path`);
+    return skill;
+  };
+  for (const id of ids) requireSkill(id);
+  return {
+    directive: requireSkill(ids[0]),
+    workflow: ([command, legacyId]: typeof superkitWorkflows[number]) => requireSkill(canonical ? command : legacyId),
+  };
+}
+
+export function readSuperkitDirective(skill: SuperkitSkill): string {
+  const directive = /<ultrawork-mode>([\s\S]*?)<\/ultrawork-mode>/.exec(readFileSync(skill.filePath, "utf8"))?.[1];
+  assert(directive && directive.trim(), `Managed Superkit must ship a directive in its installed ${skill.name} skill`);
+  return directive;
+}
+
+export function matchesSuperkitPointer(content: unknown, [command, legacyId]: typeof superkitWorkflows[number], skill: SuperkitSkill): boolean {
   if (typeof content !== "string") return false;
+  const path = skill.filePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const target = new RegExp(`(?:^|(?<=[\\s\`"'(<]))(?:${path}|skill://${skill.name})(?=$|[\\s\`"')>,;!?]|\\.(?=$|\\s))`, "g");
+  const invocation = new RegExp(`(?:^|[^\\w./\\\\-])/?${command}(?![\\w/\\\\-]|\\.[\\w-])`);
   for (const id of [command, legacyId]) {
     const open = `<omp-${id}-pointer>`;
     const close = `</omp-${id}-pointer>`;
     if (!content.startsWith(open) || !content.endsWith(close)) continue;
-    // The wrapper and canonical skill path can both contain the command.
-    const body = content.slice(open.length, -close.length);
-    return body.includes(target) && body.split(target).some(part => part.includes(command));
+    // A command embedded only in the tag or path is not a named invocation;
+    // a path prefix followed by another segment/extension is not the target.
+    const parts = content.slice(open.length, -close.length).split(target);
+    return parts.length > 1 && parts.some(part => invocation.test(part));
   }
   return false;
 }

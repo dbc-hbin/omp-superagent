@@ -7,11 +7,12 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::adapter::approval_token;
+use crate::native_dialog::Dialog;
 
 use super::model::{RemoteMessage, Route, snowflake};
 use super::outputs::{OUTPUT_SEND_BUDGET, nonce};
 use super::rest::{Lookup, Rest, broken, no_mentions};
-use super::{Effect, EffectError, State, cards, dialogs::Dialog};
+use super::{Effect, EffectError, State, cards, dialogs};
 
 #[derive(Default)]
 pub(super) struct Cards {
@@ -137,7 +138,7 @@ impl State {
                 .await?;
             return Ok(id.to_owned());
         }
-        let dialog = match Dialog::parse(&approval.request) {
+        let dialog = match dialogs::parse(&approval.request) {
             Ok(dialog) => dialog,
             Err(reason) => {
                 let delivery_id = nonce(&format!("approval-cancel:{token}"), &approval.route, 0);

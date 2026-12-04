@@ -2,73 +2,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::adapter::EffectError;
-use crate::native_dialog::{Answer, Marker, distinct, markable_count, valid_choices, valid_select};
+use crate::native_dialog::{Answer, Question, Request, distinct};
 
 use super::super::wire::js_len;
 
-#[derive(Deserialize)]
-#[serde(tag = "method", rename_all = "snake_case")]
-pub(super) enum Dialog {
-    Confirm { title: String, message: String },
-    Select(Select),
-    Input(Editor),
-    Editor(Editor),
-    Ask { questions: Vec<Question> },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Select {
-    pub(super) title: String,
-    pub(super) options: Vec<String>,
-    #[serde(default)]
-    pub(super) option_details: Vec<Detail>,
-    pub(super) selection_marker: Option<Marker>,
-    pub(super) markable_count: Option<usize>,
-    #[serde(default)]
-    pub(super) checked_indices: Vec<usize>,
-    pub(super) initial_index: Option<usize>,
-}
-
-impl Select {
-    pub(super) fn markable_count(&self) -> usize {
-        markable_count(
-            self.markable_count,
-            self.selection_marker.as_ref(),
-            self.options.len(),
-        )
-    }
-}
-
-#[derive(Deserialize)]
-pub(super) struct Detail {
-    pub(super) description: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Editor {
-    pub(super) title: String,
-    pub(super) placeholder: Option<String>,
-    pub(super) prefill: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Question {
-    pub(super) id: String,
-    pub(super) question: String,
-    pub(super) header: Option<String>,
-    pub(super) options: Vec<Choice>,
-    #[serde(default)]
-    pub(super) multi: bool,
-    pub(super) recommended: Option<usize>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Choice {
-    pub(super) label: String,
-    pub(super) description: Option<String>,
-    pub(super) preview: Option<String>,
-}
+pub(super) type Dialog = Request<true>;
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -97,20 +35,11 @@ impl Dialog {
         let valid = match &dialog {
             Self::Confirm { .. } => true,
             Self::Select(select) => {
-                let count = select.options.len();
-                count <= 100
-                    && select.options.iter().all(|label| js_len(label) <= 75)
-                    && valid_select(
-                        &select.options,
-                        select.markable_count(),
-                        &select.checked_indices,
-                        select.initial_index,
-                    )
-                    && select
-                        .option_details
-                        .iter()
-                        .take(count)
-                        .all(|detail| native_label(detail.description.as_deref()))
+                select.options.len() <= 100
+                    && select.options.iter().enumerate().all(|(index, label)| {
+                        js_len(label) <= 75 && native_label(select.detail(index))
+                    })
+                    && select.valid()
             }
             Self::Input(editor) | Self::Editor(editor) => {
                 editor
@@ -131,10 +60,7 @@ impl Dialog {
                                 js_len(&choice.label) <= 75
                                     && native_label(choice.description.as_deref())
                             })
-                            && valid_choices(
-                                question.options.iter().map(|option| option.label.as_str()),
-                                question.recommended,
-                            )
+                            && question.valid_choices()
                     })
             }
         };
@@ -150,7 +76,7 @@ fn native_label(value: Option<&str>) -> bool {
     value.is_none_or(|label| js_len(label) <= 75)
 }
 
-impl Question {
+impl Question<true> {
     pub(super) fn validate_answer(&self, answer: &Answer) -> Result<(), EffectError> {
         let text = answer
             .custom_input
@@ -222,4 +148,50 @@ pub(super) fn selection(
         labels.push((*label).to_owned());
     }
     Ok(labels)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::Dialog;
+
+    #[test]
+    fn slack_approval_parser_accepts_null_metadata_but_rejects_null_select_lists() {
+        let select = json!({
+            "method": "select", "title": "Choose", "options": ["a"],
+            "initialIndex": null, "selectionMarker": null,
+            "optionDetails": [{"description": null}],
+        });
+        for request in [
+            select.clone(),
+            json!({"method": "editor", "title": "Edit", "placeholder": null, "prefill": null}),
+            json!({"method": "ask", "questions": [{
+                "id": "one", "question": "Choose", "header": null, "recommended": null,
+                "options": [{"label": "a", "description": null, "preview": null}],
+            }]}),
+        ] {
+            Dialog::parse(&request).expect("Slack supports explicit null metadata");
+        }
+        for field in ["optionDetails", "checkedIndices"] {
+            let mut invalid = select.clone();
+            invalid[field] = Value::Null;
+            let error = Dialog::parse(&invalid).err().expect(field);
+            assert_eq!(error.certainty, "rejected");
+        }
+    }
+
+    #[test]
+    fn slack_approval_parser_limits_only_descriptions_with_an_original_option() {
+        let mut request = json!({
+            "method": "select", "title": "Choose", "options": ["a"],
+            "optionDetails": [
+                {"description": format!("{}a", "😀".repeat(37))},
+                {"description": "😀".repeat(38)},
+            ],
+        });
+        Dialog::parse(&request).expect("75 UTF-16 units fit; surplus detail is unused");
+        request["optionDetails"][0] = request["optionDetails"][1].clone();
+        assert!(Dialog::parse(&request).is_err());
+    }
 }

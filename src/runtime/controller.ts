@@ -8432,6 +8432,11 @@ export class Superagent {
     const workflow = workflowBlocked ? null : input.workflow;
     const stack = protectedWorkspaceTask ? null : this.headSuperstack(input);
     const stackTask = stack?.kind === "task" ? headSuperstackTaskText(input, stack) : undefined;
+    const availableSuperkit = async () => {
+      const { managedSuperkitCommands } = await live.connection.client.getState();
+      const commands = successful(await live.connection.request({ type: "get_available_commands" }), "get_available_commands");
+      return { commands, managedSuperkitCommands };
+    };
     if (stack) {
       const hold = (text: string) => this.store.settle(input.id, "cancelled", { id: `${input.id}:superstack`, text });
       if (stack.kind === "held" || stack.kind === "task" && !stackTask) {
@@ -8444,7 +8449,8 @@ export class Superagent {
       }
       let supported: boolean;
       try {
-        supported = advertisesSuperstack(successful(await live.connection.request({ type: "get_available_commands" }), "get_available_commands"));
+        const { commands, managedSuperkitCommands } = await availableSuperkit();
+        supported = advertisesSuperstack(commands, managedSuperkitCommands);
       } catch {
         hold("이 HEAD의 native Host에서 /superstack 명령을 확인할 수 없어 실행하지 않았습니다.");
         return;
@@ -8457,9 +8463,9 @@ export class Superagent {
     let legacyWorkflow: ReturnType<typeof advertisedLegacyWorkflow> = undefined;
     if (workflow && workflow.name !== "jevify") {
       try {
-        const capabilities = successful(await live.connection.request({ type: "get_available_commands" }), "get_available_commands");
-        if (!advertisedWorkflow(capabilities, workflow.name)) {
-          legacyWorkflow = advertisedLegacyWorkflow(capabilities, workflow.name);
+        const { commands, managedSuperkitCommands } = await availableSuperkit();
+        if (!advertisedWorkflow(commands, workflow.name, managedSuperkitCommands)) {
+          legacyWorkflow = advertisedLegacyWorkflow(commands, workflow.name, managedSuperkitCommands);
           if (!legacyWorkflow) throw new Error("SUPER extension command is not advertised");
         }
       } catch {

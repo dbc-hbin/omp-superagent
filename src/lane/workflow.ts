@@ -171,20 +171,22 @@ export function workflowPrompt(activation: WorkflowActivation, source: WorkflowS
   return `${request}\n\n${workflowContext(envelope)}`;
 }
 
-function advertisedCommand(value: unknown, name: string, description: string): boolean {
+export function advertisedManagedCommand(value: unknown, name: string, legacyDescription: string, managed: unknown, legacy = false): boolean {
   if (!value || typeof value !== "object" || !("commands" in value) || !Array.isArray(value.commands)) return false;
+  if (managed !== undefined && (!Array.isArray(managed) || !managed.includes(name))) return false;
   return value.commands.some(command => command && typeof command === "object"
     && command.name === name && command.source === "extension"
-    && command.description === description);
+    && (managed !== undefined && !legacy || command.description === legacyDescription));
 }
 
-export function advertisedWorkflow(value: unknown, name: WorkflowName): boolean {
-  return name !== "jevify" && advertisedCommand(value, name, name === "super" ? "Enable SUPER mode" : `Run the ${name} workflow`);
+export function advertisedWorkflow(value: unknown, name: WorkflowName, managed?: unknown): boolean {
+  return name !== "jevify" && advertisedManagedCommand(value, name,
+    name === "super" ? "Enable SUPER mode" : `Run the ${name} workflow`, managed);
 }
 
 /** Pre-rename extension registrations, not the new extension's legacy aliases. */
-export function advertisedLegacyWorkflow(value: unknown, name: WorkflowName): LegacyWorkflowName | undefined {
+export function advertisedLegacyWorkflow(value: unknown, name: WorkflowName, managed?: unknown): LegacyWorkflowName | undefined {
   if (name === "jevify") return undefined;
   const legacy = legacyCommands[name];
-  return advertisedCommand(value, legacy, `Run the OMP-adapted ${legacy} workflow`) ? legacy : undefined;
+  return advertisedManagedCommand(value, legacy, `Run the OMP-adapted ${legacy} workflow`, managed, true) ? legacy : undefined;
 }

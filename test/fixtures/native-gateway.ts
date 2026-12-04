@@ -12,13 +12,14 @@ import { gatewayPaths } from "../../src/gateway/gateway-protocol";
 import type { GatewayStatus } from "../../src/gateway/gateway-wire";
 import { startGateway, type GatewayService } from "../oracles/bun-gateway/gateway";
 import { HostConnection } from "../../src/omp/host";
+import { validateManagedUlwPackage } from "../../src/omp/managed-super";
 import { nativeDisabledProviders } from "./native-extension";
 import { runNativeUlwProof } from "./native-super-proof";
 import { runNativeSoulProof } from "./native-soul-proof";
 import { soulSteerRelease } from "./native-soul-cases";
 import { runNativeRecoveryProof } from "./native-recovery-proof";
 import { nativeRequestEnvelope, requestIds } from "./native-request-envelope";
-import { nativeTestCommand } from "./native-command";
+import { nativeTestCommand, nativeTestUlwPackage } from "./native-command";
 import { offlineMnemopi } from "./native-memory";
 import { within } from "./native-subprocess";
 import { nativeJournalDispatches } from "./native-tool-transport";
@@ -86,6 +87,7 @@ async function processExited(pid: number): Promise<void> {
   }
 }
 
+const superkitPackage = nativeTestUlwPackage();
 const root = process.env.OMP_NATIVE_GATEWAY_ROOT;
 assert(root && path.isAbsolute(root), "Native Gateway proof needs a private absolute root");
 const presetScenario = process.env.OMP_NATIVE_GATEWAY_PRESETS ?? "create";
@@ -93,19 +95,10 @@ assert(["create", "valid", "failed", "skipped", "interrupted", "recovery", "soul
 const soulScenario = presetScenario === "soul";
 assert.equal(process.env.HOME, path.join(root, "home"));
 const nativeCommand = await nativeTestCommand();
-const ulwEntrypoint = process.env.OMP_TEST_ULW_EXTENSION ? await fs.realpath(process.env.OMP_TEST_ULW_EXTENSION) : undefined;
-assert(!soulScenario || ulwEntrypoint, "Native SOUL proof requires the real Superkit extension");
-const managedUlwPath = ulwEntrypoint
-  ? (await fs.stat(ulwEntrypoint)).isDirectory() ? ulwEntrypoint : path.dirname(ulwEntrypoint)
-  : path.resolve(import.meta.dir, "managed-super");
-if (ulwEntrypoint) {
-  assert((await fs.stat(ulwEntrypoint)).isFile(), "OMP_TEST_ULW_EXTENSION must explicitly name the actual extension entrypoint file");
-  const manifest = JSON.parse(await fs.readFile(path.join(managedUlwPath, "package.json"), "utf8")) as { omp?: { extensions?: unknown } };
-  assert(Array.isArray(manifest.omp?.extensions) && manifest.omp.extensions.every(value => typeof value === "string"),
-    "The opted-in Superkit package must explicitly advertise its actual extension");
-  const advertised = await Promise.all(manifest.omp.extensions.map(value => fs.realpath(path.resolve(managedUlwPath, value))));
-  assert.deepEqual(advertised, [ulwEntrypoint], "Managed loading must use the exact opted-in Superkit entrypoint once, without a substitute or duplicate -e");
-}
+assert(!soulScenario || superkitPackage, "Native SOUL proof requires the real Superkit package");
+const managedUlwPath = superkitPackage === undefined
+  ? path.resolve(import.meta.dir, "managed-super")
+  : validateManagedUlwPackage(superkitPackage);
 const agent = path.join(root, "agent");
 const headCwd = path.join(root, "head");
 const laneCwd = path.join(root, "topic");
@@ -121,8 +114,8 @@ const settings = {
   bash: { autoBackground: { enabled: false } },
   // Explicitly grant only the native keyword settings this proof exercises;
   // native task capability requirements still control orchestration notices.
-  ...(ulwEntrypoint ? { magicKeywords: { enabled: true, ultrathink: true, orchestrate: true, jevify: true } } : {}),
-  ...(["valid", "recovery"].includes(presetScenario) || ulwEntrypoint ? {
+  ...(superkitPackage ? { magicKeywords: { enabled: true, ultrathink: true, orchestrate: true, jevify: true } } : {}),
+  ...(["valid", "recovery"].includes(presetScenario) || superkitPackage ? {
     modelPresets: Object.fromEntries(["high", "middle", "low"].map(name => [name, { modelRoles: { default: model, judge: model } }])),
   } : {}),
 };
@@ -135,7 +128,7 @@ const config: Config = {
   command: [...nativeCommand, "-e", path.resolve(import.meta.dir, "native-extension.ts"), "-e",
     presetScenario === "recovery" ? recoveryProvider
       : path.resolve(import.meta.dir, soulScenario ? "native-soul-provider.ts"
-        : ulwEntrypoint ? "native-super-provider-extension.ts" : "gateway-provider-extension.ts")],
+        : superkitPackage ? "native-super-provider-extension.ts" : "gateway-provider-extension.ts")],
   maxHosts: 2, maxSubagents: 2, idleMs: 3_600_000, model,
   discord: { tokenEnv: "ISOLATED_GATEWAY_DISCORD_TOKEN", ownerId: "1", allowedGuildIds: ["3"], allowedChannelIds: ["4"] },
 };
@@ -259,7 +252,7 @@ try {
   const db = ledger;
   const bootstrapEntries = async () => parseSessionEntries(await fs.readFile(mainPaths.sessionFile, "utf8")).filter(entry =>
     entry.type === "message" && entry.message.role === "user" && JSON.stringify(entry.message.content).includes("Native preset startup initialization"));
-  if (!ulwEntrypoint && ["create", "interrupted"].includes(presetScenario)) {
+  if (!superkitPackage && ["create", "interrupted"].includes(presetScenario)) {
     await until(() => existsSync(path.join(root, "entered-bootstrap")), "actual same-head startup initialization model boundary");
     await messenger.deliver(inputs[0]!);
     await until(() => !!db.query("SELECT id FROM inputs WHERE id='201' AND state='pending'").get(), "durable ordinary input held behind initialization");
@@ -289,13 +282,13 @@ try {
       assert.equal(gateway.status().head.initialization?.requestId, originalRequest);
     } else await fs.writeFile(path.join(root, "release-bootstrap"), "create presets", { mode: 0o600 });
   }
-  if (!ulwEntrypoint && ["failed", "skipped"].includes(presetScenario)) {
+  if (!superkitPackage && ["failed", "skipped"].includes(presetScenario)) {
     await until(() => gateway!.status().head.initialization?.state === "failed", "observable unsuccessful initializer");
     await messenger.deliver(inputs[0]!);
     await until(() => !!db.query("SELECT id FROM inputs WHERE id='201' AND state='pending'").get(), "input retained after failed setup");
   } else if (presetScenario !== "interrupted") await until(() => gateway!.status().head.ready, "production head Gateway handshake and verified native presets");
   assert.equal((await fs.lstat(gatewayPaths(config).socketPath)).mode & 0o777, 0o600);
-  if (!ulwEntrypoint && !["create", "recovery"].includes(presetScenario)) {
+  if (!superkitPackage && !["create", "recovery"].includes(presetScenario)) {
     const status = gateway.status();
     assert.equal(status.head.ready, presetScenario === "valid");
     assert.equal(status.gateway.admissionReady, true);
@@ -322,7 +315,7 @@ try {
     gateway = undefined;
     for (const [name, bytes] of settingsBytes) assert.deepEqual(await fs.readFile(path.join(agent, name)), bytes);
     assert.deepEqual(errors, []);
-  } else if (ulwEntrypoint) {
+  } else if (superkitPackage) {
     if (soulScenario) {
       await runNativeSoulProof({ root, config, db, gateway, messenger, connections, owned, until,
         reopen: async stopped => {
@@ -336,7 +329,7 @@ try {
           return replacement;
         },
       });
-    } else await runNativeUlwProof({ root, config, db, gateway, messenger, connections, owned, until });
+    } else await runNativeUlwProof({ packagePath: managedUlwPath, root, config, db, gateway, messenger, connections, owned, until });
     gateway = undefined;
     for (const [name, bytes] of settingsBytes) assert.deepEqual(await fs.readFile(path.join(agent, name)), bytes);
     assert.deepEqual(errors, []);

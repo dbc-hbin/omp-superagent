@@ -17,22 +17,13 @@ interface EventRow {
   readonly attempted_at: number | null;
 }
 
-// The native and oracle stores share this durable index on the same database.
-const recoveryRank = readFileSync(
-  new URL("../../../gateway/src/store/ingress/recovery_rank.sql", import.meta.url), "utf8",
-).replaceAll("{whitespace}",
-  "char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)",
-);
-const nextEvent = `SELECT sequence,data,attempted_at FROM gateway_events WHERE sequence=(
-  SELECT CASE WHEN head.delivery_error='unresolved' THEN COALESCE((
-    SELECT sequence FROM gateway_events INDEXED BY gateway_events_recovery
-    WHERE delivered_at IS NULL AND (${recoveryRank}) IS NOT NULL
-      AND json_extract(data,'$.historyDeferred') IS NOT 1
-    ORDER BY (${recoveryRank}),sequence LIMIT 1
-  ),head.sequence) ELSE head.sequence END
-  FROM (SELECT sequence,delivery_error FROM gateway_events
-        WHERE delivered_at IS NULL ORDER BY sequence LIMIT 1) AS head
-)`;
+// Both writers use the same schema, migration and recovery SQL.
+const sql = (file: string) => readFileSync(new URL(`../../../gateway/src/store/${file}.sql`, import.meta.url), "utf8");
+const recoveryRank = sql("ingress/recovery_rank").replaceAll("{whitespace}", sql("ingress/recovery_whitespace").trim());
+const schema = sql("schema");
+const addAttemptedAt = sql("ingress/add_attempted_at");
+const upgradeRecovery = sql("ingress/recovery_upgrade").replaceAll("{rank}", recoveryRank);
+const nextEvent = sql("ingress/recovery_next").replaceAll("{rank}", recoveryRank);
 
 function decodeEvent(row: EventRow): QueuedEvent {
   const event: GatewayEvent = JSON.parse(row.data);
@@ -75,32 +66,13 @@ export class GatewayStore {
       this.db.run("PRAGMA busy_timeout = 5000");
       this.db.run("PRAGMA journal_mode = WAL");
       this.db.run("PRAGMA synchronous = FULL");
-      this.db.run(`
-        CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS gateway_events (
-          sequence INTEGER PRIMARY KEY AUTOINCREMENT, identity TEXT NOT NULL UNIQUE,
-          data TEXT NOT NULL, received_at INTEGER NOT NULL,
-          delivered_at INTEGER, delivery_error TEXT, attempted_at INTEGER
-        );
-        CREATE INDEX IF NOT EXISTS gateway_events_pending ON gateway_events(delivered_at, sequence);
-        CREATE TABLE IF NOT EXISTS gateway_effects (
-          id TEXT PRIMARY KEY, operation TEXT NOT NULL, arguments TEXT NOT NULL,
-          state TEXT NOT NULL CHECK(state IN ('attempted','complete')),
-          result TEXT
-        );
-      `);
+      this.db.run(schema);
       const columns = this.db.query("PRAGMA table_info(gateway_events)").all() as Array<{ name: string }>;
       this.db.transaction(() => {
         if (!columns.some(column => column.name === "attempted_at")) {
-          this.db.run("ALTER TABLE gateway_events ADD COLUMN attempted_at INTEGER");
-          // A pre-migration callback may already have reached native code.
-          this.db.run("UPDATE gateway_events SET attempted_at=received_at WHERE delivered_at IS NULL AND identity LIKE 'answer:%'");
+          this.db.run(addAttemptedAt);
         }
-        // Old generic handler errors were incorrectly treated as completed.
-        // Inbox dedupe is safe; old callbacks must reconcile, never blind replay.
-        this.db.run("UPDATE gateway_events SET attempted_at=COALESCE(attempted_at,delivered_at,received_at),delivered_at=NULL,delivery_error='unresolved' WHERE delivery_error='Head rejected admitted event'");
-        this.db.run(`CREATE INDEX IF NOT EXISTS gateway_events_recovery ON gateway_events((${recoveryRank}), sequence)
-          WHERE delivered_at IS NULL AND (${recoveryRank}) IS NOT NULL`);
+        this.db.run(upgradeRecovery);
       }).immediate();
       chmodSync(path, 0o600);
       chmodSync(`${path}.gateway-lock`, 0o600);

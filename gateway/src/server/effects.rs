@@ -13,7 +13,10 @@ use super::{
 use crate::{
     group::Reply as GroupReply,
     result_attachment::{LegacyPayload, Reference, Snapshot, VerifiedResultAttachment},
-    store::{EffectStart, PHYSICAL_ROUTE_FIELDS, discord_presence::OPERATION as PRESENCE, js_trim},
+    store::{
+        EffectStart, PHYSICAL_ROUTE_FIELDS, discord_presence::OPERATION as PRESENCE,
+        purpose_request::ContextRequest,
+    },
 };
 
 #[path = "slack_context.rs"]
@@ -213,7 +216,8 @@ impl Hub {
             }
             ("updateThread", [_, update]) => validate_thread_update(update)?,
             ("discordPurpose", [request]) => {
-                validate_purpose(request)?;
+                ContextRequest::parse(operation, request)
+                    .ok_or_else(|| rejected("Invalid Discord purpose request"))?;
                 self.store.validate_discord_purpose(request)?;
             }
             ("inspectSlackContext" | "slackPurpose", [request]) => {
@@ -321,49 +325,4 @@ fn validate_thread_update(value: &Value) -> WireResult<()> {
         thread_tags(tags)?;
     }
     Ok(())
-}
-
-fn validate_purpose(value: &Value) -> WireResult<()> {
-    let reject = || rejected("Invalid Discord purpose request");
-    let data = value.as_object().ok_or_else(reject)?;
-    let route = data
-        .get("route")
-        .and_then(Value::as_object)
-        .ok_or_else(reject)?;
-    let bounded = |value: Option<&Value>, max| {
-        value
-            .and_then(Value::as_str)
-            .is_some_and(|text| !js_trim(text).is_empty() && text.encode_utf16().count() <= max)
-    };
-    if !bounded(data.get("sourceId"), 1000)
-        || data
-            .keys()
-            .any(|key| !matches!(key.as_str(), "sourceId" | "route" | "action" | "purpose"))
-        || route.get("platform").and_then(Value::as_str) != Some("discord")
-        || ["accountId", "authorityId", "channelId"]
-            .iter()
-            .any(|field| {
-                route
-                    .get(*field)
-                    .and_then(Value::as_str)
-                    .is_none_or(str::is_empty)
-            })
-        || ["guildId", "threadId"].iter().any(|field| {
-            !route.get(*field).is_some_and(|value| {
-                value.is_null() || value.as_str().is_some_and(|id| !id.is_empty())
-            })
-        })
-        || route.get("guildId").is_some_and(Value::is_null)
-            && !route.get("threadId").is_some_and(Value::is_null)
-        || route
-            .keys()
-            .any(|key| !PHYSICAL_ROUTE_FIELDS.contains(&key.as_str()))
-    {
-        return Err(reject());
-    }
-    match data.get("action").and_then(Value::as_str) {
-        Some("list" | "clear") if !data.contains_key("purpose") => Ok(()),
-        Some("set") if bounded(data.get("purpose"), 4000) => Ok(()),
-        _ => Err(reject()),
-    }
 }

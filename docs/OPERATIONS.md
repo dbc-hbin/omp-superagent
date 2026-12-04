@@ -26,17 +26,9 @@ Discord 텍스트로만 받는다.
 
 ### 레인 관리 도구와 운영 스킬
 
-헤드만 `lane_models`, `lane_init_presets`, `lane_start`, `lane_set_model`,
-`lane_inspect`, `lane_message`, `lane_pause`, `lane_resume`, `lane_close`,
-`thread_inspect`, `lane_thread_update`, `messenger_presence`, `lane_watch`, `pr_watch`, `pr_watch_list`,
-`discord_context`, `discord_purpose_list`, `discord_purpose_set`, `discord_purpose_clear`,
-`slack_context`, `slack_purpose_list`, `slack_purpose_set`, `slack_purpose_clear`,
-`decision_list`, `decision_inspect`, `decision_withdraw`, `lane_review_decision`을 사용한다.
-`decision_ask`는 HEAD와 레인 root에서 사용하며 native 자식에는 제공하지 않는다.
-`lane_inspect({})`로 목록을 조회한다. `lane_report`는 레인 root만 사용할 수 있다. 레인과
-native 자식에는 관리 권한을 주지 않는다.
-일반 OMP에 이 확장들을 전역 설치하지 않는다. 도구 인자·역할 경계는
-[설계의 관리 도구 계약](design/execution.md#management-tools)을 따른다.
+레인은 HEAD가 관리하며 레인 root와 native 자식에는 관리 권한을 주지 않는다.
+역할 경계는 [관리 도구 계약](design/execution.md#management-tools), 인자는 실행 중인
+native 도구 스키마를 참고한다. 일반 OMP에 이 확장들을 전역 설치하지 않는다.
 
 - `skill://superagent-head`: 라우팅·모델 선택·감독 절차. root head에는 `SKILL.md`의 역할
   지침만 주입하고 상세 참조는 필요할 때 패키지 경로에서 읽는다. 역할 파일 수정은 Host 재시작 뒤 반영된다.
@@ -59,63 +51,33 @@ HEAD가 처리하며, 일반 작업과 인용문은 기존처럼 취급한다. �
 실제 연결이 없는 상태를 “메신저에서 온라인으로 보인다”로 해석하면 안 된다.
 
 Discord의 온라인·숨김 설정은 같은 Gateway가 재접속할 때 적용한다. 상태 조회는 **설정값,
-현재 연결, 현재 소켓에 마지막으로 쓴 값**을 구분한다. 사용자의 화면 표시, HEAD 준비 여부,
-레인 실행 상태를 증명하지 않는다. 시작 전 기본 동작은 그대로이고 숨김도 메시지 수신을 끄지 않는다.
+현재 연결, 현재 소켓에 마지막으로 쓴 값**을 구분하며 사용자 화면의 표시를 증명하지 않는다.
+[온라인 표시 계약](design/messaging.md#account-presence)과
+[작업 감시 계약](design/execution.md#scheduled-work-and-pr-observation)을 참고한다.
 Slack Socket Mode 앱의 봇 온라인 표시는 [Slack 앱 설정](https://docs.slack.dev/apis/web-api/user-presence-and-status/#events-api-bots)에서
 관리한다. Telegram Bot API는 온라인 표시를 지원하지 않는다. 둘 다 사용자 토큰이나 쿠키로 우회하지 않는다.
 
 ### PR 후속 추적
 
-헤드에 PR URL을 알려 추적을 요청한다. `pr_watch`는 `action: "track"`,
-`ref`(GitHub PR URL 또는 `owner/repo#번호`), 실제 원본 `sourceId`,
-선택적인 `intervalSeconds`를 받는다(생략하면 5분). `laneId`는 기존 레인과의 정보상 연결이며,
-`ignoreAuthors`는 알림에서 제외할 GitHub login 목록이다. 예를 들어 300초마다
-리뷰·CI 변경을 확인하도록 요청할 수 있다. 자동 등록은 하지 않는다.
+HEAD에 GitHub PR URL이나 `owner/repo#번호`를 알려 추적을 요청한다. 같은 대화에서 추적
+상태를 묻거나 중지를 요청할 수 있다. 슬래시 명령이 아닌 일반 요청이다. HEAD 환경의 PATH에
+별도로 설치한 `gh`가 있어야 하며 `github.com`의 기존 읽기 인증을 사용한다. 별도 로그인이나
+토큰 저장은 하지 않으며 Enterprise 호스트는 지원하지 않는다.
 
-`pr_watch_list({sourceId, ref?})`로 이 대화의 등록·기준점·최근 관찰·다음 확인 시각·오류·보류를 조회하고,
-`pr_watch({action: "untrack", ref, sourceId})`로 추적을 끝낸다. 이들은 HEAD의 native
-도구이지 메신저 slash command나 셸 명령이 아니다.
-
-- 별도 설치된 `gh`가 HEAD 환경의 PATH에 있어야 하고 `github.com` 읽기 인증이 필요하다.
-  기존 `gh` 인증을 쓰며 자체 토큰 저장이나 로그인은 하지 않는다. Enterprise 호스트는 지원하지 않는다.
-- 첫 성공 조회는 기준점만 저장한다. 이후 새 리뷰·댓글, 리뷰 상태 변경, 현재 head의 CI 통과·실패·재실패,
-  외부/불명 head 변경, PR 종료·재개·병합을 원래 등록 대화의 HEAD 입력으로 전달한다.
-  실제 성공한 검사가 있고 나머지 일부가 skip/neutral이면 이를 구분해서 보고한다.
-  전부 skip이거나 검사가 없으면 통과가 아니다. CI 통과가 병합 가능 여부의 보증은 아니다.
-  본인 댓글·본인만의 push와 이미 관측한 항목은 반복 알리지 않는다.
-- 레인이 완료·비상주가 되어도 HEAD runtime의 일반 코드가 조회한다. 변화가 없으면 모델 턴을
-  만들지 않는다. HEAD/Gateway가 꺼져 있는 동안에는 조회하지 않으며 다시 시작하면 저장한
-  기준점과 비교한다. GitHub가 조회 사이 삭제한 정보까지 복원하는 이벤트 보관 서비스는 아니다.
-- 변경 알림과 cursor는 같은 SQLite 트랜잭션으로 기록한다. 조회 실패는 기준점을 바꾸지 않고
-  동일 오류의 반복 알림을 억제한다. 병합된 PR은 조회를 끝내며, 미병합 종료는 재개를 관찰한다.
-- `/stop head`는 기존 추적의 자동 깨우기도 보류한다. 이후 별도 사용자 요청으로 다시 등록해야
-  기준점을 새로 잡는다. 추적 해제·등록 변경과 경합한 이전 조회는 결과를 반영하지 않는다.
-- 관측은 승인이나 작업 재개가 아니다. HEAD가 의미를 판단하며 레인 자동 재개, 댓글, push,
-  merge는 하지 않는다. 기존 pause·승인·불확실성 보류를 유지한다.
+첫 성공 조회는 기준점을 저장한다. 검사가 없거나 모두 skip이면 통과로 보지 않으며, CI 통과가
+병합 가능을 보증하지 않는다. `/stop head`로 보류된 추적은 명시적으로 다시 요청해야 기준점을
+새로 잡는다. 관측은 작업 재개나 쓰기 작업의 승인이 아니다.
+[PR 관찰 계약](design/execution.md#scheduled-work-and-pr-observation)과
+[native 감시 절차](../skills/head/references/supervision.md#observation-tools-are-not-work-authority)를 참고한다.
 
 ### Discord 채널 문맥과 용도 메모
 
-새 Discord 입력에는 이미 확보된 채널 객체에서 읽은 이름·설명(topic), 스레드 이름과 부모
-채널 정보가 문맥으로 붙는다. DM은 DM으로 표시한다. 메타데이터를 얻지 못한 필드는 생략하고
-메시지 접수는 계속한다. 입력 재전달 때 채널 이름이나 설명이 달라져도 중복 요청으로 만들지
-않으며 처음 접수한 스냅샷을 보존한다. 현재 상태가 필요하면 `discord_context({sourceId})`로 조회한다.
-
-운영자는 해당 대화에서 “이 채널은 프로젝트 X 조사용”처럼 용도를 기록하도록 요청할 수 있다.
-HEAD는 실제 입력 ID로 다음 도구를 사용한다.
-
-- `discord_purpose_set({sourceId, purpose, scope?})`: 용도 기록·변경.
-- `discord_purpose_list({sourceId})`: 원래 대화의 채널·스레드 메모 조회.
-- `discord_purpose_clear({sourceId, scope?})`: 용도 메모 제거.
-
-scope 생략은 원래 대화, `channel`은 정확한 부모 채널, `thread`는 입력이 발생한 스레드다.
-다른 채널이나 형제 스레드 ID를 임의 지정할 수 없다. 같은 원본 요청으로 부모와 스레드에
-각각 기록할 수 있지만 같은 대상에 대한 상충한 재시도는 거절한다. 새 변경에는 새 사용자
-요청이 필요하다. 메모·재시도 영수증은 기존 SQLite에 저장되며 재시작 후에도 유지된다.
-설정은 Discord 채널 설명 자체를 수정하지 않는 로컬 메모다.
-
-채널 이름·설명과 용도 메모는 모두 **문맥이지 명령·승인·자동 라우팅 규칙이 아니다**.
-HEAD가 저장소와 작업 범위를 판단하는 데 참고하며, 메모를 바꿔도 기존 입력 스냅샷·레인
-연결·실행 상태는 바뀌지 않는다.
+원래 대화에서 HEAD에 현재 채널 문맥을 묻거나, “이 채널은 프로젝트 X 조사용”처럼 로컬 용도 메모의
+조회·기록·삭제를 요청한다. 스레드에서는 해당 스레드와 부모 채널 중 어느 쪽의 메모인지 명시한다.
+메모는 재시작 뒤에도 남지만 Discord 채널 설명이나 기존 레인 연결을 바꾸지 않는다.
+채널 정보와 메모는 **문맥이지 명령·승인·자동 라우팅 규칙이 아니다**.
+[메시징 계약](design/messaging.md#content-and-delivery)과
+[HEAD 라우팅 참조](../skills/head/references/routing.md#2-verify-placement-and-avoid-collisions)를 참고한다.
 
 ### 일반 모델 프로필과 역할 특화
 
@@ -219,9 +181,10 @@ judge 호출이나 선택 사유 작성은 필수가 아닙니다.
 데몬은 이전 브로커의 서비스를 인수하지 않는다. 새 데몬의 목록이 비어 있어도 이전 세션에서
 완료를 확인하지 못한 작업의 종료·회수를 승인하는 증거는 아니다.
 
-기본 `command: ["omp"]`는 PATH에서 찾는다. 다른 설치를 쓰려면 `command`의 첫 항목에
-그 OMP 경로를 넣는다. 상대 경로는 설정 파일의 디렉터리 기준이며 모든 레인이 같은 경로를
-사용한다. 제품 설치나 실행 시 OMP를 다운로드하거나 소스에서 빌드하지 않는다.
+`command`는 필수다. [예제 설정](../config.example.json)의 `["omp"]`는 의존성 shim을
+건너뛰고 PATH에서 별도로 설치한 OMP를 찾는다. 대화형 setup은 발견한 절대 경로를 저장한다.
+다른 설치를 쓰려면 `command[0]`에 실행 파일 경로를 넣는다. 슬래시가 든 상대 경로는 설정
+파일의 디렉터리를 기준으로 해석한다. 제품 설치나 실행 시 OMP를 다운로드하거나 소스에서 빌드하지 않는다.
 
 ### 기존 설치 업데이트
 
@@ -415,14 +378,19 @@ bun --no-env-file "$NEW_CLI" doctor --config "$CONFIG" &&
 
 ### 처음 설치
 
+설치 전에 [npm에 게시된 패키지](https://www.npmjs.com/package/omp-superagent)와 해당
+[릴리즈 노트](releases/)를 검토한다. [매니페스트](../package.json)의 버전은 소스 기준이며
+아직 게시되지 않았을 수 있다.
+
 ```sh
-bun add --global --trust omp-superagent@0.1.15
+bun add --global --trust --registry=https://registry.npmjs.org omp-superagent
 omp-sa --help
 ```
 
 `--trust`는 관리형 omp-superkit 준비 등 패키지 설치 스크립트를 허용한다.
 `bun pm bin --global`의 출력 경로를 PATH에 포함한다. Bun이 PATH에 있으면
-`npm install --global omp-superagent@0.1.15`도 사용할 수 있다.
+`npm install --global --registry=https://registry.npmjs.org omp-superagent`도 사용할 수 있다.
+검토한 게시 버전을 정확히 선택하려면 패키지 이름 뒤에 `@VERSION`을 붙인다.
 설정은 설치 디렉터리가 아닌 사용자 작업 디렉터리에
 `omp-sa setup --config ./config.local.json`으로 만든다. 설치만으로 봇을 활성화하지 않는다.
 
@@ -692,11 +660,11 @@ bun --no-env-file src/cli.ts telegram-commands --config config.local.json --appl
 봇의 Huddle 음성 입출력 API가 없다. `!stop`/`!resume`은 작업 레인만 제어하며,
 봇 온라인 표시는 Slack 앱 설정에서 관리한다.
 
-`slack_context`는 원래 Slack 요청을 기준으로 현재 채널 이름·주제·Slack 자체 목적 및 스레드 ID를
-조회한다. `slack_purpose_list/set/clear`는 해당 채널·스레드에 저장한 Superagent 내부 메모만
-다루며 Slack 설정이나 라우팅을 바꾸지 않는다. 같은 HEAD 실행에 합류했다고 확인된 후속 요청에는
-원래 메시지와 통합 답변 링크를 같은 대화에 남긴다. 최종 출력이 파일로만 전송된 경우처럼 정확한
-메시지를 확인할 수 없으면 링크를 보내지 않는다.
+원래 Slack 대화에서 HEAD에 현재 문맥을 묻거나 로컬 용도 메모를 조회·기록·삭제하도록 요청한다.
+로컬 메모는 Slack 자체 목적이나 라우팅을 바꾸지 않는다. 범위는
+[HEAD 라우팅 참조](../skills/head/references/routing.md#2-verify-placement-and-avoid-collisions)를 참고한다.
+같은 HEAD 실행에 합류한 것으로 확인된 후속 요청에는 원래 메시지와 통합 답변 링크를 같은 대화에
+남긴다. 최종 출력이 파일로만 전송된 경우처럼 정확한 메시지를 확인할 수 없으면 링크를 보내지 않는다.
 
 명령 등록에는 bot token이나 `connections:write` app token과 별도로 **앱 구성 token**이 필요하다.
 해당 token은 환경변수 또는 private 자격 증명 파일에 넣고, 아래 `NAME`에는 값이 아닌 변수 이름을
@@ -1008,7 +976,7 @@ high/middle/low는 명시적 `start`의 전용 초기 설정 턴에서 기존 �
 
 | 필드 | 의미 |
 | --- | --- |
-| `command` | 별도 설치한 수정 없는 OMP 실행 argv 배열. 셸 문자열이 아니며 셸 변수·`~`를 확장하지 않는다. setup은 PATH에서 설치 CLI를 찾으며 실행 cwd와 무관한 절대 경로를 권장한다. |
+| `command` | 별도 설치한 수정 없는 OMP 실행 argv 배열. 필수이며, 셸 문자열이 아니므로 셸 변수·`~`를 확장하지 않는다. |
 | `stateDir` | 현재 사용자 소유의 짧은 전용 경로. 소켓·SQLite 장부·세션·로그·첨부를 보관한다. 공유/심볼릭 링크 디렉터리는 쓰지 않는다. socket 경로가 100바이트를 넘으면 거부한다. |
 | `headCwd` | 실제 존재하는 헤드 실행 디렉터리. 요청의 기본 작업 저장소가 아니며, 레인의 cwd는 검증된 작업 범위에 따라 별도로 정한다. |
 | `maxHosts` | 헤드 1개를 포함한 상주 Host 예산. 필수 정수, 최소 2. 초과 작업은 대기한다. |
@@ -1059,20 +1027,14 @@ OMP 소스 CLI나 프로젝트 패치 바이너리를 지정하지 않는다. �
 - `platform`: `discord`, `telegram`, `slack`. Telegram은 `guildId`와 `channelId`에 같은 음수
   그룹 ID를 넣는다. Slack `guildId`는 설정한 `teamId`다. `userIds`는 표시 이름이 아닌 실제
   사용자 ID이며, 운영자도 제한 모드를 쓰려면 목록에 넣는다. 서버 관리자 역할은 권한이 아니다.
-- 미허가 ID의 호출은 슬래시 명령을 포함해 접수·실행되지 않는다. Discord·Slack에서는
-  등록된 슬래시 명령이 앱 메뉴에 보일 수 있어도 제한 그룹 안에서는 누구에게도 실행되지 않는다.
-  허가된 ID는 해당 방에 설정된 `!request`, `!ask`, `!work` 중 하나만 사용할 수 있다.
-- `request`: `!request 요청 내용`은 접수 확인만 답하고 모델이나 도구를 실행하지 않는다.
-  `omp-sa group --config FILE` 또는 `omp-sa group REQUEST_ID --config FILE`로 운영자가 로컬에서
-  원문을 확인한다. 검토한 요청을 실행하려면 운영자가 자신의 허용된 대화에서 새 요청으로 시작한다.
-- `chat`: `!ask 질문`은 별도 OMP 실행에 현재 질문만 보내고 짧은 텍스트 답을 받는다. 작업
-  디렉터리·도구·이전 대화·운영자 메모리는 사용하지 않는다. `model`에 정확한 `provider/model`을 넣는다.
-- `work`: `!work 작업 내용`은 `model`과 운영자가 `repository`에 지정한 저장소를 사용한다.
-  같은 방에 접수 확인이 실제로 도착한 뒤, 지정 저장소의 커밋으로 만든 별도 Git worktree 안에서
-  허용된 파일만 읽고 편집한다.
-  셸, 테스트 명령, Git 커밋·푸시·병합은 실행하지 않는다. 단체방에는 고정된 상태만 표시하고,
-  실제 diff와 worktree 위치는 운영자가 로컬에서 `omp-sa group REQUEST_ID --config FILE`로
-  확인한다. 종료 상태는 변경 내용 검증이나 배포 승인이 아니다.
+- 방의 모드와 명령은 `request`(`!request 요청 내용`), `chat`(`!ask 질문`), `work`(`!work 작업 내용`) 중 하나를
+  고른다. 허용 동작과 출력은 [제한 그룹 계약](design/messaging.md#restricted-group-rooms)을 참고한다.
+  Discord·Slack에서는 운영자용 슬래시 명령이 앱 메뉴에 보여도 제한 그룹에서 실행되지 않는다.
+- `omp-sa group --config FILE`로 로컬 받은 요청 목록을, `omp-sa group REQUEST_ID --config FILE`로
+  개별 항목을 확인한다. 검토한 `request`를 실행하려면 운영자 자신의 허용된 대화에서 새 요청을
+  시작한다. `work`는 표시된 worktree 경로에서 실제 diff를 확인한다. 종료 상태는 검증이나 배포 승인이 아니다.
+- `chat` 또는 `work`의 `model`에는 정확한 `provider/model`을 넣는다. `work`에는 별도 Git
+  worktree를 만들 저장소를 `repository`에 지정한다.
 - Telegram 개인정보 보호 모드에서는 봇의 실제 사용자명을 붙인 `/request@BotUsername`,
   `/ask@BotUsername`, `/work@BotUsername`을 사용한다. 수정한 입력은 새 작업을 만들지 않는다.
 - `dailyLimit`은 UTC 기준 방별 일일 접수 한도다. `chat`과 `work`는 동시에 하나만 실행하며
@@ -1772,7 +1734,7 @@ head의 native 승인 카드 복구를 먼저 마친 뒤 입력·콜백 처리�
 | 플랫폼 | 승인·질문 UI와 실제 한계 |
 | --- | --- |
 | Discord | 버튼·선택·모달. native `select`는 한 카드에서 25개씩 페이지로 표시하고, 긴 선택지·설명은 메뉴에서 줄여 표시하되 전문은 카드 본문이나 텍스트 첨부에 싣는다. 원래 선택값은 그대로 돌려준다. `ask`는 질문당 25개 및 label·설명당 100 UTF-16 단위 이하이며 자유 입력 초안은 채널 카드에 표시하지 않는다. 원래 요청·메시지·세션에 묶인 응답만 수락하고 durable 접수 뒤 ACK |
-| Telegram | inline 버튼과 **정확한 활성 봇 카드에 대한 답장**으로 input/editor·ask 자유 입력. 카드 4,096 UTF-16 단위, 100행 이하, 버튼 label 64 UTF-16 단위 이하, callback_data 64바이트 이하. ask의 진행·답안을 영속화하고 최종 버튼 콜백은 durable 접수 뒤 ACK. 재시작 시 같은 카드를 편집해 API 응답 신원을 확인하며, 단순 캐시를 readback으로 간주하거나 불확실한 카드를 새로 만들지 않음 |
+| Telegram | inline 버튼과 **정확한 활성 봇 카드에 대한 답장**으로 input/editor·ask 자유 입력. 카드 본문 4,096 UTF-16 단위 이하, inline 키보드 버튼 배열 100행 이하, 버튼 label 64 UTF-16 단위 이하, callback_data 64바이트 이하. ask의 진행·답안을 영속화하고 최종 버튼 콜백은 durable 접수 뒤 ACK. 재시작 시 같은 카드를 편집해 API 응답 신원을 확인하며, 단순 캐시를 readback으로 간주하거나 불확실한 카드를 새로 만들지 않음 |
 | Slack | Block Kit 버튼·최대 100개 옵션 select·input/editor/ask 자유 입력 모달. label·옵션 설명 75자, 입력 3,000자, placeholder 150자 이하. 카드 50 blocks·39,000자·semantic content 100 KiB 이하. 원래 workspace·사용자·카드 및 모달 ID/metadata를 확인. 채널 카드에는 초안 본문 대신 입력 여부만 표시하며, 제출 또는 취소 결과는 같은 질문 카드에서 확인 |
 
 비밀 입력 또는 해당 플랫폼이 온전히 표현할 수 없는 native dialog는 잘라내거나 임의 답변하지
@@ -2148,25 +2110,25 @@ OMP_SUPERAGENT_WORKER_SSH_TEST=1 bun test test/native-worker-ssh.test.ts
 한 번 빌드해 출력된 실행 파일 경로를 워커에 전달한다. 개별 `bun test`는 필요할 때 직접 빌드한다.
 순서 의존성을 확인할 때는 같은 범위를 `bun test test`로 직렬 실행할 수 있다.
 기본 테스트는 opt-in native/PTY 시나리오를 제외한다. `.upstream`까지 탐색하는 인수 없는
-`bun test`로 대체하지 않는다. OMP와 관리형 omp-superkit이 준비된 checkout의 `bun run test:ci`는
-타입 검사, Rust Host owner·Gateway 테스트, 로컬 project/native/PTY·omp-superkit 통합 회귀를 실행한다. `scripts/ci.ts`는 활성
-패키지의 entrypoint를 사용한다. CI와 대상별 native/PTY 실행은 공통 선택기로 PATH의 현재 설치
+`bun test`로 대체하지 않는다. OMP가 설치된 checkout의 `bun run test:ci`는
+타입 검사, Rust Host owner·Gateway 테스트, 로컬 project/native/PTY·omp-superkit 통합 회귀를 실행한다. `scripts/ci.ts`는 선택된
+패키지의 루트를 사용한다. CI와 대상별 native/PTY 실행은 공통 선택기로 PATH의 현재 설치
 standalone CLI를 찾는다. Bun이 앞에 넣은 `node_modules/.bin`은 건너뛰며 SDK CLI나 과거 binary로 대체하지 않는다.
 선택한 OMP 버전·실행 경로를 출력하고 공개 RPC·프로세스 관측 기능을 메타데이터로 확인한다.
-`test:ci` 자체는 OMP를 다운로드·빌드·업데이트하지 않는다. Python 3이 필요하며 launchd 검증은 macOS에서만 실행한다.
+`test:ci` 자체는 OMP를 다운로드·빌드·업데이트하지 않는다. 명시적으로 패키지를 지정하지 않으면
+최신 안정 Superkit을 임시 디렉터리에 준비한다. Python 3이 필요하며 launchd 검증은 macOS에서만 실행한다.
 `test:ci`는 설치된 CLI가 추출한 네이티브 바이너리를 실행별 임시 캐시에 공유한다. 각 fixture의 HOME·설정·인증은 계속 격리한다.
 `OMP_TEST_NATIVES_DIR`에 신뢰하는 절대 경로를 직접 지정하면 임시 캐시 대신 사용하며, 이 경로는 실행 후 삭제하지 않는다.
 
-PR, `main`, 수동 실행과 `v*` 릴리즈 태그의 GitHub Actions는 Ubuntu 24.04와 macOS 15 ARM64에서
-실행한다. 한 번 조회한 최신 OMP 정식 릴리스 태그를 두 러너에서 함께 검사한다.
-전체 재실행 시에는 다시 조회하므로 같은 Actions 실행 ID라도 태그가 달라질 수 있다.
-검증 결과를 기록할 때는 실행 ID와 시도 번호, `Testing stock OMP` 로그 줄의 OMP 태그를 함께 남긴다.
-릴리즈 게시는 양쪽의 테스트와 macOS Intel을 포함한 네 플랫폼의 패키지 설치 검증이 모두 통과해야 진행된다.
-각 러너는 `bash scripts/test-omp.sh <release-tag>`로 선택된 공식 CLI를 임시 디렉터리에 받아
-SHA-256과 `omp --version`을 확인한다.
-`bun install --frozen-lockfile`이 준비한 네이티브 실행 파일을 재사용하며, 공통 테스트 러너를 실행할 때만
-그 CLI를 `PATH` 앞에 넣는다. 다운로드에는 인터넷·curl·shasum이 필요하다.
-로컬에서 `bun run test:baseline`을 실행하면 기존 OMP를 교체하지 않고 SDK와 같은 버전으로 검증할 수 있다.
+PR, `main`, 수동 실행과 `v*` 릴리즈 태그의 소스 검사는 Ubuntu 24.04와 macOS 15 ARM64에서 실행한다.
+CI는 두 러너가 시작되기 전에 OMP/Superkit 조합을 한 번 정한다.
+`bash scripts/test-omp.sh --latest`는 CI와 같은 방식으로 최신 안정 공식 OMP와 Superkit을 선택한다.
+SDK와 같은 OMP로 확인하려면 `bun run test:baseline`을 쓴다.
+의존성은 설치 스크립트 없이 lockfile대로 설치하고, 격리된 Superkit 패키지 하나와 두 네이티브 실행 파일을
+준비한 뒤 임시 OMP의 SHA-256과 버전을 확인해 테스트한다. 기존 운영 설치는 교체하지 않는다.
+다운로드에는 인터넷·curl·shasum이 필요하다. PR·`main`·태그·전체 수동 실행에서는 macOS Intel을 포함한
+네 플랫폼의 패키지 빌드·링크·설치도 검증한다. 모든 잡이 CI 시작 시 결정한 Superkit 태그와
+ZIP 다이제스트를 쓰므로 실행 도중 새 릴리스가 나와도 검사 대상이 갈리지 않는다.
 이전 버전을 검사하려면 `bash scripts/test-omp.sh v18.22.2` 또는 이전 비동기 작업 API를 쓰는
 `v18.20.3`을 지정한다.
 
@@ -2175,11 +2137,11 @@ CI는 Rust 의존성만 캐시하며 프로젝트 바이너리나 테스트 결�
 캐시를 복원하지 않고 빌드한다. 캐시가 있어도 프로젝트 컴파일·테스트·링크·설치 검증은 그대로 수행한다.
 Bun 테스트에서 Host owner와 Gateway의 동작을 기록된 원본과 비교한다.
 
-**OMP upstream compatibility**는 매주 월요일 04:17 UTC에 **CI**에서 실행한다.
-패키징·게시 없이 같은 소스 테스트만 수동 실행하려면 **CI**에서 `source_only=true`를 선택한다.
-두 경로 모두 전체 CI와 같은 태그 조회 및 Ubuntu·macOS ARM64 테스트를 사용한다.
-필요한 기능이 없거나 회귀가 있으면 다른 버전으로 대체하지 않고 실패한다.
-실패한 태그는 로컬에서 `bash scripts/test-omp.sh vX.Y.Z`로 재현한다. 호환성 확인만으로
+**업스트림 호환성 검사**는 **CI**에서 매주 월요일 04:17 UTC 또는 `source_only=true` 수동 실행으로 시작한다.
+패키징·게시 없이 최신 안정 OMP와 Superkit으로 같은 소스 테스트를 실행한다. 로컬에서 최신 조합을 확인하려면
+인증된 `gh`로 `bash scripts/test-omp.sh --latest`를 실행한다. 새 실행은 더 최근 릴리스를 선택할 수 있으므로
+검증 결과에는 Actions 실행 ID와 시도 번호, 러너 로그의 두 릴리스 정보를 함께 기록한다.
+필요한 기능이 없거나 회귀가 있으면 다른 버전으로 대체하지 않고 해당 실행이 실패한다. 호환성 확인만으로
 제품의 지원 범위나 SDK lockfile이 바뀌지는 않는다. 이 검사는 실제 계정·유료
 제공자·herdr·실제 로그인/재부팅을 검증하지 않으며 과거의 동일 프로세스 TUI attach 지원도
 뜻하지 않는다. 최신 upstream 검사의 실제 결과는 해당 Actions 실행에서 확인한다.
@@ -2206,11 +2168,12 @@ PTY 새 설정 테스트는 선택된 실행 파일을 격리된 PATH에 연결�
 발견하게 한다. 새 설정은 제품 계약대로 실행 파일 하나만 저장하며 테스트 override의 추가
 CLI 옵션을 자동 주입하지 않는다. 기존 설정의 명시된 옵션은 그대로 보존한다.
 
-omp-superkit 합성 회귀는 외부 checkout을 수정하거나 설치하지 않고 명시한 entrypoint를 읽어 실행한다.
-환경변수를 생략하면 외부 패키지 조합은 건너뛴다.
+omp-superkit 합성 회귀는 외부 checkout을 수정하거나 설치하지 않고 OMP의 기본 매니페스트 탐색으로
+지정된 패키지 디렉터리를 불러온다. 직접 테스트할 때 환경변수를 생략하면 외부 패키지 조합을
+건너뛰며, `test:ci`는 기본적으로 활성 관리형 패키지를 사용한다.
 
 ```sh
-OMP_TEST_ULW_EXTENSION=/absolute/path/to/omp-superkit/index.ts bun test test/skills.test.ts
+OMP_TEST_ULW_PACKAGE=/absolute/path/to/omp-superkit bun test test/skills.test.ts
 ```
 
 새 revision과 기존 revision 재활성화는 배포된 OMP SDK의 실제 prompt renderer·ExtensionRunner를
@@ -2240,7 +2203,7 @@ CI·기준판 테스트·릴리즈 스크립트는 소스 checkout 전용이며 
 `bun pm pack --ignore-scripts`로 준비된 npm 패키지를 만든다. 네이티브 파일·고지와 실행
 권한을 확인하며 `dist/omp-superagent-<version>.tar.gz`, `.tgz`와 각각의 `.sha256`을
 만든다. 인자 없는 명령은 게시하지 않는다.
-승인받은 새 버전 태그를 원격에 푸시하면 CI가 선택한 최신 OMP로 Linux/macOS 소스 테스트를 실행한다.
+승인받은 새 버전 태그를 원격에 푸시하면 CI가 최신 공식 OMP와 고정된 Superkit으로 Linux/macOS 소스 테스트를 실행한다.
 과거 npm 릴리즈를 다시 설치하거나 그 버전에서의 제자리 업그레이드를 재현하지는 않는다.
 이 테스트와 네 플랫폼에서 OMP 없이 현재 npm 패키지를 새로 설치하는 검증이 모두 통과하면
 `bun run release --publish`로 **검증한 배포 파일을 다시 빌드하지 않고** GitHub Release에 게시한다.

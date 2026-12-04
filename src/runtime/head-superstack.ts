@@ -1,4 +1,5 @@
 import type { Inbound } from "../contracts";
+import { advertisedManagedCommand } from "../lane/workflow";
 import { matchesWrittenCommand, messengerCommandText } from "../messaging/messenger-commands";
 import { record } from "./native-frames";
 
@@ -49,11 +50,9 @@ export function headSuperstackTaskText(input: Inbound, task: Extract<HeadSuperst
   return (task.view === "telegram" ? input.routingText : messengerCommandText(input))?.slice(task.start).trim();
 }
 
-export function advertisesSuperstack(value: unknown): boolean {
-  const { commands } = record(value);
-  return Array.isArray(commands) && commands.map(record).some(command =>
-    command.name === "superstack" && command.source === "extension"
-    && command.description === "Enable branch-local skill routing for an optional task, or use off to disable it");
+export function advertisesSuperstack(value: unknown, managed?: unknown): boolean {
+  return advertisedManagedCommand(value, "superstack",
+    "Enable branch-local skill routing for an optional task, or use off to disable it", managed);
 }
 
 export function superstackBranchEnabled(value: unknown): boolean | undefined {

@@ -38,13 +38,13 @@ async fn late_sdk_inventory_response_fits_within_the_host_deadline() {
         .unwrap();
     let mut fixture = Fixture::with_helper(
         OnceLock::new(),
-        Helper {
+        Some(Helper {
             bun: executable.into_os_string(),
             script: root.join("script"),
             manifest: root.join("manifest"),
             cwd: root,
             inventory: None,
-        },
+        }),
     )
     .await;
     fixture

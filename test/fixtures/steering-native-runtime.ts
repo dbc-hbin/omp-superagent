@@ -9,38 +9,20 @@ import type { Approval, Inbound, Lane, MessageReference, Messenger, OutputRecord
 import { HostConnection, startHost, type HostFrame, type HostOptions } from "../../src/omp/host";
 import { Superagent } from "../../src/runtime/controller";
 import { Store } from "../../src/storage/store";
+import { nativeTestUlwPackage } from "./native-command";
 import { nativeDisabledProviders } from "./native-extension";
 import { nativeRequestEnvelope } from "./native-request-envelope";
 import { steeringContinuationJobGate, steeringJobGate, steeringModel, steeringRecord } from "./steering-native-extension";
-import { nativeTestCommand } from "./native-command";
 import { offlineMnemopi } from "./native-memory";
+import { fixtureManagedUlw, nativeProcessAlive, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./native-subprocess";
+
+const managedUlwPath = nativeTestUlwPackage() ?? fixtureManagedUlw;
 
 type Handlers = Parameters<Messenger["start"]>[0];
 type Trace = { sequence: number; socketPath: string; frame: HostFrame; inputStates?: Record<string, string> };
 type Admission = { socketPath: string; id: string | undefined; command: Record<string, unknown>; response: unknown };
 type Gate = { token: string; run: number; sessionId: string; pid: number; socket: net.Socket };
 type Observation = { phase: string; run: number; sessionId: string; requestId?: string; requestIds?: string[]; sourceIds?: string[]; token?: string };
-
-// Deadlines bound actual child-process/socket events; fake clocks cannot drive OMP's process.
-async function within<T>(promise: Promise<T>, label: string, ms = 40_000): Promise<T> {
-  const timeout = Promise.withResolvers<never>();
-  const timer = setTimeout(() => timeout.reject(new Error(`Native steering deadline: ${label}`)), ms);
-  try { return await Promise.race([promise, timeout.promise]); }
-  finally { clearTimeout(timer); }
-}
-
-// These are cooperative condition drains, not elapsed-time success criteria.
-async function until(predicate: () => boolean | Promise<boolean>, label: string): Promise<void> {
-  const deadline = Date.now() + 40_000;
-  await within((async () => {
-    while (!await predicate()) {
-      if (Date.now() >= deadline) throw new Error(`Native steering condition deadline: ${label}`);
-      const drain = Promise.withResolvers<void>();
-      setImmediate(drain.resolve);
-      await drain.promise;
-    }
-  })(), label);
-}
 
 class RecordingMessenger implements Messenger {
   handlers?: Handlers;
@@ -88,28 +70,13 @@ function observations(entries: readonly FileEntry[]): Observation[] {
   return entries.flatMap(entry => entry.type === "custom" && entry.customType === steeringRecord ? [entry.data as Observation] : []);
 }
 
-function alive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
-}
-
 /** Independent installed-OMP proof through the owned stdio adapter. */
 export async function nativeSteeringRuntime(): Promise<void> {
-  const nativeCommand = await nativeTestCommand();
-  const natives = process.env.OMP_TEST_NATIVES_DIR;
-  if (natives && !path.isAbsolute(natives)) throw new Error("OMP_TEST_NATIVES_DIR must be absolute");
-  const managedUlwPath = process.env.OMP_TEST_ULW_EXTENSION
-    ? path.dirname(await fs.realpath(path.resolve(process.env.OMP_TEST_ULW_EXTENSION)))
-    : path.resolve(import.meta.dir, "managed-super");
-  const root = await fs.mkdtemp(path.join(await fs.realpath("/tmp"), "oss-"));
-  await fs.chmod(root, 0o700);
-  const home = path.join(root, "home");
-  const agent = path.join(root, "agent");
+  const { command: nativeCommand, root, env: baseEnv, agentDir: agent } = await nativeRuntimeFixture("oss-");
   const headCwd = path.join(root, "head");
   const workspaces = [path.join(root, "one"), path.join(root, "two")];
-  for (const directory of [home, agent, headCwd, ...workspaces, path.join(root, "run"), path.join(root, "logs"), path.join(root, "sessions/main")]) privateDirectory(directory);
-  await fs.writeFile(path.join(agent, "config.yml"), JSON.stringify({ ...offlineMnemopi, disabledProviders: nativeDisabledProviders }), { mode: 0o600 });
-  await fs.writeFile(path.join(agent, "models.yml"), "providers: {}\n", { mode: 0o600 });
+  for (const directory of [headCwd, ...workspaces]) privateDirectory(directory);
+  await writeNativeSettings(agent, JSON.stringify({ ...offlineMnemopi, disabledProviders: nativeDisabledProviders }));
   const settingsBefore = await Promise.all(["config.yml", "models.yml"].map(async name => ({ name, bytes: await fs.readFile(path.join(agent, name)) })));
   const barrierPath = path.join(root, "barrier.sock");
   const gates = new Map<string, Gate>();
@@ -133,16 +100,9 @@ export async function nativeSteeringRuntime(): Promise<void> {
   const listening = Promise.withResolvers<void>();
   server.once("error", listening.reject);
   server.listen(barrierPath, listening.resolve);
-  await within(listening.promise, "private tool barrier listening");
+  await within(listening.promise, 40_000, "Native steering deadline: private tool barrier listening");
   await fs.chmod(barrierPath, 0o600);
-  const env: Record<string, string> = {
-    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, USERPROFILE: home,
-    PI_CODING_AGENT_DIR: agent, PI_NO_TITLE: "1", CI: "true", NO_COLOR: "1",
-    XDG_CONFIG_HOME: path.join(root, "config"), XDG_DATA_HOME: path.join(root, "data"),
-    XDG_CACHE_HOME: path.join(root, "cache"), XDG_STATE_HOME: path.join(root, "state"),
-    OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH: managedUlwPath, OMP_TEST_STEERING_BARRIER: barrierPath,
-    TMPDIR: root, TMP: root, TEMP: root, ...(natives ? { PI_NATIVES_DIR: natives } : {}),
-  };
+  const env = { ...baseEnv, OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH: managedUlwPath, OMP_TEST_STEERING_BARRIER: barrierPath };
   const fixture = path.resolve(import.meta.dir, "steering-native-extension.ts");
   const guard = path.resolve(import.meta.dir, "native-extension.ts");
   const command = [...nativeCommand, "-e", guard];
@@ -216,7 +176,8 @@ export async function nativeSteeringRuntime(): Promise<void> {
     text, receivedAt: Date.now(), attachments: [] });
   const entries = async (sessionFile = mainPaths.sessionFile) => parseSessionEntries(await fs.readFile(sessionFile, "utf8"));
   const healthy = () => { if (errors.length) throw new AggregateError(errors, "Native steering runtime reported an error"); };
-  const wait = (predicate: () => boolean | Promise<boolean>, label: string) => until(async () => { healthy(); return predicate(); }, label);
+  const wait = (predicate: () => boolean | Promise<boolean>, label: string) =>
+    waitForNativeCondition(() => { healthy(); return predicate(); }, 40_000, `Native steering condition deadline: ${label}`);
   const headInput = (id: string, destination: Route, task: string) => inbound(id, destination, `/head ${task}`);
   const done = (...ids: string[]) => ids.every(id => store.input(id)?.state === "done");
   const results = (id: string) => trace.filter(event => event.frame.type === "prompt_result" && event.frame.id === store.input(id)?.requestId);
@@ -523,8 +484,8 @@ export async function nativeSteeringRuntime(): Promise<void> {
     expect(killedSocket.isSocket()).toBe(true);
     intentionallyKilledHead = crashedPid;
     process.kill(crashedPid, "SIGKILL");
-    await within(main.exited, "fixture-owned native head disconnect after SIGKILL", 10_000);
-    await wait(() => !alive(crashedPid), "fixture-owned killed head PID exits");
+    await within(main.exited, 10_000, "Native steering deadline: fixture-owned native head disconnect after SIGKILL");
+    await wait(() => !nativeProcessAlive(crashedPid), "fixture-owned killed head PID exits");
     await wait(() => store.input(interruptedOwner.id)?.state === "uncertain" && store.input(interruptedSteer.id)?.state === "uncertain",
       "both in-flight native receipts become uncertain on actual disconnect");
     await runtime.kick();
@@ -543,7 +504,7 @@ export async function nativeSteeringRuntime(): Promise<void> {
 
     // SIGKILL cannot run native socket teardown. Remove only the unchanged
     // endpoint whose exact session/PID identity we established before killing.
-    expect(alive(crashedPid)).toBe(false);
+    expect(nativeProcessAlive(crashedPid)).toBe(false);
     const staleSocket = await fs.lstat(mainPaths.socketPath).catch(error => {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
       throw error;
@@ -610,7 +571,7 @@ export async function nativeSteeringRuntime(): Promise<void> {
         if (lane.pid) owned.set(lane.socketPath, { pid: lane.pid, socketPath: lane.socketPath, sessionFile: lane.sessionFile });
       }
       for (const host of owned.values()) {
-        if (!alive(host.pid)) continue;
+        if (!nativeProcessAlive(host.pid)) continue;
         let connection: HostConnection | undefined;
         let verified = false;
         try {
@@ -620,12 +581,12 @@ export async function nativeSteeringRuntime(): Promise<void> {
           verified = true;
           if (!state.isSettled) await connection.client.abortAndRestoreQueue();
           await connection.request({ type: "shutdown_host" });
-          await within(connection.exited, "owned native steering shutdown", 10_000);
-          await within(until(() => !alive(host.pid), "owned native process exit"), "native process exit", 10_000);
+          await within(connection.exited, 10_000, "Native steering deadline: owned native steering shutdown");
+          await waitForNativeCondition(() => !nativeProcessAlive(host.pid), 10_000, "Native steering deadline: native process exit");
         } catch (error) {
           if (!verified) throw error;
-          if (alive(host.pid)) process.kill(host.pid, "SIGKILL");
-          await within(until(() => !alive(host.pid), "owned native forced exit"), "native forced exit", 10_000);
+          if (nativeProcessAlive(host.pid)) process.kill(host.pid, "SIGKILL");
+          await waitForNativeCondition(() => !nativeProcessAlive(host.pid), 10_000, "Native steering deadline: native forced exit");
         } finally { await connection?.close(); }
       }
     } finally {

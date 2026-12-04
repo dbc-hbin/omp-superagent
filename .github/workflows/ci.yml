@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       source_only:
-        description: Test the latest OMP without building release packages
+        description: Test the latest OMP and Superkit without building release packages
         type: boolean
         default: false
       replace_release:
@@ -30,17 +30,33 @@ concurrency:
 
 jobs:
   upstream:
+    name: Select upstream releases once
     runs-on: ubuntu-24.04
     outputs:
-      tag: ${{ steps.release.outputs.tag }}
+      omp: ${{ steps.versions.outputs.omp }}
+      superkit: ${{ steps.versions.outputs.superkit }}
+      superkit_sha256: ${{ steps.versions.outputs.superkit_sha256 }}
     steps:
-      - name: Resolve the latest published OMP once for all runners
-        id: release
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - name: Resolve the shared OMP and Superkit pair
+        id: versions
         env:
           GH_TOKEN: ${{ github.token }}
+          OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: ${{ github.token }}
         run: |
-          tag=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          omp=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
+          unset GH_TOKEN
+          if [[ ! $omp =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected an exact stable OMP tag; got '$omp'." >&2
+            exit 1
+          fi
+          release=$(bun --no-env-file scripts/prepare-super.ts --release)
+          superkit=$(jq -er .tag <<< "$release")
+          digest=$(jq -er .sha256 <<< "$release")
+          printf 'omp=%s\nsuperkit=%s\nsuperkit_sha256=%s\n' "$omp" "$superkit" "$digest" >> "$GITHUB_OUTPUT"
 
   test:
     name: Test (${{ matrix.os }})
@@ -70,9 +86,11 @@ jobs:
           env-vars: ImageOS ImageVersion
           cache-bin: "false"
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Test Rust and Bun with the latest OMP release
+      - name: Test the selected OMP and Superkit pair
         env:
-          OMP_TAG: ${{ needs.upstream.outputs.tag }}
+          OMP_TAG: ${{ needs.upstream.outputs.omp }}
+          OMP_SUPERAGENT_SUPERKIT_TEST_TAG: ${{ needs.upstream.outputs.superkit }}
+          OMP_SUPERAGENT_SUPERKIT_TEST_SHA256: ${{ needs.upstream.outputs.superkit_sha256 }}
           OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: ${{ github.token }}
           OMP_SUPERAGENT_WORKER_SSH_TEST: "1"
         run: bash scripts/test-omp.sh "$OMP_TAG"
@@ -186,7 +204,7 @@ jobs:
 
   verify-package:
     name: Install and run npm payload (${{ matrix.platform }})
-    needs: package
+    needs: [upstream, package]
     strategy:
       fail-fast: false
       matrix:
@@ -212,6 +230,8 @@ jobs:
           NATIVE_PLATFORM: ${{ matrix.platform }}
           INSTALLER: ${{ matrix.installer }}
           OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: ${{ github.token }}
+          OMP_SUPERAGENT_SUPERKIT_TEST_TAG: ${{ needs.upstream.outputs.superkit }}
+          OMP_SUPERAGENT_SUPERKIT_TEST_SHA256: ${{ needs.upstream.outputs.superkit_sha256 }}
         run: |
           test "$(bun --no-env-file -p '`${process.platform}-${process.arch}`')" = "$NATIVE_PLATFORM"
           if command -v omp >/dev/null; then
@@ -233,6 +253,11 @@ jobs:
           bun=$(command -v bun)
           (
             cd node_modules/omp-superagent
+            installed=$("$bun" --no-env-file scripts/prepare-super.ts --status | jq -er .releaseTag)
+            if [[ "$installed" != "$OMP_SUPERAGENT_SUPERKIT_TEST_TAG" ]]; then
+              echo "Packaged install selected $installed; source tests selected $OMP_SUPERAGENT_SUPERKIT_TEST_TAG." >&2
+              exit 1
+            fi
             PATH="$(dirname "$bun")" "$bun" --no-env-file scripts/build-host-owner.ts --install
           )
           owner="node_modules/omp-superagent/host-owner/bin/omp-host-owner-$NATIVE_PLATFORM"

@@ -79,11 +79,7 @@ async function packageFixture(packageName: string) {
   for (const id of ["ultrawork", "ulw-plan", "ulw-execute", "ulw-loop", "mass-ulw", "ulw-research"]) {
     await mkdir(join(remote, "skills", id));
     const body = id === "ultrawork" ? `<ultrawork-mode>
-The current session is in SUPER mode.
-Carry the explicitly requested objective through the authorized work. Establish
-concrete completion criteria, inspect the implementation, and resolve dependent
-steps in order. Preserve approval boundaries and cancellation. Finish with
-evidence for completed criteria and an honest account of blocked requirements.
+Carry the explicitly requested objective through authorized work and verify the result.
 </ultrawork-mode>` : "Independent fixture for native skill discovery.";
     await writeFile(join(remote, "skills", id, "SKILL.md"),
       `---\nname: ${id}\ndescription: Local git install fixture for ${id}.\n---\n${body}\n`);
@@ -95,7 +91,7 @@ evidence for completed criteria and an honest account of blocked requirements.
   return { root, remote, startFixtureHost };
 }
 
-type FixtureRelease = { readonly tag: string; readonly sha256: string; readonly revision: string; readonly archive: string };
+type FixtureRelease = { readonly tag: string; readonly sha256: string; readonly revision: string; readonly asset: string };
 
 async function fixture(packageName = "omp-ulw", metadataAuthorization: string | null = null) {
   const local = await packageFixture(packageName);
@@ -112,10 +108,10 @@ async function fixture(packageName = "omp-ulw", metadataAuthorization: string | 
 
   const latestPath = "/repos/fixture/omp-superkit/releases/latest";
   const assetName = (tag: string) => `omp-superkit-${tag.slice(1)}.zip`;
-  const assetPath = (tag: string) => `/releases/download/${tag}/${assetName(tag)}`;
+  const assetPath = ({ tag, asset }: FixtureRelease) => `/releases/download/${tag}/${asset}`;
   const archives = new Map<string, string>();
-  let latest: { readonly tag: string; readonly sha256: string } | undefined;
-  const selectLatest = (release: FixtureRelease, sha256 = release.sha256) => { latest = { tag: release.tag, sha256 }; };
+  let latest: FixtureRelease | undefined;
+  const selectLatest = (release: FixtureRelease, sha256 = release.sha256) => { latest = { ...release, sha256 }; };
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
@@ -126,8 +122,8 @@ async function fixture(packageName = "omp-ulw", metadataAuthorization: string | 
         return Response.json({
           tag_name: latest.tag, draft: false, prerelease: false,
           assets: [{
-            name: assetName(latest.tag),
-            browser_download_url: new URL(assetPath(latest.tag), url).href,
+            name: latest.asset,
+            browser_download_url: new URL(assetPath(latest), url).href,
             digest: `sha256:${latest.sha256}`,
           }],
         });
@@ -142,17 +138,18 @@ async function fixture(packageName = "omp-ulw", metadataAuthorization: string | 
     },
   });
   cleanups.push(async () => { await server.stop(true); });
-  const commit = async (): Promise<FixtureRelease> => {
+  const commit = async ({ asset, prefix = "omp-superkit/" }: { readonly asset?: string; readonly prefix?: string } = {}): Promise<FixtureRelease> => {
     const revision = await commitUnreleased();
     const tag = `v0.0.${archives.size + 1}`;
     // An annotated tag has a different object ID from the release's commit.
     await command(["git", "-c", "tag.gpgSign=false", "tag", "-a", tag, revision, "-m", "fixture release"], remote);
-    const archive = join(root, assetName(tag));
-    await command(["git", "archive", "--format=zip", "--prefix=omp-superkit/", `--output=${archive}`,
-      "--add-virtual-file=omp-superkit/release-only.txt:published asset bytes", tag], remote);
+    const name = asset ?? assetName(tag);
+    const archive = join(root, name);
+    await command(["git", "archive", "--format=zip", `--prefix=${prefix}`, `--output=${archive}`,
+      `--add-virtual-file=${prefix}release-only.txt:published asset bytes`, tag], remote);
     const sha256 = new Bun.CryptoHasher("sha256").update(await readFile(archive)).digest("hex");
-    const release = { tag, sha256, revision, archive };
-    archives.set(assetPath(tag), archive);
+    const release = { tag, sha256, revision, asset: name };
+    archives.set(assetPath(release), archive);
     selectLatest(release);
     return release;
   };
@@ -537,10 +534,12 @@ test("real preparation CLI installs the latest published asset, not the newer br
     revision: f.first.revision, upstreamRevision: f.first.revision, releaseTag: f.first.tag,
     upstreamReleaseTag: f.first.tag, packagePath: f.releasePath(f.first), error: null,
   };
+  const aliasedRoot = join(f.root, "logical-root");
+  await symlink(f.root, aliasedRoot);
   // The shipped archive contains different files than even the tagged Git tree.
   // Its package scripts also deliberately fail if preparation runs them.
-  const output = JSON.parse(await f.cli());
-  expect(output).toMatchObject(expected);
+  const output = JSON.parse(await f.cli(["--root", join(aliasedRoot, "managed")]));
+  expect(output).toMatchObject({ ...expected, packagePath: join(aliasedRoot, "managed", "releases", f.first.sha256, "package") });
   expect(JSON.parse(await f.cli(["--status"]))).toMatchObject(expected);
   const installed = activeManagedUlw(f.options);
   expect(installed).toBe(f.releasePath(f.first));
@@ -563,6 +562,7 @@ test("preparation uses the release token only for official GitHub metadata", asy
   const token = "ghs_123_fixture.payload.signature";
   const f = await fixture("omp-ulw", `Bearer ${token}`);
   const officialApi = "https://api.github.com/repos/dbc-hbin/omp-superkit/releases/latest";
+  const taggedApi = new URL(`tags/${f.first.tag}`, officialApi).href;
   const curl = Bun.which("curl");
   if (!curl) throw new Error("The managed release test needs curl");
   const bin = join(f.root, "bin");
@@ -573,7 +573,7 @@ test("preparation uses the release token only for official GitHub metadata", asy
 const args = process.argv.slice(2);
 if (process.env.OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN || args.some(arg => arg.includes(${JSON.stringify(token)})))
   throw new Error("Release credential escaped onto a subprocess environment or command line");
-if (args.at(-1) === ${JSON.stringify(officialApi)}) args[args.length - 1] = ${JSON.stringify(f.manifest.releaseApi)};
+if (${JSON.stringify([officialApi, taggedApi])}.includes(args.at(-1))) args[args.length - 1] = ${JSON.stringify(f.manifest.releaseApi)};
 process.exit(await Bun.spawn([${JSON.stringify(curl)}, ...args], { stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited);
 `, { mode: 0o700 });
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: token };
@@ -583,6 +583,16 @@ process.exit(await Bun.spawn([${JSON.stringify(curl)}, ...args], { stdin: "inher
   const result = JSON.parse(await f.cli([], env));
   expect(result).toMatchObject({ releaseTag: f.first.tag, error: null });
   expect(await readFile(join(activeManagedUlw(f.options), "release-only.txt"), "utf8")).toBe("published asset bytes");
+
+  const pinnedRoot = join(f.root, "pinned");
+  const pinnedEnv = { ...env, OMP_SUPERAGENT_SUPERKIT_TEST_TAG: f.first.tag, OMP_SUPERAGENT_SUPERKIT_TEST_SHA256: f.first.sha256 };
+  expect(JSON.parse(await f.cli(["--root", pinnedRoot], pinnedEnv))).toMatchObject({ releaseTag: f.first.tag, error: null });
+  await expect(f.cli([], { ...pinnedEnv, OMP_SUPERAGENT_SUPERKIT_TEST_SHA256: "0".repeat(64) }))
+    .rejects.toThrow("does not match the selected test ZIP digest");
+  await writeFile(join(f.remote, "resource.txt"), "another stable release");
+  const second = await f.commit();
+  await expect(f.cli([], pinnedEnv)).rejects.toThrow(`Expected Superkit release ${f.first.tag}, got ${second.tag}`);
+  expect(activeManagedUlw(f.options)).toBe(f.releasePath(f.first));
 }, 60_000);
 
 test("a legacy branch installation migrates to the published package at the same commit without rewriting old files", async () => {
@@ -637,7 +647,7 @@ test("a published asset with the wrong SHA-256 cannot replace the active package
   expect(await readdir(join(f.managed, "releases"))).toEqual([f.first.sha256]);
 }, 60_000);
 
-test("upgrade to canonical SUPER skills activates atomically and retains immutable legacy files", async () => {
+test("upgrades to a renamed release ZIP with canonical SUPER skills and multiple extension modules", async () => {
   const f = await fixture();
   await updateManagedUlw(f.options);
   const firstPath = activeManagedUlw(f.options);
@@ -648,10 +658,22 @@ test("upgrade to canonical SUPER skills activates atomically and retains immutab
   expect((await lstat(join(firstPath, "index.ts"))).ino).toBe(inode);
   const manifestPath = join(f.remote, "package.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-  await writeFile(manifestPath, JSON.stringify({ ...manifest, name: "omp-superkit" }));
+  await writeFile(manifestPath, JSON.stringify({ ...manifest, name: "omp-superkit",
+    omp: { extensions: ["./extensions/discovery.ts", "./index.ts"] } }));
+  await mkdir(join(f.remote, "extensions"));
+  await writeFile(join(f.remote, "extensions/discovery.ts"), `
+    export default function extra(pi) {
+      pi.registerFlag("fixture-canonical", { description: "Canonical package fixture", type: "boolean", default: true });
+    }
+  `);
   await moveWorkflowSkills(f.remote);
-  await writeFile(join(f.remote, "index.ts"), await promptExtension("v2"));
-  const second = await f.commit();
+  for (const [index, id] of ["fixture", "super", "super-plan", "super-run", "super-loop", "super-graph", "super-research"].entries()) {
+    await rename(join(f.remote, "skills", id), join(f.remote, "skills", `resource-${index}`));
+  }
+  await writeFile(join(f.remote, "index.ts"), await promptExtension("v2", "missing-descriptor"));
+  const second = await f.commit({ asset: "managed-extension-bundle.zip", prefix: "release-package/" });
+  expect(JSON.parse(await f.cli(["--release"]))).toEqual({ tag: second.tag, sha256: second.sha256 });
+  expect(activeManagedUlw(f.options)).toBe(firstPath);
   const updated = await updateManagedUlw(f.options);
   expect(updated).toMatchObject({ revision: second.revision, releaseTag: second.tag });
   const secondPath = activeManagedUlw(f.options);
@@ -662,7 +684,7 @@ test("upgrade to canonical SUPER skills activates atomically and retains immutab
   expect(await readFile(join(firstPath, "index.ts"), "utf8")).toBe(firstBytes);
   expect((await lstat(join(firstPath, "index.ts"))).ino).toBe(inode);
   await writeFile(join(f.remote, "index.ts"), "export default function incompatible() { throw new Error('fixture-incompatible-api'); }\n");
-  const broken = await f.commit();
+  const broken = await f.commit({ prefix: "" });
   await expect(updateManagedUlw(f.options)).rejects.toThrow("previous active revision retained");
   expect(activeManagedUlw(f.options)).toBe(secondPath);
   const failed = managedUlwStatus(f.options);
@@ -689,15 +711,17 @@ for (const [defect, rejection] of [
   ["missing-workflow", "exactly one explicitly activated SUPER policy"],
   ["duplicate-preset", "exactly one applied model preset"],
   ["duplicate-workflow", "exactly one explicitly activated SUPER policy"],
-  ["missing-command", "extension command /super-run is not advertised with its canonical descriptor"],
-  ["missing-descriptor", "extension command /super-run is not advertised with its canonical descriptor"],
+  ["missing-command", "extension command /super-run is not advertised by the managed package"],
   ["mismatched-policy", "Activated SUPER policy must use the installed ultrawork directive"],
   ["quoted-workflow", "Ordinary or quoted text must not activate SUPER policy"],
+  ["injected-workflow", "Ordinary or quoted text must not activate SUPER policy"],
+  ["prompt-sends-user-message", "prompt probe forbids agent, tool, service and session-control effects"],
   ["plain-pointer", "Only an explicitly selected specialized SUPER invocation may add a workflow directive"],
   ["renamed-skill", "Native Superkit skill discovery must retain skill://ulw-execute and its installed path"],
   ["legacy-pointer", "SUPER directive must name /super-graph and point to its installed super-graph skill"],
   ["wrong-pointer-command", "SUPER directive must name /super-graph and point to its installed super-graph skill"],
   ["joined-pointer-command", "SUPER directive must name /super-graph and point to its installed mass-ulw skill"],
+  ["path-prefix-pointer", "SUPER directive must name /super-graph and point to its installed mass-ulw skill"],
   ["hidden-canonical-skill", "Native Superkit skill discovery must retain skill://super-run and its installed path"],
   ["escaped-canonical-skill", "Managed ULW resource symlink leaves its package"],
 ] as const) {
@@ -720,9 +744,10 @@ for (const [defect, rejection] of [
     }
     if (defect === "escaped-canonical-skill") {
       const skill = join(f.remote, "skills/super/SKILL.md");
-      const outside = join(f.root, "external-skill.md");
-      await rename(skill, outside);
-      await symlink(outside, skill);
+      await rm(skill);
+      // Resolve inside the extraction directory, but outside the package.
+      // An absolute symlink is rejected earlier by some system unzip builds.
+      await symlink("../../..", skill);
     }
     const candidate = await f.commit();
     await expect(updateManagedUlw(f.options)).rejects.toThrow("previous active revision retained");
@@ -751,9 +776,10 @@ test("an already prepared release with a loadable no-op still needs the composit
   const releaseRoot = join(f.managed, "releases", candidate.sha256);
   const prepared = f.releasePath(candidate);
   await mkdir(releaseRoot);
-  await command(["unzip", "-q", candidate.archive, "-d", releaseRoot], f.root);
+  const archive = join(f.root, candidate.asset);
+  await command(["unzip", "-q", archive, "-d", releaseRoot], f.root);
   await rename(join(releaseRoot, "omp-superkit"), prepared);
-  await rm(candidate.archive);
+  await rm(archive);
   await writeFile(join(releaseRoot, "provenance.json"), JSON.stringify({
     release: { tag: candidate.tag, sha256: candidate.sha256 }, revision: candidate.revision,
     repository: f.remote, preparedAt: new Date().toISOString(),

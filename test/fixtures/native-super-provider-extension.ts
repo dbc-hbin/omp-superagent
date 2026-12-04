@@ -1,27 +1,20 @@
 /** Real OMP/Superkit extensions and tools; only the model transport is local. */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { WORKFLOW_NAMES } from "../../src/contracts";
-import { hasCanonicalSuperkitSkills, superkitWorkflows } from "../../src/omp/superkit-skills";
-import { advertisedWorkflow } from "../../src/lane/workflow";
+import { MANAGED_ULW_ENV } from "../../src/omp/managed-super";
+import { packageSuperkitSkills, readSuperkitDirective, superkitSkillLayout } from "../../src/omp/superkit-skills";
 import { nativeRequestEnvelope } from "./native-request-envelope";
 import { nativeToolExchanges, nativeToolTurn } from "./native-tool-transport";
 
 export default function nativeUlwProvider(pi: ExtensionAPI): void {
   const root = process.env.OMP_NATIVE_GATEWAY_ROOT;
-  const entrypoint = process.env.OMP_TEST_ULW_EXTENSION;
-  assert(root && entrypoint, "Native SUPER provider requires an explicitly opted-in private fixture");
-  const packagePath = dirname(entrypoint);
-  const canonicalLayout = hasCanonicalSuperkitSkills(packagePath);
-  const skillId = canonicalLayout ? "super" : "ultrawork";
-  const skill = readFileSync(join(packagePath, "skills", skillId, "SKILL.md"), "utf8");
-  const directive = /<ultrawork-mode>([\s\S]*?)<\/ultrawork-mode>/.exec(skill)?.[1];
-  assert(directive?.trim(), `Live proof requires Superkit's installed ${skillId} directive`);
-  const expectedBlock = `<omp-ulw-policy>\n<ultrawork-mode>${directive}</ultrawork-mode>\n</omp-ulw-policy>`;
+  const packagePath = process.env[MANAGED_ULW_ENV];
+  assert(root && packagePath, "Native SUPER provider requires an explicitly opted-in private fixture");
   const role = process.env.OMP_SUPERAGENT_ROLE;
+  let installedDirective: string | undefined;
   let current: ExtensionContext | undefined;
   let nativeContextRequestId: string | undefined;
   let nativeContextMessages: Array<{ customType: string; content: unknown }> = [];
@@ -64,25 +57,30 @@ export default function nativeUlwProvider(pi: ExtensionAPI): void {
     assert.equal(nativeContextRequestId, requestId, "Provider must observe native context for this exact dispatch, not a persisted previous turn");
     const notices = nativeContextMessages.filter(message => ["ultrathink-notice", "orchestrate-notice", "workflow-notice", "jevify-notice"].includes(message.customType));
     const directives = nativeContextMessages.filter(message => message.customType === "omo-ultrawork:directive").map(message => message.content);
+    if (installedDirective === undefined) {
+      const commands = pi.getCommands();
+      for (const name of [...WORKFLOW_NAMES.filter(name => name !== "jevify"), "stop-continuation", "resume-continuation"]) {
+        assert(commands.some(command => command.name === name && command.source === "extension"),
+          `Actual ${role} Host must advertise /${name} as an extension command, not a template`);
+      }
+      // RPC's command catalog omits the skill paths. Record the native
+      // extension API's catalog so proof can compare the resulting pointers.
+      const skills = packageSuperkitSkills(commands.flatMap(command => command.source === "skill"
+        && command.name.startsWith("skill:") && command.path
+        ? [{ name: command.name.slice("skill:".length), filePath: command.path }] : []), packagePath);
+      installedDirective = readSuperkitDirective(superkitSkillLayout(skills).directive);
+      pi.appendEntry("native-ulw:skills", skills);
+    }
     const policy = (context.systemPrompt ?? []).filter(block => /^<omp-ulw-policy>/.test(block));
     const expectedPolicy = role === "lane" || !["301", "302", "303", "report:handoff:303:lane"].includes(requestId);
-    assert.deepEqual(policy, expectedPolicy ? [expectedBlock] : [], `Actual model request SUPER policy before reply: ${role}/${requestId}`);
+    assert.equal(policy.length, expectedPolicy ? 1 : 0, `Actual model request SUPER policy before reply: ${role}/${requestId}`);
+    if (expectedPolicy) {
+      const actual = /^<omp-ulw-policy>\s*<ultrawork-mode>([\s\S]*?)<\/ultrawork-mode>\s*<\/omp-ulw-policy>$/.exec(policy[0] ?? "")?.[1];
+      assert.equal(actual, installedDirective, `Actual model request must use the managed policy: ${role}/${requestId}`);
+    }
     if (["311", "313", "315"].includes(requestId)) {
       const active = context.messages.some(message => JSON.stringify(message.content).includes("<omp-superstack-policy>"));
       assert.equal(active, requestId !== "315", `Actual HEAD Superstack policy for ${requestId}`);
-    }
-    if (recorded.size === 0) {
-      const commands = pi.getCommands();
-      for (const name of WORKFLOW_NAMES) {
-        if (name !== "jevify") assert(advertisedWorkflow({ commands }, name),
-          `Actual ${role} Host must advertise canonical /${name} from the bound extension`);
-      }
-      const controls = ["stop-continuation", "resume-continuation"];
-      const names = canonicalLayout ? controls : [...controls, "ulw", ...superkitWorkflows.map(([, id]) => id)];
-      for (const name of names) {
-        assert(commands.some(command => command.name === name && command.source === "extension"),
-          `Actual ${role} Host must discover /${name} from the bound extension, not just templates`);
-      }
     }
     const messages = context.messages.slice(userIndex + 1);
     const turn = nativeToolTurn(pi, context, nativeToolExchanges(messages));

@@ -2,11 +2,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{adapter::EffectError, store::now};
+use crate::{adapter::EffectError, native_dialog::present, store::now};
 
 mod view;
 #[cfg(test)]
@@ -56,13 +56,6 @@ struct ModelLane {
     current_provider: Option<String>,
     #[serde(default, deserialize_with = "present")]
     allowed_options: Option<Vec<Vec<usize>>>,
-}
-
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    // An omitted field is allowed; an explicit null is not a target spec.
-    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Deserialize)]

@@ -11,6 +11,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { buildHostArgs } from "../../src/omp/host";
+import { readManagedUlwPackage } from "../../src/omp/managed-super";
 import { nativeDisabledProviders } from "./native-extension";
 import { decisionId } from "../../src/lane/decisions";
 import type { ExtensionAskDialogQuestion, ExtensionAskDialogResult, ExtensionUIDialogOptions } from "@oh-my-pi/pi-coding-agent";
@@ -21,6 +22,7 @@ const [root, role, kind, selection, ulwPath, extensionOrder] = process.argv.slic
 assert(root && (role === "head" || role === "lane") && (kind === "main" || kind === "sub"));
 assert(selection === "default" || selection === "narrow");
 assert(!ulwPath || (path.isAbsolute(ulwPath) && (extensionOrder === "ulw-first" || extensionOrder === "superagent-first")));
+const superkit = ulwPath ? readManagedUlwPackage(ulwPath) : undefined;
 const workspace = path.join(root, "foreign-workspace");
 const agentDir = process.env.PI_CODING_AGENT_DIR!;
 const packageRoot = path.resolve(import.meta.dir, "../..");
@@ -75,11 +77,11 @@ const hostArgs = await buildHostArgs({
   command: [process.execPath], socketPath: path.join(root, "proof.sock"),
   sessionFile: path.join(root, "session.jsonl"), cwd: workspace, extensionPath,
   env: {}, logPath: path.join(root, "host.log"), subagentConcurrency: 1,
-  managedUlwPath: ulwPath ? path.dirname(ulwPath) : path.join(import.meta.dir, "managed-super"),
+  managedUlwPath: superkit?.packagePath ?? path.join(import.meta.dir, "managed-super"),
 });
 const extensionPaths = hostArgs.flatMap((arg, index) => arg === "-e" ? [hostArgs[index + 1]!] : []);
-if (ulwPath) {
-  const managedIndex = extensionPaths.indexOf(path.dirname(ulwPath));
+if (superkit) {
+  const managedIndex = extensionPaths.indexOf(superkit.packagePath);
   assert(managedIndex >= 0, "Managed omp-superkit package must be explicitly loaded");
   const [managedPackage] = extensionPaths.splice(managedIndex, 1);
   if (extensionOrder === "ulw-first") extensionPaths.unshift(managedPackage!);
@@ -129,11 +131,12 @@ const { session, extensionsResult } = await createAgentSession({
 try {
   assert.deepEqual(extensionsResult.errors, []);
   assert.equal(extensionsResult.extensions.filter(extension => extension.resolvedPath === extensionPath).length, 1);
-  if (ulwPath) {
+  if (superkit) {
     const executableOrder = extensionsResult.extensions
-      .filter(extension => extension.resolvedPath === ulwPath || extension.resolvedPath === extensionPath)
-      .map(extension => extension.resolvedPath);
-    assert.deepEqual(executableOrder, extensionOrder === "ulw-first" ? [ulwPath, extensionPath] : [extensionPath, ulwPath],
+      .map(extension => extension.resolvedPath)
+      .filter(file => file.startsWith(superkit.packagePath + path.sep) || file === extensionPath);
+    assert.deepEqual(executableOrder, extensionOrder === "ulw-first"
+      ? [...superkit.extensionFiles, extensionPath] : [extensionPath, ...superkit.extensionFiles],
       "The actual native loader must preserve the requested omp-superkit/role hook order");
   }
   const runner = session.extensionRunner!;
