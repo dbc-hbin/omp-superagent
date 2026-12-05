@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, realpathSync } from "node:fs";
 import { sep } from "node:path";
-import type { Skill } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, Skill } from "@oh-my-pi/pi-coding-agent";
 
 // Canonical skill IDs match the commands. Older revisions used the legacy IDs
 // as aliases and as pointer tags, including during the canonical skill rollout.
@@ -24,6 +24,16 @@ export function packageSuperkitSkills(skills: readonly SuperkitSkill[], packageP
     assert(realpathSync(filePath).startsWith(packagePath + sep), `Managed Superkit skill leaves its package: ${name}`);
     return true;
   });
+}
+
+export function managedSuperkitSkillPaths(pi: ExtensionAPI, packagePath: string): string {
+  const ids = new Set<string>([...canonicalSuperkitSkills, ...legacySuperkitSkills]);
+  const skills = packageSuperkitSkills(pi.getCommands().flatMap(command => {
+    const name = command.name.slice("skill:".length);
+    return command.source === "skill" && command.name.startsWith("skill:") && command.path && ids.has(name)
+      ? [{ name, filePath: command.path }] : [];
+  }), packagePath);
+  return `Packaged SUPER workflow files admitted by native OMP: ${JSON.stringify(Object.fromEntries(skills.map(({ name, filePath }) => [name, filePath])))}`;
 }
 
 export function superkitSkillLayout(skills: readonly SuperkitSkill[]) {

@@ -8,12 +8,13 @@ import { getSessionSlashCommands } from "@oh-my-pi/pi-coding-agent/extensibility
 import { buildAvailableSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
 import { WORKFLOW_NAMES } from "./contracts";
 import { managedSuperkitCommandNames } from "./omp/host-superkit";
-import { readManagedUlwPackage } from "./omp/managed-super";
+import { readManagedUlwPackage, requiresManagedSuperstack } from "./omp/managed-super";
 import { matchesSuperkitPointer, packageSuperkitSkills, readSuperkitDirective, superkitSkillLayout, superkitWorkflows as workflows } from "./omp/superkit-skills";
 import { advertisedWorkflow } from "./lane/workflow";
+import { advertisesSuperstack } from "./runtime/head-superstack";
 
-const packageArg = process.argv[2];
-if (!packageArg) throw new Error("Managed Superkit probe requires a package path");
+const [packageArg, releaseTag] = process.argv.slice(2);
+if (!packageArg || !releaseTag) throw new Error("Managed Superkit probe requires a package path and release tag");
 const { packagePath, extensionFiles } = readManagedUlwPackage(packageArg);
 const home = process.env.HOME;
 const agentDir = process.env.PI_CODING_AGENT_DIR;
@@ -172,12 +173,22 @@ try {
     assert(session.getEnabledToolNames().includes("task"), "Native task must remain available");
     const read = session.getToolByName("read");
     assert(read, "Native read tool must be resolvable");
-    const requiredSkills = [layout.directive, ...workflows.map(layout.workflow)];
-    for (const [index, skill] of requiredSkills.entries()) {
-      const uri = `skill://${skill.name}:raw`;
+    const requiredResources = [layout.directive, ...workflows.map(layout.workflow)]
+      .map(skill => [`skill://${skill.name}:raw`, skill.filePath] as const);
+    if (requiresManagedSuperstack(releaseTag)) {
+      const stack = skills.find(skill => skill.name === "superstack");
+      assert(stack, "Native Superkit skill discovery must retain skill://superstack and its installed path");
+      assert(advertisesSuperstack({ commands }, managedCommands),
+        "Managed Superkit extension command /superstack is not advertised by the managed package");
+      requiredResources.push(
+        ["skill://superstack:raw", stack.filePath],
+        ["skill://superstack/references/moonshot.md:raw", join(dirname(stack.filePath), "references/moonshot.md")],
+      );
+    }
+    for (const [index, [uri, filePath]] of requiredResources.entries()) {
       const output = await read.execute(`managed-ulw-resource-${index}`, { path: uri });
       const text = output.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
-      assert.equal(text, await readFile(skill.filePath, "utf8"), `Native resource differs from ${skill.filePath}`);
+      assert.equal(text, await readFile(filePath, "utf8"), `Native resource differs from ${filePath}`);
     }
     assert.equal(session.isStreaming, false);
     assert(!sessionManager.getBranch().some(entry => entry.type === "message"),

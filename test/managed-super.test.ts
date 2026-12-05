@@ -138,9 +138,10 @@ async function fixture(packageName = "omp-ulw", metadataAuthorization: string | 
     },
   });
   cleanups.push(async () => { await server.stop(true); });
-  const commit = async ({ asset, prefix = "omp-superkit/" }: { readonly asset?: string; readonly prefix?: string } = {}): Promise<FixtureRelease> => {
+  const commit = async ({
+    asset, prefix = "omp-superkit/", tag = `v0.0.${archives.size + 1}`,
+  }: { readonly asset?: string; readonly prefix?: string; readonly tag?: string } = {}): Promise<FixtureRelease> => {
     const revision = await commitUnreleased();
-    const tag = `v0.0.${archives.size + 1}`;
     // An annotated tag has a different object ID from the release's commit.
     await command(["git", "-c", "tag.gpgSign=false", "tag", "-a", tag, revision, "-m", "fixture release"], remote);
     const name = asset ?? assetName(tag);
@@ -702,6 +703,64 @@ test("upgrades to a renamed release ZIP with canonical SUPER skills and multiple
   expect(activeManagedUlw(f.options)).toBe(secondPath);
   expect(managedUlwStatus(f.options).error).not.toBeNull();
   expect(await readFile(join(secondPath, "index.ts"), "utf8")).toBe(secondBytes);
+}, 90_000);
+
+test("native Superstack update validation requires the packaged skill, reference and exact command", async () => {
+  const f = await fixture("omp-superkit");
+  // The earlier release has neither resource and remains compatible.
+  await updateManagedUlw(f.options);
+  expect(activeManagedUlw(f.options)).toBe(f.releasePath(f.first));
+
+  const skillDir = join(f.remote, "skills", "stack-resource");
+  const skill = "---\nname: superstack\ndescription: Route requests to the appropriate workflow.\n---\nSelect the appropriate workflow for the current task.\n";
+  const skillPath = join(skillDir, "SKILL.md");
+  const referencePath = join(skillDir, "references", "moonshot.md");
+  const reference = "# Moonshot\n\nCompare the outcome with the original baseline.\n";
+  await mkdir(join(skillDir, "references"), { recursive: true });
+  const packageManifest = join(f.remote, "package.json");
+  const manifest = JSON.parse(await readFile(packageManifest, "utf8"));
+  // Keep the fixture version unchanged: the verified release tag is authoritative.
+  await writeFile(packageManifest, JSON.stringify({ ...manifest, omp: { extensions: ["./index.ts", "./stack.ts"] } }));
+  const writeStackCommand = (name: string) => writeFile(join(f.remote, "stack.ts"), `
+    export default function registerStack(pi) {
+      pi.registerCommand(${JSON.stringify(name)}, {
+        description: "Fixture routing command",
+        handler: async () => { throw new Error("Preparation must not execute this command"); },
+      });
+    }
+  `);
+  await writeFile(skillPath, skill);
+  await writeFile(referencePath, reference);
+  await writeStackCommand("superstack");
+  const valid = await f.commit({ tag: "v0.1.0" });
+  await updateManagedUlw(f.options);
+  const active = activeManagedUlw(f.options);
+  expect(active).toBe(f.releasePath(valid));
+  const pointer = await readFile(join(f.managed, "active.json"), "utf8");
+
+  for (const [tag, includeSkill, includeCommand, includeReference, error] of [
+    ["v0.1.1", false, true, true, "skill://superstack"],
+    ["v0.1.2", true, false, true, "extension command /superstack is not advertised by the managed package"],
+    ["v0.1.3", false, false, true, "skill://superstack"],
+    ["v0.1.4", true, true, false, "moonshot.md"],
+  ] as const) {
+    if (includeSkill) await writeFile(skillPath, skill);
+    else await rm(skillPath);
+    if (!includeReference) await rm(referencePath);
+    await writeStackCommand(includeCommand ? "superstack" : "superstack-example");
+    const candidate = await f.commit({ tag });
+    await expect(updateManagedUlw(f.options)).rejects.toThrow("previous active revision retained");
+    expect(managedUlwStatus(f.options)).toMatchObject({
+      revision: valid.revision, releaseTag: valid.tag, upstreamRevision: candidate.revision, upstreamReleaseTag: tag,
+      updating: false, error: expect.stringContaining(error),
+    });
+    expect(await readFile(join(f.managed, "active.json"), "utf8")).toBe(pointer);
+    expect(activeManagedUlw(f.options)).toBe(active);
+    expect(await readFile(join(active, "skills/stack-resource/SKILL.md"), "utf8")).toBe(skill);
+    expect(await readFile(join(active, "skills/stack-resource/references/moonshot.md"), "utf8")).toBe(reference);
+    expect((await readdir(f.managed)).filter(entry => entry.startsWith(".stage-"))).toEqual([]);
+    expect((await readdir(join(f.managed, "releases"))).sort()).toEqual([f.first.sha256, valid.sha256].sort());
+  }
 }, 90_000);
 
 for (const [defect, rejection] of [

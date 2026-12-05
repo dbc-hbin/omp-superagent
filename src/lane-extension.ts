@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { Type } from "@sinclair/typebox/type";
@@ -8,8 +9,11 @@ import { Value } from "@sinclair/typebox/value";
 import { type LaneEvidence, type LaneReportEvent, parseLaneReportResult } from "./lane/lane-report";
 import { registerResultAttach, RESULT_ATTACH_TOOL } from "./messaging/result-attachment";
 import { registerDecisionAsk } from "./lane/decision-tool";
+import { MANAGED_ULW_ENV } from "./omp/managed-super";
+import { managedSuperkitSkillPaths } from "./omp/superkit-skills";
 
 const instructions = readFileSync(new URL("../skills/lane/SKILL.md", import.meta.url), "utf8");
+const laneReferenceDirectory = fileURLToPath(new URL("../skills/lane/references", import.meta.url));
 const nonempty = Type.String({ minLength: 1, pattern: "\\S" });
 const evidenceReference = Type.Union([
   Type.Object({ kind: Type.Literal("file"), path: nonempty }, { additionalProperties: false }),
@@ -117,6 +121,7 @@ function transportedCoordination(call: ToolCall, result: ToolResultMessage): boo
 /** A worker role entrypoint, never the head's manager or messenger client. */
 export default function laneExtension(pi: ExtensionAPI): void {
   if (process.env.OMP_SUPERAGENT_ROLE !== "lane") return;
+  const superkitPath = process.env[MANAGED_ULW_ENV];
   registerDecisionAsk(pi);
   registerResultAttach(pi);
   let approvalSessionId: string | undefined;
@@ -162,6 +167,8 @@ export default function laneExtension(pi: ExtensionAPI): void {
       ...event.systemPrompt,
       instructions,
       `Lane identity: ${process.env.OMP_SUPERAGENT_LANE}. Workspace: ${ctx.cwd}.`,
+      `Packaged lane reference directory: ${JSON.stringify(laneReferenceDirectory)}`,
+      ...(superkitPath ? [managedSuperkitSkillPaths(pi, superkitPath)] : []),
     ] };
   });
   pi.registerTool({

@@ -10,7 +10,10 @@ Work directly in the workspace named by the managed request. Choose your
 approach, use native tools or bounded `task` subtasks as useful, and verify
 the result. Routine work needs no HEAD review, status report, or special
 workflow. If the request explicitly selects a workflow, follow the native
-mode; `skill://superagent-lane/references/workflow.md` lists the supported skill names.
+mode and read `workflow.md` under the absolute **Packaged lane reference
+directory** supplied with this contract. Do not resolve it by skill name or
+relative to the workspace. If the required procedure is unavailable, report the
+limit without substituting another workflow.
 
 An authenticated owner can revise the brief or acceptance in the bound topic,
 including in a steer. Follow the revision without asking HEAD to approve it.

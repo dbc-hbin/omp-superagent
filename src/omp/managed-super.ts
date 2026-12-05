@@ -47,6 +47,7 @@ type ReleaseIdentity = { readonly tag: string; readonly sha256: string };
 interface ActiveRevision { revision: string; repository: string; branch?: string; release?: ReleaseIdentity; preparedAt: string }
 interface PackageManifest {
   name?: string;
+  version?: string;
   omp?: { extensions?: string[]; skills?: string[]; [key: string]: unknown };
   dependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
@@ -106,6 +107,13 @@ function installationDirectory(root: string, active: ActiveRevision): string {
 function sameRelease(a?: ReleaseIdentity, b?: ReleaseIdentity): boolean {
   return a?.tag === b?.tag && a?.sha256 === b?.sha256;
 }
+
+// v0.1.0 (79076625ffc145b757a3b93ece209a0ef667895d) first shipped
+// the Superstack command and skill. An omitted resource cannot opt out.
+export function requiresManagedSuperstack(version: string | undefined): boolean {
+  return version !== undefined && Bun.semver.satisfies(version, ">=0.1.0");
+}
+
 export function readManagedUlwPackage(packagePath: string) {
   if (!isAbsolute(packagePath)) throw new Error("Managed ULW package must have an absolute path");
   const canonical = realpathSync(packagePath);
@@ -119,7 +127,7 @@ export function readManagedUlwPackage(packagePath: string) {
     return target;
   });
   if (!lstatSync(join(canonical, "skills")).isDirectory()) throw new Error("Managed ULW skills are missing");
-  return { packagePath: canonical, extensionFiles };
+  return { packagePath: canonical, extensionFiles, version: pkg.version };
 }
 export function validateManagedUlwPackage(packagePath: string): string {
   return readManagedUlwPackage(packagePath).packagePath;
@@ -287,7 +295,7 @@ async function checkLinks(directory: string, root = directory): Promise<void> {
     }
   }
 }
-async function probe(packagePath: string, stage: string, manifest: UlwManifest): Promise<void> {
+async function probe(packagePath: string, stage: string, manifest: UlwManifest, releaseTag: string): Promise<void> {
   const probeHome = join(stage, "probe-home");
   await mkdir(probeHome, { mode: 0o700 });
   const home = await realpath(probeHome);
@@ -295,7 +303,7 @@ async function probe(packagePath: string, stage: string, manifest: UlwManifest):
     PI_CODING_AGENT_DIR: join(home, "agent"), XDG_CONFIG_HOME: join(home, "config"),
     XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), CI: "true", NO_COLOR: "1" };
   if (process.env.PI_NATIVES_DIR) env.PI_NATIVES_DIR = process.env.PI_NATIVES_DIR;
-  await run([process.execPath, "--no-env-file", fileURLToPath(new URL("../managed-super-probe.ts", import.meta.url)), packagePath],
+  await run([process.execPath, "--no-env-file", fileURLToPath(new URL("../managed-super-probe.ts", import.meta.url)), packagePath, releaseTag],
     home, manifest.probeTimeoutMs, { env });
 }
 
@@ -783,7 +791,7 @@ export async function updateManagedUlw(options: ManagedUlwOptions = {}): Promise
           }
           await checkLinks(packagePath);
         }
-        await probe(packagePath, stage, manifest);
+        await probe(packagePath, stage, manifest, release.tag);
         if (!preparedRepository) {
           await writeFile(join(distribution, "provenance.json"), JSON.stringify(provenance, null, 2) + "\n", { mode: 0o444 });
           await immutableTree(packagePath);

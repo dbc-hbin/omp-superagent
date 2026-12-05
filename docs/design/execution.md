@@ -747,7 +747,11 @@ from a CLI version.
 
 ## Workflow selection
 
-The root role extensions add only their own role instructions to native context.
+The root role extensions add their own role instructions to native context.
+They identify required role references by package path, not by the workspace's
+skill aliases. For managed SUPER work, the roles receive only the native
+skill-command paths from that Host's selected Superkit package. A same-name
+project skill or filtered entry cannot supply a managed workflow procedure.
 Use the [routing skill](../../skills/head/references/routing.md) and
 [supervision skill](../../skills/head/references/supervision.md) for detailed
 procedures. Native children do not inherit manager authority. General model
@@ -863,7 +867,10 @@ to differ from the no-model result,
 without depending on preset wording. The probe checks that native discovery
 resolves the canonical commands and skills, and that workflow pointers
 identify the invoked command and its discovered skill rather than a fixed
-directory name. At
+directory name. Official releases from v0.1.0 onward must also retain the
+managed `/superstack` command and resolve the skill and its Moonshot reference
+through native `read`. The absence of both the command and the skill cannot
+make a release skip this check. At
 [upstream `7078efa`](https://github.com/dbc-hbin/omp-superkit/commit/7078efa148)
 Superkit removed the legacy aliases and switched pointer tags to canonical
 names. [v0.2.2](https://github.com/dbc-hbin/omp-superkit/tree/93982d9fe30e2a68611c82b8f87fbdeb82dc635e)

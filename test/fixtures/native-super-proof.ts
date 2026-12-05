@@ -6,6 +6,7 @@ import { parseSessionEntries, type FileEntry } from "@oh-my-pi/pi-coding-agent";
 import { hostPaths, type Config } from "../../src/config/config";
 import { WORKFLOW_NAMES, type Inbound, type InputRecord, type Lane, type Messenger, type OutputRecord, type Route } from "../../src/contracts";
 import { HostConnection } from "../../src/omp/host";
+import { readManagedUlwPackage, requiresManagedSuperstack } from "../../src/omp/managed-super";
 import { matchesSuperkitPointer, superkitSkillLayout, superkitWorkflows, type SuperkitSkill } from "../../src/omp/superkit-skills";
 import type { GatewayService } from "../oracles/bun-gateway/gateway";
 import { waitForFixtureProcessExit } from "./host-fixture-processes";
@@ -230,10 +231,15 @@ export async function runNativeUlwProof(options: {
   }], "The initial lane handoff delivers its exact authorized kickoff once in the work topic");
   assert.equal(messenger.sent.length, inputs.length + 3 + kickoff.length);
   assert(messenger.sent.filter(output => output.id !== "303:kickoff").every(output => output.text.startsWith("HEAD:")));
-  // Older opt-in packages still exercise the existing SUPER contract. A
-  // package that ships the new skill must also support it at the real entry point.
-  const hasStack = headSkills.skills.some(skill => skill.name === "superstack");
-  if (hasStack) {
+  // This opt-in accepts package roots without release provenance. Use their
+  // manifest version, not just discovered resources, to require the scenario.
+  const { version } = readManagedUlwPackage(packagePath);
+  const stackSkill = headSkills.skills.some(skill => skill.name === "superstack");
+  const stackCommand = headState.managedSuperkitCommands?.includes("superstack") ?? false;
+  const checkStack = requiresManagedSuperstack(version) || stackSkill || stackCommand;
+  if (checkStack) {
+    assert(stackSkill, "Actual head Host must discover the packaged skill://superstack");
+    assert(stackCommand, "Actual head Host must attest the managed command /superstack");
     const turns = [
       ["310", "/superstack", null],
       ["311", 'Explain the quoted command "/superstack off" without using it.', "HEAD:311"],
@@ -281,6 +287,6 @@ export async function runNativeUlwProof(options: {
     assert.equal(shutdowns.length, 1);
     assert.equal(shutdowns[0]!.networkAttempts, 0);
   }
-  console.log(`NATIVE_ULW_GATEWAY_PROOF ${JSON.stringify({ inputs: inputs.length, headTurns: headEvidence.length, laneTurns: laneEvidence.length, superstack: hasStack,
+  console.log(`NATIVE_ULW_GATEWAY_PROOF ${JSON.stringify({ inputs: inputs.length, headTurns: headEvidence.length, laneTurns: laneEvidence.length, superstack: checkStack,
     nativeNotices: ["ultrathink-notice", "orchestrate-notice", "jevify-notice"], networkAttempts: 0 })}`);
 }

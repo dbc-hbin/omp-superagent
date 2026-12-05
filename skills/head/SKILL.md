@@ -28,7 +28,7 @@ work, send a separate update, or grant scope or execution authority.
 ## Decide before dispatch
 
 - Honor an original owner's explicit `/superstack` selection on HEAD. When the
-  native Host applies [Superstack](skill://superstack), use it to choose the
+  native Host supplies Superstack routing, use it to choose the
   smallest method for the current request. It is independent of SUPER and
   applies to this HEAD branch, not to delegated lanes. A skill read, quoted
   command, or mention does not change that setting; never synthesize a toggle

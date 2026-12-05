@@ -230,8 +230,8 @@ or message, not new API fields. Head selection is permitted for the already
 entrusted objective, not permission to expand it or impersonate the user.
 
 - **`/superstack`:** HEAD's native branch-local routing policy, not a lane
-  workflow. `/head /superstack <task>` routes that task using the installed
-  `skill://superstack` policy. `/head /superstack` and `/head /superstack off`
+  workflow. `/head /superstack <task>` routes that task using the policy
+  supplied by the native Host. `/head /superstack` and `/head /superstack off`
   change the branch setting without starting or resuming work. Follow the
   actual injected policy; do not submit the command yourself. If the Host
   lacks support, do not claim it ran or treat a skill read as activation.
@@ -251,12 +251,16 @@ entrusted objective, not permission to expand it or impersonate the user.
   alternative, its evidenced limitation, and the durable artifact, review gate,
   dependency or recovery benefit worth the overhead. For ambiguous choices use
   native advisory judge where available. Read the selected installed skill before
-  dispatch using the exact `skill://` identifier below. Follow its artifact,
+  dispatch using the matching absolute path in **Packaged SUPER workflow files
+  admitted by native OMP**. Follow its artifact,
   approval, attempt and review/recovery rules. Don't ask for brand consent;
   real cost, scope, and approval decisions still belong to the owner.
 
-Use the command without `/` as `workflow.name`. Read the canonical skill in the
-table, or the listed legacy skill if the installed revision has no canonical one.
+Use the command without `/` as `workflow.name`. The table identifies skills, not
+read targets. Use the canonical ID, or its legacy ID for a legacy revision.
+Use only paths in the packaged list; an absent entry is not permission to use
+`skill://`, a project copy, or an alternate read route. If a required path is
+unavailable, report the limit rather than dispatching that workflow.
 
 | Operator invocation | `workflow.name` | Installed skill (legacy fallback) | Choose for |
 | --- | --- | --- | --- |

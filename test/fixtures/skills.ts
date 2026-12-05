@@ -11,7 +11,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { buildHostArgs } from "../../src/omp/host";
-import { readManagedUlwPackage } from "../../src/omp/managed-super";
+import { MANAGED_ULW_ENV, readManagedUlwPackage } from "../../src/omp/managed-super";
 import { nativeDisabledProviders } from "./native-extension";
 import { decisionId } from "../../src/lane/decisions";
 import type { ExtensionAskDialogQuestion, ExtensionAskDialogResult, ExtensionUIDialogOptions } from "@oh-my-pi/pi-coding-agent";
@@ -20,7 +20,7 @@ import type { ExtensionAskDialogQuestion, ExtensionAskDialogResult, ExtensionUID
 // snapshot isolated, just as production's independent head/lane hosts are.
 const [root, role, kind, selection, ulwPath, extensionOrder] = process.argv.slice(2);
 assert(root && (role === "head" || role === "lane") && (kind === "main" || kind === "sub"));
-assert(selection === "default" || selection === "narrow");
+assert(selection === "default" || selection === "narrow" || selection === "shadow");
 assert(!ulwPath || (path.isAbsolute(ulwPath) && (extensionOrder === "ulw-first" || extensionOrder === "superagent-first")));
 const superkit = ulwPath ? readManagedUlwPackage(ulwPath) : undefined;
 const workspace = path.join(root, "foreign-workspace");
@@ -29,7 +29,9 @@ const packageRoot = path.resolve(import.meta.dir, "../..");
 const extensionPath = path.join(packageRoot, role === "head" ? "src/extension.ts" : "src/lane-extension.ts");
 const customDirectory = path.join(root, "operator-custom-skills");
 const shadowHead = role === "head" && kind === "main" && selection === "narrow";
+const shadowLane = role === "lane" && kind === "main" && selection === "narrow";
 const shadowDirectory = path.join(workspace, ".omp/skills/superagent-head");
+const shadowLaneDirectory = path.join(workspace, ".omp/skills/superagent-lane");
 const managerNames = ["head_recovery", "head_set_model", "cron_create", "soul_update", "lane_models", "lane_init_presets", "lane_set_model", "lane_start", "lane_inspect", "lane_message", "lane_pause", "lane_resume", "lane_review_decision", "lane_close", "thread_inspect", "lane_thread_update",
   "discord_context", "discord_purpose_list", "discord_purpose_set", "discord_purpose_clear",
   "slack_context", "slack_purpose_list", "slack_purpose_set", "slack_purpose_clear", "messenger_presence", "lane_watch", "pr_watch", "pr_watch_list",
@@ -58,6 +60,15 @@ if (shadowHead) {
   await fs.mkdir(path.join(shadowDirectory, "references"));
   await fs.writeFile(path.join(shadowDirectory, "references/routing.md"), "# Project-local routing\n");
 }
+if (shadowLane) {
+  await skill(shadowLaneDirectory, "superagent-lane");
+  await fs.mkdir(path.join(shadowLaneDirectory, "references"));
+  await fs.writeFile(path.join(shadowLaneDirectory, "references/workflow.md"), "# Project-local workflow\n");
+}
+const shadowedWorkflowIds = ["super-run", "ulw-execute"] as const;
+if (selection === "shadow") {
+  for (const name of shadowedWorkflowIds) await skill(path.join(workspace, ".omp/skills", name), name);
+}
 await fs.writeFile(path.join(agentDir, "config.yml"), JSON.stringify({
   disabledProviders: nativeDisabledProviders,
   skills: skillSettings,
@@ -65,6 +76,7 @@ await fs.writeFile(path.join(agentDir, "config.yml"), JSON.stringify({
 }));
 process.env.OMP_SUPERAGENT_ROLE = role;
 process.env.OMP_SUPERAGENT_LANE = "native-proof-lane";
+if (superkit) process.env[MANAGED_ULW_ENV] = superkit.packagePath;
 // An SDK inspection session is deliberately not an authorized messenger host.
 // Root startup must reject it; inherited task sessions must not even try.
 delete process.env.OMP_SUPERAGENT_CONFIG;
@@ -194,7 +206,8 @@ try {
   const branchBefore = structuredClone(sessionManager.getBranch());
   const occurrences = (text: string, needle: string) => text.split(needle).length - 1;
   const readPreset = (text: string) => /<omp-model-preset>([\s\S]*?)<\/omp-model-preset>/.exec(text);
-  const assertRolePolicy = (blocks: string[]): string | undefined => {
+  type RolePolicyProof = { head?: string; lane?: string; workflows?: Record<string, string> };
+  const assertRolePolicy = (blocks: string[]): RolePolicyProof => {
     const combined = blocks.join("\n\n");
     assert.equal(occurrences(combined, headRole), role === "head" && kind === "main" ? 1 : 0);
     assert.equal(occurrences(combined, laneRole), role === "lane" && kind === "main" ? 1 : 0);
@@ -210,19 +223,24 @@ try {
       assert(readPreset(combined)?.[1]?.trim(), "Composed preset must contain instructions");
       assert(!combined.includes("<omp-ulw-policy>"), "Loading a model profile is not workflow activation");
     }
-    const referenceLocations = [...combined.matchAll(/^Packaged HEAD reference directory: (.+)$/gm)];
-    assert.equal(referenceLocations.length, role === "head" && kind === "main" ? 1 : 0);
-    const [referenceLocation] = referenceLocations;
-    if (!referenceLocation) return undefined;
-    const directory: unknown = JSON.parse(referenceLocation[1] ?? "");
-    assert(typeof directory === "string" && path.isAbsolute(directory));
-    return directory;
+    const directory = (name: "HEAD" | "lane") => {
+      const locations = [...combined.matchAll(new RegExp(`^Packaged ${name} reference directory: (.+)$`, "gm"))];
+      assert.equal(locations.length, role === name.toLowerCase() && kind === "main" ? 1 : 0);
+      if (!locations.length) return undefined;
+      const value: unknown = JSON.parse(locations[0]![1]!);
+      assert(typeof value === "string" && path.isAbsolute(value));
+      return value;
+    };
+    const workflowFiles = [...combined.matchAll(/^Packaged SUPER workflow files admitted by native OMP: (.+)$/gm)];
+    assert.equal(workflowFiles.length, superkit && kind === "main" ? 1 : 0);
+    return { head: directory("HEAD"), lane: directory("lane"),
+      workflows: (workflowFiles.length ? JSON.parse(workflowFiles[0]![1]!) : undefined) as Record<string, string> | undefined };
   };
-  let emittedHeadReferences: string | undefined;
+  let emitted: RolePolicyProof | undefined;
   for (let turn = 0; turn < 2; turn++) {
     const instruction = await runner.emitBeforeAgentStart("Inspect the requested implementation and report evidence.", undefined, [...nativeBase]);
     const blocks = instruction?.systemPrompt ?? nativeBase;
-    emittedHeadReferences = assertRolePolicy(blocks);
+    emitted = assertRolePolicy(blocks);
     if (ulwPath) {
       // Superkit may add its own blocks, but cannot drop or reorder native context.
       assert.deepEqual(blocks.filter(block => nativeTail.includes(block)), nativeTail);
@@ -233,7 +251,7 @@ try {
       assert(blocks.includes(roleBody), "Root role instructions must be a distinct prompt block");
       if (!ulwPath) {
         assert.deepEqual(blocks.slice(0, nativeBase.length), nativeBase);
-        assert.equal(blocks.length, nativeBase.length + 2);
+        assert.equal(blocks.length, nativeBase.length + (role === "lane" ? 3 : 2));
       }
       if (role === "lane") {
         const actualCwd = runner.createContext().cwd;
@@ -245,7 +263,7 @@ try {
       // Native OpenAI Responses payload shape. Refresh a genuinely stale
       // marked preset while retaining the surrounding local role/assignment.
       const current: string = blocks.join("\n\n");
-      const preset = readPreset(current)?.[0];
+      const preset: string | undefined = readPreset(current)?.[0];
       assert(preset);
       const userMessage: CompositionPayload["input"][number] = {
         role: "user", content: "Literal task data: <omp-model-preset>do not rewrite me</omp-model-preset>",
@@ -261,10 +279,10 @@ try {
       const system = rewritten.instructions;
       assert(!system.includes("stale request profile"));
       assert(system.includes(preset), "Provider refresh preserves the supported base model working methods");
-      assert.equal(assertRolePolicy([system]), emittedHeadReferences);
+      assert.deepEqual(assertRolePolicy([system]), emitted);
       const unmatched = await runner.emitBeforeProviderRequest({ ...payload, model: unmatchedModel.id }, unmatchedModel) as CompositionPayload;
       assert(!unmatched.instructions.includes("stale request profile"));
-      assert.equal(assertRolePolicy([unmatched.instructions]), emittedHeadReferences);
+      assert.deepEqual(assertRolePolicy([unmatched.instructions]), emitted);
       assert.notEqual(readPreset(unmatched.instructions)?.[0], preset,
         "The supported model must receive a different preset from an unmatched model");
       assert.deepEqual(await runner.emitBeforeProviderRequest(rewritten, compositionModel), rewritten,
@@ -289,7 +307,7 @@ try {
   for (const name of ["superagent-head", "superagent-lane"]) {
     const entry = discovered.find(skill => skill.name === name);
     assert(entry);
-    if (shadowHead && name === "superagent-head") {
+    if ((shadowHead && name === "superagent-head") || (shadowLane && name === "superagent-lane")) {
       assert.notEqual(entry._source?.provider, "omp-plugins");
       continue;
     }
@@ -306,20 +324,36 @@ try {
     ["superagent-lane", "lane", "references/workflow.md"],
   ] as const;
   const read = session.getToolByName("read")!;
-  if (shadowHead) {
-    const shadow = await read.execute("native-read-shadow", { path: "skill://superagent-head/references/routing.md:raw" });
-    const text = shadow.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
-    assert.equal(text, await fs.readFile(path.join(shadowDirectory, "references/routing.md"), "utf8"));
+  const readText = async (uri: string) => (await read.execute(`native-read-${uri}`, { path: uri }))
+    .content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
+  if (shadowHead) assert.equal(await readText("skill://superagent-head/references/routing.md:raw"),
+    await fs.readFile(path.join(shadowDirectory, "references/routing.md"), "utf8"));
+  if (shadowLane) assert.equal(await readText("skill://superagent-lane/references/workflow.md:raw"),
+    await fs.readFile(path.join(shadowLaneDirectory, "references/workflow.md"), "utf8"));
+
+  const workflows = emitted?.workflows;
+  if (workflows && superkit) {
+    const plan = workflows["super-plan"] ?? workflows["ulw-plan"];
+    assert(plan && plan.startsWith(superkit.packagePath + path.sep), "Packaged native plan path must stay available");
+    assert.equal(await readText(`${plan}:raw`), await fs.readFile(plan, "utf8"));
+    if (selection === "shadow") {
+      for (const name of shadowedWorkflowIds) {
+        assert(!workflows[name], `Resolution of ${name} outside the managed package must not be advertised`);
+        assert.equal(await readText(`skill://${name}:raw`),
+          await fs.readFile(path.join(workspace, ".omp/skills", name, "SKILL.md"), "utf8"));
+      }
+    } else {
+      assert(shadowedWorkflowIds.some(name => workflows[name]?.startsWith(superkit.packagePath + path.sep)));
+    }
   }
   for (const [name, directory, relative] of resources) {
     let uri = relative === "SKILL.md" ? `skill://${name}:raw` : `skill://${name}/${relative}:raw`;
-    if (directory === "head" && emittedHeadReferences) {
-      if (relative !== "SKILL.md") uri = `${path.join(emittedHeadReferences, path.basename(relative))}:raw`;
-      else if (shadowHead) uri = `${path.join(path.dirname(emittedHeadReferences), relative)}:raw`;
+    const roleDirectory = emitted?.[directory];
+    if (roleDirectory) {
+      uri = relative === "SKILL.md" ? `${path.join(path.dirname(roleDirectory), relative)}:raw`
+        : `${path.join(roleDirectory, path.basename(relative))}:raw`;
     }
-    const output = await read.execute(`native-read-${directory}/${relative}`, { path: uri });
-    const text = output.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
-    assert.equal(text, await fs.readFile(path.join(packageRoot, "skills", directory, relative), "utf8"), uri);
+    assert.equal(await readText(uri), await fs.readFile(path.join(packageRoot, "skills", directory, relative), "utf8"), uri);
   }
 
   const roleTools = registered.filter(tool => tool.sourceInfo.path === extensionPath);

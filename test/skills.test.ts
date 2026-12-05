@@ -7,10 +7,13 @@ const ulwPath = nativeTestUlwPackage();
 // Each composition run already verifies the default tool selection. Keep the
 // standalone run for explicit exclusions and native prompts without Superkit.
 const defaultOrders = ulwPath ? ["ulw-first", "superagent-first"] as const : ["standalone"] as const;
-const cases = (["head", "lane"] as const).flatMap(role => (["main", "sub"] as const).flatMap(kind => [
-  [role, kind, "narrow", "standalone"] as const,
-  ...defaultOrders.map(order => [role, kind, "default", order] as const),
-]));
+const cases = (["head", "lane"] as const).flatMap(role => [
+  ...(["main", "sub"] as const).flatMap(kind => [
+    [role, kind, "narrow", "standalone"] as const,
+    ...defaultOrders.map(order => [role, kind, "default", order] as const),
+  ]),
+  ...(ulwPath ? [[role, "main", "shadow", "superagent-first"] as const] : []),
+]);
 
 test.each(cases)("native packaged skills, scoped tools, and preserved selections: %s/%s/%s/%s", async (role, kind, selection, order) => {
   const root = await fs.mkdtemp(path.join(await fs.realpath("/tmp"), "oss-"));

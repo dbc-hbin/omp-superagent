@@ -24,6 +24,8 @@ import { HEAD_ROTATION_GUARD, HEAD_ROTATION_PROBE, HEAD_SLEEP_PROBE_READY, type 
   type RotationGuardEvent, type RotationProbeEvent } from "./runtime/head-rotation";
 import { readHeadQuota } from "./runtime/head-quota";
 import { soulUpdateSchema } from "./omp/soul";
+import { MANAGED_ULW_ENV } from "./omp/managed-super";
+import { managedSuperkitSkillPaths } from "./omp/superkit-skills";
 
 // Inject the role contract, not the references. Resolve the reference directory
 // from this package so a same-name workspace skill cannot change the procedure.
@@ -92,6 +94,7 @@ const threadChangeFields = {
 export default function superagentExtension(pi: ExtensionAPI): void {
   const role = process.env.OMP_SUPERAGENT_ROLE;
   if (role !== "head") return;
+  const superkitPath = process.env[MANAGED_ULW_ENV];
   registerDecisionAsk(pi);
   // Subagents inherit environment but must not acquire the head's controller.
   let runtime: Superagent | undefined;
@@ -165,6 +168,7 @@ export default function superagentExtension(pi: ExtensionAPI): void {
       ...event.systemPrompt,
       headInstructions,
       `Packaged HEAD reference directory: ${JSON.stringify(headReferenceDirectory)}`,
+      ...(superkitPath ? [managedSuperkitSkillPaths(pi, superkitPath)] : []),
     ] };
   });
 
