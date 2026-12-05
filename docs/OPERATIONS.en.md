@@ -571,10 +571,10 @@ bun install --frozen-lockfile
 Installation does not run OMP. `setup`, `doctor`, and actual Host startup check the selected
 CLI. The standalone Bun helpers directly depend on `@oh-my-pi/pi-coding-agent`,
 `@oh-my-pi/pi-catalog`, `@oh-my-pi/pi-natives` and `@oh-my-pi/pi-utils`, pinned to
-the same baseline. The Host provides `pi-ai` to its extensions; it is a direct
-development dependency only. The coding-agent SDK still installs `pi-ai` and `pi-tui`
-transitively. Installation does not start
-the bot or replace an existing OMP executable or global settings.
+the same baseline. Stock OMP supplies `pi-ai` to its extensions at runtime.
+Superagent also installs `@oh-my-pi/pi-ai` at the same SDK version so its
+standalone Bun probe can load the managed Superkit ZIP during installation.
+Installation does not start the bot or replace an existing OMP executable or global settings.
 
 To avoid changing the system Bun, you can use an isolated local copy. Point the following
 `bun` commands and any Bun path in the configuration at that copy.

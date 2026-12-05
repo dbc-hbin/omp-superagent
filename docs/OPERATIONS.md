@@ -465,9 +465,9 @@ bun install --frozen-lockfile
 설치 단계에서는 OMP를 실행하지 않는다. `setup`·`doctor`와 실제 Host 시작에서 선택된 CLI를 확인한다.
 별도 Bun 프로세스에서 실행하는 도우미는 `@oh-my-pi/pi-coding-agent`, `@oh-my-pi/pi-catalog`,
 `@oh-my-pi/pi-natives`, `@oh-my-pi/pi-utils`에 직접 의존하며 모두 같은 기준판으로 고정한다.
-확장에서 사용하는 `pi-ai`는 Host가 제공하므로 개발 의존성에만 직접 선언한다.
-`pi-ai`와 `pi-tui`는 여전히 coding-agent SDK의 하위 의존성으로 설치된다. 설치는 봇을 시작하지 않으며
-기존 OMP 실행 파일·전역 설정을 교체하지 않는다.
+확장 실행 시에는 stock OMP가 `pi-ai`를 제공한다. Superagent 설치 시 별도 Bun 프로세스에서도
+관리형 Superkit ZIP을 로드해 검증할 수 있도록 `@oh-my-pi/pi-ai`를 같은 SDK 버전으로 직접 설치한다.
+설치는 봇을 시작하지 않으며 기존 OMP 실행 파일·전역 설정을 교체하지 않는다.
 
 시스템 Bun을 바꾸지 않으려면 선택적으로 격리된 로컬 도구를 사용한다.
 이하 `bun` 명령과 설정의 Bun 경로는 이 도구를 가리키게 한다.
