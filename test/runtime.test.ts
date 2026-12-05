@@ -14463,7 +14463,10 @@ describe("real Store runtime coordination", () => {
           pid: native.pid, ownerPid: receipt === "live owner" ? process.pid : owner.pid,
           sessionId, sessionFile, code: 0, signal: null, persisted: true, observationsFlushed: false,
         }), { flag: "wx", mode: 0o600 });
-        if (receipt === "older than socket") utimesSync(receiptPath, 1, 1);
+        // The verifier requires a strictly newer receipt. Creation order alone
+        // does not produce distinct timestamps within one Linux filesystem tick.
+        const receiptTime = receipt === "older than socket" ? 1 : Math.ceil(endpoint.ctimeMs / 1000) + 1;
+        utimesSync(receiptPath, receiptTime, receiptTime);
       }
       return { lane, pid: native.pid, endpoint: { dev: endpoint.dev, ino: endpoint.ino }, receiptPath };
     }
