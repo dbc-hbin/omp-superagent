@@ -2504,16 +2504,50 @@ Ask for remote work as for a restricted worker; name the direct worker by its wo
 from `worker list`. A direct worker cannot be the `--default`. To revoke access, change
 the worker's SSH policy; that does not stop a lane that is already running.
 
-To work in an unenrolled or non-Git directory on a **new** direct worker, init
-with `omp-sa worker init --direct --allow-paths` and register as above. This
-opt-in permits the account's eligible directories, not just `--repo` checkouts.
-It never broadens an existing enrollment. As the owner, send
+For a **new** worker that only needs explicit directory placement, install `omp-sa`
+and stock OMP on the worker and verify the SSH host key as above. Then run just
+this command **on HEAD**:
+
+```sh
+omp-sa worker add linux-box --direct --init-paths --config ./config.local.json
+```
+
+It initializes a private path-only policy and registers it over the same
+verified SSH login. Add `--capacity N` when initializing to allow up to N
+lanes in non-overlapping directories (1 by default, 128 maximum). No separate
+worker login, `--repo`, matching checkout, GitHub credentials or file transfer
+is required. Use an updated `omp-sa` on both ends for one-command setup. You can still run
+`omp-sa worker init --direct --allow-paths` on the worker and register without
+`--init-paths` when you want a custom policy. Neither path can replace or widen
+an existing exact-only enrollment. If SSH drops after initialization, plain
+`worker add --direct` can verify the saved policy without running init again.
+
+This opt-in permits the account's eligible directories, not just `--repo`
+checkouts. As the owner, send
 `/head worker-path: WORKER_ID ~/path with spaces` on the first line of a new
 message, with the task on the following lines. Use an absolute worker path or
 `~/`, not a local path or a symlink. The worker refuses paths that overlap its
 private storage or another active lane, including through Linux mount aliases.
 A later request cannot substitute another directory for that lane. Local edits
 are not copied or reset; isolated startup rules still apply.
+
+To start a new lane without preparing any directory, replace the path with
+`--empty` in the original owner message:
+
+```text
+/head worker-path: WORKER_ID --empty
+Create the prototype here.
+```
+
+With updated `omp-sa` on HEAD and the path-enabled direct worker, Superagent
+creates a private `~/.omp-sa-workspaces/<lane-id>` on that worker. It neither
+clones a repository nor copies HEAD files. The lane and its follow-ups keep
+the same folder; other lanes cannot open it as an ordinary worker path. Send
+follow-ups to the original lane without `--empty`. Closing the lane does not
+delete its files, and a missing or replaced folder is never recreated under
+the old binding. After a verified clean exit, the same lane can reopen with
+newly initialized ordinary Git metadata in that folder. Existing Git bindings
+and startup rules still apply.
 
 To let those explicit worker-path lanes use the worker account's existing native OMP
 profile, init a **new** direct worker with

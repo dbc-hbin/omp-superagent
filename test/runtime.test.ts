@@ -41,6 +41,7 @@ import { PrWatcher } from "../src/pr/pr-watch";
 import type { PrSnapshot } from "../src/pr/pr-github";
 import { addWorker } from "../src/worker/worker-registration";
 import { workerRepositoryIdentity } from "../src/worker/worker-repository";
+import { workerScratchLaneId, workerScratchRequest } from "../src/worker/worker-scratch-path";
 import { remoteLanePaths } from "../src/worker/worker-wire";
 import { WORKER_RESULT_CHUNK } from "../src/worker/worker-result-wire";
 import type { RemotePlacement, WorkerLaneRef, WorkerLaunch, WorkerRegistration } from "../src/worker/worker-wire";
@@ -997,13 +998,17 @@ describe("remote lane ownership", () => {
             : { repos: [{ id: remote.repoId, cwd: "/worker/repo" }] }) } };
     };
     const worker = {
-      selectWorkerPlacement: async ({ stateDir }, _cwd, selector) => {
+      selectWorkerPlacement: async ({ stateDir }, _cwd, selector, admission) => {
         if (selector?.target === "local") return null;
         if (!availableForPlacement) throw new Error("Paired worker no longer accepts new placements");
         const requested = selector?.workerDirectory;
+        const scratch = requested === undefined ? undefined : workerScratchLaneId(requested);
+        if (!!scratch !== (admission?.allocateDirectory === true))
+          throw new Error("Reserved worker workspace requires an empty-directory admission");
         const worker = { workerId: "lab", stateDir: join(stateDir, "worker-only") };
         placement = requested !== undefined
-          ? { ...worker, directory: { requested, cwd: requested.startsWith("~") ? `/worker/home${requested.slice(1)}` : requested, identity: "4:1" } }
+          ? { ...worker, directory: { requested, identity: "4:1",
+            cwd: scratch ? `/worker/home/.omp-sa-workspaces/${scratch}` : requested.startsWith("~") ? `/worker/home${requested.slice(1)}` : requested } }
           : { ...worker, repoId: "b".repeat(64), revision: "a".repeat(40), subdir: selector?.currentWorkspace?.subdir ?? "",
             ...((selector?.currentWorkspace || options.currentDefault && !selector) && { workerCheckout: "4:1/4:2/4:3" }) };
         return placement;
@@ -1890,12 +1895,13 @@ describe("remote lane ownership", () => {
   });
 
   test.each(["model-only path", "Discord interaction", "Discord edit", "Slack quote", "Kakao trimmed line", "Kakao unverified prefix",
-    "path on next line", "command after blank line", "Discord address on earlier line"] as const)(
+    "path on next line", "command after blank line", "Discord address on earlier line", "edited --empty", "explicit reserved path"] as const)(
     "worker-path cannot open a lane without a physical owner-written path: %s", async variant => {
       const f = remoteFixture({ busy: true });
       f.config.slack = { botTokenEnv: "TEST_SLACK", appTokenEnv: "TEST_SLACK_APP", ownerId: "UOWNER", teamId: "TTEAM", allowedChannelIds: ["CALLOWED"] };
       f.config.kakao = { bridgeUrl: "http://127.0.0.1:8080", tokenEnv: "TEST_KAKAO", botUserId: "900", ownerId: "42", chatId: "777" };
-      const requested = "/worker/notes";
+      const requested = variant === "edited --empty" ? "--empty"
+        : variant === "explicit reserved path" ? workerScratchRequest("lane-a8f93c25397833408e27cf26") : "/worker/notes";
       const task = `worker-path: lab ${requested}\nKeep the existing notes.`;
       const discord = route("31");
       const invalidLine = variant === "path on next line" || variant === "command after blank line";
@@ -1913,7 +1919,7 @@ describe("remote lane ownership", () => {
             guildId: null, channelId: "777" }), task), id: "kakao:900:777:5101",
             ...(variant === "Kakao trimmed line" && { ownerWrittenPrefix: 0 }) }
           : { ...message("5101", discord, discordText),
-            id: variant === "Discord edit" ? "discord:2:5101:edit:1750000000:digest" : "discord:2:5101:original",
+            id: variant === "Discord edit" || variant === "edited --empty" ? "discord:2:5101:edit:1750000000:digest" : "discord:2:5101:original",
             ...(variant === "Discord address on earlier line" && { discordOriginalText: `<@2>\n${discordText}` }) };
       await f.runtime.start();
       await admit(f.runtime, source);
@@ -1923,6 +1929,71 @@ describe("remote lane ownership", () => {
         ...(variant === "model-only path" || invalidLine ? { placement: { worker: "lab", workerDirectory: requested } } : {}) }))
         .rejects.toThrow("matching original owner directive");
 
+      expect(f.store.lanes()).toEqual([]);
+    },
+  );
+
+  test("worker-path --empty binds the exact opening source and its result, not another request in the topic", async () => {
+    const f = remoteFixture({ stream: true });
+    const path = "report.bin";
+    const from = route("31");
+    const source = { ...headMessage("5110", from, `worker-path: lab --empty\nattach: ${path}\nGenerate a report.`),
+      id: "discord:2:5110:original" };
+    const handoff = `handoff:${source.id}:lane`;
+    const id = `lane-${createHash("sha256").update(handoff).digest("hex").slice(0, 24)}`;
+    await f.runtime.start();
+    await admit(f.runtime, source);
+    const start = { ...selection, sourceId: source.id, title: "Empty worker workspace", cwd: f.directory, kickoff: "Generate a report." };
+
+    const lane = await f.runtime.startLane(start);
+    expect(f.store.lane(id)).toMatchObject({ id, cwd: f.directory, repoRoot: null,
+      remote: { workerId: "lab", directory: { requested: workerScratchRequest(id) } } });
+    await f.runtime.kick();
+    const host = f.workerHost();
+    await host.whenPrompts(1);
+    const args = { sourceId: source.id, path };
+    expect(host.prompts[0]?.command.workerResult).toEqual(args);
+    const bytes = Buffer.from("from this empty workspace");
+    emitWorkerResult(host, { ...args, toolCallId: "empty-workspace-report", sessionId: host.state.sessionId, sessionFile: lane.sessionFile }, bytes);
+    const outputId = `result-attachment:${source.id}`;
+    await waitForOutput(f.messenger, outputId);
+    expect(f.store.output(outputId)).toMatchObject({ state: "sent", route: from,
+      resultAttachment: { sourceId: source.id, payload: { name: path, sha256: createHash("sha256").update(bytes).digest("hex") } } });
+
+    f.withdrawPlacement();
+    expect((await f.runtime.startLane(start)).id).toBe(id);
+    f.main.complete("");
+    const other = { ...headMessage("5111", from, `worker-path: lab --empty\nattach: ${path}\nGenerate a second report.`),
+      id: "discord:2:5111:original" };
+    await admit(f.runtime, other);
+    await expect(f.runtime.startLane({ ...start, sourceId: other.id })).rejects.toThrow("already bound to another lane");
+    await expect(f.runtime.messageLane(id, "Generate a second report.", other.id)).rejects.toThrow("durable placement");
+    expect(f.store.input(`handoff:${other.id}:lane`)).toBeNull();
+    expect(f.store.input(`handoff:${other.id}:${id}`)).toBeNull();
+  });
+
+  test.each(["model whitespace", "provider grammar", "selector length", "command policy", "existing thread tags", "invalid forum tags"] as const)(
+    "worker-path --empty checks the remote %s before workspace allocation", async policy => {
+      const f = remoteFixture({ busy: true });
+      f.withdrawPlacement();
+      if (policy === "command policy") f.config.command.push("--no-tools");
+      if (policy === "invalid forum tags") {
+        f.messenger.canCreateThread = async () => { throw new DeliveryError("Selected forum tag is unavailable", "rejected"); };
+      }
+      const source = { ...headMessage("5112", route(policy === "invalid forum tags" ? null : "31"), "worker-path: lab --empty\nGenerate a report."),
+        id: "discord:2:5112:original" };
+      await f.runtime.start();
+      await admit(f.runtime, source);
+      const model = policy === "model whitespace" ? { ...selection.model, id: "not one ID" }
+        : policy === "provider grammar" ? { ...selection.model, provider: "-custom" }
+        : policy === "selector length" ? { ...selection.model, id: "x".repeat(1024) } : selection.model;
+      const appliedTags = policy === "existing thread tags" || policy === "invalid forum tags" ? ["101"] : undefined;
+      const message = policy === "command policy" ? "cannot inherit custom head OMP command flags"
+        : policy === "existing thread tags" ? "lane_thread_update"
+        : policy === "invalid forum tags" ? "Selected forum tag is unavailable" : "valid provider/model selector";
+
+      await expect(f.runtime.startLane({ ...selection, model, appliedTags, sourceId: source.id, title: "Empty worker workspace",
+        cwd: f.directory, kickoff: "Generate a report." })).rejects.toThrow(message);
       expect(f.store.lanes()).toEqual([]);
     },
   );

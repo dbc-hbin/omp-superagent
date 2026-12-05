@@ -29,7 +29,7 @@ Usage:
   omp-sa telegram-commands --config FILE [--language CODE] [--apply]
   omp-sa slack-commands --config FILE --manifest-token-env NAME [--apply]
   omp-sa worker add user@host[:port] [--config FILE] [--default | --default-current] [--local-repo PATH]
-  omp-sa worker add HOST --direct [--remote-command CMD] [--config FILE]
+  omp-sa worker add HOST --direct [--init-paths [--capacity N]] [--remote-command CMD] [--config FILE]
   omp-sa worker init --head-key PUBLIC_KEY [--capacity N] [--repo PATH | --current-repo PATH | --trusted-repo PATH]...
   omp-sa worker init --direct [--allow-paths] [--native-profile] [--repo PATH ...] [--capacity N]
   omp-sa worker list [--config FILE]
@@ -96,7 +96,10 @@ Remote workers are opt-in:
   alias or Tailscale SSH host works. worker init --direct enrolls exact Git checkouts without touching
   authorized_keys; worker add --direct verifies and registers it from the head.
   CMD is the worker's omp-sa command line (default omp-sa, e.g. ~/.bun/bin/omp-sa when the non-interactive
-  SSH PATH lacks it). Lanes on a direct worker match the same clean commit rule.
+  SSH PATH lacks it). For a new path-only direct worker, add --init-paths to initialize and register it
+  from HEAD in one command, with no Git checkout on either end. --capacity N allows N disjoint directory
+  lanes on a new path policy (default 1). Owner /head worker-path requests select the worker directory.
+  Existing enrollments are not changed by initialization.
   --native-profile is an immutable opt-in on a new --allow-paths enrollment: only explicit worker-path lanes
   then run the stock child with the account's own OMP config, credentials, project extensions and .env.
 
@@ -180,12 +183,18 @@ function laneRows(stateDir: string): Lane[] {
   return readLaneRows(db);
 }
 
-function commandFlags(args: string[], usage: string, toggles: string | readonly string[], valueFlags: string[]) {
+function commandFlags(args: string[], usage: string, toggles: string | readonly string[], valueFlags: string[], marker?: string) {
   const values = new Map<string, string>();
   const allowed = typeof toggles === "string" ? [toggles] : toggles;
   let toggle: string | undefined;
+  let marked = false;
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
+    if (marker !== undefined && flag === marker) {
+      if (marked) throw new Error(usage);
+      marked = true;
+      continue;
+    }
     if (allowed.includes(flag)) {
       if (toggle) throw new Error(usage);
       toggle = flag;
@@ -195,6 +204,7 @@ function commandFlags(args: string[], usage: string, toggles: string | readonly 
     if (!valueFlags.includes(flag) || values.has(flag) || !value || value.startsWith("-")) throw new Error(usage);
     values.set(flag, value);
   }
+  if (marker !== undefined && !marked) throw new Error(usage);
   return { enabled: toggle !== undefined, toggle, values };
 }
 
@@ -210,12 +220,17 @@ async function workerCommand(args: string[]): Promise<void> {
       const [destination, ...flags] = operands;
       if (!destination || destination.startsWith("-")) throw new Error(usage);
       if (flags.includes("--direct")) {
-        const directUsage = "Usage: omp-sa worker add HOST --direct [--remote-command CMD] [--config FILE]";
-        const { values } = commandFlags(flags, directUsage, "--direct", ["--config", "--remote-command"]);
+        const directUsage = "Usage: omp-sa worker add HOST --direct [--init-paths [--capacity N]] [--remote-command CMD] [--config FILE]";
+        const { enabled: initPaths, values } = commandFlags(flags, directUsage, "--init-paths",
+          ["--config", "--remote-command", "--capacity"], "--direct");
+        const capacity = values.get("--capacity");
+        if (capacity !== undefined && (!initPaths || !/^[1-9][0-9]*$/.test(capacity) || Number(capacity) > 128))
+          throw new Error(directUsage);
         const config = await loadConfig(values.get("--config") ?? "config.local.json");
         const { addDirectWorker } = await import("./worker/worker-registration");
         const { workerDescribe } = await import("./worker/worker-wire");
         printJson(await addDirectWorker({ destination, stateDir: config.stateDir,
+          ...(initPaths && { initPaths: { capacity: capacity === undefined ? undefined : Number(capacity) } }),
           ...(values.has("--remote-command") ? { remoteCommand: values.get("--remote-command") } : {}) }, workerDescribe));
         return;
       }
@@ -256,6 +271,7 @@ async function workerCommand(args: string[]): Promise<void> {
     }
     case "init": {
       const direct = operands[0] === "--direct";
+      const serve = direct && operands.at(-1) === "--serve";
       const usage = direct ? "Usage: omp-sa worker init --direct [--allow-paths] [--native-profile] [--repo PATH ...] [--capacity N]"
         : "Usage: omp-sa worker init --head-key PUBLIC_KEY [--capacity N] [--repo PATH | --current-repo PATH | --trusted-repo PATH]...";
       let headKey: string | undefined;
@@ -265,7 +281,7 @@ async function workerCommand(args: string[]): Promise<void> {
       const repositories: string[] = [];
       const currentRepositories: string[] = [];
       const trustedRepositories: string[] = [];
-      for (let index = direct ? 1 : 0; index < operands.length;) {
+      for (let index = direct ? 1 : 0; index < operands.length - Number(serve);) {
         if (direct && operands[index] === "--allow-paths" && !pathPlacement) {
           pathPlacement = true;
           index++;
@@ -289,6 +305,7 @@ async function workerCommand(args: string[]): Promise<void> {
       if ((!direct && !headKey) || (!pathPlacement && !(repositories.length + currentRepositories.length + trustedRepositories.length)))
         throw new Error(usage);
       if (nativeProfile && !pathPlacement) throw new Error(usage);
+      if (serve && (!pathPlacement || repositories.length || nativeProfile)) throw new Error(usage);
       if (process.platform !== "darwin" && process.platform !== "linux") throw new Error("Worker init requires macOS or Linux");
       const { workerPublicKey } = await import("./worker/worker-registration");
       const publicKey = headKey ? workerPublicKey(headKey) : undefined;
@@ -298,10 +315,16 @@ async function workerCommand(args: string[]): Promise<void> {
       const checkExecutable = (executable: string, env: Record<string, string>) =>
         inspectInstalledOmp([executable], [], env, "/");
       if (!publicKey) {
-        const { initDirectWorker } = await import("./worker/worker-direct");
-        const { workerId, stateDir, repos, capacity, command } = await initDirectWorker(homedir(), {
+        const { directWorkerPaths, initDirectWorker } = await import("./worker/worker-direct");
+        const policy = await initDirectWorker(homedir(), {
           executable: discoverInstalledOmp(), repositories, capacity: slots, checkExecutable, pathPlacement, nativeProfile,
         });
+        // Bootstrap keeps the ordinary describe protocol on stdin and stdout.
+        if (serve) {
+          const { execWorkerBridge } = await import("./worker/worker-bridge");
+          return execWorkerBridge(policy, directWorkerPaths(homedir()).path);
+        }
+        const { workerId, stateDir, repos, capacity, command } = policy;
         printJson({ status: "initialized", transport: "direct", workerId, stateDir, repos, capacity, command: command[0],
           ...(pathPlacement && { pathPlacement }), ...(nativeProfile && { nativeProfile }) });
         return;
@@ -320,7 +343,7 @@ async function workerCommand(args: string[]): Promise<void> {
         // Run by the account's ordinary SSH login; the policy comes from worker init --direct.
         const { directWorkerPaths, readDirectWorkerPolicy } = await import("./worker/worker-direct");
         const policy = readDirectWorkerPolicy(homedir());
-        if (!policy) throw new Error("No direct worker policy; run omp-sa worker init --direct --repo PATH on this worker");
+        if (!policy) throw new Error("No direct worker policy; use worker add HOST --direct --init-paths on HEAD, or run worker init --direct on this worker");
         const { execWorkerBridge } = await import("./worker/worker-bridge");
         return execWorkerBridge(policy, directWorkerPaths(homedir()).path);
       }

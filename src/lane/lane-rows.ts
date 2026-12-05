@@ -4,6 +4,7 @@ import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { Lane } from "../contracts";
 import { validWorkerDirectory } from "../worker/worker-destination";
+import { workerScratchLaneId } from "../worker/worker-scratch-path";
 import { workerCheckoutSchema, workerDirectorySchema, workerRevisionSchema, type RemotePlacement } from "../worker/worker-wire";
 
 export interface LaneRow {
@@ -28,13 +29,15 @@ const remoteSchema = Type.Union([
   Type.Object({ ...workerFields, directory: workerDirectorySchema }, strict),
 ]);
 
-function parseRemote(json: string): RemotePlacement {
+function parseRemote(json: string, laneId: string): RemotePlacement {
   const parsed: unknown = JSON.parse(json);
   if (!Value.Check(remoteSchema, parsed)
     || !isAbsolute(parsed.stateDir) || normalize(parsed.stateDir) !== parsed.stateDir || /[\r\n\0]/.test(parsed.stateDir))
     throw new Error("Invalid durable remote lane placement");
+  const scratchLane = "directory" in parsed ? workerScratchLaneId(parsed.directory.requested) : undefined;
   const validWorkspace = "directory" in parsed
-    ? validWorkerDirectory(parsed.directory.requested) && parsed.directory.cwd.startsWith("/") && validWorkerDirectory(parsed.directory.cwd)
+    ? validWorkerDirectory(parsed.directory.requested) && (scratchLane === undefined || scratchLane === laneId)
+      && parsed.directory.cwd.startsWith("/") && validWorkerDirectory(parsed.directory.cwd)
     : !/[\\\u0000-\u001f\u007f]/.test(parsed.subdir)
       && (!parsed.subdir || parsed.subdir.split("/").every(part => part && part !== "." && part !== ".." && part.toLowerCase() !== ".git"));
   if (!validWorkspace) throw new Error("Invalid durable remote lane placement");
@@ -48,7 +51,7 @@ export function laneData({ remote: _placement, ...lane }: Lane): string {
 
 export function toLane(row: LaneRow): Lane {
   const { remote: _placement, ...lane } = JSON.parse(row.data) as Lane;
-  return { ...lane, ...(row.remote == null ? {} : { remote: parseRemote(row.remote) }),
+  return { ...lane, ...(row.remote == null ? {} : { remote: parseRemote(row.remote, lane.id) }),
     model: lane.model ?? null, modelReason: lane.modelReason ?? null,
     modelPreset: lane.modelPreset ?? null, modelPresetSnapshot: lane.modelPresetSnapshot ?? null };
 }

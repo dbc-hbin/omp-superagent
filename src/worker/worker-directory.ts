@@ -7,6 +7,8 @@ import { attestWorkerDirectoryGit, workerDirectoryGitBinding, type WorkerDirecto
 import { workerPathsOverlap } from "./worker-mount-boundary";
 import { workerIndexHasOrdinaryFiles } from "./worker-repository";
 import { WorkerRefusal } from "./worker-request";
+import { readWorkerScratch, workerScratchRoot } from "./worker-scratch";
+import { workerScratchLaneId } from "./worker-scratch-path";
 import { trustedWorkerPath } from "./worker-trust";
 import type { WorkerDirectory, WorkerPolicy } from "./worker-wire";
 
@@ -27,7 +29,7 @@ function selectedDirectory(policy: WorkerPolicy, requested: string): WorkerDirec
   return { requested, cwd, identity };
 }
 
-function assertSeparateStorage(policy: WorkerPolicy, paths: readonly { path: string; identity: string }[]): void {
+function assertSeparateStorage(policy: WorkerPolicy, paths: readonly { path: string; identity: string }[], managed: boolean): void {
   const overlap = workerPathsOverlap();
   // Direct and restricted enrollments share the private parent; also check
   // this enrollment's directory in case it is independently aliased.
@@ -37,25 +39,35 @@ function assertSeparateStorage(policy: WorkerPolicy, paths: readonly { path: str
     if (paths.some(path => overlap(path, { path: storage, identity: stateIdentity })))
       throw new WorkerRefusal("Worker directory and private storage must not overlap");
   }
+  if (!managed) {
+    const root = workerScratchRoot();
+    const identity = workerDirectoryIdentity(root);
+    if (identity && paths.some(path => overlap(path, { path: root, identity })))
+      throw new WorkerRefusal("A managed empty workspace cannot be selected as an ordinary worker path");
+  }
 }
 
 /** Resolve the physical directory. For Git, reuse the actual metadata lease even
  * when the worktree has no origin, does not match a commit, or uses a gitfile. */
 export async function workerDirectoryBinding(policy: WorkerPolicy, target: WorkerDirectory | string): Promise<WorkerDirectoryBinding> {
-  const directory = selectedDirectory(policy, typeof target === "string" ? target : target.requested);
+  const laneId = typeof target === "string" ? undefined : workerScratchLaneId(target.requested);
+  const directory = laneId ? readWorkerScratch(policy, laneId)
+    : selectedDirectory(policy, typeof target === "string" ? target : target.requested);
   const { cwd, identity } = directory;
   if (typeof target !== "string" && (target.cwd !== cwd || target.identity !== identity))
     throw new WorkerRefusal("Worker directory no longer matches its original physical binding");
   const git = workerDirectoryGitBinding(cwd);
   const selected = { path: cwd, identity };
   if (!git) {
-    assertSeparateStorage(policy, [selected]);
+    assertSeparateStorage(policy, [selected], laneId !== undefined);
     return { directory, repoRoot: cwd };
   }
   const { repoRoot, gitDir, checkoutIdentity, gitMetadata } = git;
+  if (laneId && (repoRoot !== cwd || gitDir !== join(cwd, ".git")))
+    throw new WorkerRefusal("A managed empty workspace cannot borrow another checkout's Git metadata");
   const [rootIdentity, commonIdentity] = checkoutIdentity.split("/");
   assertSeparateStorage(policy, [selected, { path: repoRoot, identity: rootIdentity! },
-    { path: gitDir, identity: commonIdentity! }, gitMetadata]);
+    { path: gitDir, identity: commonIdentity! }, gitMetadata], laneId !== undefined);
   await attestWorkerDirectoryGit(cwd, git);
   if (!await workerIndexHasOrdinaryFiles(repoRoot, gitMetadata.path))
     throw new WorkerRefusal("Worker directory Git layout or physical binding changed");

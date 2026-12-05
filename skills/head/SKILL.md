@@ -70,7 +70,9 @@ work, send a separate update, or grant scope or execution authority.
   slices there. Before dispatch, consult `routing.md` for checkout and handoff rules.
 - For remote work, verify the local `cwd`. Ordinary remote selection matches its
   clean commit. Use an enrolled worker's current files only under the explicit
-  worker-current or worker-path authority in `routing.md`; these are not copies of local edits.
+  worker-current or worker-path authority in `routing.md`. An original owner
+  can request an empty direct-worker workspace with `/head worker-path: WORKER_ID --empty`.
+  Use `lane_start` for that new lane, not `lane_message`; neither mode copies local files.
   Never invent an SSH destination or move an existing lane.
 - For a HEAD-directed follow-up, send `lane_message` to the existing lane.
   `lane_start` can create only one lane per original source. Before fan-out,
