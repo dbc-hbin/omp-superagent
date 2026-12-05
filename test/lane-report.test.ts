@@ -47,7 +47,7 @@ async function fixture(kind: "main" | "sub" = "main", role = "lane", persisted =
   expect(loaded.errors).toEqual([]);
   const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, directory, session,
     new ModelRegistry(auth, join(directory, "models.yml"), { ignoreLocalModelConfig: true, settings }),
-    undefined, settings, undefined, () => asyncJobSnapshot(jobs, undefined),
+    undefined, settings, undefined, { getSnapshot: () => asyncJobSnapshot(jobs, undefined), cancel: id => jobs.cancel(id) },
     { kind, id: kind === "main" ? "Main" : "child", name: kind, depth: 0 });
   cleanups.push(async () => { await runner.emit({ type: "session_shutdown" }); runner.clearManagedTimers(); });
   // Bind the real runner's native tool-selection surface without invoking an agent/provider.

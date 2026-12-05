@@ -7,12 +7,12 @@ import { isDeepStrictEqual } from "node:util";
 import { Value } from "@sinclair/typebox/value";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { UnitScope } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
-import { cfgDefaultThinkingLevel, cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { formatModelStringWithRouting, pickDefaultAvailableModel, resolveModelRoleValue,
   resolveSessionModelSelector } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { buildServiceTierByFamily } from "@oh-my-pi/pi-coding-agent/config/service-tier";
+import { serviceTierSettingToTier } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { parseSessionEntries, readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -606,9 +606,15 @@ export default function hostExtension(pi: ExtensionAPI): void {
     if (mode === "hibernate") {
       if (!session.serviceTierByFamily || typeof session.effectiveServiceTier !== "function") return null;
       const settings = readOnly(session.settings);
+      // Older stock Hosts have no Devin setting; both SDK versions normalize each native setting.
+      const serviceTierDefaults = Object.fromEntries(["openai", "anthropic", "google", "devin"].flatMap(family => {
+        const value = lookupSetting(`tier.${family}`)?.get(settings);
+        const tier = typeof value === "string" ? serviceTierSettingToTier(value) : undefined;
+        return tier === undefined ? [] : [[family, tier]];
+      }));
       tierSelection = {
         serviceTier: { ...session.serviceTierByFamily }, effectiveServiceTier: session.effectiveServiceTier(model) ?? "none",
-        serviceTierDefaults: buildServiceTierByFamily(cfgTierOpenai.get(settings), cfgTierAnthropic.get(settings), cfgTierGoogle.get(settings)),
+        serviceTierDefaults,
       };
       const manager = session.sessionManager;
       const selectors = getRestorableSessionModels(manager.buildSessionContext().models, manager.getLastModelChangeRole());

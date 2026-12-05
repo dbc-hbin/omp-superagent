@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { create, finalize, Flag, GeminiCliApiError, GoogleApiError, is as hasErrorFlag } from "@oh-my-pi/pi-ai/error";
+import { create, finalize, Flag, GoogleApiError, is as hasErrorFlag, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { CONNECT_END_STREAM_FLAG, frameConnectMessage } from "@oh-my-pi/pi-ai/providers/connect-frame";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import { extractGoogleErrorMessage, googleStreamChunkError } from "@oh-my-pi/pi-ai/providers/google-shared";
@@ -170,8 +170,9 @@ test.each([
   const details = "simultaneousQuota" in row ? [{ ...info, reason: "QUOTA_EXHAUSTED" }, info] : [info];
   const failure = { ...("noHttpStatus" in row ? {} : { code: 429 }), status: "RESOURCE_EXHAUSTED", message: "Request blocked", details };
   const body = JSON.stringify({ error: failure }, null, 2);
+  // Current SDK removed its Cloud Code Assist adapter; older stock Hosts still emit this envelope.
   const error = row.wire === "cloud"
-    ? new GeminiCliApiError(`Cloud Code Assist API error (429): ${body}`, 429, { headers: new Headers({ "retry-after": "1" }) })
+    ? new ProviderHttpError(`Cloud Code Assist API error (429): ${body}`, 429, { headers: new Headers({ "retry-after": "1" }) })
     : row.wire === "stream" ? googleStreamChunkError(failure, row.provider)
       : new GoogleApiError(`Google API error (429): ${extractGoogleErrorMessage(body, 429)}`, 429);
   const native = await finalize(error, { api: row.api, provider: row.provider });
