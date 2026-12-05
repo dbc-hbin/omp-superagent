@@ -2,7 +2,8 @@ import { Type, type Static } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { LanePresetSnapshot } from "../contracts";
 import { validWorkerDirectory } from "./worker-destination";
-import { workerCheckoutSchema, workerDirectorySchema, workerLaneIdSchema, workerMemoryProjectSchema, workerRevisionSchema, type WorkerPolicy } from "./worker-wire";
+import { workerCheckoutSchema, workerDirectorySchema, workerLaneIdSchema, workerLaunchModelSchema, workerMemoryProjectSchema,
+  workerRevisionSchema, type WorkerPolicy } from "./worker-wire";
 
 export class WorkerRefusal extends Error {}
 
@@ -31,7 +32,7 @@ type NativeLevel = NonNullable<LanePresetSnapshot["defaultThinkingLevel"]>;
 // Worker protocol v1 (host-owner/src/worker_rpc.rs), not the installed catalog.
 const workerLevels = ["auto", "minimal", "low", "medium", "high", "xhigh", "max"] as const satisfies readonly `${NativeLevel}`[];
 const launch = Type.Object({
-  model: Type.Optional(Type.String({ maxLength: 1024, pattern: `^[a-zA-Z0-9][a-zA-Z0-9_.-]*/[^\\s\\u0000-\\u001f\\u007f]+${end}` })),
+  model: Type.Optional(workerLaunchModelSchema),
   modelPreset: Type.Optional(Type.Object({
     name: role,
     preset: Type.Object({
@@ -49,6 +50,7 @@ const request = Type.Union([
   Type.Object({ ...envelope, op: Type.Literal("describe"), workspace: Type.Optional(Type.Union([
     workspace, currentWorkspace, Type.Object({ requested: text }, strict), Type.Object(directoryFields, strict),
   ])) }, strict),
+  Type.Object({ ...envelope, op: Type.Literal("allocate-empty"), workerId: id, laneId: workerLaneIdSchema }, strict),
   Type.Object({ ...bound, op: Type.Literal("probe"), reconcile: Type.Optional(Type.Literal(true)) }, strict),
   Type.Object({ ...bound, op: Type.Literal("open"), launch }, strict),
   Type.Object({ ...bound, op: Type.Literal("attach") }, strict),
@@ -72,6 +74,7 @@ export function parseWorkerRequest(line: Buffer): Static<typeof request> {
   try { payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(line)); }
   catch { throw new WorkerRefusal("Invalid worker request JSON"); }
   if (!Value.Check(request, payload)) throw new WorkerRefusal("Invalid worker request");
+  if (payload.op === "allocate-empty") return payload;
   if ((payload.op === "open" || payload.op === "attach" || payload.op === "probe" && payload.reconcile) && payload.ref.generation === 0)
     throw new WorkerRefusal("Invalid worker generation");
   const placement = payload.op === "describe" ? payload.workspace : payload.ref;

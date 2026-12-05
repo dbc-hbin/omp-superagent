@@ -3,8 +3,9 @@ import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { Config } from "../config/config";
 import { validWorkerDirectory } from "./worker-destination";
 import { workerRepositoryHead, workerRepositoryLocation } from "./worker-repository";
+import { workerScratchLaneId } from "./worker-scratch-path";
 import { defaultCheckoutContains, listWorkers, matchWorkerDescription, verifyCurrentDefaultCheckout, workerPathSpelling } from "./worker-registration";
-import { workerDescribe, workerDescribeCurrent, workerDescribeDirectory, type RemotePlacement, type WorkerDirectory,
+import { workerAllocateEmpty, workerDescribe, workerDescribeCurrent, workerDescribeDirectory, type RemotePlacement, type WorkerDirectory,
   type WorkerLaneRef, type WorkerRegistration, type WorkerSelector, type WorkerWorkspace } from "./worker-wire";
 
 class WorkerPlacementError extends Error {}
@@ -131,19 +132,21 @@ function approvesDirectoryPlacement({ transport, description }: WorkerRegistrati
   return transport === "direct" && description.transport === "direct" && description.pathPlacement === true;
 }
 
-async function verifiedDirectoryPlacement(registration: WorkerRegistration, requested: string): Promise<RemotePlacement> {
+async function verifiedDirectoryPlacement(registration: WorkerRegistration, requested: string, emptyLane?: string): Promise<RemotePlacement> {
   const { workerId, stateDir } = registration.description;
   if (!approvesDirectoryPlacement(registration))
     throw new WorkerPlacementError("The paired worker is not approved for ordinary SSH directory placement");
   try {
-    const reply = await workerDescribeDirectory(registration, requested);
+    const reply = emptyLane ? await workerAllocateEmpty(registration, emptyLane) : await workerDescribeDirectory(registration, requested);
     const { directory } = reply;
     if (directory.requested === requested && directory.cwd.startsWith("/") && validWorkerDirectory(directory.cwd)
       && matchWorkerDescription(registration.description, reply))
       return { workerId, stateDir, directory };
   } catch (error) {
     if (!(error instanceof Error)) throw error;
-    throw new WorkerPlacementError("Could not verify the named worker's directory; no lane was placed", { cause: error });
+    throw new WorkerPlacementError(emptyLane
+      ? "Could not confirm the named worker's empty workspace; no lane was placed. The original allocation may be retained"
+      : "Could not verify the named worker's directory; no lane was placed", { cause: error });
   }
   throw new WorkerPlacementError("Could not verify the named worker's directory; no lane was placed");
 }
@@ -197,10 +200,10 @@ export async function workerPlacementReady(registration: WorkerRegistration, wor
   return available !== null && !available.checkoutBusy && available.free > 0;
 }
 
-/** Admission only: read approved inventory and live capacity; never start work here. */
+/** Admission only: verify placement or allocate an owner-authorized empty directory; never start a Host here. */
 export async function selectWorkerPlacement(
   config: Pick<Config, "stateDir">, cwd: string, placement?: WorkerSelector,
-  admission?: { queued(): readonly WorkerAssignment[]; reserve(assignment: WorkerAssignment): void },
+  admission?: { readonly allocateDirectory?: true; queued(): readonly WorkerAssignment[]; reserve(assignment: WorkerAssignment): void },
 ): Promise<RemotePlacement | null> {
   if (placement?.target === "local") {
     if (placement.platform !== undefined || placement.worker !== undefined || placement.currentWorkspace || placement.workerDirectory !== undefined) {
@@ -210,8 +213,11 @@ export async function selectWorkerPlacement(
   }
   const current = placement?.currentWorkspace;
   const directory = placement?.workerDirectory;
+  const emptyLane = directory === undefined ? undefined : workerScratchLaneId(directory);
+  if (admission?.allocateDirectory !== (emptyLane ? true : undefined))
+    throw new WorkerPlacementError("Empty workspace allocation requires an authorized worker path request");
   if (current && !placement?.worker) throw new WorkerPlacementError("Worker-current placement requires one exact paired worker ID");
-  if (directory !== undefined && (!placement?.worker || current || !validWorkerDirectory(directory)))
+  if (directory !== undefined && (!placement?.worker || current || !emptyLane && !validWorkerDirectory(directory)))
     throw new WorkerPlacementError("Worker-path placement requires one exact paired worker ID and a valid worker directory, not a Git workspace");
   const required = placement?.target === "remote" || placement?.platform !== undefined || placement?.worker !== undefined;
   const registered = listWorkers(config.stateDir).filter(({ description, defaultRepository }) =>
@@ -223,7 +229,7 @@ export async function selectWorkerPlacement(
     throw new WorkerPlacementError("No paired worker matches the requested worker or platform");
   }
   if (directory !== undefined) {
-    const selected = await verifiedDirectoryPlacement(first, directory);
+    const selected = await verifiedDirectoryPlacement(first, directory, emptyLane);
     // Capacity may free later. The directory proof, not the free-slot count,
     // freezes this explicit assignment to one worker and physical workspace.
     admission?.reserve(selected);

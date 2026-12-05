@@ -465,9 +465,9 @@ bun install --frozen-lockfile
 설치 단계에서는 OMP를 실행하지 않는다. `setup`·`doctor`와 실제 Host 시작에서 선택된 CLI를 확인한다.
 별도 Bun 프로세스에서 실행하는 도우미는 `@oh-my-pi/pi-coding-agent`, `@oh-my-pi/pi-catalog`,
 `@oh-my-pi/pi-natives`, `@oh-my-pi/pi-utils`에 직접 의존하며 모두 같은 기준판으로 고정한다.
-확장에서 사용하는 `pi-ai`는 Host가 제공하므로 개발 의존성에만 직접 선언한다.
-`pi-ai`와 `pi-tui`는 여전히 coding-agent SDK의 하위 의존성으로 설치된다. 설치는 봇을 시작하지 않으며
-기존 OMP 실행 파일·전역 설정을 교체하지 않는다.
+확장 실행 시에는 stock OMP가 `pi-ai`를 제공한다. Superagent 설치 시 별도 Bun 프로세스에서도
+관리형 Superkit ZIP을 로드해 검증할 수 있도록 `@oh-my-pi/pi-ai`를 같은 SDK 버전으로 직접 설치한다.
+설치는 봇을 시작하지 않으며 기존 OMP 실행 파일·전역 설정을 교체하지 않는다.
 
 시스템 Bun을 바꾸지 않으려면 선택적으로 격리된 로컬 도구를 사용한다.
 이하 `bun` 명령과 설정의 Bun 경로는 이 도구를 가리키게 한다.
@@ -2027,13 +2027,42 @@ direct 워커는 등록한 checkout, 격리된 시작 프로필, 배치, 수명 
 direct 워커는 `--default`가 될 수 없습니다. 접근을 철회하려면 워커의 SSH 정책을 바꾸세요. 이미 실행
 중인 레인은 중단되지 않습니다.
 
-**새** direct 워커에서 미등록·비Git 폴더를 사용하려면 워커에서
-`omp-sa worker init --direct --allow-paths`를 실행한 뒤 위와 같이 등록하세요.
-이 옵션은 기존 등록의 권한을 넓히지 않습니다. 운영자가 첫 줄에
+**새** 워커에서 폴더를 직접 지정하는 방식만 필요하다면, 워커에 `omp-sa`와 stock OMP를
+설치하고 위와 같이 SSH 호스트 키를 확인한 뒤 **HEAD에서** 아래 한 명령만 실행하세요.
+
+```sh
+omp-sa worker add linux-box --direct --init-paths --config ./config.local.json
+```
+
+검증된 SSH 연결 하나로 비공개 경로 전용 정책을 만들고 등록합니다. 첫 등록에
+`--capacity N`을 주면 서로 겹치지 않는 폴더에서 최대 N개 레인을 실행할 수 있습니다
+(기본 1개, 최대 128개). 별도 워커 로그인, `--repo`, 동일 checkout, GitHub 인증,
+파일 복사가 필요하지 않습니다. 한 명령으로 설정하려면 양쪽에 업데이트한 `omp-sa`가 필요합니다.
+정책을 직접 지정하려면 기존 방식대로 워커에서 `omp-sa worker init --direct --allow-paths`를
+실행한 뒤 `--init-paths` 없이 등록하세요. 두 방식 모두 기존 exact-only 등록을 교체하거나
+권한을 넓히지 않습니다. 정책을 만든 뒤 SSH가 끊겼다면 `worker add --direct`로 초기화를 다시
+실행하지 않고 그 정책을 확인할 수 있습니다.
+
+운영자가 첫 줄에
 `/head worker-path: 워커ID ~/공백 있는 경로`를 적고 다음 줄부터 작업을 요청합니다.
 워커의 절대 경로나 `~/` 경로를 사용하세요. 심볼릭 링크는 허용하지 않으며,
 기존 레인을 다른 폴더로 바꾸지 않습니다. 파일을 복사하거나 초기화하지 않고
 격리 시작 규칙은 그대로 적용합니다.
+
+폴더를 미리 준비하지 않으려면 운영자가 새 요청의 경로 대신 `--empty`를 씁니다.
+
+```text
+/head worker-path: 워커ID --empty
+이 폴더에서 프로토타입을 만들어 줘.
+```
+
+양쪽 `omp-sa`가 이 기능을 지원하고 Direct 워커에서 경로 배치가 허용돼 있으면,
+워커에 `~/.omp-sa-workspaces/<레인ID>` 비공개 폴더를 자동으로 만듭니다.
+Git 저장소를 클론하거나 HEAD 파일을 복사하지 않습니다. 후속 요청은 `--empty` 없이
+같은 레인에 보내면 같은 폴더를 씁니다. 다른 레인은 이 폴더를 일반 경로로 열 수 없습니다.
+레인을 닫아도 파일은 남고, 원래 폴더가 사라졌거나 바뀌면 같은 이름으로 다시 만들지 않습니다.
+정상 종료가 확인된 뒤 같은 폴더에 일반 Git 저장소를 초기화했다면 같은 레인을 다시 열 수
+있습니다. 기존 Git 작업공간과 시작 프로필의 검증 규칙은 그대로 적용합니다.
 
 **새** direct 워커에서 위 worker-path 레인이 계정의 기존 OMP 프로필을 쓰게 하려면
 `omp-sa worker init --direct --allow-paths --native-profile`로 등록하세요. 이 플래그는

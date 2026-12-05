@@ -12,7 +12,7 @@ import { stagePrivateFile } from "../config/credentials";
 import { parseDirectWorkerDestination, parseWorkerDestination, validRemoteCommand } from "./worker-destination";
 import { workerRepositoryHead, workerRepositoryLocation } from "./worker-repository";
 import { trustedWorkerPath } from "./worker-trust";
-import { WorkerDescriptionSchema, workerDescribeCurrent, type WorkerDefaultRepository, type WorkerDescription,
+import { WorkerDescriptionSchema, workerDescribeCurrent, workerInitializeDirectPaths, type WorkerDefaultRepository, type WorkerDescription,
   type WorkerGitWorkspace, type WorkerRegistration } from "./worker-wire";
 
 export class WorkerRegistrationError extends Error {
@@ -338,14 +338,16 @@ function writeInventory(directory: string, registrations: readonly WorkerRegistr
   }
 }
 
-/** Register a worker reached through the operator's ordinary SSH login (for example a Tailscale SSH alias).
- * No key is generated and nothing is written to the worker's authorized_keys: one describe call verifies it. */
+/** Register a worker reached through the operator's ordinary SSH login.
+ * An explicit path-only bootstrap reuses worker init without modifying SSH access. */
 export async function addDirectWorker(
-  options: { readonly stateDir: string; readonly destination: string; readonly remoteCommand?: string },
+  options: { readonly stateDir: string; readonly destination: string; readonly remoteCommand?: string;
+    readonly initPaths?: { readonly capacity?: number } },
   describe: VerifyWorker,
 ): Promise<Extract<EnrollmentResult, { status: "verified" }>> {
-  const { stateDir, destination } = options;
+  const { stateDir, destination, initPaths } = options;
   const remoteCommand = options.remoteCommand ?? "omp-sa";
+  const capacity = initPaths?.capacity ?? 1;
   if (!parseDirectWorkerDestination(destination))
     throw new WorkerRegistrationError("Direct worker destination must be an SSH host or config alias, optionally user@host and :port");
   if (!validRemoteCommand(remoteCommand)) throw new WorkerRegistrationError("Invalid remote omp-sa command");
@@ -358,18 +360,28 @@ export async function addDirectWorker(
     const previous = registrations.find(worker => worker.destination === destination);
     if (previous && previous.transport !== "direct")
       throw new WorkerRegistrationError("This destination is a restricted enrollment; direct registration would not replace it");
+    if (initPaths && previous && !previous.description.pathPlacement)
+      throw new WorkerRegistrationError("This direct enrollment does not allow path placement; initialization would not replace it");
+    if (previous && initPaths?.capacity !== undefined && previous.description.capacity !== capacity)
+      throw new WorkerRegistrationError("Direct worker capacity differs from the existing enrollment; initialization would not replace it");
+    const endpoint = { destination, transport: "direct" as const, remoteCommand };
+    const initialize = initPaths && !previous;
     let observed: WorkerDescription;
-    try { observed = await describe({ destination, transport: "direct", remoteCommand }); }
+    try { observed = initialize ? await workerInitializeDirectPaths(endpoint, capacity) : await describe(endpoint); }
     catch (cause) {
+      if (initialize)
+        throw new WorkerRegistrationError("Direct worker initialization was not verified. Check the SSH host key and make sure the worker supports --init-paths. If already initialized, use worker add --direct to verify the saved policy", { cause });
       throw new WorkerRegistrationError(`Direct worker could not be verified. Check that \`ssh ${destination}\` works without a prompt and that \`${remoteCommand}\` runs omp-sa on the worker (see --remote-command)`, { cause });
     }
     const description = validateDescription(observed);
     if (description.transport !== "direct") throw new WorkerRegistrationError("The worker did not answer as a direct worker");
+    if (initialize && (!description.pathPlacement || description.repos.length !== 0 || description.capacity !== capacity))
+      throw new WorkerRegistrationError("The worker did not confirm a path-only direct policy");
     if (previous && !sameEnrollment(previous.description, description))
       throw new WorkerRegistrationError("Worker description no longer matches the verified enrollment");
     if (!previous && registrations.some(worker => worker.description.workerId === description.workerId))
       throw new WorkerRegistrationError("Worker identity is already verified at a different SSH destination");
-    const registration: WorkerRegistration = { destination, transport: "direct", remoteCommand, description };
+    const registration: WorkerRegistration = { ...endpoint, description };
     if (!Bun.deepEquals(registration, previous)) writeInventory(directory, registrations, previous, registration);
     return { status: "verified", destination, description, default: false };
   });

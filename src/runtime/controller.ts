@@ -3,6 +3,7 @@ import { existsSync, lstatSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { Value } from "@sinclair/typebox/value";
 import { readSessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend";
@@ -30,6 +31,8 @@ import { compareMessageIds, slackWorkspaceQuestionTimestamp } from "../routing/m
 import { decodeSlackMrkdwn, matchesWrittenCommand, messengerCommandText, telegramCommandBlocked } from "../messaging/messenger-commands";
 import { readWorkerPlacementDirective, workerPlacementDirectiveKind } from "../messaging/written-directives";
 import { matchesWorkerPlacementIntent, type WorkerPlacementIntent } from "../worker/worker-placement-intent";
+import { workerScratchRequest } from "../worker/worker-scratch-path";
+import { laneIdForInput } from "../lane/lane-id";
 import { acceptsRestrictedModelSelector, codingModels, isLaneModel, laneModelArgument, resolveLaneModelChoice, sameLaneModel, type LaneModelCandidate } from "../lane/lane-models";
 import { advertisedLegacyWorkflow, advertisedWorkflow, headWorkflow, ownerWorkflowRequest, workflowChoice, workflowContext, workflowPrompt } from "../lane/workflow";
 import { admitHeadSuperstack, advertisesSuperstack, headSuperstackTaskPrefix, headSuperstackTaskText, recordedHeadSuperstack,
@@ -63,7 +66,7 @@ import { selectWorkerPlacement, workerPlacementReady, type WorkerAssignment } fr
 import { DeferredRoutingDrain, type RecoveryControl } from "./deferred-routing";
 import { pullWorkerMemory, recordWorkerMemoryRequest, verifyMemoryCheckout, workerMemoryRequested, workerMemoryStatus,
   type MemoryDestination } from "./worker-memory";
-import { lookupWorker, remoteLanePaths, workerConnect, workerOpen, workerProbe, workerRef } from "../worker/worker-wire";
+import { lookupWorker, remoteLanePaths, workerConnect, workerLaunchModelSchema, workerOpen, workerProbe, workerRef } from "../worker/worker-wire";
 import type { RemotePlacement, WorkerProbe, WorkerRegistration, WorkerSelector } from "../worker/worker-wire";
 import type { WorkerResultSource } from "../worker/worker-result-wire";
 import { applySoulUpdate, replyVoiceProfile, soulSourceId, soulUpdateIntent } from "../omp/soul";
@@ -410,6 +413,7 @@ interface ResolvedLaneStart extends Omit<LaneStart, "model" | "preset"> {
   model: LaneModel;
   modelPreset: ModelPreset | null;
   modelPresetSnapshot: LanePresetSnapshot | null;
+  readonly emptyWorkerLaneId?: string;
 }
 interface ModelChangeIntent {
   quotaHold?: string;
@@ -3206,7 +3210,7 @@ export class Superagent {
           metadata = { ...metadata, ...this.dmTimeline.topicMetadata(input, topicId) };
           input = { ...input, route: { ...physicalRoute(input.route), topicId } };
         }
-        metadata = { ...metadata, [`topic-owner:${input.id}`]: owner ?? `lane-${key(`handoff:${input.id}:lane`)}`,
+        metadata = { ...metadata, [`topic-owner:${input.id}`]: owner ?? laneIdForInput(`handoff:${input.id}:lane`),
           ...(priorRevision && priorOwner ? { [`topic-revision:${input.id}`]: priorRevision.id } : {}),
           ...(!owner ? { [`topic-creator:${input.id}`]: sibling ? "sibling" : "here" } : {}),
         };
@@ -3939,6 +3943,11 @@ export class Superagent {
       throw new Error("Remote lanes cannot inherit custom head OMP command flags safely; use local placement");
   }
 
+  private requireRemoteLaneModel(model: LaneModel): void {
+    if (!acceptsRestrictedModelSelector(model) || model.provider.includes("/") || !Value.Check(workerLaunchModelSchema, laneModelArgument(model)))
+      throw new Error("Remote worker models require a valid provider/model selector without whitespace or control characters (maximum 1024 characters)");
+  }
+
   private assertOriginalWorkerPathSource(sourceId: string, original: InputRecord | null): void {
     if (!original) return;
     const first = original.messageId === null ? original : this.store.firstAdmittedMessage(original.route, original.messageId) ?? original;
@@ -3960,7 +3969,7 @@ export class Superagent {
       || (requestedDirectory !== undefined && (!("workerDirectory" in directive) || requestedDirectory !== directive.workerDirectory))
       || (requestedCurrent && (!("repoId" in directive) || requestedCurrent.repoId !== directive.repoId || requestedCurrent.subdir !== directive.subdir))) {
       if (kind === "worker-path" || requestedDirectory !== undefined)
-        throw new Error("Worker-path placement requires the matching original owner directive: /head worker-path: WORKER_ID ABSOLUTE_OR_HOME_RELATIVE_PATH");
+        throw new Error("Worker-path placement requires the matching original owner directive: /head worker-path: WORKER_ID <absolute or home-relative path, or --empty>");
       throw new Error("Worker-current placement requires the matching original owner directive: /head worker-current: WORKER_ID REPO_ID [SUBDIR]");
     }
     return directive;
@@ -3968,8 +3977,9 @@ export class Superagent {
 
   private assertSourceWorkerPlacement(source: InputRecord, lane: Lane): void {
     const placement = this.ownerWorkerPlacement(source);
-    if (placement && !matchesWorkerPlacementIntent(placement, lane.remote)) {
-      const kind = "workerDirectory" in placement ? "worker-path" : "worker-current";
+    if (placement && (!matchesWorkerPlacementIntent(placement, lane.remote)
+      || "emptyLaneId" in placement && placement.emptyLaneId !== lane.id)) {
+      const kind = "repoId" in placement ? "worker-current" : "worker-path";
       throw new Error(`Original ${kind} request conflicts with the lane's durable placement`);
     }
   }
@@ -4019,8 +4029,8 @@ export class Superagent {
     // The physical message selects the worker; the model need not transcribe its ID or path.
     const owner = this.ownerWorkerPlacement(original, proposed);
     const placement = !owner ? proposed : { ...proposed, worker: owner.worker,
-      ...("workerDirectory" in owner ? { workerDirectory: owner.workerDirectory }
-        : { currentWorkspace: { repoId: owner.repoId, subdir: owner.subdir } }) };
+      ...("repoId" in owner ? { currentWorkspace: { repoId: owner.repoId, subdir: owner.subdir } }
+        : { workerDirectory: "emptyLaneId" in owner ? workerScratchRequest(owner.emptyLaneId) : owner.workerDirectory }) };
     const source = this.store.input(`handoff:${input.sourceId}:lane`) ?? this.store.input(input.sourceId);
     const bound = source?.target && source.target !== "main" ? this.store.lane(source.target) : null;
     const resolvePreset = bound?.model && bound.modelPreset === input.preset && bound.modelPresetSnapshot
@@ -4029,6 +4039,7 @@ export class Superagent {
     const resolved = await resolveLaneModelChoice(input, resolvePreset);
     this.assertRestartOpen();
     const selected: ResolvedLaneStart = { ...input, placement,
+      emptyWorkerLaneId: owner && "emptyLaneId" in owner ? owner.emptyLaneId : undefined,
       workflow: selectedWorkflow ?? undefined, model: resolved.model, modelPreset: resolved.preset, modelPresetSnapshot: resolved.snapshot };
     const inFlight = this.operations.get(input.sourceId);
     if (inFlight) {
@@ -4155,14 +4166,42 @@ export class Superagent {
     const boundSource = this.store.input(`handoff:${original.id}:lane`) ?? original;
     const existingBinding = boundSource.target && boundSource.target !== "main" ? this.store.lane(boundSource.target)
       : knownDestination ? this.boundLane(knownDestination) : null;
+    const emptyLaneId = input.emptyWorkerLaneId;
+    if (emptyLaneId && existingBinding && existingBinding.id !== emptyLaneId)
+      throw new Error("Worker-path --empty requires a new lane; this topic is already bound to another lane");
+    const assertThreadTags = (boundLane: Lane | null) => {
+      if (input.appliedTags !== undefined && (input.destination && !requestedParent
+        || boundLane || !requestedParent && original.route.threadId)) {
+        throw new Error("appliedTags selects tags for a new forum topic; use lane_thread_update for an existing thread");
+      }
+    };
+    const canCreateThread = (parent: Route) => this.messenger.canCreateThread
+      ? this.messenger.canCreateThread(parent, input.appliedTags, placementSource)
+      : !placementSource && !this.isDm(parent);
     const placementKey = `handoff-placement:${original.id}`;
     const savedPlacement = this.store.getMeta(placementKey);
+    const allocateDirectory = !!emptyLaneId && !savedPlacement && !existingBinding;
+    let forumPreflight: true | undefined;
+    if (allocateDirectory) {
+      this.requireRemoteCommandPolicy();
+      this.requireRemoteLaneModel(input.model);
+      if (input.appliedTags !== undefined && !savedDestination) {
+        assertThreadTags(existingBinding);
+        if (!await canCreateThread(physicalRoute(requestedParent ?? original.route)))
+          throw new Error("appliedTags requires a new native forum topic");
+        this.assertRestartOpen();
+        if (this.stopped || this.store.input(original.id)?.state === "cancelled")
+          throw new Error("Source is no longer available for delegated work");
+        forumPreflight = true;
+      }
+    }
     // Freezing even a local choice prevents a changed worker default from
     // retargeting retries after a native topic creation or a lost kickoff.
     const receipt: LanePlacementReceipt = savedPlacement ? JSON.parse(savedPlacement)
       : { cwd, remote: existingBinding ? existingBinding.remote ?? null
         : await this.adapters.selectWorkerPlacement(this.config, input.cwd, input.placement, {
           queued: () => this.queuedWorkerAssignments(), reserve: assignment => this.placingWorkers.set(original.id, assignment),
+          ...(allocateDirectory ? { allocateDirectory: true } : {}),
         }),
       ...(input.placement?.platform !== undefined && !existingBinding ? { platform: input.placement.platform } : {}) };
     if (receipt.cwd !== cwd || existingWorkspace(input.cwd) !== cwd
@@ -4170,11 +4209,9 @@ export class Superagent {
       throw new Error("Lane placement conflicts with the original source workspace or binding");
     if (savedPlacement && receipt.remote && !existingBinding) this.placingWorkers.set(original.id, receipt.remote);
     await this.assertLanePlacement(receipt, input.placement);
-    if (!existingBinding) {
-      if (receipt.remote) {
-        if (!acceptsRestrictedModelSelector(input.model))
-          throw new Error("Remote worker models require a provider and model ID without whitespace or control characters");
-      } else await this.requireAvailableModel(input.model);
+    if (!existingBinding && !allocateDirectory) {
+      if (receipt.remote) this.requireRemoteLaneModel(input.model);
+      else await this.requireAvailableModel(input.model);
     }
     this.assertRestartOpen();
     if (this.stopped || this.store.input(original.id)?.state === "cancelled") throw new Error("Source is no longer available for delegated work");
@@ -4196,18 +4233,13 @@ export class Superagent {
           destination = stored === "uncertain" ? input.destination! : JSON.parse(stored) as Route;
         } else {
           const existingBinding = !input.destination ? this.boundLane(original.route) : null;
-          if (input.appliedTags !== undefined && (input.destination && !requestedParent
-            || existingBinding || !requestedParent && original.route.threadId)) {
-            throw new Error("appliedTags selects tags for a new forum topic; use lane_thread_update for an existing thread");
-          }
+          assertThreadTags(existingBinding);
           if (input.destination && !requestedParent) destination = input.destination;
           else if (existingBinding) destination = existingBinding.route;
           else if (!requestedParent && original.route.threadId) destination = original.route;
           else {
             const parent = physicalRoute(requestedParent ?? original.route);
-            const supported = this.messenger.canCreateThread
-              ? await this.messenger.canCreateThread(parent, input.appliedTags, placementSource)
-              : !placementSource && !this.isDm(parent);
+            const supported = forumPreflight ?? await canCreateThread(parent);
             this.assertRestartOpen();
             if (this.store.input(original.id)?.state === "cancelled") throw new Error("A cancelled main request cannot create new delegated work");
             if (supported) {
@@ -4271,13 +4303,15 @@ export class Superagent {
       if (repoRoot || !source.route.threadId || receipt.remote)
         throw new PrControlError("PR 검토는 저장소 체크아웃이 아닌 전용 로컬 폴더와 실제 Discord 스레드에서만 가능합니다.");
     }
-    const id = `lane-${key(source.id)}`;
+    const id = laneIdForInput(source.id);
     const topicOwner = this.store.getMeta(`topic-owner:${original.id}`);
     if (topicOwner) {
       const placed = this.store.laneForRoute(source.route);
       if (topicOwner !== id || placed && placed.id !== topicOwner) throw new Error("Another session owns this topic; refusing to move the admitted input");
     }
     const existing = this.store.laneForRoute(source.route);
+    if (emptyLaneId && existing && existing.id !== emptyLaneId)
+      throw new Error("Worker-path --empty requires a new lane; this topic is already bound to another lane");
     const remote = existing ? existing.remote ?? null : receipt.remote;
     if (!isDeepStrictEqual(remote, receipt.remote))
       throw new Error("A concurrent topic binding already owns a different execution placement");
@@ -7545,7 +7579,7 @@ export class Superagent {
         }
         if (!next) continue;
         const sourceId = intakeWorkId(job.id, number, policy.revision, next);
-        const laneId = previous?.laneId ?? `lane-${key(`handoff:${sourceId}:lane`)}`;
+        const laneId = previous?.laneId ?? laneIdForInput(`handoff:${sourceId}:lane`);
         const bound = this.store.laneForRoute(route);
         if (bound && (!previous || bound.id !== laneId)) throw new PrControlError("원래 스레드가 다른 작업에 배정됐습니다.");
         const round = this.prReviews.startAutomated(job, candidate, next, route, laneId, policy.revision);
@@ -7598,7 +7632,7 @@ export class Superagent {
           throw new PrControlError("원래 Slack PR 스레드의 시작 메시지를 확인할 수 없습니다.");
       }
       verify();
-      const id = `lane-${key(`handoff:${input.id}:lane`)}`;
+      const id = laneIdForInput(`handoff:${input.id}:lane`);
       const text = await this.prReviews.control(input, argument, { verify, newLaneId: id, signal: this.stopSignal.signal,
         place: (round, first) => this.placePrReview(round, input, first, verify) });
       const launchHeld = argument.startsWith("pr-status ") && threadLane && this.blocked.has(threadLane.id);

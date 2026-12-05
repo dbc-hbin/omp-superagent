@@ -129,6 +129,11 @@ are those of a restricted worker.
 
 A fresh direct policy may separately authorize explicit directory placement with
 `worker init --direct --allow-paths`. An existing exact-only policy is not upgraded.
+The operator's `worker add --direct --init-paths` runs that same no-repository init
+and the ordinary describe in one worker invocation over a verified SSH login.
+The policy has one slot unless the operator specifies `--capacity`. After HEAD has
+verified the enrollment, the same command only reads its policy. An uncertain SSH exit
+does not add the worker to HEAD's inventory or automatically repeat init.
 The original authenticated owner names a specific worker and path in
 `/head worker-path: WORKER_ID PATH` on the first physical line. Model arguments,
 edits and derived inputs do not authorize this mode. The worker attests the
@@ -138,6 +143,25 @@ metadata lease and must retain their effective worktree layout. The same worker
 ledger excludes physically overlapping directory work, including Linux mount
 aliases. Startup stays isolated by default. Directory placement alone does not
 authorize project memory sync.
+
+The same owner directive accepts `--empty` instead of a path for a new lane.
+HEAD names the durable lane ID on the selected, verified direct enrollment; it
+does not send a path or create a second Host owner. The worker allocates a private
+leaf under `~/.omp-sa-workspaces` and commits its physical identity in private
+worker storage before confirming placement. Distinct lanes publish separate
+folders and receipts. The same request can return an exact existing receipt;
+an unreceipted, missing, or replaced directory cannot be adopted or recreated.
+No allocation starts a Host or replays a prompt. Follow-ups use the ordinary
+directory lifecycle and the same pin. Other lanes cannot claim that directory
+through either the managed ID or ordinary direct path placement. A managed
+empty workspace does not authorize project memory sync. Its files remain on
+the worker after the lane stops; this operation does not clean them up.
+The stored selector is spelled as a home-relative path inside the worker's
+protected storage so older HEAD readers can still enumerate lanes. The actual
+`cwd` is separate, and an older worker cannot launch against that selector.
+After a verified clean exit, a scratch lane may acquire its first ordinary
+`.git` directory at the same pinned cwd. Reopening requires the normal Git
+lease and pins that metadata for subsequent generations.
 
 A fresh direct policy may also opt in to the account's existing native OMP profile
 for explicit worker-path lanes with

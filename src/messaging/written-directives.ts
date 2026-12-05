@@ -1,6 +1,8 @@
 import type { Inbound } from "../contracts";
+import { laneIdForInput } from "../lane/lane-id";
 import { validWorkerDirectory } from "../worker/worker-destination";
 import type { WorkerPlacementIntent } from "../worker/worker-placement-intent";
+import { workerScratchLaneId } from "../worker/worker-scratch-path";
 import { decodeSlackMrkdwn, matchesWrittenCommand, telegramCommandBlocked } from "./messenger-commands";
 
 /** Match the native adapters' durable original-revision identities. */
@@ -69,5 +71,8 @@ export function readWorkerPlacementDirective(input: Inbound): (WorkerPlacementIn
       discordOriginalText: input.discordOriginalText.split(lineBreak, 1)[0] })) return null;
   }
   const workerDirectory = writtenDirectiveText(input, match[2]);
-  return validWorkerDirectory(workerDirectory) ? { worker: match[1], workerDirectory, end } : null;
+  if (/^--empty[ \t]*$/u.test(workerDirectory))
+    return { worker: match[1], emptyLaneId: laneIdForInput(`handoff:${input.id}:lane`), end };
+  return validWorkerDirectory(workerDirectory) && workerScratchLaneId(workerDirectory) === undefined
+    ? { worker: match[1], workerDirectory, end } : null;
 }

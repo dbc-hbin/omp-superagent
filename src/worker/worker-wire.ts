@@ -91,6 +91,10 @@ const absolute = Type.String({ pattern: "^/[^\\u0000]*$" });
 export const workerRevisionSchema = Type.String({ pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})(?![\\s\\S])" });
 export const workerCheckoutSchema = Type.String({ maxLength: 128, pattern: "^[0-9]+:[0-9]+/[0-9]+:[0-9]+/[0-9]+:[0-9]+(?![\\s\\S])" });
 export const workerLaneIdSchema = Type.String({ pattern: "^lane-[A-Za-z0-9_-]{1,48}(?![\\s\\S])" });
+export const workerLaunchModelSchema = Type.String({
+  maxLength: 1024,
+  pattern: "^[a-zA-Z0-9][a-zA-Z0-9_.-]*/[^\\s\\u0000-\\u001f\\u007f]+(?![\\s\\S])",
+});
 export const workerDirectorySchema = Type.Object({
   requested: Type.String({ minLength: 1, maxLength: 4096 }),
   cwd: Type.String({ minLength: 1, maxLength: 4096 }),
@@ -146,21 +150,23 @@ function decode<S extends TSchema>(line: Buffer, schema: S): Static<S> {
 }
 
 /** The operator's ordinary SSH login (ssh config aliases, agent, Tailscale SSH) runs the worker CLI. */
-function startDirectSSH(endpoint: Endpoint) {
+function startDirectSSH(endpoint: Endpoint, initPathsCapacity?: number) {
   const destination = parseDirectWorkerDestination(endpoint.destination);
   const command = endpoint.remoteCommand;
   if (endpoint.transport !== "direct" || !destination || !command || !validRemoteCommand(command))
     throw new Error("Invalid registered SSH endpoint");
+  const operation = initPathsCapacity === undefined ? "serve --direct"
+    : `init --direct --allow-paths --capacity ${initPathsCapacity} --serve`;
   const child = spawn("ssh", ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "NoHostAuthenticationForLocalhost=no",
     "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
     "-o", "ForwardX11=no", "-o", "ConnectTimeout=8", ...(destination.port ? ["-p", destination.port] : []),
-    "--", destination.login, `${command} worker serve --direct`], { stdio: "pipe" });
+    "--", destination.login, `${command} worker ${operation}`], { stdio: "pipe" });
   child.stderr.resume();
   return child;
 }
 
-function startSSH(endpoint: Endpoint) {
-  if (endpoint.transport === "direct") return startDirectSSH(endpoint);
+function startSSH(endpoint: Endpoint, initPathsCapacity?: number) {
+  if (initPathsCapacity !== undefined || endpoint.transport === "direct") return startDirectSSH(endpoint, initPathsCapacity);
   const destination = parseWorkerDestination(endpoint.destination);
   if (!destination || !endpoint.identityFile || !isAbsolute(endpoint.identityFile)) {
     throw new Error("Invalid registered SSH endpoint");
@@ -216,7 +222,8 @@ function readHeader(child: ChildProcessWithoutNullStreams): Promise<Buffer> {
   });
 }
 
-async function exchange<S extends TSchema>(endpoint: Endpoint, request: object, schema: S, attach: boolean, signal?: AbortSignal) {
+async function exchange<S extends TSchema>(endpoint: Endpoint, request: object, schema: S,
+  mode: "request" | "attach" | { readonly initPathsCapacity: number } = "request", signal?: AbortSignal) {
   const payload = Buffer.from(`${JSON.stringify({ version: 1, ...request })}\n`);
   if (payload.length > WORKER_HEADER_BYTES) throw new Error("Worker request exceeds header limit");
   if (endpoint.transport !== "direct") {
@@ -224,7 +231,7 @@ async function exchange<S extends TSchema>(endpoint: Endpoint, request: object, 
     checkWorkerIdentity(endpoint.identityFile ?? "");
   }
   signal?.throwIfAborted();
-  const child = startSSH(endpoint);
+  const child = startSSH(endpoint, typeof mode === "object" ? mode.initPathsCapacity : undefined);
   const exited = new Promise<number | null>((resolve, reject) => {
     child.once("error", reject);
     child.once("close", resolve);
@@ -237,10 +244,10 @@ async function exchange<S extends TSchema>(endpoint: Endpoint, request: object, 
   signal?.addEventListener("abort", cancel, { once: true });
   try {
     const response = readHeader(child);
-    if (attach) child.stdin.write(payload);
+    if (mode === "attach") child.stdin.write(payload);
     else child.stdin.end(payload);
     const value = decode(await response, schema);
-    if (!attach) {
+    if (mode !== "attach") {
       child.stdout.resume();
       if (await exited !== 0) throw new Error("SSH exited unsuccessfully; worker operation outcome may be unknown");
     }
@@ -260,16 +267,25 @@ export function workerDescribe(endpoint: Endpoint, workspace?: WorkerGitWorkspac
   Promise<Static<typeof WorkerDescriptionSchema>>;
 export async function workerDescribe(endpoint: Endpoint, workspace?: WorkerWorkspace) {
   const request = { op: "describe", workspace };
-  if (workspace && "directory" in workspace) return (await exchange(endpoint, request, directoryDescription, false)).value;
-  return (await exchange(endpoint, request, WorkerDescriptionSchema, false)).value;
+  if (workspace && "directory" in workspace) return (await exchange(endpoint, request, directoryDescription)).value;
+  return (await exchange(endpoint, request, WorkerDescriptionSchema)).value;
+}
+
+export async function workerInitializeDirectPaths(endpoint: Endpoint, capacity: number): Promise<WorkerDescription> {
+  return (await exchange(endpoint, { op: "describe" }, WorkerDescriptionSchema, { initPathsCapacity: capacity })).value;
 }
 
 export async function workerDescribeCurrent(endpoint: Endpoint, workspace: NonNullable<WorkerSelector["currentWorkspace"]>) {
-  return (await exchange(endpoint, { op: "describe", workspace: { ...workspace, current: true } }, currentWorkspaceDescription, false)).value;
+  return (await exchange(endpoint, { op: "describe", workspace: { ...workspace, current: true } }, currentWorkspaceDescription)).value;
 }
 
 export async function workerDescribeDirectory(endpoint: Endpoint, requested: string) {
-  return (await exchange(endpoint, { op: "describe", workspace: { requested } }, directoryDescription, false)).value;
+  return (await exchange(endpoint, { op: "describe", workspace: { requested } }, directoryDescription)).value;
+}
+
+export async function workerAllocateEmpty(registration: WorkerRegistration, laneId: string) {
+  const { workerId } = registration.description;
+  return (await exchange(registration, { op: "allocate-empty", workerId, laneId }, directoryDescription)).value;
 }
 
 export async function lookupWorker(stateDir: string, remote: RemotePlacement): Promise<WorkerRegistration> {
@@ -301,16 +317,16 @@ export function workerWorkspace(workspace: WorkerWorkspace): WorkerWorkspace {
 }
 export async function workerProbe(reg: WorkerRegistration, ref: WorkerLaneRef, reconcile = false, signal?: AbortSignal): Promise<WorkerProbe> {
   return (await exchange(reg, { op: "probe", workerId: reg.description.workerId, ref, ...(reconcile && { reconcile: true }) },
-    probe, false, signal)).value;
+    probe, "request", signal)).value;
 }
 
 export async function workerOpen(reg: WorkerRegistration, ref: WorkerLaneRef, launch: WorkerLaunch) {
-  return (await exchange(reg, { op: "open", workerId: reg.description.workerId, ref, launch }, opened, false)).value;
+  return (await exchange(reg, { op: "open", workerId: reg.description.workerId, ref, launch }, opened)).value;
 }
 
 export async function workerConnect(reg: WorkerRegistration, ref: WorkerLaneRef) {
   const { HostConnection } = await import("../omp/host");
-  const { value, child } = await exchange(reg, { op: "attach", workerId: reg.description.workerId, ref }, attached, true);
+  const { value, child } = await exchange(reg, { op: "attach", workerId: reg.description.workerId, ref }, attached, "attach");
   if (value.sessionFile !== remoteLanePaths(reg.description, ref.laneId).sessionFile) {
     child.kill();
     throw new Error("Worker attached to an unexpected session file");

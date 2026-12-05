@@ -15,6 +15,8 @@ import { workerDirectoryMemoryCheckout } from "./worker-repository";
 import { assertWorkerGitStartup } from "./worker-git-startup";
 import { requireWorkerStartupFlags, workerLaunchProfile, workerManagedUlwPath } from "./worker-profile";
 import { parseWorkerPolicy, parseWorkerRequest, WorkerRefusal } from "./worker-request";
+import { allocateWorkerScratch } from "./worker-scratch";
+import { workerScratchLaneId } from "./worker-scratch-path";
 import { WORKER_HEADER_BYTES, type WorkerDescription, type WorkerDirectory, type WorkerGitWorkspace, type WorkerLaneRef,
   type WorkerLaunch, type WorkerPolicy, type WorkerProbe, type WorkerRepo, type WorkerWorkspace } from "./worker-wire";
 
@@ -114,6 +116,8 @@ class WorkerService {
     const paths = workerPaths(this.#policy, ref.laneId);
     if ("directory" in ref) {
       if (!this.#policy.pathPlacement) throw new WorkerRefusal("This worker did not authorize direct path placement");
+      const owner = workerScratchLaneId(ref.directory.requested);
+      if (owner && owner !== ref.laneId) throw new WorkerRefusal("Empty workspace belongs to another lane");
       return { ref, paths };
     }
     return { ref, paths, repo: findRepo(this.#policy, ref.repoId) };
@@ -133,10 +137,19 @@ class WorkerService {
     return current;
   }
 
-  #sameDirectoryBinding(binding: WorkerDirectoryBinding, receipt: WorkerReceipt): boolean {
-    return "directory" in receipt && isDeepStrictEqual(binding.directory, receipt.directory)
-      && binding.repoRoot === receipt.repoRoot && binding.gitDir === receipt.gitDir
-      && binding.checkoutIdentity === receipt.checkoutIdentity && isDeepStrictEqual(binding.gitMetadata, receipt.gitMetadata);
+  #matchesDirectoryBinding(binding: WorkerDirectoryBinding, receipt: WorkerReceipt,
+    exit?: Pick<WorkerProbe, "exitGeneration" | "sessionId">): boolean {
+    if (!("directory" in receipt) || !isDeepStrictEqual(binding.directory, receipt.directory)
+      || binding.repoRoot !== receipt.repoRoot) return false;
+    if (binding.gitDir === receipt.gitDir && binding.checkoutIdentity === receipt.checkoutIdentity
+      && isDeepStrictEqual(binding.gitMetadata, receipt.gitMetadata)) return true;
+    // Only a clean reopen can acquire the first Git binding of a managed scratch lane.
+    const localGit = join(binding.directory.cwd, ".git");
+    return receipt.phase === "released" && exit?.exitGeneration === receipt.generation
+      && receipt.sessionId !== null && exit.sessionId === receipt.sessionId
+      && workerScratchLaneId(binding.directory.requested) === receipt.laneId
+      && receipt.gitDir === undefined && receipt.gitMetadata === undefined && receipt.checkoutIdentity === undefined
+      && binding.repoRoot === binding.directory.cwd && binding.gitDir === localGit && binding.gitMetadata?.path === localGit;
   }
 
   async reap(scope?: GitLeaseScope): Promise<void> {
@@ -157,7 +170,8 @@ class WorkerService {
   async probe(ref: WorkerLaneRef, reconcile = false): Promise<WorkerProbe> {
     const lane = this.#lane(ref);
     const observed = this.#receipt(lane);
-    const { exitGeneration, memorySyncVersion, ...probe } = await inspectWorkerHost(this.#ledger, lane.paths, observed);
+    const inspection = await inspectWorkerHost(this.#ledger, lane.paths, observed);
+    const { exitGeneration, memorySyncVersion, ...probe } = inspection;
     // Do not claim ownership or absence for a newer generation unless the current
     // resident was positively released and no different attempt raced this probe.
     if (this.#receipt(lane)?.attempt !== observed?.attempt ||
@@ -173,27 +187,27 @@ class WorkerService {
       && probe.sessionId && released.sessionId === probe.sessionId
       && ("directory" in released || released.checkoutIdentity)) {
       try {
-        let ready = false;
+        let workspace: WorkerReceipt | WorkerDirectoryBinding | undefined;
         if ("repo" in lane && "repoId" in released && released.checkoutIdentity) {
           if (await enrolledRepo(this.#policy, lane.repo) === released.gitDir) {
             await boundWorkspace(lane.repo, lane.ref, { gitDir: released.gitDir, checkoutIdentity: released.checkoutIdentity });
-            ready = true;
+            workspace = released;
           }
         } else if (!("repo" in lane)) {
           const directory = await workerDirectoryBinding(this.#policy, lane.ref.directory);
-          ready = this.#sameDirectoryBinding(directory, released);
-          if (ready && released.memory?.project) {
-            const checkout = await workerDirectoryMemoryCheckout(lane.ref.directory.cwd, directory);
-            ready = isDeepStrictEqual(checkout?.project, released.memory.project);
+          if (this.#matchesDirectoryBinding(directory, released, inspection)) {
+            const project = released.memory?.project;
+            const checkout = project && await workerDirectoryMemoryCheckout(lane.ref.directory.cwd, directory);
+            if (!project || isDeepStrictEqual(checkout?.project, project)) workspace = directory;
           }
         }
-        if (ready) {
+        if (workspace) {
           // Capacity is shared even by disjoint workspaces on a path-enabled worker.
           if (this.#policy.pathPlacement) await this.reap();
           const current = this.#receipt(lane);
           const active = this.#ledger.active().length;
           if (current?.attempt === released.attempt && current.phase === "released" && active < this.#policy.capacity
-            && (!released.gitDir || !checkoutClaimed(released.gitDir)) && !WorkerLedger.workspaceBusy(this.#policy, released))
+            && (!workspace.gitDir || !checkoutClaimed(workspace.gitDir)) && !WorkerLedger.workspaceBusy(this.#policy, workspace))
             reopenActive = active;
         }
       } catch (error) {
@@ -203,7 +217,7 @@ class WorkerService {
     }
     const freshMemory = process.env[WORKER_MEMORY_WIRE_ENV] === "1" && absent && !probe.sessionFile && !sealed;
     let memoryProject: WorkerProbe["memoryProject"];
-    if (freshMemory && "directory" in ref && !observed) {
+    if (freshMemory && "directory" in ref && !observed && !workerScratchLaneId(ref.directory.requested)) {
       try {
         const binding = await workerDirectoryBinding(this.#policy, ref.directory);
         const checkout = await workerDirectoryMemoryCheckout(ref.directory.cwd, binding);
@@ -253,12 +267,15 @@ class WorkerService {
     const binding = gitBinding ?? directory;
     if (!binding) throw new WorkerRefusal("No worker workspace binding");
     const { repoRoot, gitDir } = binding;
-    if (previous && (previous.gitDir !== gitDir || directory && !this.#sameDirectoryBinding(directory, previous)))
-      throw new WorkerRefusal("Worker checkout metadata or directory binding changed");
     const initial = await readWorkerFiles(lane.paths, previous?.journalDirectory);
-    if (absentWorkerHost(initial, previous).uncertain) throw new WorkerRefusal("Worker lane has an unverified socket or journal");
+    const absence = absentWorkerHost(initial, previous);
+    if (previous && (directory ? !this.#matchesDirectoryBinding(directory, previous, absence) : previous.gitDir !== gitDir))
+      throw new WorkerRefusal("Worker checkout metadata or directory binding changed");
+    if (absence.uncertain) throw new WorkerRefusal("Worker lane has an unverified socket or journal");
     if (launch.memorySync && "repoId" in ref && ref.workerCheckout)
       throw new WorkerRefusal("Worker-current placement does not authorize synchronization of a different workspace's memory");
+    if (launch.memorySync && "directory" in ref && workerScratchLaneId(ref.directory.requested))
+      throw new WorkerRefusal("An empty workspace does not authorize project memory synchronization");
     if (launch.memorySync && process.env[WORKER_MEMORY_WIRE_ENV] !== "1")
       throw new WorkerRefusal("Worker memory is not supported by this transport");
     if (launch.memorySync && initial.session && !previous?.memory)
@@ -304,7 +321,7 @@ class WorkerService {
       let pin = directory?.checkoutIdentity;
       if (directory) {
         const verified = await workerDirectoryBinding(this.#policy, directory.directory);
-        if (!this.#sameDirectoryBinding(verified, reservation))
+        if (!this.#matchesDirectoryBinding(verified, reservation))
           throw new WorkerRefusal("Worker directory changed before launch");
         if (memoryProject) {
           directoryMemory = await workerDirectoryMemoryCheckout(cwd, verified);
@@ -406,6 +423,10 @@ export async function prepareWorker(policy: WorkerPolicy, header: Buffer): Promi
     validateStorage(bound);
     if (request.op === "describe")
       return { kind: "reply", reply: { ok: true, value: await describeWorker(bound, request.workspace) } };
+    if (request.op === "allocate-empty") {
+      const directory = allocateWorkerScratch(bound, request.laneId);
+      return { kind: "reply", reply: { ok: true, value: await describeWorker(bound, { directory }) } };
+    }
     service = new WorkerService(bound);
     switch (request.op) {
       case "probe": return { kind: "reply", reply: { ok: true, value: await service.probe(request.ref, request.reconcile) } };
