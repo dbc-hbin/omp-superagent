@@ -4907,13 +4907,14 @@ describe("same-HEAD evidence recovery", () => {
     expect(main.prompts).toHaveLength(1);
   });
 
-  test.each(["clear", "hasPendingAsyncWork", "hasOwnedRunningWork", "late goal", "late dialog", "unexplained journal tail"] as const)(
+  test.each(["clear", "missing job result", "hasPendingAsyncWork", "hasOwnedRunningWork", "late goal", "late dialog", "unexplained journal tail"] as const)(
     "a verified policy refusal releases other conversations only after delivery and final native idle (%s)", async activity => {
       const instance = fixture();
       const { runtime, main, store, messenger } = instance;
       const source = headMessage("policy-refusal", route("original-route"));
       const same = headMessage("same-conversation", source.route);
       const other = headMessage("other-conversation", route("other-route"));
+      const detachedJob = activity === "clear" || activity === "missing job result";
       main.journalLeaf = true;
       await runtime.start();
       await admit(runtime, source);
@@ -4933,7 +4934,7 @@ describe("same-HEAD evidence recovery", () => {
 
       if (activity === "unexplained journal tail") {
         main.entries.push({ id: "foreign-tool-start", type: "custom", customType: "tool-execution-start" });
-      } else if (activity !== "clear") main.beforeCursor = () => {
+      } else if (!detachedJob) main.beforeCursor = () => {
         main.beforeCursor = undefined;
         if (activity === "late goal" || activity === "late dialog") main.afterState = () => {
           main.afterState = undefined;
@@ -4947,7 +4948,7 @@ describe("same-HEAD evidence recovery", () => {
             main.emit(dialog);
           }
         };
-        else main.state[activity] = true;
+        else if (activity === "hasPendingAsyncWork" || activity === "hasOwnedRunningWork") main.state[activity] = true;
       };
       // Authoritative readback of the known original message, not another send.
       store.finishOutput(progress, "sent", "verified-progress-message");
@@ -4960,7 +4961,7 @@ describe("same-HEAD evidence recovery", () => {
         expect(store.output(`${other.id}:head-held:${source.id}`)?.text).toContain(`/resolve ${source.id}`);
         return;
       }
-      if (activity !== "clear") {
+      if (!detachedJob) {
         expect(store.input(other.id)?.state).toBe("pending");
         expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id]);
         main.state.hasPendingAsyncWork = false;
@@ -4971,7 +4972,7 @@ describe("same-HEAD evidence recovery", () => {
       }
       await main.whenPrompts(2);
       expect(store.input(other.id)).toMatchObject({ state: "submitted", requestId: main.prompts[1]?.id });
-      if (activity === "clear") {
+      if (detachedJob) {
         main.emit({ type: "message_end", message: { role: "user", content: main.prompts[1]!.command.message } });
         main.emit({ type: "message_end", message: {
           role: "toolResult", toolName: "bash", toolCallId: "launch-other-job", isError: false,
@@ -4988,17 +4989,26 @@ describe("same-HEAD evidence recovery", () => {
       await admit(runtime, same);
       expect(store.input(same.id)?.state).toBe("pending");
       expect(main.prompts).toHaveLength(2);
-      if (activity === "clear") {
+      if (detachedJob) {
         const later = headMessage("after-detached-job", route("third-route"));
-        await admit(runtime, later);
-        expect(store.input(later.id)?.state).toBe("pending");
-        main.emit({ type: "message_end", message: { role: "custom", customType: "async-result",
-          content: "Verified job result", details: { jobs: [{ jobId: "bg_1", status: "completed" }] } } });
+        if (activity === "clear") {
+          await admit(runtime, later);
+          expect(store.input(later.id)?.state).toBe("pending");
+          main.emit({ type: "message_end", message: { role: "custom", customType: "async-result",
+            content: "Verified job result", details: { jobs: [{ jobId: "bg_1", status: "completed" }] } } });
+        }
         Object.assign(main.state, { isSettled: true, isStreaming: false, hasPendingAsyncWork: false,
           hasOwnedRunningWork: false, headJobs: { running: [], awaitingOnly: false } });
         main.emit({ type: "session_settled" });
-        await main.whenPrompts(3);
-        expect(store.input(later.id)?.state).toBe("submitted");
+        if (activity === "clear") {
+          await main.whenPrompts(3);
+          expect(store.input(later.id)?.state).toBe("submitted");
+        } else {
+          await messenger.whenSent(4);
+          expect(messenger.sent.find(output => output.id.startsWith(`${other.id}:job-result:`))).toMatchObject({
+            sourceId: other.id, route: other.route, text: expect.stringContaining("작업 결과를 확인할 수 없습니다"),
+          });
+        }
         expect(store.input(same.id)?.state).toBe("pending");
       }
     },

@@ -9315,8 +9315,10 @@ export class Superagent {
       // and recovery messages never become progress/answers for live.input.
       if (frame.type === "prompt_result" || frame.type === "agent_end" || frame.type === "session_settled")
         this.background(this.reconcileHeadRecovery());
-      if (frame.type === "session_settled" && !live.input && !this.headRecoveryActive()
-        && this.store.hasInput("main", "pending")) this.background(this.kick());
+      if (frame.type === "session_settled" && !live.input && !this.headRecoveryActive()) {
+        if (live.headJobOwners?.size) this.background(this.finish(live));
+        else if (this.store.hasInput("main", "pending")) this.background(this.kick());
+      }
       // Uncertainty fences new work, not the still-running original owner's
       // approval channel or goal identity. The isolated recovery turn itself
       // has no authority to create or answer Messenger dialogs.
@@ -9491,7 +9493,9 @@ export class Superagent {
     // authorized by its live tool result; do not extend native execution.
     if (!this.ready || !this.current(live) || live.preparing || this.resultAttachments.copyPending(live)) return;
     await this.finishBootstrap(live);
-    if (live.id === "main" && (this.headRecoveryActive() || this.store.hasHeadRecoveryInput() && !this.ownsSubmittedHeadTurn(live))) {
+    const detachedHeadJobs = !live.input && !!live.headJobOwners?.size;
+    if (live.id === "main" && (this.headRecoveryActive()
+      || this.store.hasHeadRecoveryInput() && !this.ownsSubmittedHeadTurn(live) && !detachedHeadJobs)) {
       await this.flushOutputs();
       await this.reconcileHeadRecovery();
       return;
