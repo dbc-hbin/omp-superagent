@@ -294,12 +294,24 @@ export function headRecoveryEvidence(entries: unknown[], owner: RecoveryJournalO
     ? { failedAt, model: { provider: error.provider, id: error.model } } : null;
   // Quota-like refusals stay held unless native quota recovery proves safe release.
   const toolFreeFailure = settledToolFreeError && !quotaFailure && !quotaLikeFailure;
+  // Stock OMP journals a classifier refusal in lieu of its assistant
+  // message. Match the terminal model event to the RPC error, not an earlier
+  // refusal that may have preceded a different provider failure.
+  const terminalModelEvent = slice.slice(latestStartIndex + 1, receiptIndex).findLast(entry =>
+    entry.type === "custom" && entry.customType === "provider_refusal"
+    || entry.type === "message" && object(entry.message).role === "assistant");
+  const refusal = object(terminalModelEvent?.data);
+  const conversationLocalFailure = toolFreeFailure && starts.length === 1 && error.retryable === false && error.httpStatus === undefined
+    && error.code === undefined && terminalModelEvent?.customType === "provider_refusal"
+    && typeof error.provider === "string" && error.provider !== "" && refusal.provider === error.provider
+    && typeof error.model === "string" && error.model !== "" && refusal.model === error.model
+    && typeof error.message === "string" && error.message !== "" && refusal.errorMessage === error.message;
   const selected = [receipt, ...starts, ...assistants];
   if (selected.some(entry => typeof entry.id !== "string")) return null;
   const entryIds = [...new Set(selected.map(entry => String(entry.id)))];
   const proof = { entryIds, receiptStatus: String(frame.status), latestRunStatus: latestRunStatus ?? null,
     outcome: outcome ?? null };
-  return { ...proof, settledToolFreeError, toolFreeFailure, quotaFailure, quotaLikeFailure, boundary: String(journal[end]!.id),
+  return { ...proof, settledToolFreeError, toolFreeFailure, conversationLocalFailure, quotaFailure, boundary: String(journal[end]!.id),
     fingerprint: createHash("sha256").update(JSON.stringify(slice.map(entry => [
       entry.id, entry.type, entry.customType,
       matches(entry, "rpc_prompt_result") ? object(entry.data).frame : null,

@@ -4840,7 +4840,8 @@ describe("same-HEAD evidence recovery", () => {
     main.entries[start] = nativeEntry(main, `start-${original.id}`, "rpc_agent_start", refusalRun);
     main.entries.push(...beforeRefusal,
       { id: "provider-refusal", type: "custom", customType: "provider_refusal",
-        data: { provider: refusalError.provider, model: refusalError.model, stopType: "refusal", category: "reasoning_extraction", content: [] } },
+        data: { provider: refusalError.provider, model: refusalError.model, errorMessage: refusalError.message,
+          stopType: "refusal", category: "reasoning_extraction", content: [] } },
       { type: "model_usage", id: "refusal-usage", provider: refusalError.provider, model: refusalError.model },
       nativeEntry(main, "refusal-receipt", "rpc_prompt_result", { ...refusalRun, frame }),
     );
@@ -4892,11 +4893,11 @@ describe("same-HEAD evidence recovery", () => {
     expect(messenger.sent[0]).toMatchObject({ sourceId: "tool-then-refusal" });
     expect(messenger.sent[0]!.text).toContain("/resolve tool-then-refusal");
 
-    await admit(runtime, headMessage("held-first", route("refused-route")));
+    await admit(runtime, headMessage("held-first", route("later-route")));
     await messenger.whenSent(2);
-    expect(messenger.sent[1]).toMatchObject({ id: "held-first:head-held:tool-then-refusal", sourceId: "held-first", route: route("refused-route") });
+    expect(messenger.sent[1]).toMatchObject({ id: "held-first:head-held:tool-then-refusal", sourceId: "held-first", route: route("later-route") });
     expect(messenger.sent[1]!.text).toContain("/resolve tool-then-refusal");
-    await admit(runtime, headMessage("held-second", route("refused-route")));
+    await admit(runtime, headMessage("held-second", route("later-route")));
     await runtime.kick();
     // The queue pass records a notice synchronously; a later held message gets none.
     expect(store.output("held-second:head-held:tool-then-refusal")).toBeNull();
@@ -4905,6 +4906,68 @@ describe("same-HEAD evidence recovery", () => {
     expect(store.input("held-second")?.state).toBe("pending");
     expect(main.prompts).toHaveLength(1);
   });
+
+  test.each(["clear", "hasPendingAsyncWork", "hasOwnedRunningWork", "paused goal", "unexplained journal tail"] as const)(
+    "a verified policy refusal releases other conversations only after delivery and final native idle (%s)", async activity => {
+      const instance = fixture();
+      const { runtime, main, store, messenger } = instance;
+      const source = headMessage("policy-refusal", route("original-route"));
+      const same = headMessage("same-conversation", source.route);
+      const other = headMessage("other-conversation", route("other-route"));
+      main.journalLeaf = true;
+      await runtime.start();
+      await admit(runtime, source);
+      const progress = `${source.id}:previous-progress`;
+      store.queueOutput({ id: progress, sourceId: source.id, route: source.route, text: "Progress before refusal" });
+      store.claimOutput(progress);
+      store.finishOutput(progress, "uncertain");
+
+      const original = await failHeadRun(instance);
+      await messenger.whenSent(1);
+      await admit(runtime, same);
+      await admit(runtime, other);
+      expect(store.input(source.id)?.state).toBe("uncertain");
+      expect(store.input(other.id)?.state).toBe("pending");
+      expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id]);
+
+      if (activity === "unexplained journal tail") {
+        main.entries.push({ id: "foreign-tool-start", type: "custom", customType: "tool-execution-start" });
+      } else if (activity !== "clear") main.beforeCursor = () => {
+        main.beforeCursor = undefined;
+        if (activity === "paused goal") main.state.goal = { enabled: false, mode: "active", goal: { id: "late-goal", status: "paused" } };
+        else main.state[activity] = true;
+      };
+      // Authoritative readback of the known original message, not another send.
+      store.finishOutput(progress, "sent", "verified-progress-message");
+      await runtime.kick();
+      if (activity === "unexplained journal tail") {
+        expect(store.input(source.id)?.state).toBe("uncertain");
+        expect(store.input(other.id)?.state).toBe("pending");
+        expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id]);
+        return;
+      }
+      if (activity !== "clear") {
+        expect(store.input(other.id)?.state).toBe("pending");
+        expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id]);
+        main.state.hasPendingAsyncWork = false;
+        main.state.hasOwnedRunningWork = false;
+        main.state.goal = null;
+        await runtime.kick();
+      }
+      await main.whenPrompts(2);
+      expect(store.input(other.id)).toMatchObject({ state: "submitted", requestId: main.prompts[1]?.id });
+      main.complete("Other conversation answered");
+      await messenger.whenSent(3);
+      await runtime.kick();
+      expect(store.input(other.id)?.state).toBe("done");
+      expect(messenger.sent.find(output => output.id === `${other.id}:answer`)).toMatchObject({
+        text: "Other conversation answered", route: other.route,
+      });
+      expect(store.input(source.id)?.state).toBe("uncertain");
+      expect(store.input(same.id)?.state).toBe("pending");
+      expect(main.prompts).toHaveLength(2);
+    },
+  );
 
   test.each(["observed", "missing UI frame", "arrives after stall"] as const)(
     "a stalled HEAD approval (%s) is announced once despite status reads and its card resumes work (#94)", async delivery => {
@@ -5069,7 +5132,7 @@ describe("same-HEAD evidence recovery", () => {
     const { runtime, main, store } = instance;
     const id = heldRefusal(instance, [late]);
     await runtime.start();
-    await admit(runtime, headMessage("after-unproven-restart", route("original-recovery-route")));
+    await admit(runtime, headMessage("after-unproven-restart"));
     expect(store.input(id)?.state).toBe("uncertain");
     expect(store.input("after-unproven-restart")?.state).toBe("pending");
     expect(main.prompts).toEqual([]);
@@ -5099,7 +5162,7 @@ describe("same-HEAD evidence recovery", () => {
       }), timestamp: new Date(now - 1).toISOString() },
     );
     await runtime.start();
-    await admit(runtime, headMessage("after-unsafe-quota", scenario === "prior tool execution" ? route("other-route") : route("original-recovery-route")));
+    await admit(runtime, headMessage("after-unsafe-quota"));
     expect(store.input(id)?.state).toBe("uncertain");
     expect(store.input("after-unsafe-quota")?.state).toBe("pending");
     expect(main.prompts).toEqual([]);
@@ -5207,9 +5270,9 @@ describe("same-HEAD evidence recovery", () => {
     store.submit("blocker-1", "native-blocker-1", 0);
     store.settle("blocker-1", "uncertain");
 
-    const waiting = headMessage("waiting-1", route("failed-route"));
+    const waiting = headMessage("waiting-1", route("later-route"));
     store.receive(waiting, "main", { "user-source:waiting-1": "true" });
-    store.queueOutput({ id: "waiting-1:head-held:blocker-1", sourceId: "waiting-1", route: route("failed-route"),
+    store.queueOutput({ id: "waiting-1:head-held:blocker-1", sourceId: "waiting-1", route: route("later-route"),
       text: "크래시 전 저장된 대기 안내 스냅샷" });
     expect(store.getMeta("head:hold-notice:blocker-1")).toBeNull();
 
@@ -5224,7 +5287,7 @@ describe("same-HEAD evidence recovery", () => {
     expect(errors).toEqual([]);
     expect(messenger.sent.filter(output => output.id === "waiting-1:head-held:blocker-1")).toHaveLength(1);
     expect(messenger.sent.find(output => output.id === "waiting-1:head-held:blocker-1")).toMatchObject({
-      sourceId: "waiting-1", route: route("failed-route"), text: "크래시 전 저장된 대기 안내 스냅샷",
+      sourceId: "waiting-1", route: route("later-route"), text: "크래시 전 저장된 대기 안내 스냅샷",
     });
     expect(store.getMeta("head:hold-notice:blocker-1")).toBe("waiting-1");
     expect(store.input("waiting-1")?.state).toBe("pending");
@@ -5247,7 +5310,7 @@ describe("same-HEAD evidence recovery", () => {
       store.settle(id, "uncertain");
     };
     makeBlocker("blocker-1");
-    store.receive(headMessage("waiting-1", route("failed-route")), "main", { "user-source:waiting-1": "true" });
+    store.receive(headMessage("waiting-1", route("later-route")), "main", { "user-source:waiting-1": "true" });
     const waiting = store.input("waiting-1");
     if (!waiting) throw new Error("waiting input was not recorded");
     const notifier: { noticeHeadHold: (input: typeof waiting) => void } = runtime as unknown as typeof notifier;

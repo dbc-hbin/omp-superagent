@@ -326,18 +326,21 @@ held behind it atomically persists one hold notice and its marker naming the
 blocking input. Later held messages receive no further notice for the same
 blocker.
 
-An uncertain ordinary owner HEAD message holds later HEAD input only from its
-own conversation (the exact route, including thread or topic). A HEAD command,
-a workflow selection, an internal input (lane report, cron run, decision
-review) or a quota or quota-like refusal acts on or concerns the shared HEAD, so
-its uncertainty still holds all later HEAD work; the refusal is recorded from
-the journal evidence before the input is settled or when reconciliation reads
-it. Another conversation's message is prompted only once native HEAD is idle,
-including no pending async or owned running work, no queued message, dialog,
-goal or approval, and no recovery turn is active; it never replays or answers the held input, and
-its own frames settle normally. Recovery and the automatic closures above need
-the held run to be the last run in the journal, so once another conversation's
-turn has run, the held input stays uncertain until the owner resolves it.
+Only a single ordinary owner input with an exact, tool-free native policy
+refusal can qualify for a conversation hold. If outstanding delivery prevents
+automatic closure at settlement, the controller records that native proof
+against the original request. While any related delivery is unconfirmed,
+the hold still fences all HEAD work. Once those effects are terminal, only
+ordinary owner requests from a different exact route (including thread or
+topic) can pass it. They require verified native idle and no active recovery
+both during scheduling and before dispatch. Before the first bypass the
+native journal must also still end at the verified refusal boundary.
+Commands, workflows, internal
+work, restarts without a matching proof, watchdog uncertainty and shared
+provider failures retain the shared fence. Passing the hold never replays
+or settles the original input. A later native turn also closes the journal
+window for automatic recovery of the older input; the owner can still resolve
+its uncertainty explicitly.
 
 A `submitted` head input has no terminal receipt in the controller yet. `/resolve
 <input-id>` from the same conversation reads the exact original session evidence
