@@ -1,44 +1,26 @@
 # omp-superagent architecture
 
-Superagent connects one OMP head to Discord, Telegram, and Slack. The head can
-work directly or delegate to independent native OMP sessions called **lanes**.
-The Gateway keeps the messenger connection and durable intake alive without
-running a model. All configured messenger owners are the **same trusted operator**.
-Ordinary work from the authenticated owner stays in the native session bound
-to its topic. Direct, explicit instructions there can revise the lane's scope
-or acceptance within its selected workspace, including through native steering,
-without a HEAD review. Unbound ordinary requests go to the shared HEAD model
-to answer directly or verify a workspace and assign work. Explicit placement,
-historical lookup and code-handled controls do not require a shared-model turn
-to route.
-In a [bound Discord or Slack work thread](docs/design/messaging.md#topic-routing-and-controls),
-historical continuation and its replies stay there unless the operator explicitly
-asks to split. Separately,
-[restricted group rooms](docs/design/messaging.md#restricted-group-rooms) opt
-specific members into explicit group actions without access to the owner head
-or lanes. This is not a multitenant service or an OS sandbox.
+One Gateway serves all configured messengers through one head controller:
+Discord, Telegram, Slack and the optional local KakaoTalk bridge. All owners
+are the **same trusted operator**. The shared HEAD model answers ordinary
+unbound requests or delegates them. Ordinary work in a bound topic goes to
+its own native OMP session (a **lane**) and replies return without a HEAD
+model turn. The owner may [revise that work directly](docs/design/execution.md#direct-owner-changes-to-bound-topic-work)
+within the selected workspace. [Restricted group rooms](docs/design/messaging.md#restricted-group-rooms)
+have separate, explicit capabilities, not access to the owner's head or lanes.
+This is not a multitenant service or an OS sandbox.
 
-- [Messaging and authority](docs/design/messaging.md): ingress, routing, controls,
-  approvals, recovery, delivery, and Discord voice.
-- [Execution and coordination](docs/design/execution.md): lanes, native Host lifecycle,
-  models, workflows, managed integration, monitoring, and direct lane coordination.
-- Setup and operations ([English](docs/OPERATIONS.en.md) · [한국어](docs/OPERATIONS.md)): configuration, commands, and recovery procedures.
-- [Published release notes](https://github.com/dbc-hbin/omp-superagent/releases): versioned changes.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/architecture.svg">
-  <img src="assets/architecture.svg" width="100%" alt="One Gateway connects the messengers to the head controller, which routes bound topics directly and coordinates independent lanes.">
-</picture>
-
-[Mermaid source](assets/architecture.mmd)
+- [Messaging and authority](docs/design/messaging.md): authenticated routes,
+  controls, approvals, durable intake, reply delivery and Discord voice.
+- [Execution and coordination](docs/design/execution.md): local and remote lanes,
+  Host ownership, models, workflows, monitoring and direct lane coordination.
+- [Operations (English)](docs/OPERATIONS.en.md) · [운영 가이드 (한국어)](docs/OPERATIONS.md):
+  installation, configuration, controls, updates and recovery.
 
 ## Ownership and source map
 
-`src/` keeps the executable CLI and the extension/helper entry points that installed
-launchers and managed Hosts load by path. Their implementations and shared modules
-are grouped by feature below it. `runtime/` owns HEAD coordination; `storage/`
-owns its durable state. Moving a module does not transfer authority to the Gateway.
+Installed launchers and managed Hosts load their CLI, extension and helper
+entry points by path.
 
 | Component | Responsibility | Entry points |
 | --- | --- | --- |
@@ -48,188 +30,132 @@ owns its durable state. Moving a module does not transfer authority to the Gatew
 | Lane | Runs work in its own native session with its own cwd, model and context. Topic answers go through the controller outbox without a shared-model synthesis turn; manager handoffs report to the head. Neither sends directly to a messenger. | [Lane extension](src/lane-extension.ts), [lane reporting](src/lane/lane-report.ts), [role instructions](skills/lane/SKILL.md) |
 | Host | One installed OMP process owns each managed root session. A detached Rust process owns its stdin/stdout and private reconnectable socket; it does not run inference, tools, or supervision policy. | [Host client](src/omp/host.ts), [stdio owner](host-owner/src/main.rs), [SDK helper](src/host-sdk-helper.ts), [native lifecycle extension](src/host-extension.ts) |
 
-OMP owns transcripts, tool history, goals, child tasks, provider auth, and native
-execution records. Superagent stores the coordination facts needed to recover work:
-intake and receipts, topic bindings, requests and lanes, approvals and delivery
-outcomes. `coordination.sqlite` is shared by Gateway and head with independent
-connections. It is not a second OMP transcript. The private Unix sockets under the
-canonical `stateDir` are instance-owned, not arbitrary URLs or a general RPC proxy.
-Native children cannot manage lanes, report as a root lane, or request tracked
-decisions. Managed extensions are not installed globally into ordinary OMP.
+OMP owns transcripts, tools, goals, children, provider auth and execution
+records. Gateway and head independently connect to `coordination.sqlite` for
+intake, receipts, topic bindings, lanes, approvals and delivery outcomes; it
+is not another transcript. Their Unix sockets under the canonical `stateDir`
+are instance-owned, not a general RPC proxy. [Management tools](docs/design/execution.md#management-tools)
+belong to their managed roots, never native children or ordinary OMP sessions.
 
-The operator CLI is still Bun, not a second resident Gateway. Command registration
-and confirmed avatar setup invoke a one-shot Rust REST client with credentials
-for that operation only. The CLI keeps its private input pipe open while the
-operation runs. Losing the parent stops further requests; a write already sent
-without a receipt remains uncertain and is not retried. Neither operation starts a daemon or connects a bot.
-`start` invokes the packaged native launcher; the daemon constructs only the configured
-transports. The short-lived config reader reuses the CLI parser without
-importing OMP or messenger SDKs. Session recovery and named preset validation
-use their public OMP interfaces on demand; no OMP source or core patch is
-part of the native build.
+The Bun CLI is not a second resident Gateway. Command registration and
+confirmed avatar setup use a one-shot Rust REST client with only the required
+credentials; loss of the CLI's private pipe stops further requests, not a
+write already sent. An unreceipted write stays uncertain. Neither operation
+starts a daemon or bot. The packaged native launcher constructs only configured
+transports. Its short-lived config reader reuses the CLI parser without OMP
+or messenger SDKs; session recovery and preset validation use public OMP APIs.
 
 ## Startup, readiness, and shutdown
 
-1. Package installation prepares dependencies and the managed integration without
-   needing OMP. To run, configure the executable of a separately installed, unmodified
-   OMP. `doctor` checks local prerequisites and reports credential presence without
-   authenticating bots or starting models; it never changes memory settings.
-   Interactive `setup` does not start bots or models; its confirmed final save can
-   update Discord/Telegram avatars and includes disclosure of any eligible global
-   memory fallback, with no separate memory prompt.
-2. `start` requires a valid active managed integration and starts or reuses one
-   detached Gateway. A lifetime lock establishes single ownership. The Gateway starts
-   or reconnects to the designated head through private local transport; the root
-   head loads the manager extension and a root lane loads the lane extension.
-   The Gateway owns configured messenger secrets and removes their
-   environment variables from the managed Hosts; this is not isolation from the OS user.
-   Gateway start/restart and new Host launches enforce the
-   [native memory preflight](docs/design/execution.md#native-memory-preflight):
-   any supported effective backend other than `off` is sufficient; only missing
-   or globally disabled memory can trigger the `mnemopi` default.
-3. Adapter authentication, initial native approval reconciliation, controller
-   connection, head initialization, and eligibility to dispatch work are separate
-   facts. `gateway.ready` describes transport readiness; `gateway.admissionReady`
-   tracks the initial approval barrier. After that barrier, the Gateway can keep
-   admitting authorized input while the head is absent. `head.connected` is not
-   `head.ready`: readiness also requires a live head, a ready controller, and
-   completed preset initialization. A managed Host must also verify the selected
-   omp-superkit modules in its actual root OMP session before exposing its socket.
-   Loading the package does not select a [SUPER workflow](docs/design/execution.md#workflow-selection).
-   Check `gateway.unresolvedEvents` for held ingress.
-4. Automatic recovery reconnects only after verifying native PID, session ID/file,
-   and socket ownership. Start a replacement only after confirming the old process
-   and its stdio owner are gone; remove a stale socket only if its inode is the owned
-   one. Uncertain ownership or unresolved admission holds readiness instead of
-   creating a second writer or dropping queued work. A reconnect can re-deliver
-   ingress to the head, not blindly re-execute native work or remote effects.
-5. Client detach is not stop. `stop main` requests safe shutdown of Gateway and head,
-   not a bulk stop of lanes. An unsafe/busy Host can refuse, and explicit stop fences
-   older restart attempts even when shutdown cannot proceed. `install` on macOS
-   registers a per-instance one-shot next-login invocation of the same `start`;
-   no `KeepAlive`, immediate activation, or second supervisor. `uninstall` removes
-   only future startup. There is no Linux service installer or Windows support.
+1. [Installation and setup](docs/OPERATIONS.en.md#1-local-preparation--does-not-start-the-bot)
+   do not start a bot or a model. `doctor` inspects, including credential
+   presence; it does not authenticate or write memory settings. Confirmed setup
+   may update Discord/Telegram avatars and apply the disclosed [native memory fallback](docs/design/execution.md#native-memory-preflight).
+2. `start` starts or reuses the Gateway that holds the lifetime lock. It
+   authenticates the configured adapters and supervises one designated head.
+   It removes messenger secret variables from managed Hosts; this is not
+   isolation from the OS user.
+   Hosts verify the [managed integration](docs/design/execution.md#managed-omp-superkit-integration)
+   in their actual root session before exposing a socket. Loading it is not
+   [workflow selection](docs/design/execution.md#workflow-selection).
+3. `gateway.ready` (transport), `gateway.admissionReady` (initial native approval
+   reconciliation), and `head.ready` (live, controller ready, presets initialized)
+   are separate. After the initial barrier the Gateway can keep admitting input
+   without HEAD. A connected controller alone isn't ready; `gateway.unresolvedEvents`
+   shows held ingress. [Admission is not execution or delivery.](docs/design/messaging.md#durable-admission-and-recovery)
+4. Reconnect only to the matching native PID, session ID/file and owned socket.
+   Replace only after both the native process and its stdio owner have exited;
+   unlink only the owned stale inode. Uncertain ownership or admission holds
+   readiness, not permission to open a second writer, drop queued work or
+   replay an effect.
+5. Detach is not stop. `stop main` requests safe shutdown of Gateway and head,
+   not all lanes. Explicit stop fences older restart attempts even if a busy
+   Host refuses shutdown. [macOS login registration](docs/OPERATIONS.en.md#registering-macos-login-autostart)
+   is one-shot, not a second supervisor; there is no Linux service installer or
+   Windows support.
 
-An [in-place package update](docs/OPERATIONS.en.md#update-an-existing-installation)
-requires verified shutdown of every Gateway and resident Host using that installation.
-Capture live identity from the physical socket before stopping. A local lane stop must
-match the selected instance, recorded socket and native session on the connection that
-sends the shutdown. Match the exact process, session and physical journal to a fresh
-Host exit receipt and independently verify process exit.
-Restore only previously running Gateways. A positively sleeping HEAD has no resident
-process to stop; explicit start of its previously running Gateway resumes the same session.
-Starting with 0.1.11, Rust owners verify journal persistence and flushed observations
-in-process. A 0.1.10 owner must finish using its original helper before replacement.
-The new installation cannot authenticate the old helper's `exit` request and does not
-publish a receipt for it. Replacing the files does not release an already-fenced owner.
+For [in-place updates](docs/OPERATIONS.en.md#update-an-existing-installation),
+use the old installation to prove matching exits for every affected resident
+Host and Gateway before replacing files. A shutdown ACK or a missing socket
+is not proof. Restore only previously running Gateways, including those whose
+HEAD was positively sleeping. The runbook covers the 0.1.10 helper boundary.
 
 ### Idle HEAD hibernation
 
-`headIdleMs` controls how long a fully idle HEAD stays resident (default 30
-minutes; `0` disables hibernation). It is independent of lane eviction. Only
-the Host and its stdio owner exit: the same Rust Gateway keeps its messenger
-connections and durable ingress. A registered but unloaded lane does not
-need to be started to park HEAD. An active or unverified lane, scheduled work,
-pending approval, unresolved delivery, or other work needing the controller
-prevents hibernation.
+`headIdleMs` (default 30 minutes; `0` disables) parks a fully idle HEAD, not
+the Gateway or a lane. [Host budgeting](docs/design/execution.md#execution-budget-and-host-lifecycle)
+is separate. Unloaded lanes need not start; resident or unverified lanes,
+scheduled work, approvals, deliveries or other controller obligations block
+sleep. If high-context rotation is also due and eligible, rotation wins.
 
-If both checks are due and HEAD also qualifies for the existing high-context
-rotation, rotation takes precedence. Hibernation itself never selects a new journal.
+The [hibernation supervisor](gateway/src/lifecycle/hibernation.rs) fences
+dispatch before stopping the Host. `sleeping` requires a hibernation-specific
+attestation (a rotation response is insufficient), a clean journal receipt and
+both process exits. Authenticated inputs stay queued. A single wake must
+restore the **same journal, native profile and model selection**. Helper and
+Host verify the agent directory, data root and session-discovery root. A
+checkpoint without an attested profile stays held; neither a config hash nor
+operator stop supplies missing identity.
 
-Before reporting `head.hibernation.stage: "sleeping"`, the Gateway fences
-dispatch and verifies the original Host's clean journal receipt and both
-process exits. A surviving older Host must explicitly attest to hibernation;
-an ordinary rotation response is not sufficient. An authenticated event arriving
-across this boundary stays in the Gateway queue. On demand, one replacement
-reopens the **same** journal in the **same native profile** and verifies the
-model selection before dispatch resumes. The helper and the live Host verify
-both the agent directory and the native data and session-discovery roots.
-The Gateway does not expose its controller socket until all configured adapters
-have authenticated. A wake stays `launching` until the verified replacement's
-connected controller reaches `/ready`; probing the native PID is not completion.
-If the config changes during wake, restoring the exact reserved bytes allows
-that controller to continue without a second launch or replay. An older checkpoint without an
-attested profile remains held: a matching configuration hash or an operator
-stop cannot reconstruct its original profile identity.
-If the Host starts before its Gateway, it waits to attach; this never retries
-a prompt or a messenger effect.
-A fresh Discord login after a lost session or a Slack Socket Mode reconnect
-also wakes HEAD to check for messages missed offline. A replayed Discord
-connection or Telegram's own polling recovery does not require this wake.
-An ordinary wake does not give history priority over already queued messages.
-An actual history gap requires a scan covering the gap, not one that passed
-the route before the reconnect. Neither a CLI `status` read nor an explicit
-Gateway stop is demand for a Host. A proved failure to create the child releases
-only that launch reservation; an uncertain shutdown or launch stays fenced.
+The controller socket opens only after all adapters authenticate. An early Host
+waits for its Gateway; wake stays `launching` until the verified controller
+reaches `/ready`. Restoring the reserved config bytes lets that controller
+continue, not launch again. A proven spawn failure releases only its own
+reservation; an uncertain shutdown or launch stays fenced. Neither a status
+read nor an explicit stop wakes HEAD. A fresh Discord login after session loss
+or a Slack reconnect can wake it for [gap recovery](docs/design/messaging.md#transport-and-identity);
+Discord replay and Telegram polling do not need that wake. Ordinary wake
+does not reorder the inbox or replay effects.
 
 ### Idle head rotation
 
-The Gateway may replace only the designated head after the runtime attests at
-least 30 continuous minutes of native head idle and known native context usage
-of at least 50%. Pending Gateway ingress, head-dependent work, native approvals,
-goals, children, unresolved deliveries and scheduled or placement activity
-can make a head ineligible. The stock Host and runtime both recheck their
-guards immediately before graceful shutdown. Rotation does not abort work,
-cancel approvals, or force-kill a process.
+[Rotation](gateway/src/lifecycle/rotation.rs) replaces only the designated head,
+after at least 30 continuous idle minutes and known native context usage of at
+least 50%. Both Host and runtime recheck eligibility just before shutdown:
+pending ingress, approvals, goals, children, deliveries, scheduled work and
+placement can block it. Never abort work, cancel approvals or force-kill to rotate.
 
-An atomic intake fence leaves new events durably queued in their original
-order. The Gateway waits for the exact old native exit and persistence receipt
-and the stdio owner's exit before reserving a new head generation. The new
-native journal has a different session ID and path; it has no copied transcript
-or replayed prompt. The replacement preserves the selected model and configured
-effort (including automatic effort) and verifies native readback. Resident
-lanes retain their Host, topic binding and generation; the replacement
-reconciles already-admitted independent work by its original lane identity
-and native journal, not by submitting it again.
-
-Inspect `head.rotation.stage` in `omp-sa status` for the latest rotation.
-An ambiguous shutdown never authorizes another shutdown request or early
-replacement; a verified exit can continue the existing transition. Explicit
-operator stop supersedes an in-flight rotation. `/restart` remains a separate
-control and restores the exact current native session, including one created
-by rotation.
+An atomic dispatch fence keeps new inputs in order. Only the exact old native
+exit, persistence receipt and stdio owner exit allow a new generation. The
+replacement gets a **new journal and session ID**, no copied transcript or
+replayed prompt, and verifies native readback of the same model and configured
+effort (including `auto`). Lanes keep their Hosts, bindings and generations;
+reconcile original work against their native journals, never by resubmitting it.
+An ambiguous shutdown stays held; a verified exit can continue the transition.
+Operator stop supersedes rotation. See `head.rotation.stage` in `omp-sa status`.
 
 ### Explicit restart
 
-Messenger `/restart` (Slack `!restart` or `/superagent-restart`) replaces **both**
-Gateway and its designated head, not the lane Hosts. This is an authenticated
-lifecycle control, not a model turn. It can be admitted while the head is busy:
+Authenticated `/restart` can replace **Gateway and head**, not lanes, even if
+HEAD is busy. It is not a model turn. See the [operator procedure](docs/OPERATIONS.en.md#status-context-usage-and-stopping-work)
+for platform commands, checkpoints, refusals and readiness.
 
-- Durably fence new dispatch and confirm a `sent` acknowledgement on the original
-  route before handing off the restart. Checkpoint with native APIs: cancel the
-  head's pending cards by their original IDs, abort/clear queued native work,
-  pause the active head goal and cancel and reap the root's native background
-  jobs. Cancellation alone is not an exit receipt. If checkpointing fails
-  before Gateway handoff or final readback still finds HEAD busy, a **new**
-  owner `/restart` on the same head can retry using any checkpoint already
-  saved. A duplicate command or uncertain handoff cannot. Require actual
-  quiescence before shutdown; never signal a PID to bypass ownership.
-- Bind one durable lifecycle request to the original owner input, acknowledgement
-  and current process identity. Duplicate delivery does not start another replacement.
-  Compatible edits to runtime limits or the default model can take effect on
-  restart. Pin the accepted configuration for the handoff; changes to instance,
-  native profile or messenger authority are not a restart of the same service.
-  The Gateway's one-shot successor waits for the old lifetime lock to release.
-  A later operator stop invalidates the restart and prevents successor revival.
-- Restore the exact head native session and saved model/effort and reconcile approvals.
-  The replacement uses the same native profile and workspace and applies the
-  usual memory preflight. Memory stays with OMP, not in the Gateway database.
-  If the checkpoint recorded `auto`, verify the restored configured selector
-  rather than requiring OMP to choose the same effective level again.
-  For the same model identified as non-reasoning by both Hosts, stock OMP can
-  represent inactive effort as either absent or `off`. Any other effort mismatch
-  keeps intake held; a configured default is not evidence of active effort.
-  Reconnect to resident lanes within the Host budget only when ownership and
-  generation match. Leave out-of-budget Hosts untouched and unloaded lanes unloaded.
-  A detached local lane's recorded residency is retired only after its exact owner
-  PID no longer exists and its socket path is confirmed absent. That releases its
-  slot without changing paused work, queue order or unresolved approvals.
-  Restore native admission and outcomes from matching journal evidence, not receipts
-  from another run. Held submissions are not replayed. Only a goal active before the
-  restart with a verified original source can resume through native goal resume;
-  previously paused/cancelled goals and interrupted turns without a goal do not
-  automatically resume. Preserve undispatched inputs in durable order and report
-  readiness to the original route separately from acknowledgement.
+- **Checkpoint:** Fence dispatch. Bind the original owner input, its confirmed
+  `sent` acknowledgement on the original route and process identity to one
+  durable request. Cancel the original native cards, abort/clear queued work,
+  pause the active goal and reap the root's background jobs. Verify quiescence;
+  never signal a PID to bypass ownership. Only a *new* owner request can retry
+  failed pre-handoff checkpointing on the same head, not a duplicate or an
+  uncertain handoff.
+- **Handoff:** Pin the accepted config. Runtime limits or the default model
+  may change; instance, workspace, native profile and messenger authority
+  may not. The one-shot successor waits for the old lifetime lock. A later
+  operator stop invalidates the restart.
+- **Restore:** Reopen the **exact current session**, including one created by
+  rotation. Reconcile approvals and verify the saved model and configured
+  effort, not a default or the effective level selected by `auto`. Only the
+  same model attested non-reasoning by both Hosts may equate absent effort
+  with `off`; any other mismatch holds intake. Apply [native memory preflight](docs/design/execution.md#native-memory-preflight).
+  Reconnect only to owned, generation-matched lanes within budget; leave all
+  others untouched. Retiring a detached local lane on evidence of its exact
+  owner's exit and absent socket releases capacity, not paused work or
+  approvals. [Lane residency](docs/design/execution.md#execution-budget-and-host-lifecycle)
+  distinguishes a stale socket from clean exit.
+- **Continue:** Match admissions and outcomes to the original native journal.
+  Never replay held submissions. Only a previously active goal with verified
+  original source can resume through native goal resume, not a paused/cancelled
+  goal or interrupted non-goal turn. Keep undispatched inputs in durable order;
+  report readiness separately from acknowledgement on the original route.
 
 ## Stock OMP and verification scope
 
@@ -244,40 +170,20 @@ are unchanged. Failures are never reused. Host initialization checks the real RP
 surface. Do not patch or build OMP, use the in-tree SDK as the CLI, or use a
 runtime wrapper in place of the native CLI.
 
-The opt-in [`omp-update` operator command](src/operator/omp-update.ts) stages official
-stable binaries under a private directory, verifies the release digest and CLI
-capabilities, and atomically switches `omp` to the selected version. Existing
-processes keep the executable they launched; new Hosts follow the link.
-Superagent neither schedules updates nor restarts a Host to activate one.
+[Opt-in CLI updates](docs/OPERATIONS.en.md#opt-in-to-stable-omp-updates) verify
+the official binary before switching the executable for future Hosts. They
+do not schedule activation or restart existing processes.
 
-[CI](https://github.com/dbc-hbin/omp-superagent/actions/workflows/ci.yml)
-selects the latest stable official OMP and Superkit once at the start of every
-run, including PRs and `main`. Both source runners and the SSH worker use the
-selected pair. Superkit selection uses the packaged installer's [release
-source](upstream/super.json) and checks the same ZIP digest in every job.
-Outside the schedule and manual source-only mode, CI also builds, link-checks
-and installs the npm payload on all four platforms. Postinstall receives the
-selected identity rather than resolving a second latest release midway through
-the run. Failed compatibility checks do not fall back or change the SDK pin.
-CI does not reinstall a historical npm release; see the
-[packaging procedure](docs/OPERATIONS.en.md#source-and-npm-releases).
-Locally, `bun run test:ci` uses the installed CLI, `bun run test:baseline` downloads
-the SDK-matched official binary, and `bash scripts/test-omp.sh <release-tag>`
-selects an explicit OMP version. All three prepare the latest stable Superkit
-in a temporary root by default.
-These local fixtures cover native RPC/Host, Gateway and setup surfaces; they do not
-prove live messenger accounts, provider requests or costs, or login/reboot behavior.
-Treat CI configuration as a test matrix, not a test result. For the exact commit
-or project tag, record the Actions run ID and attempt number and the OMP tag
-printed on the `Testing stock OMP` log line and the Superkit release tag and
-revision printed during preparation. Past evidence, such as the
-[v0.1.3 tag run](https://github.com/dbc-hbin/omp-superagent/actions/runs/44695941397),
-applies only to that release's configured checks, not to later OMP versions.
-
-Same-process native TUI/herdr attachment to managed RPC Hosts is **unsupported**.
-Native session discovery and ordinary resume are not attachment or a grant of
-managed authority. Historical patched OMP 18.20.0/PTY evidence is kept only in the
-[legacy verification record](docs/releases/0.1.0.md#legacy-patched-baseline).
+The [developer verification guide](docs/OPERATIONS.en.md#6-developer-verification)
+describes the stock-CLI and Superkit matrix, [package checks](docs/OPERATIONS.en.md#source-and-npm-releases)
+and local commands. CI configuration is not a result: cite the exact commit,
+Actions run and attempt, OMP tag and Superkit release and revision. Offline
+fixtures do not prove live accounts, provider behavior or real login/reboot.
+Neither a [historical CI run](https://github.com/dbc-hbin/omp-superagent/actions/runs/44695941397)
+nor the [patched PTY record](https://github.com/dbc-hbin/omp-superagent/blob/f0f7f9743c933ad34d7a8d5237de22633a885e27/docs/releases/0.1.0.md#legacy-patched-baseline)
+establishes current support. Same-process native
+TUI/herdr attach is unsupported; native discovery or resume does not attach
+to a managed Host or grant its authority.
 
 ## Upstream references
 

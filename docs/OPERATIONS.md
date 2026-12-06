@@ -8,7 +8,7 @@
 이 문서는 설치·설정·일상 제어와 복구 절차를 다룬다. 파일·코드 경로와 셸 명령은 별도
 설명이 없으면 **저장소 루트 기준**이다. npm 설치에서는 같은 관리 명령을
 `bun --no-env-file src/cli.ts` 대신 `omp-sa`로 실행하며 설정 파일은 사용자 작업 디렉터리에 둔다.
-현재 구조·권한 계약은 [설계](../DESIGN.md)를 따른다. [버전별 릴리즈 기록](releases/)의
+현재 구조·권한 계약은 [설계](../DESIGN.md)를 따른다. [버전별 릴리즈 기록](https://github.com/dbc-hbin/omp-superagent/releases)의
 검증 결과는 해당 버전·기준선·실행 범위에만 해당한다.
 
 Gateway가 메신저 연결과 지정 헤드의 수명을 맡는다. 헤드 컨트롤러는 운영자 입력을 접수하고
@@ -434,12 +434,12 @@ bun --no-env-file "$NEW_CLI" doctor --config "$CONFIG" &&
 새 helper는 구버전의 `exit` 요청 출처를 증명할 수 없어 종료 영수증을 발행하지 않는다.
 복구를 위해 인스턴스·설정·저널·로그를 보존하고, 재시작하거나 영수증을 직접 작성하거나 불확실한
 종료 요청을 반복하지 않는다. 이미 검증에 실패한 소유 프로세스는 파일만 되돌려도 풀리지 않는다.
-0.1.11부터 소유 프로세스는 Rust에서 자신의 종료를 직접 검증한다.
+[0.1.11](https://github.com/dbc-hbin/omp-superagent/blob/f0f7f9743c933ad34d7a8d5237de22633a885e27/docs/releases/0.1.11.md)부터 소유 프로세스는 Rust에서 자신의 종료를 직접 검증한다.
 
 ### 처음 설치
 
 설치 전에 [npm에 게시된 패키지](https://www.npmjs.com/package/omp-superagent)와 해당
-[릴리즈 노트](releases/)를 검토한다. [매니페스트](../package.json)의 버전은 소스 기준이며
+[릴리즈 노트](https://github.com/dbc-hbin/omp-superagent/releases)를 검토한다. [매니페스트](../package.json)의 버전은 소스 기준이며
 아직 게시되지 않았을 수 있다.
 
 ```sh
@@ -1892,7 +1892,7 @@ bun --no-env-file src/cli.ts stop main --config config.local.json
 
 `LANE_ID`는 status에서 확인한 실제 값으로 바꾼다. target 생략 시 main이다.
 관리 RPC Host의 동일 프로세스 native TUI/herdr attach와 attach CLI는 지원하지 않는다.
-과거 native TUI PTY 기록은 [이전 소스 기준선 증거](releases/0.1.0.md#legacy-patched-baseline)로만 보존한다.
+과거 native TUI PTY 기록은 [이전 소스 기준선 증거](https://github.com/dbc-hbin/omp-superagent/blob/f0f7f9743c933ad34d7a8d5237de22633a885e27/docs/releases/0.1.0.md#legacy-patched-baseline)로만 보존한다.
 로그 tail·별도 resume 세션을 동일 Host의 관측·제어 접속으로 표시하지 않는다.
 `stop LANE_ID`는 해당 Host의 안전한 종료 요청이며 바쁜 Host는 거부한다. `stop main`은 감독 대상
 head와 Gateway의 명시적 종료이며 Gateway가 head를 즉시 재기동하지 않는다. 강제 종료나 기록
@@ -2309,7 +2309,7 @@ Bun 테스트에서 네이티브 Host owner의 프로세스·프로토콜과 Gat
 제품의 지원 범위나 SDK lockfile이 바뀌지는 않는다. 이 검사는 실제 계정·유료
 제공자·herdr·실제 로그인/재부팅을 검증하지 않으며 과거의 동일 프로세스 TUI attach 지원도
 뜻하지 않는다. 최신 upstream 검사의 실제 결과는 해당 Actions 실행에서 확인한다.
-[이전 릴리즈의 stock 18.20.2와 패치된 18.20.0 검증 기록](releases/0.1.0.md#verification-records)은
+[이전 릴리즈의 stock 18.20.2와 패치된 18.20.0 검증 기록](https://github.com/dbc-hbin/omp-superagent/blob/f0f7f9743c933ad34d7a8d5237de22633a885e27/docs/releases/0.1.0.md#verification-records)은
 이후 OMP 버전이나 변경의 증거로 재사용하지 않는다.
 
 ### 대상별 native·omp-superkit 회귀

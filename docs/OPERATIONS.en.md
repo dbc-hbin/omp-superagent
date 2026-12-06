@@ -11,7 +11,7 @@ otherwise noted, file and code paths and shell commands are relative to the **re
 For an npm installation, run the same management commands with `omp-sa` instead of
 `bun --no-env-file src/cli.ts` and keep the configuration file in your own working directory.
 See the [design](../DESIGN.md) for the current architecture and authority contract. Verification
-results in the [release records](releases/) apply only to the listed version, baseline, and scope.
+results in the [published release notes](https://github.com/dbc-hbin/omp-superagent/releases) apply only to the listed version, baseline, and scope.
 
 The Gateway owns messenger connections and the lifecycle of the designated OMP head. The head
 controller accepts and routes operator input. The shared HEAD model handles ordinary requests
@@ -538,12 +538,12 @@ old owner's shutdown. It cannot authenticate that `exit` request and will not wr
 an exit receipt. Preserve the instance, config, journal and logs for recovery; do
 not restart, manufacture a receipt, or repeat an uncertain shutdown. Restoring
 files alone does not release an owner whose verification already failed. Starting
-with 0.1.11, owners verify their own exits in-process in Rust.
+with [0.1.11](https://github.com/dbc-hbin/omp-superagent/blob/f0f7f9743c933ad34d7a8d5237de22633a885e27/docs/releases/0.1.11.md), owners verify their own exits in-process in Rust.
 
 ### First Installation
 
 Review the [published npm package](https://www.npmjs.com/package/omp-superagent) and its
-matching [release notes](releases/) before installing. The [manifest](../package.json)
+matching [release notes](https://github.com/dbc-hbin/omp-superagent/releases) before installing. The [manifest](../package.json)
 records the source version, which may not have been published yet.
 
 ```sh
@@ -2339,7 +2339,7 @@ bun --no-env-file src/cli.ts stop main --config config.local.json
 Replace `LANE_ID` with the actual value shown in `status`. If you omit the target,
 it defaults to `main`. Same-process native TUI or herdr attach to a managed RPC Host
 is not supported, and there is no attach CLI. Historical native TUI PTY records
-are preserved only as [evidence from the earlier source baseline](releases/0.1.0.md#legacy-patched-baseline).
+are preserved only as [evidence from the earlier source baseline](https://github.com/dbc-hbin/omp-superagent/blob/f0f7f9743c933ad34d7a8d5237de22633a885e27/docs/releases/0.1.0.md#legacy-patched-baseline).
 A log tail or a separate resumed session is not presented as an observation or
 control connection to the same Host.
 `stop LANE_ID` requests a safe shutdown of that Host, and a busy Host refuses it.
@@ -2856,7 +2856,7 @@ support or the SDK lockfile. This check does not verify live
 accounts, paid providers, herdr, or real login/reboot, and does not establish support for the
 historical same-process TUI attach behavior. See the corresponding Actions run for the
 actual result of the latest upstream check. Do not reuse the
-[previous release's verification records for stock 18.20.2 and patched 18.20.0](releases/0.1.0.md#verification-records)
+[previous release's verification records for stock 18.20.2 and patched 18.20.0](https://github.com/dbc-hbin/omp-superagent/blob/f0f7f9743c933ad34d7a8d5237de22633a885e27/docs/releases/0.1.0.md#verification-records)
 as evidence for later OMP versions or changes.
 
 ### Targeted native and omp-superkit regression tests

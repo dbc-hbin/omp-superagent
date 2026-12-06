@@ -232,7 +232,6 @@ export function parseConfig(value: unknown, path: string): Config {
   const kakao = raw.kakao === undefined ? undefined : record(raw.kakao, "kakao");
   if (!discord && !telegram && !slack && !kakao) throw new Error("Configure at least one messenger: discord, telegram, slack, or kakao");
   const base = dirname(absolute);
-  const pathValue = (v: unknown, key: string) => resolve(base, text(v, key));
   if (!Array.isArray(raw.command) || !raw.command.length ||
       !raw.command.every(v => typeof v === "string" && v.length > 0))
     throw new Error("command must be an argv array for an installed stock OMP executable");

@@ -140,6 +140,7 @@ async fn telegram_poll_acknowledges_exact_legacy_qualified_receipts_without_repl
         receipt("10", literal, None, json!([attachment])),
         receipt("11", "/restart\n/status", Some("\n/status"), json!([])),
         receipt("12", ignored, Some(ignored), json!([])),
+        receipt("13", "/new\n/restart", Some("\n/restart"), json!([])),
     ];
     for event in &receipts {
         assert!(fixture.store.admit(event)?);
@@ -166,15 +167,27 @@ async fn telegram_poll_acknowledges_exact_legacy_qualified_receipts_without_repl
     let foreign = owner_wire(12, ignored, json!([
         {"type":"bot_command","offset":1,"length":17},
     ]));
+    let token = "/new@room_bot";
+    let mut pre = owner_wire(13, &format!("{token}\n/restart"), json!([
+        {"type":"bot_command","offset":0,"length":token.len()},
+        {"type":"pre","offset":0,"length":token.len()},
+    ]));
     poll.send(json!([
         {"update_id":17,"message":caption},
         {"update_id":18,"message":code},
         {"update_id":19,"message":foreign},
+        {"update_id":20,"message":pre},
     ])).expect("Telegram fixture update response");
 
-    let (advanced, _) = fixture.poll().await?;
-    assert_eq!(advanced["offset"], 20);
-    assert_eq!(fixture.store.pending()?, 3);
+    let (advanced, poll) = fixture.poll().await?;
+    assert_eq!(advanced["offset"], 21);
+    assert_eq!(fixture.store.pending()?, 4);
+    pre["message_thread_id"] = json!(8);
+    poll.send(json!([{"update_id":21,"message":pre}])).expect("poll receiver");
+    let (retry, _outstanding) = fixture.poll().await?;
+    assert_eq!(retry["offset"], 21, "a different physical topic is not the earlier receipt");
+    assert_eq!(fixture.store.get_meta("telegram:900:offset")?.as_deref(), Some("21"));
+    assert_eq!(fixture.store.pending()?, 4);
     for receipt in receipts {
         let stored = fixture.store.next(None)?.context("Original receipt lost on redelivery")?;
         assert_eq!(stored.event, receipt);
