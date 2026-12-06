@@ -13,7 +13,7 @@ use super::super::picker::menu_blocks;
 use super::super::api::secure_url;
 use super::super::wire::{js_len, short_hash};
 use super::{
-    FILE_LIMIT, Inner, MessageRef, Posted, Route, TEXT_LIMIT, Ts, blocks_payload, matches_thread,
+    FILE_LIMIT, Inner, MessageRef, Posted, ReceiptProof, Route, TEXT_LIMIT, Ts, blocks_payload, matches_thread,
     message_payload, plain, same_optional,
 };
 
@@ -91,10 +91,10 @@ impl Inner {
             ));
         }
         self.destination(&output.route).await?;
-        self.upload(&output.route, file.name, file.bytes).await
+        self.upload(&output.route, file.name, file.bytes, ReceiptProof::Standard).await
     }
 
-    pub(in crate::slack) async fn send(&self, output: Output) -> Result<String, EffectError> {
+    pub(in crate::slack) async fn send(&self, output: Output, proof: ReceiptProof) -> Result<String, EffectError> {
         let deadline = Instant::now() + SEND_BUDGET;
         if output.text.len() > FILE_LIMIT {
             return Err(EffectError::rejected(
@@ -113,7 +113,7 @@ impl Inner {
                     error
                 })?;
             return self
-                .send_parts(&output, vec![payload], deadline)
+                .send_parts(&output, vec![payload], deadline, proof)
                 .await
                 .map_err(|mut error| {
                     // The joined notice retry hint is reserved for preflight.
@@ -130,7 +130,7 @@ impl Inner {
         }
         if output.status {
             return self
-                .send_parts(&output, vec![output.status_payload()?], deadline)
+                .send_parts(&output, vec![output.status_payload()?], deadline, proof)
                 .await;
         }
         if let Some(spec) = &output.picker {
@@ -159,7 +159,7 @@ impl Inner {
                 "omp-{}.txt",
                 short_hash(&json!([output.id, output.route.key()]))
             );
-            return self.upload(&output.route, filename, output.text.into_bytes()).await;
+            return self.upload(&output.route, filename, output.text.into_bytes(), proof).await;
         };
         let payloads = parts.into_iter().map(|part| match part {
             blocks::Part::Text(text) => {
@@ -170,7 +170,7 @@ impl Inner {
             // or obscure the actual card content for screen reader users.
             blocks::Part::Blocks(blocks) => blocks_payload(blocks),
         }).collect::<Result<Vec<_>, _>>()?;
-        self.send_parts(&output, payloads, deadline).await
+        self.send_parts(&output, payloads, deadline, proof).await
     }
 
     async fn joined_notice(&self, output: &Output, reply: &JoinedReply) -> Result<Value, EffectError> {
@@ -239,6 +239,7 @@ impl Inner {
         output: &Output,
         payloads: Vec<Value>,
         deadline: Instant,
+        proof: ReceiptProof,
     ) -> Result<String, EffectError> {
         let mut sent: Vec<Ts> = Vec::with_capacity(payloads.len());
         let mut next_post = Instant::now();
@@ -253,7 +254,7 @@ impl Inner {
                 return Err(if sent.is_empty() { not_started() } else { partial() });
             }
             next_post = Instant::now() + POST_INTERVAL;
-            let result = timeout_at(deadline, self.post_payload(&output.route, payload))
+            let result = timeout_at(deadline, self.post_payload(&output.route, payload, proof))
                 .await
                 .map_err(|_| EffectError::uncertain("Slack message post missed its receipt deadline"))
                 .and_then(|receipt| receipt);

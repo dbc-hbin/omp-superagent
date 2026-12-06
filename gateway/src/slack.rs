@@ -25,6 +25,7 @@ use crate::adapter::{Adapter, Context, EffectError};
 
 use self::api::{Api, ApiError, Credentials, Identity};
 use self::cards::{Approval, Cards};
+use self::media::ReceiptProof;
 use self::socket::SocketTask;
 use self::wire::{Route, decode, slack_id};
 
@@ -173,13 +174,17 @@ impl Adapter for Slack {
         self.inner.send_result_attachment(decode(output)?, file).await.map(Value::String)
     }
 
+    async fn send_repair(&self, output: &Value) -> Result<Value, EffectError> {
+        self.inner.send(decode(output)?, ReceiptProof::ExactThread).await.map(Value::String)
+    }
+
     async fn effect(&self, operation: &str, args: &[Value]) -> Result<Value, EffectError> {
         match (operation, args) {
             ("assertRoute", [route]) => {
                 self.inner.assert_route(&decode(route)?).await?;
                 Ok(Value::Null)
             }
-            ("send", [output]) => self.inner.send(decode(output)?).await.map(Value::String),
+            ("send", [output]) => self.inner.send(decode(output)?, ReceiptProof::Standard).await.map(Value::String),
             ("sendGroup", [output]) => self.inner.send_group(decode(output)?).await.map(Value::String),
             ("setActivity", [message, activity]) => {
                 self.inner

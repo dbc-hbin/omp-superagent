@@ -182,7 +182,7 @@ fn requested(pending: &Pending, action: &str, callback: &Callback, kind: u8) -> 
 }
 
 impl State {
-    pub(super) async fn interaction(&self, raw: Value, ready: bool) -> Effect<()> {
+    pub(super) async fn interaction(&self, raw: Value, ready: bool, fresh: bool) -> Effect<()> {
         let Ok(interaction) = serde_json::from_value::<Interaction>(raw) else {
             return Ok(());
         };
@@ -206,7 +206,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|data| data["type"] == 1)
             {
-                return self.command_interaction(&interaction, ready).await;
+                return self.command_interaction(&interaction, ready, fresh).await;
             }
             return Ok(());
         }

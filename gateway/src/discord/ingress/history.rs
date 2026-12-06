@@ -8,6 +8,8 @@ use crate::discord::{
     rest::broken,
 };
 
+use super::written_repair;
+
 const PAGE_SIZE: usize = 100;
 
 impl State {
@@ -74,16 +76,16 @@ impl State {
                 if if upper.is_some() { id >= position } else { id <= position } {
                     return Err(broken("Discord history cursor did not advance"));
                 }
-                messages.push((id, message));
+                messages.push((id, message, written_repair(&raw)));
             }
-            messages.sort_unstable_by_key(|(id, _)| *id);
+            messages.sort_unstable_by_key(|(id, _, _)| *id);
             let count = messages.len();
             let next = if upper.is_some() { messages.first() } else { messages.last() };
-            if let Some((next, _)) = next {
+            if let Some((next, _, _)) = next {
                 position = *next;
             }
-            for (id, message) in messages {
-                if id <= lower || before_us.is_some_and(|before| {
+            for (id, message, repair) in messages {
+                if repair || id <= lower || before_us.is_some_and(|before| {
                     message.edited_timestamp.as_deref()
                         .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok())
                         .is_some_and(|stamp| stamp.unix_timestamp_nanos() >= i128::from(before) * 1_000)

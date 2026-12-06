@@ -8,6 +8,154 @@ fn route() -> Value {
     })
 }
 
+fn repair_output(text: impl AsRef<str>) -> Value {
+    json!({"id":"repair:diagnosis","route":route(),"text":text.as_ref()})
+}
+
+#[tokio::test]
+async fn slack_repair_thread_requires_an_exact_post_or_authenticated_readback() -> anyhow::Result<()> {
+    let mut fixture = Fixture::new().await;
+    let (_peer, started) = fixture.start("ALOCAL").await;
+    started?;
+    let output = repair_output("Verified diagnosis");
+    assert_eq!(fixture.hub.send_repair(&output).await?, "2000.000001");
+    let post = fixture.called("chat.postMessage").await;
+    assert_eq!(post["thread_ts"], "1000.000001");
+    assert_eq!(post["blocks"][0]["text"]["text"], "Verified diagnosis");
+
+    let bare = json!({"ok":true,"channel":"CALLOWED","ts":"2000.000009"});
+    let proved = json!({"type":"message","channel":"CALLOWED","ts":"2000.000009",
+        "thread_ts":"1000.000001","user":"UBOT","bot_id":"BBOT","team":"TLOCAL"});
+    for (field, changed) in [
+        (None, Value::Null),
+        (Some("thread_ts"), json!("1000.000002")),
+        (Some("bot_id"), json!("BOTHER")),
+        (Some("channel"), json!("COTHER")),
+        (Some("ts"), json!("2000.000010")),
+    ] {
+        let mut message = proved.clone();
+        if let Some(field) = field {
+            message[field] = changed;
+        }
+        let mut api = fixture.state.api_overrides.lock().await;
+        api.insert("chat.postMessage", Json(bare.clone()).into_response());
+        api.insert("conversations.replies", Json(json!({"ok":true,"messages":[message]})).into_response());
+        drop(api);
+        let result = fixture.hub.send_repair(&output).await;
+        if field.is_none() {
+            assert_eq!(result?, "2000.000009");
+        } else {
+            assert_eq!(result.unwrap_err().certainty, "uncertain");
+        }
+        let post = fixture.called("chat.postMessage").await;
+        assert_eq!(post["channel"], "CALLOWED");
+        assert_eq!(post["thread_ts"], "1000.000001");
+        let read = fixture.called("conversations.replies").await;
+        assert_eq!(read["ts"], "1000.000001");
+        assert_eq!(read["oldest"], "2000.000009");
+        assert_eq!(read["latest"], "2000.000009");
+        assert!(fixture.traces.try_recv().is_err(), "no second post to resolve receipt ambiguity");
+    }
+
+    let mut contradicted = bare.clone();
+    contradicted["message"] = json!({"thread_ts":"1000.000002"});
+    fixture.state.api_overrides.lock().await.insert("chat.postMessage", Json(contradicted).into_response());
+    assert_eq!(fixture.hub.send_repair(&output).await.unwrap_err().certainty, "uncertain");
+    let _ = fixture.called("chat.postMessage").await;
+    assert!(fixture.traces.try_recv().is_err(), "a contradictory receipt cannot be reinterpreted");
+
+    fixture.state.api_overrides.lock().await.insert("chat.postMessage", Json(bare).into_response());
+    assert_eq!(fixture.hub.effect("send", &[output]).await?, "2000.000009");
+    let _ = fixture.called("chat.postMessage").await;
+    assert!(fixture.traces.try_recv().is_err(), "ordinary messages do not require new readback");
+    fixture.hub.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slack_repair_multipart_needs_every_part_confirmed() -> anyhow::Result<()> {
+    let mut fixture = Fixture::new().await;
+    let (_peer, started) = fixture.start("ALOCAL").await;
+    started?;
+    fixture.state.rate_limited_post.store(2, Ordering::Relaxed);
+    let result = fixture.hub.send_repair(&repair_output("x".repeat(6_001))).await.unwrap_err();
+    assert_eq!(result.certainty, "uncertain");
+    for _ in 0..2 {
+        let post = fixture.called("chat.postMessage").await;
+        assert_eq!(post["thread_ts"], "1000.000001");
+        assert_eq!(post["blocks"][0]["text"]["text"], "x".repeat(3_000));
+    }
+    assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 2);
+    assert_eq!(fixture.store.get_meta("slack:output-last:repair:diagnosis")?, None);
+    fixture.hub.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slack_long_repair_requires_the_matching_bot_file_share_not_just_upload_completion() -> anyhow::Result<()> {
+    let mut fixture = Fixture::new().await;
+    let (_peer, started) = fixture.start("ALOCAL").await;
+    started?;
+    let text = "가".repeat(15_001);
+    let output = repair_output(&text);
+    let file = |share: Value| {
+        Json(json!({"ok":true,"file":{"id":"FOUTPUT","user":"UBOT","mode":"hosted","is_external":false,
+            "shares":{"public":{"CALLOWED":[share]}}}})).into_response()
+    };
+    for thread in [None, Some("1000.000002"), Some("1000.000001")] {
+        let mut share = json!({"ts":"2000.000009","team_id":"TLOCAL"});
+        if let Some(thread) = thread {
+            share["thread_ts"] = json!(thread);
+        }
+        fixture.state.api_overrides.lock().await.insert("files.info", file(share));
+        let result = fixture.hub.send_repair(&output).await;
+        if thread == Some("1000.000001") {
+            assert_eq!(result?, "file:FOUTPUT");
+        } else {
+            assert_eq!(result.unwrap_err().certainty, "uncertain");
+        }
+        assert_eq!(fixture.called("files.getUploadURLExternal").await["length"], text.len().to_string());
+        assert_eq!(fixture.called("upload-output").await, text);
+        let completed = fixture.called("files.completeUploadExternal").await;
+        assert_eq!(completed["channel_id"], "CALLOWED");
+        assert_eq!(completed["thread_ts"], "1000.000001");
+        assert_eq!(fixture.called("files.info").await["file"], "FOUTPUT");
+        assert!(fixture.traces.try_recv().is_err(), "a missing proof does not upload again");
+    }
+    assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 0);
+    fixture.hub.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slack_wire_effect_cannot_forge_a_repair_exemption_during_hibernation() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await;
+    let (_peer, started) = fixture.start("ALOCAL").await;
+    started?;
+    let root = SocketDir::new()?;
+    let client = GatewayClient::with_adapters(
+        &root, fixture.store.clone(), Arc::new(LifecycleFixture), fixture.hub.clone(),
+    ).await?;
+    let input = json!({"id":"original-repair","route":route(),"receivedAt":crate::store::now()?,"text":"/repair"});
+    assert!(fixture.store.admit_repair(&json!({"kind":"message","input":input}))?);
+    assert_eq!(fixture.store.claim_repair()?, Some(input.clone()));
+    fixture.store.set_meta(crate::store::HEAD_ROTATION, r#"{"mode":"hibernate","stage":"sleeping"}"#)?;
+    let mut forged = repair_output("Forged report");
+    forged["repair"] = json!(true);
+    forged["sourceId"] = input["id"].clone();
+    for (operation, error) in [("repair-report", "Unknown Gateway effect"), ("send", "HEAD is not awake")] {
+        let result = client.call("/effect", &json!({
+            "id":uuid::Uuid::new_v4().to_string(),"operation":operation,"repair":true,"args":[forged],
+        })).await?;
+        assert_eq!(result["certainty"], "rejected");
+        assert!(result["error"].as_str().is_some_and(|message| message.contains(error)), "{result}");
+    }
+    assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 0);
+    client.server.close().await?;
+    fixture.hub.stop().await?;
+    Ok(())
+}
+
 pub(super) async fn upload(
     State(state): State<SlackFixture>,
     headers: HeaderMap,

@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-use super::{PHYSICAL_ROUTE_FIELDS, Store, now, string};
+use super::{GATEWAY_REPAIR, INTERACTIVE_REPAIR, PHYSICAL_ROUTE_FIELDS, Store, now, string};
 
 pub(crate) fn history_gap(platform: &str) -> Result<Value> {
     let before = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros())?;
@@ -54,7 +54,8 @@ impl Store {
         {
             let mut queued = tx.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM gateway_events
-                 WHERE identity=?1 AND (delivered_at IS NULL OR delivery_error='rejected')),
+                 WHERE identity=?1 AND (delivered_at IS NULL OR delivery_error IN ('rejected',?4)
+                       OR delivery_error GLOB ?5)),
                  EXISTS(SELECT 1 FROM gateway_events
                  WHERE delivered_at IS NULL AND identity LIKE 'message:%'
                    AND json_extract(data,'$.input.messageId')=?2
@@ -72,7 +73,8 @@ impl Store {
                 let identity = format!("message:{}", string(&input, "id")?);
                 let id = string(&input, "messageId")?;
                 let (exact, original_pending): (bool, bool) = queued.query_row(
-                    params![identity, id, physical], |row| Ok((row.get(0)?, row.get(1)?)),
+                    params![identity, id, physical, GATEWAY_REPAIR, format!("{INTERACTIVE_REPAIR}*")],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 if exact {
                     continue;

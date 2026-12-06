@@ -562,7 +562,10 @@ The published npm package includes the Gateway and Host relay executables for it
 platform. For a source checkout or a GitHub source tarball, have stable Rust and Cargo,
 CMake, and a C compiler ready, then run the following from the repository root. Cargo builds
 the two executables using their respective `Cargo.lock` files; it does not build OMP.
-After editing Rust source, run `bun run build:native` to rebuild them.
+When Zig 0.15.2 is on PATH, the build also links the journal string scanner into
+the HEAD library; without Zig, source builds use the portable Rust scanner.
+Release builds require Zig; running the published package does not. After editing
+Rust or Zig source, run `bun run build:native` to rebuild.
 
 ```sh
 bun install --frozen-lockfile
@@ -1903,8 +1906,76 @@ use `!` instead of `/`.
 | `/stop` | Pauses the connected lane. In an unassigned conversation, reply to the routing question or the original message of a running request to identify the target. If assignment is pending alongside HEAD execution, or edits point to different lanes, the system gives guidance in the same conversation instead of stopping a target arbitrarily. |
 | `/stop head` | Stops shared HEAD work regardless of the current topic. |
 | `/stop <lane-id>` | Pauses only the specified lane if it is registered with this instance and authorized. |
-| `/resolve [input-id]` | Explicitly cancels **one** HEAD input already marked `uncertain` so later HEAD work can proceed. It does not rerun the original task or claim that it ran or completed. |
+| `/resolve [input-id]` | For a `submitted` HEAD input, verifies the exact original native-session evidence and settles it through the normal result path without replay if that evidence is conclusive; otherwise the input stays held. For an already `uncertain` input, explicitly cancels **one** so later HEAD work can proceed without claiming the original outcome. It never reruns the original task. |
+| `/resolve --stop <input-id>` | Stops only the exact running HEAD turn named by a live `/resolve` offer in the same conversation. It does not cancel later queued HEAD inputs or other lanes, and a stale offer, another conversation, or an input that is no longer that turn has no effect. |
 | `/resolve --lane <input-id>` | Explicitly cancels **one** exact `uncertain` input for the lane connected to the current conversation. It does not rerun the input, unpause the lane, or restart the Host. |
+
+**Automatic recovery:** Send `/repair` once (`!repair` in ordinary Slack messages).
+The Gateway opens a fresh stock OMP session with the configured login, supplies
+the [repair skill](../skills/repair/SKILL.md) and this instance's status, and
+returns the diagnosis to the same conversation. No extra key or task is needed.
+The configured workspace is the diagnosis target. The repair process runs
+separately so that project settings cannot relax the owner's approvals.
+If healthy, it changes nothing. A diagnosis is not permission to run a shell or edit
+the workspace. The Gateway currently offers one automatic correction: recreate
+this instance’s **missing `stateDir/logs` directory**. The report names the target
+and the condition for acting. Only after that report is confirmed in the original
+conversation and OMP permits the exact action does the Gateway recheck the
+condition, create the directory without replacing anything, and verify its
+identity, owner and `0700` mode. This verifies the directory, not the health of
+HEAD. Other faults are reported as blocked; model text alone never proves a repair.
+The session closes automatically. Reporting does not wake a hibernating HEAD.
+
+Use `/repair answer <ticket> <value>` **only** when OMP asks a question
+(including a read of the packaged diagnostic guide under a restrictive profile), or
+`/repair close` to interrupt. Neither ordinary messages nor other conversations
+can approve this run. An interruption does not undo a change already made or
+resend an uncertain operation. Only one recovery runs per Gateway. After
+initial messenger readiness, HEAD need not be connected; the Gateway and
+messenger still need to be running.
+At close, the Gateway checks the repair session and the private daemon it could
+identify. An unconfirmed daemon identity or exit holds the next repair. Stock
+OMP does not enumerate detached startup attempts that have not opened a socket,
+so this check is not proof that every possible worker has exited.
+For Kakao, the bridge must attest the owner's original text with `originalText: true`;
+a bridge without this evidence still supports ordinary chat but cannot launch recovery.
+
+If a HEAD request stays `submitted` and later requests stay `pending`, `/status`
+shows the time since attachment or the last observed native HEAD event while
+attached. Silence is not proof of a provider error or a safe retry. Send
+`/resolve <input-id>` in that conversation (Slack: `!resolve <input-id>`). It first
+checks the exact original session evidence for that request without changing
+anything, including the request and receipt identity, session and execution
+generation, host process identity, the cursor recorded before the prompt was
+submitted, and current native quiescence. If a terminal result is recorded after
+that cursor, even when the terminal event was lost, the input is settled through
+the normal result path (delivering its recorded answer when there is one) and
+later queued HEAD work may proceed; the prompt is not submitted again.
+Missing, mismatched, stale, or non-quiescent evidence leaves the input held, and
+the reply says it remains held; it is not silently cancelled or reported as failed.
+A bare `/resolve` while only submitted inputs exist is diagnostic: it names the
+held input and points to `/resolve <input-id>` for inspection; it neither settles
+nor cancels the input, even when the evidence could settle it.
+
+When `/resolve <input-id>` finds the named input's turn still running as the only
+streaming HEAD work, that reply offers `/resolve --stop <input-id>` in the same
+conversation. Send that exact confirmation there to stop only that turn; later
+pending HEAD work and other lanes are not cancelled, and later queued HEAD work
+may then proceed in order. The command is accepted only after that live offer, on
+the same runtime admission, and for the same request. A new or different
+conversation cannot authorize the stop. A wrong conversation, a stale offer
+after restart or generation change, or an input that already settled or became
+`uncertain` changes nothing. A submitted input that becomes `uncertain` is not
+cancelled by `/resolve <input-id>`, including when the same control is redelivered.
+Use `/stop head` only if you also intend to cancel queued HEAD work (on Slack:
+`!stop head`). `omp-sa stop main` is a graceful service shutdown, not a turn
+interrupt.
+
+For a long provider retry, inspect `retry.maxDelayMs`, `retry.waitForUsageReset`
+and `retry.fallbackChains` in the OMP profile used by HEAD. The delay cap applies
+per wait, not to the whole turn. A zero cap disables the limit, and opting to wait
+for an account limit to reset can allow a wait beyond that cap. A `credential_pin`
+alone does not show that a retry was scheduled.
 
 If the topic **assignment** itself is uncertain, the original conversation shows
 the assignment ID. Check the actual thread and delivery result, then clear the hold
@@ -2015,6 +2086,25 @@ answers are rejected. This does not roll back consumed approvals or external
 effects. Uncertain delivery, shutdown, and startup are not automatically repeated
 for the same request; check the state and the original receipt.
 
+A `submitted` input is not yet `uncertain`. `/status` shows it and how long the
+native turn has been attached or silent. Send `/resolve <input-id>` in the same
+conversation; it reads the exact original session evidence before changing
+anything. A terminal result recorded after the cursor saved before prompt
+submission, with matching request and receipt identity, session, execution
+generation, host process, and a settled native session, is settled through the
+normal result path (delivering its recorded answer when there is one), and later
+queued HEAD work proceeds without resubmitting the prompt. If any of that evidence
+is missing, mismatched, stale, or the session is not quiescent, the input stays
+held and the reply says so. It is never silently cancelled or converted to a
+failure. A submitted input that becomes `uncertain` is not cancelled by
+`/resolve <input-id>`, including redelivery of the same control.
+When the named input is still the only streaming HEAD turn, that reply offers
+`/resolve --stop <input-id>`. The confirmation works only in the same
+conversation, only after the live offer and on that runtime admission, and only
+for the named turn. It stops just that turn; later queued HEAD inputs and other
+lanes are not cancelled. A wrong conversation, a stale offer, or an input that has
+already settled or become `uncertain` has no effect.
+
 An `uncertain` input continues to block later inputs to the same target without an
 automatic retry. HEAD may first attempt the evidence-based automatic recovery
 described below. If the result still cannot be determined, only the operator’s
@@ -2023,14 +2113,16 @@ held input ID. If there is more than one hold, `/resolve` without an ID is rejec
 rather than arbitrarily picking the latest one.
 `/resolve` does not resubmit the original work or claim a result. It tells the
 conversation only that the input was closed, then immediately drains the queue
-again. If you still need the same work, send a new request. Resolution does not
-change the native session, so it works even if HEAD is busy or native state cannot
-be verified. The cancellation target is durably pinned before applying the effect,
-so a restart mid-operation does not select a different request. Clearing a stored
-hold and stopping native execution are separate. Once native OMP is confirmed idle,
-the system also clears the in-memory state for the canceled admission and runs
-subsequent work while continuing to check the results of other admitted inputs.
-In ordinary Slack messages, use `!resolve [input-id]`.
+again. If you still need the same work, send a new request. Manual closure of an
+already `uncertain` input does not change the native session, so it works even if
+HEAD is busy or native state cannot be verified. The cancellation target is durably
+pinned before applying the effect, so a restart mid-operation does not select a
+different request. Clearing a stored hold and stopping native execution are
+separate. Once native OMP is confirmed idle, the system also clears the in-memory
+state for the canceled admission and runs subsequent work while continuing to
+check the results of other admitted inputs.
+In ordinary Slack messages, use `!resolve [input-id]`; the exact stop confirmation
+is `!resolve --stop <input-id>`.
 
 For a lane, find the uncertain input ID via `/status` in the connected conversation.
 Check the original session and external effects first. If you choose to close the

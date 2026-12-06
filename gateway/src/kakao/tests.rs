@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use axum::{
     Json, Router,
     extract::{RawQuery, State},
@@ -236,6 +236,51 @@ fn route() -> Value {
 }
 
 #[tokio::test]
+async fn kakao_repair_requires_original_provenance_and_never_replays_a_rebuilt_inbox() -> Result<()> {
+    let fixture = Fixture::start().await?;
+    fixture.baseline().await?;
+    let now = crate::store::now()?;
+    let row = |id, log, text| {
+        let mut row = owner_row(id, log, text);
+        row["receivedAtMs"] = json!(now);
+        row["originalText"] = json!(true);
+        row
+    };
+    fixture.add(row(2, "11", "/repair"));
+    fixture.add(row(3, "11", "/repair"));
+    let mut legacy_bridge = row(4, "14", "/repair close");
+    legacy_bridge.as_object_mut().unwrap().remove("originalText");
+    fixture.add(legacy_bridge);
+    let mut forwarded = row(5, "15", "/repair answer ticket yes");
+    forwarded["originalText"] = json!(false);
+    fixture.add(forwarded);
+    fixture.add(row(6, "15", "/repair answer ticket yes"));
+    fixture.add(row(7, "16", "/repair\tCompare  😀\n  details  "));
+    fixture.add(row(8, "12", " /repair "));
+    let ordinary = fixture.next_event().await?;
+    assert_eq!(ordinary["input"]["messageId"], "12");
+    let claimed = fixture.store.claim_repair()?.context("original Kakao repair")?;
+    assert_eq!(claimed["messageId"], "11");
+    assert_eq!(claimed["routingText"], "/repair");
+    assert_eq!(claimed["route"], route());
+    let follow_up = fixture.store.claim_repair()?.context("Kakao repair follow-up")?;
+    assert_eq!(follow_up["messageId"], "16");
+    assert_eq!(follow_up["routingText"], "/repair Compare  😀\n  details  ");
+    assert!(fixture.store.claim_repair()?.is_none());
+
+    {
+        let mut generation = fixture.bridge.generation.lock().expect("generation");
+        let mut inbox = fixture.bridge.inbox.lock().expect("inbox");
+        *generation = "gen-2".into();
+        *inbox = vec![row(1, "21", "/repair close"), row(2, "22", "ordinary restored input")];
+    }
+    let restored = fixture.next_event().await?;
+    assert_eq!(restored["input"]["messageId"], "22");
+    assert!(fixture.store.claim_repair()?.is_none());
+    fixture.hub.stop().await
+}
+
+#[tokio::test]
 async fn admits_owner_messages_once_and_ignores_others() -> Result<()> {
     let fixture = Fixture::start().await?;
     fixture.baseline().await?;
@@ -372,6 +417,7 @@ fn inbound_requires_exact_owner_identity() -> Result<()> {
         sender_id: sender.into(),
         text: text.into(),
         received_at_ms: 1,
+        original_text: Value::Null,
     };
     assert!(policy.inbound(&item("777", "42", "5", "hi")).is_some());
     assert!(policy.inbound(&item("777", "43", "5", "hi")).is_none());

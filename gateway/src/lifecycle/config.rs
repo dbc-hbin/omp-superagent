@@ -19,6 +19,9 @@ pub(super) const RESTART_CONFIG_ENV: &str = "OMP_SUPERAGENT_RESTART_CONFIG_SHA25
 pub(super) const RUNNER_CONFIG_ENV: &str = "OMP_SUPERAGENT_RUNNER_CONFIG_SHA256";
 pub(super) const GATEWAY_START_CONFIG_ENV: &str = "OMP_SUPERAGENT_GATEWAY_START_CONFIG_SHA256";
 
+const GATEWAY_TOKEN_ENV: &str = "OMP_SUPERAGENT_GATEWAY_TOKEN";
+const LEGACY_REPAIR_KEY_ENV: &str = "OMP_SUPERAGENT_REPAIR_API_KEY";
+
 const fn default_head_idle_ms() -> u64 {
     30 * 60 * 1000
 }
@@ -237,27 +240,15 @@ impl LifecycleConfig {
     }
 
     pub(super) fn head_environment(&self) -> BTreeMap<OsString, OsString> {
-        let mut environment: BTreeMap<_, _> = env::vars_os().collect();
-        for name in self
-            .messenger_credentials
-            .iter()
-            .chain(self.voice_credential.iter())
-        {
-            environment.remove(&OsString::from(name));
-        }
-        for name in [
-            "OMP_RPC_SOCKET",
-            "OMP_SUPERAGENT_HOST_SOCKET",
-            "OMP_SUPERAGENT_NATIVE_SOCKET",
-            "OMP_SUPERAGENT_HOST_CONFIG",
-            "OMP_SUPERAGENT_GATEWAY_TOKEN",
-            RESTART_CONFIG_ENV,
-            RUNNER_CONFIG_ENV,
-            GATEWAY_START_CONFIG_ENV,
-        ] {
-            environment.remove(&OsString::from(name));
-        }
-        environment
+        head_environment_from(env::vars_os().collect(), self.messenger_environment_keys())
+    }
+
+    fn messenger_environment_keys(&self) -> impl Iterator<Item = &str> + Clone {
+        self.messenger_credentials.iter().chain(self.voice_credential.iter()).map(String::as_str)
+    }
+
+    pub(super) fn repair_environment(&self) -> (BTreeMap<OsString, OsString>, Vec<String>) {
+        repair_environment_from(env::vars_os().collect(), self.messenger_environment_keys())
     }
 
     pub(super) fn config_hash(&self) -> Result<String> {
@@ -266,6 +257,105 @@ impl LifecycleConfig {
 
     pub(super) fn matches_config_hash(&self, expected: &str) -> bool {
         self.config_hash().is_ok_and(|actual| actual == expected)
+    }
+}
+
+fn head_environment_from<'a>(
+    mut environment: BTreeMap<OsString, OsString>,
+    messenger_keys: impl Iterator<Item = &'a str>,
+) -> BTreeMap<OsString, OsString> {
+    for name in messenger_keys.chain([
+        "OMP_RPC_SOCKET", "OMP_SUPERAGENT_HOST_SOCKET", "OMP_SUPERAGENT_NATIVE_SOCKET",
+        "OMP_SUPERAGENT_HOST_CONFIG", GATEWAY_TOKEN_ENV, RESTART_CONFIG_ENV, RUNNER_CONFIG_ENV,
+        GATEWAY_START_CONFIG_ENV, LEGACY_REPAIR_KEY_ENV,
+    ]) {
+        environment.remove(OsStr::new(name));
+    }
+    environment
+}
+
+fn repair_environment_from<'a>(
+    environment: BTreeMap<OsString, OsString>,
+    messenger_keys: impl Iterator<Item = &'a str> + Clone,
+) -> (BTreeMap<OsString, OsString>, Vec<String>) {
+    let protected: Vec<OsString> = messenger_keys.clone().chain([GATEWAY_TOKEN_ENV, LEGACY_REPAIR_KEY_ENV])
+        .filter_map(|name| environment.get(OsStr::new(name)).filter(|value| !value.is_empty()).cloned())
+        .collect();
+    let mut environment = head_environment_from(environment, messenger_keys);
+    environment.retain(|name, value| {
+        let name = name.as_bytes();
+        // Keep the original stock profile, auth broker and provider environment,
+        // not inherited loader, shell, tool bridge or service bootstrap controls.
+        ![b"OMP_SUPERAGENT_".as_slice(), b"PI_SUPERAGENT_", b"OMP_SA_REPAIR_", b"PI_SA_REPAIR_",
+            b"LD_", b"DYLD_", b"BUN_", b"GIT_", b"BASH_FUNC_", b"OMP_TOOL_BRIDGE_", b"PI_TOOL_BRIDGE_"]
+            .iter().any(|prefix| name.starts_with(prefix))
+            && !matches!(name, b"ENV" | b"BASH_ENV" | b"SHELLOPTS" | b"BASHOPTS" | b"PWD"
+                | b"NODE_OPTIONS" | b"NODE_PATH" | b"PI_RPC_SOCKET" | b"OMP_BASH_SESSION" | b"PI_BASH_SESSION")
+            && !protected.contains(value)
+    });
+    if let Some(search) = environment.get_mut(OsStr::new("PATH")) {
+        // Relative entries are resolved anew after stock --cwd, and would
+        // surrender helper lookup to the workspace being inspected.
+        let directories = env::split_paths(search.as_os_str()).filter(|directory| directory.is_absolute());
+        *search = env::join_paths(directories).unwrap_or_default();
+        if search.is_empty() {
+            *search = OsString::from("/usr/bin:/bin");
+        }
+    }
+    // Native auth (including an unaliased broker token) follows the owner's
+    // stock profile. Do not echo credential values already known to the adapter.
+    let mut secrets: Vec<_> = protected.into_iter().filter_map(|value| value.into_string().ok()).collect();
+    for (name, value) in &environment {
+        if ["_TOKEN", "_API_KEY", "_SECRET", "_PASSWORD", "_ACCESS_KEY"].iter()
+            .any(|suffix| name.as_bytes().ends_with(suffix.as_bytes()))
+            && let Some(value) = value.to_str().filter(|value| !value.is_empty())
+        {
+            secrets.push(value.to_owned());
+        }
+    }
+    (environment, secrets)
+}
+
+#[cfg(test)]
+mod repair_credentials_tests {
+    use super::*;
+
+    #[test]
+    fn repair_keeps_native_auth_but_strips_messenger_aliases_and_bootstrap() {
+        let source = |broker| BTreeMap::from([
+            ("BOT_TOKEN", "fixture-messenger"),
+            ("VOICE_TOKEN", "fixture-voice"),
+            (GATEWAY_TOKEN_ENV, "fixture-gateway"),
+            (LEGACY_REPAIR_KEY_ENV, "fixture-obsolete"),
+            ("OPENAI_API_KEY", "fixture-provider"),
+            ("OMP_AUTH_BROKER_TOKEN", broker),
+            ("OMP_PROFILE", "owner"),
+            ("OMP_SUPERAGENT_ROLE", "head"),
+            ("OMP_RPC_SOCKET", "/head.sock"),
+            ("UNKNOWN_ALIAS", "fixture-gateway"),
+            ("PATH", ".:/usr/bin:scripts::/opt/owner/bin"),
+            ("BUN_BE_BUN", "1"),
+            ("NODE_OPTIONS", "--require ./bootstrap.cjs"),
+            ("DYLD_INSERT_LIBRARIES", "/fixture/loader"),
+            ("GIT_CONFIG_PARAMETERS", "fixture-config"),
+            ("PI_TOOL_BRIDGE_URL", "fixture-tool-bridge"),
+            ("OMP_SA_REPAIR_GATE", "/fixture/old-attempt"),
+        ].map(|(name, value)| (OsString::from(name), OsString::from(value))));
+        let keys = ["BOT_TOKEN", "VOICE_TOKEN"].into_iter();
+        let (repair, secrets) = repair_environment_from(source("fixture-broker"), keys.clone());
+        assert_eq!(repair, BTreeMap::from([
+            ("OPENAI_API_KEY", "fixture-provider"), ("OMP_AUTH_BROKER_TOKEN", "fixture-broker"),
+            ("OMP_PROFILE", "owner"), ("PATH", "/usr/bin:/opt/owner/bin"),
+        ].map(|(name, value)| (OsString::from(name), OsString::from(value)))));
+        assert!(secrets.iter().any(|value| value == "fixture-messenger"));
+        assert!(secrets.iter().any(|value| value == "fixture-broker"));
+        for alias in ["fixture-messenger", "fixture-voice", "fixture-gateway", "fixture-obsolete"] {
+            let (repair, _) = repair_environment_from(source(alias), keys.clone());
+            assert!(!repair.contains_key(OsStr::new("OMP_AUTH_BROKER_TOKEN")));
+            let head = head_environment_from(source(alias), keys.clone());
+            assert_eq!(head.get(OsStr::new("OMP_AUTH_BROKER_TOKEN")).and_then(|value| value.to_str()), Some(alias));
+            assert!(head.contains_key(OsStr::new("OMP_SUPERAGENT_ROLE")));
+        }
     }
 }
 

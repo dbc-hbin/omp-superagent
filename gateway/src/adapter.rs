@@ -76,6 +76,9 @@ pub trait Adapter: Send + Sync {
     async fn start(&self) -> Result<()>;
     async fn stop(&self) -> Result<()>;
     async fn effect(&self, operation: &str, args: &[Value]) -> Result<Value, EffectError>;
+    async fn send_repair(&self, output: &Value) -> Result<Value, EffectError> {
+        self.effect("send", std::slice::from_ref(output)).await
+    }
     async fn send_result_attachment(
         &self,
         _: &Value,
@@ -168,6 +171,13 @@ impl Context {
         self.ready.clone().wait_for(|v| *v).await?;
         Ok(())
     }
+    pub(crate) fn repair_epoch(&self) -> &str {
+        self.store.repair_epoch()
+    }
+
+    pub(crate) fn repair_arrival(&self) -> Option<i64> {
+        if *self.ready.borrow() { crate::store::now().ok() } else { None }
+    }
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         self.store.get_meta(key)
     }
@@ -254,7 +264,12 @@ impl Context {
         .then_some(key)
     }
     pub fn admit(&self, event: Value) -> Result<bool> {
-        self.admit_event(event, None)
+        self.admit_event(event, None, false)
+    }
+
+    /// Called only for a fresh original command verified by the transport.
+    pub(crate) fn admit_repair(&self, event: Value) -> Result<bool> {
+        self.admit_event(event, None, true)
     }
 
     pub(crate) fn admit_slack_message(
@@ -262,9 +277,10 @@ impl Context {
         event: Value,
         legacy: Option<&Value>,
         admit_fresh: bool,
+        repair: bool,
     ) -> Result<bool> {
         ensure!(self.platform == "slack", "Slack source crossed platform boundary");
-        self.admit_event(event, Some((legacy, admit_fresh)))
+        self.admit_event(event, Some((legacy, admit_fresh)), repair)
     }
 
     pub(crate) fn slack_admitted_input(&self, input: &Value, legacy: Option<&Value>) -> Result<Option<Value>> {
@@ -277,8 +293,9 @@ impl Context {
         self.store.slack_admitted_input(input, legacy)
     }
 
-    fn admit_event(&self, event: Value, slack: Option<(Option<&Value>, bool)>) -> Result<bool> {
+    fn admit_event(&self, event: Value, slack: Option<(Option<&Value>, bool)>, repair: bool) -> Result<bool> {
         let hub = self.hub()?;
+        ensure!(!repair || event["kind"] == "message", "Repair requires an original message or invocation");
         let (route, message_id) = match event["kind"].as_str() {
             Some("message") => (
                 &event["input"]["route"],
@@ -306,9 +323,13 @@ impl Context {
         );
         self.rooms.owner_route(route)?;
         let fresh = match slack {
-            Some((legacy, admit_fresh)) => self.store.admit_slack_message(&event, legacy, admit_fresh)?,
+            Some((legacy, admit_fresh)) => self.store.admit_slack_message(&event, legacy, admit_fresh, repair)?,
+            None if repair => self.store.admit_repair(&event)?,
             None => self.store.admit(&event)?,
         };
+        if repair {
+            return Ok(fresh);
+        }
         if fresh && let Some(id) = message_id {
             let target = json!({"route":route, "messageId":id});
             let owner = Arc::clone(&hub);
@@ -507,6 +528,11 @@ impl Hub {
     pub(crate) async fn send_group(&self, output: Value) -> Result<Value, EffectError> {
         let adapter = self.for_route(&output["route"])?;
         adapter.effect("sendGroup", &[output]).await
+    }
+
+    pub(crate) async fn send_repair(&self, output: &Value) -> Result<Value, EffectError> {
+        let route = self.authorize_effect("send", std::slice::from_ref(output))?;
+        self.for_route(route)?.send_repair(output).await
     }
 
     pub(crate) async fn send_result_attachment(

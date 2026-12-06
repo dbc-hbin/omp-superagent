@@ -14,8 +14,8 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function bridge(): ReferenceBridge {
-  const started = startReferenceBridge({ token, ownerChatId: destination.chatId, ownerId: destination.ownerId, botUserId: destination.botUserId });
+function bridge(demo = false): ReferenceBridge {
+  const started = startReferenceBridge({ token, ownerChatId: destination.chatId, ownerId: destination.ownerId, botUserId: destination.botUserId, demo });
   bridges.push(started);
   return started;
 }
@@ -50,6 +50,23 @@ test("inbox holds only the owner's one-to-one messages and honours the page limi
   for (let i = 3; i < 10; i++) b.inject({ logId: String(i), text: "owner" });
   const limited = await page(b, `after=0&generation=${b.generation}&limit=3`);
   expect(limited.messages.map(row => row.logId)).toEqual(["3", "4", "5"]);
+});
+
+test("demo Kakao messages cannot manufacture original text provenance", async () => {
+  const b = bridge(true);
+  const response = await fetch(
+    b.url + "/demo/owner-message",
+    { method: "POST", headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ logId: "51", text: "/repair close", originalText: true }) },
+  );
+  expect(await response.json()).toEqual({ id: 1 });
+  // Only the direct fixture can explicitly model a source bit from native evidence.
+  b.inject({ logId: "51", text: "/repair close", originalText: true });
+  b.inject({ logId: "52", text: "/repair close", originalText: true });
+  const observed = await page(b, "after=0&generation=" + b.generation + "&limit=50");
+  expect(observed.messages.map(row => [row.logId, row.originalText])).toEqual([
+    ["51", undefined], ["52", true],
+  ]);
 });
 
 test("requests need exactly the token and no forwarding or browser headers", async () => {

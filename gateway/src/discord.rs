@@ -363,12 +363,15 @@ impl State {
     }
 
     fn admit(&self, event: Value) -> Effect<()> {
+        self.admit_event(event, false)
+    }
+
+    fn admit_event(&self, event: Value, repair: bool) -> Effect<()> {
         if self.stopping.load(Ordering::Acquire) {
             return Err(EffectError::rejected("Discord admission is stopping"));
         }
-        self.ctx
-            .admit(event)
-            .map(|_| ())
+        let result = if repair { self.ctx.admit_repair(event) } else { self.ctx.admit(event) };
+        result.map(|_| ())
             .map_err(|_| broken("Discord durable admission could not be confirmed"))
     }
 

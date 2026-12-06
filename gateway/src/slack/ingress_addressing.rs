@@ -118,17 +118,25 @@ pub(super) fn verifies_unaddressed_body(source: &Value, text: &str, written_choi
 /// Count only the leading UTF-16 units corroborated by ordinary unstyled text runs.
 /// Rich links, quotes and shared content cannot substitute for the written body.
 pub(super) fn written_prefix(source: &Value, text: &str) -> Option<usize> {
+    written_prefix_evidence(source, text).map(|(prefix, _)| prefix)
+}
+
+pub(super) fn verifies_written_body(source: &Value, text: &str) -> bool {
+    written_prefix_evidence(source, text).is_some_and(|(_, complete)| complete)
+}
+
+fn written_prefix_evidence(source: &Value, text: &str) -> Option<(usize, bool)> {
     unprotected_start(text)?;
     // An unescaped angle token is mrkdwn (for example a link or mention), not
     // a literal path character. Entity-escaped angle characters remain data.
     let literal = text.split(['<', '`']).next()?;
     let decoded = unescape_mrkdwn(literal);
+    let untruncated = literal.len() == text.len();
     if has_no_blocks(source) {
-        return Some(decoded.encode_utf16().count());
+        return Some((decoded.encode_utf16().count(), untruncated));
     }
     let (sections, only_block) = first_rich_block(source)?;
     let mut remaining = decoded.as_ref();
-    let untruncated = literal.len() == text.len();
     let mut exact = only_block && untruncated;
     // A section boundary supplies no bytes: even a newline must match a run.
     'sections: for section in sections {
@@ -152,11 +160,11 @@ pub(super) fn written_prefix(source: &Value, text: &str) -> Option<usize> {
         }
     }
     if exact && remaining.is_empty() {
-        return Some(decoded.encode_utf16().count());
+        return Some((decoded.encode_utf16().count(), true));
     }
     // A raw fallback cannot turn a partial line into an entire directive.
     let matched = decoded.get(..decoded.len() - remaining.len())?;
-    Some(matched.rsplit_once('\n').map_or(0, |(prefix, _)| prefix.encode_utf16().count() + 1))
+    Some((matched.rsplit_once('\n').map_or(0, |(prefix, _)| prefix.encode_utf16().count() + 1), false))
 }
 
 fn starts_workspace_header(text: &str) -> bool {

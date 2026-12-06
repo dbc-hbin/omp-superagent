@@ -120,10 +120,13 @@ Owner controls in chat (not shell commands):
   /stop [head|LANE_ID]          Stop work, not the service. Pause the bound lane, or reply to select a
                                 pending placement or active request. Use /stop head for the global stop.
   /resume                       Resume the lane bound to this chat, not HEAD.
+  /repair                       Diagnose and report; restore a missing private logs directory if verified.
+                                Uses the existing OMP login and closes automatically. /repair close interrupts.
   /restart                      Interrupt HEAD work and restart Gateway and HEAD with the same session and
                                 memory profile. Independent lanes stay running; interrupted prompts are not replayed.
-  /resolve [INPUT_ID]           Close one uncertain HEAD input without retrying it. Use /status to find its ID;
-                                the ID is required if several are held. This does not establish task success.
+  /resolve [INPUT_ID]           Inspect a submitted HEAD request by exact ID in its original chat, without replay.
+                                For uncertain requests, close one as cancelled; specify its ID if several are held.
+  /resolve --stop INPUT_ID      Confirm a current offer in this chat to interrupt only that HEAD request.
   /resolve --lane INPUT_ID      Close one exact uncertain input in this chat's bound lane, without replay.
 
 Capabilities to request from HEAD in chat (not CLI subcommands):

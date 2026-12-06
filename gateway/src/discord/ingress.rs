@@ -84,6 +84,19 @@ pub(super) fn authorized_message(message: &Message, route: &Route) -> bool {
         && message.matches(route)
 }
 
+pub(super) fn written_repair(raw: &Value) -> bool {
+    raw["content"].as_str().is_some_and(|text| crate::commands::repair_text(text, "/repair").is_some())
+        && raw["type"] == 0
+        && raw["author"]["system"] != true
+        && raw["edited_timestamp"].is_null()
+        && raw["message_reference"].is_null() && raw["referenced_message"].is_null()
+        && raw["flags"].as_u64().unwrap_or_default() & ((1 << 13) | (1 << 14)) == 0
+        && ["attachments", "embeds", "message_snapshots", "sticker_items", "stickers", "poll",
+            "application_id", "interaction_metadata", "components"].iter().all(|field| {
+                raw[*field].is_null() || raw[*field].as_array().is_some_and(Vec::is_empty)
+            })
+}
+
 fn message_input(message: &Message, route: &Route) -> Option<Value> {
     let attachments = attachment_values(message);
     if message.content.trim().is_empty() && attachments.is_empty() {

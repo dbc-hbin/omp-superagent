@@ -1,7 +1,7 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt, sync::TryLockError, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -14,6 +14,8 @@ use super::{PHYSICAL_ROUTE_FIELDS, Store, json_equal, now, string};
 
 mod history;
 pub(super) mod recovery;
+#[cfg(test)]
+mod repair_claim_tests;
 mod slack;
 pub(crate) use history::history_gap;
 use slack::{SlackSource, recorded_slack_head_input, restore_slack_clock};
@@ -82,9 +84,33 @@ enum Admission<'a> {
     Slack { source: SlackSource<'a>, legacy: Option<&'a Value>, admit_fresh: bool },
 }
 
+// Private dispositions, not HEAD errors. delivered_at keeps both out of HEAD.
+// The old diagnostic-only value is history evidence, never an interactive claim.
+const GATEWAY_REPAIR: &str = "gateway-repair";
+const INTERACTIVE_REPAIR: &str = "gateway-repair:";
+
+#[derive(Debug)]
+struct RepairClaimContended;
+
+impl fmt::Display for RepairClaimContended {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Gateway repair claim is contended before taking an attempt")
+    }
+}
+
+impl std::error::Error for RepairClaimContended {}
+
 impl Store {
+    pub(crate) fn repair_epoch(&self) -> &str {
+        &self.repair_epoch
+    }
+
     pub fn admit(&self, event: &Value) -> Result<bool> {
-        self.admit_event(event, Admission::Ordinary)
+        self.admit_event(event, Admission::Ordinary, false)
+    }
+
+    pub(crate) fn admit_repair(&self, event: &Value) -> Result<bool> {
+        self.admit_event(event, Admission::Ordinary, true)
     }
 
     pub(crate) fn admit_slack_message(
@@ -92,21 +118,24 @@ impl Store {
         event: &Value,
         legacy: Option<&Value>,
         admit_fresh: bool,
+        repair: bool,
     ) -> Result<bool> {
         ensure!(event["kind"] == "message", "Invalid Slack Gateway event");
         let source = SlackSource::from_input(&event["input"])?;
-        self.admit_event(event, Admission::Slack { source, legacy, admit_fresh })
+        self.admit_event(event, Admission::Slack { source, legacy, admit_fresh }, repair)
     }
 
     pub(crate) fn admit_group(&self, request: &GroupRequest, daily_limit: u64) -> Result<bool> {
         self.admit_event(
             &serde_json::json!({"kind": "group", "request": request}),
             Admission::Group(daily_limit),
+            false,
         )
     }
 
-    fn admit_event(&self, event: &Value, admission: Admission<'_>) -> Result<bool> {
+    fn admit_event(&self, event: &Value, admission: Admission<'_>, repair: bool) -> Result<bool> {
         let kind = string(event, "kind")?;
+        ensure!(!repair || kind == "message", "Invalid Gateway repair input");
         let key = match kind {
             "message" => format!("message:{}", string(&event["input"], "id")?),
             "answer" => format!("answer:{}", string(event, "approvalId")?),
@@ -153,6 +182,16 @@ impl Store {
             if !admit_fresh {
                 return Ok(false);
             }
+        } else if repair {
+            let input = &event["input"];
+            // Discord history can already have been admitted directly by HEAD
+            // (also in DMs). Never turn an existing owner source into new work.
+            if let Some(saved) = recorded_owner_input(&tx, string(input, "id")?)? {
+                let recorded = serde_json::json!({"kind":"message","input":saved});
+                ensure!(json_equal(&identity(recorded)?, &identity(event.clone())?, false),
+                    "Gateway ingress identity conflict");
+                return Ok(false);
+            }
         }
         let received_at = now()?;
         if let Admission::Group(limit) = admission {
@@ -176,17 +215,98 @@ impl Store {
             }
         }
         tx.execute(
-            "INSERT INTO gateway_events(identity,data,received_at) VALUES (?,?,?)",
-            params![key, serialized, received_at],
+            "INSERT INTO gateway_events(identity,data,received_at,delivered_at,delivery_error)
+             VALUES (?,?,?,?,?)",
+            params![key, serialized, received_at, repair.then_some(received_at),
+                repair.then(|| format!("{INTERACTIVE_REPAIR}{}", self.repair_epoch))],
         )?;
         if history_recovery {
             record_history_sequence(&tx)?;
         }
         tx.commit()?;
-        if kind != "reconnect" || history_recovery {
+        if repair {
+            self.repair.notify_one();
+        } else if kind != "reconnect" || history_recovery {
             self.ingress.notify_one();
         }
         Ok(true)
+    }
+
+    /// Only this Store's admitted inputs can become work. Prior-boot and
+    /// diagnostic receipts still deduplicate sources, including unclaimed ones.
+    #[cfg(test)]
+    pub(crate) fn claim_repair(&self) -> Result<Option<Value>> {
+        self.claim_repair_after(&mut 0)
+    }
+
+    pub(crate) fn repair_claim_contended(error: &anyhow::Error) -> bool {
+        error.is::<RepairClaimContended>()
+    }
+
+    pub(crate) fn claim_repair_after(&self, considered: &mut i64) -> Result<Option<Value>> {
+        // Never block the async repair reader behind another user's SQLite
+        // busy wait. The shared connection's ordinary timeout is unchanged.
+        let mut db = match self.db.try_lock() {
+            Ok(db) => db,
+            Err(TryLockError::WouldBlock) => return Err(RepairClaimContended.into()),
+            Err(TryLockError::Poisoned(_)) => bail!("Gateway coordination database lock was poisoned"),
+        };
+        let previous = db.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, u64>(0))?;
+        db.busy_timeout(Duration::ZERO)?;
+        let result = self.claim_repair_transaction(&mut db, considered);
+        db.busy_timeout(Duration::from_millis(previous))?;
+        result
+    }
+
+    fn claim_repair_transaction(&self, db: &mut Connection, considered: &mut i64) -> Result<Option<Value>> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| {
+            if matches!(&error, rusqlite::Error::SqliteFailure(inner, _)
+                if matches!(inner.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
+            {
+                anyhow::Error::new(error).context(RepairClaimContended)
+            } else {
+                error.into()
+            }
+        })?;
+        let row = tx.query_row(
+            "SELECT sequence,data FROM gateway_events
+             WHERE delivery_error=? AND attempted_at IS NULL AND sequence>? ORDER BY sequence LIMIT 1",
+            params![format!("{INTERACTIVE_REPAIR}{}", self.repair_epoch), *considered],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        ).optional()?;
+        let Some((sequence, data)) = row else { return Ok(None) };
+        // If an attempted write/commit loses its receipt, the single live
+        // reader must not execute this source even if SQLite later shows it
+        // unattempted. The repair epoch separately excludes it after reboot.
+        *considered = sequence;
+        let mut event: Value = serde_json::from_str(&data)?;
+        let input = event["input"].take();
+        tx.execute("UPDATE gateway_events SET attempted_at=? WHERE sequence=?", params![now()?, sequence])?;
+        tx.commit()?;
+        Ok(Some(input))
+    }
+
+    pub(super) fn require_repair_claim(&self, tx: &Transaction<'_>, input: &Value) -> Result<()> {
+        // The repair workflow may spend ten minutes after booting the native
+        // session. Allow the preceding claim/start and terminal close/notice.
+        const CLAIM_LIMIT_MS: i64 = 670_000;
+        let rejected = || crate::adapter::EffectError::rejected("No current Gateway repair claim for this receipt");
+        let row = tx.query_row(
+            "SELECT data,received_at,attempted_at FROM gateway_events
+             WHERE identity=? AND delivery_error=? AND attempted_at IS NOT NULL",
+            params![format!("message:{}", string(input, "id")?), format!("{INTERACTIVE_REPAIR}{}", self.repair_epoch)],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+        ).optional()?;
+        let (saved, admitted_at, claimed_at) = row.ok_or_else(rejected)?;
+        let saved: Value = serde_json::from_str(&saved)?;
+        let sent_at = saved["input"]["receivedAt"].as_f64().map(|ms| ms.floor() as i64);
+        // A close sent while fresh may wait behind the read-only or recovery
+        // turn. Check freshness when it arrived, then bound its active claim.
+        ensure!(saved["input"] == *input
+            && sent_at.is_some_and(|sent| crate::group::fresh(sent, admitted_at))
+            && claimed_at >= admitted_at
+            && (0..=CLAIM_LIMIT_MS).contains(&now()?.saturating_sub(claimed_at)), rejected());
+        Ok(())
     }
 
     /// History is delivered to HEAD directly. Prefer its existing receipt

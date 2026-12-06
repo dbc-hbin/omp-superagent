@@ -34,6 +34,9 @@ fn command(data: &Value) -> Option<String> {
     let accepts_argument = discord_accepts_text(&command.name)?;
     match command.options.as_slice() {
         [] => Some(format!("/{}", command.name)),
+        [option] if command.name == "repair" && accepts_argument && option.kind == 3 && option.name == "text" => {
+            Some(crate::commands::repair_invocation(&option.value))
+        }
         [option] if accepts_argument && option.kind == 3 && option.name == "text" => {
             let text = option.value.trim();
             if text.is_empty() {
@@ -51,6 +54,7 @@ impl State {
         &self,
         interaction: &Interaction,
         ready: bool,
+        fresh: bool,
     ) -> Effect<()> {
         let deny = |message| self.rest.ephemeral(interaction, message);
         let Some(identity) = self
@@ -104,13 +108,17 @@ impl State {
         if route.guild_id != interaction.guild_id {
             return deny("This conversation is not authorized for Superagent commands.").await;
         }
+        let repair = crate::commands::repair_text(&text, "/repair").is_some();
+        if repair && !(fresh && i64::try_from(received_at).is_ok_and(crate::commands::fresh_repair)) {
+            return deny("This repair command expired; nothing was admitted.").await;
+        }
         let context = self.context_snapshot(&route, Some(&channel)).await;
         let event = json!({"kind": "message", "input": {
             "id": format!("discord:{}:interaction:{}", identity.account, interaction.id),
             "route": route, "messageId": null, "interactionId": interaction.id, "text": text,
             "receivedAt": received_at, "attachments": [], "discordContext": context
         }});
-        if self.admit(event).is_err() {
+        if self.admit_event(event, repair).is_err() {
             return deny("Superagent could not confirm acceptance. This command may already have been recorded; no automatic retry was made. Check this conversation and service status before taking further action.").await;
         }
         deny("Superagent accepted this command. Its result will be sent to this conversation.")

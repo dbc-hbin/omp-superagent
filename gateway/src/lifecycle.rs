@@ -9,6 +9,7 @@ mod launch_files;
 mod maintenance;
 mod managed_super;
 mod process;
+pub(crate) mod repair_session;
 mod restart_record;
 mod restart_service;
 mod rotation;
@@ -51,6 +52,7 @@ pub struct Lifecycle(Arc<Owner>);
 struct Owner {
     config: LifecycleConfig,
     store: Arc<Store>,
+    repair_root: Option<repair_session::RepairRoot>,
     state: Mutex<State>,
     /// Serializes native reconciliation/launch against stop and replacement.
     supervision: AsyncMutex<()>,
@@ -95,10 +97,15 @@ impl Lifecycle {
         config.validate_spawned_config()?;
         config.preflight_memory().await?;
         config.require_credentials()?;
+        if request.is_none() {
+            config.prepare_directories()?;
+        }
+        // Pin the instance directory before taking its durable store lock.
+        // A later /repair must not adopt a replacement at the same pathname.
+        let repair_root = repair_session::RepairRoot::capture(&config.state_dir).ok();
         let store = if let Some(id) = request {
             handoff::wait_launch_receipt(&config, id).await?
         } else {
-            config.prepare_directories()?;
             Store::open(&config.state_dir)?
         };
         let head: Option<Head> = restart_record::meta(store.get_meta(HEAD)?)?;
@@ -120,6 +127,7 @@ impl Lifecycle {
         Ok(Self(Arc::new(Owner {
             config,
             store: Arc::new(store),
+            repair_root,
             state: Mutex::new(state),
             supervision: AsyncMutex::new(()),
             shutdown_head: AsyncMutex::new(()),
@@ -134,6 +142,10 @@ impl Lifecycle {
 
     pub fn store(&self) -> Arc<Store> {
         Arc::clone(&self.0.store)
+    }
+
+    pub(crate) async fn open_repair(&self) -> Result<repair_session::RepairSession> {
+        repair_session::open(&self.0.config, self.0.repair_root.as_ref()).await
     }
 
     pub fn set_event_notifier(&self, notifier: Arc<Notify>) {

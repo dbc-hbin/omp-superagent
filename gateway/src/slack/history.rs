@@ -188,12 +188,12 @@ impl Inner {
                             && message["edited"]["ts"].as_str().and_then(Ts::parse)
                                 .is_none_or(|edit| edit.compare(limit).is_lt())
                     })
-                    && let Some(SlackMessage { input, legacy, admit_fresh }) =
+                    && let Some(SlackMessage { input, legacy, admit_fresh, repair }) =
                         self.normalize(message, &route, &identity)
                 {
                     let input = self.ledger(move |context| {
                         let admitted = context.slack_admitted_input(&input, legacy.as_ref())?;
-                        Ok(admitted.or_else(|| admit_fresh.then_some(input)))
+                        Ok(admitted.or_else(|| (admit_fresh && !repair).then_some(input)))
                     }).await?;
                     let Some(input) = input else { continue };
                     let id = input["id"].as_str().ok_or_else(|| {

@@ -34,6 +34,8 @@ pub struct Store {
     db: Mutex<Connection>,
     state_dir: PathBuf,
     ingress: tokio::sync::Notify,
+    repair: tokio::sync::Notify,
+    repair_epoch: String,
     // Independent lifetime lock shared with the old Gateway and native runner.
     // This connection retains its exclusive transaction until it is dropped.
     _lock: Mutex<Connection>,
@@ -82,6 +84,8 @@ impl Store {
             db: Mutex::new(db),
             state_dir,
             ingress: tokio::sync::Notify::new(),
+            repair: tokio::sync::Notify::new(),
+            repair_epoch: Uuid::new_v4().to_string(),
             _lock: Mutex::new(lock),
         })
     }
@@ -93,6 +97,26 @@ impl Store {
     /// Wakes the lifecycle monitor, not the controller's delivery consumer.
     pub(crate) async fn ingress_changed(&self) {
         self.ingress.notified().await;
+    }
+
+    pub(crate) async fn repair_notified(&self) {
+        self.repair.notified().await;
+    }
+
+    /// A single read-only snapshot. No prompts, routes, approval contents, or
+    /// session identifiers enter the model context. Before HEAD initializes
+    /// these tables the caller reports unknown, not an empty queue.
+    pub(crate) fn repair_queue_observation(&self) -> Result<Value> {
+        Ok(self.db()?.query_row(
+            "SELECT COUNT(*) FILTER (WHERE state='pending'), COUNT(*) FILTER (WHERE state='submitted'),
+                    COUNT(*) FILTER (WHERE state='uncertain'),
+                    (SELECT COUNT(*) FROM approvals WHERE target='main' AND state='pending'),
+                    (SELECT COUNT(*) FROM outputs WHERE state='uncertain')
+             FROM inputs WHERE target='main' AND state IN ('pending','submitted','uncertain')", [],
+            |row| Ok(json!({"headPending":row.get::<_,u64>(0)?, "headSubmitted":row.get::<_,u64>(1)?,
+                "headUncertain":row.get::<_,u64>(2)?, "headPendingApprovals":row.get::<_,u64>(3)?,
+                "uncertainOutputs":row.get::<_,u64>(4)?})),
+        )?)
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
@@ -153,6 +177,21 @@ impl Store {
     }
 
     pub fn begin_effect(&self, id: &str, operation: &str, args: &[Value]) -> Result<EffectStart> {
+        self.begin_effect_attempt(id, operation, args, None)
+    }
+
+    pub(crate) fn begin_repair_effect(&self, id: &str, input: &Value, output: &Value) -> Result<()> {
+        anyhow::ensure!(output["sourceId"] == input["id"] && output["route"] == input["route"],
+            "Repair receipt does not match its admitted destination");
+        // The operation is Gateway-owned and is not a recognized wire effect.
+        let start = self.begin_effect_attempt(id, "repair-report", std::slice::from_ref(output), Some(input))?;
+        anyhow::ensure!(matches!(start, EffectStart::Fresh), "Repair receipt attempt cannot be replayed");
+        Ok(())
+    }
+
+    fn begin_effect_attempt(
+        &self, id: &str, operation: &str, args: &[Value], repair: Option<&Value>,
+    ) -> Result<EffectStart> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = tx
@@ -183,7 +222,11 @@ impl Store {
                 }
             })
         } else {
-            hibernation::require_awake(&tx)?;
+            if let Some(input) = repair {
+                self.require_repair_claim(&tx, input)?;
+            } else {
+                hibernation::require_awake(&tx)?;
+            }
             tx.execute(
                 "INSERT INTO gateway_effects(id,operation,arguments,state) VALUES (?,?,?,'attempted')",
                 params![id, operation, serde_json::to_string(args)?],

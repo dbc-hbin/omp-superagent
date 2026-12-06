@@ -23,7 +23,8 @@ pub(super) fn legacy_usage_reset(text: &str) -> bool {
 }
 
 pub(super) fn written_control(text: &str) -> bool {
-    command_name(text, '!').and_then(accepts_text).is_some()
+    // Original-source evidence is required before normalizing !repair.
+    command_name(text, '!').filter(|name| *name != "repair").and_then(accepts_text).is_some()
 }
 
 pub(super) fn written_choice(text: &str) -> bool {
@@ -53,6 +54,9 @@ fn slash_text(name: &str, text: &str) -> Result<String, SlashTextError> {
         .strip_prefix("/superagent-")
         .ok_or(SlashTextError::Unregistered)?;
     let accepts_argument = accepts_text(name).ok_or(SlashTextError::Unregistered)?;
+    if name == "repair" && accepts_argument {
+        return Ok(crate::commands::repair_invocation(text));
+    }
     let text = text.trim_matches(js_whitespace);
     match (text.is_empty(), accepts_argument) {
         (true, _) => Ok(format!("/{name}")),
@@ -106,6 +110,7 @@ impl Inner {
         &self,
         identity: &Identity,
         body: &Value,
+        repair_arrival: Option<i64>,
         ack: Ack,
     ) -> Result<(), EffectError> {
         if body["team_id"] == self.team
@@ -140,6 +145,15 @@ impl Inner {
             )
             .await;
         };
+        let repair = crate::commands::repair_text(&text, "/repair").is_some();
+        let received_at = if repair {
+            let Some(arrival) = repair_arrival.filter(|arrived| crate::commands::fresh_repair(*arrived)) else {
+                return ack.send(None).await;
+            };
+            json!(arrival)
+        } else {
+            json!(now_ms())
+        };
         let invocation_id = digest(&json!([
             identity.app_id,
             self.team,
@@ -159,12 +173,16 @@ impl Inner {
             routing_text: None,
             slack_verified_routing_body: None,
             owner_written_prefix: None,
-            received_at: json!(now_ms()),
+            received_at,
             attachments: Vec::new(),
             unresolved_reply: None,
         };
-        self.admit(json!({ "kind": "message", "input": input }))
-            .await?;
+        let event = json!({ "kind": "message", "input": input });
+        if repair {
+            self.ledger(move |context| context.admit_repair(event)).await?;
+        } else {
+            self.admit(event).await?;
+        }
         respond(ack, ADMITTED).await
     }
 }

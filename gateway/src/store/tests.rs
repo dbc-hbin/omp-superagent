@@ -28,6 +28,114 @@ impl Drop for StateDir {
 }
 
 #[test]
+fn repair_observes_head_holds_without_exposing_their_contents() -> Result<()> {
+    let root = StateDir::new()?;
+    let store = Store::open(&root.0)?;
+    assert!(store.repair_queue_observation().is_err(), "missing tables are not evidence of an empty queue");
+    store.db()?.execute_batch("
+        CREATE TABLE inputs(target, state, data);
+        INSERT INTO inputs VALUES ('main','submitted','private request'), ('main','pending','private queue'),
+            ('main','uncertain','private hold'), ('lane','submitted','unrelated'), ('main','done','old');
+        CREATE TABLE approvals(target, state, data);
+        INSERT INTO approvals VALUES ('main','pending','private approval'), ('lane','pending','unrelated');
+        CREATE TABLE outputs(state, text);
+        INSERT INTO outputs VALUES ('uncertain','private delivery'), ('sent','old');")?;
+    assert_eq!(store.repair_queue_observation()?, json!({"headPending":1,"headSubmitted":1,
+        "headUncertain":1,"headPendingApprovals":1,"uncertainOutputs":1}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn repair_claims_only_the_current_boot_without_promoting_diagnostic_receipts() -> Result<()> {
+    let root = StateDir::new()?;
+    let route = json!({"platform":"discord","accountId":"71","authorityId":"42",
+        "guildId":null,"channelId":"99","threadId":null});
+    let repair = json!({"kind":"message","input":{
+        "id":"discord:71:100:original","messageId":"100","route":route,
+        "receivedAt":1,"text":"/repair","attachments":[]
+    }});
+    let mut ordinary = repair.clone();
+    ordinary["input"]["id"] = json!("discord:71:101:original");
+    ordinary["input"]["messageId"] = json!("101");
+    ordinary["input"]["text"] = json!("ordinary question");
+    let mut abandoned = repair.clone();
+    abandoned["input"]["id"] = json!("discord:71:102:original");
+    abandoned["input"]["messageId"] = json!("102");
+    abandoned["input"]["text"] = json!("/repair close");
+    let mut legacy = repair.clone();
+    legacy["input"]["id"] = json!("discord:71:103:original");
+    legacy["input"]["messageId"] = json!("103");
+    {
+        let store = Store::open(&root.0)?;
+        // Exact pre-upgrade diagnostic disposition, still pending its old runner.
+        store.db()?.execute(
+            "INSERT INTO gateway_events(identity,data,received_at,delivered_at,delivery_error)
+             VALUES ('message:discord:71:103:original',?,1,1,'gateway-repair')",
+            [legacy.to_string()],
+        )?;
+        assert!(store.claim_repair()?.is_none());
+        assert!(store.admit_repair(&repair)?);
+        tokio::select! {
+            biased;
+            () = store.repair_notified() => (),
+            () = store.ingress_changed() => panic!("repair woke HEAD intake"),
+            () = std::future::ready(()) => panic!("repair notification was lost"),
+        }
+        tokio::select! {
+            biased;
+            () = store.ingress_changed() => panic!("repair also woke HEAD intake"),
+            () = std::future::ready(()) => (),
+        }
+        assert!(!store.admit(&repair)?);
+        assert_eq!(store.claim_repair()?, Some(repair["input"].clone()));
+        assert!(store.claim_repair()?.is_none());
+        assert!(store.admit_repair(&abandoned)?);
+        assert!(store.next(None)?.is_none());
+        assert!(!store.has_wake_input()?);
+    }
+    let store = Store::open(&root.0)?;
+    for old in [&repair, &abandoned, &legacy] {
+        assert!(!store.admit_repair(old)?);
+    }
+    assert!(store.claim_repair()?.is_none());
+    assert_eq!(store.ordered_history(&route, None, vec![
+        repair["input"].clone(), abandoned["input"].clone(), legacy["input"].clone(), ordinary["input"].clone(),
+    ])?, vec![ordinary["input"].clone()]);
+    let mut fresh = repair;
+    fresh["input"]["id"] = json!("discord:71:104:original");
+    fresh["input"]["messageId"] = json!("104");
+    assert!(store.admit_repair(&fresh)?);
+    assert_eq!(store.claim_repair()?, Some(fresh["input"].clone()));
+    assert!(store.admit(&ordinary)?);
+    assert_eq!(store.next(None)?.context("ordinary receipt")?.event, ordinary);
+    Ok(())
+}
+
+#[test]
+fn slack_repair_keeps_the_first_legacy_receipt_and_rejects_payload_conflicts() -> Result<()> {
+    let root = StateDir::new()?;
+    let store = Store::open(&root.0)?;
+    let first = json!({"kind":"message","input":{
+        "id":"slack:TLOCAL:UBOT:CALLOWED:1000.000001:original", "messageId":"1000.000001",
+        "route":{"platform":"slack","accountId":"TLOCAL:UBOT","authorityId":"UOWNER",
+            "guildId":"TLOCAL","channelId":"CALLOWED","threadId":null},
+        "text":"!repair","receivedAt":1_000_000.001,"attachments":[]
+    }});
+    assert!(store.admit(&first)?);
+    let mut repair = first.clone();
+    repair["input"]["text"] = json!("/repair");
+    repair["input"]["slackOriginalText"] = json!("!repair");
+    assert!(!store.admit_slack_message(&repair, Some(&first["input"]), true, true)?);
+    assert_eq!(store.next(None)?.context("original Slack receipt")?.event, first);
+    assert!(store.claim_repair()?.is_none());
+    repair["input"]["route"]["threadId"] = json!("999.000001");
+    let mut conflicting_old = first["input"].clone();
+    conflicting_old["route"]["threadId"] = json!("999.000001");
+    assert!(store.admit_slack_message(&repair, Some(&conflicting_old), true, true).is_err());
+    Ok(())
+}
+
+#[test]
 fn slack_message_compatibility_rejects_other_platforms_and_nonphysical_ids() -> Result<()> {
     let root = StateDir::new()?;
     let store = Store::open(&root.0)?;
@@ -48,7 +156,7 @@ fn slack_message_compatibility_rejects_other_platforms_and_nonphysical_ids() -> 
         assert!(store.admit(&legacy)?);
         let mut replay = legacy.clone();
         replay["input"]["text"] = json!("/usage-reset");
-        assert!(store.admit_slack_message(&replay, Some(&legacy["input"]), true).is_err(), "accepted {platform} {id}");
+        assert!(store.admit_slack_message(&replay, Some(&legacy["input"]), true, false).is_err(), "accepted {platform} {id}");
     }
     Ok(())
 }
@@ -95,6 +203,78 @@ fn rotation_shutdown_authority_is_refused_after_an_operator_lifecycle_fence() ->
     store.set_meta("head:restart-fence", "{}")?;
     assert!(!store.begin_rotation(None, Some("explicit-stop"), &stopping)?);
     assert!(store.get_meta(super::HEAD_ROTATION)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn hibernation_allows_only_a_current_fresh_exact_repair_receipt() -> Result<()> {
+    let root = StateDir::new()?;
+    let mut input = json!({"id":"opened-here","receivedAt":super::now()?,"text":"/repair",
+        "route":{"platform":"slack","accountId":"TLOCAL:UBOT","authorityId":"UOWNER",
+            "guildId":"TLOCAL","channelId":"CALLOWED","threadId":"1000.000001","topicId":"work"}});
+    let event = |input: &Value| json!({"kind":"message","input":input});
+    let output = |input: &Value| json!({"id":"repair:receipt","sourceId":input["id"],
+        "route":input["route"],"text":"Verified diagnostic"});
+    {
+        let store = Store::open(&root.0)?;
+        let mut ordinary = input.clone();
+        ordinary["id"] = json!("ordinary");
+        assert!(store.admit(&event(&ordinary))?);
+        assert!(store.admit_repair(&event(&input))?);
+        store.set_meta(HEAD_ROTATION, r#"{"mode":"hibernate","stage":"stopping"}"#)?;
+        assert!(store.begin_repair_effect("ordinary", &ordinary, &output(&ordinary)).is_err());
+        assert!(store.begin_repair_effect("unclaimed", &input, &output(&input)).is_err());
+        assert_eq!(store.claim_repair()?, Some(input.clone()));
+        for stage in ["stopping", "sleeping", "launching"] {
+            store.set_meta(HEAD_ROTATION, &json!({"mode":"hibernate","stage":stage}).to_string())?;
+            let mut wrong_route = input.clone();
+            wrong_route["route"]["threadId"] = json!("1000.000002");
+            assert!(store.begin_repair_effect("wrong-source-route", &wrong_route, &output(&wrong_route)).is_err());
+            assert!(store.begin_repair_effect("wrong-output-route", &input, &output(&wrong_route)).is_err());
+            let mut other_topic = output(&input);
+            other_topic["route"]["topicId"] = json!("different-topic");
+            assert!(store.begin_repair_effect("wrong-output-topic", &input, &other_topic).is_err());
+            let head = store.begin_effect("head-send", "send", &[output(&input)]);
+            assert!(head.is_err_and(|error| error.to_string().contains("HEAD is not awake")));
+            store.begin_repair_effect(stage, &input, &output(&input))?;
+            assert!(store.begin_repair_effect(stage, &input, &output(&input)).is_err(), "no replay of an attempted receipt");
+            store.finish_effect(stage, &json!({"ok":true,"value":"2000.000001"}))?;
+            assert!(store.begin_repair_effect(stage, &input, &output(&input)).is_err(), "no reuse of a completed receipt");
+        }
+        let mut stale = input.clone();
+        stale["id"] = json!("stale-on-arrival");
+        stale["receivedAt"] = json!(super::now()? - 301_000);
+        assert!(store.admit_repair(&event(&stale))?);
+        assert_eq!(store.claim_repair()?, Some(stale.clone()));
+        assert!(store.begin_repair_effect("stale", &stale, &output(&stale)).is_err());
+        let mut queued_close = stale;
+        queued_close["id"] = json!("queued-close");
+        queued_close["text"] = json!("/repair close");
+        let arrival = queued_close["receivedAt"].as_i64().unwrap();
+        store.db()?.execute(
+            "INSERT INTO gateway_events(identity,data,received_at,delivered_at,delivery_error)
+             VALUES ('message:queued-close',?1,?2,?2,?3)",
+            params![event(&queued_close).to_string(), arrival, format!("gateway-repair:{}", store.repair_epoch())],
+        )?;
+        assert_eq!(store.claim_repair()?, Some(queued_close.clone()));
+        store.begin_repair_effect("queued-close", &queued_close, &output(&queued_close))?;
+        store.finish_effect("queued-close", &json!({"ok":true,"value":"2000.000002"}))?;
+        let long_ago = super::now()? - 700_000;
+        input["id"] = json!("expired-claim");
+        input["receivedAt"] = json!(long_ago);
+        store.db()?.execute(
+            "INSERT INTO gateway_events(identity,data,received_at,delivered_at,delivery_error,attempted_at)
+             VALUES ('message:expired-claim',?1,?2,?2,?3,?2)",
+            params![event(&input).to_string(), long_ago, format!("gateway-repair:{}", store.repair_epoch())],
+        )?;
+        assert!(store.begin_repair_effect("expired", &input, &output(&input)).is_err());
+    }
+    let store = Store::open(&root.0)?;
+    let saved: String = store.db()?.query_row("SELECT data FROM gateway_events WHERE identity='message:opened-here'", [], |row| row.get(0))?;
+    let prior: Value = serde_json::from_str(&saved)?;
+    assert!(store.begin_repair_effect("prior-boot", &prior["input"], &output(&prior["input"])).is_err());
+    let receipts: u64 = store.db()?.query_row("SELECT COUNT(*) FROM gateway_effects WHERE operation='repair-report' AND state='complete'", [], |row| row.get(0))?;
+    assert_eq!(receipts, 4);
     Ok(())
 }
 

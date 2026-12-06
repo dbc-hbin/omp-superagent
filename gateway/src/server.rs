@@ -22,6 +22,7 @@ mod attachments;
 mod effects;
 mod events;
 mod protocol;
+mod repair;
 mod restart;
 #[cfg(test)]
 pub(crate) mod tests;

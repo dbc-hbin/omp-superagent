@@ -24,7 +24,13 @@ impl State {
                 continue;
             };
             let wire = live.filter(|_| sequence == through);
-            let group = match retry(|| pending.resolve(self, wire)).await {
+            let repair = pending.repair_live.is_some();
+            let resolution = if repair && pending.repair_epoch.as_deref() != Some(self.ctx.repair_epoch()) {
+                Resolution::Refused
+            } else {
+                retry(|| pending.resolve(self, wire)).await
+            };
+            let group = match resolution {
                 Resolution::Refused => None,
                 Resolution::LiveGroup(route) => Some(route),
                 Resolution::Owner(owner) => {
@@ -43,11 +49,27 @@ impl State {
                         )).await;
                     }
                     let addressing = pending.addressing(self, &route);
-                    if let Some(input) = retry(|| self.with_context(&message, &route, &channel, addressing)).await {
-                        let event = json!({"kind":"message","input":input});
+                    if let Some(mut input) = retry(|| self.with_context(&message, &route, &channel, addressing)).await {
+                        let command = if repair && message.kind == 0 && message.edited_timestamp.is_none()
+                            && message.attachments.is_empty() && message.message_reference.is_none()
+                            && message.referenced_message.is_none()
+                            && message.flags & ((1 << 13) | (1 << 14)) == 0
+                            && input["receivedAt"].as_i64().is_some_and(crate::commands::fresh_repair)
+                        {
+                            crate::commands::repair_text(&message.content, "/repair")
+                        } else {
+                            None
+                        };
+                        let fresh_repair = command.is_some();
+                        if let Some(command) = command {
+                            input["routingText"] = json!(command);
+                        }
                         // Local admission is idempotent. If its receipt was
                         // committed before interruption, no reaction re-runs.
-                        retry(|| ready(self.admit(event.clone()))).await;
+                        if !repair || fresh_repair {
+                            let event = json!({"kind":"message","input":input});
+                            retry(|| ready(self.admit_event(event.clone(), fresh_repair))).await;
+                        }
                     }
                     None
                 }

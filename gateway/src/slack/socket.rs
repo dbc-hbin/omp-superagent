@@ -72,8 +72,8 @@ struct ConnectionInfo {
 }
 
 pub(super) enum Event {
-    Events { body: Value, replayed: bool },
-    Slash(Value),
+    Events { body: Value, replayed: bool, repair_arrival: Option<i64> },
+    Slash { body: Value, repair_arrival: Option<i64> },
     Interactive(Value),
     Unknown,
 }
@@ -284,12 +284,17 @@ impl Inner {
                             _ => {
                                 let Some(id) = frame.envelope_id.filter(|id| !id.is_empty()) else { continue };
                                 let payload = frame.payload.unwrap_or(Value::Null);
+                                let replayed = frame.retry_attempt.is_some_and(|attempt| attempt > 0);
+                                // The worker may wait for initial readiness or
+                                // prior ingress. That delay cannot make a repair live.
+                                let repair_arrival = if replayed { None } else { self.ctx.repair_arrival() };
                                 let event = match frame.kind.as_str() {
                                     "events_api" => Event::Events {
                                         body: payload,
-                                        replayed: frame.retry_attempt.is_some_and(|attempt| attempt > 0),
+                                        replayed,
+                                        repair_arrival,
                                     },
-                                    "slash_commands" => Event::Slash(payload),
+                                    "slash_commands" => Event::Slash { body: payload, repair_arrival },
                                     "interactive" => Event::Interactive(payload),
                                     _ => Event::Unknown,
                                 };

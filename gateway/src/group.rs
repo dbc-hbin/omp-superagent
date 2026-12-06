@@ -229,7 +229,7 @@ impl Request {
     }
 }
 
-fn fresh(sent: i64, observed: i64) -> bool {
+pub(crate) fn fresh(sent: i64, observed: i64) -> bool {
     sent > 0 && (-30_000..=FRESH_MS).contains(&observed.saturating_sub(sent))
 }
 

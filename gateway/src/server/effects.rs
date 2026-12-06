@@ -1,16 +1,21 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
+use anyhow::{Context, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
+use tokio::time::{Instant, timeout, timeout_at};
+use uuid::Uuid;
 
 use super::{
     Hub,
     events::safe_integer,
     protocol::{Fault, WireResult, effect_id, object, rejected},
+    repair::DELIVERY_LIMIT,
 };
 use crate::{
+    adapter::EffectError,
     group::Reply as GroupReply,
     result_attachment::{LegacyPayload, Reference, Snapshot, VerifiedResultAttachment},
     store::{
@@ -124,6 +129,48 @@ impl Hub {
             drop(send.send(receipt));
         }));
         Ok(result.await.map_err(anyhow::Error::from)??)
+    }
+
+    /// This is not a wire effect: only the Gateway repair reader holds a
+    /// current-boot claim, and the ledger binds the output to the exact source.
+    pub(super) async fn send_repair_receipt(self: &Arc<Self>, input: &Value, text: &str) -> anyhow::Result<()> {
+        let deadline = Instant::now() + DELIVERY_LIMIT;
+        let route = &input["route"];
+        timeout(Duration::from_secs(10), self.adapters.effect("assertRoute", std::slice::from_ref(route))).await??;
+        let id = Uuid::new_v4().to_string();
+        let mut output = json!({"id":format!("repair:{id}"),"sourceId":input["id"],"route":route,"text":text});
+        if route["platform"] == "discord" && input["messageId"].is_string() {
+            output["replyTo"] = json!({"route":route,"messageId":input["messageId"],"requireExisting":true});
+        }
+        validate_reply(&output).map_err(|_| anyhow::anyhow!("Invalid repair receipt destination"))?;
+        self.store.begin_repair_effect(&id, input, &output)?;
+        let (send, receipt) = oneshot::channel();
+        let hub = Arc::clone(self);
+        // A timed-out workflow cannot authorize recovery. Still finish the
+        // recorded attempt once; never post it a second time to obtain proof.
+        drop(self.effects.spawn(async move {
+            let delivered = if Instant::now() >= deadline {
+                Err(EffectError::rejected("Repair receipt deadline expired before sending"))
+            } else {
+                timeout_at(deadline, hub.adapters.send_repair(&output)).await
+                    .map_err(|_| EffectError::uncertain("Repair receipt deadline expired after dispatch"))
+                    .and_then(|receipt| receipt)
+                    .and_then(|value| {
+                        if value.as_str().is_some_and(|id| !id.is_empty()) { Ok(value) }
+                        else { Err(EffectError::uncertain("Repair session delivery was not confirmed")) }
+                    })
+            };
+            let result = match delivered {
+                Ok(value) => json!({"ok":true,"value":value}),
+                Err(error) => Fault::from(error).into_json(),
+            };
+            drop(send.send(hub.store.finish_effect(&id, &result).map(|()| result)));
+        }));
+        let receipt = timeout_at(deadline, receipt).await
+            .context("Repair session delivery did not arrive before its deadline")?
+            .context("Repair session delivery was not confirmed")??;
+        ensure!(receipt["ok"] == true && Instant::now() < deadline, "Repair session delivery was not confirmed in time");
+        Ok(())
     }
 
     fn claim_result_attachment(&self, effect_id: &str, output: &mut Value) -> WireResult<AttachmentAttempt> {

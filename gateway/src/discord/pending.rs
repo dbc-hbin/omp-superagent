@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use super::{
     Effect, State,
     addressing::addressed_text,
-    ingress::{LiveWire, authorized_message},
+    ingress::{LiveWire, authorized_message, written_repair},
     message_source::Revision,
     model::{Channel, Message, Route, hash},
     rest::broken,
@@ -36,6 +36,13 @@ pub(super) struct Pending {
     create: bool,
     require_addressing: bool,
     evidence: Evidence,
+    // Keep the old repair marker as a quarantine bit for old readers. Its
+    // boolean value (including legacy true) is not interactive authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repair_live: Option<bool>,
+    // Proven only by the original live dispatch, never by later hydration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repair_epoch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     coordinate_authority: Option<RouteAuthority>,
 }
@@ -95,8 +102,9 @@ fn project_owner_source(raw: &Value) -> Value {
 }
 
 impl Pending {
-    pub(super) fn from_dispatch(state: &State, raw: &Value, create: bool, route: Option<Route>) -> Option<Self> {
+    pub(super) fn from_dispatch(state: &State, raw: &Value, create: bool, live: bool, route: Option<Route>) -> Option<Self> {
         let identity = state.identity.get()?;
+        let repair = create && written_repair(raw);
         let (evidence, coordinate_authority) = match route {
             Some(route) if raw["author"]["id"] == state.config.owner_id => {
                 (Evidence::Wire { route, source: project_owner_source(raw) }, None)
@@ -119,6 +127,8 @@ impl Pending {
             require_addressing: state.config.require_addressing,
             create,
             evidence,
+            repair_live: repair.then_some(false),
+            repair_epoch: (repair && live).then(|| state.ctx.repair_epoch().to_owned()),
             coordinate_authority,
         })
     }

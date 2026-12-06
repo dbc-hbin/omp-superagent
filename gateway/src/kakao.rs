@@ -160,6 +160,8 @@ pub(crate) struct InboxItem {
     pub text: String,
     pub received_at_ms: u64,
     #[serde(default)]
+    original_text: Value,
+    #[serde(default)]
     pub stale: bool,
 }
 
@@ -651,7 +653,7 @@ impl Core {
 
     /// Admit every row durably before advancing the cursor; a crash re-reads
     /// rows whose admission is idempotent by message identity.
-    async fn poll_once(&self, mut cursor: Cursor) -> Result<Cursor, EffectError> {
+    async fn poll_once(&self, mut cursor: Cursor, repair_floor: &mut Option<u64>) -> Result<Cursor, EffectError> {
         let page = self.inbox(&cursor).await?;
         if page.generation.is_empty() {
             return Err(EffectError::uncertain("Kakao bridge inbox has no generation"));
@@ -666,6 +668,7 @@ impl Core {
             let after = if cursor.generation.is_empty() { page.latest } else { 0 };
             cursor = Cursor { generation: page.generation, after };
             self.save_cursor(&cursor)?;
+            *repair_floor = Some(page.latest);
             return Ok(cursor);
         }
         let mut previous = cursor.after;
@@ -676,8 +679,11 @@ impl Core {
         }) {
             return Err(EffectError::uncertain("Kakao bridge inbox rows are out of order or range"));
         }
+        // The first page after startup or a rebuilt inbox may contain backlog.
+        // Only repair requires a live row; ordinary cursor recovery is unchanged.
+        let repair_after = *repair_floor.get_or_insert(page.latest);
         for item in page.messages {
-            if let Some(event) = self.policy.inbound(&item) {
+            if let Some(mut event) = self.policy.inbound(&item) {
                 let id = event["input"]["id"].as_str().unwrap_or_default();
                 let notice_id = format!("stale:{id}");
                 let mark = format!("{notice_id}:discarded");
@@ -701,9 +707,24 @@ impl Core {
                         eprintln!("{} Kakao stale notice for row {} was not confirmed", log_time(), item.id);
                     }
                 } else if !discarded {
-                    self.ctx
-                        .admit(event)
-                        .map_err(|_| EffectError::uncertain("Kakao durable admission failed"))?;
+                    let admitted = if let Some(command) = crate::commands::repair_text(&item.text, "/repair") {
+                        if item.original_text == true && item.id > repair_after
+                            && i64::try_from(item.received_at_ms).is_ok_and(crate::commands::fresh_repair)
+                        {
+                            event["input"]["routingText"] = json!(command);
+                            self.ctx.admit_repair(event)
+                        } else {
+                            // The first observation cannot gain authority if
+                            // the inbox returns this log again with new flags.
+                            self.ctx.set_meta(&mark, "true").map_err(|_| {
+                                EffectError::uncertain("Kakao refused repair row could not be retired")
+                            })?;
+                            Ok(false)
+                        }
+                    } else {
+                        self.ctx.admit(event)
+                    };
+                    admitted.map_err(|_| EffectError::uncertain("Kakao durable admission failed"))?;
                 }
             } else {
                 // Row ID only: never log message text, sender or chat identifiers.
@@ -735,8 +756,9 @@ async fn run(core: Arc<Core>, mut stop: watch::Receiver<bool>) {
     };
     // Report a failure when it starts, then once per minute while it repeats.
     let mut last_error: Option<(String, std::time::Instant)> = None;
+    let mut repair_floor = None;
     while !*stop.borrow() {
-        let delay = match core.poll_once(cursor.clone()).await {
+        let delay = match core.poll_once(cursor.clone(), &mut repair_floor).await {
             Ok(next) => {
                 if last_error.take().is_some() {
                     eprintln!("{} Kakao inbox poll recovered", log_time());

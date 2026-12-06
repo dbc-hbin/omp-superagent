@@ -87,17 +87,18 @@ pub async fn serve(
         }
         Ok(())
     };
-    let (active, ()) = tokio::join!(
+    let (active, (), repairs) = tokio::join!(
         async {
             let result = monitor.await;
             service.request_shutdown();
             result
         },
-        on_signal
+        on_signal,
+        hub.run_repairs(async || service.open_repair().await, service.shutdown_requested())
     );
     service.set_transports_ready(false);
     service.wait_maintenance().await;
     let closed = server.close().await;
     let stopped = adapters.stop().await;
-    active.and(closed).and(stopped)
+    repairs.and(active).and(closed).and(stopped)
 }

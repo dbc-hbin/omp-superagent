@@ -46,6 +46,7 @@ pub(super) struct SlackMessage {
     pub(super) input: Value,
     pub(super) legacy: Option<Value>,
     pub(super) admit_fresh: bool,
+    pub(super) repair: bool,
 }
 
 fn has_content(value: &Value) -> bool {
@@ -70,8 +71,10 @@ impl Inner {
         event: Event,
     ) -> Result<(), EffectError> {
         match event {
-            Event::Events { body, replayed } => self.receive_message(identity, &body, replayed, ack).await,
-            Event::Slash(body) => self.receive_slash(identity, &body, ack).await,
+            Event::Events { body, replayed, repair_arrival } => {
+                self.receive_message(identity, &body, replayed, repair_arrival, ack).await
+            }
+            Event::Slash { body, repair_arrival } => self.receive_slash(identity, &body, repair_arrival, ack).await,
             Event::Interactive(body) => self.interact(&body, ack).await,
             Event::Unknown => ack.send(None).await,
         }
@@ -105,6 +108,7 @@ impl Inner {
         identity: &Identity,
         body: &Value,
         replayed: bool,
+        repair_arrival: Option<i64>,
         ack: Ack,
     ) -> Result<(), EffectError> {
         if body["team_id"] != self.team || !same_optional(body, "api_app_id", &identity.app_id) {
@@ -175,10 +179,14 @@ impl Inner {
         } else {
             self.normalize_parsed(source, &route, message, identity)
         };
-        if let Some(SlackMessage { input, legacy, admit_fresh }) = normalized {
+        if let Some(SlackMessage { input, legacy, admit_fresh, repair }) = normalized {
+            let live_repair = repair && repair_arrival.is_some() && !broadcast && event.get("subtype").is_none()
+                && input["messageId"].as_str().and_then(Ts::parse).and_then(|ts| ts.whole_millis())
+                    .is_some_and(crate::commands::fresh_repair);
             let event = json!({"kind":"message","input":input});
-            self.ledger(move |context| context.admit_slack_message(event, legacy.as_ref(), admit_fresh))
-                .await?;
+            self.ledger(move |context| context.admit_slack_message(
+                event, legacy.as_ref(), admit_fresh && (!repair || live_repair), repair,
+            )).await?;
         }
         ack.send(None).await
     }
@@ -289,7 +297,6 @@ impl Inner {
         } else {
             ("original".to_owned(), message.ts.millis())
         };
-        let old_text = legacy_usage_reset(&text).then(|| text.clone());
         let old_attachments = (legacy_valid && canonical_files.iter().any(|(_, hosted)| !hosted))
             .then(|| json!(canonical_files.iter().map(|(file, _)| file).collect::<Vec<_>>()));
         let attachments: Vec<_> = canonical_files.into_iter()
@@ -298,6 +305,14 @@ impl Inner {
         // Dropping untrusted files must not turn attached text into a
         // standalone owner instruction or grant it a routing projection.
         let unresolved_reply = has_file || has_content(&source["attachments"]);
+        let repair_text = crate::commands::repair_text(&text, "!repair").filter(|_| {
+            original && !unresolved_reply && source.get("subtype").is_none()
+                && source["is_bot"] != true && source["is_app_user"] != true
+                && !has_content(&source["bot_profile"])
+                && addressing::verifies_written_body(source, &text)
+        }).map(|text| text.into_owned());
+        let repair = repair_text.is_some();
+        let old_text = (legacy_usage_reset(&text) || repair).then(|| text.clone());
         let routing = if route.guild_id.is_some() && !unresolved_reply {
             addressing::routing_text(source, &text, &identity.bot_user)
         } else {
@@ -305,7 +320,7 @@ impl Inner {
         };
         let choice = written_choice(&text);
         let addressing_allowed = !self.require_addressing || route.guild_id.is_none()
-            || written_control(&text) || addressing::mentions_bot(source, &text, &identity.bot_user);
+            || repair || written_control(&text) || addressing::mentions_bot(source, &text, &identity.bot_user);
         let verified_body = original && !unresolved_reply && (addressing_allowed || choice)
             && match &routing {
                 Some(routing) => routing.verified_body,
@@ -321,7 +336,7 @@ impl Inner {
             }
             addressing::written_prefix(source, &text).unwrap_or(0)
         });
-        let input = json!(Inbound {
+        let mut input = json!(Inbound {
             id: format!(
                 "slack:{}:{}:{}:{revision}",
                 route.account_id,
@@ -331,7 +346,7 @@ impl Inner {
             route: route.clone(),
             message_id: Some(message.ts),
             invocation_id: None,
-            text: control_text(text),
+            text: repair_text.unwrap_or_else(|| control_text(text)),
             routing_text,
             slack_verified_routing_body: verified_body.then_some(true),
             owner_written_prefix,
@@ -339,8 +354,16 @@ impl Inner {
             attachments,
             unresolved_reply: unresolved_reply.then_some(true),
         });
+        if repair && let Some(original) = &old_text {
+            // The private receipt matches the exact typed !repair body,
+            // not a different plain message already beginning with /repair.
+            input["slackOriginalText"] = json!(original);
+        }
         let legacy = (legacy_valid && (old_text.is_some() || old_attachments.is_some())).then(|| {
             let mut legacy = input.clone();
+            if repair && let Some(fields) = legacy.as_object_mut() {
+                fields.remove("slackOriginalText");
+            }
             if let Some(text) = old_text {
                 legacy["text"] = Value::String(text);
             }
@@ -349,7 +372,7 @@ impl Inner {
             }
             legacy
         });
-        Some(SlackMessage { input, legacy, admit_fresh })
+        Some(SlackMessage { input, legacy, admit_fresh, repair })
     }
 }
 

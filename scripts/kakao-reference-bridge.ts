@@ -24,7 +24,14 @@ const STALE_MS = 30 * 60_000;
 export interface InboxRow {
   id: number; logId: string; chatId: string; senderId: string; text: string;
   receivedAtMs: number; recordedAtMs: number;
+  originalText?: boolean;
 }
+
+type OwnerMessageFixture = {
+  logId: string; text: string; senderId?: string; chatId?: string; receivedAtMs?: number;
+  // Only direct test fixtures can supply simulated native provenance.
+  originalText?: boolean;
+};
 export interface Delivery { pushId: string; outputId: string | null; message: string; messageId: string }
 
 export interface BridgeOptions {
@@ -45,7 +52,7 @@ export interface ReferenceBridge {
   readonly deliveries: readonly Delivery[];
   generation: string;
   /** Record an owner message as the Kakao side would; returns its row ID. */
-  inject(input: { logId: string; text: string; senderId?: string; chatId?: string; receivedAtMs?: number }): number;
+  inject(input: OwnerMessageFixture): number;
   /** Simulate an inbox rebuilt from scratch: new generation, IDs restart. */
   reset(): void;
   quiet: boolean;
@@ -74,7 +81,7 @@ export function startReferenceBridge(options: BridgeOptions): ReferenceBridge {
   let nextId = 1;
   const state = { generation: crypto.randomUUID().replaceAll("-", ""), quiet: false };
 
-  function inject(input: { logId: string; text: string; senderId?: string; chatId?: string; receivedAtMs?: number }): number {
+  function inject(input: OwnerMessageFixture): number {
     const chatId = input.chatId ?? options.ownerChatId;
     const senderId = input.senderId ?? options.ownerId;
     // Only the owner's one-to-one chat belongs in the Superagent inbox.
@@ -82,7 +89,7 @@ export function startReferenceBridge(options: BridgeOptions): ReferenceBridge {
     const existing = rows.find(row => row.chatId === chatId && row.logId === input.logId);
     if (existing) return existing.id;
     const row = { id: nextId++, logId: input.logId, chatId, senderId, text: input.text,
-      receivedAtMs: input.receivedAtMs ?? now(), recordedAtMs: now() };
+      receivedAtMs: input.receivedAtMs ?? now(), recordedAtMs: now(), originalText: input.originalText };
     rows.push(row);
     return row.id;
   }
@@ -111,6 +118,7 @@ export function startReferenceBridge(options: BridgeOptions): ReferenceBridge {
     const messages = rows.filter(row => row.id > after).slice(0, Math.min(limit, MAX_PAGE)).map(row => ({
       id: row.id, logId: row.logId, chatId: row.chatId, senderId: row.senderId, text: row.text,
       receivedAtMs: row.receivedAtMs, stale: now() - row.recordedAtMs > STALE_MS,
+      originalText: row.originalText,
     }));
     return json(200, { generation: state.generation, latest, messages });
   }

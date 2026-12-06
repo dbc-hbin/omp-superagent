@@ -190,7 +190,7 @@ impl Dispatcher {
                     CandidateKind::Group => (),
                     CandidateKind::Owner(route) => {
                         let unresolved = route.is_none();
-                        let Some(pending) = Pending::from_dispatch(state, &data, create, route) else {
+                        let Some(pending) = Pending::from_dispatch(state, &data, create, live, route) else {
                             return Ok(());
                         };
                         let wire = (unresolved && data.get("author").is_some()).then_some(LiveWire {
@@ -211,12 +211,13 @@ impl Dispatcher {
                 if self.interactions.len() < 128 {
                     let state = Arc::clone(state);
                     let ready = connection.admission_ready;
+                    let fresh = connection.fresh;
                     let cancel = self.cancel.clone();
                     self.interactions.spawn(async move {
                         tokio::select! {
                             biased;
                             () = cancel.cancelled() => (),
-                            result = state.interaction(data, ready) => {
+                            result = state.interaction(data, ready, fresh) => {
                                 if result.is_err() {
                                     eprintln!("Discord interaction was not fully processed; no automatic acknowledgement retry");
                                 }

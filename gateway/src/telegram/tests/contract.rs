@@ -11,6 +11,65 @@ use super::super::{
 use super::{Fixture, group, route};
 
 #[tokio::test]
+async fn telegram_repair_claims_only_live_owner_text_without_changing_poll_offsets() -> Result<()> {
+    let mut fixture = Fixture::start().await?;
+    fixture.hub.ready.send_replace(true);
+    let (_, reply) = fixture.poll().await?;
+    let now = crate::store::now()? / 1000;
+    let message = |id, text| json!({"message_id":id,"date":now,"chat":group(),"message_thread_id":7,
+        "from":{"id":42,"is_bot":false},"text":text});
+    let live = message(20, "/repair");
+    let qualified = "/repair@room_bot\tCompare  first 😀\n   second";
+    let mut suffixed = message(21, qualified);
+    suffixed["entities"] = json!([{"type":"bot_command","offset":0,"length":"/repair@room_bot".len()}]);
+    let mut quote = message(22, "/repair close");
+    quote["entities"] = json!([{"type":"blockquote","offset":0,"length":7}]);
+    let mut forwarded = message(23, "/repair answer ticket yes");
+    forwarded["forward_origin"] = json!({"type":"hidden_user"});
+    let mut stale = message(24, "/repair close");
+    stale["date"] = json!(now - 600);
+    let mut edited = message(25, "/repair close");
+    edited["edit_date"] = json!(now);
+    let mut wrong_bot = message(26, "/repair@other_bot close");
+    wrong_bot["entities"] = json!([{"type":"bot_command","offset":0,"length":"/repair@other_bot".len()}]);
+    let mut plain_entity = message(27, "/repair answer ticket two  words");
+    plain_entity["entities"] = json!([{"type":"bot_command","offset":0,"length":7}]);
+    reply.send(json!([
+        {"update_id":4,"message":live},
+        {"update_id":5,"message":live},
+        {"update_id":6,"message":suffixed},
+        {"update_id":7,"message":quote},
+        {"update_id":8,"message":forwarded},
+        {"update_id":9,"message":stale},
+        {"update_id":10,"edited_message":edited},
+        {"update_id":11,"message":wrong_bot},
+        {"update_id":12,"message":suffixed},
+        {"update_id":13,"message":plain_entity},
+    ])).expect("poll receiver");
+    let (next, _outstanding) = fixture.poll().await?;
+    assert_eq!(next["offset"], 14);
+    let raw = fixture.store.claim_repair()?.context("ordinary owner command")?;
+    assert_eq!(raw["messageId"], "20");
+    assert_eq!(raw["route"], route());
+    assert_eq!(raw["routingText"], "/repair");
+    let native = fixture.store.claim_repair()?.context("qualified owner command")?;
+    assert_eq!(native["messageId"], "21");
+    assert_eq!(native["text"], qualified);
+    assert_eq!(native["routingText"], "/repair Compare  first 😀\n   second");
+    let plain = fixture.store.claim_repair()?.context("unqualified native text")?;
+    assert_eq!(plain["messageId"], "27");
+    assert_eq!(plain["routingText"], "/repair answer ticket two  words");
+    assert!(fixture.store.claim_repair()?.is_none());
+    for id in ["22", "25"] {
+        let delivered = fixture.store.next(None)?.context("unrelated HEAD input")?;
+        assert_eq!(delivered.event["input"]["messageId"], id);
+        fixture.store.receipt(delivered.sequence, GatewayReceipt::Accepted)?;
+    }
+    assert!(fixture.store.next(None)?.is_none());
+    fixture.hub.stop().await
+}
+
+#[tokio::test]
 async fn conflicting_durable_message_keeps_its_telegram_update_unacked() -> Result<()> {
     let mut fixture = Fixture::start().await?;
     let original = json!({"kind":"message","input":{"id":"telegram:900:-100:10:original","route":route(),

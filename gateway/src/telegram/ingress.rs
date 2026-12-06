@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -135,6 +137,42 @@ impl Message {
         } else {
             (self.caption.as_deref().unwrap_or_default(), &self.caption_entities)
         }
+    }
+
+    fn has_media(&self) -> bool {
+        !self.photo.is_empty() || self.document.is_some() || self.audio.is_some()
+            || self.video.is_some() || self.voice.is_some() || self.video_note.is_some()
+            || [
+                &self.animation, &self.sticker, &self.paid_media, &self.contact,
+                &self.location, &self.venue, &self.dice, &self.story, &self.poll, &self.game,
+            ].iter().any(|field| field.is_some())
+    }
+
+    fn written_repair(&self, me: &Identity) -> Option<Cow<'_, str>> {
+        let text = self.text.as_deref()?;
+        if self.edit_date.is_some() || self.reply_to_message.is_some() || self.external_reply.is_some()
+            || self.quote.is_some() || self.forward_date.is_some() || self.forward_sender_name.is_some()
+            || self.sender_business_bot.is_some() || self.business_connection_id.is_some()
+            || self.reply_markup.is_some() || self.caption.is_some() || self.has_media()
+        {
+            return None;
+        }
+        let verb = match self.entities.as_slice() {
+            [] => "/repair",
+            [entity] if entity.kind == "bot_command" && entity.offset == Some(0)
+                && entity.length == Some("/repair".len()) => "/repair",
+            [_] => {
+                let command = QualifiedCommand::leading(text, &self.entities)?;
+                if !text.starts_with(command.token) || command.name != "repair"
+                    || !command.addressed_to(me.username.as_deref())
+                {
+                    return None;
+                }
+                command.token
+            }
+            _ => return None,
+        };
+        crate::commands::repair_text(text, verb)
     }
 }
 
@@ -306,7 +344,7 @@ impl Core {
             let view = routing_text(original, &text, entities, suffix).unwrap_or_default();
             (text, view)
         });
-        let event = json!({"kind":"message","input":input});
+        let mut event = json!({"kind":"message","input":input});
         if self.ctx.telegram_admitted_input(
             &event,
             input.addressed_elsewhere,
@@ -315,6 +353,13 @@ impl Core {
             .map_err(|_| super::ledger_error())?
             || input.addressed_elsewhere
         {
+            return Ok(());
+        }
+        if initial && let Some(command) = message.written_repair(&me) {
+            if message.date >= group_since && i64::try_from(input.received_at).is_ok_and(crate::commands::fresh_repair) {
+                event["input"]["routingText"] = json!(command);
+                self.ctx.admit_repair(event).map_err(|_| super::ledger_error())?;
+            }
             return Ok(());
         }
         if message.reply_to_message.is_some() && self.handle_reply(&me, &message, &input).await? {
@@ -339,12 +384,7 @@ impl Core {
             || message.forward_date.is_some()
             || message.via_bot.is_some() || message.business_connection_id.is_some()
             || message.sender_business_bot.is_some() || message.caption.is_some()
-            || !message.photo.is_empty() || message.document.is_some() || message.audio.is_some()
-            || message.video.is_some() || message.voice.is_some() || message.video_note.is_some()
-            || [
-                &message.animation, &message.sticker, &message.paid_media, &message.contact,
-                &message.location, &message.venue, &message.dice, &message.story, &message.poll, &message.game,
-            ].iter().any(|field| field.is_some())
+            || message.has_media()
         {
             return Ok(());
         }

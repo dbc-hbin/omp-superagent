@@ -17,6 +17,12 @@ const FILE_LIMIT: usize = 8 * 1024 * 1024;
 pub(super) const TEXT_LIMIT: usize = 3_000;
 const MESSAGE_BLOCKS: usize = 50;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReceiptProof {
+    Standard,
+    ExactThread,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct MessageRef {
@@ -122,6 +128,12 @@ fn matches_thread(message: &Value, route: &Route, ts: &Ts) -> bool {
     }
 }
 
+fn file_shares<'a>(file: &'a Value, channel: &'a str) -> impl Iterator<Item = &'a Value> {
+    ["public", "private"].into_iter().flat_map(move |kind| {
+        file["shares"][kind][channel].as_array().into_iter().flatten()
+    })
+}
+
 impl Inner {
     pub(super) async fn post(
         &self,
@@ -129,11 +141,12 @@ impl Inner {
         text: &str,
         blocks: Option<Vec<Value>>,
     ) -> Result<Ts, EffectError> {
-        self.post_payload(route, message_payload(text, blocks.unwrap_or_else(|| sections(text)))?)
-            .await
+        self.post_payload(
+            route, message_payload(text, blocks.unwrap_or_else(|| sections(text)))?, ReceiptProof::Standard,
+        ).await
     }
 
-    async fn post_payload(&self, route: &Route, mut args: Value) -> Result<Ts, EffectError> {
+    async fn post_payload(&self, route: &Route, mut args: Value, proof: ReceiptProof) -> Result<Ts, EffectError> {
         args["channel"] = json!(route.channel_id);
         if let Some(root) = &route.thread_id {
             args["thread_ts"] = json!(root);
@@ -147,10 +160,28 @@ impl Inner {
                 "Slack send has no authoritative destination receipt",
             ));
         }
+        if proof == ReceiptProof::ExactThread && route.thread_id.is_some()
+            && receipt.message.get("thread_ts").is_none()
+        {
+            let unconfirmed = || EffectError::uncertain("Slack repair post was not confirmed in its exact thread");
+            let message = self.history_message(route, &receipt.ts).await.map_err(|_| unconfirmed())?;
+            let identity = self.identity().await.map_err(|_| unconfirmed())?;
+            if message["type"] != "message"
+                || message["user"] != identity.bot_user || message["bot_id"] != identity.bot_id
+                || !same_optional(&message, "app_id", &identity.app_id)
+                || !same_optional(&message, "channel", &route.channel_id)
+                || !["team", "user_team", "source_team"].iter().all(|key| same_optional(&message, key, &self.team))
+                || !matches_thread(&message, route, &receipt.ts)
+            {
+                return Err(unconfirmed());
+            }
+        }
         Ok(receipt.ts)
     }
 
-    async fn upload(&self, route: &Route, filename: String, bytes: Vec<u8>) -> Result<String, EffectError> {
+    async fn upload(
+        &self, route: &Route, filename: String, bytes: Vec<u8>, proof: ReceiptProof,
+    ) -> Result<String, EffectError> {
         let ticket: UploadTicket = self
             .api
             .call(
@@ -193,6 +224,25 @@ impl Inner {
             return Err(EffectError::uncertain(
                 "Slack file publication has no authoritative receipt",
             ));
+        }
+        if let (ReceiptProof::ExactThread, Some(root)) = (proof, &route.thread_id) {
+            // Completion only acknowledges the file ID, not where it was
+            // shared. Read back the matching bot-owned share, never reupload.
+            let unconfirmed = || EffectError::uncertain("Slack repair file was not confirmed in its exact thread");
+            let readback: Value = self.api.call("files.info", json!({"file":ticket.file_id}))
+                .await.map_err(|_| unconfirmed())?;
+            let file = &readback["file"];
+            let identity = self.identity().await.map_err(|_| unconfirmed())?;
+            if file["id"] != ticket.file_id || file["user"] != identity.bot_user
+                || file["mode"] != "hosted" || file["is_external"] != false
+                || file["file_access"] == "check_file_info" || !same_optional(file, "team_id", &self.team)
+                || !file_shares(file, &route.channel_id).any(|share| {
+                    share["team_id"] == self.team && share["thread_ts"] == root.as_str()
+                        && share["ts"].as_str().and_then(Ts::parse).is_some_and(|ts| ts != *root)
+                })
+            {
+                return Err(unconfirmed());
+            }
         }
         Ok(format!("file:{}", ticket.file_id))
     }
@@ -248,27 +298,15 @@ impl Inner {
                 "Slack file is not an owned hosted workspace attachment",
             ));
         }
-        let shares = &file["shares"];
-        if !["public", "private"]
-            .into_iter()
-            .flat_map(|kind| {
-                shares[kind][&route.channel_id]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-            })
-            .any(|share| {
-                share["team_id"] == self.team
-                    && share["ts"].as_str().and_then(Ts::parse).is_some_and(|ts| {
-                        match &route.thread_id {
-                            Some(root) => share["thread_ts"] == root.as_str() || &ts == root,
-                            None => share
-                                .get("thread_ts")
-                                .is_none_or(|thread| thread == ts.as_str()),
-                        }
-                    })
-            })
-        {
+        if !file_shares(file, &route.channel_id).any(|share| {
+            share["team_id"] == self.team
+                && share["ts"].as_str().and_then(Ts::parse).is_some_and(|ts| {
+                    match &route.thread_id {
+                        Some(root) => share["thread_ts"] == root.as_str() || &ts == root,
+                        None => share.get("thread_ts").is_none_or(|thread| thread == ts.as_str()),
+                    }
+                })
+        }) {
             return Err(EffectError::rejected(
                 "Slack file has no authoritative share in the original destination",
             ));

@@ -6402,6 +6402,7 @@ export class Superagent {
       reply([
         "Supported owner commands (Slack uses ! instead of /, e.g. !status):",
         "/help; /status; /context — read current shared HEAD, even while busy; no model turn.",
+        "/repair — Diagnose and report here. A missing private runtime logs directory can be restored and verified; other faults stay held. The session closes automatically. Use /repair answer <ticket> <value> only if prompted, or /repair close to interrupt. In ordinary Slack messages use !repair.",
         "/usage — view account quotas and reset times from the configured OMP profile; no model turn.",
         `${usageResetHint(input.route.platform)}${input.route.platform === "slack" ? ", !usage-reset or /superagent-usage-reset" : ""} — list usable saved reset tickets. Choose an account and use Confirm to spend one ticket on it.`,
         ...(input.route.platform === "slack" ? ["!model — choose HEAD or the current lane, then choose a provider and model."]

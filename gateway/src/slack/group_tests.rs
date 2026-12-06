@@ -41,6 +41,7 @@ async fn group_socket_requires_fresh_member_message_and_replies_in_the_source_th
         incoming("owner", 7, "UOWNER", "!help"),
         incoming("stranger", 8, "UOTHER", "!request outsider"),
         incoming("wrong-command", 9, "UMEMBER", "!requesting not a command"),
+        incoming("owner-repair", 10, "UOWNER", "!repair"),
         json!({"type":"slash_commands","envelope_id":"slash","accepts_response_payload":true,
             "payload":{"team_id":"TLOCAL","user_id":"UOWNER","channel_id":"CALLOWED",
                 "trigger_id":"123","command":"/superagent-status","text":""}}),
@@ -50,12 +51,16 @@ async fn group_socket_requires_fresh_member_message_and_replies_in_the_source_th
         json!({"type":"slash_commands","envelope_id":"outsider-slash","accepts_response_payload":true,
             "payload":{"team_id":"TLOCAL","user_id":"UOTHER","channel_id":"CALLOWED",
                 "trigger_id":"125","command":"/superagent-status","text":""}}),
+        json!({"type":"slash_commands","envelope_id":"owner-repair-slash","accepts_response_payload":true,
+            "payload":{"team_id":"TLOCAL","user_id":"UOWNER","channel_id":"CALLOWED",
+                "trigger_id":"126","command":"/superagent-repair","text":""}}),
     ] {
         let envelope = frame["envelope_id"].clone();
         send(&mut peer, frame).await;
         assert_eq!(ack(&mut peer).await, json!({"envelope_id":envelope}));
     }
     assert_eq!(fixture.store.pending().unwrap(), 0);
+    assert!(fixture.store.claim_repair().unwrap().is_none());
 
     let mut followup = incoming("thread", 12, "UMEMBER", "!request thread work");
     followup["payload"]["event"]["thread_ts"] = json!(at(10));

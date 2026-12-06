@@ -116,7 +116,9 @@ pub(super) fn command_suffix(
 ) -> Option<Range<usize>> {
     match command {
         Some(command) if !command.addressed_to(bot) => None,
-        Some(command) if accepts_text(command.name).is_some() => Some(command.suffix()),
+        // Repair is intercepted from the exact original by Gateway intake.
+        // Preserve the recorded projection of this formerly unknown suffix.
+        Some(command) if command.name != "repair" && accepts_text(command.name).is_some() => Some(command.suffix()),
         Some(_) | None => Some(0..0),
     }
 }
