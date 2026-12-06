@@ -34,8 +34,14 @@ pub(super) struct Rest {
 #[derive(Default, Deserialize)]
 struct Failure {
     code: Option<u64>,
+    message: Option<String>,
     retry_after: Option<f64>,
 }
+
+/// Discord error bodies are small JSON objects; never buffer more than this.
+const FAILURE_BODY_LIMIT: usize = 4 * 1024;
+const FAILURE_MESSAGE_LIMIT: usize = 200;
+const FAILURE_BODY_WAIT: Duration = Duration::from_secs(5);
 
 pub(super) enum Lookup<T> {
     Found(T),
@@ -229,33 +235,66 @@ async fn check(
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<f64>().ok());
-        let mut error = EffectError::rejected(format!(
-            "Discord REST request rejected ({})",
-            status.as_u16()
-        ));
+        // The status already confirms rejection. The body only adds Discord's
+        // error code or retry delay; expiry cannot undo that certainty.
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + FAILURE_BODY_WAIT);
+        let failure = timeout_at(deadline, failure_body(response)).await.ok().flatten();
         if retry {
-            // The status already confirms rejection. Only the optional retry
-            // delay depends on the body; expiry cannot undo that certainty.
-            let retry_delay = async {
-                response
-                    .json::<Failure>()
-                    .await
-                    .map_or(header, |value| value.retry_after.or(header))
-            };
-            let delay = match deadline {
-                Some(deadline) => timeout_at(deadline, retry_delay).await.unwrap_or(header),
-                None => retry_delay.await,
-            };
-            error.retry_after_ms = delay
+            let mut error = EffectError::rejected(format!(
+                "Discord REST request rejected ({})",
+                status.as_u16()
+            ));
+            error.retry_after_ms = failure
+                .and_then(|value| value.retry_after)
+                .or(header)
                 .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
                 .and_then(|duration| u64::try_from(duration.as_millis()).ok());
+            return Err(error);
         }
-        return Err(error);
+        return Err(EffectError::rejected(format!(
+            "Discord REST request rejected ({}{})",
+            status.as_u16(),
+            failure.map(|value| failure_detail(&value)).unwrap_or_default()
+        )));
     }
     Err(EffectError::uncertain(format!(
         "Discord REST outcome is uncertain ({})",
         status.as_u16()
     )))
+}
+
+/// Reads a bounded error body; an oversized or malformed body yields nothing.
+async fn failure_body(mut response: reqwest::Response) -> Option<Failure> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > FAILURE_BODY_LIMIT {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).ok()
+}
+
+/// Discord's numeric code and short public message, e.g. `, code 160004: A
+/// thread has already been created for this message`.
+fn failure_detail(failure: &Failure) -> String {
+    let Some(code) = failure.code else {
+        return String::new();
+    };
+    let message: String = failure
+        .message
+        .as_deref()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(FAILURE_MESSAGE_LIMIT)
+        .collect();
+    let message = message.trim();
+    if message.is_empty() {
+        format!(", code {code}")
+    } else {
+        format!(", code {code}: {message}")
+    }
 }
 
 #[cfg(test)]
@@ -290,5 +329,56 @@ mod tests {
         assert_eq!(error.certainty, "rejected");
         assert_eq!(error.retry_after_ms, Some(2_000));
         server.abort();
+    }
+
+    async fn rejection(status: StatusCode, body: String) -> EffectError {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().fallback(move || {
+            let body = body.clone();
+            async move { (status, [("content-type", "application/json")], body).into_response() }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let response = send(Client::new().post(url).timeout(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        let error = check(response, None).await.unwrap_err();
+        server.abort();
+        error
+    }
+
+    #[tokio::test]
+    async fn client_rejection_reports_the_discord_code_and_message() {
+        let error = rejection(
+            StatusCode::BAD_REQUEST,
+            json!({ "code": 160004, "message": "A thread has already been created for this message" })
+                .to_string(),
+        )
+        .await;
+        assert_eq!(error.certainty, "rejected");
+        assert_eq!(
+            error.message,
+            "Discord REST request rejected (400, code 160004: A thread has already been created for this message)"
+        );
+
+        let long = rejection(
+            StatusCode::FORBIDDEN,
+            json!({ "code": 50013, "message": format!("Missing\n{}", "x".repeat(500)) }).to_string(),
+        )
+        .await;
+        assert_eq!(long.certainty, "rejected");
+        assert!(long.message.starts_with("Discord REST request rejected (403, code 50013: Missing x"));
+        assert!(long.message.chars().count() < 260 && !long.message.contains('\n'));
+
+        let opaque = rejection(StatusCode::BAD_REQUEST, "not json".to_owned()).await;
+        assert_eq!(opaque.certainty, "rejected");
+        assert_eq!(opaque.message, "Discord REST request rejected (400)");
+
+        let oversized = rejection(
+            StatusCode::BAD_REQUEST,
+            json!({ "code": 50035, "message": "x".repeat(FAILURE_BODY_LIMIT) }).to_string(),
+        )
+        .await;
+        assert_eq!(oversized.message, "Discord REST request rejected (400)");
     }
 }
