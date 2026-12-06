@@ -308,7 +308,7 @@ impl State {
             }
         };
         let returned =
-            Rest::response::<Channel>(self.rest.request(Method::POST, &endpoint).json(&body)).await;
+            Rest::thread_creation_response::<Channel>(self.rest.request(Method::POST, &endpoint).json(&body)).await;
         let created = returned.map_err(|error| if sent_starter {
             broken("Discord sent the announcement starter but thread creation could not be confirmed")
         } else { error })?;

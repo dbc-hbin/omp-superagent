@@ -4265,8 +4265,9 @@ export class Superagent {
                 // Any other failure may have created a thread and stays uncertain.
                 if (error instanceof DeliveryError && error.certainty === "rejected"
                   && this.store.getMeta(destinationKey) === "uncertain") {
-                  this.store.deleteMeta(destinationKey);
                   if (!nativeWasSet) this.store.deleteMeta(nativeKey);
+                  // Remove the retry fence last so a partial cleanup still holds.
+                  this.store.deleteMeta(destinationKey);
                 }
                 throw error;
               }

@@ -4227,7 +4227,7 @@ describe("source-bound Discord topic management", () => {
       const { runtime, store, messenger, directory } = fixture();
       const create = messenger.createThread.bind(messenger);
       let failure: DeliveryError | undefined = new DeliveryError(
-        "Discord REST request rejected (400, code 160004: A thread has already been created for this message)",
+        "Discord REST request rejected (400, code 160004)",
         mode === "uncertain" ? "uncertain" : "rejected");
       messenger.createThread = async (target, title, sourceMessageId, tags) => {
         if (!failure) return create(target, title, sourceMessageId, tags);
@@ -4257,15 +4257,15 @@ describe("source-bound Discord topic management", () => {
       // Nothing was created: no marker remains to block the same or a corrected intent.
       expect(store.getMeta(`handoff-route:${original.id}`)).toBeNull();
       expect(store.getMeta(`handoff-native:${original.id}`)).toBeNull();
+      const retry = mode === "rejected" ? start : { ...start, destination: route(original.messageId) };
+      const lane = await runtime.startLane(retry);
+      expect((await runtime.startLane(retry)).id).toBe(lane.id);
       if (mode === "rejected") {
-        const lane = await runtime.startLane(start);
         expect(messenger.threadSources).toEqual([original.messageId, original.messageId]);
         expect(messenger.threads).toEqual([lane.route]);
         expect(lane.route).toMatchObject({ channelId: parent.channelId, threadId: "900" });
       } else {
-        const existing = route(original.messageId);
-        const lane = await runtime.startLane({ ...start, destination: existing });
-        expect(lane.route).toEqual(existing);
+        expect(lane.route).toEqual(retry.destination);
         expect(messenger.threadSources).toEqual([original.messageId]);
         expect(messenger.threads).toEqual([]);
       }

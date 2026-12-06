@@ -34,13 +34,11 @@ pub(super) struct Rest {
 #[derive(Default, Deserialize)]
 struct Failure {
     code: Option<u64>,
-    message: Option<String>,
     retry_after: Option<f64>,
 }
 
 /// Discord error bodies are small JSON objects; never buffer more than this.
 const FAILURE_BODY_LIMIT: usize = 4 * 1024;
-const FAILURE_MESSAGE_LIMIT: usize = 200;
 const FAILURE_BODY_WAIT: Duration = Duration::from_secs(5);
 
 pub(super) enum Lookup<T> {
@@ -145,13 +143,20 @@ impl Rest {
             }
             return Err(EffectError::rejected("Discord lookup was rejected (404)"));
         }
-        decode(check(response, None).await?)
+        decode(check(response, None, false).await?)
             .await
             .map(Lookup::Found)
     }
 
     pub async fn response<T: DeserializeOwned>(request: RequestBuilder) -> Effect<T> {
-        decode(check(send(request).await?, None).await?).await
+        decode(check(send(request).await?, None, false).await?).await
+    }
+
+    /// Report Discord's numeric rejection code for a thread creation, not its free text.
+    pub(super) async fn thread_creation_response<T: DeserializeOwned>(
+        request: RequestBuilder,
+    ) -> Effect<T> {
+        decode(check(send(request).await?, None, true).await?).await
     }
 
     pub async fn response_before<T: DeserializeOwned>(
@@ -162,14 +167,14 @@ impl Rest {
         let response = timeout_at(deadline, send(request))
             .await
             .map_err(|_| expired())??;
-        let response = check(response, Some(deadline)).await?;
+        let response = check(response, Some(deadline), false).await?;
         timeout_at(deadline, decode(response))
             .await
             .map_err(|_| expired())?
     }
 
     pub async fn empty(request: RequestBuilder) -> Effect<()> {
-        check(send(request).await?, None).await.map(|_| ())
+        check(send(request).await?, None, false).await.map(|_| ())
     }
 
     pub async fn callback(&self, interaction: &Interaction, body: Value) -> Effect<()> {
@@ -223,6 +228,7 @@ async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Effect<T> {
 async fn check(
     response: reqwest::Response,
     deadline: Option<Instant>,
+    report_discord_code: bool,
 ) -> Effect<reqwest::Response> {
     let status = response.status();
     if status.is_success() {
@@ -230,6 +236,13 @@ async fn check(
     }
     if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
         let retry = status == StatusCode::TOO_MANY_REQUESTS;
+        let mut error = EffectError::rejected(format!(
+            "Discord REST request rejected ({})",
+            status.as_u16()
+        ));
+        if !retry && !report_discord_code {
+            return Err(error);
+        }
         let header = response
             .headers()
             .get("retry-after")
@@ -237,25 +250,22 @@ async fn check(
             .and_then(|value| value.parse::<f64>().ok());
         // The status already confirms rejection. The body only adds Discord's
         // error code or retry delay; expiry cannot undo that certainty.
-        let deadline = deadline.unwrap_or_else(|| Instant::now() + FAILURE_BODY_WAIT);
-        let failure = timeout_at(deadline, failure_body(response)).await.ok().flatten();
+        let body_deadline = Instant::now() + FAILURE_BODY_WAIT;
+        let deadline = deadline.map_or(body_deadline, |limit| limit.min(body_deadline));
+        let failure = match timeout_at(deadline, failure_body(response)).await {
+            Ok(failure) => failure,
+            Err(_) => None, // Headers still establish rejection.
+        };
         if retry {
-            let mut error = EffectError::rejected(format!(
-                "Discord REST request rejected ({})",
-                status.as_u16()
-            ));
             error.retry_after_ms = failure
                 .and_then(|value| value.retry_after)
                 .or(header)
                 .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
                 .and_then(|duration| u64::try_from(duration.as_millis()).ok());
-            return Err(error);
+        } else if let Some(code) = failure.and_then(|failure| failure.code) {
+            error.message = format!("Discord REST request rejected ({}, code {code})", status.as_u16());
         }
-        return Err(EffectError::rejected(format!(
-            "Discord REST request rejected ({}{})",
-            status.as_u16(),
-            failure.map(|value| failure_detail(&value)).unwrap_or_default()
-        )));
+        return Err(error);
     }
     Err(EffectError::uncertain(format!(
         "Discord REST outcome is uncertain ({})",
@@ -273,28 +283,6 @@ async fn failure_body(mut response: reqwest::Response) -> Option<Failure> {
         body.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&body).ok()
-}
-
-/// Discord's numeric code and short public message, e.g. `, code 160004: A
-/// thread has already been created for this message`.
-fn failure_detail(failure: &Failure) -> String {
-    let Some(code) = failure.code else {
-        return String::new();
-    };
-    let message: String = failure
-        .message
-        .as_deref()
-        .unwrap_or_default()
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(FAILURE_MESSAGE_LIMIT)
-        .collect();
-    let message = message.trim();
-    if message.is_empty() {
-        format!(", code {code}")
-    } else {
-        format!(", code {code}: {message}")
-    }
 }
 
 #[cfg(test)]
@@ -321,7 +309,7 @@ mod tests {
         tokio::time::pause();
         let error = tokio::time::timeout(
             Duration::from_secs(1),
-            check(response, Some(Instant::now())),
+            check(response, Some(Instant::now()), false),
         )
         .await
         .expect("the optional body cannot hold the rejected receipt past its deadline")
@@ -331,54 +319,32 @@ mod tests {
         server.abort();
     }
 
-    async fn rejection(status: StatusCode, body: String) -> EffectError {
+    async fn rejection(body: String) -> EffectError {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let router = Router::new().fallback(move || {
             let body = body.clone();
-            async move { (status, [("content-type", "application/json")], body).into_response() }
+            async move { (StatusCode::BAD_REQUEST, [("content-type", "application/json")], body).into_response() }
         });
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let response = send(Client::new().post(url).timeout(Duration::from_secs(5)))
+        let error = Rest::thread_creation_response::<Value>(
+            Client::new().post(url).timeout(Duration::from_secs(5)),
+        )
             .await
-            .unwrap();
-        let error = check(response, None).await.unwrap_err();
+            .unwrap_err();
         server.abort();
         error
     }
 
     #[tokio::test]
-    async fn client_rejection_reports_the_discord_code_and_message() {
-        let error = rejection(
-            StatusCode::BAD_REQUEST,
-            json!({ "code": 160004, "message": "A thread has already been created for this message" })
-                .to_string(),
-        )
-        .await;
-        assert_eq!(error.certainty, "rejected");
-        assert_eq!(
-            error.message,
-            "Discord REST request rejected (400, code 160004: A thread has already been created for this message)"
-        );
-
-        let long = rejection(
-            StatusCode::FORBIDDEN,
-            json!({ "code": 50013, "message": format!("Missing\n{}", "x".repeat(500)) }).to_string(),
-        )
-        .await;
-        assert_eq!(long.certainty, "rejected");
-        assert!(long.message.starts_with("Discord REST request rejected (403, code 50013: Missing x"));
-        assert!(long.message.chars().count() < 260 && !long.message.contains('\n'));
-
-        let opaque = rejection(StatusCode::BAD_REQUEST, "not json".to_owned()).await;
-        assert_eq!(opaque.certainty, "rejected");
-        assert_eq!(opaque.message, "Discord REST request rejected (400)");
-
-        let oversized = rejection(
-            StatusCode::BAD_REQUEST,
+    async fn unverified_thread_diagnostics_do_not_change_rejection_certainty() {
+        for body in [
+            "not json".to_owned(),
             json!({ "code": 50035, "message": "x".repeat(FAILURE_BODY_LIMIT) }).to_string(),
-        )
-        .await;
-        assert_eq!(oversized.message, "Discord REST request rejected (400)");
+        ] {
+            let error = rejection(body).await;
+            assert_eq!(error.certainty, "rejected");
+            assert_eq!(error.message, "Discord REST request rejected (400)");
+        }
     }
 }
