@@ -65,6 +65,8 @@ struct Config {
     allow_cross_channel_threads: bool,
     #[serde(default)]
     cross_channel_thread_scope: ThreadScope,
+    #[serde(default)]
+    chips: Option<crate::commands::DiscordChips>,
 }
 
 #[derive(Default, Deserialize, PartialEq)]

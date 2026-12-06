@@ -14,7 +14,21 @@
     "allowedGuildIds": ["REPLACE_WITH_GUILD_ID"],
     "allowedChannelIds": ["REPLACE_WITH_PARENT_CHANNEL_ID"],
     "requireAddressing": false,
-    "editProgressInPlace": false
+    "editProgressInPlace": false,
+    "chips": {
+      "requestOption": { "name": "요청", "description": "SA에게 맡길 요청" },
+      "skillOption": { "name": "스킬", "description": "요청을 시작할 스킬" },
+      "commands": [
+        { "name": "sa-분석", "description": "직접 확인해 분석하고, 확인한 것과 추정을 나눠 보고합니다.",
+          "prefix": "로그·코드·기록을 직접 확인해 분석하고, 확인한 것과 추정을 나눠서 보고해: " },
+        { "name": "sa-문샷", "description": "목표 수치가 있는 개선을 Superstack Moonshot으로 시작합니다.",
+          "prefix": "/superstack Moonshot: " },
+        { "name": "sa-고치기", "description": "원인을 찾아 고치고 시험으로 확인한 뒤 보고합니다.",
+          "prefix": "/super 원인을 찾아 고치고, 시험으로 확인한 뒤 결과를 보고해: " },
+        { "name": "sa-스킬", "description": "선택한 스킬로 요청을 시작합니다.",
+          "skills": ["super", "super-plan", "super-run", "super-loop", "super-graph", "super-research", "superstack", "hyperplan", "review-work"] }
+      ]
+    }
   },
   "telegram": {
     "tokenEnv": "TELEGRAM_BOT_TOKEN",

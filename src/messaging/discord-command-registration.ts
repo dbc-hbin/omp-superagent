@@ -6,13 +6,21 @@ export interface DiscordCommandRegistrationOptions {
   readonly run?: OperatorRun;
 }
 
+interface DiscordOption {
+  readonly type: 3;
+  readonly name: string;
+  readonly description: string;
+  readonly required: boolean;
+  readonly choices?: readonly { readonly name: string; readonly value: string }[];
+}
+
 interface DiscordDefinition {
   readonly type: 1;
   readonly name: string;
   readonly description: string;
   readonly contexts: readonly [0, 1];
   readonly integration_types: readonly [0];
-  readonly options?: readonly [{ readonly type: 3; readonly name: "text"; readonly description: string; readonly required: false }];
+  readonly options?: readonly DiscordOption[];
 }
 
 interface RegistrationSummary {
@@ -46,5 +54,6 @@ export async function registerDiscordCommands(
   const bot = operatorBotToken("Discord", config.path, policy.tokenEnv);
   return (options.run ?? runOperator)("discord-commands", {
     apply: options.apply === true, allowedGuildIds: policy.allowedGuildIds,
+    ...(policy.chips ? { chips: policy.chips } : {}),
   }, { bot });
 }

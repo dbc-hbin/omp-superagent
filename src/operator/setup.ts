@@ -130,6 +130,8 @@ async function newConfig(terminal: Terminal, path: string): Promise<{ config: Co
     .split(",").map(s => s.trim()).filter(Boolean);
   for (const platform of selected) {
     const policy = { ...template[platform] };
+    // The example's sample chips are an opt-in illustration, not a setup default.
+    delete policy.chips;
     policy.ownerId = (await terminal.ask(`${platform} owner user ID (required): `)).trim();
     if (platform === "discord") {
       policy.allowedGuildIds = await list("Discord allowed guild IDs");

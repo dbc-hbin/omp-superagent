@@ -48,6 +48,40 @@ test("the shipped configuration works with all transports or only Discord", asyn
   const discordOnly = Object.fromEntries(Object.entries(sample).filter(([key]) =>
     key !== "telegram" && key !== "slack" && key !== "kakao"));
   expect(configuredPlatforms(parseConfig(discordOnly, file))).toEqual(["discord"]);
+  expect(all.discord?.chips?.commands.map(chip => chip.name)).toEqual(["sa-분석", "sa-문샷", "sa-고치기", "sa-스킬"]);
+});
+
+describe("Discord chips", () => {
+  const discord = { tokenEnv: "DISCORD_BOT_TOKEN", ownerId: "123", allowedGuildIds: [], allowedChannelIds: [] };
+  const load = async (chips: unknown) => loadConfig(await config({ discord: { ...discord, chips } }));
+
+  test("are optional and default their option labels", async () => {
+    expect((await loadConfig(await config())).discord?.chips).toBeUndefined();
+    expect((await load({ commands: [{ name: "sa-fix", description: "Fix", prefix: "/super Fix: " }] })).discord?.chips).toEqual({
+      requestOption: { name: "request", description: "The request to send to Superagent." },
+      skillOption: { name: "skill", description: "The skill that starts the request." },
+      commands: [{ name: "sa-fix", description: "Fix", prefix: "/super Fix: " }],
+    });
+  });
+
+  test.each([
+    ["a Superagent command name", { commands: [{ name: "status", description: "Status", prefix: "x " }] }, "must not repeat"],
+    ["a repeated chip", { commands: [{ name: "sa", description: "A", prefix: "a " }, { name: "sa", description: "B", prefix: "b " }] }, "must not repeat"],
+    ["an uppercase name", { commands: [{ name: "SA-Fix", description: "Fix", prefix: "x " }] }, "lowercase Discord command name"],
+    ["a name with spaces", { commands: [{ name: "sa fix", description: "Fix", prefix: "x " }] }, "lowercase Discord command name"],
+    ["both actions", { commands: [{ name: "sa", description: "A", prefix: "a ", skills: ["super"] }] }, "exactly one of prefix or skills"],
+    ["no action", { commands: [{ name: "sa", description: "A" }] }, "exactly one of prefix or skills"],
+    ["a control as a skill", { commands: [{ name: "sa", description: "A", skills: ["super", "restart"] }] }, "not Superagent commands"],
+    ["a repeated skill", { commands: [{ name: "sa", description: "A", skills: ["super", "super"] }] }, "distinct"],
+    ["a control as a prefix", { commands: [{ name: "sa", description: "A", prefix: " /STOP head" }] }, "must not start with a Superagent command"],
+    ["a long description", { commands: [{ name: "sa", description: "x".repeat(101), prefix: "a " }] }, "at most 100 characters"],
+    ["same option names", { requestOption: { name: "x", description: "X" }, skillOption: { name: "x", description: "Y" },
+      commands: [{ name: "sa", description: "A", prefix: "a " }] }, "option names must differ"],
+    ["an unknown chip field", { commands: [{ name: "sa", description: "A", prefix: "a ", toggle: true }] }, "toggle is not supported"],
+    ["no commands", { commands: [] }, "1 to 25 commands"],
+  ])("reject %s", async (_case, chips, message) => {
+    await expect(load(chips)).rejects.toThrow(message);
+  });
 });
 
 describe("operator execution limits", () => {
