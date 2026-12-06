@@ -561,11 +561,8 @@ Create the configuration in your own working directory, not the installation dir
 The published npm package includes the Gateway and Host relay executables for its target
 platform. For a source checkout or a GitHub source tarball, have stable Rust and Cargo,
 CMake, and a C compiler ready, then run the following from the repository root. Cargo builds
-the two executables using their respective `Cargo.lock` files; it does not build OMP.
-When Zig 0.15.2 is on PATH, the build also links the journal string scanner into
-the HEAD library; without Zig, source builds use the portable Rust scanner.
-Release builds require Zig; running the published package does not. After editing
-Rust or Zig source, run `bun run build:native` to rebuild.
+the two executables and the Rust HEAD library using the checked-in `Cargo.lock` files;
+it does not build OMP. After editing Rust source, run `bun run build:native` to rebuild.
 
 ```sh
 bun install --frozen-lockfile

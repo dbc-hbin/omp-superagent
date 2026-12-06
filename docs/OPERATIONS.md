@@ -455,10 +455,9 @@ omp-sa --help
 `omp-sa setup --config ./config.local.json`으로 만든다. 설치만으로 봇을 활성화하지 않는다.
 
 배포용 npm 패키지는 플랫폼에 맞는 Gateway와 Host 중계기 실행 파일을 포함한다. 소스 checkout이나 GitHub 소스
-tarball에서는 stable Rust/Cargo, CMake와 C 컴파일러를 준비하고 저장소 루트에서 실행한다. Cargo는 각 `Cargo.lock`에
-맞춰 이 두 실행 파일을 빌드하며 OMP는 빌드하지 않는다. PATH에 Zig 0.15.2가 있으면 저널 문자열 검색기를 HEAD
-라이브러리에 정적으로 연결한다. Zig가 없는 소스 빌드는 Rust 검색기를 사용한다. 릴리스 빌드에는 Zig가 필요하지만
-배포된 패키지를 실행할 때는 필요하지 않다. Rust나 Zig 소스를 수정한 후에는 `bun run build:native`로 다시 빌드한다.
+tarball에서는 stable Rust/Cargo, CMake와 C 컴파일러를 준비하고 저장소 루트에서 실행한다. Cargo는 저장소의
+`Cargo.lock`에 맞춰 이 두 실행 파일과 Rust HEAD 라이브러리를 빌드하며 OMP는 빌드하지 않는다. Rust 소스를 수정한 후에는
+`bun run build:native`로 다시 빌드한다.
 
 ```sh
 bun install --frozen-lockfile

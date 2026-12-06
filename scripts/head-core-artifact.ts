@@ -4,7 +4,7 @@ export function headCoreFilename(platform: string): string {
   return `omp-head-core-${platform}.${platform.startsWith("darwin-") ? "dylib" : "so"}`;
 }
 
-export async function verifyHeadCore(path: string, requireZig = false): Promise<void> {
+export async function verifyHeadCore(path: string): Promise<void> {
   // Only native smoke runs need bun:ffi; worker-only installs can use a Bun
   // without a usable dynamic loader. Do not test through the SDK fallback.
   const { dlopen, FFIType, ptr } = await import("bun:ffi");
@@ -18,7 +18,6 @@ export async function verifyHeadCore(path: string, requireZig = false): Promise<
     omp_head_pr_ci_inplace_v1: {
       args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32], returns: FFIType.u32,
     },
-    omp_head_topic_fast_ascii_v1: { args: [], returns: FFIType.u32 },
     omp_head_dm_boundary_v1: {
       args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
     },
@@ -56,10 +55,6 @@ export async function verifyHeadCore(path: string, requireZig = false): Promise<
     const index = Buffer.from(ordinary + "160000 ff 0\tlink\0");
     if (library.symbols.omp_head_git_index_prefix_v1(ptr(index), index.length) !== ordinary.length) {
       throw new Error(`Git index prefix ABI failed for ${path}`);
-    }
-    const fastAscii = library.symbols.omp_head_topic_fast_ascii_v1();
-    if (fastAscii !== 1 && (requireZig || fastAscii !== 0)) {
-      throw new Error(`Unexpected journal scanner capability ${fastAscii} for ${path}`);
     }
     const timeline = Buffer.from('[{"eventId":"e","messageId":"17","receivedAt":1,"topicId":"prior"}]');
     const messageId = Buffer.from("18");

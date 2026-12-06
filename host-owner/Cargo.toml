@@ -10,9 +10,6 @@ name = "omp_head_core"
 path = "src/head_core.rs"
 crate-type = ["cdylib"]
 
-[features]
-zig-scan = []
-
 [[bin]]
 name = "omp-host-owner"
 path = "src/main.rs"

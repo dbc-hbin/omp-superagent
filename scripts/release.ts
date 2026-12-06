@@ -72,7 +72,7 @@ if (mode === undefined) {
   if (!sources.has(`${sourcePrefix}scripts/head-core-artifact.ts`)) throw new Error("Source archive lacks scripts/head-core-artifact.ts");
   for (const pkg of nativePackages) {
     const prefix = `${sourcePrefix}${pkg.directory}/`;
-    const librarySource = pkg.directory === "host-owner" ? ["build.rs", "src/head_core.rs", "src/topic_string.zig"] : [];
+    const librarySource = pkg.directory === "host-owner" ? ["src/head_core.rs", "src/topic_journal.rs"] : [];
     for (const file of ["Cargo.toml", "Cargo.lock", "src/main.rs", ...librarySource]) {
       if (!sources.has(`${prefix}${file}`)) throw new Error(`Source archive lacks ${pkg.directory}/${file}`);
     }

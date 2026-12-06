@@ -258,14 +258,8 @@ if (isInstall && manifests.every(exists => !exists)) {
       const code = await child.exited;
       if (code !== 0) throw new NativeBuildError(`Locked ${pkg.binary} build (${selectors.join(" ")}) for ${artifactTarget} failed (${code})`);
     };
-    const libraryFlags = ["--lib"];
-    if (coreTarget !== undefined) {
-      const zig = Bun.which("zig");
-      if (zig && (await capture([zig, "version"])).trim() === "0.15.2") libraryFlags.push("--features", "zig-scan");
-      else if (isPackage) throw new NativeBuildError("Packaging the HEAD core requires Zig 0.15.2");
-    }
-    await build(target, ["--bin", pkg.binary, ...(coreTarget === target ? libraryFlags : [])]);
-    if (coreTarget !== undefined && coreTarget !== target) await build(coreTarget, libraryFlags);
+    await build(target, ["--bin", pkg.binary, ...(coreTarget === target ? ["--lib"] : [])]);
+    if (coreTarget !== undefined && coreTarget !== target) await build(coreTarget, ["--lib"]);
 
     // Do not overwrite a mapped executable in place (ETXTBSY on Linux).
     await using stage = await mkdtempDisposable(join(pkg.targetDir, ".install-"));
@@ -278,7 +272,7 @@ if (isInstall && manifests.every(exists => !exists)) {
       const cargoLibrary = process.platform === "darwin" ? "libomp_head_core.dylib" : "libomp_head_core.so";
       await copyFile(join(pkg.targetDir, coreTarget, "release", cargoLibrary), stagedCore);
       await chmod(stagedCore, 0o644);
-      if (isPackage) await verifyHeadCore(stagedCore, true);
+      if (isPackage) await verifyHeadCore(stagedCore);
     }
     const noticesDir = join(pkg.binDir, "notices");
     const notices = join(noticesDir, platform);

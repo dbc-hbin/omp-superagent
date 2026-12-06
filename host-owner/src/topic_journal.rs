@@ -9,13 +9,6 @@ fn horizontal(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r')
 }
 
-/// The artifact smoke test uses this to verify that release builds include Zig.
-#[unsafe(no_mangle)]
-pub extern "C" fn omp_head_topic_fast_ascii_v1() -> u32 {
-    u32::from(cfg!(feature = "zig-scan"))
-}
-
-#[cfg(any(not(feature = "zig-scan"), test))]
 fn first_special(word: u64) -> usize {
     const LOW: u64 = 0x0101_0101_0101_0101;
     const HIGH: u64 = LOW * 128;
@@ -28,24 +21,57 @@ fn first_special(word: u64) -> usize {
     found.trailing_zeros() as usize / 8
 }
 
-#[cfg(feature = "zig-scan")]
-pub(super) fn quoted(bytes: &[u8], at: usize) -> Option<(usize, bool)> {
-    unsafe extern "C" {
-        fn omp_topic_string(bytes: *const u8, len: u32) -> u32;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+fn clear_block(block: &[u8; 32]) -> bool {
+    use std::arch::aarch64::*;
+    // SAFETY: each load reads 16 bytes within the array, and NEON is enabled.
+    unsafe {
+        let quote = vdupq_n_u8(b'"');
+        let slash = vdupq_n_u8(b'\\');
+        let limit = vdupq_n_u8(32);
+        let special = |v| vorrq_u8(vorrq_u8(vceqq_u8(v, quote), vceqq_u8(v, slash)), vcltq_u8(v, limit));
+        let lo = vld1q_u8(block.as_ptr());
+        let hi = vld1q_u8(block.as_ptr().add(16));
+        vmaxvq_u8(vorrq_u8(special(lo), special(hi))) == 0
     }
-    let tail = &bytes[at..];
-    // SAFETY: the journal limit fits in u32; Zig only reads this borrowed slice.
-    let result = unsafe { omp_topic_string(tail.as_ptr(), tail.len() as u32) };
-    (result != 0).then(|| (at + (result & 0x7fff_ffff) as usize - 1, result >> 31 == 0))
 }
 
-#[cfg(not(feature = "zig-scan"))]
-pub(super) use portable_quoted as quoted;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+fn clear_block(block: &[u8; 32]) -> bool {
+    use std::arch::x86_64::*;
+    // SAFETY: the unaligned loads stay inside the array, and SSE2 is enabled.
+    unsafe {
+        let quote = _mm_set1_epi8(b'"' as i8);
+        let slash = _mm_set1_epi8(b'\\' as i8);
+        let limit = _mm_set1_epi8(31);
+        let zero = _mm_setzero_si128();
+        let special = |v| {
+            let control = _mm_cmpeq_epi8(_mm_subs_epu8(v, limit), zero);
+            _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, quote), _mm_cmpeq_epi8(v, slash)), control)
+        };
+        let lo = _mm_loadu_si128(block.as_ptr().cast());
+        let hi = _mm_loadu_si128(block.as_ptr().add(16).cast());
+        _mm_movemask_epi8(_mm_or_si128(special(lo), special(hi))) == 0
+    }
+}
 
-#[cfg(any(not(feature = "zig-scan"), test))]
-pub(super) fn portable_quoted(bytes: &[u8], mut at: usize) -> Option<(usize, bool)> {
+pub(super) fn quoted(bytes: &[u8], mut at: usize) -> Option<(usize, bool)> {
     let mut elidable = true;
     loop {
+        // Skip only proven ordinary bytes. The same parser handles every
+        // quote, escape and control byte, as well as the remaining short tail.
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        ))]
+        if let Some(block) = bytes.get(at..at + 32).and_then(|b| b.try_into().ok()) {
+            if clear_block(block) {
+                at += block.len();
+                continue;
+            }
+        }
         if let Some(block) = bytes.get(at..at + 8).and_then(|b| b.try_into().ok()) {
             let skip = first_special(u64::from_le_bytes(block));
             at += skip;
@@ -236,23 +262,52 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "zig-scan")]
     #[test]
-    fn zig_matches_portable_for_bytes_escapes_and_truncations() {
+    fn quoted_preserves_byte_offsets_escapes_and_truncations() {
         for pad in 0..32 {
             let mut text = vec![0xff; pad];
-            for suffix in [br#"\uD800\\""#.as_slice(), br#"\"\/\b\f\n\r\t""#, br#"\u00Az""#] {
+            for (suffix, elidable) in [
+                (br#"\uD800\\""#.as_slice(), Some(false)),
+                (br#"\"\/\b\f\n\r\t""#.as_slice(), Some(true)),
+                (br#"\u00Az""#.as_slice(), None),
+            ] {
                 text.truncate(pad);
                 text.extend_from_slice(suffix);
                 for end in 0..=text.len() {
-                    assert_eq!(quoted(&text[..end], 0), portable_quoted(&text[..end], 0));
+                    let expected = elidable.filter(|_| end == text.len()).map(|value| (end - 1, value));
+                    assert_eq!(quoted(&text[..end], 0), expected);
                 }
             }
             for b in 0..=255 {
                 text.truncate(pad);
                 text.extend_from_slice(&[b, b'"']);
-                assert_eq!(quoted(&text, 0), portable_quoted(&text, 0));
+                let expected = match b {
+                    0..=31 | b'\\' => None,
+                    b'"' => Some((pad, true)),
+                    _ => Some((pad + 1, true)),
+                };
+                assert_eq!(quoted(&text, 0), expected);
             }
+        }
+    }
+
+    #[test]
+    fn a_special_byte_is_never_skipped_in_a_full_block() {
+        let mut text = [b'x'; 65];
+        text[64] = b'"';
+        for at in 0..64 {
+            for (byte, expected) in [
+                (b'"', Some((at, true))),
+                (b'\\', None),
+                (b'\0', None),
+                (b'\x1f', None),
+                (b'\x20', Some((64, true))),
+                (b'\xff', Some((64, true))),
+            ] {
+                text[at] = byte;
+                assert_eq!(quoted(&text, 0), expected, "byte {byte} at {at}");
+            }
+            text[at] = b'x';
         }
     }
 
