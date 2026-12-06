@@ -2842,7 +2842,8 @@ CI caches Rust dependencies, not the project's binaries or test results. Only a
 successful `main` push saves the cache. Source tests and package builds use separate
 targets; a tagged package build does not restore the dependency cache. All compilation,
 tests, linkage checks and package install checks still run on a cache hit.
-The Bun suite compares the Host owner and Gateway with their recorded original behavior.
+The Bun suite checks the native Host owner's process and wire contract and the
+Gateway's admission and recovery contract directly.
 
 **Upstream compatibility** runs as part of **CI** every Monday at 04:17 UTC, or
 manually with `source_only=true`. Both run the same source tests with the latest stable
