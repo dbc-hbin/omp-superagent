@@ -97,7 +97,32 @@ pub(super) fn has_inline_mention(text: &str, account: &str) -> bool {
     inline_mentions(text, account).next().is_some()
 }
 
-pub(super) fn addressed_text(message: &Message, account: &str) -> Option<String> {
+/// A configured name used as a whole word (ASCII case-insensitive), such as
+/// `sa`, `SA야` or `…, sa?`. Adjacent ASCII letters or digits make it part of
+/// another word (`usa`, `sas`), so those never address the bot.
+fn names_address(text: &str, names: &[String]) -> bool {
+    let bytes = text.as_bytes();
+    names.iter().filter(|name| !name.is_empty()).any(|name| {
+        let length = name.len();
+        bytes.len() >= length && (0..=bytes.len() - length).any(|start| {
+            bytes[start..start + length].eq_ignore_ascii_case(name.as_bytes())
+                && (start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
+                && bytes.get(start + length).is_none_or(|next| !next.is_ascii_alphanumeric())
+        })
+    })
+}
+
+pub(super) fn addressed_text(message: &Message, account: &str, names: &[String]) -> Option<String> {
+    // A message that @mentions someone else is theirs to answer even if it
+    // talks about this bot by name.
+    mentioned_text(message, account).or_else(|| {
+        (message.mentions.as_ref().is_none_or(|users| users.iter().all(|user| user.id == account))
+            && names_address(&message.content, names))
+        .then(|| message.content.trim().to_owned())
+    })
+}
+
+fn mentioned_text(message: &Message, account: &str) -> Option<String> {
     // Discord also lists the author of a pinged reply even when no inline
     // tag addresses them. Both the syntax and the platform record must match.
     if !message.mentions.as_ref()?.iter().any(|user| user.id == account) {
@@ -120,4 +145,35 @@ pub(super) fn addressed_text(message: &Message, account: &str) -> Option<String>
     }
     result.push_str(&text[copied..]);
     Some(result.trim().to_owned())
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    fn message(content: &str, mentions: &[&str]) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": "1", "channel_id": "2", "author": {"id": "3"}, "type": 0, "content": content,
+            "mentions": mentions.iter().map(|id| serde_json::json!({"id": id})).collect::<Vec<_>>(),
+        })).unwrap()
+    }
+
+    #[test]
+    fn plain_name_addresses_only_as_a_whole_word() {
+        let names = ["sa".to_owned()];
+        for text in ["sa 안녕", "SA야 의견 줘", "도리, 카탈리, Sa 순서", "그럼 sa?"] {
+            assert_eq!(addressed_text(&message(text, &[]), "9", &names).as_deref(), Some(text), "{text}");
+        }
+        for text in ["usa 여행", "sas 토큰", "salad", "안녕"] {
+            assert!(addressed_text(&message(text, &[]), "9", &names).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn plain_name_yields_to_an_explicit_mention_of_someone_else() {
+        let names = ["sa".to_owned()];
+        assert!(addressed_text(&message("<@7> SA 의견 어때?", &["7"]), "9", &names).is_none());
+        assert_eq!(addressed_text(&message("<@9> 안녕", &["9"]), "9", &names).as_deref(), Some("안녕"));
+        assert!(addressed_text(&message("sa 안녕", &[]), "9", &[]).is_none());
+    }
 }

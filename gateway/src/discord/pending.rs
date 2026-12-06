@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use super::{
     Effect, State,
     addressing::addressed_text,
-    ingress::{LiveWire, authorized_message, written_repair},
+    ingress::{LiveWire, written_repair},
     message_source::Revision,
     model::{Channel, Message, Route, hash},
     rest::broken,
@@ -141,8 +141,10 @@ impl Pending {
     }
 
     fn addressing(&self, state: &State, route: &Route) -> bool {
-        // Policy changes never weaken a still-unadmitted candidate's proof.
-        route.guild_id.is_some() && (self.require_addressing || state.config.require_addressing)
+        // Policy changes never weaken a still-unadmitted candidate's proof,
+        // except an owner-declared open channel, which never requires addressing.
+        route.guild_id.is_some() && !state.config.open_channel_ids.contains(&route.channel_id)
+            && (self.require_addressing || state.config.require_addressing)
     }
 
     async fn resolve(&self, state: &State, live: Option<&LiveWire>) -> Effect<Resolution> {
@@ -215,7 +217,7 @@ impl Pending {
                 if !self.create && addressing && channel.is_thread()
                     && !channel.is_thread_owned_by(&route.account_id)
                     && message.kind == 19 && message.message_reference.is_none()
-                    && addressed_text(message, &route.account_id).is_none()
+                    && addressed_text(message, &route.account_id, &state.config.address_names).is_none()
                     && state.with_context(message, &route, &channel, addressing).await?.is_none()
                 {
                     let Value::Object(mut wire) = json!(message) else {
@@ -230,7 +232,7 @@ impl Pending {
             }
             Evidence::Wire { .. } | Evidence::Verified { .. } => return Ok(Resolution::Refused),
         };
-        let Some(message) = message.filter(|message| message.id == self.id && authorized_message(message, &route))
+        let Some(message) = message.filter(|message| message.id == self.id && state.authorized_source(message, &route))
         else { return Ok(Resolution::Refused) };
         Ok(Resolution::Owner(Box::new(Verified { route, channel, message: Box::new(message), needs_pin })))
     }

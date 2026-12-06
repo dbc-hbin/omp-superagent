@@ -346,6 +346,7 @@ async fn discord_fixture_with_store(mut config: Value, store: &Arc<Store>) -> (
                 cards: Cards::default(),
                 purpose_lock: Mutex::new(()),
                 presence: Presence::default(),
+                peer_turns: std::sync::Mutex::default(),
             }),
             task: Mutex::new(None),
         };

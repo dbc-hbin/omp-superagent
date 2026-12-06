@@ -1994,7 +1994,7 @@ export class Store implements StorePort {
       this.queueOutput({ id: `${output.id}:joined:${id}`, sourceId: id, route: source.route,
         replyTo: { route: physicalRoute(source.route), messageId: source.messageId, requireExisting: true,
           ...(slack ? { joinedAnswerId: remoteId } : {}) },
-        text: url ? `이 후속 메시지와 함께 처리한 [HEAD 통합 답변](<${url}>)` : "" });
+        text: url ? `이 메시지는 [이 답변](<${url}>)에 함께 반영했습니다.` : "" });
     }
     // Commit the canonical send receipt and its dependent notices together.
     this.db.query("DELETE FROM metadata WHERE key = ?").run(key);
