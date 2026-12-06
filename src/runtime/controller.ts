@@ -1200,7 +1200,8 @@ export class Superagent {
     // existing controller wake inspect it later. No provider read is armed
     // past that inspection unless the exact journal establishes a quota hold.
     if (this.adapters.readHeadQuota && !active) this.nextHeadQuotaCheck ??= Date.now();
-    if (!this.recoveryControllerIdle() || head.preparing) return;
+    // A later conversation's admitted turn owns the session until it settles.
+    if (!this.recoveryControllerIdle() || head.preparing || this.ownsSubmittedHeadTurn(head)) return;
     const version = head.nativeVersion;
     const state = await this.state(head);
     if (!this.recoveryIdle(state)) return;
@@ -1209,7 +1210,8 @@ export class Superagent {
     if (!Array.isArray(entries)) throw new Error("Native HEAD recovery journal is unavailable");
     const confirmed = await this.state(head);
     if (!this.current(head) || version !== head.nativeVersion || !this.recoveryIdle(confirmed)
-      || !this.recoveryControllerIdle() || head.preparing || state.hostPid !== confirmed.hostPid) return;
+      || !this.recoveryControllerIdle() || head.preparing || this.ownsSubmittedHeadTurn(head)
+      || state.hostPid !== confirmed.hostPid) return;
     // Reattached HEAD prompts have no live admission. Their terminal frames
     // enter this reconciliation path, not finishOnce.
     if (!head.input) this.markActiveLaneReview(undefined);
@@ -1266,6 +1268,7 @@ export class Superagent {
         || owner.sessionId !== state.sessionId || owner.sessionFile !== state.sessionFile
         || owner.cursor !== null && typeof owner.cursor !== "string") continue;
       const evidence = headRecoveryEvidence(entries, owner);
+      this.markSharedHeadHold(input.id, evidence);
       const stack = this.headSuperstack(input);
       if (stack?.kind === "enable" || stack?.kind === "off") {
         // A generic no-agent receipt proves processing, not the branch state.
@@ -1383,7 +1386,8 @@ export class Superagent {
    */
   private noticeHeadHold(input: InputRecord): void {
     if (this.store.getMeta(`user-source:${input.id}`) !== "true") return;
-    const held = this.store.inputs("main", "uncertain");
+    const held = this.store.inputs("main", "uncertain").filter(candidate =>
+      !this.holdsOnlyItsConversation(candidate) || routeKey(candidate.route) === routeKey(input.route));
     const blocker = held[0];
     if (!blocker || this.store.getMeta(`head:hold-notice:${blocker.id}`)) return;
     // The blocker is part of the notice identity: one waiting input can meet
@@ -1392,6 +1396,38 @@ export class Superagent {
       text: `앞선 HEAD 요청 ${blocker.id} 의 결과가 불확실해 이 메시지와 뒤 HEAD 요청이 대기 중입니다. 다시 실행하지 않았습니다. 원래 작업을 확인한 뒤 /resolve ${blocker.id} 로 닫으면 순서대로 처리합니다.${held.length > 1 ? ` 다른 불확실한 요청: ${held.slice(1).map(other => other.id).join(", ")}.` : ""}` })) {
       this.wakeOutputs();
     }
+  }
+
+  /**
+   * An uncertain ordinary owner HEAD message holds only later HEAD input from
+   * its own conversation (exact route, including thread or topic). Commands,
+   * workflow selections and internal inputs act on the shared HEAD and keep
+   * holding all later HEAD work. Neither case replays the uncertain input.
+   */
+  private holdsOnlyItsConversation(input: InputRecord): boolean {
+    return input.target === "main" && this.store.getMeta(`user-source:${input.id}`) === "true"
+      && !input.workflow && !this.headCommand(input) && !this.headSuperstack(input)
+      && !this.store.getMeta(`head:shared-hold:${input.id}`);
+  }
+
+  /**
+   * A quota or quota-like refusal concerns the shared HEAD model, not one
+   * conversation, so its uncertainty keeps holding all later HEAD work.
+   * Persisted before the uncertain settlement so the pump never sees the
+   * input without it.
+   */
+  private markSharedHeadHold(inputId: string, evidence: ReturnType<typeof headRecoveryEvidence>, quota = false): void {
+    if ((quota || evidence?.settledToolFreeError && !evidence.toolFreeFailure) && !this.store.getMeta(`head:shared-hold:${inputId}`))
+      this.store.setMeta(`head:shared-hold:${inputId}`, "quota");
+  }
+
+  /**
+   * A later conversation's turn is dispatched only after native idle, so its
+   * frames and settlement are its own even while an older uncertain input
+   * awaits journal reconciliation.
+   */
+  private ownsSubmittedHeadTurn(head: Live): boolean {
+    return !!head.input && this.store.input(head.input.id)?.state === "submitted";
   }
 
   private async readSettledFailure(live: Live, input: InputRecord, state: RuntimeState): Promise<ReturnType<typeof headRecoveryEvidence>> {
@@ -6384,7 +6420,7 @@ export class Superagent {
     }
     const uncertainInputs = inputs.filter(candidate => candidate.state === "uncertain");
     const uncertain = uncertainInputs.length
-      ? `\nUncertain HEAD inputs held (block later HEAD work): ${uncertainInputs.map(candidate => JSON.stringify(candidate.id)).join(", ")}. A proven tool-free Codex quota refusal can close after native quota recovery; another proven tool-free settled failure closes on reconciliation. Other eligible native evidence receives one isolated same-HEAD recovery decision; ambiguous results or effects remain held without replay. Inspect the original native session or use owner /resolve <input-id> to close uncertainty without claiming completion.`
+      ? `\nUncertain HEAD inputs held (an ordinary owner message blocks later HEAD work from its own conversation; commands, workflow selections and internal inputs block all later HEAD work): ${uncertainInputs.map(candidate => JSON.stringify(candidate.id)).join(", ")}. A proven tool-free Codex quota refusal can close after native quota recovery; another proven tool-free settled failure closes on reconciliation. Other eligible native evidence receives one isolated same-HEAD recovery decision; ambiguous results or effects remain held without replay. Once another conversation's turn has run in the shared HEAD session, automatic reconciliation of an older uncertain input is no longer possible. Inspect the original native session or use owner /resolve <input-id> to close uncertainty without claiming completion.`
       : "";
     const submitted = inputs.some(candidate => candidate.state === "submitted")
       ? `\n${this.submittedHeadHint(input)}${this.live.has("main") ? ` Time since HEAD attachment or last observed native event: ${Math.floor((performance.now() - this.headActivityAt) / 1000)}s. Silence does not prove failure.` : ""}`
@@ -8109,6 +8145,8 @@ export class Superagent {
           this.observeLaneWatches();
         }
         const heldTargets = new Set<string>();
+        // Exact routes whose ordinary HEAD message is uncertain; see holdsOnlyItsConversation.
+        const heldConversations = new Set<string>();
         const deferredDispatch = new Set<string>();
         const earlierMain = new Set<string>();
         let headWaitingForEvidence = false;
@@ -8156,7 +8194,8 @@ export class Superagent {
             }
             continue;
           }
-          if (input.target && (input.state === "submitted" || input.state === "uncertain")) heldTargets.add(input.target);
+          if (input.state === "uncertain" && this.holdsOnlyItsConversation(input)) heldConversations.add(routeKey(input.route));
+          else if (input.target && (input.state === "submitted" || input.state === "uncertain")) heldTargets.add(input.target);
           if (input.target === "main" && input.state !== "pending") earlierMain.add(input.id);
           if (this.stopped || input.state !== "pending") continue;
           if (!this.laneReviewDispatchAllowed(input)) {
@@ -8256,8 +8295,9 @@ export class Superagent {
             if (steering) {
               if (!this.canSteer(live, input)) continue;
             } else {
-              if (heldTargets.has(input.target) || live.busy && !(live.headJobYield && live.headJobOwners?.size)) {
-                if (live.id === "main" && heldTargets.has("main")) this.noticeHeadHold(input);
+              const conversationHeld = live.id === "main" && heldConversations.has(routeKey(input.route));
+              if (heldTargets.has(input.target) || conversationHeld || live.busy && !(live.headJobYield && live.headJobOwners?.size)) {
+                if (live.id === "main" && (heldTargets.has("main") || conversationHeld)) this.noticeHeadHold(input);
                 continue;
               }
               const state = await this.state(live);
@@ -8266,6 +8306,9 @@ export class Superagent {
                 live.busy = !state.isSettled;
                 continue;
               }
+              // Another conversation may pass an uncertain HEAD message only once
+              // that turn's async and owned work has drained and no recovery runs.
+              if (live.id === "main" && heldConversations.size && (!this.recoveryIdle(state) || this.headRecoveryActive())) continue;
             }
             // Advisory history helps HEAD choose placement for a new turn.
             // A same-route steer already has a destination; do not hold it for recall.
@@ -9151,7 +9194,7 @@ export class Superagent {
       || frame.type === "extension_ui_request" && typeof frame.id === "string" && dialogs.has(String(frame.method)))) {
       live.modelIdleVersion++;
     }
-    if (live.id === "main" && (this.headRecoveryActive() || this.store.hasHeadRecoveryInput())) {
+    if (live.id === "main" && (this.headRecoveryActive() || this.store.hasHeadRecoveryInput() && !this.ownsSubmittedHeadTurn(live))) {
       // This fence quarantines the interrupted foreground input, not the
       // native receipts of already released jobs with independently bound owners.
       const message = record(frame.message);
@@ -9339,7 +9382,7 @@ export class Superagent {
     // authorized by its live tool result; do not extend native execution.
     if (!this.ready || !this.current(live) || live.preparing || this.resultAttachments.copyPending(live)) return;
     await this.finishBootstrap(live);
-    if (live.id === "main" && (this.headRecoveryActive() || this.store.hasHeadRecoveryInput())) {
+    if (live.id === "main" && (this.headRecoveryActive() || this.store.hasHeadRecoveryInput() && !this.ownsSubmittedHeadTurn(live))) {
       await this.flushOutputs();
       await this.reconcileHeadRecovery();
       return;
@@ -9447,6 +9490,7 @@ export class Superagent {
       if (!confirmed?.isSettled) return;
       toolFree = confirmed.hostPid === state.hostPid && this.recoveryIdle(confirmed)
         && this.recoveryControllerIdle() && this.toolFreeHeadFailure(input.id, evidence);
+      if (!toolFree) this.markSharedHeadHold(input.id, evidence, !!result?.quota);
     }
     let stackOutcome: ReturnType<typeof superstackControlOutcome> | undefined;
     if (input && outcome === "completed") {
@@ -9483,7 +9527,7 @@ export class Superagent {
         : toolFree
           ? "실행이 실패했습니다. 도구를 실행하기 전에 모델 또는 제공자가 응답을 거절하거나 오류를 냈습니다. 작업 완료로 처리하지 않았고 다시 실행하지 않았습니다. 다음 요청은 계속 처리합니다."
           : headFailed
-            ? `실행이 실패했습니다. 작업 완료로 처리하지 않았고 다시 실행하지 않았습니다. 실패 전에 도구가 실행됐거나 효과를 확인할 수 없어 뒤 HEAD 요청이 막혀 있습니다. 원래 작업을 확인한 뒤 /resolve ${input.id} 로 이 요청을 닫으면 다음 요청을 처리합니다.`
+            ? `실행이 실패했습니다. 작업 완료로 처리하지 않았고 다시 실행하지 않았습니다. 실패 전에 도구가 실행됐거나 효과를 확인할 수 없어 ${this.holdsOnlyItsConversation(input) ? "이 대화의 " : ""}뒤 HEAD 요청이 막혀 있습니다. 원래 작업을 확인한 뒤 /resolve ${input.id} 로 이 요청을 닫으면 다음 요청을 처리합니다.`
             : "실행이 실패했습니다. 작업 완료로 처리하지 않았습니다.");
       const headFollowups: string[] = [];
       const sharedAnswerAt = !completed ? undefined : live.headJobMixed ? live.headJobCleanAnswer?.followupProofAt
