@@ -36,10 +36,11 @@ binary: `host-owner/bin/notices/<platform>-<arch>/` or
 - `host-owner/src/wire.rs` adapts the wire limits, v1 shrink thresholds, and
   elision markers from [`rpc-frame.ts` in v19.0.0](https://github.com/can1357/oh-my-pi/blob/57771ae562b9345e0579bceb2d68d585e3e6927e/packages/coding-agent/src/modes/rpc/rpc-frame.ts).
   This adaptation is also part of the compiled Host owner.
-- `assets/superagent-avatar.jpg` adapts the pi silhouette and palette from the
+- `assets/superagent-mascot.webp` adapts the pi silhouette and palette from the
   [README hero](https://github.com/can1357/oh-my-pi/blob/c308970263ae13744ea15ab67302e3dac840e266/assets/hero.png)
   and the plug motif from [`icon.svg`](https://github.com/can1357/oh-my-pi/blob/c308970263ae13744ea15ab67302e3dac840e266/assets/icon.svg).
-  The image is not an official upstream logo and does not imply endorsement.
+  `assets/superagent-avatar.jpg` is a white-background conversion of the mascot.
+  Neither image is an official upstream logo or implies endorsement.
 
 The [upstream MIT notice](https://github.com/can1357/oh-my-pi/blob/57771ae562b9345e0579bceb2d68d585e3e6927e/LICENSE)
 applies to the adapted code and source artwork:

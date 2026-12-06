@@ -17,6 +17,12 @@ This is not a multitenant service or an OS sandbox.
 - [Operations (English)](docs/OPERATIONS.en.md) · [운영 가이드 (한국어)](docs/OPERATIONS.md):
   installation, configuration, controls, updates and recovery.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/architecture.svg">
+  <img src="assets/architecture.svg" width="100%" alt="One Gateway connects the messengers to the head controller, which routes bound topics directly and coordinates independent lanes.">
+</picture>
+
 ## Ownership and source map
 
 Installed launchers and managed Hosts load their CLI, extension and helper
