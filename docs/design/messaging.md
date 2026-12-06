@@ -357,15 +357,24 @@ closure is not a native interrupt, replay or implicit resume, and it preserves
 other fences and pauses. See the
 [operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for command usage.
 
-A submitted HEAD turn that receives no native frame for 15 minutes is held as
-uncertain, for example while a provider wait or an unanswered native dialog
-(such as OMP's offer to spend a saved rate-limit reset) keeps the turn open and
-the scoped stop above is refused. The controller settles every admission of that
-turn as uncertain and sends one notice to the original route naming
-`/resolve <input-id>`, the pending dialog and `/stop head`. It neither aborts nor
-replays the native turn; the original turn owner is retained for later native
-dialogs, while late execution results reconcile through the journal like a
-reattached prompt. New HEAD prompts still wait for native idle.
+After 15 minutes without native HEAD progress, the controller checks the
+submitted turn's native state. Read-only status responses do not reset this
+timer. If the turn is still active, awaiting approval, or cannot be verified
+idle, it stays submitted and one notice goes to the original route. The
+controller presents a newly observed supported dialog on its original route.
+Reconnect may restore a confirmed card by its saved receipt. An unconfirmed
+presentation found by the stall check is not replayed or used to cancel the
+original dialog; the owner can use explicit `/stop head` if the card is
+unavailable. A late result uses ordinary settlement. Inconclusive reads can
+be checked again at most once per minute without repeating the notice.
+`/stop head` affects shared HEAD work and its queued requests, not just this
+turn. For a verified idle, single-admission
+turn, the controller checks the exact journal cursor as `/resolve` does. A
+matching terminal result settles normally; if the verified journal does not
+establish an outcome, the input is held as uncertain for reconciliation or
+owner `/resolve <input-id>`. An incomplete joined or multi-run turn keeps its
+live receipts and receives the notice instead. The check never aborts, answers
+a dialog, or replays a prompt.
 
 ## Topic routing and controls
 

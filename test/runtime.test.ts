@@ -4856,51 +4856,128 @@ describe("same-HEAD evidence recovery", () => {
     expect(main.prompts).toHaveLength(1);
   });
 
-  test.each(["before", "after"] as const)("a HEAD turn without native progress is held once without replay; its approval arrives %s the stall (#94)", async timing => {
-    const instance = fixture();
-    const { runtime, main, store, messenger } = instance;
-    main.journalLeaf = true;
+  test.each(["observed", "missing UI frame", "arrives after stall"] as const)(
+    "a stalled HEAD approval (%s) is announced once despite status reads and its card resumes work (#94)", async delivery => {
+    const { runtime, main, store, messenger } = fixture();
+    const origin = route("stalled-route");
     await runtime.start();
-    const admittedAt = Date.now();
-    await admit(runtime, headMessage("stalled", route("stalled-route")));
+    await admit(runtime, headMessage("stalled", origin));
     await main.whenPrompts(1);
-    // The incident: after a 429, native OMP asked whether to spend a saved
-    // rate-limit reset and then sent nothing while the dialog stayed open.
     const frame = { type: "extension_ui_request", id: "reset-offer", method: "select",
       title: "Spend a saved Claude rate-limit reset?", options: ["Yes", "No"] };
-    if (timing === "before") {
-      main.state.pendingUiRequests = [frame];
+    if (delivery !== "arrives after stall") main.state.pendingUiRequests = [frame];
+    if (delivery === "observed") {
       main.emit(frame);
       await messenger.whenApproval();
     }
-    const clock = spyOn(Date, "now").mockReturnValue(admittedAt + HEAD_STALL_MS - 60_000);
+    const openedAt = performance.now();
+    const clock = spyOn(performance, "now").mockReturnValue(openedAt + HEAD_STALL_MS - 60_000);
     try {
       await runtime.kick();
       expect(store.input("stalled")?.state).toBe("submitted");
+      expect(store.output("stalled:stall-wait")).toBeNull();
+      // Native get_state replies are visible on the frame stream, but aren't
+      // evidence that the original turn has resumed.
+      main.emit({ type: "response", id: "status-read", command: "get_state", success: true });
 
-      clock.mockReturnValue(admittedAt + HEAD_STALL_MS + 60_000);
+      clock.mockReturnValue(openedAt + HEAD_STALL_MS + 60_000);
       await runtime.kick();
-      expect(store.input("stalled")?.state).toBe("uncertain");
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(store.output("stalled:stall-wait")).toMatchObject({ sourceId: "stalled", route: origin });
       await messenger.whenSent(1);
-      const notices = () => messenger.sent.filter(output => output.id === "stalled:stalled");
-      expect(notices()).toHaveLength(1);
-      expect(notices()[0]).toMatchObject({ sourceId: "stalled", route: route("stalled-route") });
-      expect(notices()[0]!.text).toContain("/resolve stalled");
-      if (timing === "after") {
+      if (delivery === "arrives after stall") {
         main.state.pendingUiRequests = [frame];
         main.emit(frame);
         await messenger.whenApproval();
       }
-      expect(store.approvals("main")).toHaveLength(1);
-      expect(store.approvals("main")[0]?.route).toEqual(route("stalled-route"));
-
-      clock.mockReturnValue(admittedAt + 3 * HEAD_STALL_MS);
-      await admit(runtime, headMessage("after-stall", route("stalled-route")));
-      await runtime.kick();
-      expect(notices()).toHaveLength(1);
-      expect(store.input("stalled")?.state).toBe("uncertain");
+      expect(messenger.shown.size).toBe(1);
+      const card = [...messenger.shown.values()][0];
+      const handlers = messenger.handlers;
+      if (!card || !handlers) throw new Error("The original approval card was not shown");
+      expect(card.route).toEqual(origin);
+      if (delivery === "missing UI frame") {
+        const receipt = store.approval(card.id)?.remoteId;
+        if (!receipt || !handlers.reconnect) throw new Error("Missing confirmed card or reconnect handler");
+        messenger.shown.clear();
+        await handlers.reconnect();
+        expect(messenger.shown.get(card.id)).toMatchObject({ remoteId: receipt, route: origin });
+      }
+      clock.mockReturnValue(openedAt + 3 * HEAD_STALL_MS);
+      await admit(runtime, headMessage("after-stall", origin));
+      expect(messenger.sent.filter(output => output.id === "stalled:stall-wait")).toHaveLength(1);
+      expect(store.input("stalled")?.state).toBe("submitted");
       expect(store.input("after-stall")?.state).toBe("pending");
       expect(main.prompts).toHaveLength(1);
+
+      await handlers.answer(card.id, { value: "No" }, origin);
+      expect(main.responses).toEqual([{ id: frame.id, response: { value: "No" } }]);
+      main.complete("The original turn finished after the owner answered.");
+      await main.whenPrompts(2);
+      expect(store.input("stalled")?.state).toBe("done");
+      expect(store.output("stalled:answer")?.route).toEqual(origin);
+      expect(store.input("after-stall")).toMatchObject({ state: "submitted", requestId: main.prompts[1]?.id });
+    } finally { clock.mockRestore(); }
+  });
+
+  test("native progress postpones the HEAD stall check, and idle without a result holds the original without replay (#94)", async () => {
+    const { runtime, main, store } = fixture();
+    const origin = route("silent-route");
+    await runtime.start();
+    await admit(runtime, headMessage("silent", origin));
+    await main.whenPrompts(1);
+    const startedAt = performance.now();
+    const progressAt = startedAt + HEAD_STALL_MS - 60_000;
+    const clock = spyOn(performance, "now").mockReturnValue(progressAt);
+    try {
+      main.emit({ type: "host_message_update_activity" });
+      main.state.isStreaming = false;
+      main.state.isSettled = true;
+      clock.mockReturnValue(startedAt + HEAD_STALL_MS + 60_000);
+      await runtime.kick();
+      expect(store.input("silent")?.state).toBe("submitted");
+
+      clock.mockReturnValue(progressAt + HEAD_STALL_MS);
+      await runtime.kick();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(store.input("silent")?.state).toBe("uncertain");
+      expect(store.output("silent:stalled")).toMatchObject({ sourceId: "silent", route: origin });
+      await admit(runtime, headMessage("after-silent", origin));
+      expect(store.input("after-silent")?.state).toBe("pending");
+      expect(main.prompts).toHaveLength(1);
+
+      await admit(runtime, message("resolve-silent", origin, "/resolve silent"));
+      await main.whenPrompts(2);
+      expect(store.input("silent")?.state).toBe("cancelled");
+      expect(store.input("after-silent")).toMatchObject({ state: "submitted", requestId: main.prompts[1]?.id });
+    } finally { clock.mockRestore(); }
+  });
+
+  test("a missed HEAD approval with unconfirmed card delivery is not cancelled or presented again (#94)", async () => {
+    const { runtime, main, store, messenger } = fixture();
+    const origin = route("unconfirmed-card");
+    await runtime.start();
+    await admit(runtime, headMessage("missed-approval", origin));
+    const frame = { type: "extension_ui_request", id: "unconfirmed-reset", method: "select",
+      title: "Spend a saved Claude rate-limit reset?", options: ["Yes", "No"] };
+    main.state.pendingUiRequests = [frame];
+    let presentations = 0;
+    messenger.showApproval = async () => {
+      presentations++;
+      throw new DeliveryError("Approval delivery could not be verified", "uncertain");
+    };
+    const clock = spyOn(performance, "now").mockReturnValue(performance.now() + HEAD_STALL_MS + 1);
+    try {
+      await runtime.kick();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(store.approvals("main")).toMatchObject([{ requestId: frame.id, route: origin }]);
+      expect(store.output("missed-approval:stall-wait")?.route).toEqual(origin);
+
+      main.emit(frame);
+      await messenger.handlers?.reconnect?.();
+      expect(presentations).toBe(1);
+      expect(main.responses).toEqual([]);
+      expect(main.state.pendingUiRequests).toEqual([frame]);
+      expect(store.input("missed-approval")?.state).toBe("submitted");
     } finally { clock.mockRestore(); }
   });
 
@@ -11032,7 +11109,8 @@ exit ${code}
     main.state.isSettled = true;
   }
 
-  test("exact resolve delivers a silent HEAD completion from after the admission cursor without replay", async () => {
+  test.each(["owner resolve", "stall read retry"] as const)(
+    "%s delivers a silent HEAD completion from after the admission cursor without replay", async recovery => {
     const { runtime, main, store, messenger } = fixture();
     seedHeadHistory(main);
     const original = headMessage("journaled-head", route("original-head-thread"), "Reconcile the current invoice.");
@@ -11051,11 +11129,29 @@ exit ${code}
     expect(store.input(later.id)?.state).toBe("pending");
     expect(messenger.attempted.some(output => output.sourceId === original.id)).toBe(false);
 
-    const resolve = message("recover-journaled-head", original.route, `/resolve ${original.id}`);
-    await admit(runtime, resolve);
+    if (recovery === "owner resolve") {
+      await admit(runtime, message("recover-journaled-head", original.route, `/resolve ${original.id}`));
+    } else {
+      const clock = spyOn(performance, "now").mockReturnValue(performance.now() + HEAD_STALL_MS + 1);
+      try {
+        main.beforeState = () => {
+          main.beforeState = undefined;
+          throw new Error("Temporary HEAD state read failure");
+        };
+        await runtime.kick();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(store.input(original.id)?.state).toBe("submitted");
+        expect(store.output(`${original.id}:stall-wait`)?.route).toEqual(original.route);
+        clock.mockReturnValue(performance.now() + 60_001);
+        await runtime.kick();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        await runtime.kick();
+        expect(messenger.sent.filter(output => output.id === `${original.id}:stall-wait`)).toHaveLength(1);
+      } finally { clock.mockRestore(); }
+    }
     expect(store.input(original.id)?.state).toBe("done");
     expect(store.output(`${original.id}:answer`)?.state).toBe("sent");
-    expect(messenger.sent.filter(output => output.sourceId === original.id)).toMatchObject([{
+    expect(messenger.sent.filter(output => output.id === `${original.id}:answer`)).toMatchObject([{
       text: answer, route: original.route, replyTo: { route: original.route, messageId: original.messageId },
     }]);
     expect(store.input(later.id)?.state).toBe("submitted");
