@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { Type, type Static, type TSchema } from "@sinclair/typebox/type";
+import { optionalHeadQuery } from "../omp/head-core";
 import {
   PrReadError, checkPageSchema, type ciOutcomeSchema, commentSchema, comparePageSchema, loginSchema, metadataSchema,
   pages, parseWire, reviewSchema, safeText, safeUrl, sha, statusSchema, timelineSchema,
@@ -47,7 +48,7 @@ export function prKey(ref: PrRef): string {
   return `${parsed.owner}/${parsed.repo}#${parsed.number}`;
 }
 
-async function api<T extends TSchema>(endpoint: string, schema: T, signal: AbortSignal, env?: NodeJS.ProcessEnv): Promise<Static<T>> {
+async function request<T>(endpoint: string, accept: (output: string) => T, signal: AbortSignal, env?: NodeJS.ProcessEnv): Promise<T> {
   if (signal.aborted) throw new PrReadError("aborted");
   const output = await new Promise<string>((resolve, reject) => {
     execFile("gh", ["api", "--hostname", "github.com", "--method", "GET", "--paginate", "--slurp",
@@ -58,7 +59,11 @@ async function api<T extends TSchema>(endpoint: string, schema: T, signal: Abort
     });
   });
   if (signal.aborted) throw new PrReadError("aborted");
-  return parseWire(schema, output);
+  return accept(output);
+}
+
+function api<T extends TSchema>(endpoint: string, schema: T, signal: AbortSignal, env?: NodeJS.ProcessEnv): Promise<Static<T>> {
+  return request(endpoint, output => parseWire(schema, output), signal, env);
 }
 
 export { api as readGitHubApi };
@@ -72,18 +77,73 @@ function unique<T extends { readonly key: string }>(rows: readonly T[]): T[] {
     .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 }
 
-async function readCheckRuns(root: string, head: string, signal: AbortSignal) {
-  const checks = await api(`${root}/commits/${head}/check-runs?per_page=100&filter=latest`, pages(checkPageSchema), signal);
-  const runs = checks.flatMap(page => page.check_runs);
-  const checkCount = checks[0]?.total_count;
-  if (checks.some(page => page.total_count !== checkCount) || runs.length !== checkCount
-    || new Set(runs.map(run => run.id)).size !== checkCount
-    || runs.some(run => run.head_sha !== head)) throw new PrReadError("response");
-  return runs.sort((left, right) => left.id - right.id);
+type Run = Static<typeof checkPageSchema>["check_runs"][number];
+type Status = Static<typeof statusSchema>;
+type FailureDetails = readonly [name: string, url: string | null];
+type CheckEvidence = readonly [
+  id: number, status: Run["status"], started: string | null, completed: string | null,
+  conclusion: Run["conclusion"], failure: FailureDetails | null,
+];
+type StatusEvidence = readonly [id: number, state: Status["state"], failure: FailureDetails | null];
+
+const prCiCore = optionalHeadQuery({
+  omp_head_pr_ci_inplace_v1: { args: ["ptr", "u32", "ptr", "u32"], returns: "u32" },
+});
+
+function nativeEvidence(raw: string, head: string): CheckEvidence[] | undefined;
+function nativeEvidence(raw: string, head?: undefined): StatusEvidence[] | undefined;
+function nativeEvidence(raw: string, head?: string): CheckEvidence[] | StatusEvidence[] | undefined {
+  const project = prCiCore()?.omp_head_pr_ci_inplace_v1;
+  if (!project) return undefined;
+  // request bounds the raw response to 16 MiB and head is validated hex, so
+  // both buffers fit u32 even if invalid UTF-8 was replaced during decoding.
+  const input = Buffer.from(raw);
+  const sha = head === undefined ? null : Buffer.from(head);
+  const size = project(input, input.length, sha, sha?.length ?? 0);
+  // Serde can decline JS-valid wire forms (e.g. duplicate properties,
+  // exponent-form IDs and escaped lone surrogates). Keep the SDK's verdict.
+  if (size === 0) return undefined;
+  return JSON.parse(input.toString("utf8", 0, size));
 }
 
-function checkAttempt(run: Static<typeof checkPageSchema>["check_runs"][number]): string {
-  return `check:${run.id}:${fingerprint([run.started_at, run.completed_at, run.conclusion])}`;
+function readCheckRuns(root: string, head: string, signal: AbortSignal): Promise<CheckEvidence[]> {
+  return request(`${root}/commits/${head}/check-runs?per_page=100&filter=latest`, raw => {
+    const native = nativeEvidence(raw, head);
+    if (native !== undefined) return native;
+    const checks = parseWire(pages(checkPageSchema), raw);
+    const runs = checks.flatMap(page => page.check_runs);
+    const checkCount = checks[0]?.total_count;
+    if (checks.some(page => page.total_count !== checkCount) || runs.length !== checkCount
+      || new Set(runs.map(run => run.id)).size !== checkCount
+      || runs.some(run => run.head_sha !== head)) throw new PrReadError("response");
+    return runs.sort((left, right) => left.id - right.id).map(run =>
+      [run.id, run.status, run.started_at, run.completed_at, run.conclusion, [run.name, run.html_url]]);
+  }, signal);
+}
+
+function readStatuses(root: string, head: string, signal: AbortSignal): Promise<StatusEvidence[]> {
+  return request(`${root}/commits/${head}/statuses?per_page=100`, raw => {
+    const native = nativeEvidence(raw);
+    if (native !== undefined) return native;
+    const pagesOfStatuses = parseWire(pages(Type.Array(statusSchema)), raw);
+    // Status history includes old failures superseded by a pending/success rerun.
+    const latest = new Map<string, Status>();
+    for (const page of pagesOfStatuses) for (const status of page) {
+      const previous = latest.get(status.context);
+      if (!previous || status.id > previous.id) latest.set(status.context, status);
+    }
+    return Array.from(latest.values(), status => [status.id, status.state, [status.context, status.target_url]]);
+  }, signal);
+}
+
+function checkAttempt([id, , started, completed, conclusion]: CheckEvidence): string {
+  return `check:${id}:${fingerprint([started, completed, conclusion])}`;
+}
+
+function sameAttempt(left: CheckEvidence, right: CheckEvidence): boolean {
+  if (left[0] !== right[0] || left[1] !== right[1]) return false;
+  return (left[2] === right[2] && left[3] === right[3] && left[4] === right[4])
+    || checkAttempt(left) === checkAttempt(right);
 }
 
 export async function readPrSnapshot(
@@ -106,7 +166,7 @@ export async function readPrSnapshot(
   const reviews = (await api(`${endpoint}/reviews?per_page=100`, pages(Type.Array(reviewSchema)), signal)).flat();
   const timeline = (await api(`${root}/issues/${parsed.number}/timeline?per_page=100`, pages(Type.Array(timelineSchema)), signal)).flat();
   const runs = await readCheckRuns(root, head, signal);
-  const statuses = (await api(`${root}/commits/${head}/statuses?per_page=100`, pages(Type.Array(statusSchema)), signal)).flat();
+  const statuses = await readStatuses(root, head, signal);
 
   const feedback: PrSnapshot["feedback"][number][] = [];
   for (const [kind, rows] of [["issue_comment", comments], ["review_comment", reviewComments]] as const) {
@@ -138,32 +198,25 @@ export async function readPrSnapshot(
   const skips: string[] = [];
   let ciPending = false;
   for (const run of runs) {
-    const key = checkAttempt(run);
-    if (run.status !== "completed" || run.conclusion === null) { ciPending = true; continue; }
-    switch (run.conclusion) {
+    const [, status, , completed, conclusion, details] = run;
+    if (status !== "completed" || conclusion === null) { ciPending = true; continue; }
+    switch (conclusion) {
       case "success":
-        if (run.completed_at) successes.push(key);
+        if (completed) successes.push(checkAttempt(run));
         else ciPending = true;
         break;
-      case "neutral": case "skipped": skips.push(key); break;
+      case "neutral": case "skipped": skips.push(checkAttempt(run)); break;
       default:
-        failures.push({ key, name: safeText(run.name, 256), url: safeUrl(run.html_url), conclusion: run.conclusion });
+        failures.push({ key: checkAttempt(run), name: safeText(details![0], 256), url: safeUrl(details![1]), conclusion });
         break;
     }
   }
-  // Status history includes old failures superseded by a pending/success rerun.
-  const latestStatuses = new Map<string, Static<typeof statusSchema>>();
-  for (const status of statuses) {
-    const previous = latestStatuses.get(status.context);
-    if (!previous || status.id > previous.id) latestStatuses.set(status.context, status);
-  }
-  for (const status of latestStatuses.values()) {
-    const key = `status:${status.id}`;
-    switch (status.state) {
-      case "success": successes.push(key); break;
+  for (const [id, state, details] of statuses) {
+    switch (state) {
+      case "success": successes.push(`status:${id}`); break;
       case "pending": ciPending = true; break;
       case "error": case "failure":
-        failures.push({ key, name: safeText(status.context, 256), url: safeUrl(status.target_url), conclusion: status.state });
+        failures.push({ key: `status:${id}`, name: safeText(details![0], 256), url: safeUrl(details![1]), conclusion: state });
         break;
     }
   }
@@ -181,10 +234,8 @@ export async function readPrSnapshot(
     // A rerun can change checks without moving the PR head. Bracket the
     // status sample with complete check-run reads before claiming a pass.
     const confirmed = await readCheckRuns(root, head, signal);
-    if (confirmed.length !== runs.length || confirmed.some((run, index) => {
-      const previous = runs[index];
-      return !previous || previous.status !== run.status || checkAttempt(previous) !== checkAttempt(run);
-    })) throw new PrReadError("ci-changed");
+    if (confirmed.length !== runs.length || confirmed.some((run, index) => !sameAttempt(runs[index]!, run)))
+      throw new PrReadError("ci-changed");
   }
 
   let headChange: PrSnapshot["headChange"] = "unknown";

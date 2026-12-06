@@ -4,7 +4,7 @@ import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/s
 import type { LaneModel } from "../contracts";
 import { LANE_MODEL_PROMOTION_RECEIPT } from "../omp/host-protocol";
 import { codingModels, isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
-import { record } from "./native-frames";
+import { record, successful, type RuntimeHost } from "./native-frames";
 
 type JournaledModelChange = {
   readonly id: string;
@@ -12,6 +12,14 @@ type JournaledModelChange = {
   readonly role?: string;
   readonly resolvedModelIsFallback?: boolean;
 };
+
+type ModelJournal = {
+  readonly leaf: string | null;
+  readonly changes: JournaledModelChange[];
+  readonly promotionReceipt?: unknown;
+};
+
+type ModelJournalQuery = { readonly kind: "default" } | { readonly kind: "fallback"; readonly after?: string };
 
 /** Prefer exact catalog IDs over optional native selector suffixes, never a prefix match. */
 function recordedModel(selector: string, catalog: unknown[]): LaneModel | undefined {
@@ -23,10 +31,18 @@ function recordedModel(selector: string, catalog: unknown[]): LaneModel | undefi
   }, selector)?.model;
 }
 
-/** Read model evidence on the exact RPC leaf, newest first. An invalid path is not evidence. */
-function activeModelJournal(entries: unknown, leafId: string, after?: string):
-  { readonly changes: JournaledModelChange[]; readonly branch: Record<string, unknown>[] } | null {
+function modelChange(id: string, { model, role, resolvedModelIsFallback }: Record<string, unknown>): JournaledModelChange | null {
+  if (typeof model !== "string" || !model || (role !== undefined && typeof role !== "string")
+    || (resolvedModelIsFallback !== undefined && typeof resolvedModelIsFallback !== "boolean")) return null;
+  return { id, model, role, resolvedModelIsFallback };
+}
+
+/** Compatibility with already-running owners; the current owner validates the branch in Rust. */
+function legacyModelJournal({ entries, leafId }: Record<string, unknown>, query: ModelJournalQuery): ModelJournal | null {
   if (!Array.isArray(entries)) return null;
+  if (leafId === null && entries.length === 0) return { leaf: null, changes: [] };
+  if (typeof leafId !== "string" || !leafId) return null;
+  const after = query.kind === "fallback" ? query.after : undefined;
   const byId = new Map<string, Record<string, unknown>>();
   for (const value of entries) {
     const entry = record(value);
@@ -48,32 +64,54 @@ function activeModelJournal(entries: unknown, leafId: string, after?: string):
       crossed = true;
     }
     if (entry.type === "model_change") {
-      const { model, role, resolvedModelIsFallback } = entry;
-      if (typeof model !== "string" || !model || (role !== undefined && typeof role !== "string")
-        || (resolvedModelIsFallback !== undefined && typeof resolvedModelIsFallback !== "boolean")) return null;
-      changes.push({ id: cursor, model, role, resolvedModelIsFallback });
+      const change = modelChange(cursor, entry);
+      if (!change) return null;
+      changes.push(change);
     }
     cursor = entry.parentId;
   }
-  return crossed ? { changes, branch } : null;
+  if (!crossed) return null;
+  let promotionReceipt: unknown;
+  if (query.kind === "default") {
+    const saved = changes.find(change => (change.role ?? "default") === "default");
+    if (saved) {
+      const index = branch.findIndex(entry => entry.id === saved.id);
+      promotionReceipt = branch.slice(0, index).find(entry => entry.type === "custom"
+        && entry.customType === LANE_MODEL_PROMOTION_RECEIPT && record(entry.data).entryId === saved.id)?.data;
+    }
+  }
+  return { leaf: leafId, changes, promotionReceipt };
+}
+
+export async function readModelJournal(connection: Pick<RuntimeHost, "request">, projected: boolean, query: ModelJournalQuery,
+  operation: string): Promise<ModelJournal | null> {
+  const data = successful(await connection.request({ type: "get_entries", ...(projected && { modelJournal: query }) }), operation);
+  if (!projected) return legacyModelJournal(data, query);
+  const { leaf, changes, promotionReceipt } = record(data.modelJournal);
+  if (!Array.isArray(changes) || (leaf !== null && (typeof leaf !== "string" || !leaf))
+    || (leaf === null && (changes.length !== 0 || promotionReceipt !== undefined))) return null;
+  const decoded: JournaledModelChange[] = [];
+  for (const value of changes) {
+    const entry = record(value);
+    const change = typeof entry.id === "string" && entry.id ? modelChange(entry.id, entry) : null;
+    if (!change) return null;
+    decoded.push(change);
+  }
+  return { leaf, changes: decoded, promotionReceipt };
 }
 
 /** Read the configured default; the caller still fences against a moving native leaf. */
-export async function nativeDefaultModelEvidence(result: Record<string, unknown>, readCatalog: () => Promise<unknown[]>, laneId: string):
+export async function nativeDefaultModelEvidence(journal: ModelJournal | null, readCatalog: () => Promise<unknown[]>, laneId: string):
   Promise<{ readonly leaf: string | null; readonly selected?: LaneModel }> {
-  const leaf = result.leafId;
-  if (leaf === null && Array.isArray(result.entries) && result.entries.length === 0) return { leaf };
-  const journal = typeof leaf === "string" && leaf ? activeModelJournal(result.entries, leaf) : null;
-  if (typeof leaf !== "string" || !journal) throw new Error(`Lane ${laneId} native default model journal is unavailable`);
-  const saved = journal.changes.find(change => (change.role ?? "default") === "default");
+  if (!journal) throw new Error(`Lane ${laneId} native default model journal is unavailable`);
+  const { leaf, changes, promotionReceipt } = journal;
+  if (leaf === null) return { leaf };
+  const saved = changes.find(change => (change.role ?? "default") === "default");
   if (saved?.resolvedModelIsFallback === true) throw new Error(`Lane ${laneId} native default journal contains an ambiguous fallback entry`);
   let selected: LaneModel | undefined;
   if (saved) {
-    const index = journal.branch.findIndex(entry => entry.id === saved.id);
-    const receipt = journal.branch.slice(0, index).find(entry => entry.type === "custom"
-      && entry.customType === LANE_MODEL_PROMOTION_RECEIPT && record(entry.data).entryId === saved.id);
-    if (receipt) {
-      const data = record(receipt.data);
+    if (promotionReceipt !== undefined) {
+      const data = record(promotionReceipt);
       const exact = data.model;
       if (!isLaneModel(exact) || data.selector !== saved.model
         || saved.model !== laneModelArgument(exact) && !saved.model.startsWith(`${laneModelArgument(exact)}@`))
@@ -93,15 +131,13 @@ export async function nativeDefaultModelEvidence(result: Record<string, unknown>
 }
 
 /** Check the fallback chain on the exact active branch, not unrelated journal rows. */
-export async function recordedFallbackEvidence(evidence: Record<string, unknown>, models: {
+export async function recordedFallbackEvidence(journal: ModelJournal | null, models: {
   readonly configured: LaneModel;
   readonly actual: LaneModel;
   readonly readCatalog: () => Promise<unknown[]>;
-}, after?: string): Promise<{ readonly leaf: string; readonly entryId: string } | null> {
-  const leaf = evidence.leafId;
-  if (typeof leaf !== "string" || !leaf) return null;
-  const changes = activeModelJournal(evidence.entries, leaf, after)?.changes;
-  if (!changes) return null;
+}): Promise<{ readonly leaf: string; readonly entryId: string } | null> {
+  if (!journal || journal.leaf === null) return null;
+  const { leaf, changes } = journal;
   // Consecutive flagged retry hops belong to the same configured selection.
   // An unflagged ephemeral change can also be context promotion, not retry.
   const firstNonRetry = changes.findIndex(change =>

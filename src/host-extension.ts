@@ -15,7 +15,8 @@ import { formatModelStringWithRouting, pickDefaultAvailableModel, resolveModelRo
 import { serviceTierSettingToTier } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import { parseSessionEntries, readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { readCompletionProof } from "./omp/head-completion-index";
 import { HostChannel, LANE_MODEL_PROMOTION_RECEIPT, PR_REVIEW_GITHUB_ENV, PR_REVIEW_SYSTEM_PROMPT, indexServiceCompletions, serviceGenerationKey, terminalService, type FastModeState, type Frame, type ServiceUnit } from "./omp/host-protocol";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { MAX_RPC_REASSEMBLED_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
@@ -513,8 +514,8 @@ export default function hostExtension(pi: ExtensionAPI): void {
         await live.sessionManager.ensureOnDisk();
         live.sessionManager.flushSync();
       }
-      const proof = indexServiceCompletions(typeof source === "string"
-        ? parseSessionEntries(await fs.readFile(source, "utf8")) : entries(source.sessionManager));
+      const proof = typeof source === "string"
+        ? await readCompletionProof(source) : indexServiceCompletions(entries(source.sessionManager));
       for (const owner of use.owners) byOwner.set(owner, proof);
     }
     let serviceDeliveryUnknown = !trackingSeen || journalUnknown

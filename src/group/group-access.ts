@@ -7,6 +7,11 @@ import type { Messenger } from "../contracts";
 import { DeliveryError } from "../messaging/delivery";
 import { groupRoom, groupRoomKey, type GroupReply, type GroupRequest } from "./group-policy";
 
+// SQLite can use these OR predicates both for the whole active set and for
+// a single state. Within each state the index is ordered by sequence (rowid).
+const activeRequests = "state='pending' OR state='running'";
+const unsettledResponses = "state='ready' OR state='attempted' OR state='uncertain'";
+
 const schema = `
   CREATE TABLE IF NOT EXISTS group_requests (
     sequence INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, room TEXT NOT NULL, day TEXT NOT NULL,
@@ -15,13 +20,15 @@ const schema = `
     worktree TEXT
   );
   CREATE INDEX IF NOT EXISTS group_request_day ON group_requests(room,day);
-  CREATE INDEX IF NOT EXISTS group_request_pending ON group_requests(sequence) WHERE state='pending';
+  CREATE INDEX IF NOT EXISTS group_request_active ON group_requests(state) WHERE ${activeRequests};
+  DROP INDEX IF EXISTS group_request_pending;
   CREATE TABLE IF NOT EXISTS group_responses (
     sequence INTEGER PRIMARY KEY, id TEXT NOT NULL, outcome TEXT NOT NULL, text TEXT, remote_id TEXT,
     state TEXT NOT NULL DEFAULT 'ready' CHECK(state IN ('ready','attempted','sent','failed','uncertain')),
     UNIQUE(id,outcome)
   );
-  CREATE INDEX IF NOT EXISTS group_response_ready ON group_responses(sequence) WHERE state='ready';
+  CREATE INDEX IF NOT EXISTS group_response_unsettled ON group_responses(state) WHERE ${unsettledResponses};
+  DROP INDEX IF EXISTS group_response_ready;
 `;
 
 interface SavedGroup {
@@ -113,7 +120,7 @@ export class GroupAccess {
       const count = this.db.query<{ count: number }, [string, string]>(
         "SELECT COUNT(*) AS count FROM group_requests WHERE room=? AND day=?").get(key, day);
       const pending = this.db.query<{ count: number }, []>(
-        "SELECT COUNT(*) AS count FROM group_requests WHERE state IN ('pending','running')").get();
+        `SELECT COUNT(*) AS count FROM group_requests WHERE ${activeRequests}`).get();
       if (!count || !pending || count.count >= room.dailyLimit || (room.mode !== "request" && pending.count >= 32)) {
         throw new DeliveryError("Group request budget exceeded", "rejected");
       }
@@ -134,8 +141,8 @@ export class GroupAccess {
   get running(): boolean { return this.active !== undefined; }
   get hasWork(): boolean {
     return this.busy || this.db.query(`SELECT 1 WHERE
-      EXISTS (SELECT 1 FROM group_requests WHERE state IN ('pending','running')) OR
-      EXISTS (SELECT 1 FROM group_responses WHERE state IN ('ready','attempted','uncertain'))`).get() !== null;
+      EXISTS (SELECT 1 FROM group_requests WHERE ${activeRequests}) OR
+      EXISTS (SELECT 1 FROM group_responses WHERE ${unsettledResponses})`).get() !== null;
   }
 
   private launch(report: (error: unknown) => void): void {

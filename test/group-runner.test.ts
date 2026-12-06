@@ -63,6 +63,31 @@ async function fixture(handler: (wire: Wire, state: string, count: number) => Re
   } };
 }
 
+test("large group event streams preserve final answers, refusals and malformed output", async () => {
+  const fx = await fixture(() => { throw new Error("This stream fixture must not call a provider"); });
+  try {
+    const stdout = join(fx.root, "output"), executable = join(fx.root, "fixture-omp");
+    await writeFile(executable, '#!/bin/sh\n/bin/cat >/dev/null\nif [ "$1" = "--help" ]; then echo "--no-session --no-extensions --no-context-files --no-rules --no-skills --no-title --no-lsp --no-pty --no-prewalk --offline --mode --model --thinking --max-time --max-cost --system-prompt --no-tools"; else exec /bin/cat "'+stdout+'"; fi\n', { mode: 0o700 });
+    const update = JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 1, delta: "기록\n".repeat(128) } });
+    const toolDelta = update.replace("thinking_delta", "toolcall_delta");
+    const prefix = (update + "\n" + toolDelta + "\n").repeat(250);
+    const final = JSON.stringify({ type: "message_end", message: { role: "assistant", provider: "restricted-test", model: "local-fixture",
+      stopReason: "stop", content: [{ type: "text", text: "final" }] } }) + '\n{"type":"agent_end"}\n';
+    const history = JSON.stringify({ type: "agent_end", messages: [{ content: [{ type: "text", text: "본문 ] }\n".repeat(40_000) }] }], isTerminal: false });
+    for (const [body, expected] of [[final, { ok: true, text: "final" }],
+      [history + "\n" + final, { ok: true, text: "final" }],
+      [history.replace('"isTerminal":false', '"isTerminal":true') + "\n" + final, { ok: false }],
+      [history.slice(0, -1) + ',"type":"tool_execution_start"}\n' + final, { ok: false }],
+      [history.slice(0, -1) + ',}\n' + final, { ok: false }],
+      ['{"type":"tool_execution_start","toolName":"forbidden"}\n' + final, { ok: false }],
+      [update.slice(0, -1) + ',"type":"tool_execution_start"}\n' + final, { ok: false }],
+      ['\ufeff' + final, { ok: false }], ['{"truncated":\n' + final, { ok: false }]] as const) {
+      await writeFile(stdout, prefix + body);
+      expect(await runRestrictedGroup({ mode: "chat", id: "stream", text: "fixture", stateDir: fx.stateDir, executable, model })).toEqual(expected);
+    }
+  } finally { await fx.cleanup(); }
+});
+
 function git(root: string, ...args: string[]): string {
   const result = spawnSync("/usr/bin/git", args, { cwd: root, encoding: "utf8",
     env: { PATH: "/usr/bin:/bin", HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
@@ -140,8 +165,11 @@ test.skipIf(!capable)("restricted work edits only its detached checkout, without
     await writeFile(join(fx.stateDir, "external.txt"), scopeSecret);
     git(repo, "init");
     await writeFile(join(repo, "file.txt"), original);
+    await writeFile(join(repo, "empty.txt"), "");
     await writeFile(join(repo, ".env"), scopeSecret);
-    await writeFile(join(repo, "large.txt"), "x".repeat(32 * 1024 + 1));
+    const payload = Buffer.alloc(512 * 1024 + 3);
+    for (let i = 0; i < payload.length; i++) payload[i] = 32 + (i * 31 + (i >>> 12)) % 95;
+    await writeFile(join(repo, "large.txt"), payload);
     await writeFile(join(repo, "AGENTS.md"), scopeSecret);
     await symlink(join(fx.stateDir, "external.txt"), join(repo, "link.txt"));
     await writeFile(join(repo, ".gitattributes"), "file.txt filter=scope-fixture\n");
@@ -160,6 +188,8 @@ test.skipIf(!capable)("restricted work edits only its detached checkout, without
     expect(git(result.worktree, "rev-parse", "HEAD")).toBe(git(repo, "rev-parse", "HEAD"));
     expect(git(result.worktree, "rev-parse", "--abbrev-ref", "HEAD")).toBe("HEAD");
     expect(await readFile(join(result.worktree, "file.txt"), "utf8")).toBe("group edit\n");
+    expect((await readFile(join(result.worktree, "large.txt"))).equals(payload)).toBe(true);
+    expect((await readFile(join(result.worktree, "empty.txt"))).length).toBe(0);
     expect(await readFile(join(repo, "file.txt"), "utf8")).toBe("owner uncommitted content\n");
     expect(await readFile(join(fx.stateDir, "external.txt"), "utf8")).toBe(scopeSecret);
     expect(await Bun.file(marker).exists()).toBe(false);

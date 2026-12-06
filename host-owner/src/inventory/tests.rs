@@ -26,6 +26,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_config(|daemon, _| InventoryConfig::Daemon(daemon))
+    }
+
+    fn with_config(
+        build: impl FnOnce(super::LocalDaemon, &std::path::Path) -> InventoryConfig,
+    ) -> Self {
         let nonce = uuid::Uuid::new_v4().as_u128() & 0xffff_ffff_ffff;
         let root = std::env::temp_dir().join(format!("sa-i-{nonce:x}"));
         DirBuilder::new().mode(0o700).create(&root).unwrap();
@@ -37,8 +43,7 @@ impl Fixture {
             .open(&token_path)
             .unwrap();
         writeln!(token, " {TOKEN} ").unwrap();
-        let config = serde_json::from_value(json!({
-            "backend": "daemon",
+        let daemon = serde_json::from_value(json!({
             "endpoint": root.join("s"),
             "tokenPath": token_path,
             "lockPath": root.join("lock"),
@@ -49,6 +54,7 @@ impl Fixture {
             "clientExe": ["/fixture/bun", "/fixture/omp.ts"],
         }))
         .unwrap();
+        let config = build(daemon, &root);
         Self { root, config }
     }
 
@@ -97,10 +103,75 @@ fn welcome(version: u32) -> Value {
         "caps": {"lsp": 1}})
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn xdg_migration_invalidates_prepared_daemon_on_each_inventory_query() {
+    let fixture = Fixture::new();
+    let root = fixture.root.join("xdg-omp");
+    let cfg = |migrated: bool| {
+        serde_json::from_value::<InventoryConfig>(json!({
+            "backend": "xdgDaemon", "root": root, "migrated": migrated, "environment": {},
+            "daemon": {"endpoint": fixture.root.join("s"), "tokenPath":fixture.root.join("token"),
+                "lockPath":fixture.root.join("lock"), "dbPath":fixture.root.join("store"),
+                "uid":0,"version":1,"clientBuild":"fixture","clientExe":[]}
+        }))
+        .unwrap()
+    };
+    let legacy = cfg(false);
+    let migrated = cfg(true);
+    let empty = Some(json!({"units":[]}));
+    assert_eq!(legacy.probe(None, None).await, empty);
+    assert!(migrated.probe(None, None).await.is_none());
+    fs::create_dir(&root).unwrap();
+    assert!(legacy.probe(None, None).await.is_none());
+    assert_eq!(migrated.probe(None, None).await, empty);
+    fs::remove_dir(root).unwrap();
+    assert!(migrated.probe(None, None).await.is_none());
+    assert_eq!(legacy.probe(None, None).await, empty);
+}
+
 async fn send_frame(peer: &mut BufReader<UnixStream>, frame: &Value) {
     peer.write_all(format!("{frame}\n").as_bytes())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn xdg_migration_during_an_authenticated_list_discards_the_old_board() {
+    let fixture = Fixture::with_config(|daemon, dir| InventoryConfig::XdgDaemon {
+        daemon,
+        root: dir.join("xdg-omp"),
+        migrated: false,
+        environment: Default::default(),
+    });
+    let listener = fixture.listen();
+    let serve = async {
+        for migrate in [false, true] {
+            let mut peer = welcome_peer(&listener).await;
+            send_frame(&mut peer, &welcome(1)).await;
+            let request = read_frame(&mut peer).await;
+            assert_eq!(request["op"], "list");
+            if migrate {
+                fs::create_dir(fixture.root.join("xdg-omp")).unwrap();
+            }
+            send_frame(
+                &mut peer,
+                &json!({
+                    "id": request["id"], "ok": true, "result": {"units": []}
+                }),
+            )
+            .await;
+        }
+    };
+    let read = async {
+        // The same authenticated reply is authoritative only on the first call.
+        assert_eq!(
+            fixture.config.probe(None, None).await,
+            Some(json!({"units": []}))
+        );
+        assert!(fixture.config.probe(None, None).await.is_none());
+    };
+    bounded(async { tokio::join!(serve, read) }).await;
 }
 
 #[tokio::test]
@@ -267,7 +338,7 @@ async fn daemon_absence_requires_a_supported_lock_proof_and_no_store_or_endpoint
 }
 
 #[tokio::test]
-async fn broker_absence_proves_only_an_unscoped_inventory_with_no_roots() {
+async fn broker_absence_proves_only_an_unscoped_inventory_with_no_scope_directories() {
     let fixture = Fixture::new();
     let project_root = fixture.root.join("projects");
     let global_root = fixture.root.join("global");
@@ -277,9 +348,27 @@ async fn broker_absence_proves_only_an_unscoped_inventory_with_no_roots() {
     .unwrap();
     assert_eq!(config.probe(None, None).await, Some(json!({"units": []})));
     assert_eq!(config.probe(Some(PROJECT), None).await, None);
-    for root in [project_root, global_root] {
-        fs::create_dir(&root).unwrap();
+    for root in [&project_root, &global_root] {
+        fs::create_dir(root).unwrap();
+        assert_eq!(config.probe(None, None).await, Some(json!({"units": []})));
+        let scope = root.join("0123456789abcdef");
+        std::os::unix::fs::symlink(&fixture.root, &scope).unwrap();
+        assert_eq!(config.probe(None, None).await, Some(json!({"units": []})));
+        fs::remove_file(&scope).unwrap();
+        fs::write(&scope, "").unwrap();
+        assert_eq!(config.probe(None, None).await, Some(json!({"units": []})));
+        fs::remove_file(&scope).unwrap();
+        fs::create_dir(&scope).unwrap();
         assert_eq!(config.probe(None, None).await, None);
+        fs::remove_dir(scope).unwrap();
+        let other = root.join("0123456789abcdeF");
+        fs::create_dir(&other).unwrap();
+        let expected = (root == &project_root).then(|| json!({"units": []}));
+        assert_eq!(config.probe(None, None).await, expected);
+        fs::remove_dir(other).unwrap();
         fs::remove_dir(root).unwrap();
+        fs::write(root, "").unwrap();
+        assert_eq!(config.probe(None, None).await, None);
+        fs::remove_file(root).unwrap();
     }
 }

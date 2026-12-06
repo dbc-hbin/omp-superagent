@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::io;
 
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{Engine, display::Base64Display, engine::general_purpose::STANDARD};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
@@ -237,6 +237,19 @@ fn bounded_json(value: &impl Serialize, limit: usize) -> Result<Option<Vec<u8>>>
     }
 }
 
+fn frame_json(frame: &Value, limit: usize, jsonl_bytes: Option<usize>) -> Result<Option<Vec<u8>>> {
+    let Some(jsonl_bytes) = jsonl_bytes else {
+        return bounded_json(frame, limit);
+    };
+    // The packet measures the same immutable JSON, plus its line delimiter.
+    if jsonl_bytes > limit + 1 {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(jsonl_bytes);
+    serde_json::to_writer(&mut bytes, frame).context("Encoding RPC JSON")?;
+    Ok(Some(bytes))
+}
+
 async fn write_line(writer: &mut (impl AsyncWrite + Unpin), bytes: &mut Vec<u8>) -> Result<()> {
     let json_len = bytes.len();
     bytes.reserve_exact(1);
@@ -250,9 +263,13 @@ async fn write_line(writer: &mut (impl AsyncWrite + Unpin), bytes: &mut Vec<u8>)
 }
 
 /// Stock CLI stdin is raw JSONL: negotiation changes only the CLI's output encoding.
-pub async fn write_command(writer: &mut (impl AsyncWrite + Unpin), frame: &Value) -> Result<()> {
+pub(crate) async fn write_command(
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &Value,
+    jsonl_bytes: Option<usize>,
+) -> Result<()> {
     ensure!(frame.is_object(), "RPC frame must be an object");
-    let mut bytes = bounded_json(frame, MAX_COMMAND_BYTES)?
+    let mut bytes = frame_json(frame, MAX_COMMAND_BYTES, jsonl_bytes)?
         .context("RPC command exceeded the transport limit")?;
     write_line(writer, &mut bytes).await?;
     writer.flush().await.context("Flushing RPC command")
@@ -464,6 +481,26 @@ enum Encoded {
     Chunks(Vec<u8>),
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OutgoingChunk<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    chunk_id: &'a str,
+    index: usize,
+    count: usize,
+    byte_length: usize,
+    #[serde(serialize_with = "base64_field")]
+    data: &'a [u8],
+}
+
+fn base64_field<S: Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_str(&Base64Display::new(bytes, &STANDARD))
+}
+
 impl Encoded {
     async fn write(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
         match self {
@@ -471,12 +508,21 @@ impl Encoded {
             Self::Chunks(bytes) => {
                 let chunk_id = Uuid::new_v4().to_string();
                 let count = bytes.len().div_ceil(CHUNK_BYTES);
+                let mut line = Vec::with_capacity(CHUNK_BYTES.div_ceil(3) * 4);
                 for (index, chunk) in bytes.chunks(CHUNK_BYTES).enumerate() {
-                    let envelope = json!({
-                        "type": "rpc_chunk", "chunkId": &chunk_id, "index": index, "count": count,
-                        "byteLength": bytes.len(), "data": STANDARD.encode(chunk),
-                    });
-                    write_line(writer, &mut serde_json::to_vec(&envelope)?).await?;
+                    line.clear();
+                    serde_json::to_writer(
+                        &mut line,
+                        &OutgoingChunk {
+                            kind: "rpc_chunk",
+                            chunk_id: &chunk_id,
+                            index,
+                            count,
+                            byte_length: bytes.len(),
+                            data: chunk,
+                        },
+                    )?;
+                    write_line(writer, &mut line).await?;
                 }
             }
         }
@@ -493,7 +539,7 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    fn encode(&self, frame: &Value, version: u8) -> Result<Encoded> {
+    fn encode(&self, frame: &Value, version: u8, jsonl_bytes: Option<usize>) -> Result<Encoded> {
         ensure!(
             matches!(version, 1 | 2),
             "Unsupported RPC protocol version: {version}"
@@ -507,7 +553,7 @@ impl Encoder {
             single
         };
         let initial_limit = if terminal { single } else { limit };
-        if let Some(bytes) = bounded_json(frame, initial_limit)? {
+        if let Some(bytes) = frame_json(frame, initial_limit, jsonl_bytes)? {
             return Ok(if bytes.len() <= single {
                 Encoded::Line(bytes)
             } else {
@@ -564,8 +610,9 @@ impl Encoder {
         writer: &mut (impl AsyncWrite + Unpin),
         frame: &Value,
         version: u8,
+        jsonl_bytes: Option<usize>,
     ) -> Result<()> {
-        let mut encoded = self.encode(frame, version)?;
+        let mut encoded = self.encode(frame, version, jsonl_bytes)?;
         encoded.write(writer).await?;
         match frame["type"].as_str() {
             Some("agent_start") => *self = Self::default(),
@@ -597,15 +644,25 @@ impl Encoder {
 
 /// Stateless framing for channels which do not forward a stream of agent messages.
 /// A failed or cancelled write may have written part of the frame; close that writer.
+pub(crate) async fn write_untracked_frame(
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &Value,
+    version: u8,
+    jsonl_bytes: Option<usize>,
+) -> Result<()> {
+    Encoder::default()
+        .encode(frame, version, jsonl_bytes)?
+        .write(writer)
+        .await
+}
+
+#[cfg(test)]
 pub async fn write_frame(
     writer: &mut (impl AsyncWrite + Unpin),
     frame: &Value,
     version: u8,
 ) -> Result<()> {
-    Encoder::default()
-        .encode(frame, version)?
-        .write(writer)
-        .await
+    write_untracked_frame(writer, frame, version, None).await
 }
 
 #[cfg(test)]
@@ -700,7 +757,7 @@ mod tests {
         payload.clear();
 
         let command = json!({"type":"prompt", "message":"é".repeat(MAX_FRAME_BYTES / 2)});
-        write_command(&mut payload, &command).await.unwrap();
+        write_command(&mut payload, &command, None).await.unwrap();
         assert_eq!(payload.iter().filter(|&&b| b == b'\n').count(), 1);
         assert_eq!(
             read_frame(&mut payload.as_slice(), &mut Decoder::for_commands())
@@ -812,6 +869,7 @@ mod tests {
                 &mut output,
                 &json!({"type":"message_end", "message":delivered}),
                 1,
+                None,
             )
             .await
             .unwrap();
@@ -819,7 +877,7 @@ mod tests {
         let terminal =
             json!({"type":"agent_end", "messages":[delivered, unseen], "willContinue":true});
         encoder
-            .write_frame(&mut output, &terminal, 1)
+            .write_frame(&mut output, &terminal, 1, None)
             .await
             .unwrap();
         let expected =
@@ -833,12 +891,12 @@ mod tests {
 
         output.clear();
         encoder
-            .write_frame(&mut output, &json!({"type":"agent_start"}), 1)
+            .write_frame(&mut output, &json!({"type":"agent_start"}), 1, None)
             .await
             .unwrap();
         output.clear();
         encoder
-            .write_frame(&mut output, &terminal, 1)
+            .write_frame(&mut output, &terminal, 1, None)
             .await
             .unwrap();
         let projected = read_frame(&mut output.as_slice(), &mut Decoder::default())

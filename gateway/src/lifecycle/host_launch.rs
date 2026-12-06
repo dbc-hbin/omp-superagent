@@ -147,36 +147,34 @@ impl LaunchHelper {
         let outcome = timeout_at(phase1_deadline, async {
             stdin.write_all(&discovery_line).await?;
             stdin.flush().await?;
-            let mut buffer = Vec::new();
-            let mut scan_from = 0usize;
+            let mut line = Vec::new();
+            let mut total = 0_u64;
             let mut chunk = [0u8; 4096];
             loop {
-                while let Some(rel_nl) = buffer[scan_from..].iter().position(|&byte| byte == b'\n') {
-                    let line_end = scan_from + rel_nl;
-                    let line = buffer[scan_from..line_end]
-                        .strip_suffix(b"\r")
-                        .unwrap_or(&buffer[scan_from..line_end]);
-                    if let Some(payload) = line.strip_prefix(b"MANAGED_ULW_LAUNCH ") {
-                        let discovery: Discovery = serde_json::from_slice(payload)?;
-                        let leftover = buffer.split_off(line_end + 1);
-                        return Ok::<_, anyhow::Error>((discovery, leftover));
-                    }
-                    if let Some(payload) = line.strip_prefix(b"MANAGED_ULW_LAUNCH_ERROR ") {
-                        let message: String = serde_json::from_slice(payload)?;
-                        return Err(anyhow::anyhow!(message));
-                    }
-                    scan_from = line_end + 1;
-                }
                 let read = stdout.read(&mut chunk).await?;
                 if read == 0 {
                     anyhow::bail!("Stock OMP discovery did not return a launch composition");
                 }
-                let next_len = buffer.len().saturating_add(read);
-                ensure!(
-                    u64::try_from(next_len)? <= OUTPUT_LIMIT,
-                    "Stock OMP discovery output exceeded its bound"
-                );
-                buffer.extend_from_slice(&chunk[..read]);
+                total += u64::try_from(read)?;
+                ensure!(total <= OUTPUT_LIMIT, "Stock OMP discovery output exceeded its bound");
+                // Only fresh bytes can contain a new delimiter. Keep the unfinished
+                // line, but charge even discarded diagnostics against the total limit.
+                let mut fresh = &chunk[..read];
+                while let Some(end) = fresh.iter().position(|&byte| byte == b'\n') {
+                    line.extend_from_slice(&fresh[..end]);
+                    fresh = &fresh[end + 1..];
+                    let record = line.strip_suffix(b"\r").unwrap_or(&line);
+                    if let Some(payload) = record.strip_prefix(b"MANAGED_ULW_LAUNCH ") {
+                        let discovery: Discovery = serde_json::from_slice(payload)?;
+                        return Ok::<_, anyhow::Error>((discovery, fresh.to_vec()));
+                    }
+                    if let Some(payload) = record.strip_prefix(b"MANAGED_ULW_LAUNCH_ERROR ") {
+                        let message: String = serde_json::from_slice(payload)?;
+                        return Err(anyhow::anyhow!(message));
+                    }
+                    line.clear();
+                }
+                line.extend_from_slice(fresh);
             }
         })
         .await;
@@ -869,6 +867,43 @@ mod tests {
         perms.set_mode(0o700);
         fs::set_permissions(&path, perms).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn launch_helper_keeps_split_tag_and_phase_two_after_long_diagnostics() -> Result<()> {
+        let tmp = tempdir()?;
+        let body = tmp.path().join("stdout");
+        // The diagnostic ends just before a 4 KiB boundary, splitting the tag.
+        let mut output = vec![b'd'; 384 * 1024 - 6];
+        output.extend_from_slice(b"\nMANAGED_ULW_LAUNCH {\"extensionPaths\":[],\"noExtensions\":true,\"memoryWriteDir\":null}\r\n");
+        output.extend_from_slice(b"{\"toolsExplicitlySelected\":true,\"noTools\":false}\n");
+        fs::write(&body, output)?;
+        let script = write_script(tmp.path(), "phases.sh", "IFS= read -r _input\ncat \"$1\"\ncat >/dev/null");
+        let mut cmd = mock_launch_command(&script);
+        cmd.arg(body);
+        let helper = LaunchHelper::start(cmd, &json!({}), Duration::from_secs(3)).await?;
+        assert!(helper.discovery.no_extensions);
+        let (_, result) = helper.prepare(b"{}", Duration::from_secs(3)).await?;
+        assert!(result.tools_explicitly_selected);
+        assert!(!result.no_tools);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn launch_helper_counts_consumed_lines_against_the_discovery_limit() -> Result<()> {
+        let tmp = tempdir()?;
+        let mut diagnostic = [b'd'; 4096];
+        diagnostic[4095] = b'\n';
+        let mut output = diagnostic.repeat(usize::try_from(OUTPUT_LIMIT)? / diagnostic.len());
+        output.extend_from_slice(b"MANAGED_ULW_LAUNCH {\"extensionPaths\":[],\"noExtensions\":true,\"memoryWriteDir\":null}\n");
+        let body = tmp.path().join("stdout");
+        fs::write(&body, output)?;
+        let script = write_script(tmp.path(), "over-limit.sh", "IFS= read -r _input\nexec cat \"$1\"");
+        let mut cmd = mock_launch_command(&script);
+        cmd.arg(body);
+        let error = LaunchHelper::start(cmd, &json!({}), Duration::from_secs(5)).await.err().unwrap();
+        assert_eq!(error.to_string(), "Stock OMP discovery output exceeded its bound");
+        Ok(())
     }
 
     #[tokio::test]

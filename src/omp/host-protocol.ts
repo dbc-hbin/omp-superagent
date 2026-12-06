@@ -128,6 +128,10 @@ export function indexServiceCompletions(entries: readonly unknown[]) {
       if (!generationEvidenceBlocked && hasValidGeneration(observed)) byGeneration.add(serviceGenerationKey(observed));
     }
   }
+  return completionProof(byGeneration, exact);
+}
+
+export function completionProof(byGeneration: ReadonlySet<string>, exact: Record<"exited" | "failed", ReadonlySet<string>>) {
   return {
     hasGeneration: (key: string) => byGeneration.has(key),
     hasCompletion: (daemon: Frame | ServiceUnit) => {
@@ -154,12 +158,21 @@ export class HostChannel extends EventEmitter {
     const decoder = new RpcFrameDecoder();
     const text = new StringDecoder("utf8");
     let buffer = "";
+    let partialLine = true;
     input.on("data", (chunk: string | Buffer) => {
       try {
-        buffer += typeof chunk === "string" ? chunk : text.write(chunk);
-        if (Buffer.byteLength(buffer) > MAX_RPC_REASSEMBLED_BYTES) throw new Error("Host frame backlog exceeded its bound");
-        let end: number;
-        while ((end = buffer.indexOf("\n")) >= 0) {
+        const part = typeof chunk === "string" ? chunk : text.write(chunk);
+        const previousLength = buffer.length;
+        buffer += part;
+        // UTF-8 uses at most three bytes per UTF-16 code unit, including unpaired surrogates.
+        if (buffer.length * 3 > MAX_RPC_REASSEMBLED_BYTES && Buffer.byteLength(buffer) > MAX_RPC_REASSEMBLED_BYTES)
+          throw new Error("Host frame backlog exceeded its bound");
+        let end = partialLine ? part.indexOf("\n") : buffer.indexOf("\n");
+        if (end < 0) return;
+        if (partialLine) end += previousLength;
+        // A synchronous frame listener can feed another chunk before this one finishes.
+        partialLine = false;
+        do {
           const line = buffer.slice(0, end);
           buffer = buffer.slice(end + 1);
           if (!line) continue;
@@ -176,7 +189,8 @@ export class HostChannel extends EventEmitter {
             }
           }
           this.emit("frame", frame);
-        }
+        } while ((end = buffer.indexOf("\n")) >= 0);
+        partialLine = true;
       } catch (error) { this.destroy(error instanceof Error ? error : new Error(String(error))); }
     });
     const finish = () => {

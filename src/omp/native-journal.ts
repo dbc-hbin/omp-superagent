@@ -1,11 +1,13 @@
 import { constants, type Stats } from "node:fs";
 import { open, stat, type FileHandle } from "node:fs/promises";
+import { optionalHeadQuery } from "./head-core";
 
 // OMP 19.2.1 docs/session.md: JSONL with an optional initial title slot.
 // Older versions share the header identity; native resume owns migrations.
 const HEADER_LIMIT = 1024 * 1024;
 const CHUNK_BYTES = 16 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const core = optionalHeadQuery({ omp_head_object_end_v1: { args: ["ptr", "u32"], returns: "u32" } });
 
 type Entry = Readonly<Record<string, unknown>> & { readonly type: string };
 type FileIdentity = Pick<Stats, "dev" | "ino">;
@@ -74,28 +76,35 @@ function headerId(prefix: Buffer): string | undefined {
   if (prefix[start] !== 0x7b) return undefined;
 
   // A header can span lines. Decode through its closing brace, not the body.
+  const bytes = prefix.subarray(start);
+  const scan = core()?.omp_head_object_end_v1;
+  const end = scan ? scan(bytes, bytes.length) : objectEnd(bytes);
+  if (!end) return undefined;
+  try {
+    const entry: unknown = JSON.parse(utf8.decode(bytes.subarray(0, end)));
+    if (isEntry(entry) && entry.type === "session" && typeof entry.id === "string" && entry.id) return entry.id;
+    // A complete title object can still be waiting for its physical newline.
+    return undefined;
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof TypeError) throw new NativeJournalFormatError();
+    throw error;
+  }
+}
+
+function objectEnd(bytes: Buffer): number {
   let depth = 0;
   let quoted = false;
-  for (let i = start; i < prefix.length; i++) {
-    const byte = prefix[i];
+  for (let i = 0; i < bytes.length; i++) {
+    const byte = bytes[i];
     if (quoted && byte === 0x5c) { i++; continue; } // escaped byte inside a string
     if (byte === 0x22) quoted = !quoted;
     if (quoted) continue;
     if (byte === 0x7b) depth++;
     if (byte !== 0x7d) continue;
     depth--;
-    if (depth !== 0) continue;
-    try {
-      const entry: unknown = JSON.parse(utf8.decode(prefix.subarray(start, i + 1)));
-      if (isEntry(entry) && entry.type === "session" && typeof entry.id === "string" && entry.id) return entry.id;
-      // A complete title object can still be waiting for its physical newline.
-      return undefined;
-    } catch (error) {
-      if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error;
-    }
-    throw new NativeJournalFormatError();
+    if (depth === 0) return i + 1;
   }
-  return undefined;
+  return 0;
 }
 
 /** Read a bounded identity prefix. Only a missing path is reported as absent. */

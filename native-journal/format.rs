@@ -102,39 +102,9 @@ pub(crate) const fn json_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-/// Locate an object's closing brace without interpreting any payload. The
-/// caller has already established the first non-whitespace byte is `{`; serde
-/// validates the whole object once it is available.
-#[derive(Default)]
-pub(crate) struct ObjectEnd {
-    depth: usize,
-    quoted: bool,
-    escaped: bool,
-}
-
-impl ObjectEnd {
-    pub(crate) fn scan(&mut self, bytes: &[u8]) -> Option<usize> {
-        for (i, byte) in bytes.iter().copied().enumerate() {
-            if self.escaped {
-                self.escaped = false;
-                continue;
-            }
-            match byte {
-                b'\\' if self.quoted => self.escaped = true,
-                b'"' => self.quoted = !self.quoted,
-                b'{' if !self.quoted => self.depth += 1,
-                b'}' if !self.quoted => {
-                    self.depth = self.depth.checked_sub(1)?;
-                    if self.depth == 0 {
-                        return Some(i + 1);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-}
+#[path = "object-end.rs"]
+mod object_end;
+pub(crate) use object_end::ObjectEnd;
 
 fn js_space(ch: char) -> bool {
     matches!(

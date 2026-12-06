@@ -477,6 +477,7 @@ export interface StorePort {
   /** At expiry, save the automatic pin (empty means current context) only if the same pending question still has no owner choice or Gateway fence. */
   tryAutoTopicChoice(input: InputRecord, deadline: number, pin: string): boolean;
   inputs(target?: string, state?: ActiveInputState): InputRecord[];
+  queueStates?(target: string): Pick<InputRecord, "id" | "state">[];
   hasInput(target: string, state: ActiveInputState): boolean;
   /** Latest admitted lane run, excluding inputs joined to another run. */
   latestLaneRun(target: string): InputRecord | null;

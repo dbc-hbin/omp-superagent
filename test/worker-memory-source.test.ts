@@ -143,6 +143,26 @@ test("a record limit does not skip the candidate that did not fit", async () => 
   expect(final.records.map(record => record.id)).toEqual(ids.slice(16));
 });
 
+test("byte-limited memory pages keep the first overflowing escaped UTF-8 record for the next page", async () => {
+  using fixture = nativeMemory();
+  const { memory, binding } = fixture;
+  const records = Array.from({ length: 16 }, (_, i) => {
+    const content = `Note ${i}: ${'한"\\'.repeat(390)}`;
+    return { at: i + 1, id: retain(fixture, content), content };
+  });
+  await memory.flushExtractions();
+  const page = readWorkerMemoryPage(memory, binding, { after: 0 });
+  const firstOverflow = records.findIndex(({ at }, index) => Buffer.byteLength(JSON.stringify({
+    after: 0, next: at, records: records.slice(0, index + 1), stamp: page.stamp,
+  })) + 16 > 24 * 1024);
+  expect(firstOverflow).toBeGreaterThan(0);
+  expect(page.records).toEqual(records.slice(0, firstOverflow));
+  expect(page.next).toBe(firstOverflow);
+  const rest = readWorkerMemoryPage(memory, binding, { after: page.next });
+  expect(rest.next).toBe(0);
+  expect(rest.records).toEqual(records.slice(firstOverflow));
+});
+
 test("native memory_edit cannot republish changed text under the old native creation metadata", async () => {
   using fixture = nativeMemory();
   const { memory, binding, proofsPath, proofIdentity } = fixture;

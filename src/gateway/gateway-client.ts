@@ -144,14 +144,33 @@ class GatewayMessenger implements GatewayHeadMessenger {
     const disconnected = new AbortController();
     stream.once("close", () => disconnected.abort());
     if (stream.destroyed) disconnected.abort();
-    let pending = Buffer.alloc(0);
+    let pending: Buffer | undefined;
+    let used = 0;
+    function append(part: Buffer): Buffer {
+      const size = used + part.length;
+      if (size > MAX_GATEWAY_FRAME) throw new Error("Gateway event frame exceeds size limit");
+      if (!pending) {
+        pending = part;
+      } else {
+        if (size > pending.length) {
+          const grown = Buffer.allocUnsafe(Math.min(MAX_GATEWAY_FRAME, Math.max(size, pending.length * 2)));
+          pending.copy(grown, 0, 0, used);
+          pending = grown;
+        }
+        part.copy(pending, used);
+      }
+      used = size;
+      return pending;
+    }
     for await (const chunk of stream) {
-      pending = Buffer.concat([pending, Buffer.from(chunk)]);
+      let bytes = Buffer.from(chunk);
       let newline: number;
-      while ((newline = pending.indexOf(10)) >= 0) {
-        if (newline > MAX_GATEWAY_FRAME) throw new Error("Gateway event frame exceeds size limit");
-        const frame = JSON.parse(pending.subarray(0, newline).toString("utf8")) as QueuedEvent;
-        pending = pending.subarray(newline + 1);
+      while ((newline = bytes.indexOf(10)) >= 0) {
+        const line = append(bytes.subarray(0, newline));
+        const frame = JSON.parse(line.toString("utf8", 0, used)) as QueuedEvent;
+        pending = undefined;
+        used = 0;
+        bytes = bytes.subarray(newline + 1);
         // Inbox IDs are deduplicated by the head. Previously attempted native
         // answers instead require exact original-state reconciliation.
         this.delivery = this.delivery.catch(() => {}).then(async () => {
@@ -193,7 +212,7 @@ class GatewayMessenger implements GatewayHeadMessenger {
         });
         await this.delivery;
       }
-      if (pending.length > MAX_GATEWAY_FRAME) throw new Error("Gateway event frame exceeds size limit");
+      if (bytes.length) append(bytes);
     }
   }
 

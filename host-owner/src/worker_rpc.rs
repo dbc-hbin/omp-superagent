@@ -1,6 +1,6 @@
 use serde_json::{Map, Value};
 
-use crate::worker_attachments;
+use crate::{model_journal, recovery_journal, worker_attachments};
 
 const MAX_CURSOR: u64 = (1_u64 << 53) - 1;
 pub(crate) const RESULT_MARKER: &str = "omp-superagent-worker-result-v1:";
@@ -111,7 +111,13 @@ pub(crate) fn allows(kind: &str, frame: &Value) -> bool {
                     _ => false,
                 }
         }
-        "get_entries" => exact(&["since"]) && optional(fields, "since", nonempty),
+        "get_entries" => match fields.get(model_journal::FIELD) {
+            Some(query) => exact(&[model_journal::FIELD]) && model_journal::Query::parse(query).is_some(),
+            None if fields.contains_key(recovery_journal::FIELD) => {
+                exact(&[recovery_journal::FIELD]) && recovery_journal::Scope::parse(&frame[recovery_journal::FIELD]).is_some()
+            }
+            None => exact(&["since"]) && optional(fields, "since", nonempty),
+        },
         "prompt" => {
             exact(&["message", "streamingBehavior", "replyVoice", "workerAttachments", "workerResult"])
                 && frame["message"].as_str().is_some_and(ordinary_prompt)

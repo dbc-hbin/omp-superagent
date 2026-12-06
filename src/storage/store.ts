@@ -134,6 +134,7 @@ const SCHEMA = `
     state TEXT NOT NULL CHECK(state IN ('pending','answered','cancelled')),
     remote_id TEXT, UNIQUE(target, generation, request_id)
   );
+  CREATE INDEX IF NOT EXISTS approvals_pending ON approvals(state) WHERE state='pending';
   CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
 
@@ -735,7 +736,7 @@ export class Store implements StorePort {
     }).immediate();
   }
 
-  inputs(target?: string, state?: ActiveInputState): InputRecord[] {
+  private activeInputQuery(target?: string, state?: ActiveInputState) {
     const scope = [ACTIVE_INPUTS];
     const bindings: string[] = [];
     if (target !== undefined) { scope.push("target = ?"); bindings.push(target); }
@@ -746,9 +747,24 @@ export class Store implements StorePort {
     const index = target === undefined
       ? (state === undefined ? "inputs_active_order" : "inputs_state_active_order")
       : (state === undefined ? "inputs_target_active_order" : "inputs_queue");
-    const rows = this.db.query<InputRow, string[]>(`SELECT * FROM inputs INDEXED BY ${index}
-      WHERE ${scope.join(" AND ")} ORDER BY sequence`).all(...bindings);
-    return rows.map(toInput);
+    const statement = this.db.query<InputRow, string[]>(`SELECT * FROM inputs INDEXED BY ${index}
+      WHERE ${scope.join(" AND ")} ORDER BY sequence`);
+    return { statement, bindings };
+  }
+
+  inputs(target?: string, state?: ActiveInputState): InputRecord[] {
+    const { statement, bindings } = this.activeInputQuery(target, state);
+    return statement.all(...bindings).map(toInput);
+  }
+
+  queueStates(target: string): Pick<InputRecord, "id" | "state">[] {
+    const { statement, bindings } = this.activeInputQuery(target);
+    // Keep the original decoder (including legacy workflow errors), but do not
+    // retain message bodies for a status read or while awaiting a native lane.
+    return Array.from(statement.iterate(...bindings), row => {
+      const { id, state } = toInput(row);
+      return { id, state };
+    });
   }
 
   hasInput(target: string, state: ActiveInputState): boolean {
@@ -1471,11 +1487,29 @@ export class Store implements StorePort {
     for (const candidate of this.inputs()) {
       if (this.getMeta(`handoff-source:${candidate.id}`) === inputId) related.add(candidate.id);
     }
-    const outputs = (this.db.query("SELECT id,source_id,state FROM outputs ORDER BY sequence").all() as
-      Array<{ id: string; source_id: string; state: string }>).filter(row => related.has(row.source_id));
-    const effects: HeadRecoveryEffect[] = outputs.map(row => ({ id: row.id, kind: "output", state: row.state }));
+    const effects: HeadRecoveryEffect[] = [];
+    const outputIds = new Set<string>();
+    // SQLite compares stored bytes. Bun decodes malformed TEXT with replacement, and
+    // older JSON1 builds can truncate NUL strings. Keep JS equality in those cases.
+    const ids = [...related];
+    // Do not build an unbounded second copy of the active IDs for a large recovery.
+    let units = 0;
+    const exact = ids.every(id => {
+      if (typeof id !== "string" || !id.isWellFormed() || /[\u0000\uFFFD]/u.test(id)) return false;
+      units += id.length + 1;
+      return units <= 64 * 1024;
+    });
+    const select = "SELECT id,source_id,state FROM outputs";
+    type EffectRow = { id: string; source_id: string; state: string };
+    const rows = exact
+      ? this.db.query<EffectRow, [string]>(select + " WHERE source_id COLLATE BINARY IN (SELECT value FROM json_each(?)) ORDER BY sequence").iterate(JSON.stringify(ids))
+      : this.db.query<EffectRow, []>(select + " ORDER BY sequence").iterate();
+    for (const row of rows) {
+      if (!related.has(row.source_id)) continue;
+      effects.push({ id: row.id, kind: "output", state: row.state });
+      outputIds.add(row.id);
+    }
     if (this.db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='gateway_effects'").get()) {
-      const outputIds = new Set(outputs.map(row => row.id));
       // Never select arguments/results into a model-visible snapshot. The SQL
       // projection reads only identity and delivery certainty, not credentials.
       const rows = this.db.query(`SELECT id,operation,state,

@@ -86,6 +86,7 @@ impl Packet {
         })
     }
 
+    /// Serialized JSONL size of the unchanged frame, including its newline.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
@@ -252,15 +253,28 @@ impl Channel {
                     packet,
                     version,
                     _bytes,
-                } => match self.0.link {
-                    Link::Stdio => wire::write_command(&mut output, &packet.frame).await?,
-                    Link::Control => wire::write_frame(&mut output, &packet.frame, version).await?,
-                    Link::Peer => {
-                        encoder
-                            .write_frame(&mut output, &packet.frame, version)
+                } => {
+                    let jsonl_bytes = Some(packet.bytes());
+                    match self.0.link {
+                        Link::Stdio => {
+                            wire::write_command(&mut output, &packet.frame, jsonl_bytes).await?
+                        }
+                        Link::Control => {
+                            wire::write_untracked_frame(
+                                &mut output,
+                                &packet.frame,
+                                version,
+                                jsonl_bytes,
+                            )
                             .await?
+                        }
+                        Link::Peer => {
+                            encoder
+                                .write_frame(&mut output, &packet.frame, version, jsonl_bytes)
+                                .await?
+                        }
                     }
-                },
+                }
                 Outgoing::EndInput => break,
             }
         }
@@ -477,4 +491,65 @@ impl Drop for Pending<'_> {
 
 pub(crate) fn new_id() -> String {
     Uuid::new_v4().to_string()
+}
+
+#[cfg(test)]
+mod packet_benchmark;
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn measured_peer_terminal_matches_unmeasured_at_jsonl_boundary() {
+        let before = json!({"type":"message_end", "message":"seen"});
+        let template = json!({"type":"agent_end", "messages":["seen", "é\n"]});
+        let padding = wire::MAX_FRAME_BYTES - serde_json::to_vec(&template).unwrap().len() - 1;
+        for (version, extra) in [(1, 0), (1, 1), (2, 0), (2, 1)] {
+            let mut terminal = template.clone();
+            terminal["messages"][1] = json!(format!("é\n{}", "x".repeat(padding + extra)));
+            let (channel, pump) = Channel::new(Link::Peer);
+            if version == 2 {
+                channel.set_v2().unwrap();
+            }
+            channel.send(before.clone()).unwrap();
+            channel.send(terminal.clone()).unwrap();
+            channel.end_input().await.unwrap();
+            let mut measured = Vec::new();
+            channel.write(pump.outgoing, &mut measured).await.unwrap();
+
+            let mut unmeasured = Vec::new();
+            let mut encoder = wire::Encoder::default();
+            for frame in [&before, &terminal] {
+                encoder
+                    .write_frame(&mut unmeasured, frame, version, None)
+                    .await
+                    .unwrap();
+            }
+            if (version, extra) == (2, 1) {
+                // Chunk IDs are fresh per write. Compare the reassembled terminal,
+                // including the delivered-prefix compaction and logical count.
+                let expected = json!({
+                    "type":"agent_end", "messages":[terminal["messages"][1]], "messageCount":2,
+                });
+                for output in [&measured, &unmeasured] {
+                    let mut input = output.as_slice();
+                    let mut decoder = wire::Decoder::default();
+                    assert_eq!(
+                        wire::read_frame(&mut input, &mut decoder).await.unwrap().as_ref(),
+                        Some(&before),
+                    );
+                    assert_eq!(
+                        wire::read_frame(&mut input, &mut decoder).await.unwrap().as_ref(),
+                        Some(&expected),
+                    );
+                    assert!(input.is_empty());
+                }
+            } else {
+                assert_eq!(measured, unmeasured);
+            }
+        }
+    }
 }

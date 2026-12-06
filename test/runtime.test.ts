@@ -10952,6 +10952,164 @@ exit ${code}
     expect(messenger.sent.at(-1)?.text).toContain("unknown");
   });
 
+  function seedHeadHistory(main: HostTransport): void {
+    main.journalLeaf = true;
+    main.entries.push(
+      { id: "prior-head-user", type: "message", message: { role: "user", content: "Check a previous invoice." } },
+      { id: "prior-head-answer", type: "message", message: { role: "assistant", stopReason: "stop",
+        content: [{ type: "text", text: "Earlier invoice answer, not the current result." }] } },
+    );
+  }
+
+  function journalSilentHeadCompletion(main: HostTransport, text: string, mismatch?: "request" | "session"): void {
+    const prompt = main.prompts[0]!;
+    const startId = `start-${prompt.id}`;
+    const start = main.entries.findIndex(entry => entry !== null
+      && typeof entry === "object" && "id" in entry && entry.id === startId);
+    if (start < 0) throw new Error("Missing journaled HEAD admission");
+    const run = { sessionId: main.state.sessionId, sessionFile: main.state.sessionFile, hostPid: main.state.hostPid,
+      instanceKey: main.state.instanceKey, runOrdinal: 2 };
+    main.entries[start] = { id: startId, type: "custom", customType: "rpc_agent_start", data: run };
+    main.entries.push(
+      { id: `assistant-${prompt.id}`, type: "message", message: { role: "assistant", stopReason: "stop",
+        content: [{ type: "text", text }] } },
+      { id: `receipt-${prompt.id}`, type: "custom", customType: "rpc_prompt_result", data: {
+        ...run, ...(mismatch === "session" && { sessionId: "another-native-session" }),
+        frame: { type: "prompt_result", id: mismatch === "request" ? "another-native-request" : prompt.id,
+          status: "completed", agentInvoked: true, sessionSettled: true },
+      } },
+    );
+    // The journal and state RPC caught up; all terminal frames were lost.
+    main.state.isStreaming = false;
+    main.state.isSettled = true;
+  }
+
+  test("exact resolve delivers a silent HEAD completion from after the admission cursor without replay", async () => {
+    const { runtime, main, store, messenger } = fixture();
+    seedHeadHistory(main);
+    const original = headMessage("journaled-head", route("original-head-thread"), "Reconcile the current invoice.");
+    const later = headMessage("after-journaled-head", route("later-head-thread"));
+    const answer = "The current invoice reconciles to 417.";
+    await runtime.start();
+    await admit(runtime, original);
+    await admit(runtime, later);
+    const requestId = main.prompts[0]!.id;
+    journalSilentHeadCompletion(main, answer);
+
+    const bare = message("diagnose-journaled-head", original.route, "/resolve");
+    await admit(runtime, bare);
+    expect(messenger.sent.find(output => output.sourceId === bare.id)?.text).toContain("awaiting settlement");
+    expect(store.input(original.id)?.state).toBe("submitted");
+    expect(store.input(later.id)?.state).toBe("pending");
+    expect(messenger.attempted.some(output => output.sourceId === original.id)).toBe(false);
+
+    const resolve = message("recover-journaled-head", original.route, `/resolve ${original.id}`);
+    await admit(runtime, resolve);
+    expect(store.input(original.id)?.state).toBe("done");
+    expect(store.output(`${original.id}:answer`)?.state).toBe("sent");
+    expect(messenger.sent.filter(output => output.sourceId === original.id)).toMatchObject([{
+      text: answer, route: original.route, replyTo: { route: original.route, messageId: original.messageId },
+    }]);
+    expect(store.input(later.id)?.state).toBe("submitted");
+    expect([requestId, store.input(later.id)?.requestId]).toEqual(main.prompts.map(prompt => prompt.id));
+    expect(main.abortCount).toBe(0);
+  });
+
+  test.each(["request", "session", "cursor", "post-read native activity"] as const)(
+    "exact resolve holds a submitted HEAD turn with unverified %s", async mismatch => {
+      const { runtime, main, store, messenger } = fixture();
+      seedHeadHistory(main);
+      const original = headMessage("unverified-head");
+      const later = headMessage("after-unverified-head", route("later-head-thread"));
+      await runtime.start();
+      await admit(runtime, original);
+      await admit(runtime, later);
+      const requestId = main.prompts[0]!.id;
+      journalSilentHeadCompletion(main, "A potentially unrelated answer.",
+        mismatch === "request" || mismatch === "session" ? mismatch : undefined);
+      // A current branch can contain a convincing receipt but lack the saved
+      // cursor. Reading the whole branch must not substitute for that proof.
+      if (mismatch === "cursor") main.entries.splice(0, 2);
+      if (mismatch === "post-read native activity") main.afterEntries = () => {
+        main.afterEntries = undefined;
+        main.state.hasOwnedRunningWork = true;
+      };
+
+      const resolve = message("resolve-unverified-head", original.route, `/resolve ${original.id}`);
+      await admit(runtime, resolve);
+      expect(messenger.sent.find(output => output.sourceId === resolve.id)?.route).toEqual(original.route);
+      if (mismatch === "post-read native activity") expect(main.state.hasOwnedRunningWork).toBe(true);
+      expect(store.input(original.id)?.state).toBe("submitted");
+      expect(store.input(later.id)?.state).toBe("pending");
+      expect(messenger.attempted.some(output => output.sourceId === original.id)).toBe(false);
+      expect(main.prompts.map(prompt => prompt.id)).toEqual([requestId]);
+      expect(main.abortCount).toBe(0);
+    },
+  );
+
+  test.each(["discord", "slack"] as const)("a silent submitted HEAD turn requires same-conversation stop confirmation in %s", async platform => {
+    const { runtime, main, store, messenger, config } = fixture();
+    const destination = platform === "slack" ? allowSlackChannel(config, "1750000000.000001") : route();
+    const other = { ...destination, threadId: platform === "slack" ? "1750000000.000002" : "20" };
+    const prefix = platform === "slack" ? "!" : "/";
+    const stuck = headMessage("1750000000.000003", destination);
+    const later = headMessage("1750000000.000004", other);
+    // The Slack Gateway normalizes written ! commands before controller intake.
+    const confirmation = `/resolve --stop ${stuck.id}`;
+    await runtime.start();
+    await admit(runtime, stuck);
+    await admit(runtime, later);
+    const statusInput = message("1750000000.000005", destination, "/status");
+    await admit(runtime, statusInput);
+    const status = messenger.sent.find(output => output.sourceId === statusInput.id)?.text;
+    expect(status).toContain("pending: 1, submitted: 1, uncertain: 0");
+    expect(status).toMatch(/last observed native event: \d+s/);
+    await admit(runtime, message("1750000000.000006", destination, confirmation)); // No diagnosis yet.
+    expect(main.abortCount).toBe(0);
+    const diagnosis = message("1750000000.000007", destination, `/resolve ${stuck.id}`);
+    await admit(runtime, diagnosis);
+    expect(messenger.sent.find(output => output.sourceId === diagnosis.id)?.text).toContain(`${prefix}resolve --stop ${stuck.id}`);
+    const wrong = message("1750000000.000008", other, confirmation);
+    await admit(runtime, wrong);
+    expect(messenger.sent.find(output => output.sourceId === wrong.id)?.route).toEqual(other);
+    expect(main.abortCount).toBe(0);
+    expect(store.input(stuck.id)?.state).toBe("submitted");
+    expect(store.input(later.id)?.state).toBe("pending");
+    const requestId = main.prompts[0]!.id;
+    expect(main.prompts).toHaveLength(1);
+
+    const confirm = message("1750000000.000009", destination, confirmation);
+    await admit(runtime, confirm);
+    expect(messenger.sent.find(output => output.sourceId === confirm.id)?.text).toContain("the selected turn was stopped");
+    expect(main.abortCount).toBe(1);
+    expect(store.input(stuck.id)?.state).toBe("cancelled");
+    expect(store.input(later.id)?.state).toBe("submitted");
+    expect([requestId, store.input(later.id)?.requestId]).toEqual(main.prompts.map(prompt => prompt.id));
+  });
+
+  test("a stale resolve stop offer cannot interrupt a newer turn in the original conversation", async () => {
+    const { runtime, main, store, messenger } = fixture();
+    const original = headMessage("completes-after-stop-offer");
+    const next = headMessage("newer-than-stop-offer", original.route);
+    const confirmation = `/resolve --stop ${original.id}`;
+    await runtime.start();
+    await admit(runtime, original);
+    const diagnose = message("offer-before-natural-finish", original.route, `/resolve ${original.id}`);
+    await admit(runtime, diagnose);
+    expect(messenger.sent.find(output => output.sourceId === diagnose.id)?.text).toContain(confirmation);
+    main.complete("The original finished before confirmation.");
+    await messenger.whenSent(2);
+    await admit(runtime, next);
+    expect(store.input(original.id)?.state).toBe("done");
+    expect(store.input(next.id)?.state).toBe("submitted");
+
+    await admit(runtime, message("stale-stop-confirmation", original.route, confirmation));
+    expect(main.abortCount).toBe(0);
+    expect(store.input(original.id)?.state).toBe("done");
+    expect(store.input(next.id)?.state).toBe("submitted");
+    expect([store.input(original.id)?.requestId, store.input(next.id)?.requestId]).toEqual(main.prompts.map(prompt => prompt.id));
+  });
+
   test("head stop cancels only its durable ordinary boundary and drains native work without revival", async () => {
     const { runtime, main, store, messenger } = fixture();
     await runtime.start();
@@ -13450,6 +13608,10 @@ describe("exact platform message clocks", () => {
     expect(compareMessageIds("slack", "10.000001", "9.999999")).toBe(1);
     expect(compareMessageIds("slack", "9.1", "9.100000")).toBe(0);
     expect(compareMessageIds("slack", "9.01", "9.1")).toBe(-1);
+    // Same overall width does not imply that the seconds fields have the same width.
+    expect(compareMessageIds("slack", "99.001", "100.00")).toBe(-1);
+    expect(compareMessageIds("slack", "010.00", "10.000")).toBe(0);
+    expect(compareMessageIds("kakao", "0002", "0010")).toBe(-1);
     for (const id of ["1", "1e3", "-1.1", "1.", ".1", "1.2.3", "NaN"]) {
       expect(compareMessageIds("slack", id, "1.000001")).toBeNull();
     }
@@ -16363,6 +16525,12 @@ describe("real Store runtime coordination", () => {
     const status = messenger.sent.find(output => output.sourceId === "lane-queue-status")?.text;
     expect(status).toContain("Native HEAD: unavailable or unverified.");
     expect(status).toContain("original-lane-input");
+    // An older StorePort offers full inputs only; the same status must include the same holds.
+    Object.defineProperty(store, "queueStates", { value: undefined, configurable: true });
+    try {
+      await admit(runtime, message("legacy-lane-queue-status", lane.route, "/status"));
+      expect(messenger.sent.find(output => output.sourceId === "legacy-lane-queue-status")?.text).toBe(status);
+    } finally { Reflect.deleteProperty(store, "queueStates"); }
     main.beforeState = undefined;
 
     await admit(runtime, message("other-topic-resolve", other.route, "/resolve --lane original-lane-input"));

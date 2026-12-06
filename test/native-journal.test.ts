@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { NativeJournalFormatError, readNativeSessionId } from "../src/omp/native-journal";
 
 let isolated: string;
 let executable: string;
@@ -63,9 +64,21 @@ test.each([
   const file = join(dir, "session.jsonl");
   if (bytes !== null) await writeFile(file, bytes);
   expect(await readSessionHeaderId(file) ?? null).toBe(id);
+  expect(await readNativeSessionId(file) ?? null).toBe(id);
   const response = await rust(["session-id", file]);
   expect(response).toEqual({ code: 0, stdout: `${JSON.stringify(id)}\n`, stderr: "" });
   if (bytes === null) expect(await Bun.file(file).exists()).toBe(false);
+});
+
+test("multi-read worker headers retain JavaScript string identity and reject invalid UTF-8 inside the object", async () => {
+  const path = join(await mkdtemp(join(isolated, "worker-")), "session.jsonl");
+  const prefix = Buffer.from(`{"nested":{"text":${JSON.stringify('{\\"}'.repeat(16384))}},"type":"session","id":"`);
+  await writeFile(path, Buffer.concat([prefix, Buffer.from('\\ud800"}'), Buffer.from([0xff])]));
+  expect(await readNativeSessionId(path, await stat(path))).toBe("\ud800");
+  await writeFile(path, Buffer.concat([prefix, Buffer.from([0xff]), Buffer.from('"}')]));
+  await expect(readNativeSessionId(path)).rejects.toBeInstanceOf(NativeJournalFormatError);
+  await writeFile(path, prefix);
+  await expect(readNativeSessionId(path)).rejects.toBeInstanceOf(NativeJournalFormatError);
 });
 
 test("Gateway refuses a journal without a leading native header instead of treating it as absent", async () => {

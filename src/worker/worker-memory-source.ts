@@ -98,6 +98,10 @@ export function readWorkerMemoryPage(memory: NativeMemory, origin: MemoryOrigin 
     const keys = keyset.all(origin.bank, after);
     using proofs = origin.proofs.lookup();
     const records: WorkerMemoryRecord[] = [];
+    // The envelope is ASCII. Count the variable next cursor separately and
+    // retain the exact UTF-8 size of each accepted JSON record, commas included.
+    const envelopeBytes = JSON.stringify({ after, next: 0, records: [], stamp }).length - 1;
+    let recordsBytes = 0;
     let position = after;
     for (const { at, id } of keys.slice(0, memoryScanRows)) {
       if (!Number.isSafeInteger(at) || at <= position) unavailable();
@@ -106,12 +110,14 @@ export function readWorkerMemoryPage(memory: NativeMemory, origin: MemoryOrigin 
         if (found !== null && proofs.has(workerFactDigest(origin, found.tool, found.content))) {
           const { content } = found;
           const record = { at, id, content };
-          const candidate = { after, next: at, records: [...records, record], stamp };
-          if (records.length === WORKER_MEMORY_ROWS || Buffer.byteLength(JSON.stringify(candidate), "utf8") + 16 > WORKER_MEMORY_PAGE_BYTES) {
+          const addedBytes = Buffer.byteLength(JSON.stringify(record), "utf8") + Number(records.length > 0);
+          if (records.length === WORKER_MEMORY_ROWS
+            || envelopeBytes + String(at).length + recordsBytes + addedBytes + 16 > WORKER_MEMORY_PAGE_BYTES) {
             if (origin.proofs.version() !== proofVersion) unavailable();
             return parseWorkerMemoryPage({ after, next: position, records, stamp }, after);
           }
           records.push(record);
+          recordsBytes += addedBytes;
         }
       }
       position = at;

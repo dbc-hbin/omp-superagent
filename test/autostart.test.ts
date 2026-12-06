@@ -341,6 +341,39 @@ describe("macOS login registration", () => {
     }
   });
 
+  test("CLI help and main lifecycle do not load the lane ledger or worker schemas", () => {
+    const f = fixture();
+    const config = join(f.root, "without-credentials.json");
+    writeFileSync(config, JSON.stringify({ ...f.raw, stateDir: f.root }));
+    const script = `
+      import assert from "node:assert/strict";
+      import { Database } from "bun:sqlite";
+      Bun.plugin({ name: "forbid-lane-loading", setup(build) {
+        build.onLoad({ filter: /\\/src\\/(?:lane\\/lane-rows|worker\\/worker-wire)\\.ts$/ }, () => {
+          throw new Error("Command loaded the lane ledger");
+        });
+      }});
+      const { main } = await import(${JSON.stringify(new URL("../src/cli.ts", import.meta.url).href)});
+      await main(["--help"]);
+      await main(["worker", "--help"]);
+      const flags = ["--config", ${JSON.stringify(config)}];
+      await assert.rejects(main(["start", ...flags]), /Missing messenger credential environment variable AUTOSTART_TEST_TOKEN/);
+      {
+        using db = new Database("coordination.sqlite");
+        db.run("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+        db.run("INSERT INTO metadata VALUES (?, ?)", ["gateway:restart", JSON.stringify({ state: "accepted" })]);
+      }
+      await assert.rejects(main(["stop", "main", ...flags]), /Gateway stop was not confirmed during a restart handoff/);
+    `;
+    const child = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
+      cwd: f.root, env: { HOME: f.root }, stdout: "pipe", stderr: "pipe",
+    });
+    expect(child.stderr.toString()).toBe("");
+    expect(child.exitCode).toBe(0);
+    expect(child.stdout.toString().match(/^Usage:$/gm)).toHaveLength(2);
+    expect(existsSync(f.config.stateDir)).toBe(false);
+  });
+
   test("CLI status keeps native/provider/auth modules and credential loader inactive", async () => {
     const f = fixture();
     // Real CLI status runs in a fresh module graph. Import guards fail before any

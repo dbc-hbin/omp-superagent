@@ -15,6 +15,7 @@ import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/r
 import { providerRefusalData } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import type { ModelUsageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { headRecoveryEvidence, laneQuotaExhausted, settledLaneReceipt } from "../src/runtime/head-recovery";
+import { recoveryEvidenceFromReply, requestRecoveryJournal } from "../src/runtime/native-frames";
 
 const codexMessage = "Codex error event: The usage limit has been reached (code=usage_limit_reached)";
 const codexError = { provider: "openai-codex", model: "gpt-5.4", message: codexMessage, retryable: false };
@@ -242,6 +243,31 @@ const receiptEntry = { id: "receipt", type: "custom", customType: "rpc_prompt_re
 const settledEntries = [startEntry, userEntry, assistantEntry, receiptEntry];
 
 const effectOwner = { ...receiptOwner, cursor: null };
+
+test("a recovery journal read preserves stock fallback and does not reinterpret a projected refusal", async () => {
+  const operation = "read native failure evidence";
+  const requests: Record<string, unknown>[] = [];
+  const request = async (frame: Record<string, unknown>) => {
+    requests.push(frame);
+    return frame.recoveryJournal === true
+      ? { success: false, code: "fixture", error: "fixture unavailable" }
+      : { success: true, data: { entries: settledEntries } };
+  };
+  const legacy = await requestRecoveryJournal({ request }, 1);
+  const noCursor = await requestRecoveryJournal({ request, recoveryJournalVersion: 1 }, undefined);
+  const projected = await requestRecoveryJournal({ request, recoveryJournalVersion: 1 }, 1);
+  await requestRecoveryJournal({ request, recoveryJournalVersion: 1 }, 1, "old");
+  await requestRecoveryJournal({ request, recoveryJournalVersion: 1, recoveryJournalCursor: true }, 1, "old");
+  const expected = headRecoveryEvidence(settledEntries, effectOwner);
+  expect(expected).not.toBeNull();
+  expect(recoveryEvidenceFromReply(legacy, effectOwner, operation)).toEqual(expected);
+  expect(recoveryEvidenceFromReply(noCursor, effectOwner, operation)).toEqual(expected);
+  expect(() => recoveryEvidenceFromReply(projected, effectOwner, operation)).toThrow("read native failure evidence was not acknowledged by the native host");
+  expect(recoveryEvidenceFromReply({ success: true, data: { entries: "malformed" } }, effectOwner, operation)).toBeNull();
+  expect(requests).toEqual([{ type: "get_entries" }, { type: "get_entries" }, { type: "get_entries", recoveryJournal: true },
+    { type: "get_entries", recoveryJournal: true }, { type: "get_entries", recoveryJournal: { from: "old" } }]);
+});
+
 const refusalAssistant: AssistantMessage = {
   role: "assistant", stopReason: "error", stopDetails: { type: "refusal" }, content: [],
   provider: "anthropic", api: "anthropic-messages", model: "refusal-fixture", timestamp: 0, usage: emptyUsage,

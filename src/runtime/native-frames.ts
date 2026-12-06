@@ -1,6 +1,6 @@
 import type { DialogResponse, LaneModel, LanePresetSnapshot, LocalHostIdentity } from "../contracts";
 import type { FastModeState } from "../omp/host-protocol";
-import { laneQuotaExhausted } from "./head-recovery";
+import { headRecoveryEvidence, laneQuotaExhausted, type RecoveryJournalOwner } from "./head-recovery";
 
 export interface RuntimeState {
   sessionFile?: string;
@@ -34,7 +34,10 @@ export interface RuntimeState {
 }
 /** The production adapter is HostConnection; tests inject only its transport boundary. */
 export interface RuntimeHost {
+  readonly modelJournalVersion?: 1;
   readonly localIdentity?: LocalHostIdentity;
+  readonly recoveryJournalVersion?: 1;
+  readonly recoveryJournalCursor?: true;
   assertPrReviewOnly?(cwd: string): Promise<void>;
   client: {
     getState(): Promise<RuntimeState>;
@@ -65,6 +68,18 @@ export function successful(value: unknown, operation: string): Record<string, un
   const envelope = record(value);
   if (envelope.success !== true) throw new Error(`${operation} was not acknowledged by the native host`);
   return record(envelope.data);
+}
+/** Request a structural slice of the same stock response, not a new native query. */
+export function requestRecoveryJournal(connection: Pick<RuntimeHost, "request" | "recoveryJournalVersion" | "recoveryJournalCursor">,
+  journalCursorVersion: RuntimeState["journalCursorVersion"], from?: string | null) {
+  const projected = journalCursorVersion === 1 && connection.recoveryJournalVersion === 1;
+  const scope = typeof from === "string" && connection.recoveryJournalCursor ? { from } : true;
+  return connection.request({ type: "get_entries", ...(projected && { recoveryJournal: scope }) });
+}
+
+export function recoveryEvidenceFromReply(response: unknown, owner: RecoveryJournalOwner, operation: string) {
+  const { entries } = successful(response, operation);
+  return Array.isArray(entries) ? headRecoveryEvidence(entries, owner) : null;
 }
 export function nativePromptResult(frame: Record<string, unknown>): NativePromptResult {
   const result = { status: String(frame.status), agentInvoked: frame.agentInvoked === true };

@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { GROUP_MODEL_SELECTOR } from "./group-policy";
 import { restrictedWorkTools } from "../group-runner-extension";
+import { optionalHeadQuery } from "../omp/head-core";
 
 type Input = {
   readonly mode: "chat" | "work";
@@ -37,7 +38,7 @@ const modelApis = new Set(["openai-completions", "openai-responses", "anthropic-
 const isolationFlags = ["--no-session", "--no-extensions", "--no-context-files", "--no-rules",
   "--no-skills", "--no-title", "--no-lsp", "--no-pty", "--no-prewalk", "--offline"] as const;
 
-function command(argv: readonly [string, ...string[]], { cwd, env, signal, bytes, stdin }: Command): Promise<Buffer> {
+function commandChunks(argv: readonly [string, ...string[]], { cwd, env, signal, bytes, stdin }: Command): Promise<Buffer[]> {
   signal.throwIfAborted();
   return new Promise((done, fail) => {
     const child = spawn(argv[0], argv.slice(1), { cwd, env, detached: true, stdio: ["pipe", "pipe", "ignore"] });
@@ -65,11 +66,15 @@ function command(argv: readonly [string, ...string[]], { cwd, env, signal, bytes
     child.once("close", code => {
       signal.removeEventListener("abort", abort);
       if (failure || code !== 0) fail(failure ?? new RestrictedRunError("Restricted process failed"));
-      else done(Buffer.concat(frames, size));
+      else done(frames);
     });
     if (signal.aborted) abort();
     child.stdin.end(stdin);
   });
+}
+
+async function command(argv: readonly [string, ...string[]], options: Command): Promise<Buffer> {
+  return Buffer.concat(await commandChunks(argv, options));
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -136,10 +141,11 @@ async function checkout(input: Input, state: string, sandbox: string, signal: Ab
       GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1",
       GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "" },
   };
-  const git = (args: readonly string[], overrides: Partial<Command> = {}) => command(["/usr/bin/git",
+  const gitArgs = (args: readonly string[]): [string, ...string[]] => ["/usr/bin/git",
     "-c", `core.hooksPath=${sandbox}`, "-c", "core.fsmonitor=false", "-c", "core.protectHFS=true",
     "-c", "core.protectNTFS=true", "-c", "core.sparseCheckout=false", "-c", "core.splitIndex=false", ...args,
-  ], { ...gitOptions, ...overrides });
+  ];
+  const git = (args: readonly string[], overrides: Partial<Command> = {}) => command(gitArgs(args), { ...gitOptions, ...overrides });
   const top = utf8.decode(await git(["rev-parse", "--show-toplevel"])).replace(/\n$/, "");
   if (await realpath(top) !== repo) throw new RestrictedRunError("Configured directory is not a repository root");
   const oid = utf8.decode(await git(["rev-parse", "--verify", "HEAD^{commit}"])).trim();
@@ -161,10 +167,11 @@ async function checkout(input: Input, state: string, sandbox: string, signal: Ab
     return { mode, hash, path, length };
   });
   const blobs = files.filter(file => file.mode !== "160000");
-  const packed = await git(["cat-file", "--batch"], {
+  const packed = (await commandChunks(gitArgs(["cat-file", "--batch"]), {
+    ...gitOptions,
     stdin: blobs.map(file => `${file.hash}\n`).join(""),
     bytes: totalBytes + blobs.length * 100,
-  });
+  })).reverse();
   const claim = join(state, `work-${createHash("sha256").update(input.id).digest("hex")}`);
   // The exclusive claim means an interrupted submission is never silently replayed over its checkout.
   await mkdir(claim, { mode: 0o700 });
@@ -180,25 +187,57 @@ async function checkout(input: Input, state: string, sandbox: string, signal: Ab
     await mkdir(path);
     directories.add(path);
   }
-  let cursor = 0;
+  // Keep the bounded Git batch in its original pipe chunks. Consume them in
+  // order without allocating a second copy of the repository.
+  function take(length: number): Buffer[] {
+    const parts: Buffer[] = [];
+    while (length > 0) {
+      const chunk = packed.pop();
+      if (!chunk) throw new RestrictedRunError("Git blob did not match its checked tree entry");
+      const used = Math.min(length, chunk.length);
+      parts.push(used === chunk.length ? chunk : chunk.subarray(0, used));
+      if (used < chunk.length) packed.push(chunk.subarray(used));
+      length -= used;
+    }
+    return parts;
+  }
   for (const file of files) {
     gitOptions.signal.throwIfAborted();
     const path = join(worktree, file.path);
     if (file.mode === "160000") { await ensureDirectory(path); continue; }
     const prefix = `${file.hash} blob ${file.length}\n`;
-    const start = cursor + Buffer.byteLength(prefix);
-    const end = start + file.length;
-    if (packed.toString("ascii", cursor, start) !== prefix || packed[end] !== 10)
+    const header = Buffer.concat(take(Buffer.byteLength(prefix))).toString("ascii");
+    const contents = take(file.length);
+    if (header !== prefix || take(1)[0][0] !== 10)
       throw new RestrictedRunError("Git blob did not match its checked tree entry");
     await ensureDirectory(dirname(path));
-    if (file.mode === "120000") await symlink(packed.subarray(start, end), path);
-    else await writeFile(path, packed.subarray(start, end), { flag: "wx", mode: file.mode === "100755" ? 0o755 : 0o644 });
-    cursor = end + 1;
+    if (file.mode === "120000") {
+      await symlink(Buffer.concat(contents, file.length), path);
+      continue;
+    }
+    const target = await open(path, "wx", file.mode === "100755" ? 0o755 : 0o644);
+    try {
+      let part = 0;
+      while (part < contents.length) {
+        // POSIX permits at least 16 iovecs; a fragmented pipe may produce many more.
+        let { bytesWritten } = await target.writev(contents.slice(part, part + 16));
+        if (bytesWritten === 0) throw new RestrictedRunError("Git blob write made no progress");
+        while (part < contents.length && bytesWritten >= contents[part].length) {
+          bytesWritten -= contents[part].length;
+          part++;
+        }
+        if (bytesWritten) contents[part] = contents[part].subarray(bytesWritten);
+      }
+    } finally { await target.close(); }
   }
   return worktree;
 }
 
+const deltaCore = optionalHeadQuery({ omp_group_compact_deltas_v1: { args: ["ptr", "u32"], returns: "u32" } });
+
 function settledResult(output: Buffer, input: Input): { readonly text?: string } | undefined {
+  const compact = deltaCore()?.omp_group_compact_deltas_v1;
+  if (compact) output = output.subarray(0, compact(output.length ? output : null, output.length));
   const permitted: readonly string[] = input.mode === "work" ? restrictedWorkTools : [];
   let reply: string | undefined;
   let terminalCount = 0;

@@ -185,6 +185,12 @@ export class HostConnection {
   readonly exited: Promise<void>;
   readonly #listeners = new Set<(frame: HostFrame) => void>();
   readonly #channel: HostChannel;
+  #recoveryJournalCursor?: true;
+  get recoveryJournalCursor() { return this.#recoveryJournalCursor; }
+  #recoveryJournalVersion?: 1;
+  get recoveryJournalVersion() { return this.#recoveryJournalVersion; }
+  #modelJournalVersion?: 1;
+  get modelJournalVersion() { return this.#modelJournalVersion; }
   #localIdentity?: LocalHostIdentity;
   get localIdentity() { return this.#localIdentity; }
   #close: Promise<void> | undefined;
@@ -283,6 +289,13 @@ export class HostConnection {
     // An existing owner can be reattached without changing its native filter.
     const messageUpdates = "activity-v1";
     if (capability.data?.messageUpdates !== messageUpdates) return;
+    if (state.journalCursorVersion === 1) {
+      if (capability.data?.modelJournalVersion === 1) this.#modelJournalVersion = 1;
+      if (capability.data?.recoveryJournalVersion === 1) {
+        this.#recoveryJournalVersion = 1;
+        if (capability.data.recoveryJournalCursor === true) this.#recoveryJournalCursor = true;
+      }
+    }
     const response = await this.request({ type: "set_host_message_updates", messageUpdates });
     if (!response.success || response.command !== "set_host_message_updates" || response.data?.messageUpdates !== messageUpdates) {
       throw new Error("Owned Host did not acknowledge its advertised activity projection");

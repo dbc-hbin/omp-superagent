@@ -8,7 +8,6 @@ import { discoverInstalledOmp, inspectInstalledOmp } from "./omp/installed-omp";
 import { requireHostOwner } from "./omp/host-owner-path";
 import { loadCredentials } from "./config/credentials";
 import { WORKFLOW_NAMES, type Lane } from "./contracts";
-import { readLaneRows } from "./lane/lane-rows";
 
 // Keep Host/SDK imports out of setup, doctor and command registration:
 // OMP's dotenv loader must not choose their credential sources.
@@ -174,13 +173,6 @@ Alternative: Discord voice with separately billed OpenAI Live API (no Codex logi
 
 function printJson(value: unknown): void {
   console.log(JSON.stringify(value, null, 2));
-}
-
-function laneRows(stateDir: string): Lane[] {
-  const path = join(stateDir, "coordination.sqlite");
-  if (!existsSync(path)) return [];
-  using db = new Database(path, { readonly: true });
-  return readLaneRows(db);
 }
 
 function commandFlags(args: string[], usage: string, toggles: string | readonly string[], valueFlags: string[], marker?: string) {
@@ -452,11 +444,36 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     if (memory.status !== "enabled") process.exitCode = 1;
     return;
   }
+  if (command === "stop" && target === "main") {
+    const { stopGateway } = await import("./gateway/gateway-native");
+    await stopGateway(config);
+    console.log("Gateway and supervised main host accepted graceful shutdown.");
+    return;
+  }
+  if (command === "start" && target === "main") {
+    loadCredentials(config);
+    // Only pass validated messenger credentials to the native launcher.
+    requireMessengerCredentials(config);
+    const { gatewayPaths } = await import("./gateway/gateway-protocol");
+    const { launchGateway } = await import("./gateway/gateway-native");
+    const status = await launchGateway(config);
+    const paths = gatewayPaths(config);
+    printJson({ ...status, gatewaySocketPath: paths.socketPath, gatewayLogPath: paths.logPath,
+      note: "Gateway owns messenger transports. Explicit start may return while initialization is checking/running or blocked. head.ready requires verified native high/middle/low presets; head.initialization reports setup/recovery state separately from approval-reconciled intake readiness. Ordinary input remains durably queued until initialization completes." });
+    return;
+  }
+
+  const { readLaneRows, lanePlacement } = await import("./lane/lane-rows");
+  function laneRows(stateDir: string): Lane[] {
+    const path = join(stateDir, "coordination.sqlite");
+    if (!existsSync(path)) return [];
+    using db = new Database(path, { readonly: true });
+    return readLaneRows(db);
+  }
   if (command === "status") {
     const { gatewayStatus } = await import("./gateway/gateway-protocol");
     const { autostartStatus } = await import("./operator/autostart");
     const { listWorkers } = await import("./worker/worker-registration");
-    const { lanePlacement } = await import("./lane/lane-rows");
     printJson({
       gateway: await gatewayStatus(config),
       autostart: await autostartStatus(config),
@@ -473,33 +490,12 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     });
     return;
   }
-  if (command === "stop") {
-    if (target === "main") {
-      const { stopGateway } = await import("./gateway/gateway-native");
-      await stopGateway(config);
-      console.log("Gateway and supervised main host accepted graceful shutdown.");
-      return;
-    }
-    const lane = laneRows(config.stateDir).find(record => record.id === target);
-    if (!lane) throw new Error("Unknown managed lane");
-    const { stopManagedLane } = await import("./operator/stop-lane");
-    await stopManagedLane(config, lane);
-    console.log(`Host ${target} accepted graceful shutdown.`);
-    return;
-  }
-  if (target !== "main") {
-    if (!laneRows(config.stateDir).some(lane => lane.id === target)) throw new Error("Unknown managed lane");
-    throw new Error("start only activates the Gateway/main service; lanes remain head-owned");
-  }
-  loadCredentials(config);
-  // Only pass validated messenger credentials to the native launcher.
-  requireMessengerCredentials(config);
-  const { gatewayPaths } = await import("./gateway/gateway-protocol");
-  const { launchGateway } = await import("./gateway/gateway-native");
-  const status = await launchGateway(config);
-  const paths = gatewayPaths(config);
-  printJson({ ...status, gatewaySocketPath: paths.socketPath, gatewayLogPath: paths.logPath,
-    note: "Gateway owns messenger transports. Explicit start may return while initialization is checking/running or blocked. head.ready requires verified native high/middle/low presets; head.initialization reports setup/recovery state separately from approval-reconciled intake readiness. Ordinary input remains durably queued until initialization completes." });
+  const lane = laneRows(config.stateDir).find(record => record.id === target);
+  if (!lane) throw new Error("Unknown managed lane");
+  if (command !== "stop") throw new Error("start only activates the Gateway/main service; lanes remain head-owned");
+  const { stopManagedLane } = await import("./operator/stop-lane");
+  await stopManagedLane(config, lane);
+  console.log(`Host ${target} accepted graceful shutdown.`);
 }
 
 if (import.meta.main) {

@@ -15,6 +15,7 @@
   "files": [
     "src/",
     "scripts/build-host-owner.ts",
+    "scripts/head-core-artifact.ts",
     "scripts/prepare-super.ts",
     "scripts/prepare-worker-memory.ts",
     "scripts/setup.sh",
@@ -65,7 +66,6 @@
   },
   "devDependencies": {
     "@discordjs/voice": "0.19.2",
-    "@noble/ciphers": "2.4.0",
     "@slack/socket-mode": "^3.2.0",
     "@slack/web-api": "^8.3.0",
     "@types/bun": "^1.3.0",

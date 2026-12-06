@@ -5,9 +5,10 @@ import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { resolveSessionLeafId, type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { parseSessionContent, type SessionLoadResult } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { Inbound, Lane } from "../contracts";
 import { parseLaneReportResult } from "../lane/lane-report";
+import { optionalHeadQuery } from "../omp/head-core";
 
 export interface TopicMatch {
   readonly laneId: string;
@@ -56,6 +57,7 @@ const shellHereDoc = /^<<(-?)[ \t]*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|\\?([\w.-]+))(
 const shellPrompt = /^[ \t]*[$%❯][ \t]+/u;
 const shellSecondaryPrompt = /^ {0,3}>[ \t]/u;
 const routingHeader = /^\s*\/(?:new|head)(?:[ \t]+|$)/u;
+const lineWhitespace = /[\s\p{Cc}\p{Cf}]+/gu;
 const aliases = new Map([
   ["로그인", "login"], ["signin", "login"], ["로그아웃", "logout"], ["인증", "authentication"], ["auth", "authentication"],
   ["버그", "bug"], ["문제", "bug"], ["오류", "bug"], ["에러", "bug"], ["issue", "bug"],
@@ -171,33 +173,44 @@ export function transportRoutingProse(input: Inbound): string {
   return filterOwnerProse(filtered, input.text, true);
 }
 
-function wordTokens(text: string): readonly string[] {
-  const tokens = text.normalize("NFKC").toLowerCase().replace(/\b(?:sign|log)[ -]in\b/g, "login")
-    .match(/[a-z][a-z0-9_]*|[0-9]{3,}|[\p{Script=Hangul}]+/gu) ?? [];
-  return tokens.flatMap(token => {
-    const stem = token.replace(/^([\p{Script=Hangul}]{2,})(?:에서부터|에서는|부터|에서|으로|처럼|까지|하고|이랑|만|의|은|는|이|가|을|를|에|도)$/u, "$1")
-      .replace(/^([a-z]{4,})(?:ing|ed|(?<![isu])s)$/, "$1");
+function wordTokens(text: string, spellings?: readonly string[][]): readonly string[] {
+  const prepared = text.normalize("NFKC").toLowerCase().replace(/\b(?:sign|log)[ -]in\b/g, "login");
+  // Stemming only removes a suffix. A match must contain the canonical term
+  // or one of its alias stems somewhere in the exact normalized window.
+  if (spellings?.some(group => !group.some(word => prepared.includes(word)))) return [];
+  const tokens = prepared.match(/[a-z][a-z0-9_]*|[0-9]{3,}|[\p{Script=Hangul}]+/gu) ?? [];
+  let kept = 0;
+  for (const token of tokens) {
+    const first = token.charCodeAt(0);
+    const stem = first > 127
+      ? token.replace(/^([\p{Script=Hangul}]{2,})(?:에서부터|에서는|부터|에서|으로|처럼|까지|하고|이랑|만|의|은|는|이|가|을|를|에|도)$/u, "$1")
+      : first >= 97 ? token.replace(/^([a-z]{4,})(?:ing|ed|(?<![isu])s)$/, "$1") : token;
     const word = aliases.get(stem) ?? stem;
-    return word.length > 1 && word.length <= 64 && !ignored.has(word) ? [word] : [];
-  });
+    if (word.length > 1 && word.length <= 64 && !ignored.has(word)) tokens[kept++] = word;
+  }
+  tokens.length = kept;
+  return tokens;
 }
 
 function words(text: string): Set<string> {
   return new Set(wordTokens(text));
 }
 
-function matchingExcerpt(text: string, terms: ReadonlySet<string>): string {
+function matchingExcerpt(clean: string, terms: ReadonlySet<string>, spellings: readonly string[][]): string {
   // Match anchors in a single bounded piece of useful context, not across unrelated
   // paragraphs of a transcript, and return the actual grounded detail around them.
-  for (const excerpt of excerptWindows(text)) {
-    const seen = words(excerpt);
-    if ([...terms].every(word => seen.has(word))) return excerpt;
+  for (const excerpt of excerptWindows(clean)) {
+    const seen = wordTokens(excerpt, spellings);
+    let missing = false;
+    for (const word of terms) {
+      if (!seen.includes(word)) { missing = true; break; }
+    }
+    if (!missing) return excerpt;
   }
   return "";
 }
 
-function* excerptWindows(text: string): Iterable<string> {
-  const clean = visibleLine(text, MAX_FIELD);
+function* excerptWindows(clean: string): Iterable<string> {
   for (let start = 0; start < clean.length; start += EXCERPT / 2) {
     yield clean.slice(start, start + EXCERPT).trim();
     if (start + EXCERPT >= clean.length) break;
@@ -205,7 +218,7 @@ function* excerptWindows(text: string): Iterable<string> {
 }
 
 function visibleLine(text: string, limit?: number): string {
-  return ownerRoutingProse(text).slice(0, limit).replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim();
+  return ownerRoutingProse(text).slice(0, limit).replace(lineWhitespace, " ").trim();
 }
 
 function request(text: string) {
@@ -258,11 +271,16 @@ function concreteTerm(word: string): boolean {
   return !categories.has(word) && !recallBoilerplate.has(word) && /^(?:[a-z]{4,}|[\p{Script=Hangul}]{2,})$/u.test(word);
 }
 
-function* concretePhrases(text: string, lengths: readonly number[]): Iterable<readonly string[]> {
+function* concreteClauses(text: string): Iterable<readonly string[]> {
   for (const clause of text.split(/\n+|[.!?。;:](?:\s|$)/u)) {
     // Remove identifiers as units: splitting e.g. CASE-308 into words would
     // promote coincident identifiers to apparently independent anchors.
-    const tokens = wordTokens(clause.normalize("NFKC").replace(/\b(?:[\w-]*\d[\w-]*|[a-f]{8,})\b/gi, " ")).filter(concreteTerm);
+    yield wordTokens(clause.normalize("NFKC").replace(/\b(?:[\w-]*\d[\w-]*|[a-f]{8,})\b/gi, " ")).filter(concreteTerm);
+  }
+}
+
+function* concretePhrases(text: string, lengths: readonly number[]): Iterable<readonly string[]> {
+  for (const tokens of concreteClauses(text)) {
     for (const length of lengths) {
       for (let start = 0; start + length <= tokens.length; start++) {
         const phrase = tokens.slice(start, start + length);
@@ -282,7 +300,7 @@ function recallAnchors(terms: ReadonlySet<string>, items: readonly RecallItem[])
   for (const { content } of items) {
     for (const paragraph of ownerRoutingProse(content).split(/\n\s*\n/)) {
       for (const phrase of concretePhrases(paragraph, SEMANTIC_ANCHOR)) anchors.add(phrase.join(" "));
-      for (const excerpt of excerptWindows(paragraph)) {
+      for (const excerpt of excerptWindows(visibleLine(paragraph, MAX_FIELD))) {
         const seen = words(excerpt);
         if (!subject.every(word => seen.has(word))) continue;
         for (const phrase of concretePhrases(excerpt, ALIAS_ANCHOR)) {
@@ -294,20 +312,27 @@ function recallAnchors(terms: ReadonlySet<string>, items: readonly RecallItem[])
   return anchors;
 }
 
-function recalledExcerpt(task: string, anchors: ReadonlySet<string>): string {
+function* candidatePhrases(text: string, firstWords: ReadonlySet<string>): Iterable<string> {
+  for (const tokens of concreteClauses(text)) {
+    for (let start = 0; start < tokens.length; start++) {
+      if (!firstWords.has(tokens[start])) continue;
+      // Membership in the finished anchor set also establishes distinctness.
+      for (const length of RECALL_ANCHORS) {
+        if (start + length <= tokens.length) yield tokens.slice(start, start + length).join(" ");
+      }
+    }
+  }
+}
+
+function recalledExcerpt(lines: string, clean: string, anchors: ReadonlySet<string>, firstWords: ReadonlySet<string>): string {
   if (!anchors.size) return "";
   // Check the phrase in the original owner lines as well as in the rendered
   // excerpt, where line breaks are collapsed.
   const grounded = new Set<string>();
-  for (const phrase of concretePhrases(ownerRoutingProse(task), RECALL_ANCHORS)) {
-    const key = phrase.join(" ");
-    if (anchors.has(key)) grounded.add(key);
-  }
+  for (const key of candidatePhrases(lines, firstWords)) if (anchors.has(key)) grounded.add(key);
   if (!grounded.size) return "";
-  for (const excerpt of excerptWindows(task)) {
-    for (const phrase of concretePhrases(excerpt, RECALL_ANCHORS)) {
-      if (grounded.has(phrase.join(" "))) return excerpt;
-    }
+  for (const excerpt of excerptWindows(clean)) {
+    for (const key of candidatePhrases(excerpt, firstWords)) if (grounded.has(key)) return excerpt;
   }
   return "";
 }
@@ -402,8 +427,60 @@ function activeBranch(entries: readonly SessionEntry[]): readonly SessionEntry[]
   return path.reverse();
 }
 
+function journalBranch({ entries, invalidHeader, malformedRecords }: SessionLoadResult,
+  lane: Lane): readonly SessionEntry[] {
+  const [header, ...body] = entries;
+  if (invalidHeader || malformedRecords || !record(header) || header.type !== "session" || header.id !== lane.sessionId
+    || header.cwd !== lane.cwd) return [];
+  const branch = body.filter((entry): entry is SessionEntry => record(entry) && typeof entry.type === "string" && entry.type !== "session"
+    && typeof entry.id === "string" && nativeId.test(entry.id) && (entry.parentId === null || typeof entry.parentId === "string")
+    && (entry.activeLeafId === undefined || entry.activeLeafId === null || typeof entry.activeLeafId === "string"));
+  return branch.length === body.length ? activeBranch(branch) : [];
+}
+
+const topicJournalCore = optionalHeadQuery({ omp_head_topic_journal_spans_v1: { args: ["ptr", "u32", "ptr", "u32"], returns: "u32" } });
+
+function projectedJournal(bytes: Buffer, lane: Lane): readonly SessionEntry[] | undefined {
+  const scan = topicJournalCore()?.omp_head_topic_journal_spans_v1;
+  if (!scan) return;
+  // Each returned interval accounts for at least 1024 input bytes.
+  const spans = new Uint32Array(1 + Math.min(4096, Math.floor(bytes.length / 1024)) * 5);
+  const size = scan(bytes, bytes.length, spans, spans.length);
+  if (!size) return;
+  const chunks: string[] = [];
+  let offset = 0;
+  // Keep the surrounding quotes or array brackets. Such long strings aren't
+  // admissible branch IDs; content arrays don't participate in leaf selection.
+  for (let i = 1; i < size; i += 5) {
+    chunks.push(bytes.toString("utf8", offset, spans[i]));
+    offset = spans[i + 1];
+  }
+  chunks.push(bytes.toString("utf8", offset));
+  const parsed = parseSessionContent(chunks.join(""));
+  const titleRows = parsed.titleSlot ? 1 : 0;
+  if (parsed.invalidHeader || parsed.malformedRecords || parsed.entries.length !== spans[0] - titleRows) return;
+  const branch = journalBranch(parsed, lane);
+  if (!branch.length) return branch;
+  const changed = new Map<unknown, readonly [number, number]>();
+  for (let i = 1; i < size; i += 5) changed.set(parsed.entries[spans[i + 4] - titleRows], [spans[i + 2], spans[i + 3]]);
+  // Matchers never inspect non-owner message payloads. Restore any changed
+  // active evidence from the original snapshot; abandoned rows are not restored.
+  const result: SessionEntry[] = [];
+  for (const entry of branch) {
+    const source = changed.get(entry);
+    if (!source || entry.type === "message" && (!record(entry.message) || entry.message.role !== "user")) {
+      result.push(entry);
+      continue;
+    }
+    const original = parseSessionContent(bytes.toString("utf8", source[0], source[1] + 1));
+    if (original.malformedRecords || original.entries.length !== 1) return;
+    result.push(original.entries[0] as SessionEntry);
+  }
+  return result;
+}
+
 /** Reuse OMP's title-slot aware parser and leaf replay without opening an OMP session. */
-async function readJournal(lane: Lane, budget: { remaining: number }): Promise<readonly SessionEntry[] | null> {
+async function readJournal(lane: Lane, budget: { remaining: number; buffer?: Buffer }): Promise<readonly SessionEntry[] | null> {
   if (lane.remote || !lane.sessionId || !/^[\w-]+$/.test(lane.id) || lane.id === "main" || !isAbsolute(lane.cwd) || normalize(lane.cwd) !== lane.cwd) return [];
   const root = dirname(dirname(lane.socketPath));
   const parts = ["sessions", lane.id, "session.jsonl"] as const;
@@ -423,7 +500,12 @@ async function readJournal(lane: Lane, budget: { remaining: number }): Promise<r
       const size = Number(before.size);
       if (size > budget.remaining) return null;
       budget.remaining -= size;
-      const buffer = Buffer.alloc(size);
+      // Each search reads its lanes serially; parsed entries keep strings, not
+      // this storage. Slice to the current file so no previous suffix is visible.
+      if (!budget.buffer || budget.buffer.length < size) {
+        budget.buffer = Buffer.alloc(Math.min(MAX_JOURNAL, Math.max(size, (budget.buffer?.length ?? 0) * 2)));
+      }
+      const buffer = budget.buffer.subarray(0, size);
       for (let offset = 0; offset < size;) {
         const { bytesRead } = await file.read(buffer, offset, size - offset, offset);
         if (!bytesRead) return [];
@@ -433,14 +515,7 @@ async function readJournal(lane: Lane, budget: { remaining: number }): Promise<r
       if (!after.isFile() || after.dev !== before.dev || after.ino !== before.ino || after.nlink !== before.nlink
         || after.size !== before.size || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs
         || await realpath(lane.sessionFile) !== expected || buffer.at(-1) !== 10) return [];
-      const { entries, invalidHeader, malformedRecords } = parseSessionContent(buffer.toString("utf8"));
-      const [header, ...body] = entries;
-      if (invalidHeader || malformedRecords || !record(header) || header.type !== "session" || header.id !== lane.sessionId
-        || header.cwd !== lane.cwd) return [];
-      const branch = body.filter((entry): entry is SessionEntry => record(entry) && typeof entry.type === "string" && entry.type !== "session"
-        && typeof entry.id === "string" && nativeId.test(entry.id) && (entry.parentId === null || typeof entry.parentId === "string")
-        && (entry.activeLeafId === undefined || entry.activeLeafId === null || typeof entry.activeLeafId === "string"));
-      return branch.length === body.length ? activeBranch(branch) : [];
+      return projectedJournal(buffer, lane) ?? journalBranch(parseSessionContent(buffer.toString("utf8")), lane);
     } finally {
       await file.close();
     }
@@ -470,7 +545,7 @@ type TopicQuery = {
   readonly receivedAt: number;
 };
 
-type TopicSelection = { readonly anchors: ReadonlySet<string> } | { readonly entryId: string };
+type TopicSelection = { readonly anchors: ReadonlySet<string>; readonly firstWords: ReadonlySet<string> } | { readonly entryId: string };
 type JournalQuery = TopicQuery & { readonly selection: TopicSelection };
 /** Resolve durable owner prose only after verifying its route and the exact completion. */
 type OwnerOpening = (lane: Lane, inputId: string, mode: "manager" | "topic" | "joined-topic",
@@ -501,6 +576,7 @@ async function matchJournal(entries: readonly SessionEntry[], lane: Lane, query:
     }
   }
   const { selection } = query;
+  const spellings = Array.from(query.terms, term => [term, ...Array.from(aliases).filter(([, alias]) => alias === term).map(([stem]) => stem)]);
   let current: MatchedTurn | undefined;
   for (const [index, entry] of entries.entries()) {
     const at = entryTime(entry);
@@ -539,9 +615,11 @@ async function matchJournal(entries: readonly SessionEntry[], lane: Lane, query:
       }
       const task = ownerRoutingProse(ownerText).slice(0, MAX_FIELD);
       if (refersToPastTopic(task.slice(0, MAX_QUERY))) continue; // Prior continuation echoes are not independent task evidence.
-      const direct = matchingExcerpt(task, query.terms);
-      const [excerpt, ...alternates] = direct ? [direct] : "entryId" in selection ? [...excerptWindows(task)]
-        : [recalledExcerpt(task, selection.anchors)];
+      const lines = ownerRoutingProse(task);
+      const clean = lines.replace(lineWhitespace, " ").trim();
+      const direct = matchingExcerpt(clean, query.terms, spellings);
+      const [excerpt, ...alternates] = direct ? [direct] : "entryId" in selection ? [...excerptWindows(clean)]
+        : [recalledExcerpt(lines, clean, selection.anchors, selection.firstWords)];
       if (excerpt) {
         current = { id: entry.id, at, excerpts: [excerpt, ...alternates], direct: !!direct, digest: request?.digest, ownerRequestId };
         matches.push(current);
@@ -561,7 +639,7 @@ async function matchJournal(entries: readonly SessionEntry[], lane: Lane, query:
         }
       }
     } else if (current?.direct && within(at) && (entry.type === "compaction" || entry.type === "branch_summary")
-      && typeof entry.summary === "string" && matchingExcerpt(entry.summary, query.terms)) {
+      && typeof entry.summary === "string" && matchingExcerpt(visibleLine(entry.summary, MAX_FIELD), query.terms, spellings)) {
       current.summaryInWindow = true;
     }
   }
@@ -596,7 +674,8 @@ async function findTopics(query: TopicQuery | null, lanes: readonly Lane[], reca
   ownerOpening?: OwnerOpening): Promise<readonly TopicMatch[]> {
   // Do not claim uniqueness from an incomplete set of hints.
   if (!query || recallItems.length > MAX_RECALL_ITEMS || recallItems.some(item => item.content.length > MAX_FIELD)) return [];
-  const selection = { anchors: recallAnchors(query.terms, recallItems) };
+  const anchors = recallAnchors(query.terms, recallItems);
+  const selection = { anchors, firstWords: new Set(Array.from(anchors, key => key.slice(0, key.indexOf(" ")))) };
   const matches = new Map<string, TopicMatch>();
   const budget = { remaining: MAX_SEARCH };
   for (const lane of lanes) {
@@ -616,7 +695,8 @@ export async function readPastTopic(text: string, lane: Lane, receivedAt: number
   if (!query || !nativeId.test(entryId) || !/^[a-f0-9]{64}$/.test(evidenceHash)) return null;
   const entries = await readJournal(lane, { remaining: MAX_SEARCH });
   if (entries === null) return null;
-  for (const turn of await matchJournal(entries, lane, { ...query, selection: { entryId } }, ownerOpening)) {
+  const selection = { entryId };
+  for (const turn of await matchJournal(entries, lane, { ...query, selection }, ownerOpening)) {
     for (const excerpt of turn.excerpts) {
       const match = topicMatch(lane, turn, excerpt);
       if (createHash("sha256").update(match.evidence).digest("hex") === evidenceHash) return match;

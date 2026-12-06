@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+
 import { Type, type Static } from "@sinclair/typebox/type";
 import { PrReadError, sha40 as sha } from "./pr-github-schema";
 import type { openIntakeGitHubSession } from "./pr-intake-github";
@@ -49,13 +50,22 @@ export async function openIntakeTree(session: Session, head: string) {
   };
 }
 
+function decodeBlob(content: string): Uint8Array {
+  // GitHub may fold anywhere with LF. The native strict decoder also ignores
+  // these other ASCII whitespace bytes; the original wire contract does not.
+  if (/[\t\f\r ]/.test(content)) throw new PrReadError("response");
+  try { return Uint8Array.fromBase64(content, { lastChunkHandling: "strict" }); }
+  catch (error) {
+    if (error instanceof SyntaxError) throw new PrReadError("response");
+    throw error;
+  }
+}
+
 export async function readIntakeBlob(session: Session, oid: string, maxBytes: number): Promise<string> {
   const [result] = await session.get(`${session.root}/git/blobs/${oid}`, Type.Tuple([blob]));
   if (result.sha !== oid || result.size > maxBytes) throw new PrReadError("response");
-  const encoded = result.content.replace(/\n/g, "");
-  const bytes = Buffer.from(encoded, "base64");
-  if (bytes.length !== result.size || bytes.toString("base64") !== encoded
-    || createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex") !== oid)
+  const bytes = decodeBlob(result.content);
+  if (bytes.length !== result.size || createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex") !== oid)
     throw new PrReadError("response");
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);

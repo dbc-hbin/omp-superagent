@@ -3,6 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { WorkerGitWorkspace, WorkerMemoryProject } from "./worker-wire";
+import { optionalHeadQuery } from "../omp/head-core";
 
 const gitOid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const controls = /[\u0000-\u001f\u007f]/;
@@ -320,7 +321,10 @@ async function matchesBlob(root: string, indexed: Buffer, committed: Buffer): Pr
   } finally { await file.close(); }
 }
 
-async function* gitRecords(root: string, args: readonly string[]): AsyncGenerator<Buffer, boolean> {
+const ordinaryIndex = optionalHeadQuery({ omp_head_git_index_prefix_v1: { args: ["ptr", "u32"], returns: "u32" } });
+
+async function* gitRecords(root: string, args: readonly string[],
+  skipOrdinary?: (input: Buffer, length: number) => number): AsyncGenerator<Buffer, boolean> {
   const git = gitProcess(root, args);
   const kill = () => {
     if (git.exitCode === null && git.signalCode === null) git.kill("SIGKILL");
@@ -340,8 +344,13 @@ async function* gitRecords(root: string, args: readonly string[]): AsyncGenerato
       if (timedOut) return false;
       const chunk = Buffer.from(bytes);
       const records = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+      // Only the index-only caller can skip ordinary records. Commit verification
+      // must still hash each file; a gitlink still reaches its original callback.
       let offset = 0;
-      for (let end = records.indexOf(0); end !== -1; end = records.indexOf(0, offset)) {
+      while (offset < records.length) {
+        if (skipOrdinary) offset += skipOrdinary(records.subarray(offset), records.length - offset);
+        const end = records.indexOf(0, offset);
+        if (end === -1) break;
         yield records.subarray(offset, end);
         offset = end + 1;
       }
@@ -361,7 +370,8 @@ async function* gitRecords(root: string, args: readonly string[]): AsyncGenerato
 export async function workerIndexHasOrdinaryFiles(
   root: string, gitDir: string, onGitlink?: (path: string) => Promise<boolean>,
 ): Promise<boolean> {
-  const records = gitRecords(root, [`--git-dir=${gitDir}`, `--work-tree=${root}`, "ls-files", "--stage", "-z"]);
+  const skipOrdinary = ordinaryIndex()?.omp_head_git_index_prefix_v1;
+  const records = gitRecords(root, [`--git-dir=${gitDir}`, `--work-tree=${root}`, "ls-files", "--stage", "-z"], skipOrdinary);
   try {
     for (;;) {
       const record = await records.next();
@@ -369,7 +379,7 @@ export async function workerIndexHasOrdinaryFiles(
       const tab = record.value.indexOf(9);
       if (tab < 0) return false;
       const header = record.value.toString("latin1", 0, tab);
-      if (/^(100644|100755|120000) [0-9a-f]+ [0-3]$/.test(header)) continue;
+      if (!skipOrdinary && /^(100644|100755|120000) [0-9a-f]+ [0-3]$/.test(header)) continue;
       if (!onGitlink || !/^160000 (?:[0-9a-f]{40}|[0-9a-f]{64}) 0$/.test(header)) return false;
       const name = record.value.subarray(tab + 1);
       const path = name.toString("utf8");

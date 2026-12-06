@@ -311,6 +311,40 @@ describe("durable coordination store", () => {
       expect(store.input(expected.inputId)?.state).toBe(race === "owner-resolve" ? "cancelled" : "uncertain");
     });
 
+  test.each(["handoff-한글", "handoff-\u0000tail", "handoff-\uFFFD"])(
+    "recovery retains exact decoded source identity and output sequence: %s", child => {
+      const { store, path } = fixture();
+      for (const id of ["original", child, "unrelated"]) store.receive(inbound(id), "main");
+      store.setMeta(`handoff-source:${child}`, "original");
+      for (const [id, sourceId] of [["z-first", child], ["skip", "unrelated"], ["a-last", "original"]] as const)
+        store.queueOutput({ id, sourceId, route: route(), text: "test" });
+      if (child.endsWith("\uFFFD")) {
+        using db = new Database(path);
+        // The original reader compares Bun-decoded TEXT: invalid 0xff also becomes U+FFFD.
+        db.query("UPDATE outputs SET source_id = CAST(? AS TEXT) WHERE id = 'z-first'")
+          .run(Buffer.concat([Buffer.from("handoff-"), Buffer.from([0xff])]));
+      }
+      expect(store.headRecoveryEffects("original")).toEqual([
+        { id: "z-first", kind: "output", state: "pending" }, { id: "a-last", kind: "output", state: "pending" },
+      ]);
+    });
+
+  test("queue state snapshots preserve payload identity, order and legacy decoding errors", () => {
+    const { store, path } = fixture();
+    for (const [id, target] of [["z-first", "main"], ["other", null], ["a-last", "main"], ["done", "main"]] as const)
+      store.receive(inbound(id), target);
+    using db = new Database(path);
+    db.run("UPDATE inputs SET state = 'done' WHERE id = 'done'");
+    db.run("UPDATE inputs SET state = 'uncertain', data = json_set(data,'$.id','old-payload-id') WHERE id = 'a-last'");
+    const expected: ReturnType<Store["queueStates"]> = [{ id: "z-first", state: "pending" }, { id: "old-payload-id", state: "uncertain" }];
+    expect(store.queueStates("main")).toEqual(expected);
+    db.run("UPDATE inputs SET data = json_set(data,'$.workflow',json(?)) WHERE id = 'a-last'", [JSON.stringify({ name: "unknown" })]);
+    expect(() => store.inputs("main")).toThrow("Unknown stored workflow identity");
+    expect(() => store.queueStates("main")).toThrow("Unknown stored workflow identity");
+    db.run("UPDATE inputs SET data = json_set(data,'$.workflow.name','ulw') WHERE id = 'a-last'");
+    expect(store.queueStates("main")).toEqual(expected);
+  });
+
   test("interrupted preparation is durable and evidence snapshots expose no gateway arguments, result or token", () => {
     const { store, path } = fixture();
     const expected = recovery(store);
@@ -2382,6 +2416,26 @@ describe("durable coordination store", () => {
       withdrawal: { reason: "Requirement changed", sourceId: "withdraw-request" } });
     expect(decisionViews(store)[0]!.response).toBeUndefined();
     expect(store.approvals().map(approval => approval.id)).toEqual(["permission", "ordinary-question"]);
+  });
+
+  test("pending approvals retain admission order and only hold the affected workers", () => {
+    const { store } = fixture();
+    admitLane(store);
+    store.settle("source-lane", "done");
+    const first = approval("z-first", "lane"), second = approval("a-second", "main");
+    store.putApproval(first);
+    expect(store.hasHeadSleepWork()).toBe(true);
+    expect(store.hasWorkerMemoryHold("lane")).toBe(true);
+    expect(store.hasWorkerMemoryHold("another-lane")).toBe(false);
+    store.putApproval(second);
+    expect(store.approvals().map(row => row.id)).toEqual([first.id, second.id]);
+    expect(store.approvals("main").map(row => row.id)).toEqual([second.id]);
+    expect(store.hasWorkerMemoryHold("another-lane")).toBe(true);
+    expect(store.resolveApproval(second.id, 0, "answered")).toBe(true);
+    expect(store.hasWorkerMemoryHold("another-lane")).toBe(false);
+    expect(store.resolveApproval(first.id, 0, "cancelled")).toBe(true);
+    expect(store.hasHeadSleepWork()).toBe(false);
+    expect(store.hasWorkerMemoryHold("lane")).toBe(false);
   });
 
   test("approval identity survives restart and duplicate answer/cancellation resolves exactly once", async () => {

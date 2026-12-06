@@ -458,6 +458,19 @@ test.each(["Controller is stopped", "Head store admission failed"])("%s before a
   expect(accepted).toEqual([input("failed-head-admission")]);
 });
 
+test("a fragmented UTF-8 event is acknowledged in full before the next event", async () => {
+  const f = await fixture();
+  const large = { ...input("fragmented"), text: "분할🙂\n".repeat(65536) };
+  const next = input("next");
+  const received: Inbound[] = [];
+  const client = f.client();
+  await client.start({ message: async message => { received.push(message); }, answer: async () => {} });
+  await f.messenger.emit(large);
+  await f.messenger.emit(next);
+  await eventually(() => received.length === 2 && f.store.pending() === 0);
+  expect(received).toEqual([large, next]);
+});
+
 test("transient head admission failure reconnects with the same identity and drains ordered pending ingress", async () => {
   const f = await fixture();
   const client = f.client();

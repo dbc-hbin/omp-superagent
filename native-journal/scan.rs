@@ -46,16 +46,23 @@ pub(crate) fn scan(
                 return Ok(false);
             }
         }
-        // Consume only newly read bytes; parse a multiline record once.
-        if end.scan(&record[offset..]).is_none() {
+        // Compact records normally have the next object already buffered or
+        // end the snapshot. A valid continuation after `}` cannot begin with
+        // `{`; don't speculatively parse a multiline prefix or read ahead.
+        let checked = offset == 0
+            && record.iter().rfind(|&&byte| !json_space(byte)) == Some(&b'}')
+            && match reader.buffer().first() {
+                Some(&b'{') => true,
+                None => reader.get_ref().limit() == 0,
+                _ => false,
+            };
+        let fields = checked.then(|| record_fields(&record)).flatten();
+        // Consume only newly read bytes when framing a multiline or invalid record.
+        if fields.is_none() && end.scan(&record[offset..]).is_none() {
             continue;
         }
-        let Ok(text) = std::str::from_utf8(&record) else {
-            return Ok(false);
-        };
-        let Some([kind, id, custom_type, data]) =
-            object_fields(text, ["type", "id", "customType", "data"])
-        else {
+        let fields = if checked { fields } else { record_fields(&record) };
+        let Some([kind, id, custom_type, data]) = fields else {
             return Ok(false);
         };
         if !is_json_string(kind) {
@@ -89,6 +96,10 @@ pub(crate) fn scan(
         && initial.mtime_nsec() == after.mtime_nsec()
         && initial.ctime() == after.ctime()
         && initial.ctime_nsec() == after.ctime_nsec())
+}
+
+fn record_fields(record: &[u8]) -> Option<[Option<&str>; 4]> {
+    object_fields(std::str::from_utf8(record).ok()?, ["type", "id", "customType", "data"])
 }
 
 pub(crate) fn before_deadline(deadline: Instant) -> io::Result<()> {

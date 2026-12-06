@@ -749,6 +749,138 @@ async fn worker_ui_receipts_only_settle_the_exact_outstanding_native_question() 
 }
 
 #[tokio::test]
+async fn journal_projections_keep_stock_errors_and_peer_response_limits() {
+    let mut fixture = Fixture::with_identity(worker_identity()).await;
+    let stock_data = json!({"leafId": "retry", "entries": [
+        {"id": "configured", "parentId": null, "type": "model_change", "model": "fixture/configured"},
+        {"id": "tool", "parentId": "configured", "type": "message", "message": {
+            "role": "toolResult", "stopReason": null, "content": "o".repeat(wire::MAX_FRAME_BYTES),
+        }},
+        {"id": "retry", "parentId": "tool", "type": "model_change", "model": "fixture/retry",
+            "role": "fallback", "resolvedModelIsFallback": true},
+        {"id": "off-branch", "type": "model_change", "role": null},
+    ]});
+    let projected = json!({"modelJournal": {"kind": "fallback", "after": "configured"}});
+    let recovery = json!({"recoveryJournal": true});
+    for fields in [json!({}), projected.clone(), recovery.clone()] {
+        let mut query = fields;
+        query["type"] = json!("get_entries");
+        query["id"] = json!("query");
+        fixture.peer.send(query).await;
+        let request = fixture.native.frame().await;
+        assert_eq!(request, json!({"type": "get_entries", "id": request["id"]}));
+        wire::write_frame(&mut fixture.native.output, &json!({
+            "type": "response", "command": "get_entries", "id": request["id"],
+            "success": true, "data": stock_data,
+        }), 2).await.unwrap();
+        assert_eq!(fixture.peer.frame().await, json!({"type": "response", "command": "get_entries",
+            "id": "query", "success": false, "error": "RPC response exceeded the transport limit"}));
+    }
+
+    fixture.peer.send(json!({"type": "negotiate_protocol", "id": "v2", "protocolVersion": 2})).await;
+    assert_eq!(fixture.peer.frame().await["success"], true);
+    for (kind, stock, expected_data) in [
+        ("projected", json!({"success": true, "data": stock_data}), Some(json!({"modelJournal": {
+            "leaf": "retry", "changes": [
+                {"id": "retry", "model": "fixture/retry", "role": "fallback", "resolvedModelIsFallback": true},
+                {"id": "configured", "model": "fixture/configured"},
+            ],
+        }}))),
+        ("invalid-history", {
+            let mut invalid = stock_data.clone();
+            invalid["entries"][0]["resolvedModelIsFallback"] = Value::Null;
+            json!({"success": true, "data": invalid})
+        }, Some(json!({"modelJournal": null}))),
+        ("native-error", json!({"success": false, "error": "stock refusal", "code": "fixture"}), None),
+    ] {
+        fixture.peer.send(json!({"type": "get_entries", "id": kind, "modelJournal": projected["modelJournal"]})).await;
+        let request = fixture.native.frame().await;
+        assert_eq!(request, json!({"type": "get_entries", "id": request["id"]}));
+        let mut reply = stock;
+        reply["type"] = json!("response");
+        reply["command"] = json!("get_entries");
+        reply["id"] = request["id"].clone();
+        wire::write_frame(&mut fixture.native.output, &reply, 2).await.unwrap();
+        reply["id"] = json!(kind);
+        if let Some(data) = expected_data {
+            reply["data"] = data;
+        }
+        assert_eq!(fixture.peer.frame().await, reply);
+    }
+
+    for (stock, expected) in [
+        (json!({"success": true, "data": stock_data}), json!({"success": true, "data": {
+            "leafId": "retry", "entries": [
+                {"id": "configured", "type": "model_change"},
+                {"id": "tool", "type": "message", "message": {"role": "toolResult", "stopReason": null}},
+                {"id": "retry", "type": "model_change"},
+                {"id": "off-branch", "type": "model_change"},
+            ],
+        }})),
+        (json!({"success": true, "data": {"entries": {"malformed": true}}}),
+            json!({"success": true, "data": {"entries": {"malformed": true}}})),
+        (json!({"success": false, "code": "fixture", "error": "stock refusal"}),
+            json!({"success": false, "code": "fixture", "error": "stock refusal"})),
+    ] {
+        fixture.peer.send(json!({"type": "get_entries", "id": "recovery", "recoveryJournal": true})).await;
+        let request = fixture.native.frame().await;
+        assert_eq!(request, json!({"type": "get_entries", "id": request["id"]}));
+        let mut reply = stock;
+        reply["type"] = json!("response");
+        reply["command"] = json!("get_entries");
+        reply["id"] = request["id"].clone();
+        wire::write_frame(&mut fixture.native.output, &reply, 2).await.unwrap();
+        let mut reply = expected;
+        reply["type"] = json!("response");
+        reply["command"] = json!("get_entries");
+        reply["id"] = json!("recovery");
+        assert_eq!(fixture.peer.frame().await, reply);
+    }
+
+    fixture.peer.send(json!({"type": "get_entries", "id": "mixed", "since": "tool", "modelJournal": projected["modelJournal"]})).await;
+    assert_eq!(fixture.peer.frame().await["code"], "worker_rpc_forbidden");
+    for query in [
+        json!({"recoveryJournal": false}),
+        json!({"recoveryJournal": {"from": null}}),
+        json!({"recoveryJournal": {"from": "tool", "since": true}}),
+        json!({"recoveryJournal": true, "since": "tool"}),
+        json!({"recoveryJournal": true, "modelJournal": {"kind": "default"}}),
+    ] {
+        let mut query = query;
+        query["type"] = json!("get_entries");
+        query["id"] = json!("forbidden");
+        fixture.peer.send(query).await;
+        assert_eq!(fixture.peer.frame().await["code"], "worker_rpc_forbidden");
+    }
+    fixture.peer.send(json!({"type": "get_entries", "id": "ordinary", "since": "tool"})).await;
+    let request = fixture.native.frame().await;
+    assert_eq!(request, json!({"type": "get_entries", "id": request["id"], "since": "tool"}));
+    let sliced = json!({"leafId": "retry", "entries": [stock_data["entries"][2]]});
+    fixture.native.reply(&request, json!({"success": true, "data": sliced})).await;
+    assert_eq!(fixture.peer.frame().await["data"], sliced);
+}
+
+#[tokio::test]
+async fn journal_projections_cannot_cross_a_failed_observation() {
+    for mut query in [json!({"modelJournal": {"kind": "default"}}), json!({"recoveryJournal": true})] {
+        let mut fixture = Fixture::with_identity(worker_identity()).await;
+        fixture.owner.native_event(json!({"type": "prompt_result", "id": "turn", "status": "completed"})).await.unwrap();
+        let observation = fixture.control.frame().await;
+        assert_eq!(observation["type"], "observe");
+        query["type"] = json!("get_entries");
+        query["id"] = json!("query");
+        fixture.admit(query);
+        fixture.control.reply(&observation, json!({"success": false, "error": "fixture observation failed"})).await;
+        assert_eq!(fixture.peer.frame().await, json!({"type": "response", "command": "get_entries",
+            "id": "query", "success": false, "error": "Durable native observations are unavailable"}));
+        // The failed observation fences peers; use a marker on the owner's
+        // stock channel to witness that the evidence read did not reach stdin.
+        fixture.owner.native.send(json!({"type": "sentinel"})).unwrap();
+        assert_eq!(fixture.native.frame().await["type"], "sentinel");
+    }
+}
+
+#[tokio::test]
 async fn local_peer_retains_stock_command_dispatch() {
     let mut fixture = Fixture::new().await;
     fixture

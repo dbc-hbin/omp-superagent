@@ -232,6 +232,25 @@ test("projects current CI failures with distinct rerun identities and drops supe
   ] } });
 });
 
+test("keeps JS-valid CI wire forms and distinguishes lone surrogates from replacement characters", async () => {
+  const checkPage = (started_at: string) => JSON.stringify([
+    { total_count: 1, check_runs: [{ ...check(7, "success"), started_at }] },
+  ]);
+  const raw = checkPage("\ud800").replace('"id":7', '"id":9,"id":7e0');
+  const result = await (await fixture({ [checkEndpoint]: [{ raw }, { raw: checkPage("\ud800") }] }))();
+  expect(result).toMatchObject({ snapshot: { ci: { outcome: "passed", key: expect.stringContaining(`ci-pass:${head}:`) } } });
+
+  const changed = await (await fixture({ [checkEndpoint]: [{ raw }, { raw: checkPage("\ufffd") }] }))();
+  expect(changed).toMatchObject({ error: { message: "GitHub PR check attempts changed during observation" } });
+
+  const statuses = await (await fixture({ [statusEndpoint]: [{ body: [[
+    status(1, "failure", "\ud800"), status(2, "success", "\ufffd"),
+  ]] }] }))();
+  expect(statuses).toMatchObject({ snapshot: { ci: { outcome: "failed" }, failures: [
+    { key: "status:1", name: "\ud800", url: "https://ci.example.invalid/result", conclusion: "failure" },
+  ] } });
+});
+
 test.each([
   { label: "no checks or statuses", runs: [], statuses: [], outcome: "missing" },
   { label: "only skipped checks", runs: [check(11, "skipped")], statuses: [], outcome: "skipped" },

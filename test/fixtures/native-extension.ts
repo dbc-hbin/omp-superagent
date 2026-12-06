@@ -1,5 +1,6 @@
 import { existsSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { Type } from "@sinclair/typebox";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { getBundledProviders } from "@oh-my-pi/pi-catalog/models";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -42,6 +43,14 @@ export default function nativeFixture(pi: ExtensionAPI): void {
     }
   });
   registerDecisionAsk(pi);
+  const recoveryFixture = process.env.OMP_TEST_RECOVERY_JOURNAL_FIXTURE === "1";
+  if (recoveryFixture) pi.registerTool({
+    name: "fixture_recovery_payload", label: "Recovery fixture payload", description: "Return fixed synthetic tool output",
+    parameters: Type.Object({}),
+    async execute() {
+      return { content: [{ type: "text", text: "Synthetic tool completed" }], details: { payload: "⊡".repeat(2 ** 21) } };
+    },
+  });
   let serviceRequested = false;
   const headHome = process.env.OMP_SUPERAGENT_ROLE === "head" ? process.env.HOME : undefined;
   const memoryHead = headHome !== undefined && existsSync(join(headHome, memoryFixture.directory));
@@ -54,6 +63,10 @@ export default function nativeFixture(pi: ExtensionAPI): void {
       if (memory) return memory;
       const lastUser = context.messages.findLast(message => message.role === "user");
       const input = JSON.stringify(lastUser?.content);
+      if (recoveryFixture && input?.includes("[native-recovery-payload]") && !context.messages.some(message =>
+        message.role === "toolResult" && message.toolCallId === "native-recovery-payload")) {
+        return { content: [{ type: "toolCall", id: "native-recovery-payload", name: "fixture_recovery_payload", arguments: {} }] };
+      }
       const resultSource = /\[native-worker-result:([^\]]+)\]/u.exec(input ?? "")?.[1];
       if (resultSource) {
         const id = "native-worker-result-attach";
@@ -169,6 +182,18 @@ export default function nativeFixture(pi: ExtensionAPI): void {
         (entry.data as { phase?: string } | undefined)?.phase === "answer",
       ).map(entry => entry.type === "custom" ? entry.data : undefined);
       ctx.ui.notify(JSON.stringify({ fixture: RECORD_TYPE, ...checkpoint, answers }), "info");
+    },
+  });
+
+  if (recoveryFixture) pi.registerCommand("fixture-recovery-evidence", {
+    description: "Append synthetic malformed and foreign observation data",
+    handler: async (args, ctx) => {
+      if (args.trim() === "large-history") pi.appendEntry("provider_refusal", { stopType: "sensitive",
+        content: [{ type: "text", text: "synthetic old output ".repeat(64 * 1024) }] });
+      const sessionId = ctx.sessionManager.getSessionId();
+      pi.appendEntry("rpc_agent_start", [{ sessionId, runOrdinal: 1 }]);
+      pi.appendEntry("rpc_prompt_result", { sessionId, sessionFile: "/foreign-fake.jsonl", hostPid: 900,
+        frame: { status: "completed", id: "foreign-only", agentInvoked: false, sessionSettled: true, fixture: { z: 0, a: 1 } } });
     },
   });
 

@@ -33,6 +33,12 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 )]
 pub(crate) enum InventoryConfig {
     Daemon(LocalDaemon),
+    XdgDaemon {
+        root: PathBuf,
+        migrated: bool,
+        environment: HashMap<String, Option<String>>,
+        daemon: LocalDaemon,
+    },
     Broker {
         project_root: PathBuf,
         global_root: PathBuf,
@@ -62,6 +68,24 @@ impl InventoryConfig {
         let attempt = async {
             match self {
                 Self::Daemon(daemon) => daemon.probe(project_dir, service_name).await,
+                Self::XdgDaemon {
+                    root,
+                    migrated,
+                    environment,
+                    daemon,
+                } => {
+                    if !root.is_absolute()
+                        || !environment.iter().all(|(key, value)| {
+                            std::env::var_os(key).as_deref()
+                                == value.as_deref().map(std::ffi::OsStr::new)
+                        })
+                        || xdg_selected(root).await != Some(*migrated)
+                    {
+                        return None;
+                    }
+                    let result = daemon.probe(project_dir, service_name).await?;
+                    (xdg_selected(root).await == Some(*migrated)).then_some(result)
+                }
                 Self::Broker {
                     project_root,
                     global_root,
@@ -71,9 +95,11 @@ impl InventoryConfig {
                     if project_dir.is_some() {
                         return None;
                     }
-                    let (projects_missing, globals_missing) =
-                        tokio::join!(absent(project_root), absent(global_root));
-                    (projects_missing && globals_missing).then(|| json!({"units": []}))
+                    let (projects_empty, globals_empty) = tokio::join!(
+                        no_broker_scopes(project_root, true),
+                        no_broker_scopes(global_root, false)
+                    );
+                    (projects_empty && globals_empty).then(|| json!({"units": []}))
                 }
             }
         };
@@ -174,6 +200,46 @@ impl LocalDaemon {
 
 async fn absent(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path).await, Err(error) if error.kind() == ErrorKind::NotFound)
+}
+
+// Match the SDK's readdir({ withFileTypes: true }): entries that are symlinks
+// are not scope directories. A root symlink itself is followed by read_dir.
+async fn no_broker_scopes(root: &Path, project: bool) -> bool {
+    let mut entries = match fs::read_dir(root).await {
+        Ok(entries) => entries,
+        Err(error) => return error.kind() == ErrorKind::NotFound,
+    };
+    loop {
+        let entry = match entries.next_entry().await {
+            Ok(None) => return true,
+            Ok(Some(entry)) => entry,
+            Err(_) => return false,
+        };
+        let kind = match entry.file_type().await {
+            Ok(kind) => kind,
+            Err(_) => return false,
+        };
+        if kind.is_dir() {
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            if !project
+                || (bytes.len() == 16
+                    && bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            {
+                return false;
+            }
+        }
+    }
+}
+
+// Stock's profile-independent daemon root switches when the XDG app root
+// exists (including a symlink to an existing target). Ambiguity uses the SDK.
+async fn xdg_selected(root: &Path) -> Option<bool> {
+    match fs::metadata(root).await {
+        Ok(_) => Some(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
 }
 
 async fn write_line(socket: &mut BufReader<UnixStream>, value: &Value) -> Option<()> {

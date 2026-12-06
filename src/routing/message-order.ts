@@ -26,11 +26,16 @@ export function compareMessageIds(platform: Platform, left: string, right: strin
   // Kakao log IDs are numeric and increase within a chat.
   if (platform === "discord" || platform === "telegram" || platform === "kakao") {
     if (!/^\d+$/.test(left) || !/^\d+$/.test(right)) return null;
+    // Equally wide decimal strings have numeric lexical order, including leading zeroes.
+    if (typeof left === "string" && typeof right === "string" && left.length === right.length && left.length <= 20)
+      return left < right ? -1 : left > right ? 1 : 0;
     const a = BigInt(left);
     const b = BigInt(right);
     return a < b ? -1 : a > b ? 1 : 0;
   }
   if (platform !== "slack" || !/^\d+\.\d+$/.test(left) || !/^\d+\.\d+$/.test(right)) return null;
+  if (typeof left === "string" && typeof right === "string" && left.length === right.length
+    && left.length <= 27 && left.indexOf(".") === right.indexOf(".")) return left < right ? -1 : left > right ? 1 : 0;
   const [leftSeconds, leftFraction] = left.split(".") as [string, string];
   const [rightSeconds, rightFraction] = right.split(".") as [string, string];
   const a = BigInt(leftSeconds);

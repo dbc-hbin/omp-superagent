@@ -1,4 +1,5 @@
 import { Type, type Static } from "@sinclair/typebox/type";
+import { optionalHeadQuery } from "../omp/head-core";
 import { parsePrRef } from "./pr-github";
 import { loginSchema, parseWire, PrReadError, sha40 as sha } from "./pr-github-schema";
 import { openIntakeGitHubSession, type IntakeRepositoryIdentity } from "./pr-intake-github";
@@ -84,28 +85,58 @@ function normalizePull(pull: Pull) {
   };
 }
 
+const patchCore = optionalHeadQuery({
+  omp_head_pr_complete_patch_v1: { args: ["ptr", "u32", "ptr", "u32", "ptr", "u32", "f64", "f64", "f64"], returns: "u32" },
+});
+
 /** Prove the patch describes the entire change between the immutable Git blobs. */
 function completePatch(row: ReviewedFile, before: string, after: string): boolean {
-  const source = before.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-  const result = after.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const verify = patchCore()?.omp_head_pr_complete_patch_v1;
+  // Git blobs were decoded as fatal UTF-8, but JSON patches can contain lone surrogates.
+  // Buffer.from would collapse those to U+FFFD, so keep JavaScript's exact equality for them.
+  if (verify && row.patch.isWellFormed()) {
+    // The caller bounds patch/blob byte lengths to u32, and fileSchema's safe
+    // integers remain exact as f64 (including contradictory counts above u32).
+    const patch = Buffer.from(row.patch), old = Buffer.from(before), next = Buffer.from(after);
+    return verify(patch.length ? patch : null, patch.length, old.length ? old : null, old.length,
+      next.length ? next : null, next.length, row.additions, row.deletions, row.changes) === 1;
+  }
   const patch = row.patch.replace(/\n$/, "").split("\n");
-  let added = 0, removed = 0, oldLines = 0, newLines = 0, hunks = 0;
+  let added = 0, removed = 0, oldLines = 0, newLines = 0;
   let oldPosition = 0, newPosition = 0;
-  let previousWasLine = false;
-  for (const [index, line] of patch.entries()) {
-    const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/.exec(line);
+  let oldIndex = 0, newIndex = 0;
+  let hasHunk = false, previousWasLine = false;
+  for (let index = 0; index < patch.length; index++) {
+    const line = patch[index]!;
+    const sign = line[0];
+    const header = sign === "@" ? /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/.exec(line) : null;
     if (header) {
       if (oldLines !== 0 || newLines !== 0) return false;
       oldLines = Number(header[2] ?? 1);
       newLines = Number(header[4] ?? 1);
       const oldOffset = Number(header[1]) - Number(oldLines > 0);
       const newOffset = Number(header[3]) - Number(newLines > 0);
-      if (oldOffset < oldPosition || newOffset < newPosition || oldOffset + oldLines > source.length
-        || newOffset + newLines > result.length || (oldLines === 0 && newLines === 0)
-        || source.slice(oldPosition, oldOffset).join("") !== result.slice(newPosition, newOffset).join("")) return false;
+      const skip = oldOffset - oldPosition;
+      if (skip < 0 || skip !== newOffset - newPosition || skip + oldLines > before.length - oldIndex
+        || skip + newLines > after.length - newIndex || (oldLines === 0 && newLines === 0)) return false;
+      // Equal whole-line spans have the same line count. Scan only one side;
+      // if its last line lacks LF, the corresponding line must reach EOF too.
+      let spanEnd = oldIndex;
+      for (let i = 0; i < skip; i++) {
+        if (spanEnd === before.length) return false;
+        const lf = before.indexOf("\n", spanEnd);
+        if (lf === -1) {
+          if (i + 1 !== skip || before.length - oldIndex !== after.length - newIndex) return false;
+          spanEnd = before.length;
+        } else spanEnd = lf + 1;
+      }
+      const newEnd = newIndex + spanEnd - oldIndex;
+      if (before.slice(oldIndex, spanEnd) !== after.slice(newIndex, newEnd)) return false;
+      oldIndex = spanEnd;
+      newIndex = newEnd;
       oldPosition = oldOffset;
       newPosition = newOffset;
-      hunks++;
+      hasHunk = true;
       previousWasLine = false;
       continue;
     }
@@ -113,22 +144,28 @@ function completePatch(row: ReviewedFile, before: string, after: string): boolea
       previousWasLine = false;
       continue;
     }
-    const sign = line[0];
-    if (hunks === 0 || (sign !== " " && sign !== "+" && sign !== "-")) return false;
-    const payload = line.slice(1) + (patch[index + 1] === "\\ No newline at end of file" ? "" : "\n");
+    if (!hasHunk || (sign !== " " && sign !== "+" && sign !== "-")) return false;
+    const terminal = patch[index + 1] === "\\ No newline at end of file";
+    const payload = line.slice(1) + (terminal ? "" : "\n");
     if (sign !== "+") {
-      if (--oldLines < 0 || source[oldPosition++] !== payload) return false;
+      if (--oldLines < 0 || !before.startsWith(payload, oldIndex)
+        || (terminal && (!payload.length || oldIndex + payload.length !== before.length))) return false;
+      oldIndex += payload.length;
+      oldPosition++;
     }
     if (sign !== "-") {
-      if (--newLines < 0 || result[newPosition++] !== payload) return false;
+      if (--newLines < 0 || !after.startsWith(payload, newIndex)
+        || (terminal && (!payload.length || newIndex + payload.length !== after.length))) return false;
+      newIndex += payload.length;
+      newPosition++;
     }
     if (sign === "+") added++;
     if (sign === "-") removed++;
     previousWasLine = true;
   }
-  return hunks > 0 && oldLines === 0 && newLines === 0 && added + removed > 0
+  return oldLines === 0 && newLines === 0 && added + removed > 0
     && added === row.additions && removed === row.deletions && added + removed === row.changes
-    && source.slice(oldPosition).join("") === result.slice(newPosition).join("");
+    && before.slice(oldIndex) === after.slice(newIndex);
 }
 
 function parseFiles(rows: readonly FileRow[], pull: Pull): readonly ReviewedFile[] {

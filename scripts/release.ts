@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { access, mkdir, mkdtempDisposable } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { headCoreFilename } from "./head-core-artifact";
 
 const root = resolve(import.meta.dir, "..");
 const [mode, ...extra] = process.argv.slice(2);
@@ -46,6 +47,10 @@ async function verifyNativePayload(directory: string): Promise<void> {
     const binDir = join(directory, pkg.directory, "bin");
     for (const platform of nativePlatforms) {
       await access(join(binDir, `${pkg.binary}-${platform}`), constants.X_OK);
+      if (pkg.directory === "host-owner") {
+        const core = join(binDir, headCoreFilename(platform));
+        if (!await Bun.file(core).exists()) throw new Error(`Native payload lacks ${core}`);
+      }
       const notices = join(binDir, "notices", platform);
       await access(join(notices, "Cargo-LICENSES.txt"));
       await access(join(notices, "Cargo-SOURCES.txt"));
@@ -64,9 +69,11 @@ if (mode === undefined) {
   await run(["git", "archive", "--format=tar.gz", `--prefix=${sourcePrefix}`, `--output=${archive}`, revision]);
   const sources = new Set((await run(["tar", "-tzf", archive])).split("\n"));
   if (!sources.has(`${sourcePrefix}.cargo/config.toml`)) throw new Error("Source archive lacks .cargo/config.toml");
+  if (!sources.has(`${sourcePrefix}scripts/head-core-artifact.ts`)) throw new Error("Source archive lacks scripts/head-core-artifact.ts");
   for (const pkg of nativePackages) {
     const prefix = `${sourcePrefix}${pkg.directory}/`;
-    for (const file of ["Cargo.toml", "Cargo.lock", "src/main.rs"]) {
+    const librarySource = pkg.directory === "host-owner" ? ["build.rs", "src/head_core.rs", "src/topic_string.zig"] : [];
+    for (const file of ["Cargo.toml", "Cargo.lock", "src/main.rs", ...librarySource]) {
       if (!sources.has(`${prefix}${file}`)) throw new Error(`Source archive lacks ${pkg.directory}/${file}`);
     }
     if ([...sources].some(file => file.startsWith(`${prefix}target/`) || file.startsWith(`${prefix}bin/`))) {

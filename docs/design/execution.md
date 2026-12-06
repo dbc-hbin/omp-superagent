@@ -500,7 +500,10 @@ SDK helpers for operations that depend on stock semantics, including fitting a w
 queue. The Gateway reads the [session header](../../native-journal/header.rs) itself.
 After its child exits, the [Rust owner](../../host-owner/src/exit_receipt.rs) verifies
 the journal and publishes the exit receipt without starting Bun or loading an SDK.
-The [resident worker](../../src/omp/native-journal.ts) still reads a header in process.
+The [resident worker](../../src/omp/native-journal.ts) reads a header in process.
+When a header spans multiple reads it can use the same Rust object scanner as
+the Gateway and Host owner. Only byte framing crosses this boundary; the worker
+still checks the open file's identity and decodes the ID using JavaScript.
 Only the first physical line, with
 surrounding whitespace trimmed, may be a title slot. Before the session header
 only JSON whitespace is skipped, not a UTF-8 BOM. Identity lookup stops at the
@@ -547,6 +550,14 @@ A terminal service row is not confirmation that its native completion was
 delivered. Reconcile exact ownership and matching completion journal evidence
 with the yield queue. Name collision checks do not make service launch atomic
 against another process using the same name.
+
+For on-disk completion evidence, the Host extension reads the file once and
+passes those bytes to the [in-process Rust index](../../host-owner/src/head_core.rs).
+The index has no SQLite connection, session handle or filesystem access.
+It accepts compact JSONL with unambiguous completion keys; an unsupported
+record or unavailable library sends the *same bytes* to the original SDK
+parser. Live session entries keep the JavaScript lookup, including its
+handling of values that cannot be represented by JSON.
 
 ### Native memory preflight
 

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { authorizeRoute, parseConfig } from "../src/config/config";
 import { DeliveryError } from "../src/messaging/delivery";
@@ -64,6 +65,42 @@ test("only the exact authorized fresh request reaches the private inbox and send
   expect(result).toEqual([{
     ...request, state: "received", worktree: null, delivery: [{ outcome: "received", state: "sent", remoteId: "12" }],
   }]);
+});
+
+test("only active group requests and unsettled responses hold an otherwise idle HEAD", async () => {
+  const { loaded, request } = config();
+  const group = new GroupAccess(loaded, {});
+  try {
+    expect(group.hasWork).toBe(false);
+    group.accept(request);
+    using db = new Database(join(loaded.stateDir, "coordination.sqlite"));
+    db.run("UPDATE group_responses SET state='sent'");
+    for (const state of ["pending", "running", "received", "finished", "failed", "interrupted", "revoked", "receipt_blocked"]) {
+      db.run("UPDATE group_requests SET state=?", [state]);
+      expect(group.hasWork).toBe(state === "pending" || state === "running");
+    }
+    for (const state of ["ready", "attempted", "sent", "failed", "uncertain"]) {
+      db.run("UPDATE group_responses SET state=?", [state]);
+      expect(group.hasWork).toBe(["ready", "attempted", "uncertain"].includes(state));
+    }
+  } finally { await group.stop(); }
+});
+
+test("running requests count toward the shared 32-request admission limit", async () => {
+  const { parse, raw, request } = config();
+  const chat = parse({ ...raw, groupRooms: [{ ...raw.groupRooms[0], mode: "chat", model: "test/group-model" }] });
+  const room = chat.groupRooms![0]!;
+  const group = new GroupAccess(chat, {});
+  try {
+    using db = new Database(join(chat.stateDir, "coordination.sqlite"));
+    const insert = db.query("INSERT INTO group_requests(id,room,day,data,state) VALUES (?,'other','earlier','{}',?)");
+    for (let i = 0; i < 32; i++) insert.run(`other-${i}`, i === 31 ? "running" : "pending");
+    const incoming = { ...request, mode: room.mode, revision: room.revision };
+    expect(() => group.accept(incoming)).toThrow("budget exceeded");
+    db.run("UPDATE group_requests SET state='finished' WHERE id='other-31'");
+    group.accept(incoming);
+    expect(groupRequests(chat.stateDir, incoming.id)[0]?.state).toBe("pending");
+  } finally { await group.stop(); }
 });
 
 test("ambiguous group receipts are not resent and old-policy inputs cannot be readmitted", async () => {

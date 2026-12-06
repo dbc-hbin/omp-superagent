@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, 
 import { dirname, join } from "node:path";
 import { assertWorkerGitStartup } from "../src/worker/worker-git-startup";
 import { workerLaunchProfile } from "../src/worker/worker-profile";
-import { workerRepositoryIdentity } from "../src/worker/worker-repository";
+import { workerIndexHasOrdinaryFiles, workerRepositoryIdentity } from "../src/worker/worker-repository";
 import { prepareWorker } from "../src/worker/worker-service";
 import type { WorkerPolicy } from "../src/worker/worker-wire";
 
@@ -98,6 +98,28 @@ test("native direct path profiles keep exported provider keys out and reject red
   expect(launch.env).not.toHaveProperty("APP_MODE");
   file(home, ".omp/agent/config.yml", "auth:\n  broker:\n    url: https://example.invalid/broker\n");
   expect(() => workerLaunchProfile(policy, cwd, env, cwd)).toThrow("does not allow auth brokers");
+});
+
+test("a large ordinary index still checks every gitlink in order and stops on refusal", async () => {
+  const { cwd } = fixture();
+  const gitDir = join(cwd, ".git");
+  file(cwd, "seed", "synthetic");
+  git(cwd, "add", "seed");
+  git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "seed");
+  const blob = git(cwd, "rev-parse", "HEAD:seed"), commit = git(cwd, "rev-parse", "HEAD");
+  const rows = Array.from({ length: 2048 }, (_, i) => {
+    const mode = i === 700 || i === 1600 ? "160000" : "100644";
+    return `${mode} ${mode === "160000" ? commit : blob}\titem-${String(i).padStart(4, "0")}\0`;
+  });
+  execFileSync("/usr/bin/git", ["-C", cwd, "update-index", "-z", "--index-info"], { input: rows.join(""),
+    env: { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
+  const seen: string[] = [];
+  expect(await workerIndexHasOrdinaryFiles(cwd, gitDir)).toBe(false);
+  expect(await workerIndexHasOrdinaryFiles(cwd, gitDir, async name => { seen.push(name); return true; })).toBe(true);
+  expect(seen).toEqual(["item-0700", "item-1600"]);
+  seen.length = 0;
+  expect(await workerIndexHasOrdinaryFiles(cwd, gitDir, async name => { seen.push(name); return false; })).toBe(false);
+  expect(seen).toEqual(["item-0700"]);
 });
 
 test("trusted Git inventory accepts initialized local submodules and filters without running them", async () => {

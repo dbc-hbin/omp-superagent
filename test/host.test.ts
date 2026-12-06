@@ -13,7 +13,7 @@ import { main } from "../src/cli";
 import hostExtension from "../src/host-extension";
 import { MANAGED_ULW_ENV } from "../src/omp/managed-super";
 import { buildHostArgs, connect, HostConnection, HostStartError, startHost, type HostFrame, type HostOptions } from "../src/omp/host";
-import { HostChannel, HostRequestTimeout, indexServiceCompletions } from "../src/omp/host-protocol";
+import { HostChannel, HostRequestTimeout, indexServiceCompletions, serviceGenerationKey } from "../src/omp/host-protocol";
 import { assertResidentFixtureOwner, stopHostFixtures, waitForFixtureProcessExit } from "./fixtures/host-fixture-processes";
 import { writeStockHostExecutable } from "./fixtures/stock-host";
 import { hostOwnerExecutable } from "../src/omp/host-owner-path";
@@ -38,6 +38,33 @@ test("adapter correlation times out without replay and still observes a late ori
     input.write(`${JSON.stringify({ type: "response", id: "native-compact", command: "compact", success: true, data: {} })}\n`);
     expect(await compact).toMatchObject({ id: "native-compact", success: true });
   } finally { channel.destroy(); }
+});
+
+test("adapter preserves pending lines when a frame listener feeds another fragment synchronously", () => {
+  const input = new PassThrough();
+  const channel = new HostChannel(input, new PassThrough());
+  const ids: string[] = [];
+  channel.on("frame", ({ id }) => {
+    ids.push(id);
+    if (id === "first") input.emit("data", "four");
+  });
+  try {
+    input.emit("data", '{"id":"fir');
+    input.emit("data", 'st"}\n\n{"id":"second"}\n{"id":"');
+    input.emit("data", 'th🙂"}\n');
+    expect(ids).toEqual(["first", "second", "fourth🙂"]);
+  } finally { channel.destroy(); }
+});
+
+test("adapter checks the whole UTF-8 backlog before emitting its first complete line", async () => {
+  const input = new PassThrough();
+  const channel = new HostChannel(input, new PassThrough());
+  const frames: unknown[] = [];
+  channel.on("frame", value => frames.push(value));
+  const failed = once(input, "error");
+  input.emit("data", '{"id":"pending"}\n' + "한".repeat(Math.ceil(MAX_RPC_REASSEMBLED_BYTES / 3)));
+  expect((await failed)[0].message).toBe("Host frame backlog exceeded its bound");
+  expect(frames).toEqual([]);
 });
 
 test("adapter emits and reassembles intact public protocol-v2 chunks", async () => {
@@ -66,6 +93,28 @@ test("terminal service disposal needs native completion for the exact generation
   }
   expect(indexServiceCompletions([]).hasCompletion(daemon)).toBe(false);
   expect(proof.hasCompletion({ ...daemon, state: "running" })).toBe(false);
+});
+
+test("an unreadable completion only blocks generation evidence from that point forward", () => {
+  const first = { owner: "owner", id: "one", generation: "old", startedAt: 1, exitedAt: 2, restartCount: 0, state: "exited" };
+  const next = { ...first, generation: "new", state: "failed", exitedAt: 3 };
+  const entry = (daemons: unknown[]) => ({ type: "custom_message", customType: "launch-completion", details: { daemons } });
+  for (const unreadable of [null, undefined]) {
+    const proof = indexServiceCompletions([entry([first, unreadable]), entry([next])]);
+    expect(proof.hasGeneration(serviceGenerationKey(first))).toBe(true);
+    expect(proof.hasGeneration(serviceGenerationKey(next))).toBe(false);
+    expect(proof.hasCompletion(next)).toBe(true);
+    expect(proof.hasCompletion({ ...next, state: "exited" })).toBe(false);
+  }
+});
+
+test("live completion timestamps distinguish positive and negative infinity and reject NaN", () => {
+  const daemon = { owner: "owner", id: "one", startedAt: 1, restartCount: 0, state: "exited", exitedAt: Infinity };
+  const proof = indexServiceCompletions([{ type: "custom_message", customType: "launch-completion",
+    details: { daemons: [daemon, { ...daemon, id: "nan", exitedAt: NaN }] } }]);
+  expect(proof.hasCompletion(daemon)).toBe(true);
+  expect(proof.hasCompletion({ ...daemon, exitedAt: -Infinity })).toBe(false);
+  expect(proof.hasCompletion({ ...daemon, id: "nan", exitedAt: NaN })).toBe(false);
 });
 
 const cleanups: Array<() => Promise<void>> = [];
