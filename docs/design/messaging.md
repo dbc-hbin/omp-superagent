@@ -658,7 +658,12 @@ original binding when creating a sibling topic and journal creation intent befor
 the remote effect. An opted-in cross-channel parent is journaled as the requested
 destination, and only the exact thread the adapter recorded for that parent
 reconciles an uncertain creation; a source-parent thread or another thread in
-the destination channel is not evidence of that attempt. Discord
+the destination channel is not evidence of that attempt. A definitive adapter
+rejection of the create request (for example Discord code 160004, a thread
+already exists for the source message) proves nothing was created: the
+creation marker is cleared so the head may retry or choose another destination.
+An unconfirmed outcome, including a failed creation after a starter message
+was posted, stays uncertain and is never replayed. Discord
 `thread_inspect` reads actual thread and parent policy;
 `lane_thread_update` uses the original user source, checks the route and
 permissions, then reads back title, tags or archived state. Exact tag IDs and

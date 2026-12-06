@@ -2562,6 +2562,10 @@ export class Store implements StorePort {
       .run(key, value);
   }
 
+  deleteMeta(key: string): void {
+    this.db.query("DELETE FROM metadata WHERE key = ?").run(key);
+  }
+
   completeHistoryBoundary(key: string, cursor: string, sequence: string | null): void {
     // A reconnect may have been queued (or staged by ordered Discord
     // verification) while this read was running. Preserve its oldest pin.

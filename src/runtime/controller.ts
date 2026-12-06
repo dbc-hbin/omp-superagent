@@ -4157,12 +4157,13 @@ export class Superagent {
       if (!this.allowsCrossChannelThreads(original.route.platform) || !this.crossChannelParent(original.route, requestedParent))
         throw new Error("A new sibling topic must use the source conversation's authorized parent");
     }
-    // A read-only capability rejection has created nothing. Let the head select
-    // valid tags after inspection, but never change a submitted creation.
-    const correctingTags = journaledIntent !== null && !this.store.getMeta(destinationKey)
-      && !this.store.input(`handoff:${original.id}:lane`)
-      && isDeepStrictEqual(journaledIntent.destination, input.destination ?? null);
-    if (previousIntent && previousIntent !== intent && !reconciling && !correctingTags)
+    // Without a destination marker or handoff, no attempt reached a remote
+    // creation, or the messenger definitively rejected it (marker removed).
+    // Nothing was created, so the head may restate its destination or tags;
+    // a possibly submitted creation keeps its marker and its frozen intent.
+    const uncommitted = journaledIntent !== null && !this.store.getMeta(destinationKey)
+      && !this.store.input(`handoff:${original.id}:lane`);
+    if (previousIntent && previousIntent !== intent && !reconciling && !uncommitted)
       throw new Error("Lane handoff destination intent conflict");
     const knownDestination: Route | undefined = savedDestination && savedDestination !== "uncertain"
       ? JSON.parse(savedDestination)
@@ -4220,7 +4221,7 @@ export class Superagent {
     this.assertRestartOpen();
     if (this.stopped || this.store.input(original.id)?.state === "cancelled") throw new Error("Source is no longer available for delegated work");
     if (!savedPlacement) this.store.setMeta(placementKey, JSON.stringify(receipt));
-    if (!previousIntent || correctingTags) this.store.setMeta(intentKey, intent);
+    if (!previousIntent || uncommitted) this.store.setMeta(intentKey, intent);
     if (original.target === "main" || this.store.getMeta(`topic-owner:${original.id}`) || input.destination || workflow) {
       const handoffId = `handoff:${original.id}:lane`;
       const existing = this.store.input(handoffId);
@@ -4252,10 +4253,24 @@ export class Superagent {
               // Recompute metadata at commit to retain later, unrelated inputs.
               if (logicalTopicId) this.dmTimeline.topicMetadata(original, logicalTopicId);
               this.store.setMeta(destinationKey, "uncertain"); // Persist before the first remote effect; never replay ambiguity.
+              const nativeWasSet = this.store.getMeta(nativeKey) !== null;
               this.store.setMeta(nativeKey, "true");
               const sourceMessageId = input.appliedTags === undefined && original.route.threadId === null && physicalRouteKey(parent) === physicalRouteKey(original.route)
                 ? original.messageId ?? undefined : undefined;
-              destination = await this.messenger.createThread(parent, input.title, sourceMessageId, input.appliedTags, placementSource);
+              try {
+                destination = await this.messenger.createThread(parent, input.title, sourceMessageId, input.appliedTags, placementSource);
+              } catch (error) {
+                // A definitive rejection created nothing: clear this attempt's
+                // markers so the head can retry or choose another destination.
+                // Any other failure may have created a thread and stays uncertain.
+                if (error instanceof DeliveryError && error.certainty === "rejected"
+                  && this.store.getMeta(destinationKey) === "uncertain") {
+                  if (!nativeWasSet) this.store.deleteMeta(nativeKey);
+                  // Remove the retry fence last so a partial cleanup still holds.
+                  this.store.deleteMeta(destinationKey);
+                }
+                throw error;
+              }
               this.store.setMeta(`handoff-route-result:${original.id}`, JSON.stringify(destination));
               if (!this.sameConversation(parent, destination) || !destination.threadId || destination.topicId) {
                 throw new Error("Created thread did not return the exact authorized native conversation identity; reconcile the uncertain creation");

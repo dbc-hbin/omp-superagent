@@ -4222,6 +4222,56 @@ describe("source-bound Discord topic management", () => {
     expect(messenger.threads).toHaveLength(1);
   });
 
+  test.each(["rejected", "rejected-redirected", "uncertain"] as const)(
+    "a %s source-message thread creation decides whether the handoff may be retried", async mode => {
+      const { runtime, store, messenger, directory } = fixture();
+      const create = messenger.createThread.bind(messenger);
+      let failure: DeliveryError | undefined = new DeliveryError(
+        "Discord REST request rejected (400, code 160004)",
+        mode === "uncertain" ? "uncertain" : "rejected");
+      messenger.createThread = async (target, title, sourceMessageId, tags) => {
+        if (!failure) return create(target, title, sourceMessageId, tags);
+        messenger.threadSources.push(sourceMessageId);
+        const error = failure;
+        failure = undefined;
+        throw error;
+      };
+      await runtime.start();
+      const parent = route(null);
+      const original = headMessage("1750000000000000501", parent);
+      await admit(runtime, original);
+      const start = { ...selection, sourceId: original.id, title: "Retried topic", kickoff: "Inspect and verify.",
+        cwd: directory, destination: parent };
+      await expect(runtime.startLane(start)).rejects.toThrow("code 160004");
+      expect(messenger.threadSources).toEqual([original.messageId]);
+
+      if (mode === "uncertain") {
+        expect(store.getMeta(`handoff-route:${original.id}`)).toBe("uncertain");
+        await expect(runtime.startLane(start))
+          .rejects.toThrow("Thread creation was interrupted; provide an explicit destination after reconciling the messenger");
+        expect(messenger.threadSources).toEqual([original.messageId]);
+        expect(messenger.threads).toEqual([]);
+        expect(store.lanes()).toEqual([]);
+        return;
+      }
+      // Nothing was created: no marker remains to block the same or a corrected intent.
+      expect(store.getMeta(`handoff-route:${original.id}`)).toBeNull();
+      expect(store.getMeta(`handoff-native:${original.id}`)).toBeNull();
+      const retry = mode === "rejected" ? start : { ...start, destination: route(original.messageId) };
+      const lane = await runtime.startLane(retry);
+      expect((await runtime.startLane(retry)).id).toBe(lane.id);
+      if (mode === "rejected") {
+        expect(messenger.threadSources).toEqual([original.messageId, original.messageId]);
+        expect(messenger.threads).toEqual([lane.route]);
+        expect(lane.route).toMatchObject({ channelId: parent.channelId, threadId: "900" });
+      } else {
+        expect(lane.route).toEqual(retry.destination);
+        expect(messenger.threadSources).toEqual([original.messageId]);
+        expect(messenger.threads).toEqual([]);
+      }
+      expect(store.lanes()).toHaveLength(1);
+    });
+
   test("forum tags cannot silently retag an existing bound thread", async () => {
     const { runtime, directory, messenger } = fixture();
     await runtime.start();

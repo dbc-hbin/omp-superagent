@@ -585,6 +585,7 @@ export interface StorePort {
   recoverDeliveries(): void;
   getMeta(key: string): string | null;
   setMeta(key: string, value: string): void;
+  deleteMeta(key: string): void;
   completeHistoryBoundary(key: string, cursor: string, sequence: string | null): void;
   close(): void;
 }
