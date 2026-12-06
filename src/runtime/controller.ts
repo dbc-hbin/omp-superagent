@@ -82,6 +82,8 @@ type RestoreModelBoundary = { generation: number; leaf?: string | null };
 // auto-compaction fires, matching host-extension.ts, Gateway rotation.rs, and DESIGN.md.
 const HEAD_ROTATION_CONTEXT_PERCENT = 50;
 const headPickerLifetimeMs = 5 * 60_000;
+/** A HEAD turn without any native frame for this long is held as uncertain (issue #94). */
+export const HEAD_STALL_MS = 15 * 60_000;
 const headControlPattern = /^\/(help|status|stop|restart|context|compact|usage|usage-reset|model|effort|fast|resolve|cron)(?:\s+([\s\S]*))?$/;
 const dialogs = new Set(["select", "confirm", "input", "editor", "ask"]);
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
@@ -1392,6 +1394,34 @@ export class Superagent {
       text: `앞선 HEAD 요청 ${blocker.id} 의 결과가 불확실해 이 메시지와 뒤 HEAD 요청이 대기 중입니다. 다시 실행하지 않았습니다. 원래 작업을 확인한 뒤 /resolve ${blocker.id} 로 닫으면 순서대로 처리합니다.${held.length > 1 ? ` 다른 불확실한 요청: ${held.slice(1).map(other => other.id).join(", ")}.` : ""}` })) {
       this.wakeOutputs();
     }
+  }
+
+  /**
+   * A submitted HEAD turn whose native Host sent no frame for HEAD_STALL_MS
+   * (for example, a provider wait or an unanswered native dialog) has no proof
+   * of progress. Hold every admission as uncertain without replay or abort and
+   * tell the owner once on the original route. Late native frames then
+   * reconcile like a reattached prompt; new prompts still wait for native idle.
+   */
+  private holdStalledHead(live: Live): void {
+    const owner = live.input;
+    if (!owner || live.headJobOwners?.size || this.headRecoveryActive()) return;
+    const minutes = Math.round(HEAD_STALL_MS / 60_000);
+    for (const { input } of live.admitted.values()) {
+      this.activity(input, false);
+      this.store.settle(input.id, "uncertain", input.id === owner.id ? { id: `${owner.id}:stalled`,
+        text: `HEAD 요청이 ${minutes}분 동안 진행이 없어 결과 불확실로 보류했습니다. 작업 완료로 처리하지 않았고 다시 실행하지 않았습니다. 응답하지 않은 승인 요청이 있으면 먼저 확인하세요. HEAD가 이 턴을 계속 붙잡고 있으면 /stop head 로 중단할 수 있습니다. 원래 작업을 확인한 뒤 /resolve ${owner.id} 로 닫으면 다음 요청을 처리합니다.` } : undefined);
+    }
+    live.admitted.clear();
+    live.input = undefined;
+    this.markActiveLaneReview(undefined);
+    live.result = undefined;
+    live.assistantOutcome = undefined;
+    live.text = "";
+    live.running = false;
+    // Dispatch rereads native state before any new prompt.
+    live.busy = false;
+    this.wakeOutputs();
   }
 
   private async readSettledFailure(live: Live, input: InputRecord, state: RuntimeState): Promise<ReturnType<typeof headRecoveryEvidence>> {
@@ -8017,6 +8047,7 @@ export class Superagent {
             // Never resubmit a prompt or a dialog response, or hold the pump.
             if (completionReadPending || live.result?.status === "error"
               && !this.store.approvals(live.id).length && this.recoveryControllerIdle()) this.background(this.finish(live));
+            else if (Date.now() - live.lastActivity >= HEAD_STALL_MS) this.holdStalledHead(live);
           } else if (live.id !== "main" && live.input && !live.preparing && !live.finishing
             && (live.result || this.store.input(live.input.id)?.state === "cancelled")) {
             // Retry an interrupted settlement read or explicit resolution on

@@ -357,6 +357,15 @@ closure is not a native interrupt, replay or implicit resume, and it preserves
 other fences and pauses. See the
 [operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for command usage.
 
+A submitted HEAD turn that receives no native frame for 15 minutes is held as
+uncertain, for example while a provider wait or an unanswered native dialog
+(such as OMP's offer to spend a saved rate-limit reset) keeps the turn open and
+the scoped stop above is refused. The controller settles every admission of that
+turn as uncertain and sends one notice to the original route naming
+`/resolve <input-id>`, the pending dialog and `/stop head`. It neither aborts nor
+replays the native turn; any late native frames reconcile through the journal
+like a reattached prompt, and new HEAD prompts still wait for native idle.
+
 ## Topic routing and controls
 
 - The head **controller** admits authenticated owner inputs and preserves their

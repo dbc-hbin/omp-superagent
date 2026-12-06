@@ -24,7 +24,7 @@ import { GatewayServer } from "./oracles/bun-gateway/gateway-server";
 import { GatewayStore } from "./oracles/bun-gateway/gateway-store";
 import { compareMessageIds } from "../src/routing/message-order";
 import { readOmpUsage } from "../src/omp/omp-usage";
-import { Superagent, type RuntimeAdapters } from "../src/runtime/controller";
+import { HEAD_STALL_MS, Superagent, type RuntimeAdapters } from "../src/runtime/controller";
 import type { RuntimeHost, RuntimeState } from "../src/runtime/native-frames";
 import { PresetRoleSync } from "../src/runtime/preset-sync";
 import { Store } from "../src/storage/store";
@@ -4854,6 +4854,45 @@ describe("same-HEAD evidence recovery", () => {
     expect(store.input("held-first")?.state).toBe("pending");
     expect(store.input("held-second")?.state).toBe("pending");
     expect(main.prompts).toHaveLength(1);
+  });
+
+  test("a HEAD turn without native progress for the stall window is held as uncertain once, without replay (#94)", async () => {
+    const instance = fixture();
+    const { runtime, main, store, messenger } = instance;
+    main.journalLeaf = true;
+    await runtime.start();
+    const admittedAt = Date.now();
+    await admit(runtime, headMessage("stalled", route("stalled-route")));
+    await main.whenPrompts(1);
+    // The incident: after a 429, native OMP asked whether to spend a saved
+    // rate-limit reset and then sent nothing while the dialog stayed open.
+    const frame = { type: "extension_ui_request", id: "reset-offer", method: "select",
+      title: "Spend a saved Claude rate-limit reset?", options: ["Yes", "No"] };
+    main.state.pendingUiRequests = [frame];
+    main.emit(frame);
+    await messenger.whenApproval();
+    const clock = spyOn(Date, "now").mockReturnValue(admittedAt + HEAD_STALL_MS - 60_000);
+    try {
+      await runtime.kick();
+      expect(store.input("stalled")?.state).toBe("submitted");
+
+      clock.mockReturnValue(admittedAt + HEAD_STALL_MS + 60_000);
+      await runtime.kick();
+      expect(store.input("stalled")?.state).toBe("uncertain");
+      await messenger.whenSent(1);
+      const notices = () => messenger.sent.filter(output => output.id === "stalled:stalled");
+      expect(notices()).toHaveLength(1);
+      expect(notices()[0]).toMatchObject({ sourceId: "stalled", route: route("stalled-route") });
+      expect(notices()[0]!.text).toContain("/resolve stalled");
+
+      clock.mockReturnValue(admittedAt + 3 * HEAD_STALL_MS);
+      await admit(runtime, headMessage("after-stall", route("stalled-route")));
+      await runtime.kick();
+      expect(notices()).toHaveLength(1);
+      expect(store.input("stalled")?.state).toBe("uncertain");
+      expect(store.input("after-stall")?.state).toBe("pending");
+      expect(main.prompts).toHaveLength(1);
+    } finally { clock.mockRestore(); }
   });
 
   function heldRefusal(instance: ReturnType<typeof fixture>, afterReceipt: unknown[]) {
