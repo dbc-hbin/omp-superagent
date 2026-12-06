@@ -23,7 +23,7 @@ or lanes. This is not a multitenant service or an OS sandbox.
 - [Execution and coordination](docs/design/execution.md): lanes, native Host lifecycle,
   models, workflows, managed integration, monitoring, and direct lane coordination.
 - Setup and operations ([English](docs/OPERATIONS.en.md) · [한국어](docs/OPERATIONS.md)): configuration, commands, and recovery procedures.
-- [Versioned release records](docs/releases/): dated evidence and its limits.
+- [Published release notes](https://github.com/dbc-hbin/omp-superagent/releases): versioned changes.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">

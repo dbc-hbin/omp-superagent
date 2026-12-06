@@ -23,7 +23,6 @@ const env = {
   PATH: [dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter),
   OMP_SUPERAGENT_NATIVE_TEST: "1",
   OMP_SUPERAGENT_SETUP_PTY_TEST: "1",
-  OMP_SUPERAGENT_GATEWAY_DIFFERENTIAL: "1",
   OMP_TEST_COMMAND: JSON.stringify(command),
   OMP_TEST_NATIVES_DIR: nativesDir,
   OMP_TEST_ULW_PACKAGE: ulw,

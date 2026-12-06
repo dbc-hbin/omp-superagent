@@ -494,9 +494,6 @@ pub(crate) fn new_id() -> String {
 }
 
 #[cfg(test)]
-mod packet_benchmark;
-
-#[cfg(test)]
 mod tests {
     use serde_json::json;
 

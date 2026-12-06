@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="assets/superagent-mascot.webp" width="320" alt="omp-superagent — 보라색 π 모양의 슈퍼히어로 에이전트">
-</p>
-
 <h1 align="center">omp-superagent</h1>
 
 <p align="center">
@@ -100,6 +96,6 @@ omp-sa status --config ./config.local.json
 
 - 운영 가이드: [한국어](docs/OPERATIONS.md) · [English](docs/OPERATIONS.en.md)
 - [설계와 구조도(영문)](DESIGN.md) · [설정 예제](config.example.json) · [개발자 검증](docs/OPERATIONS.md#6-개발자-검증)
-- [릴리스 노트](docs/releases/) · [GitHub 다운로드](https://github.com/dbc-hbin/omp-superagent/releases)
+- [릴리스 노트 및 다운로드](https://github.com/dbc-hbin/omp-superagent/releases)
 - [oh-my-pi](https://github.com/can1357/oh-my-pi)를 기반으로 [omp-superkit](https://github.com/dbc-hbin/omp-superkit)을 사용합니다. [@Momentum96](https://github.com/Momentum96)의 [Discord 멘션·답글 필터 기여](https://github.com/dbc-hbin/omp-superagent/pull/29)와 [원격 레인](https://github.com/dbc-hbin/omp-superagent/pull/30)·[워커 등록](https://github.com/dbc-hbin/omp-superagent/pull/32)·[GUI 워커](https://github.com/dbc-hbin/omp-superagent/pull/33) 제안에 감사드립니다. 배포판은 GUI 런처가 아닌 SSH 워커를 사용합니다.
 - [MIT 라이선스](LICENSE) · [서드파티 고지](THIRD_PARTY_NOTICES.md)

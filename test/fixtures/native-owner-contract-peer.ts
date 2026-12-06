@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { stockHostFixture } from "../fixtures/stock-host";
+import { stockHostFixture } from "./stock-host";
 
 const { FIXTURE_ROOT: root, FIXTURE_MODE: mode, FIXTURE_SESSION: sessionFile } = process.env;
 assert.ok(root && sessionFile, "synthetic peer requires an isolated fixture root and session");

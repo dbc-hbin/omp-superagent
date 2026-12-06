@@ -1,29 +1,17 @@
 import { strict as assert } from "node:assert";
-import { lstat, readFile } from "node:fs/promises";
-import { request, type IncomingMessage } from "node:http";
-import { join } from "node:path";
+import { lstat, mkdtempDisposable, readFile, realpath } from "node:fs/promises";
+import type { IncomingMessage } from "node:http";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
+import { gatewayRequest, readGatewayJson, type GatewaySocketIdentity } from "../../src/gateway/gateway-protocol";
+import { within } from "./native-subprocess";
 
 const TIME_LIMIT = 5_000;
 
 export function record(value: unknown): Record<string, unknown> {
   assert.ok(value && typeof value === "object" && !Array.isArray(value), "expected a structured result");
   return Object.fromEntries(Object.entries(value));
-}
-
-export function ordered(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(ordered);
-  if (value && typeof value === "object") return Object.fromEntries(
-    Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, field]) => [key, ordered(field)]));
-  return value;
-}
-
-async function within<T>(work: Promise<T>, label: string): Promise<T> {
-  const expired = Promise.withResolvers<never>();
-  const timer = setTimeout(() => expired.reject(new Error(`${label} timed out`)), TIME_LIMIT);
-  try { return await Promise.race([expired.promise, work]); }
-  finally { clearTimeout(timer); }
 }
 
 class Lines {
@@ -34,7 +22,7 @@ class Lines {
     this.lines = this.parser[Symbol.asyncIterator]();
   }
   async next(label: string): Promise<Record<string, unknown>> {
-    const result = await within(this.lines.next(), label);
+    const result = await within(this.lines.next(), TIME_LIMIT, `${label} timed out`);
     assert.ok(!result.done, `${label}: unexpected EOF`);
     return record(JSON.parse(result.value));
   }
@@ -45,14 +33,29 @@ export const HEAD = "a8e21f03-fcb5-47ba-8b87-bcbaf08bd3de";
 export const REPLACEMENT = "b8e21f03-fcb5-47ba-8b87-bcbaf08bd3de";
 const headPid = process.pid;
 
-export class GatewayFixture {
+export async function withGateway(run: (fixture: GatewayFixture) => Promise<void>) {
+  await using root = await mkdtempDisposable(join(await realpath("/tmp"), "ogc-"));
+  const fixture = new GatewayFixture(root.path);
+  try {
+    try { await run(fixture); }
+    finally { await fixture.dispose(); }
+  } catch (error) {
+    const logs = await fixture.diagnostics();
+    if (logs) console.error(logs.trimEnd());
+    throw error;
+  }
+}
+
+class GatewayFixture {
   private readonly token = crypto.randomUUID();
   private readonly children = new Set<FixtureProcess>();
-  constructor(readonly root: string, private readonly command: readonly string[]) {}
+  constructor(readonly root: string) {}
 
   async start(generation: number): Promise<FixtureProcess> {
     const socketPath = join(this.root, `g${generation}.sock`);
-    const child = Bun.spawn([...this.command, this.root, socketPath, String(headPid)], {
+    const targetDir = resolve(import.meta.dir, "../..", process.env.CARGO_TARGET_DIR ?? "gateway/target");
+    const executable = join(targetDir, "debug/examples/gateway-differential");
+    const child = Bun.spawn([executable, this.root, socketPath, String(headPid)], {
       cwd: this.root, stdin: "pipe", stdout: "pipe", stderr: "pipe",
       env: {
         PATH: "/usr/bin:/bin", HOME: this.root, USERPROFILE: this.root, TMPDIR: this.root,
@@ -61,13 +64,14 @@ export class GatewayFixture {
         FIXTURE_GATEWAY_TOKEN: this.token,
       },
     });
-    const process = new FixtureProcess(child, { socketPath, token: this.token });
-    this.children.add(process);
-    assert.deepEqual(await process.announcement("Gateway socket startup"), { started: true });
+    const server = new FixtureProcess(child, { socketPath, token: this.token });
+    this.children.add(server);
+    assert.deepEqual(await server.announcement("Gateway socket startup"), { started: true });
     const stat = await lstat(socketPath);
     assert.equal(stat.isSocket(), true);
     assert.equal(stat.mode & 0o777, 0o600);
-    return process;
+    server.socket = { dev: stat.dev, ino: stat.ino };
+    return server;
   }
 
   async journal(name: "activity" | "remote"): Promise<Record<string, unknown>[]> {
@@ -84,7 +88,8 @@ export class GatewayFixture {
   }
 }
 
-export class FixtureProcess {
+class FixtureProcess {
+  socket?: GatewaySocketIdentity;
   readonly diagnostics: Promise<string>;
   private readonly controls: Lines;
   private readonly streams = new Set<IncomingMessage>();
@@ -122,32 +127,17 @@ export class FixtureProcess {
     readonly body?: object;
     readonly unauthenticated?: boolean;
   }): Promise<IncomingMessage> {
-    const data = options.body === undefined ? undefined : Buffer.from(JSON.stringify(options.body));
-    const req = Promise.withResolvers<IncomingMessage>();
-    const connection = request({
-      path, socketPath: this.endpoint.socketPath, agent: false, method: data === undefined ? "GET" : "POST",
-      headers: {
-        ...(options.unauthenticated ? {} : { authorization: `Bearer ${this.endpoint.token}` }),
-        ...(options.client === undefined ? {} : { "x-gateway-client": options.client }),
-        ...(data === undefined ? {} : { "content-type": "application/json", "content-length": data.length }),
-      },
-    }, response => { clearTimeout(deadline); req.resolve(response); });
-    const deadline = setTimeout(() => connection.destroy(new Error(`Gateway ${path} did not respond`)), TIME_LIMIT);
-    connection.on("error", error => { clearTimeout(deadline); req.reject(error); });
-    connection.end(data);
-    return req.promise;
+    return gatewayRequest(this.endpoint.socketPath, path, options.body, {
+      token: options.unauthenticated ? undefined : this.endpoint.token,
+      clientId: options.client, timeoutMs: TIME_LIMIT, expectedSocket: this.socket,
+    });
   }
 
   async call(path: string, options: Parameters<FixtureProcess["open"]>[1] = {}):
     Promise<{ readonly http: number | undefined } & Record<string, unknown>> {
     const response = await this.open(path, options);
-    const body = await within((async () => {
-      response.setEncoding("utf8");
-      let text = "";
-      for await (const chunk of response) text += String(chunk);
-      return text;
-    })(), `Gateway ${path} body`);
-    return { http: response.statusCode, ...record(JSON.parse(body)) };
+    const body = await within(readGatewayJson(response), TIME_LIMIT, `Gateway ${path} body timed out`);
+    return { http: response.statusCode, ...record(body) };
   }
 
   async attach(client = HEAD, resumed = false) {
@@ -192,12 +182,12 @@ export class FixtureProcess {
   async close(): Promise<void> {
     await this.write({ command: "stop" });
     this.child.stdin.end();
-    assert.equal(await within(this.child.exited, "Gateway graceful exit"), 0);
+    assert.equal(await within(this.child.exited, TIME_LIMIT, "Gateway graceful exit timed out"), 0);
   }
 
   async crash(): Promise<void> {
     this.child.kill("SIGKILL");
-    await within(this.child.exited, "Gateway crash");
+    await within(this.child.exited, TIME_LIMIT, "Gateway crash timed out");
     assert.equal(this.child.signalCode, "SIGKILL");
   }
 
@@ -205,6 +195,6 @@ export class FixtureProcess {
     for (const response of this.streams) response.destroy();
     this.controls.close();
     if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill("SIGKILL");
-    await within(this.child.exited, "Gateway fixture cleanup");
+    await within(this.child.exited, TIME_LIMIT, "Gateway fixture cleanup timed out");
   }
 }

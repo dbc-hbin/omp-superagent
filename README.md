@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="assets/superagent-mascot.webp" width="320" alt="omp-superagent — a purple pi-shaped superhero agent">
-</p>
-
 <h1 align="center">omp-superagent</h1>
 
 <p align="center">
@@ -101,6 +97,6 @@ Follow the [SSH worker enrollment guide](docs/OPERATIONS.en.md#add-a-remote-work
 
 - Operations: [English](docs/OPERATIONS.en.md) · [한국어](docs/OPERATIONS.md)
 - [Design and architecture](DESIGN.md) · [Configuration example](config.example.json) · [Developer verification](docs/OPERATIONS.en.md#6-developer-verification)
-- [Release notes](docs/releases/) · [GitHub downloads](https://github.com/dbc-hbin/omp-superagent/releases)
+- [Release notes and downloads](https://github.com/dbc-hbin/omp-superagent/releases)
 - Built on [oh-my-pi](https://github.com/can1357/oh-my-pi) with [omp-superkit](https://github.com/dbc-hbin/omp-superkit). Thanks to [@Momentum96](https://github.com/Momentum96) for the [Discord addressing contribution](https://github.com/dbc-hbin/omp-superagent/pull/29) and proposals on [remote lane parity](https://github.com/dbc-hbin/omp-superagent/pull/30), [worker enrollment](https://github.com/dbc-hbin/omp-superagent/pull/32), and [GUI workers](https://github.com/dbc-hbin/omp-superagent/pull/33). The shipped worker uses SSH, not a GUI launcher.
 - [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
