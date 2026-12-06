@@ -82,6 +82,9 @@ type RestoreModelBoundary = { generation: number; leaf?: string | null };
 // auto-compaction fires, matching host-extension.ts, Gateway rotation.rs, and DESIGN.md.
 const HEAD_ROTATION_CONTEXT_PERCENT = 50;
 const headPickerLifetimeMs = 5 * 60_000;
+/** Time without observed native HEAD progress before checking an unsettled turn. */
+export const HEAD_STALL_MS = 15 * 60_000;
+const HEAD_STALL_CHECK_INTERVAL_MS = 60_000;
 const headControlPattern = /^\/(help|status|stop|restart|context|compact|usage|usage-reset|model|effort|fast|resolve|cron)(?:\s+([\s\S]*))?$/;
 const dialogs = new Set(["select", "confirm", "input", "editor", "ask"]);
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
@@ -289,6 +292,8 @@ interface Live {
   text: string;
   busy: boolean;
   lastActivity: number;
+  headStallCheckAfter?: number;
+  headStallChecking?: boolean;
   finishing?: Promise<void>;
   finishAgain?: boolean;
   settlementReadPending?: boolean;
@@ -1398,36 +1403,65 @@ export class Superagent {
     }
   }
 
-  /**
-   * An uncertain ordinary owner HEAD message holds only later HEAD input from
-   * its own conversation (exact route, including thread or topic). Commands,
-   * workflow selections and internal inputs act on the shared HEAD and keep
-   * holding all later HEAD work. Neither case replays the uncertain input.
-   */
-  private holdsOnlyItsConversation(input: InputRecord): boolean {
-    return input.target === "main" && this.store.getMeta(`user-source:${input.id}`) === "true"
-      && !input.workflow && !this.headCommand(input) && !this.headSuperstack(input)
-      && !this.store.getMeta(`head:shared-hold:${input.id}`);
-  }
+  private async checkStalledHead(live: Live): Promise<void> {
+    const owner = live.input;
+    const progressAt = this.headActivityAt;
+    if (!owner || live.headJobOwners?.size || !this.recoveryControllerIdle() || this.headRecoveryActive()) return;
+    const version = live.nativeVersion;
+    const count = live.admitted.size;
+    const unchanged = () => this.current(live) && live.input === owner && this.headActivityAt === progressAt
+      && live.nativeVersion === version && live.admitted.size === count && !live.preparing && !live.finishing
+      && !live.headJobOwners?.size && this.recoveryControllerIdle() && !this.headRecoveryActive()
+      && this.store.input(owner.id)?.state === "submitted";
+    const minutes = Math.round(HEAD_STALL_MS / 60_000);
+    const prefix = owner.route.platform === "slack" ? "!" : "/";
+    const waitNotice = (state: RuntimeState | null) => {
+      this.presentPendingHeadDialogs(live, state?.pendingUiRequests ?? [], "stall");
+      const id = `${owner.id}:stall-wait`;
+      const next = state?.pendingUiRequests?.length || this.store.approvals("main").length
+        ? "원래 대화의 승인 카드 또는 네이티브 세션에서 대기 중인 질문을 확인하세요."
+        : count === 1 ? `같은 대화에서 ${prefix}resolve ${owner.id} 로 원래 턴을 확인하세요.`
+        : "여러 요청이 같은 턴을 공유하므로 원래 네이티브 세션에서 확인하세요.";
+      if (!this.store.output(id) && this.store.queueOutput({ id, sourceId: owner.id, route: owner.route,
+        text: `HEAD 요청이 ${minutes}분 동안 진행되지 않았습니다. 완료로 처리하거나 다시 실행하지 않았습니다. ${next} ${prefix}stop head 는 대기 중인 요청을 포함해 공유 HEAD 작업 전체를 중단합니다.` })) this.wakeOutputs();
+    };
 
-  /**
-   * A quota or quota-like refusal concerns the shared HEAD model, not one
-   * conversation, so its uncertainty keeps holding all later HEAD work.
-   * Persisted before the uncertain settlement so the pump never sees the
-   * input without it.
-   */
-  private markSharedHeadHold(inputId: string, quota: boolean): void {
-    if (quota && !this.store.getMeta(`head:shared-hold:${inputId}`))
-      this.store.setMeta(`head:shared-hold:${inputId}`, "quota");
-  }
-
-  /**
-   * A later conversation's turn is dispatched only after native idle, so its
-   * frames and settlement are its own even while an older uncertain input
-   * awaits journal reconciliation.
-   */
-  private ownsSubmittedHeadTurn(head: Live): boolean {
-    return !!head.input && this.store.input(head.input.id)?.state === "submitted";
+    live.headStallChecking = true;
+    live.headStallCheckAfter = performance.now() + HEAD_STALL_CHECK_INTERVAL_MS;
+    try {
+      const state = await this.state(live).catch(() => null);
+      if (!unchanged()) return;
+      if (!state || !this.recoveryIdle(state)) return waitNotice(state);
+      if (live.result && [...live.admitted.values()].every(({ input, result }) => result
+        || this.store.input(input.id)?.state === "cancelled")) return await this.finish(live);
+      // Do not discard a partial joined receipt or reconstruct a multi-run
+      // answer from an ambiguous journal suffix.
+      const admission = owner.requestId ? live.admitted.get(owner.requestId) : undefined;
+      if (!admission || count !== 1 || live.ownedRuns > 1) return waitNotice(state);
+      const proof = await this.readSubmittedHeadReceipt(live, owner, state);
+      const confirmed = await this.state(live).catch(() => null);
+      if (!unchanged()) return;
+      if (!confirmed || confirmed.hostPid !== state.hostPid || !this.recoveryIdle(confirmed)
+        || proof === undefined) return waitNotice(confirmed);
+      if (proof) {
+        if (!this.restoreSubmittedHeadReceipt(live, admission, proof)) return waitNotice(confirmed);
+        return await this.finish(live);
+      }
+      // The exact journal was readable, but did not establish a result. This
+      // is a hold, not permission to replay or to claim that effects failed.
+      if (!this.store.settle(owner.id, "uncertain", { id: `${owner.id}:stalled`,
+        text: `HEAD 요청이 ${minutes}분 동안 진행되지 않았고, 네이티브 세션은 유휴 상태지만 종료 결과를 확인하지 못했습니다. 다시 실행하지 않았습니다. 원래 작업을 확인한 뒤 ${prefix}resolve ${owner.id} 로 보류를 닫을 수 있습니다.` })) return;
+      this.releaseHeadRecoveryAdmission(live, owner.id);
+      this.markActiveLaneReview(undefined);
+      if (owner.id.startsWith(laneDecisionReview)) this.background(this.presentUnansweredLaneDecision(owner.id));
+      this.wakeOutputs();
+      this.background(this.reconcileHeadRecovery());
+    } catch (error) {
+      if (!(error instanceof UnknownObservationCursor)) this.report(error);
+      if (unchanged()) waitNotice(null);
+    } finally {
+      live.headStallChecking = false;
+    }
   }
 
   private async readSettledFailure(live: Live, input: InputRecord, state: RuntimeState): Promise<ReturnType<typeof headRecoveryEvidence>> {
@@ -4193,12 +4227,13 @@ export class Superagent {
       if (!this.allowsCrossChannelThreads(original.route.platform) || !this.crossChannelParent(original.route, requestedParent))
         throw new Error("A new sibling topic must use the source conversation's authorized parent");
     }
-    // A read-only capability rejection has created nothing. Let the head select
-    // valid tags after inspection, but never change a submitted creation.
-    const correctingTags = journaledIntent !== null && !this.store.getMeta(destinationKey)
-      && !this.store.input(`handoff:${original.id}:lane`)
-      && isDeepStrictEqual(journaledIntent.destination, input.destination ?? null);
-    if (previousIntent && previousIntent !== intent && !reconciling && !correctingTags)
+    // Without a destination marker or handoff, no attempt reached a remote
+    // creation, or the messenger definitively rejected it (marker removed).
+    // Nothing was created, so the head may restate its destination or tags;
+    // a possibly submitted creation keeps its marker and its frozen intent.
+    const uncommitted = journaledIntent !== null && !this.store.getMeta(destinationKey)
+      && !this.store.input(`handoff:${original.id}:lane`);
+    if (previousIntent && previousIntent !== intent && !reconciling && !uncommitted)
       throw new Error("Lane handoff destination intent conflict");
     const knownDestination: Route | undefined = savedDestination && savedDestination !== "uncertain"
       ? JSON.parse(savedDestination)
@@ -4256,7 +4291,7 @@ export class Superagent {
     this.assertRestartOpen();
     if (this.stopped || this.store.input(original.id)?.state === "cancelled") throw new Error("Source is no longer available for delegated work");
     if (!savedPlacement) this.store.setMeta(placementKey, JSON.stringify(receipt));
-    if (!previousIntent || correctingTags) this.store.setMeta(intentKey, intent);
+    if (!previousIntent || uncommitted) this.store.setMeta(intentKey, intent);
     if (original.target === "main" || this.store.getMeta(`topic-owner:${original.id}`) || input.destination || workflow) {
       const handoffId = `handoff:${original.id}:lane`;
       const existing = this.store.input(handoffId);
@@ -4288,10 +4323,24 @@ export class Superagent {
               // Recompute metadata at commit to retain later, unrelated inputs.
               if (logicalTopicId) this.dmTimeline.topicMetadata(original, logicalTopicId);
               this.store.setMeta(destinationKey, "uncertain"); // Persist before the first remote effect; never replay ambiguity.
+              const nativeWasSet = this.store.getMeta(nativeKey) !== null;
               this.store.setMeta(nativeKey, "true");
               const sourceMessageId = input.appliedTags === undefined && original.route.threadId === null && physicalRouteKey(parent) === physicalRouteKey(original.route)
                 ? original.messageId ?? undefined : undefined;
-              destination = await this.messenger.createThread(parent, input.title, sourceMessageId, input.appliedTags, placementSource);
+              try {
+                destination = await this.messenger.createThread(parent, input.title, sourceMessageId, input.appliedTags, placementSource);
+              } catch (error) {
+                // A definitive rejection created nothing: clear this attempt's
+                // markers so the head can retry or choose another destination.
+                // Any other failure may have created a thread and stays uncertain.
+                if (error instanceof DeliveryError && error.certainty === "rejected"
+                  && this.store.getMeta(destinationKey) === "uncertain") {
+                  if (!nativeWasSet) this.store.deleteMeta(nativeKey);
+                  // Remove the retry fence last so a partial cleanup still holds.
+                  this.store.deleteMeta(destinationKey);
+                }
+                throw error;
+              }
               this.store.setMeta(`handoff-route-result:${original.id}`, JSON.stringify(destination));
               if (!this.sameConversation(parent, destination) || !destination.threadId || destination.topicId) {
                 throw new Error("Created thread did not return the exact authorized native conversation identity; reconcile the uncertain creation");
@@ -6779,25 +6828,12 @@ export class Superagent {
         this.controlReply(control, `The original HEAD turn is still active. To interrupt only this request, confirm here with ${command} --stop ${source.id}. Nothing was stopped or replayed.`);
         return;
       }
-      if (!this.recoveryIdle(state) || !state.hostPid || !state.sessionFile || head.finishing || head.ownedRuns > 1) return hold();
-      const owner = record(JSON.parse(this.store.getMeta(`head-native-owner:${source.id}`) ?? "null"));
-      if (owner.sessionId !== head.sessionId || owner.sessionFile !== state.sessionFile
-        || owner.generation !== head.generation || owner.requestId !== requestId
-        || (owner.cursor !== null && typeof owner.cursor !== "string")) return hold();
-      const entries = await this.readLaneObservationEntries(head, owner.cursor, "inspect original HEAD receipt");
-      const proof = Array.isArray(entries) && settledLaneReceipt(entries, { sessionId: head.sessionId,
-        sessionFile: state.sessionFile, hostPid: state.hostPid, requestId });
+      if (!this.recoveryIdle(state) || head.finishing || head.ownedRuns > 1) return hold();
+      const proof = await this.readSubmittedHeadReceipt(head, source, state);
       if (!proof) return hold();
       const confirmed = await this.state(head);
       if (!unchanged() || confirmed.hostPid !== state.hostPid || !this.recoveryIdle(confirmed) || head.finishing) return hold();
-      const result = nativePromptResult(proof.frame);
-      if (admission.result && !isDeepStrictEqual(admission.result, result)) return hold();
-      admission.result = result;
-      head.result = result;
-      head.ownedRuns = 1;
-      head.text = "";
-      head.assistantOutcome = undefined;
-      if (proof.assistant) this.observeAssistant(head, proof.assistant);
+      if (!this.restoreSubmittedHeadReceipt(head, admission, proof)) return hold();
       await this.finish(head);
     } catch (error) {
       if (!(error instanceof UnknownObservationCursor)) this.report(error);
@@ -6805,6 +6841,35 @@ export class Superagent {
     }
     const outcome = this.store.input(source.id)?.state;
     this.controlReply(control, `Checked the original HEAD receipt. Recorded input state: ${outcome ?? "unknown"}. No request was replayed.`);
+  }
+
+  // undefined means no verified journal read; null means the exact journal
+  // was read but contains no proof of a terminal outcome.
+  private async readSubmittedHeadReceipt(head: Live, source: InputRecord, state: RuntimeState):
+    Promise<ReturnType<typeof settledLaneReceipt> | undefined> {
+    const requestId = source.requestId;
+    if (!requestId || !state.hostPid || !state.sessionFile) return;
+    const owner = record(JSON.parse(this.store.getMeta(`head-native-owner:${source.id}`) ?? "null"));
+    if (owner.sessionId !== head.sessionId || owner.sessionFile !== state.sessionFile
+      || owner.generation !== head.generation || owner.requestId !== requestId
+      || (owner.cursor !== null && typeof owner.cursor !== "string")) return;
+    const entries = await this.readLaneObservationEntries(head, owner.cursor, "inspect original HEAD receipt");
+    if (Array.isArray(entries)) return settledLaneReceipt(entries, {
+      sessionId: head.sessionId, sessionFile: state.sessionFile, hostPid: state.hostPid, requestId,
+    });
+  }
+
+  private restoreSubmittedHeadReceipt(head: Live, admission: PromptAdmission,
+    proof: NonNullable<ReturnType<typeof settledLaneReceipt>>): boolean {
+    const result = nativePromptResult(proof.frame);
+    if (admission.result && !isDeepStrictEqual(admission.result, result)) return false;
+    admission.result = result;
+    head.result = result;
+    head.ownedRuns = 1;
+    head.text = "";
+    head.assistantOutcome = undefined;
+    if (proof.assistant) this.observeAssistant(head, proof.assistant);
+    return true;
   }
 
   private async resolveControl(input: InputRecord, command: HeadCommand): Promise<void> {
@@ -8051,8 +8116,13 @@ export class Superagent {
               && [...live.admitted.values()].every(({ input, result }) => result || this.store.input(input.id)?.state === "cancelled");
             // Retry a lost settlement read or confirm a silent native UI close.
             // Never resubmit a prompt or a dialog response, or hold the pump.
-            if (completionReadPending || live.result?.status === "error"
-              && !this.store.approvals(live.id).length && this.recoveryControllerIdle()) this.background(this.finish(live));
+            const now = performance.now();
+            if (!live.headStallChecking && now >= this.headActivityAt + HEAD_STALL_MS
+              && now >= (live.headStallCheckAfter ?? 0) && !live.headJobOwners?.size
+              && !this.headRecoveryActive() && this.recoveryControllerIdle())
+              this.background(this.checkStalledHead(live));
+            else if (!live.headStallChecking && (completionReadPending || live.result?.status === "error"
+              && !this.store.approvals(live.id).length && this.recoveryControllerIdle())) this.background(this.finish(live));
           } else if (live.id !== "main" && live.input && !live.preparing && !live.finishing
             && (live.result || this.store.input(live.input.id)?.state === "cancelled")) {
             // Retry an interrupted settlement read or explicit resolution on
@@ -8818,6 +8888,10 @@ export class Superagent {
     if (steering && live.running) this.activity(submitted, true);
     if (!steering) {
       live.input = submitted;
+      if (live.id === "main") {
+        this.headActivityAt = performance.now();
+        live.headStallCheckAfter = undefined;
+      }
       live.headJobStarts = undefined;
       live.headJobMixed = false;
       live.headJobCleanAnswer = undefined;
@@ -9480,12 +9554,7 @@ export class Superagent {
         // The Host state can expose a dialog before the observation fanout.
         // Bind it while the original admission still owns the route. A native
         // cancellation or acknowledged answer wakes settlement again.
-        for (const frame of confirmed?.pendingUiRequests ?? []) {
-          // Present a newly observed, supported dialog only. In particular a
-          // failed display leaves a durable cancellation, not a replay ticket.
-          if (frame.secret !== true && dialogs.has(String(frame.method)) && typeof frame.id === "string"
-            && !this.store.approval(`a-${key(`${live.id}:${live.generation}:${frame.id}`)}`)) this.background(this.frame(live, frame));
-        }
+        this.presentPendingHeadDialogs(live, confirmed?.pendingUiRequests ?? []);
         return;
       }
       if (!confirmed?.isSettled) return;
@@ -9652,6 +9721,16 @@ export class Superagent {
     if (live.id === "main" && live.input && live.result?.status === "error") this.background(this.finish(live));
   }
 
+  private presentPendingHeadDialogs(live: Live, frames: readonly Record<string, unknown>[],
+    observation: "ordinary" | "stall" = "ordinary"): void {
+    for (const frame of frames) {
+      // Present only newly observed, supported dialogs.
+      if (frame.secret !== true && dialogs.has(String(frame.method)) && typeof frame.id === "string"
+        && !this.store.approval(`a-${key(`${live.id}:${live.generation}:${frame.id}`)}`))
+        this.background(this.frame(live, frame, observation));
+    }
+  }
+
   private requiresReportApprovalSource(input: InputRecord, lane: Lane): boolean {
     const suffix = `:${lane.id}`;
     if (!input.id.startsWith("handoff:report:") || !input.id.endsWith(suffix)) return false;
@@ -9666,7 +9745,8 @@ export class Superagent {
     return !owner || routeKey(owner.route) === routeKey({ ...lane.route, threadId: null });
   }
 
-  private async frame(live: Live, frame: Record<string, unknown>): Promise<void> {
+  private async frame(live: Live, frame: Record<string, unknown>,
+    observation: "ordinary" | "stall" = "ordinary"): Promise<void> {
     if (!this.current(live)) return;
     // Recovery has no Messenger route and never answers/cancels native dialogs
     // autonomously. Native owner approval stays available on the original Host.
@@ -9706,7 +9786,7 @@ export class Superagent {
     };
     if (frame.method === "ask" && live.id === "main" && this.laneDecisionReviewActive()) {
       // The internal reviewer can escalate only the lane's original question.
-      cancelDialog();
+      if (observation === "ordinary") cancelDialog();
       return;
     }
     if (this.cards.has(id)) return;
@@ -9717,9 +9797,15 @@ export class Superagent {
     if (persisted && (persisted.target !== live.id || persisted.generation !== live.generation
       || persisted.requestId !== requestId || !isDeepStrictEqual(persisted.request, frame)
       || (persisted.decision && persisted.decision.sessionId !== live.sessionId))) return;
-    if (persisted && persisted.state !== "pending") { cancelDialog(); return; }
+    if (persisted && persisted.state !== "pending") {
+      if (observation === "ordinary") cancelDialog();
+      return;
+    }
+    const stallCardAttempt = live.id === "main" ? `head:stall-card:${id}` : undefined;
+    const restoringStallCard = stallCardAttempt !== undefined && this.store.getMeta(stallCardAttempt) === "true";
+    if (restoringStallCard && !persisted?.remoteId) return;
     if (!persisted && live.id === "main" && this.laneRecoveryObservationOnly()) {
-      cancelDialog();
+      if (observation === "ordinary") cancelDialog();
       return;
     }
     const lane = live.id === "main" ? null : this.requireLane(live.id);
@@ -9750,6 +9836,7 @@ export class Superagent {
     }
     const route = persisted?.route ?? reportApprovalSource?.route ?? topic?.route ?? live.input?.route ?? lane?.route;
     if (route && groupRoom(this.config, route)) {
+      if (observation === "stall") return;
       if (persisted) this.store.resolveApproval(persisted.id, live.generation, "cancelled");
       cancelDialog();
       return;
@@ -9767,11 +9854,13 @@ export class Superagent {
     }
     const held = lane !== null && lane.workState !== "open";
     if (!route || held || frame.secret === true) {
+      if (observation === "stall") return;
       const resolved = persisted && this.store.resolveApproval(persisted.id, live.generation, "cancelled");
       cancelDialog();
       if (persisted && resolved) await this.messenger.dismissApproval(persisted);
       return;
     }
+    if (observation === "stall") this.authorized(route);
     const decision = decisionRequest(frame);
     const approval: Approval = persisted ?? {
       id, target: live.id, generation: live.generation, requestId: frame.id,
@@ -9821,6 +9910,11 @@ export class Superagent {
         this.store.setMeta(`${reviewId}:owner`, "HEAD could not select an option within the assignment. Your decision is needed to continue.");
     }
     const ownerContext = reviewId && this.store.getMeta(`${reviewId}:owner`);
+    if (stallCardAttempt && observation === "stall") {
+      // Readback can discover an exact dialog without authorizing cancellation.
+      // Reserve one creation; reconnect may only restore a confirmed card.
+      this.store.setMeta(stallCardAttempt, "true");
+    }
     this.cards.add(id);
     try {
       const remoteId = await this.messenger.showApproval(ownerContext ? { ...approval, ownerContext } : approval);
@@ -9828,6 +9922,10 @@ export class Superagent {
       const updated = this.store.approval(id)!;
       if (updated.state !== "pending") await this.messenger.dismissApproval(updated);
     } catch {
+      if (observation === "stall" || restoringStallCard) {
+        this.report(new Error(`Approval ${id} presentation was not confirmed; the original native dialog remains available and was not replayed`));
+        return;
+      }
       // Presentation may fail after the exact callback has already answered
       // or cancelled. Only the winner may send a native cancellation.
       const claimed = this.store.resolveApproval(id, live.generation, "cancelled");
@@ -9912,6 +10010,7 @@ export class Superagent {
       if (!this.current(live) || !Array.isArray(acknowledged.pendingUiRequests) || acknowledged.pendingUiRequests.some(frame => frame.id === approval.requestId)) {
         throw new Error("Native dialog response was not acknowledged; it will not be replayed");
       }
+      if (live.id === "main" && live.input) this.headActivityAt = performance.now();
       acknowledgeDecision(this.store, this.store.approval(id)!, live.sessionId);
       if (!acknowledged.pendingUiRequests.length) {
         for (const { input } of live.admitted.values()) this.activity(input, true);

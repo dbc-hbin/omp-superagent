@@ -1419,7 +1419,7 @@ async fn discord_thread_creation_failure_sends_no_membership_put_or_repeat_post(
         &responses,
         "/channels/88/threads",
         StatusCode::FORBIDDEN,
-        json!({"code":50013}),
+        json!({"code":50013,"message":"Discord response text must not enter the receipt"}),
     );
     let route = addressing_tests::parent();
     let error = hub
@@ -1427,6 +1427,7 @@ async fn discord_thread_creation_failure_sends_no_membership_put_or_repeat_post(
         .await
         .unwrap_err();
     assert_eq!(error.certainty, "rejected");
+    assert_eq!(error.message, "Discord REST request rejected (403, code 50013)");
     received(&mut observed, "/channels/88/threads").await;
     settled(&state).await;
     assert!(
