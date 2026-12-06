@@ -1413,7 +1413,8 @@ export class Superagent {
         text: `HEAD 요청이 ${minutes}분 동안 진행이 없어 결과 불확실로 보류했습니다. 작업 완료로 처리하지 않았고 다시 실행하지 않았습니다. 응답하지 않은 승인 요청이 있으면 먼저 확인하세요. HEAD가 이 턴을 계속 붙잡고 있으면 /stop head 로 중단할 수 있습니다. 원래 작업을 확인한 뒤 /resolve ${owner.id} 로 닫으면 다음 요청을 처리합니다.` } : undefined);
     }
     live.admitted.clear();
-    live.input = undefined;
+    // Keep the exact turn owner for a dialog first emitted after the timeout.
+    // The uncertain journal fence still quarantines late execution results.
     this.markActiveLaneReview(undefined);
     live.result = undefined;
     live.assistantOutcome = undefined;

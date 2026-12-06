@@ -4856,7 +4856,7 @@ describe("same-HEAD evidence recovery", () => {
     expect(main.prompts).toHaveLength(1);
   });
 
-  test("a HEAD turn without native progress for the stall window is held as uncertain once, without replay (#94)", async () => {
+  test.each(["before", "after"] as const)("a HEAD turn without native progress is held once without replay; its approval arrives %s the stall (#94)", async timing => {
     const instance = fixture();
     const { runtime, main, store, messenger } = instance;
     main.journalLeaf = true;
@@ -4868,9 +4868,11 @@ describe("same-HEAD evidence recovery", () => {
     // rate-limit reset and then sent nothing while the dialog stayed open.
     const frame = { type: "extension_ui_request", id: "reset-offer", method: "select",
       title: "Spend a saved Claude rate-limit reset?", options: ["Yes", "No"] };
-    main.state.pendingUiRequests = [frame];
-    main.emit(frame);
-    await messenger.whenApproval();
+    if (timing === "before") {
+      main.state.pendingUiRequests = [frame];
+      main.emit(frame);
+      await messenger.whenApproval();
+    }
     const clock = spyOn(Date, "now").mockReturnValue(admittedAt + HEAD_STALL_MS - 60_000);
     try {
       await runtime.kick();
@@ -4884,6 +4886,13 @@ describe("same-HEAD evidence recovery", () => {
       expect(notices()).toHaveLength(1);
       expect(notices()[0]).toMatchObject({ sourceId: "stalled", route: route("stalled-route") });
       expect(notices()[0]!.text).toContain("/resolve stalled");
+      if (timing === "after") {
+        main.state.pendingUiRequests = [frame];
+        main.emit(frame);
+        await messenger.whenApproval();
+      }
+      expect(store.approvals("main")).toHaveLength(1);
+      expect(store.approvals("main")[0]?.route).toEqual(route("stalled-route"));
 
       clock.mockReturnValue(admittedAt + 3 * HEAD_STALL_MS);
       await admit(runtime, headMessage("after-stall", route("stalled-route")));
