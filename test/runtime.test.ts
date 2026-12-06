@@ -4907,7 +4907,7 @@ describe("same-HEAD evidence recovery", () => {
     expect(main.prompts).toHaveLength(1);
   });
 
-  test.each(["clear", "hasPendingAsyncWork", "hasOwnedRunningWork", "paused goal", "unexplained journal tail"] as const)(
+  test.each(["clear", "hasPendingAsyncWork", "hasOwnedRunningWork", "late goal", "late dialog", "unexplained journal tail"] as const)(
     "a verified policy refusal releases other conversations only after delivery and final native idle (%s)", async activity => {
       const instance = fixture();
       const { runtime, main, store, messenger } = instance;
@@ -4924,26 +4924,40 @@ describe("same-HEAD evidence recovery", () => {
 
       const original = await failHeadRun(instance);
       await messenger.whenSent(1);
-      await admit(runtime, same);
-      await admit(runtime, other);
       expect(store.input(source.id)?.state).toBe("uncertain");
-      expect(store.input(other.id)?.state).toBe("pending");
+      if (activity !== "unexplained journal tail") {
+        await admit(runtime, other);
+        expect(store.input(other.id)?.state).toBe("pending");
+      }
       expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id]);
 
       if (activity === "unexplained journal tail") {
         main.entries.push({ id: "foreign-tool-start", type: "custom", customType: "tool-execution-start" });
       } else if (activity !== "clear") main.beforeCursor = () => {
         main.beforeCursor = undefined;
-        if (activity === "paused goal") main.state.goal = { enabled: false, mode: "active", goal: { id: "late-goal", status: "paused" } };
+        if (activity === "late goal" || activity === "late dialog") main.afterState = () => {
+          main.afterState = undefined;
+          if (activity === "late goal") {
+            main.state.goal = { enabled: false, mode: "active", goal: { id: "late-goal", status: "paused" } };
+            main.emit({ type: "goal_updated", state: main.state.goal });
+          } else {
+            const dialog = { type: "extension_ui_request", id: "late-dialog", method: "confirm",
+              title: "Late native dialog", message: "Await native confirmation" };
+            main.state.pendingUiRequests = [dialog];
+            main.emit(dialog);
+          }
+        };
         else main.state[activity] = true;
       };
       // Authoritative readback of the known original message, not another send.
       store.finishOutput(progress, "sent", "verified-progress-message");
+      if (activity === "unexplained journal tail") await admit(runtime, other);
       await runtime.kick();
       if (activity === "unexplained journal tail") {
         expect(store.input(source.id)?.state).toBe("uncertain");
         expect(store.input(other.id)?.state).toBe("pending");
         expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id]);
+        expect(store.output(`${other.id}:head-held:${source.id}`)?.text).toContain(`/resolve ${source.id}`);
         return;
       }
       if (activity !== "clear") {
@@ -4952,20 +4966,41 @@ describe("same-HEAD evidence recovery", () => {
         main.state.hasPendingAsyncWork = false;
         main.state.hasOwnedRunningWork = false;
         main.state.goal = null;
+        main.state.pendingUiRequests = [];
         await runtime.kick();
       }
       await main.whenPrompts(2);
       expect(store.input(other.id)).toMatchObject({ state: "submitted", requestId: main.prompts[1]?.id });
-      main.complete("Other conversation answered");
-      await messenger.whenSent(3);
+      if (activity === "clear") {
+        main.emit({ type: "message_end", message: { role: "user", content: main.prompts[1]!.command.message } });
+        main.emit({ type: "message_end", message: {
+          role: "toolResult", toolName: "bash", toolCallId: "launch-other-job", isError: false,
+          details: { async: { state: "running", jobId: "bg_1", type: "bash" } },
+        } });
+        yieldHeadAnswer(main, main.prompts[1]!, "Other conversation answered");
+      } else main.complete("Other conversation answered");
       await runtime.kick();
       expect(store.input(other.id)?.state).toBe("done");
       expect(messenger.sent.find(output => output.id === `${other.id}:answer`)).toMatchObject({
         text: "Other conversation answered", route: other.route,
       });
       expect(store.input(source.id)?.state).toBe("uncertain");
+      await admit(runtime, same);
       expect(store.input(same.id)?.state).toBe("pending");
       expect(main.prompts).toHaveLength(2);
+      if (activity === "clear") {
+        const later = headMessage("after-detached-job", route("third-route"));
+        await admit(runtime, later);
+        expect(store.input(later.id)?.state).toBe("pending");
+        main.emit({ type: "message_end", message: { role: "custom", customType: "async-result",
+          content: "Verified job result", details: { jobs: [{ jobId: "bg_1", status: "completed" }] } } });
+        Object.assign(main.state, { isSettled: true, isStreaming: false, hasPendingAsyncWork: false,
+          hasOwnedRunningWork: false, headJobs: { running: [], awaitingOnly: false } });
+        main.emit({ type: "session_settled" });
+        await main.whenPrompts(3);
+        expect(store.input(later.id)?.state).toBe("submitted");
+        expect(store.input(same.id)?.state).toBe("pending");
+      }
     },
   );
 

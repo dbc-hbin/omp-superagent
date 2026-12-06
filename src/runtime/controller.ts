@@ -1388,10 +1388,10 @@ export class Superagent {
    * Tell the owner once per held uncertainty why new HEAD messages wait. The
    * notice is informational; it neither settles nor reorders the queue.
    */
-  private noticeHeadHold(input: InputRecord): void {
+  private noticeHeadHold(input: InputRecord, cursor?: string | null): void {
     if (this.store.getMeta(`user-source:${input.id}`) !== "true") return;
     const held = this.store.inputs("main", "uncertain").filter(candidate =>
-      this.headHoldBlocks(candidate, input));
+      this.headHoldBlocks(candidate, input, cursor));
     const blocker = held[0];
     if (!blocker || this.store.getMeta(`head:hold-notice:${blocker.id}`)) return;
     // The blocker is part of the notice identity: one waiting input can meet
@@ -8384,7 +8384,9 @@ export class Superagent {
               if (!this.canSteer(live, input)) continue;
             } else {
               const headHeld = live.id === "main" && headHolds.some(held => this.headHoldBlocks(held, input));
-              if (heldTargets.has(input.target) || headHeld || live.busy && !(live.headJobYield && live.headJobOwners?.size)) {
+              const recheckHeadIdle = live.id === "main" && headHolds.length > 0 && !live.input && !headHeld;
+              if (heldTargets.has(input.target) || headHeld
+                || live.busy && !recheckHeadIdle && !(live.headJobYield && live.headJobOwners?.size)) {
                 if (live.id === "main" && (heldTargets.has("main") || headHeld)) this.noticeHeadHold(input);
                 continue;
               }
@@ -8817,6 +8819,7 @@ export class Superagent {
     let passedHeadHolds: InputRecord[] = [];
     if (live.id === "main" && !steering) {
       const version = live.nativeVersion;
+      const idleVersion = live.modelIdleVersion;
       const cursor = await this.readJournalCursor(live, "capture native HEAD request owner");
       const confirmed = await this.state(live);
       if (input.id.startsWith(CRON_RUN_PREFIX)) {
@@ -8831,12 +8834,16 @@ export class Superagent {
       }
       const confirmedInput = this.store.input(input.id);
       const holds = this.store.inputs("main", "uncertain");
-      if (!this.current(live) || live.input !== owner || version !== live.nativeVersion
+      if (!this.current(live) || live.input !== owner || version !== live.nativeVersion || idleVersion !== live.modelIdleVersion
         || !this.promptIdle(live, confirmed, input) || confirmed.isStreaming || confirmed.isCompacting
         || confirmed.pendingUiRequests?.length || this.store.approvals("main").length
-        || holds.length && (!this.recoveryIdle(confirmed) || holds.some(held => this.headHoldBlocks(held, input, cursor)))
+        || holds.length && !this.recoveryIdle(confirmed)
         || this.restartFence() || this.headRecoveryActive() || this.headStopping || this.headCompaction || this.pendingHeadModel()
         || confirmedInput?.state !== "pending" || confirmedInput.target !== live.id || this.kickoffHeld(live.id)) return;
+      if (holds.some(held => this.headHoldBlocks(held, input, cursor))) {
+        this.noticeHeadHold(input, cursor);
+        return;
+      }
       if (!this.prWatcher.canConsume(confirmedInput)) {
         this.store.settle(confirmedInput.id, "cancelled");
         return;
@@ -9290,8 +9297,8 @@ export class Superagent {
     }
     // An idle get_state snapshot can be in flight when a goal or dialog opens.
     // Keep this fence separate from the run/journal version used by settlement.
-    if (live.id !== "main" && (frame.type === "goal_updated"
-      || frame.type === "extension_ui_request" && typeof frame.id === "string" && dialogs.has(String(frame.method)))) {
+    if (frame.type === "goal_updated"
+      || frame.type === "extension_ui_request" && typeof frame.id === "string" && dialogs.has(String(frame.method))) {
       live.modelIdleVersion++;
     }
     if (live.id === "main" && (this.headRecoveryActive() || this.store.hasHeadRecoveryInput() && !this.ownsSubmittedHeadTurn(live))) {
@@ -9308,6 +9315,8 @@ export class Superagent {
       // and recovery messages never become progress/answers for live.input.
       if (frame.type === "prompt_result" || frame.type === "agent_end" || frame.type === "session_settled")
         this.background(this.reconcileHeadRecovery());
+      if (frame.type === "session_settled" && !live.input && !this.headRecoveryActive()
+        && this.store.hasInput("main", "pending")) this.background(this.kick());
       // Uncertainty fences new work, not the still-running original owner's
       // approval channel or goal identity. The isolated recovery turn itself
       // has no authority to create or answer Messenger dialogs.
