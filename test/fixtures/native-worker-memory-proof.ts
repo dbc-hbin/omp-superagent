@@ -169,6 +169,30 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     expect(journalMode & 0o022).toBe(0);
     const registration = await lookupWorker(home, lane.remote);
     const ref = workerRef(lane);
+    const releaseGeneration = async (current: Lane) => {
+      const generationRef = workerRef(current);
+      if (options.directory) {
+        // Start guarded shutdown only after the direct proof's live page checks.
+        // The restricted proof still exercises the controller's idle eviction.
+        worker ??= await workerConnect(registration, generationRef);
+        expect(await worker.client.getState()).toMatchObject({
+          hostPid: current.pid, sessionId: current.sessionId, sessionFile: current.sessionFile,
+        });
+        expect(await worker.request({ type: "shutdown_host" })).toMatchObject({ success: true });
+        await worker.exited;
+      }
+      await worker?.close();
+      worker = undefined;
+      await wait(() => laneForRoute()?.pid === null, `Worker generation ${current.generation} was not released after ${
+        options.directory ? "guarded shutdown" : "idle eviction"}`);
+      expect(laneForRoute()).toMatchObject({
+        sessionId: current.sessionId, sessionFile: current.sessionFile, generation: current.generation, runtimeState: "unloaded",
+      });
+      expect(await workerProbe(registration, generationRef)).toMatchObject({
+        exitGeneration: current.generation, uncertain: false, socket: false, pidAlive: false, ownerAlive: false,
+        pid: null, sessionFile: true, sessionId: current.sessionId,
+      });
+    };
     expect(await workerProbe(registration, ref)).toMatchObject({
       memoryPreparedVersion: 1, memorySyncVersion: 1, uncertain: false, socket: true, pidAlive: true, ownerAlive: true, sessionFile: true,
       pid: lane.pid, sessionId: lane.sessionId,
@@ -236,18 +260,8 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     expectVectors([f.retained, f.learned]);
     expect(await embeddingLabels(calls)).toEqual(["learn", "retain"]);
 
-    // Let idle eviction finish instead of racing the next input against it.
     // A new owner must continue the same journal, not recreate its imported facts.
-    await worker.close();
-    worker = undefined;
-    await wait(() => laneForRoute()?.pid === null, "The first worker generation was not released after idle eviction");
-    expect(laneForRoute()).toMatchObject({
-      sessionId: lane.sessionId, sessionFile: lane.sessionFile, generation: lane.generation, runtimeState: "unloaded",
-    });
-    expect(await workerProbe(registration, ref)).toMatchObject({
-      exitGeneration: lane.generation, uncertain: false, socket: false, pidAlive: false, ownerAlive: false,
-      pid: null, sessionFile: true, sessionId: lane.sessionId,
-    });
+    await releaseGeneration(lane);
     if (options.changeOrigin) {
       options.changeOrigin(true);
       try {
@@ -267,9 +281,11 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
       "The bound remote lane did not deliver the follow-up");
     expect(messenger.sent.filter(output => output.sourceId === f.extendId && output.text === f.laterReport))
       .toEqual([expect.objectContaining({ route })]);
-    expect(laneForRoute()).toMatchObject({
+    const resumed = laneForRoute();
+    expect(resumed).toMatchObject({
       sessionId: lane.sessionId, sessionFile: lane.sessionFile, generation: resumedGeneration, remote: lane.remote,
     });
+    assert(resumed);
     await wait(() => {
       const status = memoryStatus(lane.id);
       return status?.status === "checked" && status.generation === resumedGeneration && status.skipped === 2 && status.indexed === 3;
@@ -282,7 +298,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     expect(allRows.slice(0, 2).map(row => row.id)).toEqual(initialIds);
     expect(allRows.map(({ id: _id, ...row }) => row)).toEqual([f.retained, f.learned, f.later].map(content =>
       ({ content, scope: "bank", trust: "IMPORTED", cwd: config.headCwd })));
-    await wait(() => laneForRoute()?.pid === null, "The replayed lane was not positively released after idle eviction");
+    await releaseGeneration(resumed);
     const facts = [f.retained, f.learned, f.later] as const;
     expectVectors(facts);
     expect(await embeddingLabels(calls)).toEqual(["follow-up", "learn", "retain"]);

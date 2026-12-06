@@ -1326,7 +1326,7 @@ sshTest("direct directory SSH syncs explicit project facts across different Git 
   await withDirectWorker({
     pathPlacement: true,
     nativeProfile: true,
-    config: () => ({ headCwd, remoteMemorySync: true, idleMs: 12_000 }),
+    config: () => ({ headCwd, remoteMemorySync: true }),
     async prepare({ target, head, agent, repo, git }) {
       workerHome = target;
       const workerRoot = join(target, "project"), headRoot = join(head, "project");
