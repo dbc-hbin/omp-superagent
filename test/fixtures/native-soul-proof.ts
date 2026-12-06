@@ -181,7 +181,13 @@ export async function runNativeSoulProof(options: {
     assert.equal((await head.request({ type: "set_event_filter", events: ["message_end", "agent_start"] })).success, true);
   } finally {
     offPause();
-    await writeFile(join(root, soulChildRelease), "", { mode: 0o600, flag: "wx" });
+    try {
+      // Restore terminal events before the child can finish. The filter applies
+      // to the native session, not only this test's observation connection.
+      assert.equal((await head.request({ type: "set_event_filter", events: null })).success, true);
+    } finally {
+      await writeFile(join(root, soulChildRelease), "", { mode: 0o600, flag: "wx" });
+    }
   }
   // OMP can settle the original loop at the yield or fold the result into it.
   // In the former case the bound continuation sends the final answer separately.
@@ -199,7 +205,6 @@ export async function runNativeSoulProof(options: {
     await receipt(child, soulChildWaiting);
   }
   await receipt(child, childAnswer, { id: finalChildDelivery.id });
-  assert.equal((await head.request({ type: "set_event_filter", events: null })).success, true);
   await headReply(workflow);
   for (const id of [editorUpdate.id, oneOff.id, mentorUpdate.id, steer.id]) {
     const original = originals.get(id);
