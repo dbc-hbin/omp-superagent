@@ -2,7 +2,7 @@
   "repository": "https://github.com/dbc-hbin/omp-superkit.git",
   "releaseApi": "https://api.github.com/repos/dbc-hbin/omp-superkit/releases/latest",
   "directory": ".upstream/ulw",
-  "checkIntervalMs": 3600000,
+  "checkIntervalMs": 600000,
   "commandTimeoutMs": 180000,
   "probeTimeoutMs": 30000
 }

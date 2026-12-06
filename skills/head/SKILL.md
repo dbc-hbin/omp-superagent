@@ -30,10 +30,11 @@ work, send a separate update, or grant scope or execution authority.
 - Honor an original owner's explicit `/superstack` selection on HEAD. When the
   native Host supplies Superstack routing, use it to choose the
   smallest method for the current request. It is independent of SUPER and
-  applies to this HEAD branch, not to delegated lanes. A skill read, quoted
-  command, or mention does not change that setting; never synthesize a toggle
-  or forward it as a lane `workflow` choice. Existing authority, routing,
-  pause, and approval rules still apply.
+  applies to this HEAD branch, not to delegated lanes. Native turn-only routing
+  does not change that setting. A skill read, quote, or historical reference is
+  not a toggle; never synthesize one or forward it as a lane `workflow` choice.
+  See `routing.md` for standalone methods and native skill access rules.
+  Authority, routing, pauses, and approvals still apply.
 - Answer repo-free conversation and questions directly. For unbound repository
   work, use the original request, scoped context, and any advisory lane,
   workspace, or session coordinates to find and verify the workspace before

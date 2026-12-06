@@ -180,10 +180,17 @@ try {
       assert(stack, "Native Superkit skill discovery must retain skill://superstack and its installed path");
       assert(advertisesSuperstack({ commands }, managedCommands),
         "Managed Superkit extension command /superstack is not advertised by the managed package");
-      requiredResources.push(
-        ["skill://superstack:raw", stack.filePath],
-        ["skill://superstack/references/moonshot.md:raw", join(dirname(stack.filePath), "references/moonshot.md")],
-      );
+      requiredResources.push(["skill://superstack:raw", stack.filePath]);
+      // v0.3.3 promoted the reference to a standalone native skill.
+      if (Bun.semver.satisfies(releaseTag, ">=0.3.3")) {
+        const moonshot = skills.find(skill => skill.name === "moonshot");
+        assert(moonshot, "Native Superkit skill discovery must retain skill://moonshot and its installed path");
+        requiredResources.push(["skill://moonshot:raw", moonshot.filePath]);
+      } else {
+        requiredResources.push(
+          ["skill://superstack/references/moonshot.md:raw", join(dirname(stack.filePath), "references/moonshot.md")],
+        );
+      }
     }
     for (const [index, [uri, filePath]] of requiredResources.entries()) {
       const output = await read.execute(`managed-ulw-resource-${index}`, { path: uri });

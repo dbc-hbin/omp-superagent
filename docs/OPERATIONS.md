@@ -487,18 +487,20 @@ export PATH="$PWD/.upstream/toolchain/node_modules/.bin:$PATH"
 설치에는 공식 [dbc-hbin/omp-superkit](https://github.com/dbc-hbin/omp-superkit)이 항상 포함된다.
 루트 `bun install`의 postinstall이 관리형 패키지를 준비한다. 활성화 검사는 배포된 native SDK의
 실제 prompt composition을 사용한다. 최신 레이아웃에서는 `skill://super`와 `skill://super-*`의
-지침과 포인터를 검사하고, 기존 스킬 ID도 별칭으로 해석되는지 확인한다. 이전 레이아웃의 유효한
-설치는 그대로 사용할 수 있다. omp-superkit만 다시 준비할 때는 다음을 사용한다.
+지침과 포인터를 검사한다. v0.3.3부터는 독립 스킬 `skill://moonshot`도 읽어 확인한다.
+그보다 이전 릴리스는 기존 Moonshot 참조와 SUPER 스킬 구성을 그대로 사용한다.
+omp-superkit만 다시 준비할 때는 다음을 사용한다.
 
 ```sh
 bun run prepare:ulw
 ```
 
-`upstream/super.json`에 공식 GitHub 릴리스 주소와 `checkIntervalMs: 3600000`(1시간)이 지정되어 있다.
+`upstream/super.json`에 공식 GitHub 릴리스 주소와 `checkIntervalMs: 600000`(10분)이 지정되어 있다.
 설치할 때 GitHub의 **최신 정식 릴리스**를 확인하고 배포 ZIP을 공개된 SHA-256으로 검증한다.
 릴리스되지 않은 커밋은 설치하지 않는다. production Gateway 시작에는 이미 유효한 active 설치가
 필요하다. 이를 확인하면 IPC/head를 먼저 시작하고 startup 원격 확인은 백그라운드로 수행하며,
-이후 매시간 새 릴리스를 확인해 준비·활성화한다. 느리거나 접근 불가능한 upstream 때문에 정상
+실행 중에는 10분마다 새 릴리스를 확인해 준비·활성화한다. 게이트웨이는 `--latest`로 확인하므로
+상속된 CI 테스트 버전 고정값은 자동 갱신에 적용되지 않는다. 느리거나 접근 불가능한 upstream 때문에 정상
 active가 있는 Gateway 시작을 기다리게 하지 않는다. 이는 일반 코드의 업데이트 확인이지 모델 watchdog·작업 레인 실행이나
 메신저 봇 로그인 허가가 아니다. 설치에는 PATH의 `curl`, `git`, `unzip`과 GitHub 및 의존성 다운로드용
 네트워크가 필요하다. 사용자 omp-superkit checkout, 전역 OMP 설치·설정, 공유 프롬프트 원본은 수정하지 않는다.

@@ -594,6 +594,12 @@ process.exit(await Bun.spawn([${JSON.stringify(curl)}, ...args], { stdin: "inher
   const second = await f.commit();
   await expect(f.cli([], pinnedEnv)).rejects.toThrow(`Expected Superkit release ${f.first.tag}, got ${second.tag}`);
   expect(activeManagedUlw(f.options)).toBe(f.releasePath(f.first));
+  // Gateway maintenance follows latest even with inherited CI pins.
+  expect(JSON.parse(await f.cli(["--latest"], pinnedEnv))).toMatchObject({
+    releaseTag: second.tag, upstreamReleaseTag: second.tag, error: null,
+  });
+  expect(activeManagedUlw(f.options)).toBe(f.releasePath(second));
+  expect(await readFile(join(f.releasePath(f.first), "release-only.txt"), "utf8")).toBe("published asset bytes");
 }, 60_000);
 
 test("a legacy branch installation migrates to the published package at the same commit without rewriting old files", async () => {
@@ -705,7 +711,7 @@ test("upgrades to a renamed release ZIP with canonical SUPER skills and multiple
   expect(await readFile(join(secondPath, "index.ts"), "utf8")).toBe(secondBytes);
 }, 90_000);
 
-test("native Superstack update validation requires the packaged skill, reference and exact command", async () => {
+test("native Superstack update validation requires the exact command and the release's packaged Moonshot layout", async () => {
   const f = await fixture("omp-superkit");
   // The earlier release has neither resource and remains compatible.
   await updateManagedUlw(f.options);
@@ -761,6 +767,24 @@ test("native Superstack update validation requires the packaged skill, reference
     expect((await readdir(f.managed)).filter(entry => entry.startsWith(".stage-"))).toEqual([]);
     expect((await readdir(join(f.managed, "releases"))).sort()).toEqual([f.first.sha256, valid.sha256].sort());
   }
+
+  // Native discovery uses the skill ID, not the directory name.
+  const moonshotDir = join(f.remote, "skills", "engineering-resource");
+  const moonshot = "---\nname: moonshot\ndescription: Scope an engineering target.\n---\nMeasure the equivalent outcome.\n";
+  await mkdir(moonshotDir);
+  await writeFile(join(moonshotDir, "SKILL.md"), moonshot);
+  const modern = await f.commit({ tag: "v0.3.3" });
+  await expect(updateManagedUlw(f.options)).resolves.toMatchObject({ revision: modern.revision, releaseTag: modern.tag });
+  const modernPath = activeManagedUlw(f.options);
+  expect(modernPath).toBe(f.releasePath(modern));
+  expect(await readFile(join(modernPath, "skills/engineering-resource/SKILL.md"), "utf8")).toBe(moonshot);
+
+  await rm(join(moonshotDir, "SKILL.md"));
+  await writeFile(referencePath, reference);
+  const obsolete = await f.commit({ tag: "v0.3.4" });
+  await expect(updateManagedUlw(f.options)).rejects.toThrow("skill://moonshot");
+  expect(managedUlwStatus(f.options)).toMatchObject({ releaseTag: modern.tag, upstreamReleaseTag: obsolete.tag });
+  expect(activeManagedUlw(f.options)).toBe(modernPath);
 }, 90_000);
 
 for (const [defect, rejection] of [

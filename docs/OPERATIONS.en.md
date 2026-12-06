@@ -597,21 +597,23 @@ authentication engine.
 Installation always includes the official [dbc-hbin/omp-superkit](https://github.com/dbc-hbin/omp-superkit).
 The root `bun install` postinstall prepares the managed package. Activation checks use
 actual prompt composition from the published native SDK. For the current layout, the
-checks verify the instructions and pointers for `skill://super` and `skill://super-*`
-and verify that the older skill IDs resolve as aliases. Valid installations in the
-previous layout still work. To prepare only omp-superkit again, run:
+checks verify the instructions and pointers for `skill://super` and `skill://super-*`.
+From v0.3.3, they also read the standalone `skill://moonshot`; older releases
+keep their original Moonshot reference and SUPER skill layout. To prepare only
+omp-superkit again, run:
 
 ```sh
 bun run prepare:ulw
 ```
 
 `upstream/super.json` specifies the official GitHub release source and
-`checkIntervalMs: 3600000` (one hour). Installation checks GitHub's **latest stable
+`checkIntervalMs: 600000` (ten minutes). Installation checks GitHub's **latest stable
 release** and verifies its packaged ZIP against the published SHA-256. Unreleased
 commits are not installed. A production Gateway needs a
 valid active installation before startup. Once it confirms that, it starts IPC and the
-head first, checks the remote in the background, and then checks hourly for new releases
-to prepare and activate. A slow or unreachable upstream does not delay startup if the
+head first, checks the remote in the background, and then checks every ten minutes
+while running. The Gateway uses `--latest`, so an inherited CI test pin does not
+freeze managed updates. A slow or unreachable upstream does not delay startup if the
 Gateway already has a valid active installation. Ordinary code checks for updates; this
 is not a model watchdog, does not run a work lane, and does not authorize messenger bot
 login. Preparation needs `curl`, `git`, and `unzip` on PATH, and network access for

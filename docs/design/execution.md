@@ -879,9 +879,14 @@ without depending on preset wording. The probe checks that native discovery
 resolves the canonical commands and skills, and that workflow pointers
 identify the invoked command and its discovered skill rather than a fixed
 directory name. Official releases from v0.1.0 onward must also retain the
-managed `/superstack` command and resolve the skill and its Moonshot reference
-through native `read`. The absence of both the command and the skill cannot
-make a release skip this check. At
+managed `/superstack` command and resolve its skill through native `read`.
+From v0.3.3, the probe also reads the standalone `skill://moonshot`; for older
+releases it reads `skill://superstack/references/moonshot.md`. Missing resources
+cannot make a release skip these checks. The HEAD and lane contracts follow
+the native routing of [Superkit v0.3.3 (`e7bec90`)](https://github.com/dbc-hbin/omp-superkit/tree/e7bec90001aa90dc955970696d8035d8bd04ade9):
+Superstack controls access to pstack procedures; standalone Moonshot does not
+inherit that gate or start a goal. Superagent keeps its own route and approval
+rules and does not ship copies of those procedures. At
 [upstream `7078efa`](https://github.com/dbc-hbin/omp-superkit/commit/7078efa148)
 Superkit removed the legacy aliases and switched pointer tags to canonical
 names. [v0.2.2](https://github.com/dbc-hbin/omp-superkit/tree/93982d9fe30e2a68611c82b8f87fbdeb82dc635e)
@@ -896,6 +901,8 @@ packages or rewrite a user's checkout or global settings.
 A production Gateway requires a valid active installation before adapter
 activation. With that installation in place, startup does not wait for the remote.
 Startup and periodic update checks run in ordinary code, not a model turn.
+The Gateway selects the official latest stable release with `--latest` on its
+startup check and every ten minutes while running, independent of CI test pins.
 Every **new Host** resolves the active revision; a running Host or reconnect
 keeps its existing immutable package. Before the owner exposes its socket, the
 root session checks every manifest entry against the active extensions in its own

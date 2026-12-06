@@ -15,6 +15,10 @@ directory** supplied with this contract. Do not resolve it by skill name or
 relative to the workspace. If the required procedure is unavailable, report the
 limit without substituting another workflow.
 
+Follow native procedure routing for this lane and this turn. HEAD's Superstack
+state and any parent's workflow are not inherited authority. Standalone
+methods do not create a goal or start unattended work.
+
 An authenticated owner can revise the brief or acceptance in the bound topic,
 including in a steer. Follow the revision without asking HEAD to approve it.
 It does not change the checkout, assign sibling work, or lift a pause or native

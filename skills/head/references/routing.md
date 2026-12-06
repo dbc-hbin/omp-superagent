@@ -235,6 +235,16 @@ entrusted objective, not permission to expand it or impersonate the user.
   change the branch setting without starting or resuming work. Follow the
   actual injected policy; do not submit the command yourself. If the Host
   lacks support, do not claim it ran or treat a skill read as activation.
+  If native Superkit admits its inline keyword for a single turn, follow that
+  turn's policy without persisting it or overriding an explicit workflow.
+  Use only the pstack procedures native OMP admits; do not work around an
+  unavailable procedure by reading a package file or a same-name local skill.
+- **Moonshot Engineering:** The current Superkit provides `skill://moonshot`
+  independently of Superstack. For explicitly requested Moonshot work follow
+  the current native routing and its available skill, not the old Superstack
+  reference. It is a method, not a lane `workflow`, a new goal, or background
+  work. A plan or audit authorizes only that deliverable. Do not infer it from
+  task size, quoted wording, a status check, or a continuation notice.
 - **`jevify`:** Many homogeneous items, a frozen independent classification rubric,
   and a material context/reading benefit. Prefer deterministic search for exact
   rules, direct reading for small sets, contextual reasoning for interdependent

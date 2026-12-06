@@ -194,6 +194,7 @@ impl Ulw {
         command
             .arg("--no-env-file")
             .arg(config.root.join("scripts/prepare-super.ts"))
+            .arg("--latest")
             .current_dir(&config.root)
             .env_clear()
             .envs(config.head_environment())

@@ -326,6 +326,12 @@ try {
   const read = session.getToolByName("read")!;
   const readText = async (uri: string) => (await read.execute(`native-read-${uri}`, { path: uri }))
     .content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
+  if (superkit?.version && Bun.semver.satisfies(superkit.version, ">=0.3.3")) {
+    const moonshot = discovered.find(skill => skill.name === "moonshot");
+    assert(moonshot?.filePath.startsWith(superkit.packagePath + path.sep));
+    assert.equal(await readText("skill://moonshot:raw"), await fs.readFile(moonshot.filePath, "utf8"));
+    assert.deepEqual(sessionManager.getBranch(), branchBefore, "Reading standalone Moonshot must not toggle Superstack or arm work");
+  }
   if (shadowHead) assert.equal(await readText("skill://superagent-head/references/routing.md:raw"),
     await fs.readFile(path.join(shadowDirectory, "references/routing.md"), "utf8"));
   if (shadowLane) assert.equal(await readText("skill://superagent-lane/references/workflow.md:raw"),
