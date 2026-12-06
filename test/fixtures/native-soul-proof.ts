@@ -12,7 +12,7 @@ import type { GatewayService } from "../oracles/bun-gateway/gateway";
 import { waitForFixtureProcessExit } from "./host-fixture-processes";
 import { nativeRequestEnvelope } from "./native-request-envelope";
 import {
-  assertSoulProviderRows, soulCases, soulChildRelease, soulDigest, soulKickoff, soulProfiles, soulSteerEntered, soulSteerRelease,
+  assertSoulProviderRows, soulCases, soulChildRelease, soulChildWaiting, soulDigest, soulKickoff, soulProfiles, soulSteerEntered, soulSteerRelease,
   soulText, soulVoiceClose, soulVoiceOpen, soulWitnessFile, type SoulProviderWitness,
 } from "./native-soul-cases";
 import { nativeJournalDispatches } from "./native-tool-transport";
@@ -183,7 +183,22 @@ export async function runNativeSoulProof(options: {
     offPause();
     await writeFile(join(root, soulChildRelease), "", { mode: 0o600, flag: "wx" });
   }
-  await receipt(child, `HEAD:${child.id}`);
+  // OMP can settle the original loop at the yield or fold the result into it.
+  // In the former case the bound continuation sends the final answer separately.
+  const childAnswer = `HEAD:${child.id}`;
+  let finalChildDelivery: OutputRecord | undefined;
+  await until(() => {
+    finalChildDelivery = messenger.sent.find(output => output.sourceId === child.id && output.text === childAnswer);
+    return finalChildDelivery !== undefined;
+  }, "the native child final result has reached its owner");
+  assert(finalChildDelivery);
+  if (finalChildDelivery.id !== `${child.id}:answer`) {
+    const prefix = `${child.id}:job-result:`;
+    assert(finalChildDelivery.id.startsWith(prefix));
+    assert.match(finalChildDelivery.id.slice(prefix.length), /^[a-f0-9]{24}$/);
+    await receipt(child, soulChildWaiting);
+  }
+  await receipt(child, childAnswer, { id: finalChildDelivery.id });
   assert.equal((await head.request({ type: "set_event_filter", events: null })).success, true);
   await headReply(workflow);
   for (const id of [editorUpdate.id, oneOff.id, mentorUpdate.id, steer.id]) {

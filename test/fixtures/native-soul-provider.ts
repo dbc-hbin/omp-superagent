@@ -8,7 +8,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { nativeRequestEnvelope } from "./native-request-envelope";
 import {
-  soulCases, soulChildAnswer, soulChildRelease, soulChildTask, soulDigest, soulKickoff, soulLaneResult, soulSteeredResult,
+  soulCases, soulChildAnswer, soulChildRelease, soulChildTask, soulChildWaiting, soulDigest, soulKickoff, soulLaneResult, soulSteeredResult,
   soulSteerEntered, soulSteerRelease, soulText, soulVoiceClose, soulVoiceOpen, soulWitnessFile, type SoulProviderWitness,
 } from "./native-soul-cases";
 import { nativeToolExchanges, nativeToolTurn } from "./native-tool-transport";
@@ -153,7 +153,7 @@ export default function nativeSoulProvider(pi: ExtensionAPI): void {
         const task = turn.executions.find(call => call.name === "task");
         if (!task) return invoke("task", { agent: "task", task: soulChildTask, solutionSpace: "A read-only inspection." });
         if (!JSON.stringify(context.messages.slice(index + 1)).includes(soulChildAnswer))
-          return { content: ["Waiting for the native child."] };
+          return { content: [soulChildWaiting] };
         return { content: [`HEAD:${requestId}`] };
       }
     }

@@ -20,6 +20,7 @@ export const soulVoiceClose = "</superagent-reply-voice>";
 export const soulKickoff = "I will inspect the authorized local workspace in this thread.";
 export const soulChildTask = "Inspect the isolated child model's available capabilities and report them.";
 export const soulChildAnswer = "The native child inspection is complete.";
+export const soulChildWaiting = "Waiting for the native child.";
 export const soulChildRelease = "soul-child-release";
 export const soulLaneResult = "The native lane finished its manager assignment.";
 export const soulSteeredResult = "The native lane incorporated the bound follow-up into its manager result.";
