@@ -13,5 +13,5 @@ export function parseDiscordCommand(name: string, options: unknown): string | nu
   if (Object.keys(value).some(key => key !== "name" && key !== "type" && key !== "value") ||
     value.name !== "text" || value.type !== ApplicationCommandOptionType.String || typeof value.value !== "string") return null;
   const text = value.value.trim();
-  return `/${name}${text ? ` ${text}` : ""}`;
+  return `/${name}${text ? ` ${name === "repair" ? value.value : text}` : ""}`;
 }

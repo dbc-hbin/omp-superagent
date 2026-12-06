@@ -6,7 +6,7 @@ import { parseDiscordCommand } from "./oracles/bun-gateway/discord-commands.ts";
 describe("Discord command catalog", () => {
   test("registers only supported Superagent commands for guild installs and owner bot DMs", () => {
     expect(DISCORD_COMMANDS.map(command => command.name)).toEqual([
-      "help", "head", "status", "restart", "context", "usage", "cron", "resume", "resolve", "main", "model", "effort", "fast", "compact", "stop", "new",
+      "help", "head", "status", "repair", "restart", "context", "usage", "cron", "resume", "resolve", "main", "model", "effort", "fast", "compact", "stop", "new",
       "usage-reset",
     ]);
     for (const command of DISCORD_COMMANDS) {
@@ -16,7 +16,7 @@ describe("Discord command catalog", () => {
       expect(command.contexts).toEqual([InteractionContextType.Guild, InteractionContextType.BotDM]);
       expect(command.integration_types).toEqual([ApplicationIntegrationType.GuildInstall]);
       expect(parseDiscordCommand(command.name, [])).toBe(`/${command.name}`);
-      if (["head", "model", "effort", "compact", "stop", "new", "resolve", "cron"].includes(command.name)) {
+      if (["head", "repair", "model", "effort", "compact", "stop", "new", "resolve", "cron"].includes(command.name)) {
         expect(command.options).toEqual([{
           name: "text", type: ApplicationCommandOptionType.String, description: expect.any(String), required: false,
         }]);
@@ -27,6 +27,13 @@ describe("Discord command catalog", () => {
 
   test.each(["head", "model", "effort", "compact", "stop", "new", "resolve", "cron"])("/%s preserves free text and multiline instructions", name => {
     expect(parseDiscordCommand(name, [{ name: "text", type: ApplicationCommandOptionType.String, value: "  first line\nsecond line  " }])).toBe(`/${name} first line\nsecond line`);
+  });
+
+  test("/repair preserves the original answer body and accepts a blank invocation", () => {
+    const text = { name: "text", type: ApplicationCommandOptionType.String };
+    const body = "  answer ticket two  words\nnext line  ";
+    expect(parseDiscordCommand("repair", [{ ...text, value: body }])).toBe(`/repair ${body}`);
+    expect(parseDiscordCommand("repair", [{ ...text, value: " \n " }])).toBe("/repair");
   });
 
   test("Discord usage, usage-reset and fast reject stale options", () => {
