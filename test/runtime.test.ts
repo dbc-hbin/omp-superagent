@@ -4856,7 +4856,8 @@ describe("same-HEAD evidence recovery", () => {
     expect(main.prompts).toHaveLength(1);
   });
 
-  test("an uncertain ordinary HEAD message holds only its own conversation; another conversation proceeds without replay", async () => {
+  test.each(["clear", "hasPendingAsyncWork", "hasOwnedRunningWork", "paused goal"] as const)(
+    "an uncertain ordinary HEAD message holds only its own conversation; another conversation waits for native idle (%s)", async activity => {
     const instance = fixture();
     const { runtime, main, store, messenger } = instance;
     main.journalLeaf = true;
@@ -4874,7 +4875,20 @@ describe("same-HEAD evidence recovery", () => {
     await admit(runtime, headMessage("same-conversation", route("refused-route")));
     await messenger.whenSent(2);
     expect(messenger.sent[1]).toMatchObject({ id: "same-conversation:head-held:tool-then-refusal", route: route("refused-route") });
+    if (activity !== "clear") main.beforeCursor = () => {
+      main.beforeCursor = undefined;
+      if (activity === "paused goal") main.state.goal = { enabled: false, mode: "active", goal: { id: "late-goal", status: "paused" } };
+      else main.state[activity] = true;
+    };
     await admit(runtime, headMessage("other-conversation", route("other-route")));
+    if (activity !== "clear") {
+      expect(store.input("other-conversation")?.state).toBe("pending");
+      expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id]);
+      main.state.hasPendingAsyncWork = false;
+      main.state.hasOwnedRunningWork = false;
+      main.state.goal = null;
+      await runtime.kick();
+    }
     await main.whenPrompts(2);
     const other = store.input("other-conversation");
     expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id, other?.requestId ?? "missing"]);
@@ -4930,7 +4944,7 @@ describe("same-HEAD evidence recovery", () => {
     const { runtime, main, store } = instance;
     const id = heldRefusal(instance, [late]);
     await runtime.start();
-    await admit(runtime, headMessage("after-unproven-restart"));
+    await admit(runtime, headMessage("after-unproven-restart", route("original-recovery-route")));
     expect(store.input(id)?.state).toBe("uncertain");
     expect(store.input("after-unproven-restart")?.state).toBe("pending");
     expect(main.prompts).toEqual([]);
@@ -4960,7 +4974,7 @@ describe("same-HEAD evidence recovery", () => {
       }), timestamp: new Date(now - 1).toISOString() },
     );
     await runtime.start();
-    await admit(runtime, headMessage("after-unsafe-quota"));
+    await admit(runtime, headMessage("after-unsafe-quota", scenario === "prior tool execution" ? route("other-route") : route("original-recovery-route")));
     expect(store.input(id)?.state).toBe("uncertain");
     expect(store.input("after-unsafe-quota")?.state).toBe("pending");
     expect(main.prompts).toEqual([]);
@@ -5108,7 +5122,7 @@ describe("same-HEAD evidence recovery", () => {
       store.settle(id, "uncertain");
     };
     makeBlocker("blocker-1");
-    store.receive(headMessage("waiting-1", route("later-route")), "main", { "user-source:waiting-1": "true" });
+    store.receive(headMessage("waiting-1", route("failed-route")), "main", { "user-source:waiting-1": "true" });
     const waiting = store.input("waiting-1");
     if (!waiting) throw new Error("waiting input was not recorded");
     const notifier: { noticeHeadHold: (input: typeof waiting) => void } = runtime as unknown as typeof notifier;

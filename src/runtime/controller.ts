@@ -1268,7 +1268,7 @@ export class Superagent {
         || owner.sessionId !== state.sessionId || owner.sessionFile !== state.sessionFile
         || owner.cursor !== null && typeof owner.cursor !== "string") continue;
       const evidence = headRecoveryEvidence(entries, owner);
-      this.markSharedHeadHold(input.id, evidence);
+      this.markSharedHeadHold(input.id, !!evidence?.quotaLikeFailure);
       const stack = this.headSuperstack(input);
       if (stack?.kind === "enable" || stack?.kind === "off") {
         // A generic no-agent receipt proves processing, not the branch state.
@@ -1416,8 +1416,8 @@ export class Superagent {
    * Persisted before the uncertain settlement so the pump never sees the
    * input without it.
    */
-  private markSharedHeadHold(inputId: string, evidence: ReturnType<typeof headRecoveryEvidence>, quota = false): void {
-    if ((quota || evidence?.settledToolFreeError && !evidence.toolFreeFailure) && !this.store.getMeta(`head:shared-hold:${inputId}`))
+  private markSharedHeadHold(inputId: string, quota: boolean): void {
+    if (quota && !this.store.getMeta(`head:shared-hold:${inputId}`))
       this.store.setMeta(`head:shared-hold:${inputId}`, "quota");
   }
 
@@ -8744,6 +8744,7 @@ export class Superagent {
       if (!this.current(live) || live.input !== owner || version !== live.nativeVersion
         || !this.promptIdle(live, confirmed, input) || confirmed.isStreaming || confirmed.isCompacting
         || confirmed.pendingUiRequests?.length || this.store.approvals("main").length
+        || this.store.hasInput("main", "uncertain") && !this.recoveryIdle(confirmed)
         || this.restartFence() || this.headRecoveryActive() || this.headStopping || this.headCompaction || this.pendingHeadModel()
         || confirmedInput?.state !== "pending" || confirmedInput.target !== live.id || this.kickoffHeld(live.id)) return;
       if (!this.prWatcher.canConsume(confirmedInput)) {
@@ -9490,7 +9491,7 @@ export class Superagent {
       if (!confirmed?.isSettled) return;
       toolFree = confirmed.hostPid === state.hostPid && this.recoveryIdle(confirmed)
         && this.recoveryControllerIdle() && this.toolFreeHeadFailure(input.id, evidence);
-      if (!toolFree) this.markSharedHeadHold(input.id, evidence, !!result?.quota);
+      if (!toolFree) this.markSharedHeadHold(input.id, !!result?.quota || !!evidence?.quotaLikeFailure);
     }
     let stackOutcome: ReturnType<typeof superstackControlOutcome> | undefined;
     if (input && outcome === "completed") {

@@ -299,7 +299,7 @@ export function headRecoveryEvidence(entries: unknown[], owner: RecoveryJournalO
   const entryIds = [...new Set(selected.map(entry => String(entry.id)))];
   const proof = { entryIds, receiptStatus: String(frame.status), latestRunStatus: latestRunStatus ?? null,
     outcome: outcome ?? null };
-  return { ...proof, settledToolFreeError, toolFreeFailure, quotaFailure, boundary: String(journal[end]!.id),
+  return { ...proof, settledToolFreeError, toolFreeFailure, quotaFailure, quotaLikeFailure, boundary: String(journal[end]!.id),
     fingerprint: createHash("sha256").update(JSON.stringify(slice.map(entry => [
       entry.id, entry.type, entry.customType,
       matches(entry, "rpc_prompt_result") ? object(entry.data).frame : null,

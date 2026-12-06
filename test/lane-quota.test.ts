@@ -222,11 +222,12 @@ test("a settled quota failure proves no tool effects without relaxing the HEAD q
       data: { ...run, frame: { id: owner.requestId, status: "error", agentInvoked: true, sessionSettled: true, error: codexError } } },
   ];
   expect(headRecoveryEvidence(entries, owner)).toMatchObject({
-    settledToolFreeError: true, toolFreeFailure: false, quotaFailure: { model: { provider: codexError.provider, id: codexError.model } },
+    settledToolFreeError: true, toolFreeFailure: false, quotaLikeFailure: true,
+    quotaFailure: { model: { provider: codexError.provider, id: codexError.model } },
   });
   const tool = { id: "tool", type: "custom", customType: "tool_execution_start" };
   expect(headRecoveryEvidence([...entries.slice(0, 2), tool, ...entries.slice(2)], owner)).toMatchObject({
-    settledToolFreeError: false, toolFreeFailure: false, quotaFailure: null,
+    settledToolFreeError: false, toolFreeFailure: false, quotaFailure: null, quotaLikeFailure: true,
   });
 });
 
