@@ -589,6 +589,19 @@ Later `lane_message` instructions are HEAD-authored text,
 not Slack input. Neither interpretation changes the original receipt used for
 redelivery.
 
+Operator-configured Discord chips (`discord.chips`) are additional application
+commands with a required request option. Like other commands, the Gateway
+checks the application and owner before it reads options, and applies the
+usual route checks. It expands a chip into the text the owner could have typed:
+a fixed prefix followed by the request, or
+`/<skill> <request>` for a listed skill choice. That text is admitted as an
+ordinary original interaction input; there is no separate chip flag, toggle or
+activation path. HEAD reads a leading workflow keyword in it with the same
+parser and `user` provenance as typed text. Chips cannot reuse a catalog name
+or begin with a catalog control. An unconfigured, changed or malformed chip is
+stale and admits nothing. Registration verifies chip options and choices with
+the same authoritative readback as the shared catalog.
+
 `/fast` is an owner control on the shared HEAD, even from a bound topic.
 It opens an argumentless menu showing the current mode (`off`, `on` or `ultra`).
 Choosing a mode displays the proposed change and Confirm, Back and Cancel.

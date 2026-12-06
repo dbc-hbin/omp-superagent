@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::commands::discord_accepts_text;
+use crate::commands::{DiscordChips, discord_accepts_text};
 
 use super::{
     Effect, State,
@@ -26,12 +26,19 @@ struct OptionValue {
     value: String,
 }
 
-fn command(data: &Value) -> Option<String> {
+fn command(data: &Value, chips: Option<&DiscordChips>) -> Option<String> {
     let command = ChatCommand::deserialize(data).ok()?;
     if command.kind != 1 {
         return None;
     }
-    let accepts_argument = discord_accepts_text(&command.name)?;
+    let Some(accepts_argument) = discord_accepts_text(&command.name) else {
+        // Chips cannot shadow a control: the catalog is matched first.
+        if command.options.iter().any(|option| option.kind != 3) {
+            return None;
+        }
+        let options: Vec<_> = command.options.iter().map(|option| (option.name.as_str(), option.value.as_str())).collect();
+        return chips?.invocation(&command.name, &options);
+    };
     match command.options.as_slice() {
         [] => Some(format!("/{}", command.name)),
         [option] if command.name == "repair" && accepts_argument && option.kind == 3 && option.name == "text" => {
@@ -71,7 +78,7 @@ impl State {
         {
             return deny("Only the configured owner can use Superagent commands.").await;
         }
-        let Some(text) = interaction.data.as_ref().and_then(command) else {
+        let Some(text) = interaction.data.as_ref().and_then(|data| command(data, self.config.chips.as_ref())) else {
             return deny("This Superagent command or its options are unsupported or stale; nothing was admitted.").await;
         };
         if !ready {

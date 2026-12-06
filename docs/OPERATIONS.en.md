@@ -749,6 +749,55 @@ is uncertain, the command is not replayed automatically. Check state before repe
 same change. See [Discord's interactions documentation](https://docs.discord.com/developers/interactions/receiving-and-responding)
 for the API contract.
 
+#### Discord chips (optional)
+
+Chips are owner shortcuts that appear in Discord's `/` list. Each chip is a separate
+application command with a required request field. When the owner sends one, the Gateway
+builds the text the owner could have typed and admits it exactly like that typed message.
+A chip is one-shot: nothing stays enabled after the request is accepted. Configure chips in
+`discord.chips`; without that block, no chip is registered and a chip invocation is
+rejected as unsupported. The [configuration example](../config.example.json) contains
+these Korean sample chips:
+
+| Command | Text admitted for `요청: …` |
+| --- | --- |
+| `/sa-분석` | `로그·코드·기록을 직접 확인해 분석하고, 확인한 것과 추정을 나눠서 보고해: …` |
+| `/sa-문샷` | `/superstack Moonshot: …` |
+| `/sa-고치기` | `/super 원인을 찾아 고치고, 시험으로 확인한 뒤 결과를 보고해: …` |
+| `/sa-스킬 스킬:<choice>` | `/<choice> …`, for example `/super-plan …` or `/hyperplan …` |
+
+```json
+"chips": {
+  "requestOption": { "name": "요청", "description": "SA에게 맡길 요청" },
+  "skillOption": { "name": "스킬", "description": "요청을 시작할 스킬" },
+  "commands": [
+    { "name": "sa-문샷", "description": "…", "prefix": "/superstack Moonshot: " },
+    { "name": "sa-스킬", "description": "…", "skills": ["super", "super-plan", "hyperplan"] }
+  ]
+}
+```
+
+- Each command has a `name` (lowercase Discord command name, up to 32 characters), a
+  `description` (up to 100 characters), and exactly one of `prefix` or `skills`. A prefix chip
+  admits `prefix + request`; a skills chip admits `/<skill> <request>` for one of up to 25
+  listed choices. `requestOption` and `skillOption` name the two fields and default to
+  `request` and `skill`.
+- Names must not repeat a Superagent command or another chip. A prefix or skill choice
+  cannot start a Superagent control such as `/stop` or `/restart`.
+- Workflow selection is the same as for typed text: a leading `/super`, `/super-plan`,
+  `/super-run`, `/super-loop`, `/super-graph` or `/super-research` selects that workflow with the
+  owner's provenance, and a leading `/superstack` follows the HEAD Superstack rules. Other
+  choices such as `/hyperplan` or `/review-work` are an explicit request to use that skill,
+  not a native mode switch, just as when typed.
+- Chips follow the same owner, application, allowed guild, channel, thread and 1:1 DM checks
+  as the other commands. A non-owner, an unlisted skill, an empty request or extra options
+  are rejected privately and nothing is admitted.
+- `discord-commands` registers configured chips after the shared commands, verifies their
+  options and choices in the readback, and treats chip names as supported when checking guild
+  shadows. After changing `discord.chips`, restart the Gateway with the new configuration and
+  run `discord-commands` again; until then, the Gateway rejects changed chips as stale.
+- `setup` does not copy the sample chips into a new configuration.
+
 ### 2.2 Telegram
 
 1. Create a bot with the official [BotFather](https://core.telegram.org/bots/features#botfather)

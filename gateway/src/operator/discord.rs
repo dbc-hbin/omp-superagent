@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{Api, redact};
-use crate::commands::discord_catalog as catalog;
+use crate::commands::{DiscordChips, discord_catalog as catalog};
 
 const CURRENT_USER: &str = "/users/%40me";
 const AGENT: &str = concat!(
@@ -34,6 +34,8 @@ struct CommandRequest<'a> {
     apply: bool,
     #[serde(borrow)]
     allowed_guild_ids: Vec<&'a str>,
+    #[serde(default)]
+    chips: Option<DiscordChips>,
 }
 
 #[derive(Deserialize)]
@@ -80,8 +82,10 @@ fn parse_registrations(
     Some(rows)
 }
 
-fn supported(row: &Registration) -> bool {
-    row.kind == 1 && catalog().iter().any(|command| command.name == row.name)
+fn supported(row: &Registration, chips: Option<&DiscordChips>) -> bool {
+    row.kind == 1
+        && (catalog().iter().any(|command| command.name == row.name)
+            || chips.is_some_and(|chips| chips.find(&row.name).is_some()))
 }
 
 fn summary(row: &Registration, token: &str) -> Value {
@@ -92,20 +96,27 @@ fn text_option(description: &str) -> Value {
     json!({ "type": 3, "name": "text", "description": description, "required": false })
 }
 
-fn definitions() -> Vec<Value> {
-    catalog()
-        .iter()
-        .map(|command| {
-            let mut row = json!({
-                "type": 1, "name": command.name, "description": command.description,
-                "contexts": [0, 1], "integration_types": [0],
-            });
-            if let Some(text) = command.text {
-                row["options"] = json!([text_option(text)]);
-            }
-            row
-        })
-        .collect()
+fn command_row(name: &str, description: &str) -> Value {
+    json!({
+        "type": 1, "name": name, "description": description,
+        "contexts": [0, 1], "integration_types": [0],
+    })
+}
+
+fn definitions(chips: Option<&DiscordChips>) -> Vec<Value> {
+    let controls = catalog().iter().map(|command| {
+        let mut row = command_row(command.name, command.description);
+        if let Some(text) = command.text {
+            row["options"] = json!([text_option(text)]);
+        }
+        row
+    });
+    let shortcuts = chips.into_iter().flat_map(|chips| chips.commands.iter().map(move |chip| {
+        let mut row = command_row(&chip.name, &chip.description);
+        row["options"] = chips.options(chip);
+        row
+    }));
+    controls.chain(shortcuts).collect()
 }
 
 fn empty_localizations(value: &Value) -> bool {
@@ -128,23 +139,50 @@ fn exact_text_option(value: &Value, description: &str) -> bool {
         })
 }
 
-fn exact_definitions(rows: &[Registration]) -> bool {
+/// Every planned key must read back unchanged; Discord may add only default-valued keys.
+fn exact_planned(actual: &Value, planned: &Value) -> bool {
+    let (Some(actual), Some(planned)) = (actual.as_object(), planned.as_object()) else {
+        return false;
+    };
+    planned.iter().all(|(key, value)| match (key.as_str(), actual.get(key)) {
+        ("choices", Some(choices)) => exact_list(choices, value),
+        (_, found) => found == Some(value),
+    }) && actual.iter().all(|(key, value)| planned.contains_key(key) || match key.as_str() {
+        "required" | "autocomplete" => value.as_bool() == Some(false),
+        "name_localizations" | "description_localizations" => empty_localizations(value),
+        "options" | "choices" | "channel_types" => value.as_array().is_some_and(Vec::is_empty),
+        _ => false,
+    })
+}
+
+fn exact_list(actual: &Value, planned: &Value) -> bool {
+    matches!((actual.as_array(), planned.as_array()), (Some(actual), Some(planned))
+        if actual.len() == planned.len() && actual.iter().zip(planned).all(|(a, p)| exact_planned(a, p)))
+}
+
+fn exact_definitions(rows: &[Registration], chips: Option<&DiscordChips>) -> bool {
+    let chip_count = chips.map_or(0, |chips| chips.commands.len());
     // Inspection already established uniqueness by (type, name).
-    rows.len() == catalog().len()
+    rows.len() == catalog().len() + chip_count
         && rows.iter().all(|row| {
-            let Some(command) = catalog().iter().find(|command| command.name == row.name) else {
-                return false;
-            };
             let fields = &row.fields;
             let options = fields.get("options").and_then(Value::as_array);
+            let exact_options = if let Some(command) = catalog().iter().find(|command| command.name == row.name) {
+                row.description == command.description
+                    && match command.text {
+                        None => options.is_none_or(Vec::is_empty),
+                        Some(description) => options.is_some_and(|items| {
+                            matches!(items.as_slice(), [option] if exact_text_option(option, description))
+                        }),
+                    }
+            } else if let Some((chips, chip)) = chips.and_then(|chips| Some((chips, chips.find(&row.name)?))) {
+                row.description == chip.description
+                    && fields.get("options").is_some_and(|options| exact_list(options, &chips.options(chip)))
+            } else {
+                false
+            };
             row.kind == 1
-                && row.description == command.description
-                && match command.text {
-                    None => options.is_none_or(Vec::is_empty),
-                    Some(description) => options.is_some_and(|items| {
-                        matches!(items.as_slice(), [option] if exact_text_option(option, description))
-                    }),
-                }
+                && exact_options
                 && fields.get("contexts").and_then(Value::as_array).is_some_and(|items| {
                     matches!(items.as_slice(), [a, b]
                         if matches!((a.as_u64(), b.as_u64()), (Some(0), Some(1)) | (Some(1), Some(0))))
@@ -276,7 +314,13 @@ fn bot_id(value: &Value) -> Option<&str> {
 
 async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
     let request = CommandRequest::deserialize(req).map_err(|_| INSPECTION)?;
-    if request.allowed_guild_ids.iter().any(|id| !snowflake(id)) {
+    let chips = request.chips.as_ref();
+    let mut chip_names = HashSet::new();
+    if request.allowed_guild_ids.iter().any(|id| !snowflake(id))
+        || chips.is_some_and(|chips| chips.commands.iter().any(|chip| {
+            catalog().iter().any(|command| command.name == chip.name) || !chip_names.insert(chip.name.as_str())
+        }))
+    {
         return Err(INSPECTION);
     }
     let mut discord = Discord::new(api);
@@ -299,14 +343,14 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
         let rows = discord.get(Route::GuildCommands, &path).await
             .and_then(|value| parse_registrations(value, id, Some(guild)))
             .ok_or(INSPECTION)?;
-        let shadowing: Vec<_> = rows.iter().filter(|row| supported(row)).map(|row| summary(row, &api.bot)).collect();
+        let shadowing: Vec<_> = rows.iter().filter(|row| supported(row, chips)).map(|row| summary(row, &api.bot)).collect();
         shadowed |= !shadowing.is_empty();
         guilds.push(json!({
             "guildId": guild, "registrations": rows.iter().map(|row| summary(row, &api.bot)).collect::<Vec<_>>(),
             "shadowing": shadowing,
         }));
     }
-    let planned = definitions();
+    let planned = definitions(chips);
     // Names alone cannot tell an operator why Discord offers no argument field.
     let text_option_drift: Vec<_> = catalog().iter().filter_map(|command| {
         let description = command.text?;
@@ -335,7 +379,7 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
         let readback = discord.get(Route::GlobalCommands, &global_path).await
             .and_then(|value| parse_registrations(value, id, None))
             .ok_or(READBACK)?;
-        if !exact_definitions(&readback) {
+        if !exact_definitions(&readback, chips) {
             return Err(READBACK);
         }
         ("applied", "Global command overwrite verified by authoritative GET: exact supported Superagent names, types, descriptions, options, contexts, and guild-only installation. Obsolete global registrations were removed; guild registrations were not changed. No Gateway or native runtime was started.")
@@ -344,7 +388,7 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
         "status": status, "applicationId": id, "botId": id, "plannedGlobal": planned,
         "preApplyTextOptionDrift": text_option_drift,
         "currentGlobal": current.iter().map(|row| summary(row, &api.bot)).collect::<Vec<_>>(),
-        "obsoleteGlobal": current.iter().filter(|row| !supported(row)).map(|row| summary(row, &api.bot)).collect::<Vec<_>>(),
+        "obsoleteGlobal": current.iter().filter(|row| !supported(row, chips)).map(|row| summary(row, &api.bot)).collect::<Vec<_>>(),
         "guilds": guilds, "note": note,
     }))
 }

@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { physicalRoute, type Platform, type Route } from "../contracts";
 import { resolveOmpCommand } from "../omp/installed-omp";
 import { groupRoom, parseGroupRooms, type GroupRoom } from "../group/group-policy";
+import { MESSENGER_COMMAND_CATALOG } from "../messaging/messenger-commands";
 
 export interface DiscordConfig {
   tokenEnv: string;
@@ -14,6 +15,20 @@ export interface DiscordConfig {
   readonly allowCrossChannelThreads?: boolean;
   readonly crossChannelThreadScope?: "allowlist" | "guild";
   voice?: DiscordVoiceConfig;
+  readonly chips?: DiscordChips;
+}
+
+export interface DiscordChipOption {
+  readonly name: string;
+  readonly description: string;
+}
+
+/** Owner shortcuts registered as Discord application commands; each expands to ordinary owner text. */
+export interface DiscordChips {
+  readonly requestOption: DiscordChipOption;
+  readonly skillOption: DiscordChipOption;
+  readonly commands: readonly ({ readonly name: string; readonly description: string }
+    & ({ readonly prefix: string } | { readonly skills: readonly string[] }))[];
 }
 
 type DiscordVoiceSessionConfig = {
@@ -116,6 +131,72 @@ function tokenEnv(value: unknown, name: string): string {
   const result = text(value, name);
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(result)) throw new Error(`${name} must name an environment variable`);
   return result;
+}
+
+// Discord's chat-input naming rule, restricted to scripts without case.
+const discordCommandName = /^[-_\p{L}\p{N}]{1,32}$/u;
+
+function discordName(value: unknown, name: string): string {
+  const result = text(value, name);
+  if (!discordCommandName.test(result) || result !== result.toLowerCase())
+    throw new Error(`${name} must be a lowercase Discord command name of at most 32 characters`);
+  return result;
+}
+
+function discordDescription(value: unknown, name: string): string {
+  const result = text(value, name);
+  if (result.trim() !== result || [...result].length > 100) throw new Error(`${name} must be trimmed and at most 100 characters`);
+  return result;
+}
+
+function chipOption(value: unknown, name: string, fallback: DiscordChipOption): DiscordChipOption {
+  if (value === undefined) return fallback;
+  const option = record(value, name);
+  const unknown = Object.keys(option).find(key => key !== "name" && key !== "description");
+  if (unknown !== undefined) throw new Error(`${name}.${unknown} is not supported`);
+  return { name: discordName(option.name, `${name}.name`), description: discordDescription(option.description, `${name}.description`) };
+}
+
+function parseDiscordChips(value: unknown): DiscordChips {
+  const chips = record(value, "discord.chips");
+  const unknown = Object.keys(chips).find(key => !["requestOption", "skillOption", "commands"].includes(key));
+  if (unknown !== undefined) throw new Error(`discord.chips.${unknown} is not supported`);
+  const requestOption = chipOption(chips.requestOption, "discord.chips.requestOption",
+    { name: "request", description: "The request to send to Superagent." });
+  const skillOption = chipOption(chips.skillOption, "discord.chips.skillOption",
+    { name: "skill", description: "The skill that starts the request." });
+  if (requestOption.name === skillOption.name) throw new Error("discord.chips option names must differ");
+  if (!Array.isArray(chips.commands) || !chips.commands.length || chips.commands.length > 25)
+    throw new Error("discord.chips.commands must list 1 to 25 commands");
+  const reserved = new Set(MESSENGER_COMMAND_CATALOG.filter(command => !command.platforms || command.platforms.includes("discord"))
+    .map(command => command.name));
+  const names = new Set<string>();
+  const commands = chips.commands.map((entry: unknown, index) => {
+    const label = `discord.chips.commands[${index}]`;
+    const chip = record(entry, label);
+    const unsupported = Object.keys(chip).find(key => !["name", "description", "prefix", "skills"].includes(key));
+    if (unsupported !== undefined) throw new Error(`${label}.${unsupported} is not supported`);
+    const name = discordName(chip.name, `${label}.name`);
+    if (reserved.has(name) || names.has(name)) throw new Error(`${label}.name must not repeat a Superagent command or another chip`);
+    names.add(name);
+    const description = discordDescription(chip.description, `${label}.description`);
+    if ((chip.prefix === undefined) === (chip.skills === undefined))
+      throw new Error(`${label} requires exactly one of prefix or skills`);
+    if (chip.prefix !== undefined) {
+      const prefix = text(chip.prefix, `${label}.prefix`);
+      if (prefix.length > 2000) throw new Error(`${label}.prefix must be at most 2000 characters`);
+      const control = /^\s*\/(\S+)/u.exec(prefix)?.[1]?.toLowerCase();
+      if (control !== undefined && reserved.has(control)) throw new Error(`${label}.prefix must not start with a Superagent command`);
+      return { name, description, prefix };
+    }
+    const skills = chip.skills;
+    // Choices select a written workflow or skill keyword, never a Superagent control.
+    if (!Array.isArray(skills) || !skills.length || skills.length > 25 || new Set(skills).size !== skills.length
+      || !skills.every(skill => typeof skill === "string" && /^[a-z][a-z0-9-]{0,99}$/.test(skill) && !reserved.has(skill)))
+      throw new Error(`${label}.skills must list 1 to 25 distinct lowercase skill names that are not Superagent commands`);
+    return { name, description, skills: [...skills] as string[] };
+  });
+  return { requestOption, skillOption, commands };
 }
 
 export function configuredPlatforms(config: Config): Platform[] {
@@ -324,6 +405,7 @@ export function parseConfig(value: unknown, path: string): Config {
       allowCrossChannelThreads: allowCrossChannelThreads ?? false,
       crossChannelThreadScope: crossChannelThreadScope ?? "allowlist",
       ...(voiceConfig ? { voice: voiceConfig } : {}),
+      ...(discord.chips === undefined ? {} : { chips: parseDiscordChips(discord.chips) }),
     } } : {}),
     ...(telegram ? { telegram: {
       tokenEnv: tokenEnv(telegram.tokenEnv, "telegram.tokenEnv"),

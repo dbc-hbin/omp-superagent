@@ -11876,6 +11876,37 @@ describe("trusted workflow activation", () => {
     expect(other.main.prompts).toEqual([]);
     expect(other.store.input("workflow-cancel-race")?.state).toBe("cancelled");
   });
+
+  test("Discord application-command text gets the same owner workflow admission as a typed leading keyword", async () => {
+    const { runtime, store, main } = fixture();
+    advertiseHeadSuperstack(main);
+    await runtime.start();
+    const fix = { ...applicationCommand("1750000000000000301", route(), "/super 원인을 찾아 고치고, 시험으로 확인한 뒤 결과를 보고해: 로그인 오류"),
+      id: "discord:2:interaction:1750000000000000301" };
+    await admit(runtime, fix);
+    expect(main.prompts[0]!.command.message).toStartWith(`${fix.text}\n`);
+    expect(store.input(fix.id)).toMatchObject({ text: fix.text, interactionId: fix.interactionId, messageId: null,
+      workflow: { name: "super", provenance: "user", sourceId: fix.id } });
+    main.complete("Fixed");
+    await runtime.kick();
+
+    const moonshot = { ...applicationCommand("1750000000000000302", route(), "/superstack Moonshot: 응답 속도 줄이기"),
+      id: "discord:2:interaction:1750000000000000302" };
+    await admit(runtime, moonshot);
+    const prompt = String(main.prompts[1]!.command.message);
+    expect(prompt).toMatch(/^superstack\n\n`{3,}superagent-runtime-context\n/);
+    expect(prompt).toEndWith("\n\nMoonshot: 응답 속도 줄이기");
+    expect(store.input(moonshot.id)?.workflow).toBeNull();
+    main.complete("Measured");
+    await runtime.kick();
+
+    // A prose chip is ordinary owner text: no workflow is invented for it.
+    const analyze = { ...applicationCommand("1750000000000000303", route(), "로그·코드·기록을 직접 확인해 분석해: 두 봇 비교"),
+      id: "discord:2:interaction:1750000000000000303" };
+    await admit(runtime, analyze);
+    expect(String(main.prompts[2]!.command.message)).toEndWith(analyze.text);
+    expect(store.input(analyze.id)).toMatchObject({ text: analyze.text, target: "main", workflow: null });
+  });
 });
 
 describe("HEAD Superstack", () => {

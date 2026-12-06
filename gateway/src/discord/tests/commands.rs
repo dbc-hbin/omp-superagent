@@ -212,3 +212,81 @@ async fn discord_argument_commands_reject_stale_options_without_durable_admissio
     hub.stop().await.unwrap();
     server.abort();
 }
+
+fn chips() -> Value {
+    json!({
+        "requestOption":{"name":"요청","description":"Request"},
+        "skillOption":{"name":"스킬","description":"Skill"},
+        "commands":[
+            {"name":"sa-고치기","description":"Fix","prefix":"/super 원인을 찾아 고치고: "},
+            {"name":"sa-분석","description":"Analyze","prefix":"직접 확인해 분석해: "},
+            {"name":"sa-스킬","description":"Skill","skills":["super-plan","hyperplan"]},
+        ],
+    })
+}
+
+#[tokio::test]
+async fn discord_chips_admit_only_the_owner_text_they_expand_to() {
+    let (_temporary, store, hub, ws, mut observed, _, server) =
+        discord_fixture(json!({"discord":{"chips":chips()}})).await;
+    let mut socket = start(&hub, &ws, false).await;
+    let request = |value: &str| json!({"type":3,"name":"요청","value":value});
+    let skill = |value: &str| json!({"type":3,"name":"스킬","value":value});
+    for (index, (name, options, expected)) in [
+        ("sa-고치기", json!([request("  로그인 오류\n재현 포함  ")]), "/super 원인을 찾아 고치고: 로그인 오류\n재현 포함"),
+        ("sa-분석", json!([request("두 봇 비교")]), "직접 확인해 분석해: 두 봇 비교"),
+        // Discord does not promise option order.
+        ("sa-스킬", json!([request("배포 계획"), skill("super-plan")]), "/super-plan 배포 계획"),
+        ("sa-스킬", json!([skill("hyperplan"), request("구조 개편")]), "/hyperplan 구조 개편"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sequence = 3 + u64::try_from(index).unwrap();
+        let id = (500 + sequence).to_string();
+        dispatch(&mut socket, sequence, "INTERACTION_CREATE",
+            interaction(&id, 2, json!({"type":1,"name":name,"options":options}))).await;
+        let ack = received(&mut observed, &format!("/interactions/{id}/offline-interaction/callback")).await;
+        assert!(ack["data"]["content"].as_str().unwrap().contains("accepted"), "/{name}");
+        let native = event(&hub, &store).await;
+        assert_eq!(native["input"]["text"], expected, "/{name}");
+        assert_eq!(native["input"]["interactionId"], id);
+        assert_eq!(native["input"]["id"], format!("discord:71:interaction:{id}"));
+    }
+
+    let mut stranger = interaction("520", 2, json!({"type":1,"name":"sa-고치기","options":[request("무엇이든")]}));
+    stranger["user"]["id"] = json!("43");
+    let rejected = [
+        (stranger, "Only the configured owner"),
+        (interaction("521", 2, json!({"type":1,"name":"sa-스킬","options":[skill("restart"), request("x")]})), "unsupported or stale"),
+        (interaction("522", 2, json!({"type":1,"name":"sa-스킬","options":[request("x")]})), "unsupported or stale"),
+        (interaction("523", 2, json!({"type":1,"name":"sa-고치기","options":[request("   ")]})), "unsupported or stale"),
+        (interaction("524", 2, json!({"type":1,"name":"sa-고치기","options":[request("x"), skill("hyperplan")]})), "unsupported or stale"),
+        (interaction("525", 2, json!({"type":1,"name":"sa-고치기","options":[request("x"), request("y")]})), "unsupported or stale"),
+        (interaction("526", 2, json!({"type":1,"name":"sa-문샷","options":[request("x")]})), "unsupported or stale"),
+        (interaction("527", 2, json!({"type":1,"name":"sa-고치기","options":[{"type":7,"name":"요청","value":"88"}]})), "unsupported or stale"),
+    ];
+    for (offset, (payload, reason)) in rejected.into_iter().enumerate() {
+        let id = payload["id"].as_str().unwrap().to_owned();
+        dispatch(&mut socket, 10 + u64::try_from(offset).unwrap(), "INTERACTION_CREATE", payload).await;
+        let ack = received(&mut observed, &format!("/interactions/{id}/offline-interaction/callback")).await;
+        assert!(ack["data"]["content"].as_str().unwrap().contains(reason), "interaction {id}");
+        assert_eq!(store.pending().unwrap(), 0, "interaction {id}");
+    }
+
+    hub.stop().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn discord_chips_are_unknown_commands_until_configured() {
+    let (_temporary, store, hub, ws, mut observed, _, server) = discord_fixture(json!({"discord":{}})).await;
+    let mut socket = start(&hub, &ws, false).await;
+    dispatch(&mut socket, 3, "INTERACTION_CREATE", interaction("503", 2,
+        json!({"type":1,"name":"sa-고치기","options":[{"type":3,"name":"요청","value":"x"}]}))).await;
+    let ack = received(&mut observed, "/interactions/503/offline-interaction/callback").await;
+    assert!(ack["data"]["content"].as_str().unwrap().contains("unsupported or stale"));
+    assert_eq!(store.pending().unwrap(), 0);
+    hub.stop().await.unwrap();
+    server.abort();
+}

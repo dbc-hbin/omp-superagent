@@ -612,6 +612,50 @@ interaction token은 저장하거나 헤드에 넘기지 않는다. Discord는 �
 요구한다. 접수/ACK가 불확실하면 자동 재실행하지 않으며 상태를 확인하기 전 같은 변경 명령을
 반복하지 않는다. API 계약은 [Discord interactions 문서](https://docs.discord.com/developers/interactions/receiving-and-responding)를 따른다.
 
+#### Discord 칩 (선택)
+
+칩은 Discord `/` 목록에 뜨는 소유자용 바로가기다. 칩마다 필수 요청 입력란이 있는 별도
+앱 명령으로 등록된다. 소유자가 칩을 보내면 Gateway가 소유자가 직접 입력했을 글을 만들어
+그 글을 직접 보낸 것과 똑같이 접수한다. 칩은 한 번 보내면 끝나며 켜진 채로 남지 않는다.
+칩은 `discord.chips`에 설정한다. 이 블록이 없으면 칩을 등록하지 않고, 칩 호출은 지원하지
+않는 명령으로 거절한다. [설정 예시](../config.example.json)에는 다음 한국어 예시 칩이 있다.
+
+| 명령 | `요청: …`으로 접수되는 글 |
+| --- | --- |
+| `/sa-분석` | `로그·코드·기록을 직접 확인해 분석하고, 확인한 것과 추정을 나눠서 보고해: …` |
+| `/sa-문샷` | `/superstack Moonshot: …` |
+| `/sa-고치기` | `/super 원인을 찾아 고치고, 시험으로 확인한 뒤 결과를 보고해: …` |
+| `/sa-스킬 스킬:<선택>` | `/<선택> …` (예: `/super-plan …`, `/hyperplan …`) |
+
+```json
+"chips": {
+  "requestOption": { "name": "요청", "description": "SA에게 맡길 요청" },
+  "skillOption": { "name": "스킬", "description": "요청을 시작할 스킬" },
+  "commands": [
+    { "name": "sa-문샷", "description": "…", "prefix": "/superstack Moonshot: " },
+    { "name": "sa-스킬", "description": "…", "skills": ["super", "super-plan", "hyperplan"] }
+  ]
+}
+```
+
+- 명령마다 `name`(소문자 Discord 명령 이름, 32자 이하), `description`(100자 이하), 그리고
+  `prefix`와 `skills` 중 정확히 하나를 둔다. `prefix` 칩은 `prefix + 요청`을, `skills` 칩은
+  최대 25개 선택지 중 하나로 `/<스킬> <요청>`을 접수한다. `requestOption`과 `skillOption`은
+  두 입력란의 이름이며 기본값은 `request`와 `skill`이다.
+- 이름은 Superagent 명령이나 다른 칩과 겹칠 수 없다. `prefix`나 스킬 선택지는 `/stop`,
+  `/restart` 같은 Superagent 제어 명령으로 시작할 수 없다.
+- 워크플로 선택은 직접 입력한 글과 같다. 맨 앞의 `/super`, `/super-plan`, `/super-run`,
+  `/super-loop`, `/super-graph`, `/super-research`는 소유자 출처로 그 워크플로를 선택하고,
+  맨 앞의 `/superstack`은 HEAD Superstack 규칙을 따른다. `/hyperplan`, `/review-work` 같은
+  다른 선택지는 직접 입력했을 때처럼 그 스킬을 쓰라는 명시적 요청일 뿐 네이티브 모드 전환이 아니다.
+- 칩도 다른 명령과 같은 소유자·앱·허용 guild·채널·스레드·1:1 DM 검사를 거친다. 소유자가
+  아닌 사용자, 목록에 없는 스킬, 빈 요청, 추가 옵션은 비공개로 거절하며 아무것도 접수하지 않는다.
+- `discord-commands`는 설정된 칩을 공통 명령 뒤에 등록하고, 다시 읽어 옵션과 선택지를
+  확인하며, guild 명령 가림을 검사할 때 칩 이름도 지원 명령으로 본다. `discord.chips`를 바꾸면
+  새 설정으로 Gateway를 재시작한 뒤 `discord-commands`를 다시 실행한다. 그 전까지 Gateway는
+  바뀐 칩을 오래된 명령으로 거절한다.
+- `setup`은 예시 칩을 새 설정에 복사하지 않는다.
+
 ### 2.2 Telegram
 
 1. 공식 [BotFather](https://core.telegram.org/bots/features#botfather)에서 봇을 만들고 받은 토큰을

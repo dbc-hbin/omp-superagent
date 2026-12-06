@@ -464,4 +464,90 @@ describe("explicit Discord global command registration", () => {
       expect(rest.calls.filter(call => call.method === "put")).toHaveLength(1);
     }
   });
+
+  describe("configured chips", () => {
+    const chips = {
+      requestOption: { name: "요청", description: "Request" },
+      skillOption: { name: "스킬", description: "Skill" },
+      commands: [
+        { name: "sa-고치기", description: "Fix", prefix: "/super fix: " },
+        { name: "sa-스킬", description: "Skill", skills: ["super-plan", "hyperplan"] },
+      ],
+    };
+    const request = { type: 3, name: "요청", description: "Request", required: true };
+    const chipDefinitions = [
+      { type: 1, name: "sa-고치기", description: "Fix", contexts: [0, 1], integration_types: [0], options: [request] },
+      { type: 1, name: "sa-스킬", description: "Skill", contexts: [0, 1], integration_types: [0], options: [
+        { type: 3, name: "스킬", description: "Skill", required: true,
+          choices: [{ name: "super-plan", value: "super-plan" }, { name: "hyperplan", value: "hyperplan" }] },
+        request,
+      ] },
+    ];
+    const withChips = (allowedGuildIds: string[] = []): Config => {
+      const config = fixture(allowedGuildIds);
+      return { ...config, discord: { ...config.discord!, chips } };
+    };
+    const registered = (definitions: readonly Record<string, unknown>[] = chipDefinitions) => [
+      ...authoritativeCommands(),
+      ...definitions.map((definition, index) => ({ ...definition, id: String(510000000000000000n + BigInt(index)),
+        application_id: applicationId, version: "600000000000000006" })),
+    ];
+
+    test("apply registers chips after the catalog and verifies their required options and choices", async () => {
+      // Discord echoes server defaults on options and choices.
+      const echoed = registered(chipDefinitions.map(row => ({ ...row, options: row.options.map(option => ({
+        ...option, name_localizations: null, description_localizations: null,
+        ...("choices" in option ? { choices: option.choices.map(choice => ({ ...choice, name_localizations: null })) } : {}),
+      })) })));
+      const rest = transport([
+        ...inspection([command("hermes")]), { method: "put", path: globalPath, value: [] },
+        { method: "get", path: globalPath, value: echoed },
+      ]);
+      const result = await registerDiscordCommands(withChips(), { ...rest, apply: true });
+      expect(result.status).toBe("applied");
+      expect(rest.calls.filter(call => call.method === "put")).toEqual([
+        { method: "put", path: globalPath, body: [...DISCORD_COMMANDS, ...chipDefinitions] }]);
+      expect(result.obsoleteGlobal.map(row => row.name)).toEqual(["hermes"]);
+      expect(rest.pending).toHaveLength(0);
+    });
+
+    test("readback must keep every chip, its required options, and the exact skill choices", async () => {
+      const changes = [
+        (rows: Record<string, any>[]) => rows.pop(),
+        (rows: Record<string, any>[]) => { rows.at(-1)!.options[0].choices.pop(); },
+        (rows: Record<string, any>[]) => { rows.at(-1)!.options[0].choices[1].value = "restart"; },
+        (rows: Record<string, any>[]) => { rows.at(-1)!.options.reverse(); },
+        (rows: Record<string, any>[]) => { rows.at(-2)!.options[0].required = false; },
+        (rows: Record<string, any>[]) => { rows.at(-2)!.options[0].name = "text"; },
+        (rows: Record<string, any>[]) => { rows.at(-2)!.description = "Hermes"; },
+      ];
+      for (const change of changes) {
+        const rows: Record<string, any>[] = structuredClone(registered());
+        change(rows);
+        const rest = transport([
+          ...inspection(), { method: "put", path: globalPath, value: [] },
+          { method: "get", path: globalPath, value: rows },
+        ]);
+        await expect(registerDiscordCommands(withChips(), { ...rest, apply: true })).rejects.toThrow("unresolved: authoritative GET");
+        expect(rest.pending).toHaveLength(0);
+      }
+    });
+
+    test("a guild registration with a chip name blocks apply, and dry-run keeps chips out of obsolete", async () => {
+      for (const apply of [false, true]) {
+        const rest = transport(inspection(registered(), [{ id: guildId, commands: [command("sa-고치기", { guild_id: guildId })] }]));
+        const result = await registerDiscordCommands(withChips([guildId]), { ...rest, apply });
+        expect(result.status).toBe(apply ? "blocked" : "dry-run");
+        expect(result.guilds[0]?.shadowing.map(row => row.name)).toEqual(["sa-고치기"]);
+        expect(result.obsoleteGlobal).toEqual([]);
+        expect(rest.calls.every(call => call.method === "get")).toBe(true);
+      }
+    });
+
+    test("without chips the same registrations are obsolete", async () => {
+      const rest = transport(inspection(registered()));
+      const result = await registerDiscordCommands(fixture(), rest);
+      expect(result.obsoleteGlobal.map(row => row.name)).toEqual(["sa-고치기", "sa-스킬"]);
+    });
+  });
 });
