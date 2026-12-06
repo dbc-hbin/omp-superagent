@@ -328,7 +328,7 @@ try {
     .content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
   if (superkit?.version && Bun.semver.satisfies(superkit.version, ">=0.3.3")) {
     const moonshot = discovered.find(skill => skill.name === "moonshot");
-    assert(moonshot?.filePath.startsWith(superkit.packagePath + path.sep));
+    assert(moonshot && moonshot.filePath.startsWith(superkit.packagePath + path.sep));
     assert.equal(await readText("skill://moonshot:raw"), await fs.readFile(moonshot.filePath, "utf8"));
     assert.deepEqual(sessionManager.getBranch(), branchBefore, "Reading standalone Moonshot must not toggle Superstack or arm work");
   }

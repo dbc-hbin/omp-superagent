@@ -7,12 +7,13 @@ use nix::{
     sys::stat::{FileStat, Mode, SFlag, fstat, fstatat, mkdirat},
     unistd::geteuid,
 };
+use rustix::{fs::{RenameFlags, renameat_with}, io::Errno as RenameErrno};
 use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
     fs::File,
     io::Read,
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -190,12 +191,14 @@ impl RepairAction {
             .map_err(|_| ActionError::Blocked)?;
         let created = Identity::private(&stage).map_err(|_| ActionError::Blocked)?;
         staging.recheck().and_then(|_| root.recheck()).map_err(|_| ActionError::Blocked)?;
-        match publish_logs(&staging.fd, &root.fd) {
+        // Use the bound directory descriptors and a single no-replace rename.
+        // Rustix does not need a libc renameat2 symbol on musl.
+        match renameat_with(&*staging.fd, STAGED_LOGS, &*root.fd, LOGS, RenameFlags::NOREPLACE) {
             Ok(()) => (),
-            Err(error) if error == Errno::EEXIST => {
+            Err(RenameErrno::EXIST) => {
                 return root.verify_logs_name().map(ActionOutcome::AlreadyPresent).map_err(|_| ActionError::Blocked);
             }
-            Err(error) if matches!(error, Errno::EXDEV | Errno::ENOTSUP | Errno::ENOSYS) => return Err(ActionError::Blocked),
+            Err(RenameErrno::XDEV | RenameErrno::NOTSUP | RenameErrno::NOSYS) => return Err(ActionError::Blocked),
             Err(_) => return Err(ActionError::Unverified),
         }
         let verified = root.verify_logs_name().and_then(|named| {
@@ -208,16 +211,6 @@ impl RepairAction {
 
 enum ActionOutcome { Created(Identity), AlreadyPresent(Identity) }
 enum ActionError { Blocked, Unverified }
-
-fn publish_logs(staging: &OwnedFd, target: &OwnedFd) -> nix::Result<()> {
-    // SAFETY: descriptor owners are retained for the call; C paths are fixed
-    // basenames. Both platform flags atomically refuse any existing target.
-    #[cfg(target_os = "macos")]
-    let result = unsafe { nix::libc::renameatx_np(staging.as_raw_fd(), c".repair-new-logs".as_ptr(), target.as_raw_fd(), c"logs".as_ptr(), nix::libc::RENAME_EXCL) };
-    #[cfg(target_os = "linux")]
-    let result = unsafe { nix::libc::renameat2(staging.as_raw_fd(), c".repair-new-logs".as_ptr(), target.as_raw_fd(), c"logs".as_ptr(), nix::libc::RENAME_NOREPLACE) };
-    Errno::result(result).map(|_| ())
-}
 
 /// The extension only serves these already verified bytes; no user/model path
 /// reaches this file reader. Arbitrary local text and logs may embed secrets.
