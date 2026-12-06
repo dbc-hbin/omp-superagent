@@ -105,6 +105,12 @@ Response: `200`, `Content-Type: application/json`.
   configured `ownerId` in the configured `chatId`. Only the row ID is logged.
 - `text`: 1 to 4000 characters after trimming. Longer rows are dropped.
 - `receivedAtMs`: positive Unix milliseconds no greater than 2^53 − 1.
+- `originalText` (optional boolean): repair requires literal `true`. Set it only when native Kakao
+  evidence proves that the owner sent the original standalone text message, not an edit,
+  replay, reply, forward, quoted/flattened content, attachment, or system message. Preserve
+  the original command verb and suffix; never infer this flag from the text itself. Missing
+  provenance does not affect ordinary messages. The reference bridge has no native Kakao
+  connection; only its in-process test fixture can explicitly simulate this evidence.
 - `stale` (optional, default `false`): the bridge sets it for a row that is too old to
   act on safely (the reference bridge uses 30 minutes since recording). The adapter
   durably retires the Kakao log ID before attempting one notice, so a rebuilt

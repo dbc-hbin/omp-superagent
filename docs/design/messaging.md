@@ -11,6 +11,22 @@ together. The [head runtime](../../src/runtime/controller.ts) owns conversation 
 approval handling. It uses the Gateway's typed local Messenger interface, not
 platform SDKs, arbitrary URLs or a generic RPC tunnel.
 
+`/repair` opens a fresh stock OMP session and submits the packaged repair skill,
+the configured instance coordinates and live status evidence. It does not replace
+HEAD. The target workspace is an explicit diagnostic coordinate, not a source of
+repair-session settings or approval authority. Stock OMP loads the packaged repair tools rather than discovered workspace
+extensions. Inspection uses the live status projection and verified guide bytes,
+not a second resolver opening a model-supplied pathname. A completed diagnosis
+reports healthy, blocked, or a Gateway-observed action. A diagnosis receipt never
+unlocks ordinary tools. The original conversation must confirm delivery of the
+bound operation, target and precondition before OMP can request that exact action
+under its normal approval policy. The Gateway applies and verifies it at most
+once, separately from the model's conclusion. Its repair-only delivery ledger
+remains usable while HEAD's normal effects are fenced during hibernation.
+Healthy, blocked, failed and completed runs close without an operator close
+command. Original-route answers and cancellation remain available; free-form
+follow-ups cannot redefine this job. An interrupted attempt is never replayed.
+
 The operator is shared; routes are not. Bind each source and effect to platform,
 authenticated account, owner authority, conversation and physical thread, plus a
 logical topic where applicable. Preserve signed Telegram chat IDs and Slack
@@ -310,12 +326,36 @@ held behind it atomically persists one hold notice and its marker naming the
 blocking input. Later held messages receive no further notice for the same
 blocker.
 
-`/resolve [input-id]` (`!resolve` in Slack) manually closes an uncertain head
-input as cancelled. A stalled lane exposes its exact input ID and queue blocker
-through `/status` or `lane_inspect`. Only the operator in the bound topic can use
-`/resolve --lane <input-id>` to cancel that uncertain input. This is not a native
-interrupt, replay or implicit resume, and it preserves other fences and pauses.
-See the [operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for command usage.
+A `submitted` head input has no terminal receipt in the controller yet. `/resolve
+<input-id>` from the same conversation reads the exact original session evidence
+without changing state:
+request and receipt identity, session, execution generation, host process, the
+cursor recorded before prompt submission, and native quiescence. A terminal result
+recorded after that cursor, including when the terminal event was lost, settles the
+input through the ordinary result path (delivering its recorded answer when there
+is one) and releases later queued work; the prompt is not resubmitted. Missing,
+mismatched, stale or non-quiescent evidence leaves the input held, and the reply
+says so instead of cancelling it or claiming failure. A bare `/resolve` with only
+submitted inputs reports the held input and points to `/resolve <input-id>` for
+inspection without changing state, even when the evidence could settle it. When
+that inspection finds the named input is the only streaming head turn, its reply
+offers `/resolve --stop <input-id>` in that same conversation. The confirmation is
+accepted only for that live offer on the same runtime admission and exact turn,
+stops only the named turn, and never cancels later queued HEAD inputs or other
+lanes; later queued HEAD work may then proceed in order. A wrong conversation,
+stale offer, or an input that has already settled or become uncertain has no
+effect; a new or different conversation cannot authorize the stop. A submitted
+input that becomes uncertain is not cancelled by `/resolve <input-id>`, including
+a replayed copy of that control.
+
+For an input already `uncertain` when a new command is sent, `/resolve [input-id]`
+(`!resolve` in Slack) manually closes that uncertain head input as cancelled. A
+stalled lane exposes its exact input ID and queue blocker through `/status` or
+`lane_inspect`. Only the operator in the bound topic can use
+`/resolve --lane <input-id>` to cancel that uncertain input. This manual uncertain
+closure is not a native interrupt, replay or implicit resume, and it preserves
+other fences and pauses. See the
+[operations guide](../OPERATIONS.en.md#4-commands-and-daily-use) for command usage.
 
 ## Topic routing and controls
 
