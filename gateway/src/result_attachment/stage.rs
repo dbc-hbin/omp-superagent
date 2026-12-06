@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fs::{self, File, Permissions},
     io::{self, Read, Write},
     os::{fd::OwnedFd, unix::fs::PermissionsExt},
@@ -8,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use base64::{Engine, prelude::BASE64_STANDARD};
+use base64::{Engine, prelude::BASE64_STANDARD, write::EncoderStringWriter};
 use nix::{
     errno::Errno,
     fcntl::{OFlag, openat},
@@ -38,12 +39,30 @@ static PATH_CONTROLS: LazyLock<Result<Regex, regex::Error>> =
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
-enum Command {
+enum Command<'a> {
     Stage { state_dir: PathBuf, cwd: PathBuf, path: String, private_paths: Vec<PathBuf> },
     CopyWorker { cwd: PathBuf, workspace_identity: String, path: String, private_paths: Vec<PathBuf> },
-    ImportWorker { state_dir: PathBuf, name: String, data: String },
+    ImportWorker {
+        state_dir: PathBuf,
+        name: String,
+        #[serde(borrow)]
+        data: Cow<'a, str>,
+    },
     Discard { state_dir: PathBuf, snapshot_id: String },
     Prune { state_dir: PathBuf },
+}
+
+#[cfg(test)]
+#[test]
+fn worker_import_borrows_plain_base64_and_accepts_json_escapes() {
+    for (encoded, borrowed) in [("/w==", true), (r"\/w==", false)] {
+        let wire = format!(r#"{{"name":"result","data":"{encoded}","stateDir":"/private","action":"importWorker"}}"#);
+        let Command::ImportWorker { data, .. } = serde_json::from_str(&wire).unwrap() else {
+            panic!("expected a worker import")
+        };
+        assert_eq!(data, "/w==");
+        assert_eq!(matches!(data, Cow::Borrowed(_)), borrowed);
+    }
 }
 
 /// Private, bounded stdin protocol used by the head and worker native control.
@@ -79,7 +98,9 @@ pub fn run_stage() -> Result<()> {
     });
     match result {
         Ok((value, cleanup)) => {
-            if let Err(error) = reply(&json!({"ok":true,"value":value})) {
+            let mut response = json!({"ok": true});
+            response["value"] = value;
+            if let Err(error) = reply(&response) {
                 // A crashed HEAD cannot consume the receipt. Leave any blob
                 // that cannot be removed here to the startup orphan sweep.
                 if let Some((state_dir, id)) = cleanup
@@ -119,9 +140,14 @@ fn copy_worker(cwd: &Path, workspace_identity: &str, path: &str, private_paths: 
     let (name, directories) = path_parts(path, cwd, private_paths)?;
     let workspace = Source { cwd, directories: &directories, name, private_paths, workspace_identity: Some(workspace_identity) };
     let source = workspace.open()?;
-    let mut bytes = Vec::new();
-    copy_source(&workspace, source, |chunk| { bytes.extend_from_slice(chunk); Ok(()) })?;
-    Ok(json!({"name": workspace.name, "data": BASE64_STANDARD.encode(bytes)}))
+    // open() has bounded the source size. Keep the encoded snapshot private
+    // until copy_source finishes its final file and ancestor identity checks.
+    let capacity = (source.observed.stat.len() as usize).div_ceil(3) * 4;
+    let mut encoded = EncoderStringWriter::from_consumer(String::with_capacity(capacity), &BASE64_STANDARD);
+    copy_source(&workspace, source, |chunk| encoded.write_all(chunk).map_err(|_| UNREADABLE))?;
+    let mut copy = json!({"name": workspace.name});
+    copy["data"] = Value::String(encoded.into_inner());
+    Ok(copy)
 }
 
 fn import_worker(state_dir: &Path, name: &str, data: &str) -> Result<Snapshot, &'static str> {
@@ -227,7 +253,7 @@ impl Pending {
         Ok(Snapshot {
             name: name.to_owned(),
             size,
-            sha256: hex::encode(self.digest.finalize_reset()),
+            sha256: format!("{:x}", self.digest.finalize_reset()),
             snapshot_id: self.id.clone(),
             file_identity,
         })

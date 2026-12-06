@@ -31,7 +31,7 @@ pub(super) fn file_id(raw: &str) -> bool {
 }
 
 pub(super) fn hash(text: &str) -> String {
-    hex::encode(&Sha256::digest(text.as_bytes())[..12])
+    format!("{:.24x}", Sha256::digest(text.as_bytes()))
 }
 
 pub(super) fn decode<'de, T: Deserialize<'de>>(value: &'de Value) -> Result<T, EffectError> {

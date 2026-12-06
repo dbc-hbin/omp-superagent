@@ -164,7 +164,7 @@ impl Hub {
             }
         };
         let encoded = serde_json::to_vec(&[saved_output]).map_err(anyhow::Error::from)?;
-        let fingerprint = [json!({"resultAttachmentEffectSha256":hex::encode(Sha256::digest(encoded))})];
+        let fingerprint = [json!({"resultAttachmentEffectSha256":format!("{:x}", Sha256::digest(encoded))})];
         Ok(AttachmentAttempt { fingerprint, payload })
     }
 

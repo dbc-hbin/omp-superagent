@@ -485,7 +485,7 @@ impl Store {
 pub fn answer_digest(response: &Value) -> Result<String> {
     let mut canonical = response.clone();
     canonical.sort_all_objects();
-    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&canonical)?)))
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&canonical)?)))
 }
 
 pub(crate) fn discord_attachment_identity_url(raw: &str) -> Cow<'_, str> {

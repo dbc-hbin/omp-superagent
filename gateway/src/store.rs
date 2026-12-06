@@ -233,7 +233,7 @@ impl Store {
                 let mut hash = Sha256::new();
                 hash.update(Uuid::new_v4().to_string());
                 hash.update(Uuid::new_v4().to_string());
-                let generated = hex::encode(hash.finalize());
+                let generated = format!("{:x}", hash.finalize());
                 set_meta(&tx, "gateway:token", &generated)?;
                 generated
             }

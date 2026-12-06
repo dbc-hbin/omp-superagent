@@ -93,7 +93,7 @@ impl Snapshot {
         let mut bytes = vec![0; usize::try_from(self.size)?];
         file.read_exact(&mut bytes)?;
         ensure!(file.read(&mut [0])? == 0
-            && hex::encode(Sha256::digest(&bytes)) == self.sha256
+            && format!("{:x}", Sha256::digest(&bytes)) == self.sha256
             && same_file(&initial, &file.metadata()?)
             && same_file(&initial, &entry(&directory, &self.snapshot_id)?),
             "Snapshot content changed");

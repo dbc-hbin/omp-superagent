@@ -47,7 +47,7 @@ struct SpooledFile {
 struct Download {
     size: u64,
     mime_type: &'static str,
-    digest: [u8; 32],
+    digest: sha2::digest::Output<Sha256>,
 }
 
 impl Hub {
@@ -94,7 +94,7 @@ impl Hub {
             downloads.push(download);
         }
 
-        let receipt = hex::encode(digest.finalize());
+        let receipt = format!("{:x}", digest.finalize());
         let existing = spool
             .check_replay(&receipt, &downloads)
             .await
@@ -118,7 +118,7 @@ impl Hub {
                 path: directory.join(index.to_string()),
                 size: file.size,
                 mime_type: file.mime_type,
-                sha256: hex::encode(file.digest),
+                sha256: format!("{:x}", file.digest),
             })
             .collect();
         Ok(Receipt { receipt, files })
@@ -201,7 +201,7 @@ async fn download(
     Ok(Download {
         size: bytes,
         mime_type: image_mime_type(&prefix[..prefix_len]),
-        digest: digest.finalize().into(),
+        digest: digest.finalize(),
     })
 }
 

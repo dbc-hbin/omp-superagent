@@ -208,7 +208,7 @@ impl Request {
     fn source_id(&self) -> String {
         let route = PHYSICAL_ROUTE_FIELDS.map(|field| &self.route[field]);
         let source = json!([route, self.message_id]);
-        format!("group:{}", hex::encode(Sha256::digest(source.to_string().as_bytes())))
+        format!("group:{:x}", Sha256::digest(source.to_string().as_bytes()))
     }
 
     pub(crate) fn reply_text<'a>(&self, reply: &'a Reply) -> Result<&'a str, EffectError> {

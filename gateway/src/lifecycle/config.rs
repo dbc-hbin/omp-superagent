@@ -167,7 +167,7 @@ impl LifecycleConfig {
         );
         let mut restart_context = config.clone();
         restart_context.sort_all_objects();
-        let normalized_hash = hex::encode(Sha256::digest(serde_json::to_vec(&restart_context)?));
+        let normalized_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&restart_context)?));
         let context = restart_context
             .as_object_mut()
             .context("Invalid normalized Gateway configuration")?;
@@ -177,7 +177,7 @@ impl LifecycleConfig {
         for field in ["maxHosts", "maxSubagents", "idleMs", "headIdleMs", "model"] {
             context.remove(field);
         }
-        let resume_profile_hash = hex::encode(Sha256::digest(serde_json::to_vec(&restart_context)?));
+        let resume_profile_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&restart_context)?));
         Ok(Self {
             path: raw.path,
             cwd: raw.head_cwd,
@@ -270,7 +270,7 @@ impl LifecycleConfig {
 }
 
 fn hash_file(path: &Path) -> Result<String> {
-    Ok(hex::encode(Sha256::digest(fs::read(path)?)))
+    Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
 }
 
 pub(super) fn launcher_path(name: &str) -> Result<PathBuf> {

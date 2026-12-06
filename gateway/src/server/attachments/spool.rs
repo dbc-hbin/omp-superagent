@@ -130,7 +130,7 @@ impl Spool {
                 }
                 digest.update(&buffer[..count]);
             }
-            if <[u8; 32]>::from(digest.finalize()) != download.digest {
+            if digest.finalize() != download.digest {
                 return Err(io::Error::other("Published attachment contents changed"));
             }
         }

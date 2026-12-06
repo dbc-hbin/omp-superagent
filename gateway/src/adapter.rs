@@ -37,7 +37,7 @@ pub(crate) fn approval_token(
     route_key: &str,
 ) -> String {
     let identity = json!([id, generation, target, request_id, route_key]).to_string();
-    hex::encode(&Sha256::digest(identity.as_bytes())[..12])
+    format!("{:.24x}", Sha256::digest(identity.as_bytes()))
 }
 
 #[derive(Debug)]

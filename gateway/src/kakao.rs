@@ -406,7 +406,7 @@ fn json_response(response: &Response) -> bool {
 }
 
 fn push_id(output: &str, index: usize, count: usize) -> String {
-    let digest = hex::encode(&Sha256::digest(output.as_bytes())[..12]);
+    let digest = format!("{:.24x}", Sha256::digest(output.as_bytes()));
     format!("sa-{digest}-{index}-{count}")
 }
 

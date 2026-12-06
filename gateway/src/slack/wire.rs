@@ -152,11 +152,11 @@ pub(super) fn file_id(raw: &str) -> bool {
 }
 
 pub(super) fn digest(value: &Value) -> String {
-    hex::encode(Sha256::digest(value.to_string().as_bytes()))
+    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
 pub(super) fn short_hash(value: &Value) -> String {
-    hex::encode(&Sha256::digest(value.to_string().as_bytes())[..12])
+    format!("{:.24x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
 pub(super) fn now_ms() -> u64 {

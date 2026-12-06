@@ -27,7 +27,7 @@ pub(super) struct Revision {
 }
 
 fn digest(value: &Value) -> String {
-    hex::encode(Sha256::digest(value.to_string().as_bytes()))
+    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
 fn attachment_digest(files: &[RemoteAttachment]) -> String {

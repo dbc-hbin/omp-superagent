@@ -34,7 +34,7 @@ pub(super) fn utf16(value: &str) -> usize {
 }
 
 pub(super) fn hash(value: &Value) -> String {
-    hex::encode(&Sha256::digest(value.to_string().as_bytes())[..12])
+    format!("{:.24x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
