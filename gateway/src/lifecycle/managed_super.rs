@@ -242,10 +242,6 @@ fn validate_package(path: &Path) -> Result<PathBuf> {
             "Managed ULW extension leaves its package"
         );
     }
-    ensure!(
-        fs::symlink_metadata(canonical.join("skills"))?.is_dir(),
-        "Managed ULW skills are missing"
-    );
     Ok(canonical)
 }
 
@@ -255,7 +251,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn loads_legacy_and_release_packages_and_reports_active_and_observed_tags() -> Result<()> {
+    fn loads_legacy_and_extension_only_release_packages_and_reports_tags() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path().canonicalize()?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
@@ -286,7 +282,11 @@ mod tests {
             ),
         ] {
             let package = directory.join("package");
-            fs::create_dir_all(package.join("skills"))?;
+            if tag.is_null() {
+                fs::create_dir_all(package.join("skills"))?;
+            } else {
+                fs::create_dir_all(&package)?;
+            }
             fs::write(package.join("index.ts"), "")?;
             fs::write(
                 package.join("package.json"),

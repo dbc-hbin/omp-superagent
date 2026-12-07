@@ -10,6 +10,14 @@ export function nativeTestUlwPackage(environment: NodeJS.ProcessEnv = process.en
   return path;
 }
 
+export function nativeTestSuperkitBehaviorPackage(environment: NodeJS.ProcessEnv = process.env): string | undefined {
+  const selected = nativeTestUlwPackage(environment);
+  const fixture = environment.OMP_TEST_SUPERKIT_BEHAVIOR_PACKAGE;
+  if (fixture !== undefined && !isAbsolute(fixture))
+    throw new TypeError("OMP_TEST_SUPERKIT_BEHAVIOR_PACKAGE must be an absolute package directory");
+  return fixture ?? selected;
+}
+
 export function nativeTestArgv(environment: NodeJS.ProcessEnv = process.env): string[] {
   if (environment.OMP_TEST_COMMAND === undefined) {
     return [discoverInstalledOmp(environment.PATH ?? "")];

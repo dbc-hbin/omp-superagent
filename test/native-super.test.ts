@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { nativeTestUlwPackage } from "./fixtures/native-command";
+import { nativeTestSuperkitBehaviorPackage } from "./fixtures/native-command";
 import { runNativeGatewayProof } from "./fixtures/native-gateway-subprocess";
 
 // Both native execution and this exact external package are explicit opt-ins.
 // Never silently substitute a mock Superkit extension or a developer checkout path.
-const superkitPackage = nativeTestUlwPackage();
+const superkitPackage = nativeTestSuperkitBehaviorPackage();
 const nativeUlwTest = process.env.OMP_SUPERAGENT_NATIVE_TEST === "1" && superkitPackage ? test : test.skip;
 
 nativeUlwTest("actual Superkit activates SUPER in the native Gateway head and explicitly selected lanes without granting data authority",

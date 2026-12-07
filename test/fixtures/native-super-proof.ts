@@ -6,12 +6,13 @@ import { parseSessionEntries, type FileEntry } from "@oh-my-pi/pi-coding-agent";
 import { hostPaths, type Config } from "../../src/config/config";
 import { WORKFLOW_NAMES, type Inbound, type InputRecord, type Lane, type Messenger, type OutputRecord, type Route } from "../../src/contracts";
 import { HostConnection } from "../../src/omp/host";
-import { readManagedUlwPackage, requiresManagedSuperstack } from "../../src/omp/managed-super";
-import { matchesSuperkitPointer, superkitSkillLayout, superkitWorkflows, type SuperkitSkill } from "../../src/omp/superkit-skills";
+import { readManagedUlwPackage } from "../../src/omp/managed-super";
+import { superkitWorkflows, type SuperkitSkill } from "../../src/omp/superkit-skills";
 import type { GatewayService } from "../oracles/bun-gateway/gateway";
 import { waitForFixtureProcessExit } from "./host-fixture-processes";
 import { nativeRequestEnvelope } from "./native-request-envelope";
 import { nativeJournalDispatches } from "./native-tool-transport";
+import { matchesSuperkitPointer, readSuperkitDirective, superkitSkillLayout } from "./native-superkit-prompt";
 
 type Evidence = { role: string; requestId: string; policyCount: number; sessionId: string; notices: string[]; directives: string[]; activeTools: string[] };
 
@@ -212,12 +213,13 @@ export async function runNativeUlwProof(options: {
       "Native execution notices must honor the native enabled-task capability gate");
     assert(actual.filter(record => record.notices.includes("jevify-notice")).every(record => record.activeTools.includes("eval")),
       "Native bulk classification notices must honor the native enabled-eval capability gate");
-    const directives = nativeMessages(entries, "omo-ultrawork:directive");
+    const format = readSuperkitDirective(layout.directive);
+    const directives = nativeMessages(entries, format.directiveType);
     assert.equal(directives.length, 2);
     for (const workflow of selectedWorkflows) {
       assert(directives.some(message => matchesSuperkitPointer(message.content, workflow, layout.workflow(workflow))));
     }
-    assert.equal(entries.filter(entry => entry.type === "custom" && entry.customType === "omo-ultrawork:state" && entry.data === true).length, 1);
+    assert.equal(entries.filter(entry => entry.type === "custom" && entry.customType === format.stateType && entry.data === true).length, 1);
     assert(actual.every(record => record.sessionId === (entries === headEntries ? headState.sessionId : lane.sessionId)));
   }
   for (const id of ["303", "307", "308"]) {
@@ -236,7 +238,7 @@ export async function runNativeUlwProof(options: {
   const { version } = readManagedUlwPackage(packagePath);
   const stackSkill = headSkills.skills.some(skill => skill.name === "superstack");
   const stackCommand = headState.managedSuperkitCommands?.includes("superstack") ?? false;
-  const checkStack = requiresManagedSuperstack(version) || stackSkill || stackCommand;
+  const checkStack = (version !== undefined && Bun.semver.satisfies(version, ">=0.1.0")) || stackSkill || stackCommand;
   if (checkStack) {
     assert(stackSkill, "Actual head Host must discover the packaged skill://superstack");
     assert(stackCommand, "Actual head Host must attest the managed command /superstack");

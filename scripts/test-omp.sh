@@ -28,8 +28,8 @@ directory=$(mktemp -d "${TMPDIR:-/tmp}/omp-sa-test-cli.XXXXXXXX")
 trap 'find -P "$directory" -type d -exec chmod u+w {} + && rm -rf -- "$directory"' EXIT
 directory=$(cd -- "$directory" && pwd -P)
 
-# Do not run product postinstall and then select a second Superkit. Prepare
-# one isolated revision through the same installer and probe used by postinstall.
+# Prepare the rolling release through the same installer and probe as
+# postinstall, without also installing it into the checkout.
 if [[ $selection != --installed ]]; then
   bun install --frozen-lockfile --ignore-scripts
   bun --no-env-file scripts/prepare-worker-memory.ts
@@ -38,6 +38,14 @@ if [[ ! ${OMP_TEST_ULW_PACKAGE+x} && ! ${OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT+x}
   export OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT="$directory/managed"
   bun --no-env-file scripts/prepare-super.ts --root "$OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT"
 fi
+# The rolling release is a load target, not a fixture for Superkit's internal
+# workflow/prompt assertions. Keep those scenarios on a separate real release.
+behavior=$(OMP_SUPERAGENT_SUPERKIT_TEST_TAG=v0.4.0 \
+  OMP_SUPERAGENT_SUPERKIT_TEST_SHA256=f99a5a8419de677988ff49ad0dcdaead6b38f345e43888740519e5170b998676 \
+  bun --no-env-file scripts/prepare-super.ts --root "$directory/workflow-fixture")
+echo "Prepared pinned Superkit workflow fixture: $behavior"
+export OMP_TEST_SUPERKIT_BEHAVIOR_PACKAGE
+OMP_TEST_SUPERKIT_BEHAVIOR_PACKAGE=$(bun --no-env-file -e 'console.log((await Bun.stdin.json()).packagePath)' <<< "$behavior")
 unset OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN OMP_SUPERAGENT_SUPERKIT_TEST_TAG OMP_SUPERAGENT_SUPERKIT_TEST_SHA256
 if [[ $selection == --installed ]]; then
   bun run build:native

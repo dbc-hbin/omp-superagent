@@ -5,16 +5,17 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { WORKFLOW_NAMES } from "../../src/contracts";
 import { MANAGED_ULW_ENV } from "../../src/omp/managed-super";
-import { packageSuperkitSkills, readSuperkitDirective, superkitSkillLayout } from "../../src/omp/superkit-skills";
+import { packageSuperkitSkills } from "../../src/omp/superkit-skills";
 import { nativeRequestEnvelope } from "./native-request-envelope";
 import { nativeToolExchanges, nativeToolTurn } from "./native-tool-transport";
+import { readSuperkitDirective, superkitPolicyTags, superkitSkillLayout } from "./native-superkit-prompt";
 
 export default function nativeUlwProvider(pi: ExtensionAPI): void {
   const root = process.env.OMP_NATIVE_GATEWAY_ROOT;
   const packagePath = process.env[MANAGED_ULW_ENV];
   assert(root && packagePath, "Native SUPER provider requires an explicitly opted-in private fixture");
   const role = process.env.OMP_SUPERAGENT_ROLE;
-  let installedDirective: string | undefined;
+  let installedDirective: ReturnType<typeof readSuperkitDirective> | undefined;
   let current: ExtensionContext | undefined;
   let nativeContextRequestId: string | undefined;
   let nativeContextMessages: Array<{ customType: string; content: unknown }> = [];
@@ -56,7 +57,6 @@ export default function nativeUlwProvider(pi: ExtensionAPI): void {
     assert(requestId, `Missing original native SUPER request identity: ${text}`);
     assert.equal(nativeContextRequestId, requestId, "Provider must observe native context for this exact dispatch, not a persisted previous turn");
     const notices = nativeContextMessages.filter(message => ["ultrathink-notice", "orchestrate-notice", "workflow-notice", "jevify-notice"].includes(message.customType));
-    const directives = nativeContextMessages.filter(message => message.customType === "omo-ultrawork:directive").map(message => message.content);
     if (installedDirective === undefined) {
       const commands = pi.getCommands();
       for (const name of [...WORKFLOW_NAMES.filter(name => name !== "jevify"), "stop-continuation", "resume-continuation"]) {
@@ -71,12 +71,15 @@ export default function nativeUlwProvider(pi: ExtensionAPI): void {
       installedDirective = readSuperkitDirective(superkitSkillLayout(skills).directive);
       pi.appendEntry("native-ulw:skills", skills);
     }
-    const policy = (context.systemPrompt ?? []).filter(block => /^<omp-ulw-policy>/.test(block));
+    const directive = installedDirective;
+    const directives = nativeContextMessages.filter(message => message.customType === directive.directiveType).map(message => message.content);
+    const blocks = context.systemPrompt ?? [];
+    const policy = superkitPolicyTags(blocks.join("\n"));
     const expectedPolicy = role === "lane" || !["301", "302", "303", "report:handoff:303:lane"].includes(requestId);
-    assert.equal(policy.length, expectedPolicy ? 1 : 0, `Actual model request SUPER policy before reply: ${role}/${requestId}`);
+    assert.deepEqual(policy, expectedPolicy ? { open: 1, close: 1 } : { open: 0, close: 0 },
+      `Actual model request SUPER policy before reply: ${role}/${requestId}`);
     if (expectedPolicy) {
-      const actual = /^<omp-ulw-policy>\s*<ultrawork-mode>([\s\S]*?)<\/ultrawork-mode>\s*<\/omp-ulw-policy>$/.exec(policy[0] ?? "")?.[1];
-      assert.equal(actual, installedDirective, `Actual model request must use the managed policy: ${role}/${requestId}`);
+      assert(blocks.includes(directive.policy), `Actual model request must use the managed policy: ${role}/${requestId}`);
     }
     if (["311", "313", "315"].includes(requestId)) {
       const active = context.messages.some(message => JSON.stringify(message.content).includes("<omp-superstack-policy>"));
@@ -97,7 +100,7 @@ export default function nativeUlwProvider(pi: ExtensionAPI): void {
       recorded.add(requestId);
       // Capture observed final model context plus native session events, never
       // infer activation from a copied task string or the scripted reply.
-      pi.appendEntry("native-ulw:provider", { role, requestId, policyCount: policy.length, sessionId: current.sessionManager.getSessionId(),
+      pi.appendEntry("native-ulw:provider", { role, requestId, policyCount: policy.open, sessionId: current.sessionManager.getSessionId(),
         notices: notices.map(message => message.customType), directives, activeTools });
     }
     assert.deepEqual(messages.filter(message => message.role === "toolResult" && message.isError), [],
