@@ -326,6 +326,22 @@ held behind it atomically persists one hold notice and its marker naming the
 blocking input. Later held messages receive no further notice for the same
 blocker.
 
+Only a single ordinary owner input with an exact, tool-free native policy
+refusal can qualify for a conversation hold. If outstanding delivery prevents
+automatic closure at settlement, the controller records that native proof
+against the original request. While any related delivery is unconfirmed,
+the hold still fences all HEAD work. Once those effects are terminal, only
+ordinary owner requests from a different exact route (including thread or
+topic) can pass it. They require verified native idle and no active recovery
+both during scheduling and before dispatch. Before the first bypass the
+native journal must also still end at the verified refusal boundary.
+Commands, workflows, internal
+work, restarts without a matching proof, watchdog uncertainty and shared
+provider failures retain the shared fence. Passing the hold never replays
+or settles the original input. A later native turn also closes the journal
+window for automatic recovery of the older input; the owner can still resolve
+its uncertainty explicitly.
+
 A `submitted` head input has no terminal receipt in the controller yet. `/resolve
 <input-id>` from the same conversation reads the exact original session evidence
 without changing state:
