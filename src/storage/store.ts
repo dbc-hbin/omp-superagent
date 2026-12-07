@@ -451,7 +451,7 @@ export class Store implements StorePort {
   }
 
   private insertInput(input: Inbound, target: string | null, metadata: Readonly<Record<string, string>>, workflow: WorkflowActivation | null): boolean {
-    if (input.discordNameAddressed !== undefined && !validDiscordNameMessage(input))
+    if (input.discordNameAddressed !== undefined && !validDiscordNameMessage({ ...input, route: physicalRoute(input.route) }))
       throw new Error("Name-only addressing requires a physical Discord owner message");
     if (input.discordPeerBotId !== undefined && (!validDiscordPeerMessage(input) || target !== "main"
       || [`user-source:${input.id}`, `handoff-source:${input.id}`].some(key => Object.hasOwn(metadata, key)) || workflow !== null)) {

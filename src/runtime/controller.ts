@@ -4427,7 +4427,8 @@ export class Superagent {
           this.store.setMeta(nativeKey, "true");
         }
         this.store.setMeta(destinationKey, JSON.stringify(destination));
-        const { discordOriginalText: _discordOriginalText, discordPeerBotId: _discordPeerBotId, ...sourceFields } = original;
+        const { discordOriginalText: _discordOriginalText, discordPeerBotId: _discordPeerBotId,
+          discordNameAddressed: _discordNameAddressed, ...sourceFields } = original;
         handoff = { ...sourceFields, id: handoffId, route: destination };
         handoffMetadata = {
           [`handoff-source:${handoffId}`]: original.id,
@@ -5294,7 +5295,8 @@ export class Superagent {
         scopedWorkOwnerId = owner.id;
       }
       const requestId = `sg-${key(inputId)}-${live.generation}`;
-      const { discordOriginalText: _discordOriginalText, discordPeerBotId: _discordPeerBotId, ...sourceFields } = original;
+      const { discordOriginalText: _discordOriginalText, discordPeerBotId: _discordPeerBotId,
+        discordNameAddressed: _discordNameAddressed, ...sourceFields } = original;
       const input = this.store.submitGoalResume({
         ...sourceFields, id: inputId, route,
         text: "Resume the existing native goal within its entrusted objective.", attachments: [],

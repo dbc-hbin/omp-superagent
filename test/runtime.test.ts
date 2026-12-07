@@ -793,6 +793,40 @@ test("Discord peer native work can use normal same-thread lane delegation", asyn
   expect(store.ownerSource(handoff.inputId)).toBeNull();
 });
 
+test("name-addressed Discord work keeps its original receipt when HEAD starts a new lane", async () => {
+  const { runtime, main, directory, hosts, store } = fixture();
+  const { discordPeerBotId: _bot, ...original } = peerMessage("1750000000000000391", "SA, verify the patch.", route(null));
+  const input = { ...original, discordNameAddressed: true as const };
+  await runtime.start();
+  await admit(runtime, input);
+  await main.whenPrompts(1);
+  const lane = await runtime.startLane({ ...selection, sourceId: input.id, title: "Patch check",
+    cwd: directory, kickoff: "Verify the patch." });
+  await runtime.kick();
+  await hosts.get(lane.socketPath)!.whenPrompts(1);
+  const handoff = `handoff:${input.id}:lane`;
+  expect(store.input(handoff)?.route).toEqual(lane.route);
+  expect(store.input(handoff)?.discordNameAddressed).toBeUndefined();
+  expect(store.ownerSource(handoff)).toMatchObject({ id: input.id, discordNameAddressed: true });
+});
+
+test("a name-addressed Discord edit retains an already admitted logical topic", async () => {
+  const { runtime, store, main } = fixture();
+  const { discordPeerBotId: _bot, ...original } = peerMessage("1750000000000000392", "Original task.", route(null));
+  const logical = { ...original.route, topicId: "pending-logical-topic" };
+  store.receive({ ...original, route: logical }, "main", { [`user-source:${original.id}`]: "true" });
+  store.settle(original.id, "done");
+  const text = "SA, revise the patch check.";
+  const receivedAt = original.receivedAt + 1000;
+  const digest = createHash("sha256").update(JSON.stringify([text, []])).digest("hex").slice(0, 24);
+  const edit = { ...original, id: `${original.id.slice(0, -"original".length)}edit:${receivedAt}:${digest}`,
+    text, receivedAt, discordNameAddressed: true as const };
+  await runtime.start();
+  await admit(runtime, edit);
+  await main.whenPrompts(1);
+  expect(store.input(edit.id)).toMatchObject({ route: logical, state: "submitted", discordNameAddressed: true });
+});
+
 describe("shared reply voice", () => {
   test("an ordinary HEAD steer cannot overtake a pending same-route voice change", async () => {
     const { runtime, main, store, messenger } = fixture();
