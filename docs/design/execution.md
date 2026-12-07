@@ -206,6 +206,10 @@ Both ends must qualify; a mixed pair is not converted in either direction.
 An unsupported pair keeps its ordinary lane lifecycle, including the existing
 managed-memory launch preflight. Sync does not enable memory, change auth,
 silently create a vector provider or upgrade the peer.
+Stock OMP's worker-backed Mnemopi bank, introduced in 19.4.8, does not
+expose the in-process transaction used by this pairing. Native memory still
+works locally on each side, but Superagent neither exports nor imports project
+facts for a pair using that bank.
 
 **Why not an OMP export or an SSH file copy?** In
 [OMP 19.2.1 at `b55cd1b`](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/coding-agent/src/memory-backend/types.ts),
