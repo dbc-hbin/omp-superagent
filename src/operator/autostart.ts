@@ -37,8 +37,11 @@ export interface AutostartStatus {
 }
 interface Definition {
   label: string; plistPath: string; stateDir: string; configPath: string;
-  cliPath: string; home: string; executable: string; ompDirectory: string; path: string; target: string;
+  cliPath: string; home: string; executable: string; target: string;
 }
+type Registration = Pick<Config, "path" | "stateDir">;
+type RegistrationChange = { readonly action: "install"; readonly config: Config } |
+  { readonly action: "uninstall"; readonly config: Registration };
 interface Snapshot { bytes: string; stat: Stats; executable: string }
 const NOTE = "Login-only one-shot launcher, not a Gateway supervisor. Registration/loading is not Gateway readiness. Install never starts accounts. Native provider authentication, settings, and model presets must already be available under the OS account home; shell-only environment is not preserved.";
 
@@ -66,22 +69,20 @@ function canonical(path: string): string {
     return join(canonical(dirname(path)), basename(path));
   }
 }
-function searchPath(executable: string, ompDirectory?: string): string {
-  return [...new Set([dirname(executable), ...(ompDirectory ? [ompDirectory] : []),
+function searchPath(...directories: string[]): string {
+  return [...new Set([...directories.filter(Boolean),
     "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(":");
 }
-function definition(config: Config, adapters: AutostartAdapters): Definition {
+function definition(config: Registration, adapters: AutostartAdapters): Definition {
   const stateDir = canonical(resolve(config.stateDir));
   const label = `app.omp-superagent.${createHash("sha256").update(stateDir).digest("hex").slice(0, 24)}`;
   const executable = realpathSync(adapters.executable);
-  const ompDirectory = isAbsolute(config.command[0]!) ? dirname(config.command[0]!) : "";
   const home = adapters.home;
   if (!isAbsolute(home) || !isAbsolute(executable)) throw new Error("Autostart requires absolute OS home and Bun paths");
   return {
-    stateDir, label, home, executable, ompDirectory, configPath: resolve(config.path),
+    stateDir, label, home, executable, configPath: resolve(config.path),
     cliPath: fileURLToPath(new URL("../cli.ts", import.meta.url)),
     plistPath: join(home, "Library", "LaunchAgents", `${label}.plist`),
-    path: searchPath(executable, ompDirectory),
     target: `gui/${adapters.uid}/${label}`,
   };
 }
@@ -91,8 +92,19 @@ function xml(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;").replaceAll("'", "&apos;");
 }
-function plist(d: Definition): string {
-  if (d.executable.includes(":") || d.ompDirectory.includes(":")) throw new Error("Executable directories cannot contain a PATH separator");
+function unxml(encoded: string): string {
+  return encoded.replace(/&amp;|&lt;|&gt;|&quot;|&apos;/g, entity => {
+    switch (entity) {
+      case "&amp;": return "&";
+      case "&lt;": return "<";
+      case "&gt;": return ">";
+      case "&quot;": return '"';
+      default: return "'";
+    }
+  });
+}
+function plist(d: Definition, path: string): string {
+  if (d.executable.includes(":")) throw new Error("Executable directories cannot contain a PATH separator");
   const strings = (values: string[]) => values.map(value => `<string>${xml(value)}</string>`).join("");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -100,7 +112,7 @@ function plist(d: Definition): string {
 <key>Label</key><string>${xml(d.label)}</string>
 <key>ProgramArguments</key><array>${strings([d.executable, "--no-env-file", d.cliPath, "start", "--config", d.configPath])}</array>
 <key>WorkingDirectory</key><string>${xml(dirname(d.cliPath))}</string>
-<key>EnvironmentVariables</key><dict><key>HOME</key><string>${xml(d.home)}</string><key>PATH</key><string>${xml(d.path)}</string></dict>
+<key>EnvironmentVariables</key><dict><key>HOME</key><string>${xml(d.home)}</string><key>PATH</key><string>${xml(path)}</string></dict>
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><false/>
 <key>AbandonProcessGroup</key><true/>
@@ -141,12 +153,18 @@ function snapshot(d: Definition, uid: number): Snapshot | undefined {
     // Accept only our complete generated grammar, including identity, argv and one-shot policy.
     // A previous absolute Bun path may be updated, but no arbitrary plist keys are trusted.
     const encoded = bytes.match(/<key>ProgramArguments<\/key><array><string>([^<]*)<\/string>/)?.[1];
-    const executable = encoded?.replace(/&(amp|lt|gt|quot|apos);/g, (_, entity: string) =>
-      ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" })[entity]!);
+    const executable = encoded && unxml(encoded);
     if (!executable || !isAbsolute(executable)) throw new Error("Refusing foreign autostart definition");
-    const old = { ...d, executable, path: searchPath(executable, d.ompDirectory) };
-    // Retain ownership of our earlier one-shot definitions for update/uninstall.
-    if (bytes !== plist(old) && bytes !== plist({ ...old, path: searchPath(executable) }))
+    const bunDirectory = dirname(executable);
+    // Treat the old OMP directory as a single saved field, not as launch authority.
+    // Rebuild every other byte, including the fixed PATH suffix and one-shot policy.
+    const encodedPath = bytes.match(/<key>PATH<\/key><string>([^<]*)<\/string>/)?.[1];
+    const [first, second] = encodedPath ? unxml(encodedPath).split(":", 2) : [];
+    const ompDirectory = first === bunDirectory ? second : first;
+    const paths = [searchPath(bunDirectory)];
+    if (ompDirectory && isAbsolute(ompDirectory) && resolve(ompDirectory) === ompDirectory)
+      paths.push(searchPath(ompDirectory, bunDirectory), searchPath(bunDirectory, ompDirectory));
+    if (!paths.some(path => bytes === plist({ ...d, executable }, path)))
       throw new Error("Refusing foreign autostart definition; use its owning config and checkout");
     return { bytes, stat, executable };
   } finally { closeSync(fd); }
@@ -196,7 +214,7 @@ function supported(adapters: AutostartAdapters): void {
   if (adapters.platform !== "darwin") throw new Error("Autostart install/uninstall supports macOS per-user login LaunchAgents only");
 }
 
-export async function autostartStatus(config: Config, adapters = defaults()): Promise<AutostartStatus> {
+export async function autostartStatus(config: Registration, adapters = defaults()): Promise<AutostartStatus> {
   const report: AutostartStatus = {
     supported: adapters.platform === "darwin", manager: "launchd", installed: false,
     ownership: "absent", disabled: null, loaded: null, launcher: null, note: NOTE,
@@ -220,22 +238,29 @@ export async function autostartStatus(config: Config, adapters = defaults()): Pr
   return report;
 }
 
-async function mutate(config: Config, install: boolean, adapters: AutostartAdapters): Promise<AutostartStatus> {
+async function mutate(change: RegistrationChange, adapters: AutostartAdapters): Promise<AutostartStatus> {
   supported(adapters);
+  const { config } = change;
   const d = definition(config, adapters);
-  if (install) {
-    if (!isAbsolute(config.command[0]!))
+  let contents: string | undefined;
+  if (change.action === "install") {
+    const omp = change.config.command[0];
+    if (!omp || !isAbsolute(omp))
       throw new Error("Autostart requires an absolute executable config.command[0]; shell PATH is not preserved");
-    try { accessSync(config.command[0]!, constants.X_OK); }
+    try { accessSync(omp, constants.X_OK); }
     catch { throw new Error("Autostart config.command[0] must be an existing executable"); }
     const credentials = readCredentialFile(config.path);
-    for (const name of credentialEnvNames(config)) {
+    for (const name of credentialEnvNames(change.config)) {
       if (name === "HOME" || name === "PATH") throw new Error("Autostart credentials must use variable names other than HOME/PATH");
       const value = credentials?.values[name];
       if (!value) throw new Error(`Autostart requires ${name} in private FILE.env; shell-only credentials are not available at login`);
       validateCredential(value);
     }
+    const ompDirectory = dirname(omp);
+    if (ompDirectory.includes(":")) throw new Error("Executable directories cannot contain a PATH separator");
+    contents = plist(d, searchPath(ompDirectory, dirname(d.executable)));
   }
+  const install = change.action === "install";
   const hasDirectory = directories(d, adapters.uid, install);
   if (!hasDirectory) {
     const observed = await manager(d, adapters);
@@ -252,8 +277,7 @@ async function mutate(config: Config, install: boolean, adapters: AutostartAdapt
     const previous = snapshot(d, adapters.uid);
     const observed = await manager(d, adapters);
     loadedOwner(d, previous, observed);
-    if (install) {
-      const contents = plist(d);
+    if (contents !== undefined) {
       if (previous?.bytes !== contents) {
         if (observed.loaded) throw new Error("Loaded launcher must be uninstalled while idle before changing its definition");
         temporary = stagePrivateFile(d.plistPath, contents);
@@ -288,8 +312,8 @@ async function mutate(config: Config, install: boolean, adapters: AutostartAdapt
   return report;
 }
 export function installAutostart(config: Config, adapters = defaults()): Promise<AutostartStatus> {
-  return mutate(config, true, adapters);
+  return mutate({ action: "install", config }, adapters);
 }
-export function uninstallAutostart(config: Config, adapters = defaults()): Promise<AutostartStatus> {
-  return mutate(config, false, adapters);
+export function uninstallAutostart(config: Registration, adapters = defaults()): Promise<AutostartStatus> {
+  return mutate({ action: "uninstall", config }, adapters);
 }

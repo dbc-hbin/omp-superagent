@@ -285,6 +285,27 @@ describe("operator execution limits", () => {
 });
 
 describe("installed OMP prerequisite", () => {
+  test("stop main reaches the existing private Gateway when OMP is unavailable", async () => {
+    const file = await config();
+    const run = join(dirname(file), "state", "run");
+    mkdirSync(run, { recursive: true, mode: 0o700 });
+    const socket = join(realpathSync(run), "gateway.sock");
+    const stopRequests: string[] = [];
+    const gateway = Bun.serve({ unix: socket, fetch(request) {
+      stopRequests.push(`${request.method} ${new URL(request.url).pathname}`);
+      return Response.json({ ok: true });
+    } });
+    try {
+      chmodSync(socket, 0o600);
+      const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "../src/cli.ts"),
+        "stop", "main", "--config", file], {
+        env: { PATH: run }, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 5_000,
+      });
+      const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+      expect({ code, stderr, stopRequests }).toEqual({ code: 0, stderr: "", stopRequests: ["POST /stop"] });
+    } finally { await gateway.stop(true); }
+  });
+
   async function runGateway(directory: string, args: readonly string[], env: Readonly<Record<string, string>> = {}) {
     const child = Bun.spawn([await requireGateway(), ...args], {
       env: { PATH: process.env.PATH, HOME: directory, PI_CODING_AGENT_DIR: join(directory, "agent"),
@@ -320,7 +341,7 @@ else process.exit(8);
     const shimDirectory = join(f.directory, "node_modules", ".bin");
     mkdirSync(shimDirectory, { recursive: true });
     symlinkSync("/unavailable/project-sdk", join(shimDirectory, "omp"));
-    expect(discoverInstalledOmp(`${shimDirectory}:${f.directory}`)).toBe(realpathSync(f.command));
+    expect(discoverInstalledOmp(`${shimDirectory}:${f.directory}`)).toBe(f.command);
     expect(() => discoverInstalledOmp(shimDirectory)).toThrow("installed stock OMP");
   });
 
@@ -334,7 +355,7 @@ else process.exit(8);
       const result = await inspectInstalledOmp(["omp", "--profile", "isolated", "-e", "/must-not-load.ts"], ["INSTALLED_OMP_TEST_TOKEN"], {
         PATH: f.directory, INSTALLED_OMP_TEST_TOKEN: "provided-token", INSTALLED_OMP_TEST_SCOPE: "isolated",
       });
-      expect(result).toMatchObject({ executable: realpathSync(f.command), version: testedVersion, stdioRpc: true, sessions: true });
+      expect(result).toMatchObject({ executable: f.command, version: testedVersion, stdioRpc: true, sessions: true });
       const rows = (await Bun.file(f.audit).text()).trim().split("\n").map(line => JSON.parse(line));
       expect(rows).toEqual([
         { args: ["--version"], credential: null, scope: "isolated", parentOnly: null },

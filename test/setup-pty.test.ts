@@ -466,9 +466,10 @@ async function doctor(context: Fixture, explicit: Record<string, string> = {}, e
     expect(observed).toBeDefined();
     // The compiled CLI need not execute Bun preloads. Audit the actual child
     // environment and permit only metadata commands on the selected executable.
-    const probes = audit.filter(row => row.phase === "probe" && row.argv[0] === context.nativeCommand[0]);
-    expect(probes.map(row => row.argv)).toEqual(
-      [["--version"], ["--help"], ["ps", "--help"]].map(argv => [context.nativeCommand[0], ...argv]));
+    const probes = audit.filter(row => row.phase === "probe" &&
+      (row.argv[0] === context.nativeCommand[0] || row.argv[0] === path.join(context.root, "native-bin", "omp")));
+    expect(probes.map(row => row.argv.slice(1))).toEqual([["--version"], ["--help"], ["ps", "--help"]]);
+    for (const { argv: [executable] } of probes) expect(executable && await fs.realpath(executable)).toBe(context.nativeCommand[0]);
     for (const probe of probes) {
       for (const name of Object.keys(result.credentials)) expect(probe.hashes[name]).toBeNull();
     }
@@ -579,7 +580,7 @@ ptyTest("actual traced setup wrapper prepares all messengers privately; explicit
     const config = JSON.parse(bytes);
     expect(config.headCwd).toBe(context.root);
     expect(config.stateDir).toBe(context.state);
-    expect(config.command).toEqual([context.nativeCommand[0]]);
+    expect(config.command).toEqual(["omp"]);
     expect([config.maxHosts, config.maxSubagents, config.idleMs]).toEqual([4, 8, 300000]);
     expect(config.discord).toEqual({
       tokenEnv: defaultNames[0], ownerId: "123456789", allowedGuildIds: ["11111", "22222"],

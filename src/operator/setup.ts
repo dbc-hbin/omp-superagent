@@ -117,13 +117,12 @@ function unchanged(path: string, previous: Buffer | undefined): void {
 
 async function newConfig(terminal: Terminal, path: string): Promise<{ config: Config; text: string }> {
   const template = await Bun.file(join(root, "config.example.json")).json() as Record<string, any>;
-  const command = [discoverInstalledOmp()];
-  console.log(`Installed OMP command: ${command.map(shellQuote).join(" ")}`);
+  console.log(`Installed OMP command: ${shellQuote(discoverInstalledOmp())} (from PATH)`);
   const selected = [...new Set((await terminal.ask("Messengers (comma-separated discord,telegram,slack): "))
     .split(",").map(s => s.trim().toLowerCase()).filter(Boolean))];
   if (!selected.length || selected.some(p => !["discord", "telegram", "slack"].includes(p)))
     throw new Error("Select at least one supported messenger");
-  const raw: Record<string, unknown> = { ...template, command };
+  const raw: Record<string, unknown> = { ...template };
   // Kakao needs an operator-run bridge; add its block manually (docs/kakao-bridge-protocol.md).
   for (const platform of ["discord", "telegram", "slack", "kakao"]) delete raw[platform];
   const list = async (label: string) => (await terminal.ask(`${label} (comma-separated; empty = deny groups / DM only): `))

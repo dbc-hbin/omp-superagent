@@ -130,8 +130,13 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     head = await HostConnection.connect(hostPaths(config, "main").socketPath);
     const headState = await head.client.getState();
     expect(headState).toMatchObject({ hostPid: gateway.status().head.pid, sessionFile: hostPaths(config, "main").sessionFile });
-    expect(JSON.parse(await readFile(join(headMarker, f.embeddingReady), "utf8"))).toEqual({
-      pid: headState.hostPid, sessionId: headState.sessionId, model: f.embeddingModel,
+    const readyFile = join(headMarker, f.embeddingReady);
+    assert(existsSync(readyFile), "The exact stock HEAD did not establish a recognized native memory capability");
+    const ready = JSON.parse(await readFile(readyFile, "utf8"));
+    const { capability } = ready;
+    assert(capability === "in-process" || capability === "store-worker", "Unrecognized native memory capability");
+    expect(ready).toEqual({
+      pid: headState.hostPid, sessionId: headState.sessionId, model: f.embeddingModel, capability,
     });
     using headBank = new Database(await projectBank(memoryRoot), { readonly: true });
     const imported = headBank.query<{ id: string; content: string; scope: string; trust: string; cwd: string }, []>(
@@ -172,7 +177,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     const releaseGeneration = async (current: Lane) => {
       const generationRef = workerRef(current);
       if (options.directory) {
-        // Start guarded shutdown only after the direct proof's live page checks.
+        // Start guarded shutdown only after the direct proof's live RPC checks.
         // The restricted proof still exercises the controller's idle eviction.
         worker ??= await workerConnect(registration, generationRef);
         expect(await worker.client.getState()).toMatchObject({
@@ -193,13 +198,62 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
         pid: null, sessionFile: true, sessionId: current.sessionId,
       });
     };
-    expect(await workerProbe(registration, ref)).toMatchObject({
-      memoryPreparedVersion: 1, memorySyncVersion: 1, uncertain: false, socket: true, pidAlive: true, ownerAlive: true, sessionFile: true,
+    const reopen = async () => {
+      options.betweenGenerations?.();
+      await send(f.extendId, `In this same lane, learn the final project fact. ${f.extend}`);
+      await wait(() => done.get(f.extendId)?.state === "done"
+        && messenger.sent.some(output => output.sourceId === f.extendId && output.text === f.laterReport),
+        "The bound remote lane did not deliver the follow-up");
+      expect(messenger.sent.filter(output => output.sourceId === f.extendId && output.text === f.laterReport))
+        .toEqual([expect.objectContaining({ route })]);
+      const resumed = laneForRoute();
+      expect(resumed).toMatchObject({
+        sessionId: lane.sessionId, sessionFile: lane.sessionFile, generation: lane.generation + 1, remote: lane.remote,
+      });
+      assert(resumed);
+      return resumed;
+    };
+    const firstProbe = await workerProbe(registration, ref);
+    expect(firstProbe).toMatchObject({
+      uncertain: false, socket: true, pidAlive: true, ownerAlive: true, sessionFile: true,
       pid: lane.pid, sessionId: lane.sessionId,
     });
     worker = await workerConnect(registration, ref);
     expect(await readFile(entered, "utf8")).toBe(String(lane.pid));
     expect(await worker.client.getState()).toMatchObject({ hostPid: lane.pid, sessionId: lane.sessionId, isSettled: false });
+    if (capability === "store-worker") {
+      expect(firstProbe).not.toHaveProperty("memoryPreparedVersion");
+      expect(firstProbe).not.toHaveProperty("memorySyncVersion");
+      await writeFile(release, "", { mode: 0o600 });
+      await wait(() => done.get(`handoff:${startId}:lane`)?.state === "done", "The ordinary worker memory turn did not settle");
+      const refused = await readSettledMemory(worker);
+      expect(refused).toMatchObject({ success: false, code: "worker_rpc_forbidden",
+        error: "Command or arguments are not allowed on a remote worker Host" });
+      expect(refused).not.toHaveProperty("data");
+      await releaseGeneration(lane);
+      const resumed = await reopen();
+      worker = await workerConnect(registration, workerRef(resumed));
+      expect(await worker.client.getState()).toMatchObject({
+        hostPid: resumed.pid, sessionId: lane.sessionId, sessionFile: lane.sessionFile,
+      });
+      const journal = await worker.request({ type: "get_entries" });
+      assert(journal.success && journal.command === "get_entries", "The ordinary worker journal is unavailable after reopen");
+      expect(nativeJournalDispatches(journal.data.entries).filter(call =>
+        call.mode === "execute" && ["retain", "learn", "eval"].includes(call.name))
+        .map(({ name, ok, args }) => ({ name, ok, args }))).toEqual([
+        { name: "retain", ok: true, args: { items: [{ content: f.retained }] } },
+        { name: "learn", ok: true, args: { memory: f.learned } },
+        { name: "eval", ok: true, args: { language: "js", code: `print(await tool.learn(${JSON.stringify({ memory: f.later })}));` } },
+      ]);
+      await releaseGeneration(resumed);
+      expect((await readdir(dirname(lane.sessionFile))).filter(name => name.startsWith("memory-"))).toEqual([]);
+      expect(ledger.query("SELECT key FROM metadata WHERE key GLOB 'worker-memory:*'").all()).toEqual([]);
+      expect(imported.all()).toEqual([]);
+      expectVectors([]);
+      expect(existsSync(calls)).toBe(false);
+      return;
+    }
+    expect(firstProbe).toMatchObject({ memoryPreparedVersion: 1, memorySyncVersion: 1 });
     expect(await worker.request({ type: "get_worker_memory", after: 0 })).toMatchObject({ success: false, code: "session_busy" });
     expect(imported.all()).toEqual([]);
     expect(existsSync(calls)).toBe(false);
@@ -273,19 +327,8 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
       expect(await workerProbe(registration, ref)).toMatchObject({ reopenActive: 0, sessionId: lane.sessionId });
     }
 
-    const resumedGeneration = lane.generation + 1;
-    options.betweenGenerations?.();
-    await send(f.extendId, `In this same lane, learn the final project fact. ${f.extend}`);
-    await wait(() => done.get(f.extendId)?.state === "done"
-      && messenger.sent.some(output => output.sourceId === f.extendId && output.text === f.laterReport),
-      "The bound remote lane did not deliver the follow-up");
-    expect(messenger.sent.filter(output => output.sourceId === f.extendId && output.text === f.laterReport))
-      .toEqual([expect.objectContaining({ route })]);
-    const resumed = laneForRoute();
-    expect(resumed).toMatchObject({
-      sessionId: lane.sessionId, sessionFile: lane.sessionFile, generation: resumedGeneration, remote: lane.remote,
-    });
-    assert(resumed);
+    const resumed = await reopen();
+    const resumedGeneration = resumed.generation;
     await wait(() => {
       const status = memoryStatus(lane.id);
       return status?.status === "checked" && status.generation === resumedGeneration && status.skipped === 2 && status.indexed === 3;

@@ -49,7 +49,7 @@
 
 **이미 설치했다면** [업데이트 절차](docs/OPERATIONS.md#기존-설치-업데이트)를 따르세요. 실제 소유 정보를 기록하고 해당 프로세스의 정상 종료를 확인한 뒤 파일을 교체하세요. 새 CLI로 업데이트 전 실행 중이던 Gateway만 다시 시작하세요. 종료 요청의 수락 응답만으로는 충분하지 않습니다.
 
-macOS 또는 Linux(arm64·x64), [Bun 1.4.4 이상](https://bun.sh), 별도로 설치한 [순정 OMP](https://github.com/can1357/oh-my-pi#install)가 필요합니다. 모델 제공자 인증은 OMP에서 설정하세요.
+macOS 또는 Linux(arm64·x64)와 [Bun 1.4.4 이상](https://bun.sh)이 필요합니다. Superagent는 `PATH`에 이미 있는 [순정 `omp`](https://github.com/can1357/oh-my-pi#install)를 사용하며, OMP CLI를 따로 설치하거나 버전을 고정하지 않습니다. 모델 제공자 인증은 OMP에서 설정하세요.
 
 ```sh
 bun add --global --trust omp-superagent

@@ -52,13 +52,47 @@ export function installNativeWorkerMemoryEmbeddings(pi: ExtensionAPI, home: stri
     const agentDir = join(home, ".omp", "agent");
     if (root?.id !== ctx.agent.id || !(session instanceof pi.pi.AgentSession)
       || session.sessionId !== ctx.sessionManager.getSessionId()
+      || session.sessionFile !== ctx.sessionManager.getSessionFile()
       || session.settings.getAgentDir() !== agentDir || session.sessionManager.getCwd() !== ctx.cwd) {
       throw new Error("The isolated vector fixture did not bind its exact stock HEAD session");
     }
     const state = session.getMnemopiSessionState();
-    const options = state?.memory.runtimeOptions?.embeddings;
-    if (state?.config.dbPath !== join(agentDir, "memory", "mnemopi.db") || state.config.scoping !== "per-project"
-      || !options || options.disabled !== false || options.model !== f.embeddingModel || options.apiUrl !== undefined
+    const memoryRoot = join(agentDir, "memory");
+    if (!state || state.aliasOf || state.session !== session || state.sessionId !== session.sessionId
+      || state.config.dbPath !== join(memoryRoot, "mnemopi.db") || state.config.scoping !== "per-project") {
+      throw new Error("Expected the exact native HEAD project memory state");
+    }
+    const { memory, bank } = state.getScopedRetainTarget();
+    const recall = state.getScopedRecallTargets();
+    if (memory !== state.memory || bank !== state.config.retainBank || bank === state.config.globalBank
+      || recall.length !== 1 || recall[0]?.bank !== bank || recall[0].memory !== memory
+      || memory.dbPath !== join(memoryRoot, "banks", bank, "mnemopi.db")) {
+      throw new Error("Expected one live native HEAD project write and recall bank");
+    }
+    const ready = (capability: "in-process" | "store-worker") => writeFile(join(marker, f.embeddingReady), JSON.stringify({
+      pid: process.pid, sessionId: session.sessionId, model: f.embeddingModel, capability,
+    }), { flag: "wx", mode: 0o600 });
+    const stockBank: object = memory;
+    if (!("beam" in stockBank) && !("runtimeOptions" in stockBank)
+      && "opened" in stockBank && typeof stockBank.opened === "function"
+      && "retentionCursorRows" in stockBank && typeof stockBank.retentionCursorRows === "function"
+      && typeof memory.remember === "function" && typeof memory.get === "function" && typeof memory.embedQuery === "function") {
+      const configured = state.config.providerOptions;
+      const embeddings = configured.embeddings;
+      if (configured.noEmbeddings !== false || configured.embeddingModel !== f.embeddingModel
+        || configured.embeddingApiUrl !== undefined || !embeddings || embeddings.provider !== undefined
+        || embeddings.allowLocal?.() !== false || embeddings.allowLocalLoad?.() !== false
+        || embeddings.allowRemote?.("https://example.invalid") !== false) {
+        throw new Error("Expected the private stock offline store-worker embedding policy");
+      }
+      // Stock's bank is live on its store worker, with no caller-thread Beam
+      // transaction or replaceable embedding provider. Exercise refusal, not a substitute bank.
+      await stockBank.opened();
+      await ready("store-worker");
+      return;
+    }
+    const options = memory.runtimeOptions?.embeddings;
+    if (!options || options.disabled !== false || options.model !== f.embeddingModel || options.apiUrl !== undefined
       || options.provider !== undefined || options.allowLocal?.() !== false || options.allowLocalLoad?.() !== false
       || options.allowRemote?.("https://example.invalid") !== false) {
       throw new Error("Expected the private stock offline vector profile with no external embedding path");
@@ -83,9 +117,7 @@ export function installNativeWorkerMemoryEmbeddings(pi: ExtensionAPI, home: stri
         yield batch.map(input => [...input.vector]);
       },
     };
-    await writeFile(join(marker, f.embeddingReady), JSON.stringify({
-      pid: process.pid, sessionId: session.sessionId, model: options.model,
-    }), { flag: "wx", mode: 0o600 });
+    await ready("in-process");
   });
 }
 

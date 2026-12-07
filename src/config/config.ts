@@ -208,7 +208,7 @@ function stateDirectory(raw: Record<string, unknown>, base: string): string {
   return resolve(base, text(raw.stateDir, "stateDir"));
 }
 
-/** Inspect saved inventory even when the head checkout or OMP is unavailable. */
+/** Locate existing state even when the head checkout or OMP is unavailable. */
 export async function loadStateDirectory(path: string): Promise<string> {
   const absolute = resolve(path);
   return stateDirectory(record(await Bun.file(absolute).json(), "config"), dirname(absolute));
