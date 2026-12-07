@@ -728,7 +728,7 @@ bun --no-env-file src/cli.ts discord-commands --config config.local.json --apply
 
 The first command previews changes without writing. `--apply` **replaces this bot's entire
 global command list**; use it only with a dedicated Superagent app. It removes Hermes-only
-commands and registers the [shared commands (including `/head`) and Discord-only `/usage-reset`](../src/messaging/messenger-command-catalog.json).
+commands and registers the [shared commands and Discord-specific commands, including `/collab`](../src/messaging/messenger-command-catalog.json).
 If separate guild commands shadow global commands, registration reports the conflict
 rather than silently deleting them. Registration does not start the model or open a
 messenger connection, and is not a side effect of `setup`, `doctor`, or `start`.
@@ -748,6 +748,18 @@ Discord requires an initial response within three seconds. If admission or ackno
 is uncertain, the command is not replayed automatically. Check state before repeating the
 same change. See [Discord's interactions documentation](https://docs.discord.com/developers/interactions/receiving-and-responding)
 for the API contract.
+
+**Allow a bot to collaborate.** In the allowed channel or thread, open the
+Discord application command `/collab` and put the other bot's mention or user
+ID in `text`. The private card names the exact bot and conversation. Select
+**Allow** to accept messages from that bot there without requiring a mention
+each time. It can send ordinary work requests under the existing tool approval
+rules; its messages are not the owner's administrative commands or approval
+answers. Approval persists across a restart, but does not replay messages from
+before the grant or apply to other channels or threads. To revoke, run
+`/collab` with `text:remove BOT_ID` in the same conversation and select
+**Remove**. Revocation stops new intake; it does not interrupt already admitted
+work. Update Gateway and HEAD together before using this feature.
 
 ### 2.2 Telegram
 

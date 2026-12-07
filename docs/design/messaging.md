@@ -53,6 +53,13 @@ still parses as a command.
 The owner, guild and parent-channel checks still apply. Owner DMs, Discord
 application commands, approval components and restricted group rooms retain
 their existing policies.
+The owner can opt an exact Discord channel or thread into collaboration with a
+specific bot via `/collab`. Only an authenticated owner interaction on the
+original app's card can change the durable grant for that bot and destination.
+Gateway live and history ingestion use the same author and grant checks. A new
+grant does not replay older messages. The source remains a bot task, not an
+owner control or approval response; ordinary execution follows the existing
+tool approval rules.
 An ordinary message from the configured owner in an allowed guild but excluded
 parent channel is not admitted or answered. Once routing identifies the
 exclusion, the Gateway can log only the guild, destination and parent IDs, at

@@ -24,7 +24,7 @@ import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-  HEAD_MODEL_CONTROL, headRecoveryEffectsSettled, isRetiredScopeInput, laneFallbackKey, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, type Approval, type Inbound, type InputRecord, type Lane, type LaneModel, type ModelPreset, type LanePresetSnapshot,
+  HEAD_MODEL_CONTROL, headRecoveryEffectsSettled, isRetiredScopeInput, laneFallbackKey, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, validDiscordPeerMessage, type Approval, type Inbound, type InputRecord, type Lane, type LaneModel, type ModelPreset, type LanePresetSnapshot,
   type ActiveInputState, type KickoffHold, type OutputRecord, type Route, type SettlementOutput, type StorePort, type WorkflowActivation,
   type HeadModelChange, type HeadRecoveryAttempt, type HeadRecoveryEffect, type LaneFallbackReceipt, type LaneRecoveryScope, type LocalHostIdentity,
 } from "../contracts.ts";
@@ -190,6 +190,7 @@ const toApproval = (row: ApprovalRow): Approval => ({
 });
 const inboundData = (input: Inbound): Inbound => ({
   id: input.id, route: input.route, messageId: input.messageId, text: input.text,
+  ...(input.discordPeerBotId === undefined ? {} : { discordPeerBotId: input.discordPeerBotId }),
   ...(input.discordOriginalText === undefined ? {} : { discordOriginalText: input.discordOriginalText }),
   ...(input.routingText === undefined ? {} : { routingText: input.routingText }),
   ...(input.slackVerifiedRoutingBody === true ? { slackVerifiedRoutingBody: true } : {}),
@@ -449,6 +450,10 @@ export class Store implements StorePort {
   }
 
   private insertInput(input: Inbound, target: string | null, metadata: Readonly<Record<string, string>>, workflow: WorkflowActivation | null): boolean {
+    if (input.discordPeerBotId !== undefined && (!validDiscordPeerMessage(input) || target !== "main"
+      || [`user-source:${input.id}`, `handoff-source:${input.id}`].some(key => Object.hasOwn(metadata, key)) || workflow !== null)) {
+      throw new Error("Discord peer intake requires an original peer receipt without owner authority");
+    }
     return this.db.transaction(() => {
       const existing = this.input(input.id);
       if (existing) {

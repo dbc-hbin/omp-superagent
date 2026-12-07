@@ -108,6 +108,9 @@ impl State {
         if route.guild_id != interaction.guild_id {
             return deny("This conversation is not authorized for Superagent commands.").await;
         }
+        if text == "/collab" || text.starts_with("/collab ") {
+            return self.peer_command(interaction, &route, &text["/collab".len()..]).await;
+        }
         let repair = crate::commands::repair_text(&text, "/repair").is_some();
         if repair && !(fresh && i64::try_from(received_at).is_ok_and(crate::commands::fresh_repair)) {
             return deny("This repair command expired; nothing was admitted.").await;

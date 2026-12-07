@@ -67,7 +67,8 @@ impl State {
                         // Local admission is idempotent. If its receipt was
                         // committed before interruption, no reaction re-runs.
                         if !repair || fresh_repair {
-                            let event = json!({"kind":"message","input":input});
+                            let kind = crate::store::message_event_kind(&input);
+                            let event = json!({"kind":kind,"input":input});
                             retry(|| ready(self.admit_event(event.clone(), fresh_repair))).await;
                         }
                     }

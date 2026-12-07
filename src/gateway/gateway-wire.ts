@@ -44,6 +44,7 @@ export type GatewayStatus = {
 
 export type GatewayEvent =
   | { readonly kind: "message"; readonly input: Inbound; readonly historyDeferred?: true }
+  | { readonly kind: "discord-peer-message"; readonly input: Inbound & { readonly discordPeerBotId: string }; readonly historyDeferred?: true }
   | { readonly kind: "group"; readonly request: GroupRequest }
   | { readonly kind: "answer"; readonly approvalId: string; readonly response: DialogResponse; readonly route: Route }
   | ({ readonly kind: "restart" } & GatewayRestartNotice)

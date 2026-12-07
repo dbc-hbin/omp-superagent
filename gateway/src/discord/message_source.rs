@@ -8,7 +8,7 @@ use crate::store::discord_attachment_identity_url;
 use super::{
     Effect, State,
     addressing::{addressed_text, has_inline_mention},
-    ingress::{authorized_message, reply_id},
+    ingress::reply_id,
     model::{Channel, Message, Reference, RemoteAttachment, Route},
     rest::broken,
 };
@@ -127,7 +127,7 @@ impl State {
         if found.id != id || found.channel_id != route.destination() {
             return Err(broken("Discord message lookup did not match its requested source"));
         }
-        if authorized_message(&found, route) && revision.matches(&found, create)? {
+        if self.authorized_source(&found, route)? && revision.matches(&found, create)? {
             return Ok(Some(found));
         }
         // Valid REST source at these coordinates, but ownership or the exact
@@ -146,7 +146,7 @@ impl State {
         let Some(id) = raw["id"].as_str() else { return Ok(None) };
         let received = Message::deserialize(raw).ok();
         if let Some(message) = received.as_ref()
-            && !authorized_message(message, route)
+            && !self.authorized_source(message, route)?
         {
             return Ok(None);
         }

@@ -246,7 +246,19 @@ pub(super) struct RemoteMessage {
     pub guild_id: Option<String>,
     pub author: User,
     #[serde(default)]
+    pub flags: u64,
+    pub interaction_metadata: Option<MessageInteraction>,
+    #[serde(default)]
     pub components: Vec<ComponentRow>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct MessageInteraction {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: u8,
+    pub user: User,
+    pub original_response_message_id: Option<String>,
 }
 
 impl RemoteMessage {

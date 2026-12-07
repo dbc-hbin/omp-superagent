@@ -14,6 +14,7 @@ use crate::adapter::{Adapter, Context, EffectError};
 mod addressing;
 mod approvals;
 mod cards;
+mod collaboration;
 mod commands;
 mod dialogs;
 mod dispatch;
@@ -40,6 +41,7 @@ mod threads;
 mod voice;
 
 use approvals::Cards;
+pub(crate) use collaboration::peer_admission;
 use model::{Channel, Route, read, snowflake};
 use presence::Presence;
 use rest::{Rest, broken};
@@ -226,11 +228,12 @@ impl Adapter for Discord {
             }
             ("inspectDiscordContext", [route]) => state.inspect_context(&read(route)?).await,
             ("discordPurpose", [request]) => state.purpose(read(request)?).await,
-            ("fetchAfter", [route, cursor, fence @ ..]) if fence.len() <= 1 => {
+            ("fetchAfter", [route, cursor, options @ ..]) if options.len() <= 2 => {
                 state.fetch_after(
                     &read(route)?,
                     read(cursor)?,
-                    fence.first().map(read::<i64>).transpose()?,
+                    options.first().map(read::<Option<i64>>).transpose()?.flatten(),
+                    options.get(1).is_some_and(|peers| peers == true),
                 ).await
             }
             _ => Err(EffectError::rejected(

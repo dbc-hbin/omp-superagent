@@ -9,7 +9,7 @@ import { createConnection } from "node:net";
 import { basename, delimiter, dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { Approval, DialogResponse, GatewayRestartRecord, GatewayRestartRequest, Inbound, Lane, LaneModel, LanePresetSnapshot, ResolvedLanePreset, MessageActivity, MessageReference, Messenger, OutputRecord, Route, ThreadInfo, ThreadUpdate } from "../src/contracts";
-import { physicalRoute, physicalRouteKey, routeKey } from "../src/contracts";
+import { physicalRoute, physicalRouteKey, routeKey, routingConversation } from "../src/contracts";
 import { containsMagicKeyword } from "@oh-my-pi/pi-coding-agent/session/magic-keywords";
 import { type Config, hostPaths } from "../src/config/config";
 import { parseDiscordCommand } from "./oracles/bun-gateway/discord-commands";
@@ -474,6 +474,12 @@ const message = (id: string, destination = route(), text = `task ${id}`): Inboun
   id, route: destination, messageId: id, text, receivedAt: 100, attachments: [],
   ...(destination.platform === "slack" ? { slackVerifiedRoutingBody: true } : {}),
 });
+function peerMessage(messageId: string, text: string, destination = route()) {
+  return {
+    ...message(`discord:${destination.accountId}:${messageId}:original`, destination, text), messageId, discordPeerBotId: "74",
+    receivedAt: Number(BigInt(messageId) >> 22n) + 1_420_070_400_000,
+  };
+}
 const headMessage = (id: string, destination = route(), task = `task ${id}`): Inbound & MessageReference =>
   message(id, destination, `/head ${task}`);
 const applicationCommand = (interactionId: string, destination = route(), text = "/status"): Inbound => ({
@@ -657,7 +663,7 @@ async function gatewayHistoryFixture(alreadyReady: boolean) {
     await server.initialReady.promise;
     await initial.stop();
   }
-  return { runtime: startingRuntime, store, messenger, server, gatewayStore, errors, dm, actual, previous,
+  return { runtime: startingRuntime, store, messenger, server, gatewayStore, errors, main, dm, actual, previous,
     replaceHead: async () => {
       await runtime.stop();
       const reopened = new Store(join(directory, "coordination.sqlite"));
@@ -675,6 +681,117 @@ async function gatewayHistoryFixture(alreadyReady: boolean) {
     },
   };
 }
+
+test("Discord peer Gateway ingress runs ordinary native work and returns to the source thread without owner authority", async () => {
+  const f = await gatewayHistoryFixture(true);
+  const { runtime, gatewayStore, server, main, messenger, store } = f;
+  const input = peerMessage("1750000000000000381", "Review the next patch and explain the tradeoffs.");
+  const controlText = { ...peerMessage("1750000000000000382", "/stop head", input.route), discordOriginalText: "<@2> /stop head" };
+  try {
+    await runtime.start();
+    // The same payload under the legacy envelope must not enter owner intake.
+    gatewayStore.admit({ kind: "message", input });
+    const interaction = { ...peerMessage("1750000000000000384", "/restart"), messageId: null, interactionId: "1750000000000000384" };
+    gatewayStore.admit({ kind: "discord-peer-message", input: interaction });
+    gatewayStore.admit({ kind: "discord-peer-message", input });
+    server.deliver();
+    await main.whenPrompts(1);
+    expect(main.prompts[0]?.command.message).toContain(`approved Discord peer bot ${input.discordPeerBotId} (not the human owner)`);
+    expect(main.prompts[0]?.command.message).toContain(input.text);
+    expect(store.input(input.id)).toMatchObject({ state: "submitted", route: input.route, discordPeerBotId: input.discordPeerBotId });
+    expect(store.ownerSource(input.id)).toBeNull();
+    expect(store.getMeta(`user-source:${input.id}`)).toBeNull();
+    expect(store.input(interaction.id)).toBeNull();
+    expect(() => store.receive({ ...input, discordPeerBotId: "75" }, "main")).toThrow("Inbound identity conflict");
+
+    const dialog = { type: "extension_ui_request", id: "peer-native-confirm", method: "confirm", title: "Run the verification step?" };
+    main.state.pendingUiRequests = [dialog];
+    main.emit(dialog);
+    await messenger.whenApproval();
+    const [card] = messenger.shown.values();
+    expect(card).toMatchObject({ route: input.route, request: dialog });
+    expect(main.responses).toEqual([]);
+    const answered = Promise.withResolvers<void>();
+    const stop = main.onFrame(frame => {
+      if (frame.type === "extension_ui_request" && frame.method === "cancel" && frame.targetId === dialog.id) answered.resolve();
+    });
+    // The fixture writes the already-authenticated owner callback produced by Rust in production.
+    gatewayStore.admit({ kind: "answer", approvalId: card!.id, response: { confirmed: true }, route: input.route });
+    gatewayStore.admit({ kind: "discord-peer-message", input }); // live redelivery remains the same native turn
+    gatewayStore.admit({ kind: "discord-peer-message", input: controlText });
+    server.deliver();
+    await answered.promise;
+    stop();
+    expect(main.responses).toEqual([{ id: dialog.id, response: { confirmed: true } }]);
+    main.complete("Here are the verified tradeoffs.");
+    await waitForOutput(messenger, `${input.id}:answer`);
+    expect(messenger.sent.find(output => output.id === `${input.id}:answer`)).toMatchObject({ route: input.route, sourceId: input.id });
+    await main.whenPrompts(2);
+    expect(main.prompts[1]?.command.message).toContain(controlText.text);
+    expect(store.ownerSource(controlText.id)).toBeNull();
+    expect(store.output(`${controlText.id}:head-control`)).toBeNull();
+    expect(main.abortCount).toBe(0);
+    main.complete("No owner control was invoked.");
+    await waitForOutput(messenger, `${controlText.id}:answer`);
+  } finally { await f.close(); }
+});
+
+test("Discord peer history and deferred replay preserve authorship without registering an owner control", async () => {
+  const { runtime, main, messenger, store, errors } = fixture();
+  const input = peerMessage("1750000000000000383", "/restart");
+  const edited = peerMessage("1750000000000000385", "/main", input.route);
+  const editTime = edited.receivedAt + 1000;
+  const digest = createHash("sha256").update(JSON.stringify([edited.text, []])).digest("hex").slice(0, 24);
+  const recovered = { ...edited, id: `discord:${input.route.accountId}:${edited.messageId}:edit:${editTime}:${digest}`, receivedAt: editTime };
+  const ownerId = (BigInt(edited.messageId) + (2000n << 22n)).toString();
+  const owner = { ...message(`discord:${input.route.accountId}:${ownerId}:original`, input.route, "/main"),
+    messageId: ownerId, receivedAt: editTime + 1000 };
+  const cursor = "1750000000000000380";
+  // A peer caught behind an owner routing lookup is still not an owner-priority command.
+  store.deferredRouting.enqueue(input);
+  expect([...store.deferredRouting.priority(routingConversation(input.route), true)]).toEqual([]);
+  expect(() => store.deferredRouting.reconcile({ ...input, discordPeerBotId: "75" })).toThrow("Inbound identity conflict");
+  store.setMeta("messenger:routes", JSON.stringify([input.route]));
+  store.setMeta(`cursor:${physicalRouteKey(input.route)}`, cursor);
+  messenger.backlog.set(routeKey(input.route), [owner, recovered, input]);
+  await runtime.start();
+  await main.whenPrompts(1);
+  expect(main.prompts[0]?.command.message).toContain(input.text);
+  expect(store.input(input.id)?.discordPeerBotId).toBe(input.discordPeerBotId);
+  expect(store.ownerSource(input.id)).toBeNull();
+  expect(store.getMeta("head:restart-fence")).toBeNull();
+  expect(messenger.fetched).toEqual([{ route: input.route, cursor }]);
+  main.complete("Ready to review the restart plan.");
+  await waitForOutput(messenger, `${input.id}:answer`);
+  await main.whenPrompts(2);
+  expect(main.prompts[1]?.command.message).toContain(recovered.text);
+  expect(store.ownerSource(recovered.id)).toBeNull();
+  expect(store.output(`${recovered.id}:topic`)).toBeNull();
+  expect(store.ownerSource(owner.id)?.id).toBe(owner.id);
+  expect(store.getMeta(`cursor:${physicalRouteKey(input.route)}`)).toBe(ownerId);
+  await waitForOutput(messenger, `${owner.id}:topic`);
+  main.complete("The recovered task has an answer.");
+  await waitForOutput(messenger, `${recovered.id}:answer`);
+  expect(main.prompts).toHaveLength(2);
+  expect(errors).toEqual([]);
+});
+
+test("Discord peer native work can use normal same-thread lane delegation", async () => {
+  const { runtime, main, config, hosts, messenger, store } = fixture();
+  const input = peerMessage("1750000000000000386", "Ask the existing lane to verify this patch.");
+  const lane = savedLane(store, config, "peer-delegation", input.route);
+  await runtime.start();
+  await messenger.handlers!.discordPeerMessage!(input);
+  await main.whenPrompts(1);
+  const task = "Check the patch for regressions.";
+  const handoff = await runtime.messageLane(lane.id, task, input.id);
+  const worker = hosts.get(lane.socketPath)!;
+  await worker.whenPrompts(1);
+  expect(worker.prompts[0]?.command.message).toContain(task);
+  expect(worker.prompts[0]?.command.message).toContain(`approved Discord peer bot ${input.discordPeerBotId} (not the human owner)`);
+  expect(store.input(handoff.inputId)?.route).toEqual(input.route);
+  expect(store.ownerSource(handoff.inputId)).toBeNull();
+});
 
 describe("shared reply voice", () => {
   test("an ordinary HEAD steer cannot overtake a pending same-route voice change", async () => {

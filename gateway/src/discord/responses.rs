@@ -227,6 +227,9 @@ impl State {
         if callback.custom_id.starts_with(PREFIX) {
             return self.picker_interaction(&interaction, &callback, ready).await;
         }
+        if callback.custom_id.starts_with(super::collaboration::PREFIX) {
+            return self.peer_interaction(&interaction, &callback).await;
+        }
         let Some((token, action)) = cards::split_control(&callback.custom_id) else {
             return Ok(());
         };

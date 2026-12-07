@@ -8,7 +8,10 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 
-use crate::{discord::CONFIRMED_VOICE_DRAFT_PREFIX, group::Request as GroupRequest};
+use crate::{
+    discord::{CONFIRMED_VOICE_DRAFT_PREFIX, peer_admission},
+    group::Request as GroupRequest,
+};
 
 use super::{PHYSICAL_ROUTE_FIELDS, Store, json_equal, now, string};
 
@@ -137,7 +140,7 @@ impl Store {
         let kind = string(event, "kind")?;
         ensure!(!repair || kind == "message", "Invalid Gateway repair input");
         let key = match kind {
-            "message" => format!("message:{}", string(&event["input"], "id")?),
+            "message" | "discord-peer-message" => format!("message:{}", string(&event["input"], "id")?),
             "answer" => format!("answer:{}", string(event, "approvalId")?),
             "group" if matches!(admission, Admission::Group(_)) => {
                 format!("group:{}", string(&event["request"], "id")?)
@@ -170,6 +173,9 @@ impl Store {
             } else if !json_equal(&identity(existing)?, &identity(event.clone())?, false) {
                 bail!("Gateway ingress identity conflict");
             }
+            return Ok(false);
+        }
+        if kind == "discord-peer-message" && !peer_admission(&tx, &event["input"])? {
             return Ok(false);
         }
         if let Admission::Slack { source, legacy, admit_fresh } = admission {
@@ -395,7 +401,7 @@ impl Store {
         ).optional()?;
         let mut saved = if let Some(data) = gateway {
             let mut event: Value = serde_json::from_str(&data)?;
-            if event["kind"] != "message" {
+            if event["kind"] != message_event_kind(input) {
                 bail!("Invalid recorded Discord Gateway message");
             }
             event["input"].take()
@@ -664,6 +670,10 @@ fn physical_head_input(data: &str) -> Result<Value> {
     Ok(input)
 }
 
+pub(crate) fn message_event_kind(input: &Value) -> &'static str {
+    if input["discordPeerBotId"].is_string() { "discord-peer-message" } else { "message" }
+}
+
 fn identity(mut event: Value) -> Result<Value> {
     if event["kind"] == "group" {
         let request = event.get_mut("request")
@@ -675,7 +685,7 @@ fn identity(mut event: Value) -> Result<Value> {
         request.remove("mode");
         return Ok(event);
     }
-    if event["kind"] != "message" {
+    if !matches!(event["kind"].as_str(), Some("message" | "discord-peer-message")) {
         return Ok(event);
     }
     // Ledger-only ordering does not change a redelivered platform revision.

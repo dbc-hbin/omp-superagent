@@ -187,6 +187,9 @@ impl Context {
     pub(crate) fn discord_intake(&self) -> DiscordIntake<'_> {
         DiscordIntake(&self.store)
     }
+    pub(crate) fn discord_peers(&self) -> crate::store::discord_peers::DiscordPeers<'_> {
+        crate::store::discord_peers::DiscordPeers(&self.store)
+    }
     pub(crate) fn promote_discord_history_gap(&self, sequence: i64) -> Result<()> {
         ensure!(*self.ready.borrow(), "Gateway admission not ready");
         let hub = self.hub()?;
@@ -297,7 +300,7 @@ impl Context {
         let hub = self.hub()?;
         ensure!(!repair || event["kind"] == "message", "Repair requires an original message or invocation");
         let (route, message_id) = match event["kind"].as_str() {
-            Some("message") => (
+            Some("message" | "discord-peer-message") => (
                 &event["input"]["route"],
                 event["input"]["messageId"].as_str(),
             ),

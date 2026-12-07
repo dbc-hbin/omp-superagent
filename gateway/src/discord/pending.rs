@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use super::{
     Effect, State,
     addressing::addressed_text,
-    ingress::{LiveWire, authorized_message, written_repair},
+    ingress::{LiveWire, written_repair},
     message_source::Revision,
     model::{Channel, Message, Route, hash},
     rest::broken,
@@ -104,9 +104,9 @@ fn project_owner_source(raw: &Value) -> Value {
 impl Pending {
     pub(super) fn from_dispatch(state: &State, raw: &Value, create: bool, live: bool, route: Option<Route>) -> Option<Self> {
         let identity = state.identity.get()?;
-        let repair = create && written_repair(raw);
+        let repair = create && raw["author"]["bot"] != true && written_repair(raw);
         let (evidence, coordinate_authority) = match route {
-            Some(route) if raw["author"]["id"] == state.config.owner_id => {
+            Some(route) if raw["author"]["id"] == state.config.owner_id || raw["author"]["bot"] == true => {
                 (Evidence::Wire { route, source: project_owner_source(raw) }, None)
             }
             route => (
@@ -230,8 +230,11 @@ impl Pending {
             }
             Evidence::Wire { .. } | Evidence::Verified { .. } => return Ok(Resolution::Refused),
         };
-        let Some(message) = message.filter(|message| message.id == self.id && authorized_message(message, &route))
+        let Some(message) = message.filter(|message| message.id == self.id)
         else { return Ok(Resolution::Refused) };
+        if !state.authorized_source(&message, &route)? {
+            return Ok(Resolution::Refused);
+        }
         Ok(Resolution::Owner(Box::new(Verified { route, channel, message: Box::new(message), needs_pin })))
     }
 }

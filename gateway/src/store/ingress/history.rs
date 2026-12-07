@@ -4,7 +4,9 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-use super::{GATEWAY_REPAIR, INTERACTIVE_REPAIR, PHYSICAL_ROUTE_FIELDS, Store, now, string};
+use crate::discord::peer_admission;
+
+use super::{GATEWAY_REPAIR, INTERACTIVE_REPAIR, PHYSICAL_ROUTE_FIELDS, Store, message_event_kind, now, string};
 
 pub(crate) fn history_gap(platform: &str) -> Result<Value> {
     let before = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros())?;
@@ -70,6 +72,9 @@ impl Store {
             for input in history {
                 ensure!(PHYSICAL_ROUTE_FIELDS.iter().all(|field|
                     input["route"].get(*field) == route.get(*field)), "History crossed physical routes");
+                if message_event_kind(&input) == "discord-peer-message" && !peer_admission(&tx, &input)? {
+                    continue;
+                }
                 let identity = format!("message:{}", string(&input, "id")?);
                 let id = string(&input, "messageId")?;
                 let (exact, original_pending): (bool, bool) = queued.query_row(
@@ -83,7 +88,7 @@ impl Store {
                     // The live receipt owns the original position. Keep the
                     // distinct revision in the inbox so the head can inherit
                     // the original topic, even if this scan or HEAD is lost.
-                    let event = json!({"kind": "message", "input": input, "historyDeferred": true});
+                    let event = json!({"kind": message_event_kind(&input), "input": input, "historyDeferred": true});
                     deferred |= tx.execute(
                         "INSERT INTO gateway_events(identity,data,received_at) VALUES (?,?,?)
                          ON CONFLICT(identity) DO NOTHING",

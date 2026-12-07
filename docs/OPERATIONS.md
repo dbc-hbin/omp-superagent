@@ -595,7 +595,7 @@ bun --no-env-file src/cli.ts discord-commands --config config.local.json --apply
 
 첫 명령은 읽기 전용 변경 확인이다. `--apply`는 **이 봇의 전역 명령 목록 전체를 교체**하므로
 전용 Superagent 앱에서만 사용한다. Hermes 전용 명령은 제거하고 `/head`를 포함한
-[공통 명령 목록과 Discord 전용 `/usage-reset`](../src/messaging/messenger-command-catalog.json)을 등록한다.
+[공통 명령과 Discord 전용 명령(`/collab` 포함)](../src/messaging/messenger-command-catalog.json)을 등록한다.
 별도 guild 명령이 전역 명령을 가리는 경우 몰래 삭제하지 않고 충돌을 알린다.
 등록은 모델·메신저 연결을 시작하지 않으며 setup·doctor·start의 부수 효과로 실행되지 않는다.
 인수가 있는 명령은 선택적인 `text` 필드를 사용한다. 예를 들어 `/model`의 `text`에
@@ -611,6 +611,16 @@ bun --no-env-file src/cli.ts discord-commands --config config.local.json --apply
 interaction token은 저장하거나 헤드에 넘기지 않는다. Discord는 최초 응답을 3초 안에
 요구한다. 접수/ACK가 불확실하면 자동 재실행하지 않으며 상태를 확인하기 전 같은 변경 명령을
 반복하지 않는다. API 계약은 [Discord interactions 문서](https://docs.discord.com/developers/interactions/receiving-and-responding)를 따른다.
+
+**협업 봇 허용.** 허용된 채널이나 스레드에서 Discord 앱 명령 `/collab`을 열고
+`text`에 상대 봇 멘션 또는 사용자 ID를 넣는다. 해당 봇과 대화 위치가 표시된 비공개
+카드에서 **Allow**를 누르면, 그 봇은 여기서 매번 멘션하지 않아도 일반 작업을
+요청할 수 있다. 기존 도구 승인 규칙은 그대로 적용하고, 봇 메시지를 소유자의 관리
+명령이나 승인 응답으로 처리하지 않는다. 승인은 재시작 뒤에도 유지되지만 승인 전
+메시지를 재실행하거나 다른 채널·스레드까지 허용하지 않는다. 철회하려면 같은
+대화에서 `/collab`의 `text`에 `remove BOT_ID`를 넣고 **Remove**를 누른다.
+철회는 새 메시지의 접수를 막으며 이미 접수된 작업을 중단하지 않는다.
+이 기능을 쓰기 전 Gateway와 HEAD를 함께 업데이트한다.
 
 ### 2.2 Telegram
 
