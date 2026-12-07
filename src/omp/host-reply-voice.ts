@@ -14,6 +14,7 @@ type Submission = {
   admitted: boolean; prepared?: string;
 };
 const wirePrefix = "\0omp-superagent-reply-voice:";
+const rpcPromptOptions = new Set(["images", "streamingBehavior", "onPromptAdmitted", "onPromptQueued", "throwOnDrop"]);
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 const messageText = (message: Extract<Message, { role: "user" }>) =>
@@ -96,7 +97,9 @@ export function installReplyVoice(pi: ExtensionAPI, session: AgentSession, claim
     const notify = options?.onPromptAdmitted;
     if (binding?.phase !== "input" || !idle() || !options || typeof notify !== "function"
         || options.streamingBehavior !== undefined
-        || !Object.hasOwn(options, "images") || !Object.hasOwn(options, "streamingBehavior") || Object.keys(options).length !== 3
+        || !Object.hasOwn(options, "images") || !Object.hasOwn(options, "streamingBehavior")
+        // Stock RPC also reports queueing and dropped prompts in newer releases.
+        || Object.keys(options).some(key => !rpcPromptOptions.has(key))
         || digest(text) !== binding.digest) {
       return scope.exit(() => prompt.call(session, text, options));
     }
