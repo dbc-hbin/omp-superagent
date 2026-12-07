@@ -137,7 +137,7 @@ impl Adapter for OfflineMessenger {
             && route["threadId"].is_null();
         match (operation, args) {
             ("assertRoute" | "setActivity", _) => Ok(Value::Null),
-            ("fetchAfter", [_, cursor] | [_, cursor, _]) => {
+            ("fetchAfter", [_, cursor] | [_, cursor, _] | [_, cursor, _, Value::Bool(true)]) => {
                 match fs::read(self.root.join("offline-history.json")).await {
                     Ok(bytes) => {
                         let page: Value = serde_json::from_slice(&bytes)
