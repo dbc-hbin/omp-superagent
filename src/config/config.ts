@@ -13,13 +13,9 @@ export interface DiscordConfig {
   readonly editProgressInPlace?: boolean;
   readonly allowCrossChannelThreads?: boolean;
   readonly crossChannelThreadScope?: "allowlist" | "guild";
-  /** Plain-text names (ASCII case-insensitive, whole word) that address the bot like a mention. */
+  /** ASCII alphanumeric names that address ordinary owner messages, matched case-insensitively as whole words. */
   readonly addressNames?: readonly string[];
-  /** Allowed channels where other bots may address this bot; their speech is marked as non-owner. */
-  readonly peerBotChannelIds?: readonly string[];
-  /** Bot-authored turns admitted per channel until the owner's next admitted message. */
-  readonly peerBotTurnLimit?: number;
-  /** Allowed channels where ordinary owner messages need no addressing even with requireAddressing. */
+  /** Allowed parents where ordinary owner messages need no addressing, including in their threads. */
   readonly openChannelIds?: readonly string[];
   voice?: DiscordVoiceConfig;
 }
@@ -267,18 +263,12 @@ export function parseConfig(value: unknown, path: string): Config {
     throw new Error("discord.crossChannelThreadScope must be allowlist or guild");
   const addressNames = discord?.addressNames;
   if (addressNames !== undefined && (!Array.isArray(addressNames)
-    || !addressNames.every(name => typeof name === "string" && /^[\x21-\x7e]+$/.test(name))))
-    throw new Error("discord.addressNames must be an array of nonempty printable ASCII names without spaces");
-  const peerBotChannelIds = discord?.peerBotChannelIds === undefined ? undefined
-    : ids(discord.peerBotChannelIds, "discord.peerBotChannelIds");
+    || !addressNames.every(name => typeof name === "string" && /^[A-Za-z0-9]+$/.test(name))))
+    throw new Error("discord.addressNames must be an array of nonempty ASCII alphanumeric names");
   const openChannelIds = discord?.openChannelIds === undefined ? undefined
     : ids(discord.openChannelIds, "discord.openChannelIds");
-  for (const [name, channels] of [["peerBotChannelIds", peerBotChannelIds], ["openChannelIds", openChannelIds]] as const) {
-    if (channels?.some(channel => !discordChannels.includes(channel)))
-      throw new Error(`discord.${name} must list only channels in discord.allowedChannelIds`);
-  }
-  const peerBotTurnLimit = discord?.peerBotTurnLimit === undefined ? undefined
-    : integer(discord.peerBotTurnLimit, "discord.peerBotTurnLimit", 0);
+  if (openChannelIds?.some(channel => !discordChannels.includes(channel)))
+    throw new Error("discord.openChannelIds must list only channels in discord.allowedChannelIds");
   const slackAddressing = slack?.requireAddressing;
   if (slackAddressing !== undefined && typeof slackAddressing !== "boolean")
     throw new Error("slack.requireAddressing must be a boolean");
@@ -346,8 +336,6 @@ export function parseConfig(value: unknown, path: string): Config {
       allowCrossChannelThreads: allowCrossChannelThreads ?? false,
       crossChannelThreadScope: crossChannelThreadScope ?? "allowlist",
       ...(addressNames === undefined ? {} : { addressNames: [...new Set(addressNames as string[])] }),
-      ...(peerBotChannelIds === undefined ? {} : { peerBotChannelIds }),
-      ...(peerBotTurnLimit === undefined ? {} : { peerBotTurnLimit }),
       ...(openChannelIds === undefined ? {} : { openChannelIds }),
       ...(voiceConfig ? { voice: voiceConfig } : {}),
     } } : {}),

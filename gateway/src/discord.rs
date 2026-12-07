@@ -71,13 +71,6 @@ struct Config {
     /// bot like an @mention, e.g. `["sa"]`.
     #[serde(default)]
     address_names: Vec<String>,
-    /// Allowlisted channels where other bots may address this bot by mention
-    /// or name. Their messages reach the head marked as non-owner speech.
-    #[serde(default)]
-    peer_bot_channel_ids: HashSet<String>,
-    /// Bot-authored turns admitted per channel before an owner message resets the count.
-    #[serde(default = "default_peer_bot_turn_limit")]
-    peer_bot_turn_limit: u32,
     /// Allowlisted channels where every ordinary owner message reaches the head
     /// even when `requireAddressing` is on, as in a direct chat with this bot.
     #[serde(default)]
@@ -88,10 +81,6 @@ impl Config {
     fn addressing_required(&self, guild: bool, channel_id: &str) -> bool {
         self.require_addressing && guild && !self.open_channel_ids.contains(channel_id)
     }
-}
-
-const fn default_peer_bot_turn_limit() -> u32 {
-    6
 }
 
 #[derive(Default, Deserialize, PartialEq)]
@@ -120,7 +109,6 @@ struct State {
     purpose_lock: Mutex<()>,
     presence: Presence,
     stopping: AtomicBool,
-    peer_turns: std::sync::Mutex<HashMap<String, u32>>,
 }
 
 pub struct Discord {
@@ -135,12 +123,11 @@ impl Discord {
             snowflake(&policy.owner_id)
                 && policy.allowed_guild_ids.iter().all(|id| snowflake(id))
                 && policy.allowed_channel_ids.iter().all(|id| snowflake(id))
-                && policy.peer_bot_channel_ids.iter().all(|id| policy.allowed_channel_ids.contains(id))
                 && policy.open_channel_ids.iter().all(|id| policy.allowed_channel_ids.contains(id))
                 && policy.address_names.iter().all(|name| {
                     !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric())
                 }),
-            "Invalid Discord identity, allowlist, peer bot or open channel, or address name"
+            "Invalid Discord identity, allowlist, open channel or address name"
         );
         let token = std::env::var(&policy.token_env)
             .map_err(|_| anyhow::anyhow!("Configured Discord credential is unavailable"))?;
@@ -163,7 +150,6 @@ impl Discord {
                 purpose_lock: Mutex::new(()),
                 presence: Presence::default(),
                 stopping: AtomicBool::new(false),
-                peer_turns: std::sync::Mutex::default(),
             }),
             task: Mutex::new(None),
         })

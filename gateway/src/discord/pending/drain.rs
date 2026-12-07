@@ -49,11 +49,8 @@ impl State {
                         )).await;
                     }
                     let addressing = pending.addressing(self, &route);
-                    if let Some(mut input) = retry(|| self.with_context(&message, &route, &channel, addressing)).await
-                        && self.peer_turn(&route, message.author.bot)
-                    {
-                        // Only the owner may run /repair; a peer bot's text is never a command.
-                        let command = if repair && !message.author.bot && message.kind == 0 && message.edited_timestamp.is_none()
+                    if let Some(mut input) = retry(|| self.with_context(&message, &route, &channel, addressing)).await {
+                        let command = if repair && message.kind == 0 && message.edited_timestamp.is_none()
                             && message.attachments.is_empty() && message.message_reference.is_none()
                             && message.referenced_message.is_none()
                             && message.flags & ((1 << 13) | (1 << 14)) == 0
@@ -86,24 +83,6 @@ impl State {
                 eprintln!("Discord live group intake was not confirmed; not retrying");
             }
         }
-    }
-
-    /// Bounds bot-to-bot exchanges: each channel admits at most the configured
-    /// number of bot-authored turns until the owner's next admitted message.
-    fn peer_turn(&self, route: &super::Route, bot: bool) -> bool {
-        let mut turns = self.peer_turns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = route.destination().to_owned();
-        if !bot {
-            turns.remove(&key);
-            return true;
-        }
-        let count = turns.entry(key).or_insert(0);
-        if *count >= self.config.peer_bot_turn_limit {
-            eprintln!("Discord peer bot turn ignored: limit reached until the owner speaks (channel={})", route.destination());
-            return false;
-        }
-        *count += 1;
-        true
     }
 }
 

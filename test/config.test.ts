@@ -138,22 +138,28 @@ describe("operator execution limits", () => {
     await expect(loadConfig(await config({ discord: { ...discord, crossChannelThreadScope: "all" } })))
       .rejects.toThrow("discord.crossChannelThreadScope");
   });
-  test("Discord plain-text names, peer-bot channels and open channels are validated against the allowlist", async () => {
-    const discord = { ...voiceDiscord, allowedChannelIds: ["3", "5"], addressNames: ["sa", "sa"],
-      peerBotChannelIds: ["3"], peerBotTurnLimit: 6, openChannelIds: ["5"] };
-    const loaded = await loadConfig(await config({ discord }));
-    expect(loaded.discord).toMatchObject({ addressNames: ["sa"], peerBotChannelIds: ["3"], peerBotTurnLimit: 6, openChannelIds: ["5"] });
-    const defaults = await loadConfig(await config({ discord: voiceDiscord }));
-    expect(defaults.discord).not.toHaveProperty("peerBotChannelIds");
-    for (const [patch, message] of [
-      [{ addressNames: ["two words"] }, "discord.addressNames"],
-      [{ addressNames: [""] }, "discord.addressNames"],
-      [{ peerBotChannelIds: ["9"] }, "discord.peerBotChannelIds must list only channels in discord.allowedChannelIds"],
-      [{ openChannelIds: ["9"] }, "discord.openChannelIds must list only channels in discord.allowedChannelIds"],
-      [{ peerBotTurnLimit: -1 }, "discord.peerBotTurnLimit"],
-    ] as const) {
-      await expect(loadConfig(await config({ discord: { ...discord, ...patch } }))).rejects.toThrow(message);
-    }
+  test("Discord plain-text names and open channels are passed to the Gateway when configured", async () => {
+    const discord = { ...voiceDiscord, allowedChannelIds: ["3", "5"], requireAddressing: true,
+      addressNames: ["sa", "SA42", "sa"], openChannelIds: ["5"] };
+    const file = await config({ discord });
+    const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install",
+      join(import.meta.dir, "../src/gateway-config.ts"), file], {
+      env: { PATH: process.env.PATH }, stdin: "ignore", stdout: "pipe", stderr: "inherit", timeout: 10_000,
+    });
+    const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({ config: { discord: {
+      requireAddressing: true, addressNames: ["sa", "SA42"], openChannelIds: ["5"],
+    } } });
+  });
+  test.each(["two words", "", "sa-2", "sa_2", "sá", "sa\n"])(
+    "Discord plain-text names reject %p outside the Gateway's ASCII alphanumeric grammar", async name => {
+      await expect(loadConfig(await config({ discord: { ...voiceDiscord, addressNames: [name] } })))
+        .rejects.toThrow("discord.addressNames");
+    });
+  test("Discord open channels must be allowlisted parents", async () => {
+    await expect(loadConfig(await config({ discord: { ...voiceDiscord, openChannelIds: ["9"] } })))
+      .rejects.toThrow("discord.openChannelIds must list only channels in discord.allowedChannelIds");
   });
   test.each(["implicit", "explicit"])("bounds API voice and isolates its provider credential with %s auth", async mode => {
     const voice = { ...paidVoice, ...(mode === "explicit" ? { auth: "api" as const } : {}) };

@@ -685,8 +685,9 @@ not the token itself.
    threads and similar restricted surfaces. Administrator permission is not required.
 3. Use Discord Developer Mode to copy the owner's **user ID**, the server ID, and the
    allowed **parent channel IDs**. Configure numeric ID strings, not names or mention strings.
-4. Only the `ownerId` can send input and approve on the ordinary operator route. Bot and
-   webhook input is rejected. To give other users limited access, use the separate
+4. Only the `ownerId` has operator access and can approve. Webhooks and unapproved bots
+   are rejected; a bot approved through `/collab` can only send work requests in the exact
+   approved conversation. To give other users limited access, use the separate
    [`groupRooms` rules](#group-chat-and-server-access-separation). Server input must pass
    **both** `allowedGuildIds` and `allowedChannelIds`. Threads follow the parent channel
    allowlist. An empty array blocks server input; it does not allow all servers. The owner's
@@ -695,13 +696,14 @@ not the token itself.
    conversation, set `discord.requireAddressing` to `true` in the configuration file.
    The default is `false`; changes take effect on the next Gateway start. If it is running,
    use `omp-sa stop main --config FILE` and confirm a graceful shutdown before running
-   `omp-sa start --config FILE`. In an allowed server's parent channel, an ordinary message
-   from the owner is accepted only if it **actually mentions this bot** or **replies to a
-   message this bot sent in the same channel**. Typing the bot's name or mentioning a
-   different bot does not count. The same criteria apply to edits and messages fetched
-   during connection recovery. In an allowed thread created by this bot, conversation can
-   continue without mentions or replies. In a thread created by another bot or person,
-   mention this bot or reply to one of its messages, just as in the parent channel.
+   `omp-sa start --config FILE`. In an allowed parent channel or a thread created by
+   someone else, the owner can address the bot with a real mention, a verified reply to
+   one of its messages in that conversation, or (for ordinary requests only) a plain name
+   configured in `discord.addressNames`. A name not on that list doesn't count, and a
+   plain name doesn't count if the message mentions someone else. The same criteria
+   apply to edits and messages fetched during connection recovery. Ordinary owner
+   requests need no addressing in an allowed thread created by this bot, or in a parent
+   listed in `discord.openChannelIds` and any of its threads.
    Owner 1:1 DMs, Discord app commands, approval buttons, and restricted `groupRooms`
    rules are unchanged. Real-time `/voice` controls in the designated text channel follow
    the [voice chat rules](discord-voice.md#사용).
@@ -736,8 +738,8 @@ Commands that take arguments use an optional `text` field. For example, enter `p
 in `/model`'s `text` field and `head` in `/stop`'s `text` field. `/status` also works as
 an ordinary message. If the field is missing, check `preApplyTextOptionDrift` in the
 read-only plan for missing or outdated global options, and `guilds[].shadowing` for a
-guild command hiding the global one. In a parent channel with `discord.requireAddressing` enabled, mention
-this bot or reply to one of its messages just as for any ordinary message.
+guild command hiding the global one. When text commands require addressing, mention this
+bot or reply to one of its messages. A plain name addresses ordinary requests only.
 
 Commands follow the same owner, allowed channel, thread, and 1:1 DM boundaries. After
 durably accepting a command, the system sends a private acknowledgement and delivers the
@@ -756,9 +758,10 @@ ID in `text`. The private card names the exact bot and conversation. Select
 each time. It can send ordinary work requests under the existing tool approval
 rules; its messages are not the owner's administrative commands or approval
 answers. Approval persists across a restart, but does not replay messages from
-before the grant or apply to other channels or threads. To revoke, run
-`/collab` with `text:remove BOT_ID` in the same conversation and select
-**Remove**. Revocation stops new intake; it does not interrupt already admitted
+before the grant. It is specific to that bot ID and conversation: approval in a
+parent channel does not cover its threads or vice versa, even in an open channel.
+To revoke, run `/collab` with `text:remove BOT_ID` in the same conversation and
+select **Remove**. Revocation stops new intake; it does not interrupt already admitted
 work. Update Gateway and HEAD together before using this feature.
 
 ### 2.2 Telegram
@@ -1285,14 +1288,12 @@ completed. Do not add a separate preset block to this configuration file.
 | `headIdleMs` | How long to keep a fully idle HEAD resident (milliseconds). Default `1800000` (30 minutes); `0` keeps it resident. This does not change lane eviction or erase history. |
 | `model` | Optional OMP model identifier for starting the head. If omitted, existing OMP settings apply. This is not the default for all new lanes: select each new lane's model or preset through `lane_start`. Resuming a lane keeps its saved selection. |
 | `discord` | Optional block. If present, `tokenEnv`, `ownerId`, `allowedGuildIds`, and `allowedChannelIds` are all required. |
-| `discord.requireAddressing` | Optional boolean, default `false`. With `true`, in parent channels of allowed servers and threads not created by this bot, only ordinary messages from the owner with an actual mention of this bot or a reply to a message it sent are accepted. |
+| `discord.requireAddressing` | Optional boolean, default `false`. With `true`, ordinary owner messages in allowed parent channels and threads this bot did not create must address the bot, unless the parent is in `openChannelIds`. |
 | `discord.editProgressInPlace` | Optional boolean, default `false`. With `true`, intermediate progress updates for a Discord request edit one `⏳` status message in place instead of posting new messages. |
 | `discord.allowCrossChannelThreads` | Optional boolean, default `false`. With `true`, HEAD can explicitly select a different eligible parent in the same Discord bot account, owner, and guild via `lane_start`. |
 | `discord.crossChannelThreadScope` | Optional `"allowlist"` (default) or `"guild"`. Only applies when `allowCrossChannelThreads` is `true`. Guild scope allows eligible parents outside `allowedChannelIds` in the same allowed server. It does not change request, command, or history authorization. |
-| `discord.addressNames` | Optional list of plain-text names (printable ASCII, no spaces), for example `["sa"]`. A whole-word, ASCII case-insensitive use of a name addresses this bot like a mention, unless the message mentions someone else. The name stays in the request text. |
-| `discord.openChannelIds` | Optional list of channels from `allowedChannelIds`. In these channels every ordinary owner message reaches HEAD even when `requireAddressing` is `true`, as in a direct chat. |
-| `discord.peerBotChannelIds` | Optional list of channels from `allowedChannelIds` (threads included). Other bots may address this bot there by mention or by `addressNames`; a reply alone is not enough. Their messages reach HEAD prefixed with a marker that they are not the owner's instructions, so commands do not parse, and with an instruction not to run tools, change settings or send externally for them without the owner. That instruction guides the model; it is not an enforced permission boundary, so list only channels whose bots you trust. The message also carries up to 12 recent channel messages as reference context. |
-| `discord.peerBotTurnLimit` | Optional non-negative integer, default `6`. Bot-authored turns admitted per peer channel until the owner's next admitted message resets the count. |
+| `discord.addressNames` | Optional list of nonempty ASCII alphanumeric names, for example `["sa", "Agent2"]`. A whole-word, ASCII case-insensitive match addresses an ordinary owner request unless it mentions someone else. The name stays in the request text and does not address privileged commands. |
+| `discord.openChannelIds` | Optional list of parent-channel IDs from `allowedChannelIds`. Ordinary owner messages in each listed parent and its threads need no addressing even when `requireAddressing` is `true`. This does not grant any bot access. |
 | `telegram` | Optional block. If present, `tokenEnv`, `ownerId`, and `allowedChatIds` are all required. Keep the minus sign on group chat IDs. |
 | `slack` | Optional block. If present, `botTokenEnv`, `appTokenEnv`, `ownerId`, `teamId`, and `allowedChannelIds` are all required. |
 | `groupRooms` | Optional list. Enables the group modes below only for the specified rooms and users. Even the operator has only ordinary group permissions in those rooms. Defaults to an empty list. |

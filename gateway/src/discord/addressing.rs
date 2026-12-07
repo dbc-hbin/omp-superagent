@@ -116,7 +116,8 @@ pub(super) fn addressed_text(message: &Message, account: &str, names: &[String])
     // A message that @mentions someone else is theirs to answer even if it
     // talks about this bot by name.
     mentioned_text(message, account).or_else(|| {
-        (message.mentions.as_ref().is_none_or(|users| users.iter().all(|user| user.id == account))
+        (!message.content.trim_start().starts_with('/')
+            && message.mentions.as_ref().is_none_or(|users| users.iter().all(|user| user.id == account))
             && names_address(&message.content, names))
         .then(|| message.content.trim().to_owned())
     })

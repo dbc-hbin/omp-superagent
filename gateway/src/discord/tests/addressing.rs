@@ -375,12 +375,35 @@ async fn open_channels_admit_unaddressed_owner_messages_under_required_addressin
     let (hub, ws, _, _, server, _, _) = discord_fixture_with_store(
         json!({"discord":{"requireAddressing":true,"openChannelIds":["88"]}}), &store).await;
     let mut socket = start(&hub, &ws, false).await;
-    dispatch(&mut socket, 3, "MESSAGE_CREATE", message("260", Some("77"), "88", "42", "plain owner text")).await;
-    dispatch(&mut socket, 4, "MESSAGE_CREATE", mention("261", "<@71> addressed")).await;
+    let mut unregistered = mention("259", "<@71> ordinary work");
+    unregistered["author"] = json!({"id":"74","bot":true});
+    dispatch(&mut socket, 3, "MESSAGE_CREATE", unregistered).await;
+    dispatch(&mut socket, 4, "MESSAGE_CREATE", message("260", Some("77"), "88", "42", "plain owner text")).await;
+    dispatch(&mut socket, 5, "MESSAGE_CREATE", message("261", Some("77"), "90", "42", "unaddressed owner follow-up")).await;
     let first = event(&hub, &store).await["input"].clone();
     assert_eq!(first["messageId"], "260");
     assert_eq!(first["text"], "plain owner text");
-    assert_eq!(event(&hub, &store).await["input"]["messageId"], "261");
+    let thread = event(&hub, &store).await;
+    assert_eq!(thread["input"]["messageId"], "261");
+    assert_eq!(thread["input"]["route"]["threadId"], "90");
+    hub.stop().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn configured_name_addresses_owner_prose_but_does_not_open_written_commands() {
+    let (_temp, store, hub, ws, _, _, server) =
+        discord_fixture(json!({"discord":{"requireAddressing":true,"addressNames":["sa"]}})).await;
+    let mut socket = start(&hub, &ws, false).await;
+    dispatch(&mut socket, 3, "MESSAGE_CREATE", owner("262", "/compact sa")).await;
+    dispatch(&mut socket, 4, "MESSAGE_CREATE", owner("263", "Could SA summarize this?")).await;
+    let input = event(&hub, &store).await["input"].clone();
+    assert_eq!(input["messageId"], "263");
+    assert_eq!(input["text"], "Could SA summarize this?");
+    dispatch(&mut socket, 5, "MESSAGE_CREATE", mention("264", "<@71> /compact sa")).await;
+    let input = event(&hub, &store).await["input"].clone();
+    assert_eq!(input["messageId"], "264");
+    assert_eq!(input["text"], "/compact sa");
     hub.stop().await.unwrap();
     server.abort();
 }

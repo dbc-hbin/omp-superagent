@@ -42,24 +42,33 @@ topic is a binding key, not a fabricated conversation or thread ID.
 
 Set `discord.requireAddressing` to `true` to filter ordinary owner messages in
 allowed Discord guild parent channels and threads not created by this bot,
-including message edits and history catch-up. The default is `false`. A message
-must actually mention the authenticated bot or be a verified reply in that
-conversation to a message it authored. Typing the bot's name, mentioning a
-different bot, or copying a bot message without actually addressing the bot
-does not count. Authorized threads that this bot created can continue without
-addressing. When enabled, verified inline mentions of this bot are removed from
-ordinary owner input in guild parent channels and threads, so a text command
-still parses as a command.
+including message edits and history catch-up. The default is `false`. Addressing
+can be an actual mention of the authenticated bot, a verified reply in that
+conversation to a message it authored, or a configured `discord.addressNames`
+match. A name is nonempty ASCII alphanumeric, matched as a whole word without
+regard to ASCII case, and qualifies only an ordinary owner request that does not
+mention someone else. The name remains in the request text and does not address
+privileged commands. Copying a bot message does not establish a reply.
+Authorized threads created by this bot can continue without addressing. A parent
+in `discord.openChannelIds` must also be in `allowedChannelIds`; it opts the
+parent and its threads out of addressing for ordinary owner requests only.
+When addressing is enabled, verified inline mentions of this bot are removed
+from ordinary owner input in guild parent channels and threads so a text command
+can still parse as a command.
 The owner, guild and parent-channel checks still apply. Owner DMs, Discord
 application commands, approval components and restricted group rooms retain
 their existing policies.
+
 The owner can opt an exact Discord channel or thread into collaboration with a
 specific bot via `/collab`. Only an authenticated owner interaction on the
 original app's card can change the durable grant for that bot and destination.
-Gateway live and history ingestion use the same author and grant checks. A new
-grant does not replay older messages. The source remains a bot task, not an
-owner control or approval response; ordinary execution follows the existing
-tool approval rules.
+Opening a parent for ordinary owner requests grants no bot access. A parent
+grant does not cover its threads; a thread grant does not cover the parent or
+any sibling. Gateway live and history ingestion use the same author and grant
+checks. An approved bot need not mention this bot, and a new grant does not
+replay older messages. The source remains a bot task, not an owner control or
+approval response; ordinary execution follows the existing tool approval rules.
+
 An ordinary message from the configured owner in an allowed guild but excluded
 parent channel is not admitted or answered. Once routing identifies the
 exclusion, the Gateway can log only the guild, destination and parent IDs, at

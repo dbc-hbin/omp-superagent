@@ -90,16 +90,6 @@ pub(super) struct User {
     pub id: String,
     #[serde(default)]
     pub bot: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub global_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub username: Option<String>,
-}
-
-impl User {
-    pub fn display_name(&self) -> &str {
-        self.global_name.as_deref().or(self.username.as_deref()).unwrap_or(&self.id)
-    }
 }
 
 #[derive(Clone, Deserialize)]
