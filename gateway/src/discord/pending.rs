@@ -1,10 +1,12 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
     Effect, State,
-    addressing::addressed_text,
-    ingress::{LiveWire, authorized_message, written_repair},
+    addressing::{Addressing, mentioned_text},
+    ingress::{LiveWire, written_repair},
     message_source::Revision,
     model::{Channel, Message, Route, hash},
     rest::broken,
@@ -35,6 +37,10 @@ pub(super) struct Pending {
     exact_guild: bool,
     create: bool,
     require_addressing: bool,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    open_parents: HashSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    address_names: Vec<String>,
     evidence: Evidence,
     // Keep the old repair marker as a quarantine bit for old readers. Its
     // boolean value (including legacy true) is not interactive authority.
@@ -104,9 +110,9 @@ fn project_owner_source(raw: &Value) -> Value {
 impl Pending {
     pub(super) fn from_dispatch(state: &State, raw: &Value, create: bool, live: bool, route: Option<Route>) -> Option<Self> {
         let identity = state.identity.get()?;
-        let repair = create && written_repair(raw);
+        let repair = create && raw["author"]["bot"] != true && written_repair(raw);
         let (evidence, coordinate_authority) = match route {
-            Some(route) if raw["author"]["id"] == state.config.owner_id => {
+            Some(route) if raw["author"]["id"] == state.config.owner_id || raw["author"]["bot"] == true => {
                 (Evidence::Wire { route, source: project_owner_source(raw) }, None)
             }
             route => (
@@ -125,6 +131,8 @@ impl Pending {
             guild_id: raw["guild_id"].as_str().map(str::to_owned),
             exact_guild: create || raw.get("guild_id").is_some(),
             require_addressing: state.config.require_addressing,
+            open_parents: state.config.open_channel_ids.clone(),
+            address_names: state.config.address_names.clone(),
             create,
             evidence,
             repair_live: repair.then_some(false),
@@ -140,9 +148,9 @@ impl Pending {
         )
     }
 
-    fn addressing(&self, state: &State, route: &Route) -> bool {
-        // Policy changes never weaken a still-unadmitted candidate's proof.
-        route.guild_id.is_some() && (self.require_addressing || state.config.require_addressing)
+    fn addressing<'a>(&'a self, state: &'a State, route: &Route) -> Addressing<'a> {
+        let original = self.require_addressing && route.guild_id.is_some() && !self.open_parents.contains(&route.channel_id);
+        Addressing(original.then_some(self.address_names.as_slice()), state.current_addressing(route))
     }
 
     async fn resolve(&self, state: &State, live: Option<&LiveWire>) -> Effect<Resolution> {
@@ -202,7 +210,7 @@ impl Pending {
                     Some(wire) if wire.data.get("author").is_some() => {
                         state.verify_wire(&wire.data, self.create, &route, &channel, addressing).await?
                     }
-                    _ => state.hydrate_source(&self.id, &route, self.create, revision, addressing).await?,
+                    _ => state.hydrate_source(&self.id, &route, self.create, revision, addressing.required()).await?,
                 }
             }
             Evidence::Wire { route: expected, source } if *expected == route => {
@@ -212,10 +220,10 @@ impl Pending {
                 // Earlier Gateways pinned some thread reply edits without their
                 // reference. Preserve an admission receipt; otherwise recover
                 // the missing proof from this revision only, then pin it.
-                if !self.create && addressing && channel.is_thread()
+                if !self.create && addressing.required() && channel.is_thread()
                     && !channel.is_thread_owned_by(&route.account_id)
                     && message.kind == 19 && message.message_reference.is_none()
-                    && addressed_text(message, &route.account_id).is_none()
+                    && mentioned_text(message, &route.account_id).is_none()
                     && state.with_context(message, &route, &channel, addressing).await?.is_none()
                 {
                     let Value::Object(mut wire) = json!(message) else {
@@ -230,8 +238,11 @@ impl Pending {
             }
             Evidence::Wire { .. } | Evidence::Verified { .. } => return Ok(Resolution::Refused),
         };
-        let Some(message) = message.filter(|message| message.id == self.id && authorized_message(message, &route))
+        let Some(message) = message.filter(|message| message.id == self.id)
         else { return Ok(Resolution::Refused) };
+        if !state.authorized_source(&message, &route)? {
+            return Ok(Resolution::Refused);
+        }
         Ok(Resolution::Owner(Box::new(Verified { route, channel, message: Box::new(message), needs_pin })))
     }
 }

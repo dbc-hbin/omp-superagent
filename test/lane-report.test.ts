@@ -1,10 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
+import * as fs from "node:fs";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { Worker } from "node:worker_threads";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -181,32 +180,28 @@ describe("native lane reporting", () => {
   test("rejects a file being changed during the read without retrying", async () => {
     const f = await fixture();
     const path = join(f.directory, "unstable.bin");
-    writeFileSync(path, Buffer.alloc(32 * 1024 * 1024));
-    const state = new Int32Array(new SharedArrayBuffer(4));
-    const writer = new Worker(`
-      const { workerData, parentPort } = require("node:worker_threads");
-      const { openSync, writeSync, closeSync } = require("node:fs");
-      const state = new Int32Array(workerData.state);
-      const fd = openSync(workerData.path, "r+");
-      const bytes = Buffer.alloc(4096);
-      writeSync(fd, bytes, 0, bytes.length, 0);
-      parentPort.postMessage("ready");
-      while (Atomics.load(state, 0) !== -1) {
-        bytes[0] = (bytes[0] + 1) & 255;
-        writeSync(fd, bytes, 0, bytes.length, 0);
-        Atomics.add(state, 0, 1);
-        Atomics.notify(state, 0);
-      }
-      closeSync(fd);
-    `, { eval: true, workerData: { state: state.buffer, path } });
+    writeFileSync(path, "initial bytes");
+    const identity = fs.statSync(path, { bigint: true });
+    let reads = 0;
+    const readSync = fs.readSync;
+    const read = spyOn(fs, "readSync").mockImplementation(new Proxy(readSync, {
+      apply(target, receiver, args: [number, ...unknown[]]) {
+        const count = Reflect.apply(target, receiver, args);
+        const opened = fs.fstatSync(args[0], { bigint: true });
+        if (opened.dev === identity.dev && opened.ino === identity.ino && ++reads === 1) {
+          // Keep the same inode and size, even on filesystems with coarse timestamps.
+          writeFileSync(path, "changed bytes");
+          fs.utimesSync(path, 1, 1);
+        }
+        return count;
+      },
+    }));
     try {
-      await once(writer, "message");
       await expect(f.execute({ status: "progress", summary: "Unstable file",
         evidence: [{ kind: "file", path }] })).rejects.toThrow("changed while being read");
-    } finally {
-      Atomics.store(state, 0, -1);
-      await writer.terminate();
-    }
+      expect(reads).toBe(1);
+      expect(fs.statSync(path, { bigint: true })).toMatchObject({ ino: identity.ino, size: identity.size });
+    } finally { read.mockRestore(); }
   });
 
   test("tool evidence requires an actual successful completed call in the current branch", async () => {

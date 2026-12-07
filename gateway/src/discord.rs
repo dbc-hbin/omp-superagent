@@ -14,6 +14,7 @@ use crate::adapter::{Adapter, Context, EffectError};
 mod addressing;
 mod approvals;
 mod cards;
+mod collaboration;
 mod commands;
 mod dialogs;
 mod dispatch;
@@ -40,6 +41,7 @@ mod threads;
 mod voice;
 
 use approvals::Cards;
+pub(crate) use collaboration::peer_admission;
 use model::{Channel, Route, read, snowflake};
 use presence::Presence;
 use rest::{Rest, broken};
@@ -65,6 +67,20 @@ struct Config {
     allow_cross_channel_threads: bool,
     #[serde(default)]
     cross_channel_thread_scope: ThreadScope,
+    /// Plain-text names (ASCII case-insensitive, whole word) that address the
+    /// bot like an @mention, e.g. `["sa"]`.
+    #[serde(default)]
+    address_names: Vec<String>,
+    /// Allowlisted channels where every ordinary owner message reaches the head
+    /// even when `requireAddressing` is on, as in a direct chat with this bot.
+    #[serde(default)]
+    open_channel_ids: HashSet<String>,
+}
+
+impl Config {
+    fn addressing_required(&self, guild: bool, channel_id: &str) -> bool {
+        self.require_addressing && guild && !self.open_channel_ids.contains(channel_id)
+    }
 }
 
 #[derive(Default, Deserialize, PartialEq)]
@@ -106,8 +122,12 @@ impl Discord {
         anyhow::ensure!(
             snowflake(&policy.owner_id)
                 && policy.allowed_guild_ids.iter().all(|id| snowflake(id))
-                && policy.allowed_channel_ids.iter().all(|id| snowflake(id)),
-            "Invalid Discord identity or allowlist"
+                && policy.allowed_channel_ids.iter().all(|id| snowflake(id))
+                && policy.open_channel_ids.iter().all(|id| policy.allowed_channel_ids.contains(id))
+                && policy.address_names.iter().all(|name| {
+                    !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric())
+                }),
+            "Invalid Discord identity, allowlist, open channel or address name"
         );
         let token = std::env::var(&policy.token_env)
             .map_err(|_| anyhow::anyhow!("Configured Discord credential is unavailable"))?;
@@ -226,11 +246,12 @@ impl Adapter for Discord {
             }
             ("inspectDiscordContext", [route]) => state.inspect_context(&read(route)?).await,
             ("discordPurpose", [request]) => state.purpose(read(request)?).await,
-            ("fetchAfter", [route, cursor, fence @ ..]) if fence.len() <= 1 => {
+            ("fetchAfter", [route, cursor, options @ ..]) if options.len() <= 2 => {
                 state.fetch_after(
                     &read(route)?,
                     read(cursor)?,
-                    fence.first().map(read::<i64>).transpose()?,
+                    options.first().map(read::<Option<i64>>).transpose()?.flatten(),
+                    options.get(1).is_some_and(|peers| peers == true),
                 ).await
             }
             _ => Err(EffectError::rejected(

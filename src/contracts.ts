@@ -155,6 +155,10 @@ export interface Inbound {
   route: Route;
   /** Actual platform message ID; application commands have no source message. */
   messageId: string | null;
+  /** Gateway-attested author of an approved Discord peer message, never the route's human authority. */
+  readonly discordPeerBotId?: string;
+  /** A configured name was the only addressing proof for this physical Discord owner message. */
+  readonly discordNameAddressed?: true;
   /** Discord's actual interaction snowflake, never its response token. */
   interactionId?: string;
   /** Slack's scoped SHA256 trigger fingerprint, never a message timestamp or capability. */
@@ -189,6 +193,46 @@ export interface Inbound {
   /** The adapter observed a reply or shared message without an in-route reply snapshot. */
   readonly unresolvedReply?: true;
   discordContext?: DiscordContext;
+}
+
+function discordSnowflake(id: unknown): id is string {
+  return typeof id === "string" && /^[1-9]\d{0,19}$/u.test(id) && BigInt(id) <= (1n << 64n) - 1n;
+}
+
+function validDiscordGuildMessage(input: Inbound): boolean {
+  const route = input?.route;
+  if (!route || route.platform !== "discord" || route.topicId !== undefined
+    || !discordSnowflake(route.guildId) || !discordSnowflake(route.channelId)
+    || (route.threadId !== null && (!discordSnowflake(route.threadId) || route.threadId === route.channelId))
+    || !discordSnowflake(route.accountId) || !discordSnowflake(route.authorityId)
+    || !discordSnowflake(input.messageId) || typeof input.id !== "string" || typeof input.text !== "string"
+    || !Array.isArray(input.attachments) || (!input.text.trim() && input.attachments.length === 0)
+    || !Number.isSafeInteger(input.receivedAt) || input.interactionId !== undefined || input.invocationId !== undefined
+    || input.pickerSelection !== undefined || (input.discordOriginalText !== undefined && typeof input.discordOriginalText !== "string")
+    || input.routingText !== undefined
+    || input.slackVerifiedRoutingBody !== undefined || input.telegramProtectedCommand !== undefined
+    || input.telegramOriginalText !== undefined || input.ownerWrittenPrefix !== undefined) return false;
+  const prefix = `discord:${route.accountId}:${input.messageId}:`;
+  if (!input.id.startsWith(prefix)) return false;
+  const created = Number(BigInt(input.messageId) >> 22n) + 1_420_070_400_000;
+  const revision = input.id.slice(prefix.length);
+  if (revision === "original") return input.receivedAt === created;
+  const edit = `edit:${input.receivedAt}:`;
+  // Discord Gateway's revision formatter keeps the first 24 hex digits of SHA-256.
+  return input.receivedAt >= created && revision.startsWith(edit) && /^[a-f0-9]{24}$/u.test(revision.slice(edit.length));
+}
+
+/** Shape only: peer provenance still requires authenticated Gateway ingress or history. */
+export function validDiscordPeerMessage(input: Inbound): boolean {
+  return validDiscordGuildMessage(input) && input.discordNameAddressed === undefined
+    && discordSnowflake(input.discordPeerBotId) && input.discordPeerBotId !== input.route.accountId
+    && input.discordPeerBotId !== input.route.authorityId;
+}
+
+/** Shape only: name-only addressing still requires authenticated Gateway ingress or history. */
+export function validDiscordNameMessage(input: Inbound): boolean {
+  return validDiscordGuildMessage(input) && input.discordNameAddressed === true && input.discordPeerBotId === undefined
+    && input.route.authorityId !== input.route.accountId && input.discordOriginalText === undefined && !!input.text.trim();
 }
 
 /** A real platform message that can be fetched, reacted to, or used as a thread source. */
@@ -664,6 +708,7 @@ export interface Messenger {
     /** Authenticate first; do not consume inbound events until native approvals are reconciled. */
     ready?: Promise<void>;
     message(input: Inbound): Promise<void>;
+    discordPeerMessage?(input: Inbound): Promise<void>;
     group?(request: GroupRequest): Promise<void>;
     answer(approvalId: string, response: DialogResponse, route: Route): Promise<void>;
     /** Reconcile a previously attempted answer before retrying its native effect. */

@@ -31,6 +31,8 @@ mod addressing_tests;
 mod addressing_authority_tests;
 #[path = "tests/addressing_recovery.rs"]
 mod addressing_recovery_tests;
+#[path = "tests/collaboration.rs"]
+mod collaboration_tests;
 #[path = "tests/commands.rs"]
 mod command_tests;
 #[path = "tests/history_gap.rs"]
@@ -95,7 +97,9 @@ async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> R
         if method == "PUT" && (path.contains("/reactions/") || path.contains("/thread-members/"))
             || method == "POST" && path.ends_with("/threads")
             || method == "GET"
-                && (status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS)
+                && (status.is_server_error()
+                    || *status == StatusCode::TOO_MANY_REQUESTS
+                    || path.starts_with("/users/") && path != "/users/@me")
         {
             drop(fixture.emitted.send((path, Value::Null)));
         }

@@ -1008,12 +1008,13 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
       await until(() => outbox().some(row => row.id.startsWith(resultPrefix) && row.state === "sent"),
         "released native Bash continuation delivered to its original route");
       await runtime.kick();
-      expect(headEvents).toContainEqual(expect.objectContaining({
-        type: "message_end",
-        message: expect.objectContaining({
-          role: "custom", customType: "async-result",
-          details: expect.objectContaining({ jobs: [expect.objectContaining({ jobId, type: "bash" })] }),
-        }),
+      // Delivery and the separate observer socket have no shared event order.
+      const journal = parseSessionEntries(await fs.readFile(mainPaths.sessionFile, "utf8"));
+      const results = journal.map(entry => entry.type === "custom_message" ? entry
+        : entry.type === "message" && entry.message.role === "custom" ? entry.message : null);
+      expect(results).toContainEqual(expect.objectContaining({
+        customType: "async-result",
+        details: expect.objectContaining({ jobs: [expect.objectContaining({ jobId, type: "bash" })] }),
       }));
       const completion = { id: expect.stringMatching(new RegExp(`^${resultPrefix}.+$`)), sourceId: original.id, route, text: resultAnswer };
       expect(sentSince()).toEqual([originalAnswer, otherAnswer, completion]);

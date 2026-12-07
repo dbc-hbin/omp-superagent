@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 mod discord_intake;
+pub(crate) mod discord_peers;
 pub(crate) mod discord_presence;
 mod hibernation;
 mod ingress;
@@ -25,7 +26,7 @@ mod tests;
 
 pub(crate) use discord_intake::DiscordIntake;
 pub(crate) use hibernation::HibernationChange;
-pub(crate) use ingress::{DiscordSourceReceipt, discord_attachment_identity_url, history_gap};
+pub(crate) use ingress::{DiscordSourceReceipt, discord_attachment_identity_url, history_gap, message_event_kind};
 pub use ingress::{GatewayReceipt, QueuedEvent, answer_digest};
 pub(crate) use restart::{AuthorityError, js_trim};
 pub(crate) use rotation::{HEAD_ROTATION, HEAD_SESSION_FILE, LAST_HEAD_ROTATION};

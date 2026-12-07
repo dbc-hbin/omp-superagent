@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Config } from "../config/config";
 import { createHash } from "node:crypto";
 import type { Approval, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, GatewayRestartRecord, GatewayRestartRequest, Inbound, InboundAttachmentBatch, InboundAttachmentReceipt, MessageActivity, MessageReference, Messenger, OutputRecord, Route, ThreadInfo, ThreadUpdate } from "../contracts";
+import { validDiscordNameMessage, validDiscordPeerMessage } from "../contracts";
 import { DeliveryError } from "../messaging/delivery";
 import {
   gatewayCall, gatewayPaths, GatewaySocketChangedError, MAX_GATEWAY_FRAME, openGatewayEvents, parseInboundAttachmentReceipt,
@@ -180,23 +181,34 @@ class GatewayMessenger implements GatewayHeadMessenger {
           let retryAfterMs = 0;
           try {
             const event = frame.event;
-            if (event.kind === "message") await this.handlers.message(event.input);
-            else if (event.kind === "group") {
+            if (event.kind === "message") {
+              if (event.input?.discordPeerBotId !== undefined)
+                throw new DeliveryError("Discord peer provenance requires a peer event", "rejected");
+              if (event.input?.discordNameAddressed !== undefined)
+                throw new DeliveryError("Name-only addressing requires a Discord name event", "rejected");
+              await this.handlers.message(event.input);
+            } else if (event.kind === "discord-name-message") {
+              if (!validDiscordNameMessage(event.input))
+                throw new DeliveryError("Invalid name-addressed Discord message receipt", "rejected");
+              await this.handlers.message(event.input);
+            } else if (event.kind === "discord-peer-message") {
+              if (!this.handlers.discordPeerMessage || !validDiscordPeerMessage(event.input))
+                throw new DeliveryError("Invalid Discord peer message receipt", "rejected");
+              await this.handlers.discordPeerMessage(event.input);
+            } else if (event.kind === "group") {
               if (!this.handlers.group) throw new DeliveryError("Restricted group ingress is not enabled", "rejected");
               await this.handlers.group(event.request);
-            }
-            else if (event.kind === "answer") {
+            } else if (event.kind === "answer") {
               const reconciled = frame.reconciliation
                 ? await this.handlers.reconcileAnswer?.(event.approvalId, event.route) ?? "unresolved" : "retry";
               if (reconciled === "retry") await this.handlers.answer(event.approvalId, event.response, event.route);
               else outcome = reconciled;
-            }
-            else if (event.kind === "restart") {
+            } else if (event.kind === "restart") {
               if (!this.handlers.restart) throw new Error("Gateway restart outcome handler is unavailable");
               const { kind: _, ...notice } = event;
               await this.handlers.restart(notice);
-            }
-            else await this.handlers.reconnect?.(event.historyRecovery === true ? frame.sequence : false, event.historyPlatform);
+            } else if (event.kind === "reconnect") await this.handlers.reconnect?.(event.historyRecovery === true ? frame.sequence : false, event.historyPlatform);
+            else throw new DeliveryError("Unknown Gateway event", "rejected");
           } catch (error) {
             outcome = error instanceof DeliveryError && error.certainty === "rejected" ? "rejected" : "unresolved";
             const retryHint = error instanceof DeliveryError ? error.retryAfterMs : undefined;
@@ -267,8 +279,25 @@ class GatewayMessenger implements GatewayHeadMessenger {
   discordPurpose(request: DiscordPurposeRequest): Promise<readonly DiscordPurposeNote[]> { return this.effect("discordPurpose", [request]); }
   inspectSlackContext(request: SlackContextRequest): Promise<SlackContext> { return this.effect("inspectSlackContext", [request]); }
   slackPurpose(request: SlackPurposeRequest): Promise<readonly SlackPurposeNote[]> { return this.effect("slackPurpose", [request]); }
-  fetchAfter(route: Route, messageId: string, historySequence?: number): Promise<Inbound[] | null> {
-    return this.effect("fetchAfter", historySequence === undefined ? [route, messageId] : [route, messageId, historySequence]);
+  async fetchAfter(route: Route, messageId: string, historySequence?: number): Promise<Inbound[] | null> {
+    const legacy = historySequence === undefined ? [route, messageId] : [route, messageId, historySequence];
+    // The fourth argument opts this HEAD into Discord's specialized message receipts.
+    let includesDiscordReceipts = route.platform === "discord" && this.handlers?.discordPeerMessage !== undefined;
+    let history: Inbound[] | null;
+    if (includesDiscordReceipts) {
+      try { history = await this.effect("fetchAfter", [route, messageId, historySequence ?? null, true]); }
+      catch (error) {
+        // Older Gateways reject this arity before dispatching the history read.
+        if (!(error instanceof DeliveryError) || error.certainty !== "rejected" || error.message !== "Unknown Gateway effect") throw error;
+        includesDiscordReceipts = false;
+        history = await this.effect("fetchAfter", legacy);
+      }
+    } else history = await this.effect("fetchAfter", legacy);
+    if (history?.some(input => input?.discordPeerBotId !== undefined && (!includesDiscordReceipts || !validDiscordPeerMessage(input))))
+      throw new DeliveryError("Invalid Discord peer message in Gateway history", "rejected");
+    if (history?.some(input => input?.discordNameAddressed !== undefined && (!includesDiscordReceipts || !validDiscordNameMessage(input))))
+      throw new DeliveryError("Invalid name-addressed Discord message in Gateway history", "rejected");
+    return history;
   }
 
   async openAttachment(batch: InboundAttachmentBatch, signal: AbortSignal): Promise<InboundAttachmentReceipt> {

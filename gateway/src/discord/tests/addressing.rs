@@ -369,6 +369,94 @@ async fn partial_reply_edits_hydrate_only_the_exact_revision_for_missing_mention
 }
 
 #[tokio::test]
+async fn open_channels_admit_unaddressed_owner_messages_under_required_addressing() {
+    let temporary = Temp::new();
+    let store = Arc::new(Store::open(&temporary.0).unwrap());
+    let (hub, ws, _, _, server, _, _) = discord_fixture_with_store(
+        json!({"discord":{"requireAddressing":true,"openChannelIds":["88"]}}), &store).await;
+    let mut socket = start(&hub, &ws, false).await;
+    let mut unregistered = mention("259", "<@71> ordinary work");
+    unregistered["author"] = json!({"id":"74","bot":true});
+    dispatch(&mut socket, 3, "MESSAGE_CREATE", unregistered).await;
+    dispatch(&mut socket, 4, "MESSAGE_CREATE", message("260", Some("77"), "88", "42", "plain owner text")).await;
+    dispatch(&mut socket, 5, "MESSAGE_CREATE", message("261", Some("77"), "90", "42", "unaddressed owner follow-up")).await;
+    let first = event(&hub, &store).await["input"].clone();
+    assert_eq!(first["messageId"], "260");
+    assert_eq!(first["text"], "plain owner text");
+    let thread = event(&hub, &store).await;
+    assert_eq!(thread["input"]["messageId"], "261");
+    assert_eq!(thread["input"]["route"]["threadId"], "90");
+    dispatch(&mut socket, 6, "MESSAGE_CREATE", mention("262", "<@71> /status")).await;
+    let addressed = event(&hub, &store).await;
+    assert_eq!(addressed["input"]["text"], "/status");
+    assert_eq!(addressed["input"]["discordOriginalText"], "<@71> /status");
+    hub.stop().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn configured_name_addresses_owner_prose_but_does_not_open_written_commands() {
+    let temporary = Temp::new();
+    let store = Arc::new(Store::open(&temporary.0).unwrap());
+    let (hub, ws, _, _, server, responses, _) =
+        discord_fixture_with_store(json!({"discord":{"requireAddressing":true,"addressNames":["sa"]}}), &store).await;
+    let mut socket = start(&hub, &ws, false).await;
+    dispatch(&mut socket, 3, "MESSAGE_CREATE", owner("262", "/compact sa")).await;
+    let mut partial = owner("263", "<@74> could sa summarize this?");
+    partial["edited_timestamp"] = json!("2026-11-21T01:02:03.456000+00:00");
+    partial["attachments"] = json!([]);
+    let mut hydrated = partial.clone();
+    hydrated["mentions"] = json!([{"id":"74","bot":true}]);
+    respond(&responses, "/channels/88/messages/263", StatusCode::OK, hydrated);
+    dispatch(&mut socket, 4, "MESSAGE_UPDATE", partial).await;
+    let mut named = owner("265", "Could SA summarize this?");
+    named["mentions"] = json!([]);
+    dispatch(&mut socket, 5, "MESSAGE_CREATE", named.clone()).await;
+    let receipt = event(&hub, &store).await;
+    assert_eq!(receipt["kind"], "discord-name-message");
+    let input = &receipt["input"];
+    assert_eq!(input["messageId"], "265");
+    assert_eq!(input["text"], "Could SA summarize this?");
+    assert_eq!(input["discordNameAddressed"], true);
+    respond(&responses, "/channels/88/messages?after=262&limit=100", StatusCode::OK, json!([named]));
+    assert_eq!(hub.effect("fetchAfter", &[parent(), json!("262")]).await.unwrap(), json!([]));
+    assert_eq!(hub.effect("fetchAfter", &[parent(), json!("262"), Value::Null, json!(true)]).await.unwrap(), json!([input]));
+    dispatch(&mut socket, 6, "MESSAGE_CREATE", mention("266", "<@71> /compact sa")).await;
+    let input = event(&hub, &store).await["input"].clone();
+    assert_eq!(input["messageId"], "266");
+    assert_eq!(input["text"], "/compact sa");
+    hub.stop().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn queued_messages_do_not_gain_addressing_from_a_new_alias_or_open_channel() {
+    for config in [
+        json!({"discord":{"requireAddressing":true,"addressNames":["sa"]}}),
+        json!({"discord":{"requireAddressing":true,"openChannelIds":["88"]}}),
+    ] {
+        let temporary = Temp::new();
+        {
+            let store = Store::open(&temporary.0).unwrap();
+            let mut old = owner("267", "sa was not an alias when this arrived");
+            old["mentions"] = json!([]);
+            let saved = json!({"account_id":"71","owner_id":"42","id":"267","channel_id":"88",
+                "guild_id":"77","exact_guild":true,"create":true,"require_addressing":true,
+                "evidence":{"Wire":{"route":parent(),"source":old}}});
+            crate::store::DiscordIntake(&store).push(("71","42","88"), &saved.to_string()).unwrap();
+        }
+        let store = Arc::new(Store::open(&temporary.0).unwrap());
+        let (hub, ws, _, _, server, _, _) = discord_fixture_with_store(config, &store).await;
+        let mut socket = start(&hub, &ws, false).await;
+        dispatch(&mut socket, 3, "MESSAGE_CREATE", mention("268", "<@71> This one actually addresses you")).await;
+        assert_eq!(event(&hub, &store).await["input"]["messageId"], "268");
+        assert_eq!(store.pending().unwrap(), 0);
+        hub.stop().await.unwrap();
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn live_reply_waits_for_read_only_evidence_before_admitting_later_work() {
     let temporary = Temp::new();
     let store = Arc::new(Store::open(&temporary.0).unwrap());

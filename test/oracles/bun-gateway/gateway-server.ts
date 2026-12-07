@@ -349,7 +349,9 @@ export class GatewayServer {
     const operations: Record<string, number[]> = { send: [1], setActivity: [2], showApproval: [1], dismissApproval: [1],
       canCreateThread: [1, 2], createThread: [2, 3, 4], inspectThread: [1], updateThread: [2],
       inspectDiscordContext: [1], discordPurpose: [1], fetchAfter: [2, 3] };
-    if (!Object.hasOwn(operations, operation) || !operations[operation]!.includes(args.length))
+    const discordReceipts = operation === "fetchAfter" && args.length === 4
+      && (args[0] as Route)?.platform === "discord" && args[3] === true;
+    if (!discordReceipts && (!Object.hasOwn(operations, operation) || !operations[operation]!.includes(args.length)))
       throw new DeliveryError("Unknown Gateway effect", "rejected");
     const previous = this.options.store.beginEffect(id, operation, args);
     if (!previous.fresh) { json(response, previous.result as GatewayResult); return; }
@@ -396,7 +398,8 @@ export class GatewayServer {
         : operation === "updateThread" ? await messenger.updateThread?.(args[0] as Route, threadUpdate(args[1]))
         : operation === "inspectDiscordContext" ? await messenger.inspectDiscordContext?.(args[0] as Route)
         : purpose ? await messenger.discordPurpose?.(purpose)
-        : await this.fetchHistory(args[0] as Route, args[1] as string, args[2]);
+        : await this.fetchHistory(args[0] as Route, args[1] as string,
+          discordReceipts && args[2] === null ? undefined : args[2], discordReceipts);
       result = { ok: true, value };
     } catch (error) { result = failure(error); }
     // Persistence precedes the receipt; disconnection never cancels or repeats
@@ -405,14 +408,16 @@ export class GatewayServer {
     if (!response.destroyed) json(response, result);
   }
 
-  private async fetchHistory(route: Route, cursor: string, gap: unknown): Promise<Inbound[] | null> {
+  private async fetchHistory(route: Route, cursor: string, gap: unknown, discordReceipts: boolean): Promise<Inbound[] | null> {
     const sequence = typeof gap === "number" && Number.isSafeInteger(gap) ? gap : undefined;
     const before = sequence === undefined ? null : this.options.store.historyFence(sequence, route.platform);
     if (gap !== undefined && before === null)
       throw new DeliveryError("History gap is not pending for this platform", "rejected");
     const history = await this.options.messenger.fetchAfter(route, cursor);
-    return history === null ? null : this.options.store.orderedHistory(route, sequence,
-      before === null ? history : history.filter(input => beforeHistoryGap(input, before)));
+    if (history === null) return null;
+    return this.options.store.orderedHistory(route, sequence, history.filter(input =>
+      (discordReceipts || (input.discordPeerBotId === undefined && input.discordNameAddressed === undefined))
+      && (before === null || beforeHistoryGap(input, before))));
   }
 
   private async attachment(data: Record<string, unknown>, response: ServerResponse): Promise<void> {

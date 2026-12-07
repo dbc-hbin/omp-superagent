@@ -558,20 +558,22 @@ Git 추적 파일에 쓰지 않는다. 아래 셋업은 별도 소유자 전용 
    비공개 스레드 등은 봇이 실제로 접근할 수 있어야 한다. 관리자 권한은 요구하지 않는다.
 3. Discord 개발자 모드로 소유자 **사용자 ID**, 서버 ID, 허용할 **부모 채널 ID**를 복사한다.
    이름·멘션 문자열이 아니라 숫자로 된 ID 문자열을 설정한다.
-4. 일반 운영자 라우트의 입력·승인 권한은 `ownerId` 한 명에게만 있다. 봇과 webhook 입력은
-   받지 않는다. 다른 사람에게 제한된 기능만 열려면 별도의 [`groupRooms` 규칙](#단체방서버-권한-분리)을 사용한다.
+4. 운영자 권한과 승인 권한은 `ownerId` 한 명에게만 있다. Webhook과 승인되지 않은 봇의
+   입력은 받지 않는다. `/collab`으로 승인된 봇도 승인된 바로 그 대화에서만 작업을 요청할 수
+   있다. 다른 사람에게 제한된 기능만 열려면 별도의 [`groupRooms` 규칙](#단체방서버-권한-분리)을 사용한다.
    서버 입력은 `allowedGuildIds`와 `allowedChannelIds`를 **모두** 통과해야 한다.
    스레드는 부모 채널 allowlist를 따른다. 빈 배열은 모든 서버 허용이 아니라 서버 입력 차단이다.
    소유자의 1:1 DM은 서버 allowlist와 별개이며 그룹 DM은 대상이 아니다.
 5. 채널을 다른 봇과 같이 쓰거나 소유자의 일상 대화를 제외하려면 설정 파일에서
    `discord.requireAddressing`을 `true`로 바꾼다. 기본값은 `false`이며 변경은 다음 Gateway
    시작부터 적용된다. 실행 중이면 `omp-sa stop main --config FILE`로 정상 종료가 확인된
-   뒤 `omp-sa start --config FILE`을 실행한다. 허용된 서버의 부모 채널에서는 소유자가
-   **이 봇을 실제로 멘션**하거나 **같은 채널에서 이 봇이 보낸 메시지에 답장**해야 일반 메시지가
-   접수된다. 봇 이름만 쓰거나 다른 봇을 멘션하는 것은 해당하지 않는다. 메시지 수정과 연결
-   복구 때 가져오는 메시지에도 같은 기준을 적용한다. 이 봇이 만든 허용 스레드에서는 멘션이나
-   답장 없이 계속 대화할 수 있다. 다른 봇이나 사람이 만든 스레드는 부모 채널과 같이 멘션이나
-   이 봇 메시지에 대한 답장이 필요하다.
+   뒤 `omp-sa start --config FILE`을 실행한다. 허용된 부모 채널이나 다른 봇·사람이 만든
+   스레드에서는 소유자가 **이 봇을 실제로 멘션**하거나 **같은 대화에서 이 봇이 보낸 메시지에
+   답장**한다. 일반 요청이라면 `discord.addressNames`에 등록한 이름을 평문으로 불러도 된다.
+   등록하지 않은 이름은 해당하지 않으며, 다른 사용자를 멘션한 메시지에서는 평문 이름을
+   호출로 보지 않는다. 메시지 수정과 연결 복구 중 가져오는 메시지에도 같은 기준을 적용한다.
+   이 봇이 만든 허용 스레드, 또는 `discord.openChannelIds`에 지정한 부모 채널과 그 아래
+   스레드에서는 소유자가 별도로 봇을 부르지 않아도 일반 요청을 할 수 있다.
    소유자 1:1 DM, Discord 앱 명령, 승인 버튼, 제한된 `groupRooms`의 규칙은 그대로다.
    지정 텍스트 채널에서의 실시간 `/voice` 제어는 [음성채팅 규칙](discord-voice.md#사용)을 따른다.
 
@@ -595,15 +597,14 @@ bun --no-env-file src/cli.ts discord-commands --config config.local.json --apply
 
 첫 명령은 읽기 전용 변경 확인이다. `--apply`는 **이 봇의 전역 명령 목록 전체를 교체**하므로
 전용 Superagent 앱에서만 사용한다. Hermes 전용 명령은 제거하고 `/head`를 포함한
-[공통 명령 목록과 Discord 전용 `/usage-reset`](../src/messaging/messenger-command-catalog.json)을 등록한다.
+[공통 명령과 Discord 전용 명령(`/collab` 포함)](../src/messaging/messenger-command-catalog.json)을 등록한다.
 별도 guild 명령이 전역 명령을 가리는 경우 몰래 삭제하지 않고 충돌을 알린다.
 등록은 모델·메신저 연결을 시작하지 않으며 setup·doctor·start의 부수 효과로 실행되지 않는다.
 인수가 있는 명령은 선택적인 `text` 필드를 사용한다. 예를 들어 `/model`의 `text`에
 `preset high`, `/stop`의 `text`에 `head`를 넣는다. 입력란이 안 보이면 읽기 전용 조회의
 `preApplyTextOptionDrift`(누락됐거나 오래된 전역 옵션)와 `guilds[].shadowing`(전역 명령을
-가리는 서버 명령)을 확인한다. 일반 메시지로 쓰는 `/status`도 지원하며,
-`discord.requireAddressing`을 켠 부모 채널에서는 다른 일반 메시지와 마찬가지로 이 봇을
-멘션하거나 이 봇의 메시지에 답장해야 한다.
+가리는 서버 명령)을 확인한다. 일반 메시지로 쓰는 `/status`도 지원한다. 텍스트 명령에서
+봇을 불러야 할 때는 실제로 멘션하거나 이 봇의 메시지에 답장한다. 평문 이름은 일반 요청에만 쓴다.
 
 명령은 기존 소유자와 허용 채널·스레드·1:1 DM 경계를 그대로 따른다. 영속 접수 뒤 비공개
 접수 확인을 보내고 실제 결과는 기존 outbox로 원래 대화에 보낸다. interaction ID는 실제
@@ -611,6 +612,17 @@ bun --no-env-file src/cli.ts discord-commands --config config.local.json --apply
 interaction token은 저장하거나 헤드에 넘기지 않는다. Discord는 최초 응답을 3초 안에
 요구한다. 접수/ACK가 불확실하면 자동 재실행하지 않으며 상태를 확인하기 전 같은 변경 명령을
 반복하지 않는다. API 계약은 [Discord interactions 문서](https://docs.discord.com/developers/interactions/receiving-and-responding)를 따른다.
+
+**협업 봇 허용.** 허용된 채널이나 스레드에서 Discord 앱 명령 `/collab`을 열고
+`text`에 상대 봇 멘션 또는 사용자 ID를 넣는다. 해당 봇과 대화 위치가 표시된 비공개
+카드에서 **Allow**를 누르면, 그 봇은 여기서 매번 멘션하지 않아도 일반 작업을
+요청할 수 있다. 기존 도구 승인 규칙은 그대로 적용하고, 봇 메시지를 소유자의 관리
+명령이나 승인 응답으로 처리하지 않는다. 승인은 재시작 뒤에도 유지되지만 승인 전
+메시지를 재실행하지는 않는다. 승인 범위는 정확한 봇 ID와 대화 위치의 조합이다. 열린
+채널이라도 부모 채널의 승인은 하위 스레드에 적용되지 않으며 그 반대도 마찬가지다.
+철회하려면 같은 대화에서 `/collab`의 `text`에 `remove BOT_ID`를 넣고 **Remove**를 누른다.
+철회는 새 메시지의 접수를 막으며 이미 접수된 작업을 중단하지 않는다.
+이 기능을 쓰기 전 Gateway와 HEAD를 함께 업데이트한다.
 
 ### 2.2 Telegram
 
@@ -1048,10 +1060,12 @@ high/middle/low는 명시적 `start`의 전용 초기 설정 턴에서 기존 �
 | `headIdleMs` | 할 일이 없는 HEAD를 메모리에 유지하는 시간(밀리초). 기본값 `1800000`(30분), `0`이면 휴면을 사용하지 않는다. 레인 회수 시간과 세션 기록은 바뀌지 않는다. |
 | `model` | 선택 항목. 헤드 시작에 사용할 OMP 모델 식별자. 생략 시 기존 OMP 설정을 따른다. 모든 새 레인의 기본값이 아니며 새 레인은 `lane_start`의 model 또는 preset으로 각각 선택한다. 재개는 저장된 레인 선택을 유지한다. |
 | `discord` | 선택 블록. 존재하면 `tokenEnv`, `ownerId`, `allowedGuildIds`, `allowedChannelIds` 모두 필수. |
-| `discord.requireAddressing` | 선택 불리언, 기본값 `false`. `true`이면 허용된 서버의 부모 채널과 이 봇이 만들지 않은 스레드에서 이 봇의 실제 멘션 또는 이 봇이 보낸 메시지에 대한 답장이 포함된 소유자의 일반 메시지만 접수한다. |
+| `discord.requireAddressing` | 선택 불리언, 기본값 `false`. `true`이면 허용된 부모 채널과 이 봇이 만들지 않은 스레드에서 소유자의 일반 메시지는 이 봇을 불러야 접수된다. 부모 채널이 `openChannelIds`에 있으면 예외다. |
 | `discord.editProgressInPlace` | 선택 불리언, 기본값 `false`. `true`이면 Discord에서 한 요청의 중간 진행 보고를 새 메시지로 쌓지 않고 하나의 `⏳` 상태 메시지로 제자리 수정한다. |
 | `discord.allowCrossChannelThreads` | 선택 불리언, 기본값 `false`. `true`이면 헤드가 `lane_start`로 인계할 때 같은 봇 계정·소유자·서버의 다른 적격 채널을 새 작업 스레드의 부모로 명시할 수 있다. |
 | `discord.crossChannelThreadScope` | 선택 항목. 기본값 `"allowlist"`, 또는 `"guild"`. `allowCrossChannelThreads`가 `true`일 때만 적용된다. `"guild"`는 같은 허용 서버에서 `allowedChannelIds`에 없는 적격 채널까지 배치 대상으로 허용한다. 요청·명령 접수와 기록 조회 권한은 바뀌지 않는다. |
+| `discord.addressNames` | 선택 목록. ASCII 영문자와 숫자로만 이루어진 하나 이상의 문자로 된 이름(예: `["sa", "Agent2"]`). 소유자의 일반 요청에 이 이름이 한 단어로 나오면 대소문자를 무시하고 호출로 인정하되, 다른 사용자를 멘션한 메시지는 제외한다. 이름은 요청 본문에 남으며 운영자 전용 명령의 호출에는 쓸 수 없다. |
+| `discord.openChannelIds` | 선택 목록. `allowedChannelIds`에 있는 부모 채널 ID만 지정한다. `requireAddressing`이 `true`여도 지정한 부모 채널과 그 아래 스레드에서 소유자의 일반 메시지는 봇을 부르지 않아도 접수된다. 다른 봇의 접근 권한은 열리지 않는다. |
 | `telegram` | 선택 블록. 존재하면 `tokenEnv`, `ownerId`, `allowedChatIds` 모두 필수. 그룹 chat ID의 음수 부호를 보존한다. |
 | `slack` | 선택 블록. 존재하면 `botTokenEnv`, `appTokenEnv`, `ownerId`, `teamId`, `allowedChannelIds` 모두 필수. |
 | `groupRooms` | 선택 목록. 등록한 방과 사용자에게만 아래 그룹 모드를 열며, 해당 방에서는 운영자도 일반 그룹 권한만 갖는다. 기본값은 빈 목록이다. |

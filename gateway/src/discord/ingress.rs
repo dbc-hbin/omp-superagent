@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use crate::group::{Candidate, Output as GroupOutput};
 use crate::store::DiscordSourceReceipt;
 
-use super::addressing::addressed_text;
+use super::addressing::{Addressing, mentioned_text};
 use super::outputs::{attachment_url, nonce};
 use super::rest::{Rest, broken, no_mentions};
 use super::voice::{Command, Voice};
@@ -134,26 +134,38 @@ pub(super) fn reply_id<'a>(message: &'a Message, route: &Route) -> Option<(&'a s
 }
 
 impl State {
-    pub(super) async fn intake_candidate(&self, raw: &Value, create: bool) -> Option<CandidateKind> {
-        let channel_id = raw["channel_id"].as_str().filter(|id| snowflake(id))?;
-        let raw_guild = raw["guild_id"].as_str();
-        if !raw["id"].as_str().is_some_and(snowflake)
-            || !self.allowed_guild(raw_guild)
-            || raw["webhook_id"].is_string()
-        {
-            return None;
+    pub(super) fn authorized_source(&self, message: &Message, route: &Route) -> Effect<bool> {
+        if authorized_message(message, route) {
+            return Ok(true);
         }
+        self.authorized_peer(message, route)
+    }
+
+    pub(super) async fn intake_candidate(&self, raw: &Value, create: bool) -> Effect<Option<CandidateKind>> {
+        let Some(channel_id) = raw["channel_id"].as_str().filter(|id| snowflake(id)) else { return Ok(None) };
+        let raw_guild = raw["guild_id"].as_str();
+        let Some(message_id) = raw["id"].as_str().filter(|id| snowflake(id)) else { return Ok(None) };
+        if !self.allowed_guild(raw_guild) || raw["webhook_id"].is_string() {
+            return Ok(None);
+        }
+        let mut peer = false;
         let author = match raw.get("author") {
             Some(raw) => {
-                let user = User::deserialize(raw).ok()?;
-                if user.bot || (user.id != self.config.owner_id
-                    && !(create && self.ctx.has_group_actor(raw_guild, &user.id)))
-                {
-                    return None;
+                let Ok(user) = User::deserialize(raw) else { return Ok(None) };
+                if user.bot {
+                    let Some(guild) = raw_guild else { return Ok(None) };
+                    // A failed grant read is not a denial. The dispatcher has
+                    // not acknowledged this Gateway sequence yet.
+                    peer = self.peer_allowed(guild, channel_id, &user.id, message_id)?;
+                    if !peer {
+                        return Ok(None);
+                    }
+                } else if user.id != self.config.owner_id && !(create && self.ctx.has_group_actor(raw_guild, &user.id)) {
+                    return Ok(None);
                 }
                 Some(user.id)
             }
-            None if create => return None,
+            None if create => return Ok(None),
             None => None,
         };
         // Most message updates are its system-owned renders or pin changes.
@@ -164,26 +176,26 @@ impl State {
             && raw.get("content").is_none()
             && raw.get("attachments").is_none()
         {
-            return None;
+            return Ok(None);
         }
-        let owner_possible = author.as_deref().is_none_or(|id| id == self.config.owner_id);
+        let owner_possible = peer || author.as_deref().is_none_or(|id| id == self.config.owner_id);
         let channels = self.channels.read().await;
         let Some(channel) = channels.get(channel_id) else {
-            return Some(if owner_possible { CandidateKind::Owner(None) } else { CandidateKind::Group });
+            return Ok(Some(if owner_possible { CandidateKind::Owner(None) } else { CandidateKind::Group }));
         };
         let exact = create || raw.get("guild_id").is_some();
         if exact && channel.guild_id.as_deref() != raw_guild {
-            return None;
+            return Ok(None);
         }
         let Ok(route) = self.route_for(channel) else {
             self.log_excluded_owner_channel(raw, create, channel);
-            return None;
+            return Ok(None);
         };
         if let Some(room) = self.ctx.group_room(route.guild_id.as_deref(), &route.channel_id) {
-            return (create && author.as_deref().is_some_and(|id| room.permits(id)))
-                .then_some(CandidateKind::Group);
+            return Ok((!peer && create && author.as_deref().is_some_and(|id| room.permits(id)))
+                .then_some(CandidateKind::Group));
         }
-        owner_possible.then_some(CandidateKind::Owner(Some(route)))
+        Ok(owner_possible.then_some(CandidateKind::Owner(Some(route))))
     }
 
     pub(super) fn log_excluded_owner_channel(&self, raw: &Value, create: bool, channel: &Channel) {
@@ -217,7 +229,7 @@ impl State {
         if self.config.require_addressing && raw["guild_id"].is_string()
             && let Some(account) = self.identity.get()
             && let Ok(message) = Message::deserialize(raw)
-            && let Some(text) = addressed_text(&message, &account.account)
+            && let Some(text) = mentioned_text(&message, &account.account)
             && voice.is_control_text(channel, &text)
         {
             return Some(Cow::Owned(text));
@@ -225,11 +237,12 @@ impl State {
         voice.is_control_text(channel, original).then_some(Cow::Borrowed(original))
     }
 
-    fn addressing_enabled(&self, route: &Route) -> bool {
-        self.config.require_addressing && route.guild_id.is_some()
+    pub(super) fn current_addressing(&self, route: &Route) -> Option<&[String]> {
+        self.config.addressing_required(route.guild_id.is_some(), &route.channel_id)
+            .then_some(self.config.address_names.as_slice())
     }
 
-    async fn snapshot_reply(&self, message: &Message, route: &Route, proof: bool) -> Effect<Option<Value>> {
+    async fn snapshot_reply(&self, message: &Message, route: &Route, proof: bool) -> Effect<Option<(Value, bool)>> {
         let Some((id, reference)) = reply_id(message, route) else {
             return Ok(None);
         };
@@ -260,9 +273,9 @@ impl State {
             }
         };
         let source = source.as_deref();
-        if proof && !source.is_some_and(|value| {
-            value.author.bot && value.author.id == route.account_id && value.webhook_id.is_none()
-        }) {
+        let is_own_reply = reference.kind == 0 && source.is_some_and(|value|
+            value.author.bot && value.author.id == route.account_id && value.webhook_id.is_none());
+        if proof && !is_own_reply {
             return Ok(None);
         }
         let author = source.map(|value| &value.author.id);
@@ -272,7 +285,7 @@ impl State {
                     || !source.content.starts_with(VOICE_DRAFT_HEADER)
             })
             .map(|source| &source.content);
-        Ok(Some(json!({ "messageId": id, "authorId": author, "text": text })))
+        Ok(Some((json!({ "messageId": id, "authorId": author, "text": text }), is_own_reply)))
     }
 
     pub(super) async fn voice_message(
@@ -400,23 +413,27 @@ impl State {
         message: &Message,
         route: &Route,
         channel: &Channel,
-        addressing: bool,
+        addressing: Addressing<'_>,
     ) -> Effect<Option<Value>> {
-        if !authorized_message(message, route) {
+        let peer = message.author.bot;
+        if !self.authorized_source(message, route)? {
             return Ok(None);
         }
-        let text = addressing
-            .then(|| addressed_text(message, &route.account_id))
+        let text = (addressing.required() || peer || self.config.require_addressing && route.guild_id.is_some())
+            .then(|| mentioned_text(message, &route.account_id))
             .flatten();
         // Edits, catch-up and stale dispatches can never run voice commands
         // or submit a voice control to the ordinary head.
-        let voice_control = self.voice.as_ref().is_some_and(|voice| {
+        let voice_control = !peer && self.voice.as_ref().is_some_and(|voice| {
             voice.is_control_text(&message.channel_id, &message.content)
                 || text.as_deref().is_some_and(|text| voice.is_control_text(&message.channel_id, text))
         });
         let Some(mut input) = message_input(message, route) else {
             return Ok(None);
         };
+        if peer {
+            input["discordPeerBotId"] = json!(message.author.id);
+        }
         if route.guild_id.is_some() {
             // Before source provenance was stored, this exact original reply
             // could have been projected into an already-admitted voice draft.
@@ -438,17 +455,24 @@ impl State {
         }
         // Only threads this bot created continue without addressing; a thread
         // another bot or person started is a shared conversation like its parent.
-        let proof = addressing && !channel.is_thread_owned_by(&route.account_id) && text.is_none();
-        if let Some(text) = text.filter(|text| !Voice::matches_control(text)) {
+        let needs_address = !peer && addressing.required() && !channel.is_thread_owned_by(&route.account_id)
+            && text.is_none();
+        let named = needs_address && addressing.named(message, &route.account_id);
+        let need_reply_proof = needs_address && !named;
+        if let Some(text) = text.filter(|text| peer || !Voice::matches_control(text)) {
             if text.is_empty() && input["attachments"].as_array().is_some_and(Vec::is_empty) {
                 return Ok(None);
             }
             let original = std::mem::replace(&mut input["text"], json!(text));
             input["discordOriginalText"] = original;
         }
-        if let Some(reply) = self.snapshot_reply(message, route, proof).await? {
+        let reply = self.snapshot_reply(message, route, need_reply_proof).await?;
+        if named && !reply.as_ref().is_some_and(|(_, is_own)| *is_own) {
+            input["discordNameAddressed"] = Value::Bool(true);
+        }
+        if let Some((reply, _)) = reply {
             input["reply"] = reply;
-        } else if proof {
+        } else if need_reply_proof {
             return Ok(None);
         } else if message.kind == 19
             || message.message_reference.as_ref().is_some_and(|reference| reference.kind == 1)

@@ -97,7 +97,43 @@ pub(super) fn has_inline_mention(text: &str, account: &str) -> bool {
     inline_mentions(text, account).next().is_some()
 }
 
-pub(super) fn addressed_text(message: &Message, account: &str) -> Option<String> {
+/// A configured name used as a whole word (ASCII case-insensitive), such as
+/// `sa`, `SA야` or `…, sa?`. Adjacent ASCII letters or digits make it part of
+/// another word (`usa`, `sas`), so those never address the bot.
+fn names_address(text: &str, names: &[String]) -> bool {
+    let bytes = text.as_bytes();
+    names.iter().filter(|name| !name.is_empty()).any(|name| {
+        let length = name.len();
+        bytes.len() >= length && (0..=bytes.len() - length).any(|start| {
+            bytes[start..start + length].eq_ignore_ascii_case(name.as_bytes())
+                && (start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
+                && bytes.get(start + length).is_none_or(|next| !next.is_ascii_alphanumeric())
+        })
+    })
+}
+
+/// Each applicable policy must recognize the name independently. A legacy
+/// queued request that required addressing has an empty original name list.
+#[derive(Clone, Copy)]
+pub(super) struct Addressing<'a>(pub Option<&'a [String]>, pub Option<&'a [String]>);
+
+impl Addressing<'_> {
+    pub(super) fn required(self) -> bool {
+        self.0.is_some() || self.1.is_some()
+    }
+
+    pub(super) fn matches_name(self, message: &Message) -> bool {
+        self.required() && !message.content.trim_start().starts_with('/')
+            && [self.0, self.1].into_iter().flatten().all(|names| names_address(&message.content, names))
+    }
+
+    pub(super) fn named(self, message: &Message, account: &str) -> bool {
+        message.mentions.as_ref().is_some_and(|users| users.iter().all(|user| user.id == account))
+            && self.matches_name(message)
+    }
+}
+
+pub(super) fn mentioned_text(message: &Message, account: &str) -> Option<String> {
     // Discord also lists the author of a pinged reply even when no inline
     // tag addresses them. Both the syntax and the platform record must match.
     if !message.mentions.as_ref()?.iter().any(|user| user.id == account) {
@@ -120,4 +156,35 @@ pub(super) fn addressed_text(message: &Message, account: &str) -> Option<String>
     }
     result.push_str(&text[copied..]);
     Some(result.trim().to_owned())
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    fn message(content: &str, mentions: &[&str]) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": "1", "channel_id": "2", "author": {"id": "3"}, "type": 0, "content": content,
+            "mentions": mentions.iter().map(|id| serde_json::json!({"id": id})).collect::<Vec<_>>(),
+        })).unwrap()
+    }
+
+    #[test]
+    fn plain_name_addresses_only_as_a_whole_word() {
+        let names = ["sa".to_owned()];
+        for text in ["sa 안녕", "SA야 의견 줘", "도리, 카탈리, Sa 순서", "그럼 sa?"] {
+            assert!(Addressing(None, Some(&names)).named(&message(text, &[]), "9"), "{text}");
+        }
+        for text in ["usa 여행", "sas 토큰", "salad", "안녕"] {
+            assert!(!Addressing(None, Some(&names)).named(&message(text, &[]), "9"), "{text}");
+        }
+    }
+
+    #[test]
+    fn plain_name_yields_to_an_explicit_mention_of_someone_else() {
+        let names = ["sa".to_owned()];
+        assert!(!Addressing(None, Some(&names)).named(&message("<@7> SA 의견 어때?", &["7"]), "9"));
+        assert_eq!(mentioned_text(&message("<@9> 안녕", &["9"]), "9").as_deref(), Some("안녕"));
+        assert!(!Addressing(None, Some(&[])).named(&message("sa 안녕", &[]), "9"));
+    }
 }

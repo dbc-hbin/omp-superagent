@@ -13,6 +13,10 @@ export interface DiscordConfig {
   readonly editProgressInPlace?: boolean;
   readonly allowCrossChannelThreads?: boolean;
   readonly crossChannelThreadScope?: "allowlist" | "guild";
+  /** ASCII alphanumeric names that address ordinary owner messages, matched case-insensitively as whole words. */
+  readonly addressNames?: readonly string[];
+  /** Allowed parents where ordinary owner messages need no addressing, including in their threads. */
+  readonly openChannelIds?: readonly string[];
   voice?: DiscordVoiceConfig;
 }
 
@@ -257,6 +261,14 @@ export function parseConfig(value: unknown, path: string): Config {
   const crossChannelThreadScope = discord?.crossChannelThreadScope;
   if (crossChannelThreadScope !== undefined && crossChannelThreadScope !== "allowlist" && crossChannelThreadScope !== "guild")
     throw new Error("discord.crossChannelThreadScope must be allowlist or guild");
+  const addressNames = discord?.addressNames;
+  if (addressNames !== undefined && (!Array.isArray(addressNames)
+    || !addressNames.every(name => typeof name === "string" && /^[A-Za-z0-9]+$/.test(name))))
+    throw new Error("discord.addressNames must be an array of nonempty ASCII alphanumeric names");
+  const openChannelIds = discord?.openChannelIds === undefined ? undefined
+    : ids(discord.openChannelIds, "discord.openChannelIds");
+  if (openChannelIds?.some(channel => !discordChannels.includes(channel)))
+    throw new Error("discord.openChannelIds must list only channels in discord.allowedChannelIds");
   const slackAddressing = slack?.requireAddressing;
   if (slackAddressing !== undefined && typeof slackAddressing !== "boolean")
     throw new Error("slack.requireAddressing must be a boolean");
@@ -323,6 +335,8 @@ export function parseConfig(value: unknown, path: string): Config {
       editProgressInPlace: editProgressInPlace ?? false,
       allowCrossChannelThreads: allowCrossChannelThreads ?? false,
       crossChannelThreadScope: crossChannelThreadScope ?? "allowlist",
+      ...(addressNames === undefined ? {} : { addressNames: [...new Set(addressNames as string[])] }),
+      ...(openChannelIds === undefined ? {} : { openChannelIds }),
       ...(voiceConfig ? { voice: voiceConfig } : {}),
     } } : {}),
     ...(telegram ? { telegram: {

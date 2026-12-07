@@ -70,8 +70,9 @@ export class DeferredRoutingQueue implements DeferredRoutingPort {
   }
 
   enqueue(input: Inbound): void {
-    const candidate = deferredRecoveryCandidate(input.text);
-    const choiceAt = !input.pickerSelection && (typeof input.messageId === "string" || typeof input.interactionId === "string")
+    const isPeer = input.discordPeerBotId !== undefined;
+    const candidate = isPeer || input.discordNameAddressed === true ? null : deferredRecoveryCandidate(input.text);
+    const choiceAt = !isPeer && !input.pickerSelection && (typeof input.messageId === "string" || typeof input.interactionId === "string")
       && Number.isSafeInteger(input.route.platform === "slack" ? Math.trunc(input.receivedAt) : input.receivedAt)
       ? input.receivedAt : null;
     this.db.query(`INSERT INTO deferred_routing

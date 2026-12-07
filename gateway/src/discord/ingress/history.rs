@@ -8,7 +8,7 @@ use crate::discord::{
     rest::broken,
 };
 
-use super::written_repair;
+use super::{Addressing, written_repair};
 
 const PAGE_SIZE: usize = 100;
 
@@ -18,6 +18,7 @@ impl State {
         route: &Route,
         cursor: &str,
         before_us: Option<i64>,
+        include_extended_discord: bool,
     ) -> Effect<Value> {
         let lower = cursor.parse::<u64>().ok().filter(|_| snowflake(cursor)).ok_or_else(|| {
             EffectError::rejected("Catchup requires a stored Discord message snowflake")
@@ -85,14 +86,17 @@ impl State {
                 position = *next;
             }
             for (id, message, repair) in messages {
-                if repair || id <= lower || before_us.is_some_and(|before| {
+                if (message.author.bot && !include_extended_discord) || (repair && !message.author.bot)
+                    || id <= lower || before_us.is_some_and(|before| {
                     message.edited_timestamp.as_deref()
                         .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok())
                         .is_some_and(|stamp| stamp.unix_timestamp_nanos() >= i128::from(before) * 1_000)
                 }) {
                     continue;
                 }
-                if let Some(input) = self.with_context(&message, &route, &channel, self.addressing_enabled(&route)).await? {
+                if let Some(input) = self.with_context(&message, &route, &channel, Addressing(None, self.current_addressing(&route))).await?
+                    && (include_extended_discord || input["discordNameAddressed"] != true)
+                {
                     inputs.push((id, input));
                 }
             }

@@ -55,7 +55,8 @@ impl Hub {
             | "slackPurpose"
             | PRESENCE => args.len() == 1,
             "setActivity" | "updateThread" => args.len() == 2,
-            "fetchAfter" => (2..=3).contains(&args.len()),
+            "fetchAfter" => (2..=3).contains(&args.len())
+                || matches!(args.as_slice(), [route, _, _, peers] if route["platform"] == "discord" && peers == true),
             "inspectThread" => (1..=2).contains(&args.len()),
             "canCreateThread" => (1..=3).contains(&args.len()),
             "createThread" => (2..=5).contains(&args.len()),
@@ -227,14 +228,20 @@ impl Hub {
     }
 
     async fn dispatch_effect(&self, operation: &str, args: &[Value]) -> WireResult<Value> {
-        if let ("fetchAfter", [route, cursor, gap]) = (operation, args) {
+        if let ("fetchAfter", [route, cursor, gap, peer @ ..]) = (operation, args)
+            && peer.len() <= 1 {
+            if !peer.is_empty() && gap.is_null() {
+                return self.fetch_history(args, None).await;
+            }
             let sequence = safe_integer(gap).filter(|sequence| *sequence > 0)
                 .ok_or_else(|| rejected("Invalid history gap sequence"))?;
             let platform = route["platform"].as_str().ok_or_else(|| rejected("Invalid history route"))?;
             let before = self.store.history_fence(sequence, platform)?
                 .ok_or_else(|| rejected("History gap is not pending for this platform"))?;
             if matches!(platform, "discord" | "slack") {
-                return self.fetch_history(&[route.clone(), cursor.clone(), json!(before)], Some(sequence)).await;
+                let mut fenced = vec![route.clone(), cursor.clone(), json!(before)];
+                fenced.extend_from_slice(peer);
+                return self.fetch_history(&fenced, Some(sequence)).await;
             }
             return self.fetch_history(&args[..2], Some(sequence)).await;
         }

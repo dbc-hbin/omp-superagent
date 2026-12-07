@@ -157,12 +157,13 @@ impl Dispatcher {
             }
             "MESSAGE_CREATE" | "MESSAGE_UPDATE" => {
                 let create = event == "MESSAGE_CREATE";
-                let Some(candidate) = state.intake_candidate(&data, create).await else {
+                let Some(candidate) = state.intake_candidate(&data, create).await? else {
                     return Ok(());
                 };
                 let live = connection.fresh && connection.admission_ready
                     && !state.stopping.load(Ordering::Acquire);
-                if let Some(voice) = &state.voice
+                if data["author"]["bot"] != true
+                    && let Some(voice) = &state.voice
                     && let Some(command) = state.voice_control(&data, voice)
                 {
                     if create && live {
