@@ -300,7 +300,7 @@ impl Context {
         let hub = self.hub()?;
         ensure!(!repair || event["kind"] == "message", "Repair requires an original message or invocation");
         let (route, message_id) = match event["kind"].as_str() {
-            Some("message" | "discord-peer-message") => (
+            Some("message" | "discord-peer-message" | "discord-name-message") => (
                 &event["input"]["route"],
                 event["input"]["messageId"].as_str(),
             ),

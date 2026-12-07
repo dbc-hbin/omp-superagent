@@ -112,18 +112,28 @@ fn names_address(text: &str, names: &[String]) -> bool {
     })
 }
 
-pub(super) fn addressed_text(message: &Message, account: &str, names: &[String]) -> Option<String> {
-    // A message that @mentions someone else is theirs to answer even if it
-    // talks about this bot by name.
-    mentioned_text(message, account).or_else(|| {
-        (!message.content.trim_start().starts_with('/')
-            && message.mentions.as_ref().is_none_or(|users| users.iter().all(|user| user.id == account))
-            && names_address(&message.content, names))
-        .then(|| message.content.trim().to_owned())
-    })
+/// Each applicable policy must recognize the name independently. A legacy
+/// queued request that required addressing has an empty original name list.
+#[derive(Clone, Copy)]
+pub(super) struct Addressing<'a>(pub Option<&'a [String]>, pub Option<&'a [String]>);
+
+impl Addressing<'_> {
+    pub(super) fn required(self) -> bool {
+        self.0.is_some() || self.1.is_some()
+    }
+
+    pub(super) fn matches_name(self, message: &Message) -> bool {
+        self.required() && !message.content.trim_start().starts_with('/')
+            && [self.0, self.1].into_iter().flatten().all(|names| names_address(&message.content, names))
+    }
+
+    pub(super) fn named(self, message: &Message, account: &str) -> bool {
+        message.mentions.as_ref().is_some_and(|users| users.iter().all(|user| user.id == account))
+            && self.matches_name(message)
+    }
 }
 
-fn mentioned_text(message: &Message, account: &str) -> Option<String> {
+pub(super) fn mentioned_text(message: &Message, account: &str) -> Option<String> {
     // Discord also lists the author of a pinged reply even when no inline
     // tag addresses them. Both the syntax and the platform record must match.
     if !message.mentions.as_ref()?.iter().any(|user| user.id == account) {
@@ -163,18 +173,18 @@ mod name_tests {
     fn plain_name_addresses_only_as_a_whole_word() {
         let names = ["sa".to_owned()];
         for text in ["sa 안녕", "SA야 의견 줘", "도리, 카탈리, Sa 순서", "그럼 sa?"] {
-            assert_eq!(addressed_text(&message(text, &[]), "9", &names).as_deref(), Some(text), "{text}");
+            assert!(Addressing(None, Some(&names)).named(&message(text, &[]), "9"), "{text}");
         }
         for text in ["usa 여행", "sas 토큰", "salad", "안녕"] {
-            assert!(addressed_text(&message(text, &[]), "9", &names).is_none(), "{text}");
+            assert!(!Addressing(None, Some(&names)).named(&message(text, &[]), "9"), "{text}");
         }
     }
 
     #[test]
     fn plain_name_yields_to_an_explicit_mention_of_someone_else() {
         let names = ["sa".to_owned()];
-        assert!(addressed_text(&message("<@7> SA 의견 어때?", &["7"]), "9", &names).is_none());
-        assert_eq!(addressed_text(&message("<@9> 안녕", &["9"]), "9", &names).as_deref(), Some("안녕"));
-        assert!(addressed_text(&message("sa 안녕", &[]), "9", &[]).is_none());
+        assert!(!Addressing(None, Some(&names)).named(&message("<@7> SA 의견 어때?", &["7"]), "9"));
+        assert_eq!(mentioned_text(&message("<@9> 안녕", &["9"]), "9").as_deref(), Some("안녕"));
+        assert!(!Addressing(None, Some(&[])).named(&message("sa 안녕", &[]), "9"));
     }
 }

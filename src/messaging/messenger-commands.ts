@@ -29,6 +29,11 @@ export function telegramCommandBlocked(input: Inbound): boolean {
     || !/^(?:\s|$)/u.test(input.routingText.slice(written[0].length));
 }
 
+/** Transport evidence can admit ordinary work without authorizing a written owner control. */
+export function writtenOwnerControlBlocked(input: Inbound): boolean {
+  return input.discordNameAddressed === true || telegramCommandBlocked(input);
+}
+
 /** Ordinary Slack messages use mrkdwn entities; slash payloads and picker values do not. */
 export function messengerCommandText(input: Inbound): string {
   const { text } = input;
@@ -43,8 +48,9 @@ export function decodeSlackMrkdwn(text: string): string {
   return text.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 }
 
-/** Discord may strip this bot's addresses from the edges, but not change the owner's command. */
+/** A bare name cannot authorize a control; authenticated mention stripping must preserve its text. */
 export function matchesWrittenCommand(input: Inbound): boolean {
+  if (input.discordNameAddressed === true) return false;
   if (input.discordOriginalText === undefined) return true;
   let written = input.discordOriginalText.trim();
   const text = input.text.trim();

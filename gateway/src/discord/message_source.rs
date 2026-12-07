@@ -7,7 +7,7 @@ use crate::store::discord_attachment_identity_url;
 
 use super::{
     Effect, State,
-    addressing::{addressed_text, has_inline_mention},
+    addressing::{Addressing, has_inline_mention, mentioned_text},
     ingress::reply_id,
     model::{Channel, Message, Reference, RemoteAttachment, Route},
     rest::broken,
@@ -97,12 +97,14 @@ impl Revision {
     }
 }
 
-fn edit_has_addressing_metadata(raw: &Value, message: &Message, route: &Route, channel: &Channel, names: &[String]) -> bool {
-    if message.mentions.is_none() && has_inline_mention(&message.content, &route.account_id) {
+fn edit_has_addressing_metadata(raw: &Value, message: &Message, route: &Route, channel: &Channel, addressing: Addressing<'_>) -> bool {
+    if message.mentions.is_none() && (has_inline_mention(&message.content, &route.account_id)
+        || !channel.is_thread_owned_by(&route.account_id) && addressing.matches_name(message)) {
         return false;
     }
     reply_id(message, route).is_some_and(|(_, reference)| reference.kind == 0)
-        || addressed_text(message, &route.account_id, names).is_some()
+        || mentioned_text(message, &route.account_id).is_some()
+        || addressing.named(message, &route.account_id)
         || channel.is_thread_owned_by(&route.account_id)
         || message.kind != 19
         || raw.get("message_reference").is_some()
@@ -141,7 +143,7 @@ impl State {
         create: bool,
         route: &Route,
         channel: &Channel,
-        addressing: bool,
+        addressing: Addressing<'_>,
     ) -> Effect<Option<Message>> {
         let Some(id) = raw["id"].as_str() else { return Ok(None) };
         let received = Message::deserialize(raw).ok();
@@ -153,7 +155,9 @@ impl State {
         if received.as_ref().is_some_and(|message| {
             create || message.edited_timestamp.as_deref().and_then(timestamp).is_some()
                 && raw.get("attachments").is_some()
-                && (!addressing || edit_has_addressing_metadata(raw, message, route, channel, &self.config.address_names))
+                && (!addressing.required() || edit_has_addressing_metadata(raw, message, route, channel, addressing))
+                && !(self.config.require_addressing && route.guild_id.is_some()
+                    && message.mentions.is_none() && has_inline_mention(&message.content, &route.account_id))
         }) {
             return Ok(received);
         }
@@ -161,7 +165,7 @@ impl State {
             return Ok(None);
         }
         let Some(revision) = Revision::from_wire(raw, create) else { return Ok(None) };
-        let Some(found) = self.hydrate_source(id, route, create, &revision, addressing).await? else { return Ok(None) };
+        let Some(found) = self.hydrate_source(id, route, create, &revision, addressing.required()).await? else { return Ok(None) };
         if let Some(mut message) = received.filter(|_| raw.get("attachments").is_some()) {
             message.edited_timestamp = found.edited_timestamp;
             if message.mentions.is_none() {

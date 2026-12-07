@@ -3322,6 +3322,39 @@ function confirmedPrCommand(messenger: MessengerTransport) {
   };
 }
 
+test("Name-only Discord PR mode wording is ordinary work, while the same authorized wording changes the enrollment", async () => {
+  const { runtime, store, main, messenger, config } = fixture();
+  const parent = route(null);
+  const jobs = new CronJobs(store, config);
+  const owner = confirmedPrCommand(messenger);
+  await runtime.start();
+  const enrollment = message("801", parent, '/cron pr-add "every 5m" owner/project');
+  await owner(runtime, enrollment);
+  const job = store.output(`${enrollment.id}:head-control`)?.text.match(/[a-f0-9-]{36}/)?.[0];
+  if (!job) throw new Error("Missing PR enrollment");
+
+  // A configured alias of "PR" matches both bodies. Only the second has other addressing proof.
+  const text = "PR 자동화 모드를 2단계로 바꿔줘";
+  const makeInput = (messageId: string) => ({ ...message(`discord:2:${messageId}:original`, parent, text), messageId,
+    receivedAt: Number(BigInt(messageId) >> 22n) + 1_420_070_400_000 });
+  const named = { ...makeInput("1750000000000000381"), discordNameAddressed: true as const };
+  await admit(runtime, named);
+  await main.whenPrompts(1);
+  expect(main.prompts[0]?.command.message).toContain(text);
+  expect(store.ownerSource(named.id)).toMatchObject({ route: parent, text, discordNameAddressed: true });
+  expect(store.output(`${named.id}:head-control`)).toBeNull();
+  expect(jobs.activePrEnrollment(job)?.job.prMode).toEqual({ mode: "review", sourceId: enrollment.id });
+  await expect(runtime.receive(makeInput(named.messageId))).rejects.toThrow("Inbound identity conflict");
+  main.complete("The enrollment settings are unchanged.");
+  await waitForOutput(messenger, `${named.id}:answer`);
+
+  const authenticated = makeInput("1750000000000000382");
+  await owner(runtime, authenticated);
+  expect(store.output(`${authenticated.id}:head-control`)?.text).toContain("Updated PR intake mode");
+  expect(jobs.activePrEnrollment(job)?.job.prMode).toEqual({ mode: "fix", sourceId: authenticated.id });
+  expect(main.prompts).toHaveLength(1);
+});
+
 test("manual fallback opens one review thread and only a fresh owner action for its approved final SHA can merge", async () => {
   const parent = route(null);
   const first = "a".repeat(40);
@@ -7492,6 +7525,21 @@ describe("topic-owned lane delivery", () => {
     expect(messenger.threadSources).toHaveLength(1);
     expect(launched).toHaveLength(1);
     expect(worker.prompts).toEqual([]);
+    expect(main.prompts).toEqual([]);
+  });
+
+  test("Name-only Discord split wording stays ordinary work in the bound lane", async () => {
+    const { runtime, store, main, messenger, residentLane } = fixture();
+    const { lane, host } = residentLane("named-split-origin", route("44"));
+    const messageId = "1750000000000000381";
+    const input = { ...message(`discord:2:${messageId}:original`, lane.route, "이건 따로 빼줘: Check the PR formatting."),
+      messageId, discordNameAddressed: true as const, receivedAt: Number(BigInt(messageId) >> 22n) + 1_420_070_400_000 };
+    await runtime.start();
+    await admit(runtime, input);
+    await host.whenPrompts(1);
+    expect(host.prompts[0]?.command.message).toContain(input.text);
+    expect(store.laneForRoute(lane.route)?.id).toBe(lane.id);
+    expect(messenger.threads).toEqual([]);
     expect(main.prompts).toEqual([]);
   });
 

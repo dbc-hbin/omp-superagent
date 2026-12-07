@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use crate::group::{Candidate, Output as GroupOutput};
 use crate::store::DiscordSourceReceipt;
 
-use super::addressing::addressed_text;
+use super::addressing::{Addressing, mentioned_text};
 use super::outputs::{attachment_url, nonce};
 use super::rest::{Rest, broken, no_mentions};
 use super::voice::{Command, Voice};
@@ -229,7 +229,7 @@ impl State {
         if self.config.require_addressing && raw["guild_id"].is_string()
             && let Some(account) = self.identity.get()
             && let Ok(message) = Message::deserialize(raw)
-            && let Some(text) = addressed_text(&message, &account.account, &[])
+            && let Some(text) = mentioned_text(&message, &account.account)
             && voice.is_control_text(channel, &text)
         {
             return Some(Cow::Owned(text));
@@ -237,11 +237,12 @@ impl State {
         voice.is_control_text(channel, original).then_some(Cow::Borrowed(original))
     }
 
-    fn addressing_enabled(&self, route: &Route) -> bool {
+    pub(super) fn current_addressing(&self, route: &Route) -> Option<&[String]> {
         self.config.addressing_required(route.guild_id.is_some(), &route.channel_id)
+            .then_some(self.config.address_names.as_slice())
     }
 
-    async fn snapshot_reply(&self, message: &Message, route: &Route, proof: bool) -> Effect<Option<Value>> {
+    async fn snapshot_reply(&self, message: &Message, route: &Route, proof: bool) -> Effect<Option<(Value, bool)>> {
         let Some((id, reference)) = reply_id(message, route) else {
             return Ok(None);
         };
@@ -272,9 +273,9 @@ impl State {
             }
         };
         let source = source.as_deref();
-        if proof && !source.is_some_and(|value| {
-            value.author.bot && value.author.id == route.account_id && value.webhook_id.is_none()
-        }) {
+        let is_own_reply = reference.kind == 0 && source.is_some_and(|value|
+            value.author.bot && value.author.id == route.account_id && value.webhook_id.is_none());
+        if proof && !is_own_reply {
             return Ok(None);
         }
         let author = source.map(|value| &value.author.id);
@@ -284,7 +285,7 @@ impl State {
                     || !source.content.starts_with(VOICE_DRAFT_HEADER)
             })
             .map(|source| &source.content);
-        Ok(Some(json!({ "messageId": id, "authorId": author, "text": text })))
+        Ok(Some((json!({ "messageId": id, "authorId": author, "text": text }), is_own_reply)))
     }
 
     pub(super) async fn voice_message(
@@ -412,14 +413,14 @@ impl State {
         message: &Message,
         route: &Route,
         channel: &Channel,
-        addressing: bool,
+        addressing: Addressing<'_>,
     ) -> Effect<Option<Value>> {
         let peer = message.author.bot;
         if !self.authorized_source(message, route)? {
             return Ok(None);
         }
-        let text = (addressing || peer)
-            .then(|| addressed_text(message, &route.account_id, &self.config.address_names))
+        let text = (addressing.required() || peer || self.config.require_addressing && route.guild_id.is_some())
+            .then(|| mentioned_text(message, &route.account_id))
             .flatten();
         // Edits, catch-up and stale dispatches can never run voice commands
         // or submit a voice control to the ordinary head.
@@ -454,7 +455,10 @@ impl State {
         }
         // Only threads this bot created continue without addressing; a thread
         // another bot or person started is a shared conversation like its parent.
-        let proof = !peer && addressing && !channel.is_thread_owned_by(&route.account_id) && text.is_none();
+        let needs_address = !peer && addressing.required() && !channel.is_thread_owned_by(&route.account_id)
+            && text.is_none();
+        let named = needs_address && addressing.named(message, &route.account_id);
+        let need_reply_proof = needs_address && !named;
         if let Some(text) = text.filter(|text| peer || !Voice::matches_control(text)) {
             if text.is_empty() && input["attachments"].as_array().is_some_and(Vec::is_empty) {
                 return Ok(None);
@@ -462,9 +466,13 @@ impl State {
             let original = std::mem::replace(&mut input["text"], json!(text));
             input["discordOriginalText"] = original;
         }
-        if let Some(reply) = self.snapshot_reply(message, route, proof).await? {
+        let reply = self.snapshot_reply(message, route, need_reply_proof).await?;
+        if named && !reply.as_ref().is_some_and(|(_, is_own)| *is_own) {
+            input["discordNameAddressed"] = Value::Bool(true);
+        }
+        if let Some((reply, _)) = reply {
             input["reply"] = reply;
-        } else if proof {
+        } else if need_reply_proof {
             return Ok(None);
         } else if message.kind == 19
             || message.message_reference.as_ref().is_some_and(|reference| reference.kind == 1)

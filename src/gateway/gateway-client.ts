@@ -3,7 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Config } from "../config/config";
 import { createHash } from "node:crypto";
 import type { Approval, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, GatewayRestartRecord, GatewayRestartRequest, Inbound, InboundAttachmentBatch, InboundAttachmentReceipt, MessageActivity, MessageReference, Messenger, OutputRecord, Route, ThreadInfo, ThreadUpdate } from "../contracts";
-import { validDiscordPeerMessage } from "../contracts";
+import { validDiscordNameMessage, validDiscordPeerMessage } from "../contracts";
 import { DeliveryError } from "../messaging/delivery";
 import {
   gatewayCall, gatewayPaths, GatewaySocketChangedError, MAX_GATEWAY_FRAME, openGatewayEvents, parseInboundAttachmentReceipt,
@@ -184,6 +184,12 @@ class GatewayMessenger implements GatewayHeadMessenger {
             if (event.kind === "message") {
               if (event.input?.discordPeerBotId !== undefined)
                 throw new DeliveryError("Discord peer provenance requires a peer event", "rejected");
+              if (event.input?.discordNameAddressed !== undefined)
+                throw new DeliveryError("Name-only addressing requires a Discord name event", "rejected");
+              await this.handlers.message(event.input);
+            } else if (event.kind === "discord-name-message") {
+              if (!validDiscordNameMessage(event.input))
+                throw new DeliveryError("Invalid name-addressed Discord message receipt", "rejected");
               await this.handlers.message(event.input);
             } else if (event.kind === "discord-peer-message") {
               if (!this.handlers.discordPeerMessage || !validDiscordPeerMessage(event.input))
@@ -275,19 +281,22 @@ class GatewayMessenger implements GatewayHeadMessenger {
   slackPurpose(request: SlackPurposeRequest): Promise<readonly SlackPurposeNote[]> { return this.effect("slackPurpose", [request]); }
   async fetchAfter(route: Route, messageId: string, historySequence?: number): Promise<Inbound[] | null> {
     const legacy = historySequence === undefined ? [route, messageId] : [route, messageId, historySequence];
-    let includesPeers = route.platform === "discord" && this.handlers?.discordPeerMessage !== undefined;
+    // The fourth argument opts this HEAD into Discord's specialized message receipts.
+    let includesDiscordReceipts = route.platform === "discord" && this.handlers?.discordPeerMessage !== undefined;
     let history: Inbound[] | null;
-    if (includesPeers) {
+    if (includesDiscordReceipts) {
       try { history = await this.effect("fetchAfter", [route, messageId, historySequence ?? null, true]); }
       catch (error) {
         // Older Gateways reject this arity before dispatching the history read.
         if (!(error instanceof DeliveryError) || error.certainty !== "rejected" || error.message !== "Unknown Gateway effect") throw error;
-        includesPeers = false;
+        includesDiscordReceipts = false;
         history = await this.effect("fetchAfter", legacy);
       }
     } else history = await this.effect("fetchAfter", legacy);
-    if (history?.some(input => input?.discordPeerBotId !== undefined && (!includesPeers || !validDiscordPeerMessage(input))))
+    if (history?.some(input => input?.discordPeerBotId !== undefined && (!includesDiscordReceipts || !validDiscordPeerMessage(input))))
       throw new DeliveryError("Invalid Discord peer message in Gateway history", "rejected");
+    if (history?.some(input => input?.discordNameAddressed !== undefined && (!includesDiscordReceipts || !validDiscordNameMessage(input))))
+      throw new DeliveryError("Invalid name-addressed Discord message in Gateway history", "rejected");
     return history;
   }
 
