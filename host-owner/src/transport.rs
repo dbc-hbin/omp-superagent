@@ -390,21 +390,23 @@ impl Channel {
         let result = u32::try_from(bytes)
             .ok()
             .and_then(|bytes| Arc::clone(&self.0.bytes).try_acquire_many_owned(bytes).ok())
-            .is_some_and(|permit| {
-                self.0
-                    .outbound
-                    .try_send(Outgoing::Frame {
-                        packet,
-                        version,
-                        _bytes: permit,
-                    })
-                    .is_ok()
+            .map(|permit| {
+                self.0.outbound.try_send(Outgoing::Frame {
+                    packet,
+                    version,
+                    _bytes: permit,
+                })
             });
-        if result {
-            Ok(())
-        } else {
-            self.close();
-            Err(Error::Disconnected)
+        match result {
+            Some(Ok(())) => Ok(()),
+            // Native stdin can close before stdout finishes delivering exit evidence.
+            Some(Err(mpsc::error::TrySendError::Closed(_))) if matches!(self.0.link, Link::Stdio) => {
+                Err(Error::Disconnected)
+            }
+            _ => {
+                self.close();
+                Err(Error::Disconnected)
+            }
         }
     }
 
@@ -498,6 +500,53 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[tokio::test]
+    async fn late_native_request_cannot_cancel_stdout_drain_after_stdin_closes() {
+        for (bytes, complete) in [
+            (b"{\"type\":\"prompt_result\"}\n".as_slice(), true),
+            (b"{\"type\":\"prompt_result\"".as_slice(), false),
+        ] {
+            let (channel, pump) = Channel::new(Link::Stdio);
+            let (_child_stdin, owner_stdin) = tokio::io::duplex(128);
+            let (owner_stdout, mut child_stdout) = tokio::io::duplex(128);
+            let (frames, mut observed) = mpsc::channel(1);
+            let drain = channel.start(
+                pump,
+                owner_stdout,
+                owner_stdin,
+                move |frame, _| {
+                    frames.try_send(frame).unwrap();
+                    std::future::ready(())
+                },
+                std::future::ready,
+            );
+            channel.end_input().await.unwrap();
+            timeout(REQUEST_TIMEOUT, channel.0.outbound.closed())
+                .await
+                .unwrap();
+            assert!(matches!(
+                channel.request(json!({"type": "get_state"})).await,
+                Err(Error::Disconnected)
+            ));
+            assert!(
+                !channel.is_closed(),
+                "A refused late write must leave native stdout readable"
+            );
+
+            child_stdout.write_all(bytes).await.unwrap();
+            child_stdout.shutdown().await.unwrap();
+            assert_eq!(
+                timeout(REQUEST_TIMEOUT, drain).await.unwrap().unwrap(),
+                complete
+            );
+            if complete {
+                assert_eq!(observed.try_recv().unwrap(), json!({"type":"prompt_result"}));
+            } else {
+                assert!(observed.try_recv().is_err());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn measured_peer_terminal_matches_unmeasured_at_jsonl_boundary() {

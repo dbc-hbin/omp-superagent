@@ -174,7 +174,14 @@ export async function runNativeSoulProof(options: {
   try {
     await submit(child);
     await until(() => paused, "stock OMP yields the exact root run while waiting for its native child");
-    assert.equal(output.get(`${child.id}:answer`), null, "Loop yield cannot publish an unsettled owner answer");
+    const early = db.query<{ id: string; route: string; text: string }, [string]>(
+      "SELECT id,route,text FROM outputs WHERE source_id=?",
+    ).all(child.id);
+    if (early.length) {
+      assert.equal(input.get(child.id)?.state, "done", "Only a settled foreground reply can precede child completion");
+      assert.deepEqual(early, [{ id: `${child.id}:answer`, route: JSON.stringify(child.route), text: soulChildWaiting }],
+        "The yielded run may send its waiting reply, never the gated child result");
+    }
     assert.equal((await head.request({ type: "get_entries" })).success, true);
     const pause = await head.request({ type: "goal", op: "pause" });
     assert.equal(pause.success, true, JSON.stringify(pause));
