@@ -486,12 +486,9 @@ authentication engine.
 ### Required Managed omp-superkit Installation and Updates
 
 Installation always includes the official [dbc-hbin/omp-superkit](https://github.com/dbc-hbin/omp-superkit).
-The root `bun install` postinstall prepares the managed package. Activation checks use
-actual prompt composition from the published native SDK. For the current layout, the
-checks verify the instructions and pointers for `skill://super` and `skill://super-*`.
-From v0.3.3, they also read the standalone `skill://moonshot`; older releases
-keep their original Moonshot reference and SUPER skill layout. To prepare only
-omp-superkit again, run:
+The root `bun install` postinstall prepares the managed package. OMP's published SDK
+must load every declared extension; activation does not require specific skills,
+prompts, or workflow behavior. To prepare only omp-superkit again, run:
 
 ```sh
 bun run prepare:ulw
@@ -516,7 +513,7 @@ If GitHub limits anonymous API requests, set `OMP_SUPERAGENT_SUPERKIT_GITHUB_TOK
 for preparation to a GitHub token with read access to the public release metadata.
 It is used only for the official metadata endpoint, not the ZIP download.
 
-Only an immutable revision that passes preparation and the offline composition probe is
+Only an immutable revision that passes preparation and the offline extension load check is
 activated, and activation is atomic. An existing commit-based installation remains
 usable. The next release must come from the same remote and tag the active commit or
 a descendant; this also applies across the official `omp-ulw` → `omp-superkit` rename.
@@ -2736,7 +2733,7 @@ and macOS 15 ARM64. CI resolves one OMP/Superkit pair before either runner start
 `bash scripts/test-omp.sh --latest` reproduces CI's selection of the latest stable
 official OMP CLI and Superkit.
 For an SDK-matched OMP instead, use `bun run test:baseline`. The script installs locked dependencies without
-lifecycle scripts, prepares one isolated Superkit package and both native executables,
+lifecycle scripts, prepares the rolling and pinned Superkit packages plus both native executables,
 and checks the temporary OMP binary's SHA-256 and version before running the suite.
 Neither selected release replaces the operator's installation. The downloads require
 internet access, curl and shasum. PR, `main`, tag and manual full runs also build,
@@ -2793,17 +2790,18 @@ options from the test override. Explicit options in existing settings are preser
 
 The omp-superkit composition regression loads the specified package directory through
 OMP's native manifest discovery without modifying or installing the external checkout.
-Direct tests skip external composition if no package is supplied; `test:ci` uses the
-active managed package by default.
+Direct tests skip external composition if no package is supplied. `test:ci` runs
+workflow and composition scenarios against a separate checksum-verified release fixture,
+so the rolling Superkit release does not have to preserve those private formats.
 
 ```sh
 OMP_TEST_ULW_PACKAGE=/absolute/path/to/omp-superkit bun test test/skills.test.ts
 ```
 
 New revisions and reactivation of existing revisions must also pass an isolated offline
-composition probe that uses the shipped OMP SDK's actual prompt renderer and ExtensionRunner.
+load check that uses the shipped OMP SDK's ExtensionRunner to verify each declared module.
 See the [managed integration contract](design/execution.md#managed-omp-superkit-integration)
-for the checks. Successful import or composition does not prove that the model was called,
+for the checks. A successful load does not prove that the model was called,
 an agent ran, a goal was created, or a workflow finished.
 
 ### Source and npm releases

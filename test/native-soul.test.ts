@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { nativeTestUlwPackage } from "./fixtures/native-command";
+import { nativeTestSuperkitBehaviorPackage } from "./fixtures/native-command";
 import { runNativeGatewayProof } from "./fixtures/native-gateway-subprocess";
 
-const superkitPackage = nativeTestUlwPackage();
+const superkitPackage = nativeTestSuperkitBehaviorPackage();
 const nativeSoulTest = process.env.OMP_SUPERAGENT_NATIVE_TEST === "1" && superkitPackage ? test : test.skip;
 
 nativeSoulTest("stock OMP SOUL: owner updates change only the shared HEAD and direct topic reply voice",

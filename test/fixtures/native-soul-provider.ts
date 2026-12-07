@@ -12,6 +12,7 @@ import {
   soulSteerEntered, soulSteerRelease, soulText, soulVoiceClose, soulVoiceOpen, soulWitnessFile, type SoulProviderWitness,
 } from "./native-soul-cases";
 import { nativeToolExchanges, nativeToolTurn } from "./native-tool-transport";
+import { superkitPolicyTags } from "./native-superkit-prompt";
 
 const model = { provider: "gateway-native", id: "local" } as const;
 const managerTools = ["soul_update", "lane_start", "lane_message"] as const;
@@ -87,7 +88,7 @@ export default function nativeSoulProvider(pi: ExtensionAPI): void {
       voiceTags: [system.split(soulVoiceOpen).length - 1, system.split(soulVoiceClose).length - 1],
       headContract: /^name:\s*superagent-head\s*$/m.test(system),
       managerTools: managerTools.filter(name => turn.advertised.has(name) || !child && turn.enabled.has(name)),
-      policyCount: system.split("<omp-ulw-policy>").length - 1,
+      policyCount: superkitPolicyTags(system).open,
       mode: mode === "topic reply" || mode === "manager handoff" ? mode : null,
       steering: envelope?.envelope.includes("authorized same-conversation followup to the active request") ?? false,
     };

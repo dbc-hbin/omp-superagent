@@ -12,7 +12,9 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { buildHostArgs } from "../../src/omp/host";
 import { MANAGED_ULW_ENV, readManagedUlwPackage } from "../../src/omp/managed-super";
+import { packageSuperkitSkills, superkitWorkflows } from "../../src/omp/superkit-skills";
 import { nativeDisabledProviders } from "./native-extension";
+import { matchesSuperkitPointer, readSuperkitDirective, superkitPolicyTags, superkitSkillLayout } from "./native-superkit-prompt";
 import { decisionId } from "../../src/lane/decisions";
 import type { ExtensionAskDialogQuestion, ExtensionAskDialogResult, ExtensionUIDialogOptions } from "@oh-my-pi/pi-coding-agent";
 
@@ -221,7 +223,7 @@ try {
     if (ulwPath) {
       assert.equal(occurrences(combined, "<omp-model-preset>"), 1, "A real supported omp-superkit preset must be active");
       assert(readPreset(combined)?.[1]?.trim(), "Composed preset must contain instructions");
-      assert(!combined.includes("<omp-ulw-policy>"), "Loading a model profile is not workflow activation");
+      assert.deepEqual(superkitPolicyTags(combined), { open: 0, close: 0 }, "Loading a model profile is not workflow activation");
     }
     const directory = (name: "HEAD" | "lane") => {
       const locations = [...combined.matchAll(new RegExp(`^Packaged ${name} reference directory: (.+)$`, "gm"))];
@@ -631,6 +633,28 @@ try {
     }
   }
   if (kind === "main") assert.deepEqual(session.getEnabledToolNames(), expectedActive);
+  if (superkit && role === "head" && kind === "main" && selection === "default" && extensionOrder === "superagent-first") {
+    // Keep the private pointer and arming contract on the workflow test
+    // fixture only. Calling the native hook here does not start a turn.
+    const layout = superkitSkillLayout(packageSuperkitSkills(session.skills, superkit.packagePath));
+    const directive = readSuperkitDirective(layout.directive);
+    const workflowBranch = structuredClone(sessionManager.getBranch());
+    for (const command of ["super-graph", "super-loop", "super-research"] as const) {
+      const workflow = superkitWorkflows.find(([name]) => name === command);
+      assert(workflow);
+      const activation = await runner.emitBeforeAgentStart(`${command} Inspect the requested implementation.`, undefined, [...nativeBase]);
+      const pointers = (activation?.messages ?? []).flatMap(message =>
+        typeof message === "object" && "customType" in message && message.customType === directive.directiveType ? [message] : []);
+      assert.equal(pointers.length, 1, `${command} must select exactly one native pointer`);
+      assert(matchesSuperkitPointer(pointers[0]?.content, workflow, layout.workflow(workflow)),
+        `${command} must point to its installed skill`);
+      const blocks = activation?.systemPrompt ?? nativeBase;
+      const graph = command === "super-graph";
+      assert.deepEqual(superkitPolicyTags(blocks.join("\n")), graph ? { open: 0, close: 0 } : { open: 1, close: 1 });
+      if (graph) assert.deepEqual(sessionManager.getBranch(), workflowBranch, "Graph selection must not arm plain SUPER");
+      else assert(blocks.includes(directive.policy), `${command} must use the managed directive`);
+    }
+  }
 } finally {
   await session.extensionRunner?.emit({ type: "session_shutdown" });
   await session.dispose();

@@ -33,22 +33,13 @@ async function command(args: string[], cwd: string, env?: NodeJS.ProcessEnv): Pr
   if (exit) throw new Error(`${args[0]} failed: ${stderr}`);
   return stdout.trim();
 }
-async function promptExtension(revision: string, defect = "none"): Promise<string> {
-  const source = await readFile(join(import.meta.dir, "fixtures/managed-super-prompt-extension.ts"), "utf8");
-  return source.replace('const defect: string = "none";', `const defect: string = ${JSON.stringify(defect)};`)
-    + `\nexport const revision = ${JSON.stringify(revision)};\n`;
-}
-async function moveWorkflowSkills(remote: string): Promise<void> {
-  for (const [oldId, newId] of [
-    ["ultrawork", "super"], ["ulw-plan", "super-plan"], ["ulw-execute", "super-run"],
-    ["ulw-loop", "super-loop"], ["mass-ulw", "super-graph"], ["ulw-research", "super-research"],
-  ]) {
-    const oldDirectory = join(remote, "skills", oldId);
-    const newDirectory = join(remote, "skills", newId);
-    await rename(oldDirectory, newDirectory);
-    const target = join(newDirectory, "SKILL.md");
-    await writeFile(target, (await readFile(target, "utf8")).replace(`name: ${oldId}\n`, `name: ${newId}\n`));
+function extensionSource(revision: string): string {
+  return `export default function installedExtension(pi) {
+    pi.registerFlag("fixture-load", { description: "Load fixture", type: "boolean", default: true });
+    pi.on("before_agent_start", () => { throw new Error("Preparation must not run a prompt"); });
   }
+export const revision = ${JSON.stringify(revision)};
+`;
 }
 async function packageFixture(packageName: string) {
   const root = await mkdtemp(join(await realpath("/tmp"), "omu-"));
@@ -76,18 +67,10 @@ async function packageFixture(packageName: string) {
   await mkdir(remote);
   await mkdir(join(remote, "skills/fixture"), { recursive: true });
   await writeFile(join(remote, "skills/fixture/SKILL.md"), "---\nname: ulw-local-fixture\ndescription: Local git install fixture.\n---\nRead only fixture.\n");
-  for (const id of ["ultrawork", "ulw-plan", "ulw-execute", "ulw-loop", "mass-ulw", "ulw-research"]) {
-    await mkdir(join(remote, "skills", id));
-    const body = id === "ultrawork" ? `<ultrawork-mode>
-Carry the explicitly requested objective through authorized work and verify the result.
-</ultrawork-mode>` : "Independent fixture for native skill discovery.";
-    await writeFile(join(remote, "skills", id, "SKILL.md"),
-      `---\nname: ${id}\ndescription: Local git install fixture for ${id}.\n---\n${body}\n`);
-  }
   await writeFile(join(remote, "resource.txt"), "resource-v1");
   await writeFile(join(remote, "package.json"), JSON.stringify({ name: packageName, version: "0.0.0-fixture", type: "module",
     omp: { extensions: ["./index.ts"] }, scripts: { postinstall: "exit 91", build: "exit 92" } }));
-  await writeFile(join(remote, "index.ts"), await promptExtension("v1"));
+  await writeFile(join(remote, "index.ts"), extensionSource("v1"));
   return { root, remote, startFixtureHost };
 }
 
@@ -654,7 +637,7 @@ test("a published asset with the wrong SHA-256 cannot replace the active package
   expect(await readdir(join(f.managed, "releases"))).toEqual([f.first.sha256]);
 }, 60_000);
 
-test("upgrades to a renamed release ZIP with canonical SUPER skills and multiple extension modules", async () => {
+test("upgrades to a renamed release ZIP with multiple modules and no required workflow layout", async () => {
   const f = await fixture();
   await updateManagedUlw(f.options);
   const firstPath = activeManagedUlw(f.options);
@@ -673,11 +656,7 @@ test("upgrades to a renamed release ZIP with canonical SUPER skills and multiple
       pi.registerFlag("fixture-canonical", { description: "Canonical package fixture", type: "boolean", default: true });
     }
   `);
-  await moveWorkflowSkills(f.remote);
-  for (const [index, id] of ["fixture", "super", "super-plan", "super-run", "super-loop", "super-graph", "super-research"].entries()) {
-    await rename(join(f.remote, "skills", id), join(f.remote, "skills", `resource-${index}`));
-  }
-  await writeFile(join(f.remote, "index.ts"), await promptExtension("v2", "missing-descriptor"));
+  await writeFile(join(f.remote, "index.ts"), extensionSource("v2"));
   const second = await f.commit({ asset: "managed-extension-bundle.zip", prefix: "release-package/" });
   expect(JSON.parse(await f.cli(["--release"]))).toEqual({ tag: second.tag, sha256: second.sha256 });
   expect(activeManagedUlw(f.options)).toBe(firstPath);
@@ -690,7 +669,7 @@ test("upgrades to a renamed release ZIP with canonical SUPER skills and multiple
   expect(secondPath).not.toBe(firstPath);
   expect(await readFile(join(firstPath, "index.ts"), "utf8")).toBe(firstBytes);
   expect((await lstat(join(firstPath, "index.ts"))).ino).toBe(inode);
-  await writeFile(join(f.remote, "index.ts"), "export default function incompatible() { throw new Error('fixture-incompatible-api'); }\n");
+  await writeFile(join(f.remote, "extensions/discovery.ts"), "export default function incompatible() { throw new Error('fixture-incompatible-api'); }\n");
   const broken = await f.commit({ prefix: "" });
   await expect(updateManagedUlw(f.options)).rejects.toThrow("previous active revision retained");
   expect(activeManagedUlw(f.options)).toBe(secondPath);
@@ -711,151 +690,33 @@ test("upgrades to a renamed release ZIP with canonical SUPER skills and multiple
   expect(await readFile(join(secondPath, "index.ts"), "utf8")).toBe(secondBytes);
 }, 90_000);
 
-test("native Superstack update validation requires the exact command and the release's packaged Moonshot layout", async () => {
-  const f = await fixture("omp-superkit");
-  // The earlier release has neither resource and remains compatible.
+test("a release with a skill symlink outside its package cannot replace the active package", async () => {
+  const f = await fixture();
   await updateManagedUlw(f.options);
-  expect(activeManagedUlw(f.options)).toBe(f.releasePath(f.first));
-
-  const skillDir = join(f.remote, "skills", "stack-resource");
-  const skill = "---\nname: superstack\ndescription: Route requests to the appropriate workflow.\n---\nSelect the appropriate workflow for the current task.\n";
-  const skillPath = join(skillDir, "SKILL.md");
-  const referencePath = join(skillDir, "references", "moonshot.md");
-  const reference = "# Moonshot\n\nCompare the outcome with the original baseline.\n";
-  await mkdir(join(skillDir, "references"), { recursive: true });
-  const packageManifest = join(f.remote, "package.json");
-  const manifest = JSON.parse(await readFile(packageManifest, "utf8"));
-  // Keep the fixture version unchanged: the verified release tag is authoritative.
-  await writeFile(packageManifest, JSON.stringify({ ...manifest, omp: { extensions: ["./index.ts", "./stack.ts"] } }));
-  const writeStackCommand = (name: string) => writeFile(join(f.remote, "stack.ts"), `
-    export default function registerStack(pi) {
-      pi.registerCommand(${JSON.stringify(name)}, {
-        description: "Fixture routing command",
-        handler: async () => { throw new Error("Preparation must not execute this command"); },
-      });
-    }
-  `);
-  await writeFile(skillPath, skill);
-  await writeFile(referencePath, reference);
-  await writeStackCommand("superstack");
-  const valid = await f.commit({ tag: "v0.1.0" });
-  await updateManagedUlw(f.options);
-  const active = activeManagedUlw(f.options);
-  expect(active).toBe(f.releasePath(valid));
   const pointer = await readFile(join(f.managed, "active.json"), "utf8");
-
-  for (const [tag, includeSkill, includeCommand, includeReference, error] of [
-    ["v0.1.1", false, true, true, "skill://superstack"],
-    ["v0.1.2", true, false, true, "extension command /superstack is not advertised by the managed package"],
-    ["v0.1.3", false, false, true, "skill://superstack"],
-    ["v0.1.4", true, true, false, "moonshot.md"],
-  ] as const) {
-    if (includeSkill) await writeFile(skillPath, skill);
-    else await rm(skillPath);
-    if (!includeReference) await rm(referencePath);
-    await writeStackCommand(includeCommand ? "superstack" : "superstack-example");
-    const candidate = await f.commit({ tag });
-    await expect(updateManagedUlw(f.options)).rejects.toThrow("previous active revision retained");
-    expect(managedUlwStatus(f.options)).toMatchObject({
-      revision: valid.revision, releaseTag: valid.tag, upstreamRevision: candidate.revision, upstreamReleaseTag: tag,
-      updating: false, error: expect.stringContaining(error),
-    });
-    expect(await readFile(join(f.managed, "active.json"), "utf8")).toBe(pointer);
-    expect(activeManagedUlw(f.options)).toBe(active);
-    expect(await readFile(join(active, "skills/stack-resource/SKILL.md"), "utf8")).toBe(skill);
-    expect(await readFile(join(active, "skills/stack-resource/references/moonshot.md"), "utf8")).toBe(reference);
-    expect((await readdir(f.managed)).filter(entry => entry.startsWith(".stage-"))).toEqual([]);
-    expect((await readdir(join(f.managed, "releases"))).sort()).toEqual([f.first.sha256, valid.sha256].sort());
-  }
-
-  // Native discovery uses the skill ID, not the directory name.
-  const moonshotDir = join(f.remote, "skills", "engineering-resource");
-  const moonshot = "---\nname: moonshot\ndescription: Scope an engineering target.\n---\nMeasure the equivalent outcome.\n";
-  await mkdir(moonshotDir);
-  await writeFile(join(moonshotDir, "SKILL.md"), moonshot);
-  const modern = await f.commit({ tag: "v0.3.3" });
-  await expect(updateManagedUlw(f.options)).resolves.toMatchObject({ revision: modern.revision, releaseTag: modern.tag });
-  const modernPath = activeManagedUlw(f.options);
-  expect(modernPath).toBe(f.releasePath(modern));
-  expect(await readFile(join(modernPath, "skills/engineering-resource/SKILL.md"), "utf8")).toBe(moonshot);
-
-  await rm(join(moonshotDir, "SKILL.md"));
-  await writeFile(referencePath, reference);
-  const obsolete = await f.commit({ tag: "v0.3.4" });
-  await expect(updateManagedUlw(f.options)).rejects.toThrow("skill://moonshot");
-  expect(managedUlwStatus(f.options)).toMatchObject({ releaseTag: modern.tag, upstreamReleaseTag: obsolete.tag });
-  expect(activeManagedUlw(f.options)).toBe(modernPath);
+  const skill = join(f.remote, "skills/fixture/SKILL.md");
+  await rm(skill);
+  // Resolve inside the extraction directory, but outside the package.
+  await symlink("../../..", skill);
+  const candidate = await f.commit();
+  await expect(updateManagedUlw(f.options)).rejects.toThrow("Managed ULW resource symlink leaves its package");
+  expect(await readFile(join(f.managed, "active.json"), "utf8")).toBe(pointer);
+  expect(managedUlwStatus(f.options)).toMatchObject({
+    releaseTag: f.first.tag, upstreamRevision: candidate.revision, updating: false,
+  });
+  expect((await readdir(f.managed)).filter(entry => entry.startsWith(".stage-"))).toEqual([]);
+  expect(await readdir(join(f.managed, "releases"))).toEqual([f.first.sha256]);
 }, 90_000);
 
-for (const [defect, rejection] of [
-  ["no-effect", "exactly one applied model preset"],
-  ["empty-preset", "working instructions"],
-  ["model-insensitive-preset", "Supported model-specific instructions must differ from the no-model prompt"],
-  ["missing-workflow", "exactly one explicitly activated SUPER policy"],
-  ["duplicate-preset", "exactly one applied model preset"],
-  ["duplicate-workflow", "exactly one explicitly activated SUPER policy"],
-  ["missing-command", "extension command /super-run is not advertised by the managed package"],
-  ["mismatched-policy", "Activated SUPER policy must use the installed ultrawork directive"],
-  ["quoted-workflow", "Ordinary or quoted text must not activate SUPER policy"],
-  ["injected-workflow", "Ordinary or quoted text must not activate SUPER policy"],
-  ["prompt-sends-user-message", "prompt probe forbids agent, tool, service and session-control effects"],
-  ["plain-pointer", "Only an explicitly selected specialized SUPER invocation may add a workflow directive"],
-  ["renamed-skill", "Native Superkit skill discovery must retain skill://ulw-execute and its installed path"],
-  ["legacy-pointer", "SUPER directive must name /super-graph and point to its installed super-graph skill"],
-  ["wrong-pointer-command", "SUPER directive must name /super-graph and point to its installed super-graph skill"],
-  ["joined-pointer-command", "SUPER directive must name /super-graph and point to its installed mass-ulw skill"],
-  ["path-prefix-pointer", "SUPER directive must name /super-graph and point to its installed mass-ulw skill"],
-  ["hidden-canonical-skill", "Native Superkit skill discovery must retain skill://super-run and its installed path"],
-  ["escaped-canonical-skill", "Managed ULW resource symlink leaves its package"],
-] as const) {
-  test(`rejects ${defect} candidate before changing the active pointer`, async () => {
-    const f = await fixture();
-    await updateManagedUlw(f.options);
-    const active = activeManagedUlw(f.options);
-    const pointer = await readFile(join(f.managed, "active.json"), "utf8");
-    const installed = await readFile(join(active, "index.ts"), "utf8");
-    await writeFile(join(f.remote, "index.ts"), await promptExtension("incompatible", defect));
-    if (defect === "legacy-pointer" || defect === "wrong-pointer-command" ||
-        defect === "hidden-canonical-skill" || defect === "escaped-canonical-skill") {
-      await moveWorkflowSkills(f.remote);
-    }
-    if (defect === "renamed-skill" || defect === "hidden-canonical-skill") {
-      const id = defect === "renamed-skill" ? "ulw-execute" : "super-run";
-      const path = join(f.remote, "skills", id, "SKILL.md");
-      const original = await readFile(path, "utf8");
-      await writeFile(path, original.replace(`name: ${id}`, "name: different-workflow"));
-    }
-    if (defect === "escaped-canonical-skill") {
-      const skill = join(f.remote, "skills/super/SKILL.md");
-      await rm(skill);
-      // Resolve inside the extraction directory, but outside the package.
-      // An absolute symlink is rejected earlier by some system unzip builds.
-      await symlink("../../..", skill);
-    }
-    const candidate = await f.commit();
-    await expect(updateManagedUlw(f.options)).rejects.toThrow("previous active revision retained");
-    expect(await readFile(join(f.managed, "active.json"), "utf8")).toBe(pointer);
-    expect(activeManagedUlw(f.options)).toBe(active);
-    expect(await readFile(join(active, "index.ts"), "utf8")).toBe(installed);
-    const status = managedUlwStatus(f.options);
-    expect(status.revision).toBe(f.first.revision);
-    expect(status.upstreamRevision).toBe(candidate.revision);
-    expect(status.updating).toBe(false);
-    expect(status.error).toContain(rejection);
-    expect((await readdir(f.managed)).filter(entry => entry.startsWith(".stage-"))).toEqual([]);
-    expect(await readdir(join(f.managed, "releases"))).toEqual([f.first.sha256]);
-  }, 90_000);
-}
-
-test("an already prepared release with a loadable no-op still needs the composition probe before activation", async () => {
+test("an already prepared release must still load before activation", async () => {
   const f = await fixture();
   await updateManagedUlw(f.options);
   const active = activeManagedUlw(f.options);
   const pointer = await readFile(join(f.managed, "active.json"), "utf8");
-  await writeFile(join(f.remote, "index.ts"), "export default function legacyLoadOnlyFixture() {}\n");
+  await writeFile(join(f.remote, "index.ts"), "export default function preparedFixture() { throw new Error('fixture-prepared-load-failed'); }\n");
   const candidate = await f.commit();
-  // Simulate an immutable release accepted by a load-only gate. The wire stub
-  // no longer serves its archive, so the refusal must come from the local probe.
+  // The wire stub no longer serves this staged archive. The refusal must
+  // come from actually loading the prepared package.
   const releaseRoot = join(f.managed, "releases", candidate.sha256);
   const prepared = f.releasePath(candidate);
   await mkdir(releaseRoot);
@@ -870,13 +731,13 @@ test("an already prepared release with a loadable no-op still needs the composit
   await chmod(join(prepared, "index.ts"), 0o444);
   await chmod(join(prepared, "skills"), 0o555);
   await chmod(prepared, 0o555);
-  await expect(updateManagedUlw(f.options)).rejects.toThrow("exactly one applied model preset");
+  await expect(updateManagedUlw(f.options)).rejects.toThrow("fixture-prepared-load-failed");
   expect(await readFile(join(f.managed, "active.json"), "utf8")).toBe(pointer);
   expect(activeManagedUlw(f.options)).toBe(active);
   expect(managedUlwStatus(f.options)).toMatchObject({
     upstreamRevision: candidate.revision, upstreamReleaseTag: candidate.tag, updating: false,
   });
-  expect(await readFile(join(prepared, "index.ts"), "utf8")).toContain("legacyLoadOnlyFixture");
+  expect(await readFile(join(prepared, "index.ts"), "utf8")).toContain("fixture-prepared-load-failed");
   expect((await readdir(f.managed)).filter(entry => entry.startsWith(".stage-"))).toEqual([]);
 }, 90_000);
 
@@ -922,7 +783,7 @@ await stockHostFixture({sessionId,sessionFile,state:()=>({sessionName:fs.readFil
   const head = await launch("head", {}, f.managed);
   expect(head.packagePath).toBe(firstPath);
   expect(head.managedRoot).toBe(f.managed);
-  await writeFile(join(f.remote, "index.ts"), await promptExtension("v2"));
+  await writeFile(join(f.remote, "index.ts"), extensionSource("v2"));
   await f.commit();
   await updateManagedUlw(f.options);
   const secondPath = activeManagedUlw(f.options);
@@ -941,18 +802,26 @@ await stockHostFixture({sessionId,sessionFile,state:()=>({sessionName:fs.readFil
   } finally { await liveHead.close(); }
 }, 90_000);
 
-test("missing resources and a failed release lookup cannot activate; unrelated local checkout is untouched", async () => {
+test("loadable releases without a conventional skills directory activate, and a failed lookup retains the last release", async () => {
   const f = await fixture();
   await expect(updateManagedUlw({ ...f.options, root: f.remote })).rejects.toThrow();
   expect(await command(["git", "status", "--porcelain"], f.remote)).toBe("");
-  await rm(join(f.remote, "skills"), { recursive: true });
-  const broken = await f.commit();
-  await expect(updateManagedUlw(f.options)).rejects.toThrow("previous active revision retained");
-  expect(managedUlwStatus(f.options)).toMatchObject({ upstreamReleaseTag: broken.tag, error: expect.stringContaining("skills") });
-  await expect(Promise.resolve().then(() => activeManagedUlw(f.options))).rejects.toThrow("not installed");
+  await rename(join(f.remote, "skills"), join(f.remote, "knowledge"));
+  const implicit = await f.commit();
+  await expect(updateManagedUlw(f.options)).resolves.toMatchObject({ releaseTag: implicit.tag });
+  expect(JSON.parse(await readFile(join(activeManagedUlw(f.options), "package.json"), "utf8")).omp.skills).toBeUndefined();
+
+  const manifest = join(f.remote, "package.json");
+  const pkg = JSON.parse(await readFile(manifest, "utf8"));
+  await writeFile(manifest, JSON.stringify({ ...pkg, omp: { ...pkg.omp, skills: ["./knowledge"] } }));
+  const declared = await f.commit();
+  await expect(updateManagedUlw(f.options)).resolves.toMatchObject({ releaseTag: declared.tag });
+  const active = activeManagedUlw(f.options);
+  expect(JSON.parse(await readFile(join(active, "package.json"), "utf8")).omp.skills).toEqual(["./knowledge"]);
   await writeFile(f.manifestPath, JSON.stringify({ ...f.manifest, releaseApi: new URL("/missing", f.manifest.releaseApi).href }));
   await expect(updateManagedUlw(f.options)).rejects.toThrow("previous active revision retained");
-  expect(managedUlwStatus(f.options)).toMatchObject({ revision: null, upstreamReleaseTag: null, error: expect.stringContaining("404") });
+  expect(managedUlwStatus(f.options)).toMatchObject({ revision: declared.revision, upstreamReleaseTag: null, error: expect.stringContaining("404") });
+  expect(activeManagedUlw(f.options)).toBe(active);
 }, 60_000);
 
 test("an older published latest release cannot replace the live package; a crashed SQLite lock owner needs no lock-file deletion", async () => {

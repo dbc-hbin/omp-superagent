@@ -856,8 +856,7 @@ duplicate detection recognize both `omp-superkit` and the legacy `omp-ulw` packa
 Release metadata is public. CI authenticates only the metadata request to the
 official latest or exact stable tag endpoint to avoid the shared runner's
 anonymous quota. The token is not sent to asset, Git, or dependency downloads,
-and is removed before CI starts the native test suite. Source checks prepare one
-isolated package. Every CI run uses the production latest-release selector
+and is removed before CI starts the native test suite. Every CI run uses the production latest-release selector
 once and passes its exact tag and digest to the source and packaged installers.
 
 Verify the ZIP against the release asset's SHA-256 and stage it in a project-owned
@@ -866,22 +865,15 @@ commit in the active pointer and provenance. Git resolves the tag and verifies
 ancestry but does not provide installed files. Existing commit-based pointers
 remain readable; the first eligible release is prepared separately, even if it
 tags the same commit. Ignore arbitrary dependency lifecycle scripts and run an
-[offline native prompt-composition probe](../../src/managed-super-probe.ts)
-for ordinary and explicitly activated operation. One unstarted SDK session
-provides the native base prompt, bound extensions and read-only command, tool
-and skill discovery. The probe prohibits model turns and effectful session
-actions. CI passes the selected package root, so native discovery loads all
-advertised modules in manifest order rather than requiring one entry file.
-With identical inputs, the probe requires the supported model's instructions
-to differ from the no-model result,
-without depending on preset wording. The probe checks that native discovery
-resolves the canonical commands and skills, and that workflow pointers
-identify the invoked command and its discovered skill rather than a fixed
-directory name. Official releases from v0.1.0 onward must also retain the
-managed `/superstack` command and resolve its skill through native `read`.
-From v0.3.3, the probe also reads the standalone `skill://moonshot`; for older
-releases it reads `skill://superstack/references/moonshot.md`. Missing resources
-cannot make a release skip these checks. The HEAD and lane contracts follow
+[offline native load probe](../../src/managed-super-probe.ts). One unstarted,
+isolated OMP SDK session loads the package root and verifies that every
+manifest-declared extension binds and is active, using the same check as a
+stock Host. Installation does not run workflows or model turns, or require
+specific Superkit commands, skills, prompt markers or session entries. If the
+manifest omits skills, an existing `skills/` directory is discovered as a
+legacy default; it is not required. CI runs private workflow/prompt assertions
+with a separate checksum-verified release fixture.
+The HEAD and lane contracts follow
 the native routing of [Superkit v0.3.3 (`e7bec90`)](https://github.com/dbc-hbin/omp-superkit/tree/e7bec90001aa90dc955970696d8035d8bd04ade9):
 Superstack controls access to pstack procedures; standalone Moonshot does not
 inherit that gate or start a goal. Superagent keeps its own route and approval

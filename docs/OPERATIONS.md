@@ -430,10 +430,8 @@ export PATH="$PWD/.upstream/toolchain/node_modules/.bin:$PATH"
 ### 필수 관리형 omp-superkit 설치와 갱신
 
 설치에는 공식 [dbc-hbin/omp-superkit](https://github.com/dbc-hbin/omp-superkit)이 항상 포함된다.
-루트 `bun install`의 postinstall이 관리형 패키지를 준비한다. 활성화 검사는 배포된 native SDK의
-실제 prompt composition을 사용한다. 최신 레이아웃에서는 `skill://super`와 `skill://super-*`의
-지침과 포인터를 검사한다. v0.3.3부터는 독립 스킬 `skill://moonshot`도 읽어 확인한다.
-그보다 이전 릴리스는 기존 Moonshot 참조와 SUPER 스킬 구성을 그대로 사용한다.
+루트 `bun install`의 postinstall이 관리형 패키지를 준비한다. 배포된 OMP SDK가 선언된
+익스텐션을 모두 로드해야 활성화된다. 특정 스킬, 프롬프트 형식, 워크플로 동작은 요구하지 않는다.
 omp-superkit만 다시 준비할 때는 다음을 사용한다.
 
 ```sh
@@ -454,7 +452,7 @@ GitHub가 익명 API 요청을 제한하면, 패키지 준비 시 `OMP_SUPERAGEN
 공개 릴리스 메타데이터를 읽을 수 있는 GitHub 토큰을 설정할 수 있다. 토큰은 공식 메타데이터
 조회에만 쓰며 ZIP 다운로드에는 보내지 않는다.
 
-준비·offline composition probe가 성공한 immutable revision만 원자적으로 활성화한다.
+준비와 오프라인 익스텐션 로드 확인을 통과한 불변 리비전만 원자적으로 활성화한다.
 기존 커밋 기반 설치는 그대로 사용할 수 있다. 이후에는 같은 원격에서 기존 활성 커밋이나
 그 후속 커밋을 태그한 릴리스만 활성화한다. 공식 `omp-ulw` → `omp-superkit` 이름 변경에도
 같은 검사를 적용한다. 실패·rewind·divergence는 이전 활성 패키지를 보존한다.
@@ -2246,7 +2244,7 @@ PR, `main`, 수동 실행과 `v*` 릴리즈 태그의 소스 검사는 Ubuntu 24
 CI는 두 러너가 시작되기 전에 OMP/Superkit 조합을 한 번 정한다.
 `bash scripts/test-omp.sh --latest`는 CI와 같은 방식으로 최신 안정 공식 OMP와 Superkit을 선택한다.
 SDK와 같은 OMP로 확인하려면 `bun run test:baseline`을 쓴다.
-의존성은 설치 스크립트 없이 lockfile대로 설치하고, 격리된 Superkit 패키지 하나와 두 네이티브 실행 파일을
+의존성은 설치 스크립트 없이 lockfile대로 설치하고, 최신·고정 Superkit 패키지와 두 네이티브 실행 파일을
 준비한 뒤 임시 OMP의 SHA-256과 버전을 확인해 테스트한다. 기존 운영 설치는 교체하지 않는다.
 다운로드에는 인터넷·curl·shasum이 필요하다. PR·`main`·태그·전체 수동 실행에서는 macOS Intel을 포함한
 네 플랫폼의 패키지 빌드·링크·설치도 검증한다. 모든 잡이 CI 시작 시 결정한 Superkit 태그와
@@ -2292,16 +2290,17 @@ CLI 옵션을 자동 주입하지 않는다. 기존 설정의 명시된 옵션�
 
 omp-superkit 합성 회귀는 외부 checkout을 수정하거나 설치하지 않고 OMP의 기본 매니페스트 탐색으로
 지정된 패키지 디렉터리를 불러온다. 직접 테스트할 때 환경변수를 생략하면 외부 패키지 조합을
-건너뛰며, `test:ci`는 기본적으로 활성 관리형 패키지를 사용한다.
+건너뛴다. `test:ci`의 워크플로·프롬프트 테스트는 별도의 체크섬 검증된 릴리스를
+사용하므로, 최신 릴리스가 내부 형식을 그대로 유지할 필요는 없다.
 
 ```sh
 OMP_TEST_ULW_PACKAGE=/absolute/path/to/omp-superkit bun test test/skills.test.ts
 ```
 
-새 revision과 기존 revision 재활성화는 배포된 OMP SDK의 실제 prompt renderer·ExtensionRunner를
-사용하는 격리된 offline composition probe도 통과해야 한다. 상세 검사는
-[관리형 통합 계약](design/execution.md#managed-omp-superkit-integration)을 따르며 import·합성 성공을
-모델 호출·Agent 실행·goal 생성·workflow 완료의 증거로 확대하지 않는다.
+새 리비전과 기존 리비전 재활성화는 배포된 OMP SDK의 ExtensionRunner에서
+매니페스트에 선언된 모든 익스텐션이 로드되는지 격리된 환경에서 확인한다. 상세 검사는
+[관리형 통합 계약](design/execution.md#managed-omp-superkit-integration)을 따르며, 로드 성공은
+모델 호출·Agent 실행·goal 생성·workflow 완료를 뜻하지 않는다.
 
 ### 소스·npm 릴리즈
 

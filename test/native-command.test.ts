@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { nativeTestCommand, nativeTestUlwPackage } from "./fixtures/native-command";
+import { nativeTestCommand, nativeTestSuperkitBehaviorPackage, nativeTestUlwPackage } from "./fixtures/native-command";
 import { dependencies } from "../package.json";
 
 const testedVersion = dependencies["@oh-my-pi/pi-coding-agent"];
@@ -108,4 +108,10 @@ test.each([
 
 test.each(["", "./omp-superkit"])("an explicit malformed Superkit directory %j cannot become an opt-out", path => {
   expect(() => nativeTestUlwPackage({ OMP_TEST_ULW_PACKAGE: path })).toThrow("must be an absolute package directory");
+});
+
+test("rolling load and pinned workflow tests select different Superkit packages", () => {
+  const env = { OMP_TEST_ULW_PACKAGE: "/rolling/package", OMP_TEST_SUPERKIT_BEHAVIOR_PACKAGE: "/workflow-fixture/package" };
+  expect(nativeTestUlwPackage(env)).toBe("/rolling/package");
+  expect(nativeTestSuperkitBehaviorPackage(env)).toBe("/workflow-fixture/package");
 });
