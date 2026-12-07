@@ -689,8 +689,9 @@ test("Discord peer Gateway ingress runs ordinary native work and returns to the 
   const controlText = { ...peerMessage("1750000000000000382", "/stop head", input.route), discordOriginalText: "<@2> /stop head" };
   try {
     await runtime.start();
-    // The same payload under the legacy envelope must not enter owner intake.
-    gatewayStore.admit({ kind: "message", input });
+    // A peer payload under the legacy envelope must not enter owner intake.
+    const mismatchedEnvelope = peerMessage("1750000000000000387", input.text);
+    gatewayStore.admit({ kind: "message", input: mismatchedEnvelope });
     const interaction = { ...peerMessage("1750000000000000384", "/restart"), messageId: null, interactionId: "1750000000000000384" };
     gatewayStore.admit({ kind: "discord-peer-message", input: interaction });
     gatewayStore.admit({ kind: "discord-peer-message", input });
@@ -702,6 +703,7 @@ test("Discord peer Gateway ingress runs ordinary native work and returns to the 
     expect(store.ownerSource(input.id)).toBeNull();
     expect(store.getMeta(`user-source:${input.id}`)).toBeNull();
     expect(store.input(interaction.id)).toBeNull();
+    expect(store.input(mismatchedEnvelope.id)).toBeNull();
     expect(() => store.receive({ ...input, discordPeerBotId: "75" }, "main")).toThrow("Inbound identity conflict");
 
     const dialog = { type: "extension_ui_request", id: "peer-native-confirm", method: "confirm", title: "Run the verification step?" };
@@ -17751,6 +17753,39 @@ describe("real Store runtime coordination", () => {
       }
     },
   );
+
+  test("a name-addressed Discord history edit keeps its receipt kind behind the pending original", async () => {
+    const f = await gatewayHistoryFixture(true);
+    const { discordPeerBotId: _bot, ...original } = peerMessage("1750000000000000393", "Check the original task.");
+    const text = "SA, check the revised task.";
+    const receivedAt = original.receivedAt + 1000;
+    const digest = createHash("sha256").update(JSON.stringify([text, []])).digest("hex").slice(0, 24);
+    const revision = { ...original, id: `discord:${original.route.accountId}:${original.messageId}:edit:${receivedAt}:${digest}`,
+      text, receivedAt, discordNameAddressed: true as const };
+    const admitted = Promise.withResolvers<void>();
+    const originalReceipt = f.gatewayStore.receipt.bind(f.gatewayStore);
+    const receipt = spyOn(f.gatewayStore, "receipt").mockImplementation((sequence, outcome) => {
+      const event = f.gatewayStore.next(sequence)?.event;
+      originalReceipt(sequence, outcome);
+      if (event?.kind === "discord-name-message" && event.input.id === revision.id && outcome === "accepted") admitted.resolve();
+    });
+    try {
+      f.store.setMeta("messenger:routes", JSON.stringify([original.route]));
+      f.store.setMeta(`cursor:${physicalRouteKey(original.route)}`, (BigInt(original.messageId) - 1n).toString());
+      f.gatewayStore.admit({ kind: "reconnect", historyRecovery: true, historyPlatform: "discord",
+        historyBeforeUs: (receivedAt + 1) * 1000 });
+      f.server.admitMessage(original);
+      f.messenger.backlog.set(routeKey(original.route), [revision]);
+      await f.runtime.start();
+      await admitted.promise;
+      expect(f.store.firstAdmittedMessage(original.route, original.messageId)?.id).toBe(original.id);
+      expect(f.store.input(revision.id)).toMatchObject({ text, discordNameAddressed: true });
+      expect(f.errors).toEqual([]);
+    } finally {
+      receipt.mockRestore();
+      await f.close();
+    }
+  });
 
   test("replacement HEAD finishes the same Slack gap when the first history RPC is still in flight", async () => {
     const f = await gatewayHistoryFixture(true);

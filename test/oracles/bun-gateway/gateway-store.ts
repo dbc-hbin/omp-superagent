@@ -30,8 +30,12 @@ function decodeEvent(row: EventRow): QueuedEvent {
   return { sequence: row.sequence, event, ...(event.kind === "answer" && row.attempted_at !== null ? { reconciliation: true as const } : {}) };
 }
 
+function isMessageEvent(event: GatewayEvent): event is Extract<GatewayEvent, { input: Inbound }> {
+  return event.kind === "message" || event.kind === "discord-peer-message" || event.kind === "discord-name-message";
+}
+
 function identity(event: GatewayEvent): unknown {
-  if (event.kind !== "message") return event;
+  if (!isMessageEvent(event)) return event;
   const { receivedAt: _, reply: _reply, unresolvedReply: _unresolved, discordContext: _context, routingText: _routingText, ...input } = event.input;
   return { kind: event.kind, input: { ...input, attachments: input.attachments.map(file => {
     let location = file.url;
@@ -147,7 +151,7 @@ export class GatewayStore {
   }
 
   admit(event: GatewayEvent): boolean {
-    const key = event.kind === "message" ? `message:${event.input.id}`
+    const key = isMessageEvent(event) ? `message:${event.input.id}`
       : event.kind === "answer" ? `answer:${event.approvalId}`
       : event.kind === "restart" ? `restart:${event.requestId}:${event.outcome}`
       : `reconnect:${crypto.randomUUID()}`;
@@ -190,7 +194,7 @@ export class GatewayStore {
       const pending = this.db.query<{ data: string }, []>("SELECT data FROM gateway_events WHERE delivered_at IS NULL AND identity LIKE 'message:%'")
         .all().map(({ data }) => {
           const event: GatewayEvent = JSON.parse(data);
-          return event.kind === "message" ? event.input : null;
+          return isMessageEvent(event) ? event.input : null;
         });
       const physical = physicalRouteKey(route);
       return history.filter(input => {
@@ -201,7 +205,11 @@ export class GatewayStore {
         if (exact?.delivered_at === null || exact?.delivery_error === "rejected") return false;
         if (!pending.some(live => live !== null && live.messageId === input.messageId && physicalRouteKey(live.route) === physical)) return true;
         if (sequence !== undefined) {
-          const event: GatewayEvent = { kind: "message", input, historyDeferred: true };
+          const event: GatewayEvent = input.discordPeerBotId !== undefined
+            ? { kind: "discord-peer-message", input: { ...input, discordPeerBotId: input.discordPeerBotId }, historyDeferred: true }
+            : input.discordNameAddressed
+              ? { kind: "discord-name-message", input: { ...input, discordNameAddressed: true }, historyDeferred: true }
+              : { kind: "message", input, historyDeferred: true };
           this.db.query("INSERT OR IGNORE INTO gateway_events(identity,data,received_at) VALUES (?,?,?)")
             .run(identity, JSON.stringify(event), Date.now());
         }
