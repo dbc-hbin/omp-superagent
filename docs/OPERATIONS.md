@@ -171,8 +171,8 @@ judge 호출이나 선택 사유 작성은 필수가 아닙니다.
 ## 1. 로컬 준비 — 봇은 시작하지 않음
 
 현재 소스는 Git, **Bun >= 1.4.4**(`packageManager: bun@1.4.4`)와 로컬 Unix socket을
-사용한다. OMP 없이 패키지를 설치할 수 있다. Host 실행에는 별도로 설치한 stock OMP가
-필요하며, 버전 번호로 차단하지 않고 `rpc-ui`, 세션 재개, 확장, 모델 선택과 프로세스 관측
+사용한다. Superagent는 OMP CLI를 설치하거나 업데이트하지 않는다. Host는 `PATH`에 이미
+있는 순정 `omp`를 쓰며, 버전 번호로 차단하지 않고 `rpc-ui`, 세션 재개, 확장, 모델 선택과 프로세스 관측
 인터페이스를 확인한다. 자동 CI는 최신 OMP 정식 릴리스를 검사하며, OMP 18 등 이전 버전은
 태그를 지정해 수동으로 검사할 수 있다.
 `doctor`는 `command`가 고른 실행 파일 경로, 버전, 서비스 백엔드를 보여주며 로그인이나
@@ -181,70 +181,16 @@ judge 호출이나 선택 사유 작성은 필수가 아닙니다.
 데몬은 이전 브로커의 서비스를 인수하지 않는다. 새 데몬의 목록이 비어 있어도 이전 세션에서
 완료를 확인하지 못한 작업의 종료·회수를 승인하는 증거는 아니다.
 
-`command`는 필수다. [예제 설정](../config.example.json)의 `["omp"]`는 의존성 shim을
-건너뛰고 PATH에서 별도로 설치한 OMP를 찾는다. 대화형 setup은 발견한 절대 경로를 저장한다.
-다른 설치를 쓰려면 `command[0]`에 실행 파일 경로를 넣는다. 슬래시가 든 상대 경로는 설정
-파일의 디렉터리를 기준으로 해석한다. 제품 설치나 실행 시 OMP를 다운로드하거나 소스에서 빌드하지 않는다.
+대화형 setup은 [예제 설정](../config.example.json)과 같이 `command: ["omp"]`를 저장한다.
+의존성 shim은 건너뛰고, 심볼릭 링크가 가리키는 버전별 경로 대신 설치된 런처 경로를 쓴다.
+OMP 업데이트는 원래 설치에 사용한 패키지 관리자나 설치 도구로 한다.
 
-### OMP 정식 릴리스 업데이트 선택
-
-macOS 또는 Linux(arm64, x64)에서 `omp-sa omp-update --directory ABSOLUTE_DIR`를
-명시적으로 실행하면 공식 최신 OMP 안정판을 설치한다. 부모 디렉터리가 이미 존재하는
-전용 절대 경로를 지정한다. 대상 디렉터리가 없으면 비공개 권한으로 만든다. GitHub 배포
-파일의 크기와 SHA-256, OMP CLI의 메타데이터와 지원 기능을 확인한 뒤 `<DIR>/omp`가
-버전별로 보존되는 변경 불가 실행 파일을 가리키게 한다. 이전 릴리스는 그대로 남긴다.
-명령은 설정을 수정하거나 프로세스를 재시작하지 않는다.
-
-기존 설치에서 전환할 때는 [업데이트 절차](#기존-설치-업데이트)에 따라 대상 Gateway/HEAD와
-Host를 중지하고 종료를 확인한다. 기존 인수는 보존하고 `command[0]`만 버전별 대상 경로가
-아닌, 명령이 출력한 `<DIR>/omp` 심볼릭 링크 경로로 바꾼다. `omp-sa doctor --config FILE`을
-실행한 뒤 [원래 실행 중이던 Gateway만 복구](#원래-실행-중이던-gateway만-복구)한다.
-전환 후 업데이트는 새로 시작하는 Host와 절전에서 깨어나는 HEAD부터 적용된다.
-이미 상주 중인 Host는 종료될 때까지 시작할 때의 버전으로 동작한다.
-
-#### 선택 사항: macOS 주기 실행
-
-수동 전환을 마친 뒤 동일한 명령을 관리자 권한 없이 LaunchAgent로 예약할 수 있다.
-`~/Library/LaunchAgents`가 없으면 만들고 [LaunchAgent plist 예시](OPERATIONS.en.md#optional-macos-schedule)를 `local.omp-sa.omp-update.plist`라는
-이름으로 그 안에 저장한다. 예시 경로는 이미 설치한 Bun 실행 파일, 설치한 패키지(또는
-체크아웃)의 `src/cli.ts`, 앞에서 선택한 업데이트 디렉터리의 고정 절대 경로로 바꾼다.
-launchd는 `ProgramArguments`의 `~`나 셸 변수를 확장하지 않는다.
-
-로그인한 운영자 계정에서 다음 명령으로 등록한다.
-
-```sh
-/bin/launchctl bootstrap "gui/$(/usr/bin/id -u)" \
-  "$HOME/Library/LaunchAgents/local.omp-sa.omp-update.plist"
-```
-
-등록은 30분 주기만 설정하며 즉시 설치하거나 Gateway를 재시작하지 않는다.
-`omp-sa setup`은 OMP를 설치하지 않으며 `setup`과 `omp-update` 모두 LaunchAgent를
-설치하지 않는다. 업데이트가 실패하면 기존 실행 파일을 유지하고 비공개 업데이트 디렉터리의
-`update.log`에 오류를 남긴다. 예약을 중지하려면 `bootout`으로 작업을 내리고 다음 로그인 때 다시
-등록되지 않도록 해당 plist만 지운다. 심볼릭 링크와 받아 둔 릴리스는 모두 그대로 둔다.
-
-```sh
-/bin/launchctl bootout "gui/$(/usr/bin/id -u)/local.omp-sa.omp-update" &&
-  /bin/rm "$HOME/Library/LaunchAgents/local.omp-sa.omp-update.plist"
-```
-
-#### 선택 사항: Linux 주기 실행
-
-사용자 systemd가 실행되는 Linux에서는 수동 전환 후 [서비스·타이머 예시](OPERATIONS.en.md#optional-linux-schedule)를
-`~/.config/systemd/user/`에 저장한다. `ExecStart`에는 Bun, 설치된 `src/cli.ts`, 업데이트
-디렉터리의 절대 경로를 넣고 공백이 들어간 경로는 각각 따옴표로 감싼다. root가 아닌 운영자 계정에서 실행한다.
-
-```sh
-systemctl --user daemon-reload
-systemctl --user enable --now omp-sa-omp-update.timer
-systemctl --user list-timers omp-sa-omp-update.timer
-```
-
-활성화 30분 뒤 첫 검사를 하고, 사용자 systemd가 실행되는 동안에만 검사한다. 로그아웃 후에도
-실행하려면 머신의 사용자 서비스 유지 정책을 따른다. 오류는
-`journalctl --user -u omp-sa-omp-update.service`에서 확인한다. 예약만 끄려면
-`systemctl --user disable --now omp-sa-omp-update.timer`를 실행한다. 선택된 바이너리와
-실행 중인 Host는 그대로 둔다.
+기존 설정은 자동으로 바꾸지 않는다. 버전별 경로에서 전역 `omp`로 전환하려면
+[업데이트 절차](#기존-설치-업데이트)에 따라 `command[0]`만 `"omp"`로 바꾸고
+`omp-sa doctor --config FILE`로 확인한다. 로그인 자동 실행을 등록했다면 런처가 유휴 상태일 때
+기존 등록을 해제하고 새 런처 경로로 다시 등록한다. 이전 `omp-sa omp-update`를 예약했다면
+해당 작업(macOS의 `local.omp-sa.omp-update`, Linux의 `omp-sa-omp-update.timer`)을 끈다.
+Superagent는 기존 예약 작업이나 설치된 바이너리를 삭제하지 않는다.
 
 ### 기존 설치 업데이트
 
@@ -930,7 +876,7 @@ bun --no-env-file run setup
 래퍼의 기본 경로는 저장소의 `config.local.json`이다. 새 설정은 사용할 플랫폼을 선택하고
 소유자 ID, Slack workspace ID, 선택적 허용 그룹/채널, 실제 headCwd/stateDir와 실행 예산을
 입력받는다. 빈 그룹/채널 allowlist는 전체 허용이 아니라 기존 정책대로 그룹 접근 차단이다.
-OMP 경로는 별도 설치한 stock CLI에서, 예산 제안값은 기존 `config.example.json`에서 가져온다.
+`PATH`에서 `omp`를 찾고, 예산 제안값은 기존 `config.example.json`에서 가져온다.
 모델 제공자·프리셋·계정을 새로 설정하지 않는다.
 
 토큰은 controlling terminal에서 숨김 입력하고 마지막 저장 확인 전에는 확정하지 않는다.
@@ -1051,7 +997,7 @@ high/middle/low는 명시적 `start`의 전용 초기 설정 턴에서 기존 �
 
 | 필드 | 의미 |
 | --- | --- |
-| `command` | 별도 설치한 수정 없는 OMP 실행 argv 배열. 필수이며, 셸 문자열이 아니므로 셸 변수·`~`를 확장하지 않는다. |
+| `command` | 필수 실행 argv 배열. `PATH`에 있는 순정 OMP를 쓰려면 `["omp"]`를 지정한다. 셸 변수·`~`는 확장하지 않는다. |
 | `stateDir` | 현재 사용자 소유의 짧은 전용 경로. 소켓·SQLite 장부·세션·로그·첨부를 보관한다. 공유/심볼릭 링크 디렉터리는 쓰지 않는다. socket 경로가 100바이트를 넘으면 거부한다. |
 | `headCwd` | 실제 존재하는 헤드 실행 디렉터리. 요청의 기본 작업 저장소가 아니며, 레인의 cwd는 검증된 작업 범위에 따라 별도로 정한다. |
 | `maxHosts` | 헤드 1개를 포함한 상주 Host 예산. 필수 정수, 최소 2. 초과 작업은 대기한다. |
@@ -1071,9 +1017,8 @@ high/middle/low는 명시적 `start`의 전용 초기 설정 턴에서 기존 �
 | `groupRooms` | 선택 목록. 등록한 방과 사용자에게만 아래 그룹 모드를 열며, 해당 방에서는 운영자도 일반 그룹 권한만 갖는다. 기본값은 빈 목록이다. |
 
 상태·cwd의 상대 경로와 `command[0]`의 슬래시가 들어간 상대 실행 경로는 설정 파일 기준이다.
-그 뒤의 `command` 인수는 그렇게 변환되지 않는다. 실행 경로는 절대 경로를 권장한다.
-OMP 소스 CLI나 프로젝트 패치 바이너리를 지정하지 않는다. 지원 범위의 별도 설치 stock CLI를 사용한다.
-[OMP 정식 릴리스 업데이트를 선택](#omp-정식-릴리스-업데이트-선택)했다면 출력된 심볼릭 링크를 지정한다.
+그 뒤의 `command` 인수는 그렇게 변환되지 않는다. 다른 순정 OMP 설치를 명시적으로
+선택하려는 경우가 아니라면 `"omp"`를 유지한다. OMP 소스 CLI나 프로젝트 패치 바이너리는 지정하지 않는다.
 
 예제의 `maxHosts: 4`, `maxSubagents: 8`, `idleMs: 300000`은 운영자가 조정하는 예시이며
 하드코딩된 기본값이 아니다. 이 예에서는 헤드 외 최대 3개 레인과 Host별 task 동시성 2를

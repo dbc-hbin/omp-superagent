@@ -176,9 +176,9 @@ are unchanged. Failures are never reused. Host initialization checks the real RP
 surface. Do not patch or build OMP, use the in-tree SDK as the CLI, or use a
 runtime wrapper in place of the native CLI.
 
-[Opt-in CLI updates](docs/OPERATIONS.en.md#opt-in-to-stable-omp-updates) verify
-the official binary before switching the executable for future Hosts. They
-do not schedule activation or restart existing processes.
+New configurations use `["omp"]`; discovery selects the installed launcher on
+`PATH`, not its version-specific symlink target. Superagent does not install or
+update the CLI. An explicit configured executable remains an operator choice.
 
 The [developer verification guide](docs/OPERATIONS.en.md#6-developer-verification)
 describes the stock-CLI and Superkit matrix, [package checks](docs/OPERATIONS.en.md#source-and-npm-releases)

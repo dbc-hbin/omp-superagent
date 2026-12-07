@@ -203,8 +203,8 @@ exceptions, judge limits, model adoption, and the private overlay contract.
 ## 1. Local Preparation — Does Not Start the Bot
 
 The current source uses Git, **Bun >= 1.4.4** (`packageManager: bun@1.4.4`), and a local
-Unix socket. You can install the package without OMP. Running the Host requires a separately
-installed stock OMP. Rather than gating by version number, the Host checks interfaces for
+Unix socket. Installing Superagent does not install or update the OMP CLI. The Host uses
+the stock `omp` already on your `PATH`. Rather than gating by version number, the Host checks interfaces for
 `rpc-ui`, session resumption, extensions, model selection, and process observation. CI tests
 the latest official OMP release. Older versions, such as OMP 18, can be checked by tag.
 `doctor` reports the executable path selected by `command`, its version, and the service
@@ -216,122 +216,16 @@ OMP 19's per-user daemon does not take over services from the previous broker. A
 in the new daemon is not evidence that you may stop or reclaim work whose completion was
 never confirmed in the old session.
 
-`command` is required. The [example configuration](../config.example.json) uses `["omp"]`
-to find a separately installed OMP on PATH, skipping dependency shims. Interactive setup
-saves the discovered absolute path. For another installation, put its executable path in
-`command[0]`; a relative path containing a slash is resolved against the configuration file's
-directory. Installing or running Superagent does not download OMP or build it from source.
+Interactive setup saves `command: ["omp"]`, as in the [example configuration](../config.example.json).
+Superagent skips dependency shims and keeps the installed launcher path rather than pinning
+its symlink target. Update OMP through the same package manager or installer you used to install it.
 
-### Opt In to Stable OMP Updates
-
-On macOS or Linux (arm64 or x64), run `omp-sa omp-update --directory ABSOLUTE_DIR` explicitly
-to install the latest official stable OMP release. Choose a dedicated absolute directory
-with an existing parent; the command creates the directory privately if it is missing.
-It verifies the GitHub asset's size and SHA-256 and checks the OMP CLI's metadata and
-capabilities before pointing `<DIR>/omp` at the immutable versioned executable. Earlier
-releases stay in place. The command does not edit configuration or restart anything.
-
-To switch an existing installation, use the [upgrade runbook](#update-an-existing-installation)
-to stop and verify the affected Gateway/HEAD and Hosts. Set only `command[0]` to the printed
-`<DIR>/omp` symlink path, not its versioned target; keep all existing arguments. Run
-`omp-sa doctor --config FILE`, then [restore only previously running Gateways](#restore-only-what-was-running).
-After this cutover, later updates take effect for newly started Hosts, including a waking
-HEAD. A resident Host keeps running its original version until it exits.
-
-#### Optional macOS schedule
-
-After the manual cutover, you can schedule the same command as an unprivileged LaunchAgent.
-Create `~/Library/LaunchAgents` if needed and save the plist below there as
-`local.omp-sa.omp-update.plist`. Replace the example paths with the fixed absolute paths
-to your existing Bun executable, the installed package's (or checkout's) `src/cli.ts`, and
-the same update directory. launchd does not expand `~` or shell variables inside `ProgramArguments`.
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>local.omp-sa.omp-update</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/absolute/path/to/bin/bun</string>
-    <string>--no-env-file</string>
-    <string>/absolute/path/to/omp-superagent/src/cli.ts</string>
-    <string>omp-update</string>
-    <string>--directory</string>
-    <string>/absolute/path/to/omp-stable</string>
-  </array>
-  <key>RunAtLoad</key>
-  <false/>
-  <key>StartInterval</key>
-  <integer>1800</integer>
-  <key>StandardErrorPath</key>
-  <string>/absolute/path/to/omp-stable/update.log</string>
-</dict>
-</plist>
-```
-
-From the logged-in operator account, load it with:
-
-```sh
-/bin/launchctl bootstrap "gui/$(/usr/bin/id -u)" \
-  "$HOME/Library/LaunchAgents/local.omp-sa.omp-update.plist"
-```
-
-Loading registers a 30-minute interval; it does not request an immediate install
-or a Gateway restart. `omp-sa setup` does not install OMP, and neither `setup` nor
-`omp-update` installs a LaunchAgent. If a scheduled update fails, the active
-executable stays in place; see `update.log` in the private update directory.
-To stop future runs, boot out the job and remove only its plist so it will not load
-again at login. Leave the symlink and all downloaded releases in place.
-
-```sh
-/bin/launchctl bootout "gui/$(/usr/bin/id -u)/local.omp-sa.omp-update" &&
-  /bin/rm "$HOME/Library/LaunchAgents/local.omp-sa.omp-update.plist"
-```
-
-#### Optional Linux schedule
-
-On a Linux system with a running user systemd manager, save these two units in
-`~/.config/systemd/user/` after the manual cutover. Keep the absolute paths to Bun,
-the installed `src/cli.ts`, and the same private update directory. Quote paths
-that contain spaces inside `ExecStart`. Do not run the units as root.
-
-`omp-sa-omp-update.service`:
-
-```ini
-[Unit]
-Description=Check for a stable OMP release for Superagent
-
-[Service]
-Type=oneshot
-ExecStart=/absolute/path/to/bin/bun --no-env-file /absolute/path/to/omp-superagent/src/cli.ts omp-update --directory /absolute/path/to/omp-stable
-```
-
-`omp-sa-omp-update.timer`:
-
-```ini
-[Timer]
-OnActiveSec=30min
-OnUnitActiveSec=30min
-
-[Install]
-WantedBy=timers.target
-```
-
-```sh
-systemctl --user daemon-reload
-systemctl --user enable --now omp-sa-omp-update.timer
-systemctl --user list-timers omp-sa-omp-update.timer
-```
-
-The first check is scheduled for 30 minutes after activation. The timer only
-runs while that account's systemd user manager is active; running after logout
-requires the machine's normal policy for persistent user services. Review any
-failure with `journalctl --user -u omp-sa-omp-update.service`. Disable future
-checks with `systemctl --user disable --now omp-sa-omp-update.timer`; this keeps
-the selected binary and does not stop any Host.
+Existing configurations are not rewritten. To move from a versioned path to `PATH`, follow the
+[upgrade runbook](#update-an-existing-installation), change only `command[0]` to `"omp"`, and run
+`omp-sa doctor --config FILE`. If you registered Superagent at login, uninstall the old registration
+while its launcher is idle, then re-register to use the installed launcher. If you scheduled
+the old `omp-sa omp-update` command, disable that job (`local.omp-sa.omp-update` on macOS or
+`omp-sa-omp-update.timer` on Linux). Superagent does not delete those jobs or previously installed binaries.
 
 ### Update an Existing Installation
 
@@ -1132,9 +1026,9 @@ token entry still require a terminal; without one, setup refuses to proceed and 
 The wrapper defaults to `config.local.json` in the checkout. For a new configuration, select the
 platforms to use and enter the owner IDs, Slack workspace ID, optional group or channel allowlists,
 actual `headCwd` and `stateDir` paths, and execution budget. An empty group or channel allowlist
-does not allow everyone in: group access remains blocked under the existing policy. Setup gets the
-OMP path from the separately installed stock CLI and the suggested budget values from the existing
-`config.example.json`. It does not set up model providers, presets, or accounts.
+does not allow everyone in: group access remains blocked under the existing policy. Setup finds
+`omp` on `PATH` and gets the suggested budget values from `config.example.json`. It does not
+set up model providers, presets, or accounts.
 
 Tokens are entered without echo on the controlling terminal and are not committed until the final
 save confirmation. Ctrl+C or EOF cancels setup. If no terminal is available, setup does not fall
@@ -1279,7 +1173,7 @@ completed. Do not add a separate preset block to this configuration file.
 
 | Field | Meaning |
 | --- | --- |
-| `command` | Required argument vector for the separately installed, unmodified OMP executable. This is not a shell command string; shell variables and `~` are not expanded. |
+| `command` | Required argument vector. Use `["omp"]` for the stock OMP on `PATH`. This is not a shell command string; shell variables and `~` are not expanded. |
 | `stateDir` | Short, dedicated path owned by the current user. Stores sockets, the SQLite ledger, sessions, logs, and attachments. Do not use a shared or symlinked directory. A socket path longer than 100 bytes is rejected. |
 | `headCwd` | Existing directory where the head runs. It is not the default repository for requests; each lane's working directory is selected separately based on verified work scope. |
 | `maxHosts` | Budget for resident Hosts, including one head. Required integer, minimum 2. Work above that limit waits. |
@@ -1300,10 +1194,9 @@ completed. Do not add a separate preset block to this configuration file.
 
 Relative paths for state and working directories, and relative executable paths containing a slash
 in `command[0]`, are resolved relative to the configuration file. The rest of the `command`
-arguments are not rewritten this way. An absolute executable path is recommended.
-Do not point to an OMP CLI in a source checkout or a locally patched binary. Use a supported,
-separately installed stock CLI. If you [opt in to stable OMP updates](#opt-in-to-stable-omp-updates),
-use the printed symlink.
+arguments are not rewritten this way. Keep `"omp"` unless you intentionally need to select
+another stock OMP installation. Do not point to an OMP CLI in a source checkout or a locally
+patched binary.
 
 The example values `maxHosts: 4`, `maxSubagents: 8`, and `idleMs: 300000` are adjustable examples,
 not hard-coded defaults. This example budgets up to three lanes in addition to the head, with task
@@ -2395,7 +2288,8 @@ bun --no-env-file src/cli.ts uninstall --config config.local.json
   It does not forcibly interrupt a running launcher. It leaves the existing
   Gateway, HEAD, lanes, sessions, and secret files intact. Use `stop main`
   separately to stop the service. Running only `stop main` leaves registration in
-  place, so the service starts again at the next login.
+  place, so the service starts again at the next login. Neither removal nor
+  `stop main` needs to resolve the OMP executable.
 - For autostart, provide the configured credential names for every messenger in
   the owner-only `FILE.env`. Credentials available only in the current shell
   do not qualify for successful installation. Tokens and arbitrary environment
@@ -2917,7 +2811,7 @@ an agent ran, a goal was created, or a workflow finished.
 GitHub source archives contain only committed source and build the Rust Gateway and Host
 owner for the current platform at installation time. The npm `.tgz` includes executables
 and license notices for all four platforms, so the installation machine does not need to
-build Rust code. Both distributions require Bun and a separately installed OMP at runtime.
+build Rust code. Both distributions require Bun and use your installed OMP at runtime.
 Managed omp-superkit is prepared during installation and is not bundled in the archives.
 CI, baseline tests, and release scripts are only available in the source checkout, not in
 the npm package.

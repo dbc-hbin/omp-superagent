@@ -124,22 +124,52 @@ describe("macOS login registration", () => {
     expect(existsSync(join(f.root, "actual", "not-created"))).toBe(false);
   });
 
-  test("login PATH can rediscover a separately installed OMP without capturing shell PATH", async () => {
+  test("login PATH follows the installed OMP launcher when its package manager retargets it", async () => {
     const f = fixture();
-    const directory = join(f.root, "separate-omp-bin");
+    const directory = join(f.root, "global-bin");
+    const versions = join(f.root, "versions");
+    const bunDirectory = realpathSync(f.root);
+    const adapters = { ...f.adapters, executable: join(bunDirectory, "bun") };
+    writeFileSync(adapters.executable, "login launcher not executed by install");
+    writeFileSync(join(bunDirectory, "omp"), "#!/bin/sh\nexit 97\n", { mode: 0o700 });
     mkdirSync(directory);
-    const executable = join(directory, "omp");
-    writeFileSync(executable, "#!/bin/sh\nexit 99\n", { mode: 0o700 });
-    const config = { ...f.config, command: [executable] };
-    const installed = await installAutostart(config, f.adapters);
-    const bytes = readFileSync(installed.plistPath!, "utf8");
-    expect(bytes).toContain(directory);
+    mkdirSync(versions);
+    const launcher = join(directory, "omp");
+    const first = join(versions, "first");
+    const second = join(versions, "second");
+    writeFileSync(first, "#!/bin/sh\nexit 99\n", { mode: 0o700 });
+    writeFileSync(second, "#!/bin/sh\nexit 98\n", { mode: 0o700 });
+    symlinkSync(first, launcher);
+    const raw = { ...JSON.parse(readFileSync(f.config.path, "utf8")), command: ["omp"] };
+    const previousPath = process.env.PATH;
+    process.env.PATH = directory;
+    const config = (() => {
+      try { return parseConfig(raw, f.config.path); }
+      finally {
+        if (previousPath === undefined) delete process.env.PATH;
+        else process.env.PATH = previousPath;
+      }
+    })();
+    const installed = await installAutostart(config, adapters);
+    const plistPath = installed.plistPath;
+    if (!plistPath) throw new Error("Login registration did not report its plist path");
+    const bytes = readFileSync(plistPath, "utf8");
+    const loginPath = bytes.match(/<key>PATH<\/key><string>([^<]+)<\/string>/)?.[1];
+    expect(loginPath?.split(":")).toContain(directory);
+    expect(loginPath?.split(":")).not.toContain(versions);
     expect(bytes).toContain("<key>KeepAlive</key><false/>");
-    expect(f.calls.every(args => ["print", "print-disabled", "enable"].includes(args[0]!))).toBe(true);
-    // A definition written before OMP's directory was added remains ours.
-    writeFileSync(installed.plistPath!, bytes.replace(`${directory}:`, ""));
-    expect((await autostartStatus(config, f.adapters)).ownership).toBe("owned");
-    const removed = await uninstallAutostart(config, f.adapters);
+    expect(f.calls.every(([command]) => command && ["print", "print-disabled", "enable"].includes(command))).toBe(true);
+    // A definition from either previous PATH format remains ours.
+    writeFileSync(plistPath, bytes.replace(`${directory}:${bunDirectory}:`, `${bunDirectory}:${realpathSync(versions)}:`));
+    expect((await autostartStatus(config, adapters)).ownership).toBe("owned");
+    writeFileSync(plistPath, bytes.replace(`${directory}:`, ""));
+    expect((await autostartStatus(config, adapters)).ownership).toBe("owned");
+    writeFileSync(plistPath, bytes);
+    rmSync(launcher);
+    symlinkSync(second, launcher);
+    expect(Bun.spawnSync(["omp"], { env: { PATH: loginPath }, stdout: "ignore", stderr: "ignore" }).exitCode).toBe(98);
+    rmSync(second);
+    const removed = await uninstallAutostart(config, adapters);
     expect(removed.installed).toBe(false);
   });
 
@@ -149,6 +179,49 @@ describe("macOS login registration", () => {
     const report = await installAutostart(f.config, f.adapters);
     expect(report.disabled).toBe(false);
     expect(f.calls.every(args => ["print", "print-disabled"].includes(args[0]!))).toBe(true);
+  });
+
+  test("uninstalls the idle legacy login job after OMP moves to a different version directory", async () => {
+    const f = fixture();
+    const oldBin = join(f.root, "versions", "first", "bin");
+    const newBin = join(f.root, "versions", "second", "bin");
+    const launcher = join(f.root, "omp");
+    for (const bin of [oldBin, newBin]) {
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, "omp"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    }
+    // The previous config parser recorded the real executable, and the old
+    // plist writer put its directory after Bun's directory.
+    symlinkSync(join(oldBin, "omp"), launcher);
+    const previous = { ...f.config, command: [realpathSync(launcher)] };
+    const { plistPath } = await installAutostart(previous, f.adapters);
+    if (!plistPath) throw new Error("Login registration did not report its plist path");
+    const bytes = readFileSync(plistPath, "utf8");
+    const bunBin = realpathSync(join(process.execPath, ".."));
+    const priorPrefix = `${realpathSync(oldBin)}:${bunBin}:`;
+    expect(bytes).toContain(priorPrefix);
+    writeFileSync(plistPath, bytes.replace(priorPrefix, `${bunBin}:${realpathSync(oldBin)}:`));
+
+    rmSync(launcher);
+    symlinkSync(join(newBin, "omp"), launcher);
+    rmSync(join(oldBin, "omp"));
+    f.setManager({ loaded: true });
+    const current = { ...f.config, command: [launcher] };
+    expect(await uninstallAutostart(current, f.adapters)).toMatchObject({ installed: false, loaded: false });
+    expect(existsSync(plistPath)).toBe(false);
+  });
+
+  test("refuses a login definition with more than the one generated OMP PATH entry", async () => {
+    const f = fixture();
+    const { plistPath } = await installAutostart(f.config, f.adapters);
+    if (!plistPath) throw new Error("Login registration did not report its plist path");
+    const bytes = readFileSync(plistPath, "utf8");
+    const modified = bytes.replace("<key>PATH</key><string>", "<key>PATH</key><string>/other/bin:/unexpected/bin:");
+    writeFileSync(plistPath, modified);
+    f.setManager({ loaded: true });
+    await expect(uninstallAutostart(f.config, f.adapters)).rejects.toThrow("foreign");
+    expect(readFileSync(plistPath, "utf8")).toBe(modified);
+    expect(f.calls.some(([command]) => command === "bootout")).toBe(false);
   });
 
   test("updates an owned unloaded executable with escaped argv, but refuses replacement while loaded", async () => {

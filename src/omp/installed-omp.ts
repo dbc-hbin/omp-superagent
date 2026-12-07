@@ -12,7 +12,8 @@ export function discoverInstalledOmp(path = process.env.PATH ?? ""): string {
     if (!candidate) continue;
     const executable = realpathSync(candidate);
     if (executable.startsWith(join(root, "node_modules") + "/")) continue;
-    return executable;
+    // Keep the PATH launcher so package-manager updates can retarget it.
+    return resolve(candidate);
   }
   throw new Error("An installed stock OMP is required on PATH, or configure its executable directly");
 }
@@ -23,7 +24,7 @@ export function resolveOmpCommand(command: string[], path = process.env.PATH ?? 
   if (!entry) throw new Error("Configure an installed OMP executable");
   const executable = entry === "omp" ? discoverInstalledOmp(path) : entry.includes("/") ? resolve(cwd, entry) : entry;
   if ([executable, ...args].some(arg => isAbsolute(arg) && resolve(arg).startsWith(join(root, "node_modules") + "/")))
-    throw new Error("Configure a separately installed OMP executable, not this project's SDK dependency");
+    throw new Error("Use an installed OMP executable, not this project's SDK dependency");
   return [executable, ...args];
 }
 
