@@ -97,12 +97,12 @@ impl Revision {
     }
 }
 
-fn edit_has_addressing_metadata(raw: &Value, message: &Message, route: &Route, channel: &Channel) -> bool {
+fn edit_has_addressing_metadata(raw: &Value, message: &Message, route: &Route, channel: &Channel, names: &[String]) -> bool {
     if message.mentions.is_none() && has_inline_mention(&message.content, &route.account_id) {
         return false;
     }
     reply_id(message, route).is_some_and(|(_, reference)| reference.kind == 0)
-        || addressed_text(message, &route.account_id).is_some()
+        || addressed_text(message, &route.account_id, names).is_some()
         || channel.is_thread_owned_by(&route.account_id)
         || message.kind != 19
         || raw.get("message_reference").is_some()
@@ -153,7 +153,7 @@ impl State {
         if received.as_ref().is_some_and(|message| {
             create || message.edited_timestamp.as_deref().and_then(timestamp).is_some()
                 && raw.get("attachments").is_some()
-                && (!addressing || edit_has_addressing_metadata(raw, message, route, channel))
+                && (!addressing || edit_has_addressing_metadata(raw, message, route, channel, &self.config.address_names))
         }) {
             return Ok(received);
         }

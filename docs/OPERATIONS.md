@@ -1062,6 +1062,10 @@ high/middle/low는 명시적 `start`의 전용 초기 설정 턴에서 기존 �
 | `discord.editProgressInPlace` | 선택 불리언, 기본값 `false`. `true`이면 Discord에서 한 요청의 중간 진행 보고를 새 메시지로 쌓지 않고 하나의 `⏳` 상태 메시지로 제자리 수정한다. |
 | `discord.allowCrossChannelThreads` | 선택 불리언, 기본값 `false`. `true`이면 헤드가 `lane_start`로 인계할 때 같은 봇 계정·소유자·서버의 다른 적격 채널을 새 작업 스레드의 부모로 명시할 수 있다. |
 | `discord.crossChannelThreadScope` | 선택 항목. 기본값 `"allowlist"`, 또는 `"guild"`. `allowCrossChannelThreads`가 `true`일 때만 적용된다. `"guild"`는 같은 허용 서버에서 `allowedChannelIds`에 없는 적격 채널까지 배치 대상으로 허용한다. 요청·명령 접수와 기록 조회 권한은 바뀌지 않는다. |
+| `discord.addressNames` | 선택 목록. 공백 없는 출력 가능 ASCII 이름(예: `["sa"]`). 이 이름을 한 단어로(ASCII 대소문자 무시) 쓰면 멘션처럼 이 봇을 부른 것으로 본다. 다른 사용자를 멘션한 메시지는 제외한다. 이름은 요청 본문에 그대로 남는다. |
+| `discord.openChannelIds` | 선택 목록. `allowedChannelIds`에 있는 채널만 쓸 수 있다. 이 채널에서는 `requireAddressing`이 `true`여도 소유자의 일반 메시지를 개인 대화처럼 모두 HEAD에 보낸다. |
+| `discord.peerBotChannelIds` | 선택 목록. `allowedChannelIds`에 있는 채널만 쓸 수 있다(스레드 포함). 이 채널에서는 다른 봇이 멘션이나 `addressNames`로 이 봇을 부를 수 있다. 답장만으로는 부르지 않는다. 다른 봇의 발언은 소유자 지시가 아니라는 표시를 앞에 붙여 HEAD에 전달하므로 명령으로 해석되지 않고, 소유자 확인 없이 도구 실행·설정 변경·외부 발송을 하지 말라는 지시가 함께 붙는다. 이 지시는 모델에 대한 안내일 뿐 강제 권한 경계가 아니므로 신뢰하는 봇이 있는 채널만 등록한다. 참고용으로 채널의 최근 메시지 최대 12개를 함께 붙인다. |
+| `discord.peerBotTurnLimit` | 선택 0 이상 정수, 기본값 `6`. 피어 채널마다 소유자의 다음 메시지가 접수될 때까지 받는 봇 발언 수. |
 | `telegram` | 선택 블록. 존재하면 `tokenEnv`, `ownerId`, `allowedChatIds` 모두 필수. 그룹 chat ID의 음수 부호를 보존한다. |
 | `slack` | 선택 블록. 존재하면 `botTokenEnv`, `appTokenEnv`, `ownerId`, `teamId`, `allowedChannelIds` 모두 필수. |
 | `groupRooms` | 선택 목록. 등록한 방과 사용자에게만 아래 그룹 모드를 열며, 해당 방에서는 운영자도 일반 그룹 권한만 갖는다. 기본값은 빈 목록이다. |

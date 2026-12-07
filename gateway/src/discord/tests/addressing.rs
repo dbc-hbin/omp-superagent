@@ -369,6 +369,23 @@ async fn partial_reply_edits_hydrate_only_the_exact_revision_for_missing_mention
 }
 
 #[tokio::test]
+async fn open_channels_admit_unaddressed_owner_messages_under_required_addressing() {
+    let temporary = Temp::new();
+    let store = Arc::new(Store::open(&temporary.0).unwrap());
+    let (hub, ws, _, _, server, _, _) = discord_fixture_with_store(
+        json!({"discord":{"requireAddressing":true,"openChannelIds":["88"]}}), &store).await;
+    let mut socket = start(&hub, &ws, false).await;
+    dispatch(&mut socket, 3, "MESSAGE_CREATE", message("260", Some("77"), "88", "42", "plain owner text")).await;
+    dispatch(&mut socket, 4, "MESSAGE_CREATE", mention("261", "<@71> addressed")).await;
+    let first = event(&hub, &store).await["input"].clone();
+    assert_eq!(first["messageId"], "260");
+    assert_eq!(first["text"], "plain owner text");
+    assert_eq!(event(&hub, &store).await["input"]["messageId"], "261");
+    hub.stop().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn live_reply_waits_for_read_only_evidence_before_admitting_later_work() {
     let temporary = Temp::new();
     let store = Arc::new(Store::open(&temporary.0).unwrap());
