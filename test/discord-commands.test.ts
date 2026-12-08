@@ -6,7 +6,7 @@ import { parseDiscordCommand } from "./oracles/bun-gateway/discord-commands.ts";
 describe("Discord command catalog", () => {
   test("registers only supported Superagent commands for guild installs and owner bot DMs", () => {
     expect(DISCORD_COMMANDS.map(command => command.name)).toEqual([
-      "help", "head", "status", "repair", "restart", "context", "usage", "cron", "resume", "resolve", "main", "model", "effort", "fast", "compact", "stop", "new",
+      "help", "head", "status", "repair", "restart", "update", "context", "usage", "cron", "resume", "resolve", "main", "model", "effort", "fast", "compact", "stop", "new",
       "usage-reset", "collab",
     ]);
     for (const command of DISCORD_COMMANDS) {
@@ -54,7 +54,7 @@ describe("Discord command catalog", () => {
     for (const name of ["hermes", "clear", "models", "usage reset", "STATUS", "/status", "status\n", ""]) {
       expect(parseDiscordCommand(name, [])).toBeNull();
     }
-    for (const name of ["help", "status", "restart", "context", "resume", "main"]) {
+    for (const name of ["help", "status", "restart", "update", "context", "resume", "main"]) {
       expect(parseDiscordCommand(name, [text])).toBeNull();
     }
     for (const options of [

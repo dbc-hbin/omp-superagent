@@ -580,6 +580,13 @@ the validated successor. A failure to write at that point fails the restart;
 it does not restart the predecessor or activate adapters. Head and lane extension
 composition must be valid before either launch can persist a fallback.
 
+For a release update, the native `started` receipt identifies the replacement
+Gateway and Host but does not select a version for the next launch. HEAD
+records separate readiness evidence only after checking the original session,
+presets and model/effort checkpoint. The same Gateway commits the version
+pointer against that receipt, the live controller, and the unsuperseded stop
+boundary. HEAD reports completion only after reading back the exact pointer.
+
 The [guarded native writer](../../src/omp/native-settings.ts) rechecks the expected
 configuration under the native lock, preserves unrelated settings, and reads
 back the effective value. It does not overwrite stale values, higher-priority

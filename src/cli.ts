@@ -3,11 +3,12 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { configuredPlatforms, credentialEnvNames, hostPaths, loadConfig, loadStateDirectory, requireMessengerCredentials } from "./config/config";
+import { configuredPlatforms, credentialEnvNames, hostPaths, loadConfig, loadConfigSnapshot, loadConfigSource, loadStateDirectory, parseConfig, requireMessengerCredentials } from "./config/config";
 import { discoverInstalledOmp, inspectInstalledOmp } from "./omp/installed-omp";
 import { requireHostOwner } from "./omp/host-owner-path";
 import { loadCredentials } from "./config/credentials";
 import { WORKFLOW_NAMES, type Lane } from "./contracts";
+import { useActiveRelease } from "./gateway/release-runtime";
 
 // Keep Host/SDK imports out of setup, doctor and command registration:
 // OMP's dotenv loader must not choose their credential sources.
@@ -354,6 +355,14 @@ async function workerCommand(args: string[]): Promise<void> {
   }
 }
 
+async function loadReleaseCommandConfig(path: string, args: string[]) {
+  const source = await loadConfigSource(path);
+  if (import.meta.main) await useActiveRelease({
+    configPath: source.path, stateDir: source.stateDir, sourceHash: source.sourceHash,
+  }, args);
+  return { config: parseConfig(source.value, source.path), sourceHash: source.sourceHash };
+}
+
 export async function main(args = process.argv.slice(2)): Promise<void> {
   if (args[0] === "worker") { await workerCommand(args.slice(1)); return; }
   if (!args.length || args.includes("--help") || args[0] === "help") { console.log(HELP); return; }
@@ -401,7 +410,8 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     const configPath = values.get("--config");
     const manifestTokenEnv = values.get("--manifest-token-env");
     if (!configPath || command === "slack-commands" && !manifestTokenEnv) throw new Error(usage);
-    const config = await loadConfig(configPath);
+    // Use the same release's operator binary and command catalog as its Gateway.
+    const { config } = await loadReleaseCommandConfig(configPath, args);
     let report: unknown;
     if (command === "discord-commands") {
       const { registerDiscordCommands } = await import("./messaging/discord-command-registration");
@@ -417,14 +427,16 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     if (report && typeof report === "object" && "status" in report && report.status === "blocked") process.exitCode = 1;
     return;
   }
-  const config = await loadConfig(configFile);
+  const target = args[1] && !args[1]!.startsWith("-") ? args[1]! : "main";
+  const { config, sourceHash } = command === "doctor" || command === "start" && target === "main"
+    ? await loadReleaseCommandConfig(configFile, args)
+    : await loadConfigSnapshot(configFile);
   if (command === "group") {
     if (!optionalTargetArgs) throw new Error("Usage: group [REQUEST_ID] --config FILE");
     const { groupRequests } = await import("./group/group-access");
     printJson(groupRequests(config.stateDir, configAt === 2 ? args[1] : undefined));
     return;
   }
-  const target = args[1] && !args[1]!.startsWith("-") ? args[1]! : "main";
   if (command === "doctor") {
     const { requireGateway } = await import("./gateway/gateway-native");
     const { inspectManagedMemory, memoryBlockReason } = await import("./omp/managed-memory");
@@ -450,7 +462,8 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     requireMessengerCredentials(config);
     const { gatewayPaths } = await import("./gateway/gateway-protocol");
     const { launchGateway } = await import("./gateway/gateway-native");
-    const status = await launchGateway(config);
+    // Native launch must use the same config that selected (or ruled out) a release.
+    const status = await launchGateway(config, sourceHash);
     const paths = gatewayPaths(config);
     printJson({ ...status, gatewaySocketPath: paths.socketPath, gatewayLogPath: paths.logPath,
       note: "Gateway owns messenger transports. Explicit start may return while initialization is checking/running or blocked. head.ready requires verified native high/middle/low presets; head.initialization reports setup/recovery state separately from approval-reconciled intake readiness. Ordinary input remains durably queued until initialization completes." });

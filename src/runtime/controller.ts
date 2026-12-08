@@ -372,6 +372,7 @@ interface HeadRestart extends GatewayRestartRequest {
   sessionId: string;
   sessionFile: string;
   stopBoundary?: string | null;
+  releaseUpdate?: Inbound["releaseUpdate"];
   state: "checking" | "acknowledging" | "checkpoint-blocked" | "handoff" | "accepted" | "refused" | "uncertain" | "failed" | "ready";
   checkpoint?: {
     goalSourceId?: string;
@@ -5900,7 +5901,9 @@ export class Superagent {
 
   private refuseRestart(restart: HeadRestart, text: string): void {
     this.store.settle(restart.inputId, "cancelled");
-    this.restartResult(restart, `Gateway AND HEAD restart refused. ${text} No process was stopped; any confirmed checkpoint remains in the original native session.`);
+    this.restartResult(restart, restart.releaseUpdate
+      ? `Superagent v${restart.releaseUpdate.version} update refused. ${text} No process was stopped.`
+      : `Gateway AND HEAD restart refused. ${text} No process was stopped; any confirmed checkpoint remains in the original native session.`);
     this.saveRestart({ ...restart, state: "refused" }, false);
   }
 
@@ -5917,6 +5920,14 @@ export class Superagent {
     if (this.store.getMeta(`head:restart:${input.id}`)) return false;
     const prior = this.restartFence();
     const live = this.live.get("main");
+    const update = input.releaseUpdate;
+    if (update && (input.route.platform !== "discord" || !this.isDm(input.route)
+      || input.messageId !== null || !input.interactionId || input.pickerSelection || input.reply || input.unresolvedReply
+      || input.id !== `discord:${input.route.accountId}:interaction:${input.interactionId}`
+      || command.argument !== "superagent-release" || this.config.discord?.releaseUpdates !== true)) {
+      this.controlReply(input, "Superagent update refused: only the configured Discord owner can select an update in the authorized DM. Nothing was stopped.", "cancelled");
+      return false;
+    }
     // Only a *new* owner command can supersede a restart that stopped before
     // handoff: a checkpoint whose final idle readback was negative, or one that
     // failed before any Gateway receipt. Never repeat an ambiguous handoff.
@@ -5926,8 +5937,8 @@ export class Superagent {
       && prior.stopBoundary === this.store.getMeta("gateway:operator-stop")
       && !this.store.getMeta(`gateway:restart:${prior.requestId}`);
     const blockedCheckpoint = supersedable ? prior?.checkpoint : undefined;
-    if (command.argument || !this.adapters.requestRestart || prior && !supersedable) {
-      this.controlReply(input, `Gateway AND HEAD restart refused. ${command.argument ? "Use /restart with no arguments."
+    if ((command.argument && !update) || !this.adapters.requestRestart || prior && (update || !supersedable)) {
+      this.controlReply(input, `Gateway AND HEAD restart refused. ${command.argument && !update ? "Use /restart with no arguments."
         : !this.adapters.requestRestart ? "The managed Gateway restart transport is unavailable." : "An earlier restart is still held; inspect its original checkpoint/lifecycle receipt."} No process was stopped.`, "cancelled");
       return false;
     }
@@ -5937,7 +5948,8 @@ export class Superagent {
     }
     const restart: HeadRestart = { requestId: crypto.randomUUID(), inputId: input.id,
       ackOutputId: `${input.id}:restart-ack`, ownerPid: process.pid, sessionId: live.sessionId,
-      sessionFile: this.headSessionFile(), state: "checking", checkpoint: blockedCheckpoint };
+      sessionFile: this.headSessionFile(), state: "checking", checkpoint: blockedCheckpoint,
+      ...(update && { releaseUpdate: update }) };
     restart.stopBoundary = this.store.getMeta("gateway:operator-stop");
     // Reserve the entire service synchronously, before native reads, deliveries,
     // lane dispatch or a second owner command can cross an asynchronous boundary.
@@ -5948,11 +5960,11 @@ export class Superagent {
     return true;
   }
 
-  private async checkpointRestart(restart: HeadRestart): Promise<HeadRestart> {
+  private async checkpointRestart(restart: HeadRestart, idleSnapshot?: RuntimeState): Promise<HeadRestart> {
     this.assertRestartCurrent(restart);
     const head = this.live.get("main");
     if (!head || !this.current(head)) throw new Error("The original HEAD connection is unavailable");
-    const before = await this.state(head);
+    const before = idleSnapshot ?? await this.state(head);
     this.assertRestartCurrent(restart);
     if (before.hostPid !== restart.ownerPid || before.sessionId !== restart.sessionId || before.sessionFile !== restart.sessionFile)
       throw new Error("The original HEAD identity changed");
@@ -5981,6 +5993,9 @@ export class Superagent {
       this.assertRestartCurrent(restart);
       this.saveRestart(restart);
     }
+    // A release update records the original resident receipts but never uses
+    // the explicit /restart authority to interrupt active work.
+    if (idleSnapshot) return restart;
     // Cancel only this HEAD's original cards. Lane cards and executions remain
     // owned by their unchanged Hosts and are reconciled on replacement attachment.
     for (const approval of this.store.approvals("main")) {
@@ -6060,22 +6075,25 @@ export class Superagent {
     return restart;
   }
 
-  private async restartIdle(restart: HeadRestart): Promise<boolean> {
-    if (this.restartFence()?.requestId !== restart.requestId || this.restartControllerBusy()) return false;
+  private async restartIdle(restart: HeadRestart): Promise<RuntimeState | null> {
+    if (this.restartFence()?.requestId !== restart.requestId || this.restartControllerBusy()) return null;
     const live = this.live.get("main");
-    if (!live || !this.current(live)) return false;
+    if (!live || !this.current(live)) return null;
     const state = await this.state(live);
     return state.isSettled && !state.isStreaming && state.isCompacting === false && state.queuedMessageCount === 0
       && state.hasPendingAsyncWork === false && state.hasOwnedRunningWork === false
       && Array.isArray(state.pendingUiRequests) && state.pendingUiRequests.length === 0
       && (state.goal === null || state.goal?.enabled === false)
-      && state.hostPid === restart.ownerPid && state.sessionId === restart.sessionId && state.sessionFile === restart.sessionFile;
+      && state.hostPid === restart.ownerPid && state.sessionId === restart.sessionId && state.sessionFile === restart.sessionFile
+      ? state : null;
   }
 
   private matchingRestart(restart: HeadRestart, receipt: GatewayRestartRecord): boolean {
     return receipt.requestId === restart.requestId && receipt.inputId === restart.inputId
       && receipt.ackOutputId === restart.ackOutputId && receipt.headPid === restart.ownerPid
-      && receipt.sessionId === restart.sessionId && receipt.sessionFile === restart.sessionFile;
+      && receipt.sessionId === restart.sessionId && receipt.sessionFile === restart.sessionFile
+      && receipt.releaseUpdate?.version === restart.releaseUpdate?.version
+      && receipt.releaseUpdate?.sha256 === restart.releaseUpdate?.sha256;
   }
 
   private async runHeadRestart(input: InputRecord): Promise<void> {
@@ -6089,7 +6107,9 @@ export class Superagent {
         restart = { ...restart, state: "acknowledging" };
         this.saveRestart(restart);
         this.store.settle(input.id, "done", { id: restart.ackOutputId,
-          text: "Preparing to replace Gateway AND HEAD and restore the same native session and transcript. Independent lanes stay running. This is an ACK, not restart completion; new work is held until replacement readiness is verified." });
+          text: restart.releaseUpdate
+            ? `Superagent v${restart.releaseUpdate.version}: update requested for this instance. HEAD must be idle; independent lanes stay running. This is an ACK, not completion.`
+            : "Preparing to replace Gateway AND HEAD and restore the same native session and transcript. Independent lanes stay running. This is an ACK, not restart completion; new work is held until replacement readiness is verified." });
       }
       await this.flushOutputs(physicalRouteKey(input.route));
       const ack = this.store.output(restart.ackOutputId);
@@ -6110,21 +6130,36 @@ export class Superagent {
       }
       if (this.stopped) return;
       this.assertRestartCurrent(restart);
-      restart = await this.checkpointRestart(restart);
-      this.assertRestartCurrent(restart);
-      // A foreground abort does not reap root-owned background jobs. A
-      // cancelled job row alone is not evidence its process has exited.
-      const reaped = this.adapters.reapHeadJobs ? await this.adapters.reapHeadJobs(restart) : true;
-      this.assertRestartCurrent(restart);
-      const idle = reaped && await this.restartIdle(restart);
-      this.assertRestartCurrent(restart);
-      if (!idle) {
+      if (restart.releaseUpdate) {
         const head = this.live.get("main");
-        const actual = head ? this.nativeStatus(await this.state(head)) : "original HEAD is unavailable";
+        const idle = head && !head.input && !head.admitted.size && !head.headJobOwners?.size
+          && !this.headStopping && !this.headCompaction && !this.headRecoveryActive()
+          && !this.initializationHoldsHead() && !this.store.approvals("main").length
+          && await this.restartIdle(restart);
         this.assertRestartCurrent(restart);
-        this.saveRestart({ ...restart, state: "checkpoint-blocked" });
-        this.restartResult(restart, `Restart checkpoint is held: ${actual}. No shutdown was requested. After the remaining native work or controller mutation settles, send a new /restart. Queued intake and uncertain effects remain preserved.`);
-        return;
+        if (idle) restart = await this.checkpointRestart(restart, idle);
+        const stillIdle = idle && await this.restartIdle(restart);
+        this.assertRestartCurrent(restart);
+        if (!stillIdle) {
+          this.refuseRestart(restart, "HEAD is busy or its idle state is unconfirmed. After the work settles, use /update in the owner DM.");
+          return;
+        }
+      } else {
+        restart = await this.checkpointRestart(restart);
+        this.assertRestartCurrent(restart);
+        // A foreground abort does not reap root-owned background jobs.
+        const reaped = this.adapters.reapHeadJobs ? await this.adapters.reapHeadJobs(restart) : true;
+        this.assertRestartCurrent(restart);
+        const idle = reaped && await this.restartIdle(restart);
+        this.assertRestartCurrent(restart);
+        if (!idle) {
+          const head = this.live.get("main");
+          const actual = head ? this.nativeStatus(await this.state(head)) : "original HEAD is unavailable";
+          this.assertRestartCurrent(restart);
+          this.saveRestart({ ...restart, state: "checkpoint-blocked" });
+          this.restartResult(restart, `Restart checkpoint is held: ${actual}. No shutdown was requested. After the remaining native work or controller mutation settles, send a new /restart. Queued intake and uncertain effects remain preserved.`);
+          return;
+        }
       }
       restart = { ...restart, state: "handoff" };
       this.saveRestart(restart);
@@ -6162,6 +6197,11 @@ export class Superagent {
           || current.ownerPid !== restart.ownerPid || current.sessionId !== restart.sessionId
           || current.sessionFile !== restart.sessionFile
           || !["checking", "acknowledging", "checkpoint-blocked"].includes(current.state)) return;
+        if (current.releaseUpdate && this.store.output(current.ackOutputId)?.state === "sent") {
+          this.refuseRestart(current, "HEAD idle state could not be verified. Use /update to request a new attempt.");
+          this.report(error);
+          return;
+        }
         const output = this.restartOutput(current, "Restart checkpoint could not be confirmed. Inspect the original HEAD ownership, native work and cancelled approval receipts. Intake remains durable and held; no shutdown or prompt replay was attempted. Send a new /restart to retry the checkpoint.");
         if (this.store.recordRestartCheckpointFailure(fence, current.stopBoundary ?? null,
           JSON.stringify({ ...current, state: "failed" }), output)) this.report(error);
@@ -6393,6 +6433,10 @@ export class Superagent {
         const owner = JSON.parse(this.store.getMeta("gateway:head") ?? "null") as { pid: number; sessionId: string; sessionFile: string } | null;
         if (actual.hostPid !== process.pid || actual.hostPid !== owner?.pid || actual.sessionId !== restart.sessionId
           || actual.sessionFile !== restart.sessionFile || owner?.sessionId !== restart.sessionId || owner.sessionFile !== restart.sessionFile) return;
+        if (restart.releaseUpdate) {
+          this.refuseRestart(restart, "The predecessor exited before accepting the update. Use /update to select the release again.");
+          return;
+        }
         // A pre-handoff crash has no lifecycle effect to replay. Rebind only to
         // the exact supervised replacement of the same native session. Existing
         // output IDs keep a sent ACK sent; ambiguous ACKs remain held.
@@ -6420,13 +6464,32 @@ export class Superagent {
         && !this.pidAlive(receipt.gatewayPid);
       if (!replacement) return;
       if (receipt.state === "started" && this.initialization?.state === "complete" && this.initialization.sessionId === actual.sessionId) {
+        if (restart.releaseUpdate && !restart.checkpoint) {
+          this.saveRestart({ ...restart, state: "failed" });
+          this.restartResult(restart, "The release update has no native checkpoint to verify. The previous version remains selected for the next start.");
+          return;
+        }
         if (restart.checkpoint && !matchesRestartSelection(restart.checkpoint, actual)) {
           this.saveRestart({ ...restart, state: "failed" });
           this.restartResult(restart, "Replacement HEAD model/effort differs from its checkpoint. Intake remains held; inspect session settings. No goal or prompt was replayed.");
           return;
         }
+        if (restart.releaseUpdate) {
+          // The Gateway owns the active release pointer. Keep the fence and
+          // withhold success until its exact acknowledgement is durable.
+          const active = this.store.getMeta("gateway:active-release");
+          const selected = active ? JSON.parse(active) as { requestId?: string; target?: Inbound["releaseUpdate"] } : null;
+          if (selected?.requestId !== restart.requestId || !isDeepStrictEqual(selected.target, restart.releaseUpdate)) {
+            const key = `head:release-ready:${restart.requestId}`;
+            const ready = JSON.stringify({ gatewayPid: receipt.successorPid, headPid: receipt.replacementPid });
+            if (this.store.getMeta(key) !== ready) this.store.setMeta(key, ready);
+            return;
+          }
+        }
         this.store.settle(restart.inputId, "done");
-        this.restartResult(restart, "Gateway AND HEAD were replaced and the replacement HEAD is initialized and ready. The same native session, transcript and original conversation route were restored; no model turn was used for /restart.");
+        this.restartResult(restart, restart.releaseUpdate
+          ? `Superagent was updated to v${restart.releaseUpdate.version}. Gateway and HEAD are ready, and the same native session and transcript were restored.`
+          : "Gateway AND HEAD were replaced and the replacement HEAD is initialized and ready. The same native session, transcript and original conversation route were restored; no model turn was used for /restart.");
         this.saveRestart({ ...restart, state: "ready" }, false);
         const source = this.restartGoalSource(live, restart);
         if (source && actual.goal?.goal?.status === "paused" && actual.goal.goal.id === restart.checkpoint?.goalId

@@ -7,7 +7,7 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-use crate::store::Store;
+use crate::{release::{TARGET_ENV, ULW_ROOT_ENV}, store::Store};
 
 use super::{
     LifecycleConfig,
@@ -24,7 +24,10 @@ use super::{
 
 // Budget for serial session, stock CLI and memory probes (130s combined),
 // plus runner bootstrap/config loading. Predecessor exit has its own deadline.
-pub(super) const PREPARATION_TIMEOUT: Duration = Duration::from_secs(150);
+const PREPARATION_TIMEOUT: Duration = Duration::from_secs(150);
+pub(super) fn preparation_timeout(record: &Record) -> Duration {
+    if record.release_update.is_some() { PREPARATION_TIMEOUT * 2 } else { PREPARATION_TIMEOUT }
+}
 const PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(90);
 const GATEWAY_TIMEOUT: Duration = Duration::from_secs(45);
 const STATUS_POLL: Duration = Duration::from_millis(50);
@@ -192,6 +195,7 @@ pub async fn restart_runner(config: &LifecycleConfig, id: &str) -> Result<()> {
         )?;
         restart::validate_identity(config, &record, &plan, &session_file)?;
         restart::validate_config(config, &plan)?;
+        restart::validate_runtime(config, &record, &plan)?;
         ensure!(
             get_meta(&db, ACTIVE)?.as_deref() == Some(id),
             "Restart is not the active owned intent"
@@ -306,6 +310,7 @@ async fn spawn_successor(
 }
 
 pub async fn launch(config: &LifecycleConfig) -> Result<Value> {
+    config.validate_spawned_config()?;
     config.preflight_memory().await?;
     if let Some(status) = status_or_recorded_stale(config).await? {
         return Ok(status);
@@ -331,19 +336,28 @@ fn spawn_gateway(config: &LifecycleConfig, request: Option<&str>) -> Result<Chil
 
 pub(super) fn spawn_runner(
     config: &LifecycleConfig,
-    request: &str,
-    config_hash: &str,
+    record: &Record,
+    plan: &Plan,
 ) -> Result<Child> {
     let mut command = detached(ChildKind::RestartRunner, &log(&config.gateway_log)?)?;
     command
         .arg("--config")
         .arg(&config.path)
         .arg("--restart-request")
-        .arg(request)
+        .arg(&record.request.request_id)
         .arg("--state-dir")
         .arg(&config.state_dir)
-        .env(RUNNER_CONFIG_ENV, config_hash)
+        .env(RUNNER_CONFIG_ENV, &plan.config_hash)
+        .env_remove(TARGET_ENV)
         .current_dir(&config.cwd);
+    if let Some(target) = &record.release_update {
+        command.env(TARGET_ENV, serde_json::to_string(target)?);
+        if let Some(root) = &plan.release_ulw_root {
+            command.env(ULW_ROOT_ENV, root);
+        } else {
+            command.env_remove(ULW_ROOT_ENV);
+        }
+    }
     Ok(Command::from(command).spawn()?)
 }
 

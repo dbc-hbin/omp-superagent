@@ -1,10 +1,11 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::Duration;
 
 use axum::{
     Json, Router,
-    body::to_bytes,
+    body::{Body, to_bytes},
     extract::{Request, State as AxumState},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -13,7 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     task::JoinHandle,
     time,
 };
@@ -41,6 +42,8 @@ mod history_gap_tests;
 mod model_picker_tests;
 #[path = "tests/presence.rs"]
 mod presence_tests;
+#[path = "tests/releases.rs"]
+mod release_tests;
 #[path = "tests/work_threads.rs"]
 mod work_thread_tests;
 
@@ -66,9 +69,16 @@ struct RestFixture {
     emitted: mpsc::UnboundedSender<(String, Value)>,
     last_card: Arc<SyncMutex<Value>>,
     responses: Responses,
+    dm_post_receipts: DmPostReceipts,
 }
 
 type Responses = Arc<SyncMutex<HashMap<String, (StatusCode, Value)>>>;
+type DmPostReceipts = Arc<SyncMutex<VecDeque<DmPostReceipt>>>;
+
+enum DmPostReceipt {
+    Held(&'static str, oneshot::Receiver<()>),
+    Streaming429 { started: oneshot::Sender<()>, finish: oneshot::Receiver<()> },
+}
 
 async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> Response {
     let path = request.uri().path().to_owned();
@@ -82,33 +92,65 @@ async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> R
     // A multipart upload is recorded as raw text so its payload_json stays observable.
     let body: Value = serde_json::from_slice(&bytes)
         .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
-    if path.starts_with("/interactions/") {
-        assert!(
-            !authorized,
-            "the interaction token does not authorize sending a bot credential"
-        );
+    if path.starts_with("/interactions/") || path.starts_with("/webhooks/") {
+        assert!(!authorized, "interaction effects do not use the bot credential");
         fixture.emitted.send((path, body)).unwrap();
+        if let Some((status, value)) = fixture.responses.lock().unwrap().get(&target) {
+            return (*status, Json(value.clone())).into_response();
+        }
         return StatusCode::NO_CONTENT.into_response();
     }
     if !authorized {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if let Some((status, value)) = fixture.responses.lock().unwrap().get(&target) {
-        if method == "PUT" && (path.contains("/reactions/") || path.contains("/thread-members/"))
+    let override_response = fixture.responses.lock().unwrap().get(&target).cloned();
+    if let Some((status, value)) = override_response {
+        let hold_receipt = method == "POST" && path == "/channels/99/messages" && status == StatusCode::TOO_MANY_REQUESTS;
+        if method == "POST" && matches!(path.as_str(), "/users/@me/channels" | "/channels/99/messages") {
+            fixture.emitted.send((path, body)).unwrap();
+        } else if method == "PUT" && (path.contains("/reactions/") || path.contains("/thread-members/"))
             || method == "POST" && path.ends_with("/threads")
             || method == "GET"
                 && (status.is_server_error()
-                    || *status == StatusCode::TOO_MANY_REQUESTS
+                    || status == StatusCode::TOO_MANY_REQUESTS
                     || path.starts_with("/users/") && path != "/users/@me")
         {
             drop(fixture.emitted.send((path, Value::Null)));
         }
-        return (*status, Json(value.clone())).into_response();
+        let retry_after = value["retry_after_header"].as_str().map(|delay| delay.parse().unwrap());
+        let receipt = if hold_receipt { fixture.dm_post_receipts.lock().unwrap().pop_front() } else { None };
+        let mut response = match receipt {
+            Some(DmPostReceipt::Streaming429 { started, finish }) => {
+                let mut first = value.to_string();
+                let tail = first.split_off(1);
+                let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(first)])
+                    .chain(futures_util::stream::once(async move {
+                        let _ = started.send(());
+                        let _ = finish.await;
+                        Ok(tail)
+                    }));
+                (status, Body::from_stream(stream)).into_response()
+            }
+            held => {
+                if let Some(DmPostReceipt::Held(_, receipt)) = held {
+                    let _ = receipt.await;
+                }
+                (status, Json(value)).into_response()
+            }
+        };
+        if let Some(header) = retry_after {
+            response.headers_mut().insert("retry-after", header);
+        }
+        return response;
     }
     let result = match (method.as_str(), path.as_str()) {
         ("GET", "/gateway/bot") => json!({"url": fixture.socket, "shards": 1,
             "session_start_limit":{"total":1000,"remaining":1000,"reset_after":86_400_000_u64,"max_concurrency":1}}),
         ("GET", "/users/@me") => json!({"id":"71","bot":true}),
+        ("POST", "/users/@me/channels") => {
+            fixture.emitted.send((path, body)).unwrap();
+            json!({"id":"99", "type":1, "recipients":[{"id":"42"}]})
+        }
         ("GET", "/channels/90") => {
             json!({"id":"90", "guild_id":"77", "type":11, "parent_id":"88", "name":"task thread"})
         }
@@ -160,11 +202,15 @@ async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> R
             } else if content.starts_with("deadline second") {
                 time::sleep(Duration::from_secs(14)).await;
             }
-            // Split parts get distinct receipts so the stored first ID is observable.
-            let id = content
-                .strip_prefix("segment ")
-                .and_then(|rest| rest.get(..1))
-                .map_or_else(|| "700".to_owned(), |part| format!("80{part}"));
+            // Split parts and interleaved cards get distinguishable receipts.
+            let receipt = fixture.dm_post_receipts.lock().unwrap().pop_front();
+            let id = if let Some(DmPostReceipt::Held(id, _)) = &receipt {
+                (*id).to_owned()
+            } else {
+                content.strip_prefix("segment ")
+                    .and_then(|rest| rest.get(..1))
+                    .map_or_else(|| "700".to_owned(), |part| format!("80{part}"))
+            };
             let mut remote = json!({"id":id, "channel_id":"99", "author":{"id":"71","bot":true},
                 "components":body.get("components").cloned().unwrap_or_else(|| json!([])) });
             if body.as_str().is_some_and(|body| body.contains("filename=\"result.bin\"")) {
@@ -172,6 +218,9 @@ async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> R
                     "size":4,"url":"https://cdn.discordapp.com/attachments/99/364/result.bin"}]);
             }
             *fixture.last_card.lock().unwrap() = remote.clone();
+            if let Some(DmPostReceipt::Held(_, receipt)) = receipt {
+                let _ = receipt.await;
+            }
             remote
         }
         ("GET", "/channels/99/messages/700") => fixture.last_card.lock().unwrap().clone(),
@@ -300,7 +349,14 @@ async fn discord_fixture(config: Value) -> (
     (temporary, store, hub, ws, observed, last_card, server)
 }
 
-async fn discord_fixture_with_store(mut config: Value, store: &Arc<Store>) -> (
+async fn discord_fixture_with_store(config: Value, store: &Arc<Store>) -> (
+    Arc<Hub>, TcpListener, mpsc::UnboundedReceiver<(String, Value)>,
+    Arc<SyncMutex<Value>>, JoinHandle<()>, Responses, Arc<State>,
+) {
+    discord_fixture_with_dm_receipts(config, store, DmPostReceipts::default()).await
+}
+
+async fn discord_fixture_with_dm_receipts(mut config: Value, store: &Arc<Store>, dm_post_receipts: DmPostReceipts) -> (
     Arc<Hub>, TcpListener, mpsc::UnboundedReceiver<(String, Value)>,
     Arc<SyncMutex<Value>>, JoinHandle<()>, Responses, Arc<State>,
 ) {
@@ -323,6 +379,7 @@ async fn discord_fixture_with_store(mut config: Value, store: &Arc<Store>) -> (
         emitted,
         last_card: Arc::clone(&last_card),
         responses: Arc::clone(&responses),
+        dm_post_receipts,
     });
     let server: JoinHandle<()> = tokio::spawn(async move {
         axum::serve(http, router).await.unwrap();
@@ -350,6 +407,7 @@ async fn discord_fixture_with_store(mut config: Value, store: &Arc<Store>) -> (
                 cards: Cards::default(),
                 purpose_lock: Mutex::new(()),
                 presence: Presence::default(),
+                releases: releases::ReleaseUpdates::new()?,
             }),
             task: Mutex::new(None),
         };

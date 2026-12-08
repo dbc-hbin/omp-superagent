@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-use crate::store::Store;
+use crate::{release::{Target, ULW_ROOT_ENV}, store::Store};
 
 use super::{
     LifecycleConfig, config::same_path, fs::Endpoint, host_rpc::Head, stock_ops::session_id,
@@ -62,6 +62,8 @@ pub(super) struct Record {
     pub session_id: String,
     pub session_file: PathBuf,
     pub state: Stage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_update: Option<Target>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub successor_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -71,7 +73,7 @@ pub(super) struct Record {
 }
 
 impl Record {
-    pub fn accept(request: Request, head: &Head) -> Self {
+    pub fn accept(request: Request, head: &Head, release_update: Option<Target>) -> Self {
         Self {
             request,
             gateway_pid: std::process::id(),
@@ -79,6 +81,7 @@ impl Record {
             session_id: head.session_id.clone(),
             session_file: head.session_file.clone(),
             state: Stage::Accepted,
+            release_update,
             successor_pid: None,
             replacement_pid: None,
             reason: None,
@@ -95,6 +98,8 @@ pub(super) struct Plan {
     pub normalized_config_hash: String,
     pub socket: Endpoint,
     pub head: Head,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_ulw_root: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,7 +121,22 @@ impl Plan {
             && self.state_dir == prepared.state_dir
             && self.config_hash == prepared.config_hash
             && self.normalized_config_hash == prepared.normalized_config_hash
+            && self.release_ulw_root == prepared.release_ulw_root
     }
+}
+
+pub(super) fn validate_runtime(config: &LifecycleConfig, record: &Record, plan: &Plan) -> Result<()> {
+    if let Some(target) = &record.release_update {
+        let ulw_root = std::env::var_os(ULW_ROOT_ENV).map(PathBuf::from);
+        ensure!(
+            config.release_updates
+                && target.version == env!("OMP_SUPERAGENT_VERSION")
+                && same_path(&target.root(&config.state_dir), &config.root)
+                && plan.release_ulw_root == ulw_root,
+            "Release process does not match the exact authorized staged installation"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn meta<T: serde::de::DeserializeOwned>(value: Option<String>) -> Result<Option<T>> {

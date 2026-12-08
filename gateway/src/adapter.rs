@@ -187,6 +187,38 @@ impl Context {
     pub(crate) fn discord_intake(&self) -> DiscordIntake<'_> {
         DiscordIntake(&self.store)
     }
+
+    pub(crate) async fn discord_release_db<T: Send + 'static>(
+        &self, action: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        ensure!(self.platform == "discord", "Discord release crossed platform boundary");
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || action(&store)).await?
+    }
+
+    pub(crate) async fn admit_discord_release(
+        &self, selection: String, input: Value, deadline: tokio::time::Instant,
+        active: impl Fn() -> bool + Send + 'static,
+    ) -> Result<bool> {
+        let route = &input["route"];
+        ensure!(route["platform"] == "discord", "Discord release crossed platform boundary");
+        self.rooms.owner_route(route)?;
+        let hub = self.hub()?;
+        let ready = self.ready.clone();
+        self.discord_release_db(move |store| {
+            let accepted = store.admit_discord_release(&selection, input, deadline, || {
+                if !active() {
+                    return Ok(false);
+                }
+                ensure!(*ready.borrow(), "Gateway admission not ready");
+                Ok(true)
+            })?;
+            if accepted {
+                hub.changed.notify_one();
+            }
+            Ok(accepted)
+        }).await
+    }
     pub(crate) fn discord_peers(&self) -> crate::store::discord_peers::DiscordPeers<'_> {
         crate::store::discord_peers::DiscordPeers(&self.store)
     }

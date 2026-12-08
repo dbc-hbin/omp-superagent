@@ -37,7 +37,7 @@ struct Failure {
     retry_after: Option<f64>,
 }
 
-/// Thread rejection diagnostics are optional and must be bounded.
+/// Optional release and thread failure details must be bounded.
 const FAILURE_BODY_LIMIT: usize = 4 * 1024;
 const FAILURE_BODY_WAIT: Duration = Duration::from_secs(5);
 
@@ -152,6 +152,24 @@ impl Rest {
         decode(check(send(request).await?, None, false).await?).await
     }
 
+    /// Release traffic gates retries only on an actual 429 from the POST being made.
+    pub(super) async fn release_post_response<T: DeserializeOwned>(
+        request: RequestBuilder, fallback_ms: u64,
+    ) -> Effect<T> {
+        let response = send(request).await?;
+        if response.status() != StatusCode::TOO_MANY_REQUESTS {
+            return decode(check(response, None, false).await?).await;
+        }
+        let millis = |secs| Duration::try_from_secs_f64(secs).ok()
+            .and_then(|duration| u64::try_from(duration.as_nanos().div_ceil(1_000_000)).ok());
+        let header = retry_after_header(&response).and_then(millis);
+        let body = timeout_at(Instant::now() + FAILURE_BODY_WAIT, failure_body(response)).await
+            .ok().flatten().and_then(|value| value.retry_after).and_then(millis);
+        let mut error = EffectError::rejected("Discord REST request rejected (429)");
+        error.retry_after_ms = Some(body.max(header).unwrap_or(fallback_ms));
+        Err(error)
+    }
+
     /// Report Discord's numeric rejection code for a thread creation, not its free text.
     pub(super) async fn thread_creation_response<T: DeserializeOwned>(
         request: RequestBuilder,
@@ -177,16 +195,17 @@ impl Rest {
         check(send(request).await?, None, false).await.map(|_| ())
     }
 
+    pub(super) fn valid_receipt(interaction: &Interaction) -> bool {
+        snowflake(&interaction.id)
+            && !interaction.token.is_empty()
+            && interaction.token.len() <= 512
+            && interaction.token.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+    }
+
     pub async fn callback(&self, interaction: &Interaction, body: Value) -> Effect<()> {
         // The URL is a per-interaction credential; never put it in diagnostics.
-        if !snowflake(&interaction.id)
-            || interaction.token.is_empty()
-            || interaction.token.len() > 512
-            || !interaction
-                .token
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
-        {
+        if !Self::valid_receipt(interaction) {
             return Err(EffectError::rejected("Invalid Discord interaction receipt"));
         }
         Self::empty(
@@ -205,6 +224,17 @@ impl Rest {
         self.callback(interaction, json!({
             "type": 4, "data": { "content": text, "flags": 64, "allowed_mentions": no_mentions() }
         })).await
+    }
+
+    pub(super) async fn finish_ephemeral(&self, interaction: &Interaction, text: &str) -> Effect<()> {
+        if !Self::valid_receipt(interaction) || !snowflake(&interaction.application_id) {
+            return Err(EffectError::rejected("Invalid Discord interaction receipt"));
+        }
+        Self::empty(self.client.patch(format!(
+            "{}/webhooks/{}/{}/messages/@original", self.api, interaction.application_id, interaction.token,
+        )).timeout(Duration::from_secs(5)).json(&json!({
+            "content": text, "allowed_mentions": no_mentions(),
+        }))).await
     }
 }
 
@@ -225,6 +255,10 @@ async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Effect<T> {
         .map_err(|_| broken("Discord REST response could not be verified"))
 }
 
+fn retry_after_header(response: &reqwest::Response) -> Option<f64> {
+    response.headers().get("retry-after")?.to_str().ok()?.parse().ok()
+}
+
 async fn check(
     response: reqwest::Response,
     deadline: Option<Instant>,
@@ -241,11 +275,7 @@ async fn check(
             status.as_u16()
         ));
         if retry {
-            let header = response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<f64>().ok());
+            let header = retry_after_header(&response);
             // The status confirms rejection even if the delay is unavailable.
             let retry_delay = async {
                 response
@@ -263,7 +293,7 @@ async fn check(
         } else if report_discord_code {
             let body_deadline = Instant::now() + FAILURE_BODY_WAIT;
             let limit = deadline.map_or(body_deadline, |limit| limit.min(body_deadline));
-            if let Ok(Some(code)) = timeout_at(limit, thread_failure_code(response)).await {
+            if let Ok(Some(Failure { code: Some(code), .. })) = timeout_at(limit, failure_body(response)).await {
                 error.message =
                     format!("Discord REST request rejected ({}, code {code})", status.as_u16());
             }
@@ -276,8 +306,7 @@ async fn check(
     )))
 }
 
-/// Reads only the code from a bounded error body.
-async fn thread_failure_code(mut response: reqwest::Response) -> Option<u64> {
+async fn failure_body(mut response: reqwest::Response) -> Option<Failure> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
         if body.len() + chunk.len() > FAILURE_BODY_LIMIT {
@@ -285,7 +314,7 @@ async fn thread_failure_code(mut response: reqwest::Response) -> Option<u64> {
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice::<Failure>(&body).ok()?.code
+    serde_json::from_slice(&body).ok()
 }
 
 #[cfg(test)]
@@ -294,6 +323,28 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[tokio::test]
+    async fn release_429_keeps_the_header_when_optional_failure_body_is_oversized() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().fallback(|request: axum::extract::Request| async move {
+            let message = if request.uri().path() == "/oversized" {
+                "x".repeat(FAILURE_BODY_LIMIT)
+            } else {
+                String::new()
+            };
+            (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "2")],
+                axum::Json(json!({"retry_after": 9, "message": message}))).into_response()
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for (path, expected) in [("valid", 9_000), ("oversized", 2_000)] {
+            let request = Client::new().post(format!("{url}/{path}")).timeout(Duration::from_secs(10));
+            let error = Rest::release_post_response::<Value>(request, 900_000).await.unwrap_err();
+            assert_eq!((error.certainty, error.retry_after_ms), ("rejected", Some(expected)));
+        }
+        server.abort();
+    }
 
     #[tokio::test]
     async fn rate_limit_remains_rejected_when_its_body_misses_the_deadline() {

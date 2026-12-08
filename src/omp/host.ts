@@ -19,7 +19,7 @@ import type { DialogResponse, LanePresetSnapshot, LocalHostIdentity } from "../c
 import type { WorkerHostProfile } from "../worker/worker-profile";
 import { matchesWorkerCheckoutDirectory, matchesWorkerCheckoutProof, type WorkerCheckoutPin } from "../worker/worker-checkout";
 import { WORKER_MEMORY_PROFILE_ENV, type WorkerMemoryBinding } from "../worker/worker-memory-storage";
-import { activeManagedUlw, managedUlwLaunch, MANAGED_ULW_ENV, MANAGED_ULW_FIXTURE_ENV, MANAGED_ULW_FIXTURE_ROOT_ENV, validateManagedUlwPackage } from "./managed-super";
+import { activeManagedUlw, managedUlwLaunch, MANAGED_ULW_ENV, MANAGED_ULW_FIXTURE_ENV, MANAGED_ULW_FIXTURE_ROOT_ENV, RELEASE_ULW_ROOT_ENV, validateManagedUlwPackage } from "./managed-super";
 
 const CONNECT_TIMEOUT_MS = 5_000;
 const START_TIMEOUT_MS = 30_000;
@@ -417,7 +417,7 @@ export async function buildHostArgs(options: HostOptions, configPath = `${option
 function selectManagedUlw(options: HostOptions): string {
   if (options.worker) return validateManagedUlwPackage(options.worker.managedUlwPath);
   const fixture = options.managedUlwPath ?? options.env[MANAGED_ULW_FIXTURE_ENV];
-  const root = options.managedUlwRoot ?? options.env[MANAGED_ULW_FIXTURE_ROOT_ENV];
+  const root = options.managedUlwRoot ?? options.env[MANAGED_ULW_FIXTURE_ROOT_ENV] ?? options.env[RELEASE_ULW_ROOT_ENV];
   return fixture ? validateManagedUlwPackage(fixture) : activeManagedUlw(root ? { root } : {});
 }
 
@@ -465,7 +465,7 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
     assertWorkerWorkspaceStartup(cwd, options.env.HOME ?? "");
     const env = { ...options.env };
     for (const name of [...PR_REVIEW_GITHUB_ENV,
-      MANAGED_ULW_ENV, MANAGED_ULW_FIXTURE_ENV, MANAGED_ULW_FIXTURE_ROOT_ENV]) delete env[name];
+      MANAGED_ULW_ENV, MANAGED_ULW_FIXTURE_ENV, MANAGED_ULW_FIXTURE_ROOT_ENV, RELEASE_ULW_ROOT_ENV]) delete env[name];
     options = { ...options, cwd, env, managedUlwPath: undefined, managedUlwRoot: undefined };
   }
   // Do not discover, load or preflight Superkit (or persist a global memory

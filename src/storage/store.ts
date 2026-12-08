@@ -199,6 +199,7 @@ const inboundData = (input: Inbound): Inbound => ({
   ...(input.telegramOriginalText === undefined ? {} : { telegramOriginalText: input.telegramOriginalText }),
   ...(input.ownerWrittenPrefix === undefined ? {} : { ownerWrittenPrefix: input.ownerWrittenPrefix }),
   ...(input.interactionId === undefined ? {} : { interactionId: input.interactionId }),
+  ...(input.releaseUpdate === undefined ? {} : { releaseUpdate: input.releaseUpdate }),
   ...(input.invocationId === undefined ? {} : { invocationId: input.invocationId }),
   ...(input.pickerSelection === undefined ? {} : { pickerSelection: input.pickerSelection }),
   ...(input.reply === undefined ? {} : { reply: input.reply }),

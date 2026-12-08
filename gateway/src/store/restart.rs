@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
 use super::{Store, get_meta, json_equal, purpose_request::related_route, set_meta, string};
+use crate::release::{self, ACTIVE_RELEASE};
 
 #[derive(Debug)]
 pub(crate) struct AuthorityError(pub &'static str);
@@ -96,6 +97,7 @@ impl Store {
                     "headPid",
                     "sessionId",
                     "sessionFile",
+                    "releaseUpdate",
                 ]
                 .iter()
                 .any(|key| previous.get(key) != record.get(key))
@@ -104,7 +106,10 @@ impl Store {
             return Err(RESTART_CONFLICT.into());
         }
         if previous.is_none() {
-            validate_restart(&tx, record)?;
+            let input = validate_restart(&tx, record)?;
+            if !json_equal(&input["releaseUpdate"], &record["releaseUpdate"], false) {
+                return Err(RESTART_SOURCE.into());
+            }
         }
         let serialized = serde_json::to_string(record)?;
         set_meta(&tx, &format!("gateway:restart:{id}"), &serialized)?;
@@ -117,6 +122,51 @@ impl Store {
             set_meta(&tx, "gateway:restart", &serialized)?;
         }
         set_meta(&tx, &source_key, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn confirm_release_restart(&self, record: &Value, active: &Value) -> Result<()> {
+        let id = string(record, "requestId")?;
+        let input_id = string(record, "inputId")?;
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if record["state"] != "started" || !record["successorPid"].is_u64()
+            || !record["replacementPid"].is_u64() || record["releaseUpdate"].is_null()
+            || active["requestId"] != id || record["releaseUpdate"] != active["target"]
+            || get_restart(&tx, None)?.as_ref() != Some(record)
+            || get_meta(&tx, "gateway:restart-active")?.is_some_and(|other| !other.is_empty())
+        {
+            return Ok(());
+        }
+        let Some(raw) = get_meta(&tx, "head:restart-fence")?.filter(|raw| !raw.is_empty()) else {
+            return Ok(());
+        };
+        if get_meta(&tx, &format!("head:restart:{input_id}"))?.as_ref() != Some(&raw) {
+            return Ok(());
+        }
+        let fence: Value = serde_json::from_str(&raw)?;
+        let ready: Value = match get_meta(&tx, &format!("head:release-ready:{id}"))? {
+            Some(raw) => serde_json::from_str(&raw)?,
+            None => return Ok(()),
+        };
+        let bootstrap: Value = match get_meta(&tx, "head:preset-bootstrap")? {
+            Some(raw) => serde_json::from_str(&raw)?,
+            None => return Ok(()),
+        };
+        let stop = get_meta(&tx, "gateway:operator-stop")?;
+        if ["requestId", "inputId", "ackOutputId", "sessionId", "sessionFile", "releaseUpdate"]
+            .iter().all(|key| fence[key] == record[key])
+            && fence["ownerPid"] == record["headPid"]
+            && matches!(fence["state"].as_str(), Some("handoff" | "accepted" | "uncertain"))
+            && fence["checkpoint"].is_object()
+            && ready["gatewayPid"] == record["successorPid"]
+            && ready["headPid"] == record["replacementPid"]
+            && fence["stopBoundary"].as_str() == stop.as_deref()
+            && bootstrap["sessionId"] == record["sessionId"] && bootstrap["state"] == "complete"
+        {
+            set_meta(&tx, ACTIVE_RELEASE, &serde_json::to_string(active)?)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -160,7 +210,26 @@ fn validate_restart(db: &Connection, request: &Value) -> Result<Value> {
     }
     let input: Value = serde_json::from_str(&data)?;
     let text = input["text"].as_str().unwrap_or_default();
-    if input["id"] != input_id || js_trim(text) != "/restart" {
+    if input["id"] != input_id {
+        return Err(RESTART_SOURCE.into());
+    }
+    if text == release::COMMAND {
+        let route = &input["route"];
+        let source = super::ingress::recorded_event(db, &format!("message:{input_id}"))?
+            .ok_or(RESTART_SOURCE)?;
+        let original = &source["input"];
+        if source["kind"] != "message" || input["releaseUpdate"].is_null()
+            || route["platform"] != "discord" || !route["guildId"].is_null()
+            || !route["threadId"].is_null() || input["messageId"] != Value::Null
+            || !input["interactionId"].is_string() || original["interactionId"] != input["interactionId"]
+            || original["text"] != release::COMMAND
+            || !json_equal(&original["releaseUpdate"], &input["releaseUpdate"], false)
+            || ["platform", "accountId", "authorityId", "guildId", "channelId", "threadId"]
+                .iter().any(|key| original["route"][key] != route[key])
+        {
+            return Err(RESTART_SOURCE.into());
+        }
+    } else if js_trim(text) != "/restart" || input.get("releaseUpdate").is_some() {
         return Err(RESTART_SOURCE.into());
     }
     if input["route"]["platform"] == "telegram" && input["pickerSelection"].is_null() {

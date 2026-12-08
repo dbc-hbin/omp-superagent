@@ -4,6 +4,7 @@
   { "name": "status", "description": "Inspect Superagent HEAD and this conversation's lane, including while busy." },
   { "name": "repair", "description": "Diagnose Superagent, report, recover if safe, and close the recovery session.", "text": "Leave empty to run. Use answer <ticket> <value> for a pending question, or close to interrupt." },
   { "name": "restart", "description": "Interrupt HEAD work and restart Superagent Gateway and HEAD with the same session and memory." },
+  { "name": "update", "description": "Check for an official Superagent release in the owner DM.", "platforms": ["discord"] },
   { "name": "context", "description": "Inspect Superagent HEAD context without starting a model turn." },
   { "name": "usage", "description": "Show Superagent's OMP quotas or open the saved reset picker.", "text": "Omit to view quotas, or enter reset to choose an account and confirm using one saved reset.",
     "discord": { "description": "Show Superagent's OMP quotas.", "text": false } },

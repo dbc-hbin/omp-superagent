@@ -30,6 +30,7 @@ mod permissions;
 mod picker;
 mod presence;
 mod purposes;
+mod releases;
 mod responses;
 mod rest;
 mod socket;
@@ -75,6 +76,8 @@ struct Config {
     /// even when `requireAddressing` is on, as in a direct chat with this bot.
     #[serde(default)]
     open_channel_ids: HashSet<String>,
+    #[serde(default)]
+    release_updates: bool,
 }
 
 impl Config {
@@ -108,6 +111,7 @@ struct State {
     cards: Cards,
     purpose_lock: Mutex<()>,
     presence: Presence,
+    releases: releases::ReleaseUpdates,
     stopping: AtomicBool,
 }
 
@@ -149,6 +153,7 @@ impl Discord {
                 cards: Cards::default(),
                 purpose_lock: Mutex::new(()),
                 presence: Presence::default(),
+                releases: releases::ReleaseUpdates::new()?,
                 stopping: AtomicBool::new(false),
             }),
             task: Mutex::new(None),

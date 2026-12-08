@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -51,7 +53,7 @@ fn command(data: &Value) -> Option<String> {
 
 impl State {
     pub(super) async fn command_interaction(
-        &self,
+        self: &Arc<Self>,
         interaction: &Interaction,
         ready: bool,
         fresh: bool,
@@ -74,6 +76,9 @@ impl State {
         let Some(text) = interaction.data.as_ref().and_then(command) else {
             return deny("This Superagent command or its options are unsupported or stale; nothing was admitted.").await;
         };
+        if text == "/update" {
+            return self.release_check_command(interaction, ready, fresh).await;
+        }
         if !ready {
             return deny("Superagent is not ready to accept commands; nothing was admitted.").await;
         }

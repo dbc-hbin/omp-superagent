@@ -20,9 +20,10 @@ export async function requireGateway(): Promise<string> {
 
 /** The detached native launcher decides ownership before returning success.
  * Read back its exact PID over the existing private operator protocol. */
-export async function launchGateway(config: Config) {
+export async function launchGateway(config: Config, sourceHash: string) {
   const child = Bun.spawn([await requireGateway(), "launch", "--config", config.path], {
-    env: { ...process.env, OMP_SUPERAGENT_ROOT: root, OMP_SUPERAGENT_BUN: process.execPath },
+    env: { ...process.env, OMP_SUPERAGENT_ROOT: root, OMP_SUPERAGENT_BUN: process.execPath,
+      OMP_SUPERAGENT_GATEWAY_START_CONFIG_SHA256: sourceHash },
     stdin: "ignore", stdout: "pipe", stderr: "inherit",
   });
   const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);

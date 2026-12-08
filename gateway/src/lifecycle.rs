@@ -247,6 +247,7 @@ impl Lifecycle {
                 restart_record::record(store, Some(id))?.context("Missing replacement receipt")?;
             let plan = restart_record::plan(store, id)?.context("Missing replacement plan")?;
             restart_record::validate_config(&self.0.config, &plan)?;
+            restart_record::validate_runtime(&self.0.config, &record, &plan)?;
             ensure!(
                 record.state == Stage::HeadStopped
                     && record.successor_pid == Some(os_process::id())
@@ -259,6 +260,8 @@ impl Lifecycle {
             );
             record.state = Stage::Started;
             record.replacement_pid = Some(head.pid);
+            // Started is the native handoff receipt, not the controller's
+            // preset/selection verification or the default for a future launch.
             restart_record::save(store, &record)?;
             store.set_meta(ACTIVE, "")?;
         }
@@ -267,7 +270,13 @@ impl Lifecycle {
 
     pub(crate) async fn monitor(&self, controller_ready: bool, admission_ready: bool) -> Result<()> {
         self.schedule_maintenance()?;
-        self.reconcile_head(controller_ready, !admission_ready).await
+        self.reconcile_head(controller_ready, !admission_ready).await?;
+        if self.0.controller.get().and_then(Weak::upgrade).is_some_and(|hub| {
+            hub.head_ready() && hub.admission_ready()
+        }) {
+            self.confirm_release_restart()?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn wake_on_ingress(&self) -> Result<()> {

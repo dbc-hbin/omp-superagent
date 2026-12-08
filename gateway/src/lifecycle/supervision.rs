@@ -451,10 +451,14 @@ impl Lifecycle {
                     probe.head.same(&head),
                     EffectError::rejected("Refusing to stop an unowned native host")
                 );
-                if let Some((expected, record)) = restart
-                    && !self.restart_still_authorized(expected, record)?
-                {
-                    return Ok(());
+                if let Some((expected, record)) = restart {
+                    if !self.restart_still_authorized(expected, record)? {
+                        return Ok(());
+                    }
+                    ensure!(
+                        record.release_update.is_none() || probe.idle_for_restart(),
+                        EffectError::rejected("Native HEAD must still be idle for a Superagent update")
+                    );
                 }
                 {
                     let mut state = self.state()?;

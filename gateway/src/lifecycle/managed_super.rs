@@ -83,10 +83,15 @@ impl Ulw {
         let root_fixture = env::var_os(FIXTURE_ROOT)
             .filter(|path| !path.is_empty())
             .map(PathBuf::from);
+        let release_root = env::var_os(crate::release::ULW_ROOT_ENV).map(PathBuf::from);
+        ensure!(
+            release_root.as_ref().is_none_or(|path| path.is_absolute()),
+            "Managed release ULW root must be absolute"
+        );
         let root = match &root_fixture {
             Some(path) if path.is_absolute() => path.clone(),
             Some(path) => env::current_dir()?.join(path),
-            None => config.root.join(manifest.directory),
+            None => release_root.unwrap_or_else(|| config.root.join(manifest.directory)),
         };
         Ok(Self {
             root,
@@ -102,6 +107,10 @@ impl Ulw {
 
     pub fn can_update(&self) -> bool {
         self.package_fixture.is_none()
+    }
+
+    pub fn release_root(&self) -> Option<&Path> {
+        (!self.fixture()).then_some(&self.root)
     }
 
     fn active(&self) -> Result<(Revision, PathBuf)> {
@@ -202,7 +211,7 @@ impl Ulw {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if self.root_fixture {
+        if self.root_fixture || env::var_os(crate::release::ULW_ROOT_ENV).is_some() {
             command.arg("--root").arg(&self.root);
         }
         ensure!(

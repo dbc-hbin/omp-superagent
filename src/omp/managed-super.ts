@@ -19,6 +19,7 @@ const officialReleaseApi = "https://api.github.com/repos/dbc-hbin/omp-superkit/r
 const officialTagApi = /^https:\/\/api\.github\.com\/repos\/dbc-hbin\/omp-superkit\/releases\/tags\/(v[0-9]+\.[0-9]+\.[0-9]+)$/;
 const releaseTokenEnv = "OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN";
 export const MANAGED_ULW_ENV = "OMP_SUPERAGENT_MANAGED_ULW_PATH";
+export const RELEASE_ULW_ROOT_ENV = "OMP_SUPERAGENT_RELEASE_ULW_ROOT";
 // Only explicitly injected fixtures propagate. The per-Host revision marker above
 // is informational: a new lane must resolve the current active revision afresh.
 export const MANAGED_ULW_FIXTURE_ENV = "OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH";

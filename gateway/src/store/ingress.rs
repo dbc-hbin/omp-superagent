@@ -15,6 +15,7 @@ use crate::{
 
 use super::{PHYSICAL_ROUTE_FIELDS, Store, json_equal, now, string};
 
+mod discord_release;
 mod history;
 pub(super) mod recovery;
 #[cfg(test)]
@@ -636,7 +637,7 @@ pub(crate) fn discord_attachment_identity_url(raw: &str) -> Cow<'_, str> {
     Cow::Owned(url.into())
 }
 
-fn recorded_event(db: &Connection, key: &str) -> Result<Option<Value>> {
+pub(super) fn recorded_event(db: &Connection, key: &str) -> Result<Option<Value>> {
     let data = db.query_row(
         "SELECT data FROM gateway_events WHERE identity=?",
         [key],

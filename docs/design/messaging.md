@@ -69,6 +69,18 @@ checks. An approved bot need not mention this bot, and a new grant does not
 replay older messages. The source remains a bot task, not an owner control or
 approval response; ordinary execution follows the existing tool approval rules.
 
+The Discord Gateway checks the canonical public GitHub release feed and sends
+a newer stable version to the authenticated owner's one-to-one DM, not to a
+guild or work topic. The opt-in `discord.releaseUpdates` adds a string select
+bound to that original app, DM and message. Only the exact selected version
+and archive digest can enter the ordinary durable inbox as a release intent.
+If the click arrives before its card's POST receipt, it waits only for that
+card within Discord's callback window. The selection and inbox event commit
+together. Only a confirmed Discord 429 makes a rejected card eligible for
+retry; the endpoint cooldown also applies to other cards and survives restart.
+Typed `/restart` carries no release authority. A successful interaction
+response or delivered acknowledgement is not update completion.
+
 An ordinary message from the configured owner in an allowed guild but excluded
 parent channel is not admitted or answered. Once routing identifies the
 exclusion, the Gateway can log only the guild, destination and parent IDs, at

@@ -609,3 +609,69 @@ fn restart_authority_retains_exact_source_route_and_historical_receipt() -> Resu
     assert_eq!(reopened.get_restart(Some("first"))?, Some(old));
     Ok(())
 }
+
+#[test]
+fn release_restart_requires_exact_selection_and_replacement_readiness_before_activation() -> Result<()> {
+    let root = StateDir::new()?;
+    let store = Store::open(&root.0)?;
+    let head = Connection::open(root.0.join("coordination.sqlite"))?;
+    head.execute_batch(
+        "CREATE TABLE inputs (id TEXT PRIMARY KEY, data TEXT NOT NULL, target TEXT, state TEXT);
+         CREATE TABLE outputs (id TEXT PRIMARY KEY, source_id TEXT NOT NULL, route TEXT NOT NULL, state TEXT, remote_id TEXT);",
+    )?;
+    let route = json!({"platform":"discord","accountId":"2","authorityId":"1",
+        "guildId":null,"channelId":"3","threadId":null});
+    let id = "discord:2:interaction:1750000000000000789";
+    let target = json!({"version":"9.10.11","sha256":"a".repeat(64)});
+    let original = json!({"id":id,"text":crate::release::COMMAND,"route":route,
+        "messageId":null,"interactionId":"1750000000000000789","releaseUpdate":target});
+    let mut input = original.clone();
+    input["route"]["topicId"] = json!("main");
+    head.execute("INSERT INTO inputs VALUES(?,?,'main','done')", params![id, input.to_string()])?;
+    head.execute("INSERT INTO outputs VALUES('ack',?,?,'sent','remote')", params![id, input["route"].to_string()])?;
+    store.set_meta(&format!("user-source:{id}"), "true")?;
+    let mut record = json!({"requestId":"release","inputId":id,"ackOutputId":"ack","gatewayPid":2,
+        "headPid":3,"sessionId":"head","sessionFile":"/head.jsonl","state":"accepted","releaseUpdate":target});
+    assert!(store.set_restart(&record).is_err());
+    assert!(store.admit(&json!({"kind":"message","input":original}))?);
+    let mut swapped = input.clone();
+    swapped["releaseUpdate"]["sha256"] = json!("b".repeat(64));
+    head.execute("UPDATE inputs SET data=? WHERE id=?", params![swapped.to_string(), id])?;
+    assert!(store.set_restart(&record).is_err());
+    head.execute("UPDATE inputs SET data=? WHERE id=?", params![input.to_string(), id])?;
+    store.set_restart(&record)?;
+    let prior = json!({"requestId":"previous", "target":{"version":"9.10.10","sha256":"c".repeat(64)},"ulwRoot":null});
+    store.set_meta(crate::release::ACTIVE_RELEASE, &prior.to_string())?;
+    let active = json!({"requestId":"release","target":target,"ulwRoot":null});
+    record["state"] = json!("started");
+    record["successorPid"] = json!(4);
+    record["replacementPid"] = json!(5);
+    store.set_restart(&record)?;
+    let fence = json!({"requestId":"release","inputId":id,"ackOutputId":"ack","ownerPid":3,
+        "sessionId":"head","sessionFile":"/head.jsonl","releaseUpdate":target,"state":"accepted",
+        "stopBoundary":"old-stop","checkpoint":{"goalActive":false,"model":null,"residents":[]}});
+    store.set_meta("head:restart-fence", &fence.to_string())?;
+    store.set_meta(&format!("head:restart:{id}"), &fence.to_string())?;
+    store.set_meta("gateway:operator-stop", "old-stop")?;
+    let verify_previous = || -> Result<()> {
+        store.confirm_release_restart(&record, &active)?;
+        assert_eq!(store.get_meta(crate::release::ACTIVE_RELEASE)?, Some(prior.to_string()));
+        Ok(())
+    };
+    store.set_meta("head:preset-bootstrap", r#"{"sessionId":"head","state":"complete"}"#)?;
+    verify_previous()?; // Existing preset evidence is not replacement proof.
+    store.set_meta("head:release-ready:release", r#"{"gatewayPid":4,"headPid":7}"#)?;
+    verify_previous()?; // A different HEAD cannot complete the cutover.
+    store.set_meta("head:release-ready:release", r#"{"gatewayPid":4,"headPid":5}"#)?;
+    store.set_meta("head:preset-bootstrap", r#"{"sessionId":"head","state":"blocked"}"#)?;
+    verify_previous()?;
+    store.set_meta("head:preset-bootstrap", r#"{"sessionId":"head","state":"complete"}"#)?;
+    store.set_meta("gateway:operator-stop", "new-stop")?;
+    verify_previous()?;
+    store.set_meta("gateway:operator-stop", "old-stop")?;
+    store.confirm_release_restart(&record, &active)?;
+    store.confirm_release_restart(&record, &active)?;
+    assert_eq!(store.get_restart(Some("release"))?, Some(record));
+    assert_eq!(store.get_meta(crate::release::ACTIVE_RELEASE)?.as_deref(), Some(active.to_string().as_str()));
+    Ok(())
+}

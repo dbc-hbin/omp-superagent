@@ -14,6 +14,7 @@ pub mod lifecycle;
 mod native_dialog;
 pub mod operator;
 mod picker;
+mod release;
 pub mod result_attachment;
 #[path = "../../host-owner/src/rpc_chunk.rs"]
 mod rpc_chunk;

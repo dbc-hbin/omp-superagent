@@ -161,6 +161,8 @@ export interface Inbound {
   readonly discordNameAddressed?: true;
   /** Discord's actual interaction snowflake, never its response token. */
   interactionId?: string;
+  /** Exact official asset selected on the Gateway's original authenticated Discord DM card. */
+  readonly releaseUpdate?: { readonly version: string; readonly sha256: string };
   /** Slack's scoped SHA256 trigger fingerprint, never a message timestamp or capability. */
   invocationId?: string;
   /** Authenticated card selection; not a platform message, approval, or topic boundary. */
@@ -208,7 +210,7 @@ function validDiscordGuildMessage(input: Inbound): boolean {
     || !discordSnowflake(input.messageId) || typeof input.id !== "string" || typeof input.text !== "string"
     || !Array.isArray(input.attachments) || (!input.text.trim() && input.attachments.length === 0)
     || !Number.isSafeInteger(input.receivedAt) || input.interactionId !== undefined || input.invocationId !== undefined
-    || input.pickerSelection !== undefined || (input.discordOriginalText !== undefined && typeof input.discordOriginalText !== "string")
+    || input.pickerSelection !== undefined || input.releaseUpdate !== undefined || (input.discordOriginalText !== undefined && typeof input.discordOriginalText !== "string")
     || input.routingText !== undefined
     || input.slackVerifiedRoutingBody !== undefined || input.telegramProtectedCommand !== undefined
     || input.telegramOriginalText !== undefined || input.ownerWrittenPrefix !== undefined) return false;
@@ -652,6 +654,8 @@ export interface GatewayRestartRequest {
 
 /** Durable lifecycle receipt, bound to the original owner input and owned processes. */
 export interface GatewayRestartRecord extends GatewayRestartRequest {
+  /** Absent for ordinary restart; selected release is immutable for this request. */
+  releaseUpdate?: Inbound["releaseUpdate"];
   /** Original Gateway and native HEAD, never the one-shot runner. */
   gatewayPid: number;
   headPid: number;

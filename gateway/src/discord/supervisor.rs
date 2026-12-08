@@ -18,6 +18,8 @@ use super::socket::{End, Link, Session, jitter};
 pub(super) struct Task {
     cancel: CancellationToken,
     handle: JoinHandle<()>,
+    releases: Option<JoinHandle<()>>,
+    release_posts: TaskTracker,
 }
 
 impl Drop for Task {
@@ -34,6 +36,9 @@ impl Task {
         let (started, startup) = oneshot::channel();
         let cancel = CancellationToken::new();
         let child = cancel.clone();
+        let releases = Arc::clone(&state);
+        let release_posts = state.releases.posts.clone();
+        release_posts.reopen();
         let handle = tokio::spawn(async move {
             let interactions = TaskTracker::new();
             let (ready, admission) = oneshot::channel();
@@ -59,9 +64,21 @@ impl Task {
             interactions.close();
             interactions.wait().await;
         });
-        let task = Self { cancel, handle };
+        let mut task = Self { cancel, handle, releases: None, release_posts };
         match time::timeout(Duration::from_secs(45), startup).await {
-            Ok(Ok(Ok(()))) => Ok(task),
+            Ok(Ok(Ok(()))) => {
+                if releases.releases.has_source() {
+                    let cancel = task.cancel.clone();
+                    task.releases = Some(tokio::spawn(async move {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => (),
+                            () = releases.poll_releases() => (),
+                        }
+                    }));
+                }
+                Ok(task)
+            }
             Ok(Ok(Err(error))) => {
                 task.stop().await;
                 Err(error)
@@ -82,6 +99,15 @@ impl Task {
         if (&mut self.handle).await.is_err() {
             eprintln!("Discord socket task stopped unexpectedly");
         }
+        if let Some(releases) = self.releases.take()
+            && releases.await.is_err()
+        {
+            eprintln!("Discord release check task stopped unexpectedly");
+        }
+        // The cancelled producers cannot start another POST. Keep verified
+        // receipts that are still being read or recorded across this stop.
+        self.release_posts.close();
+        self.release_posts.wait().await;
     }
 }
 

@@ -8949,12 +8949,64 @@ function restartFixture() {
   return { ...instance, requests, handoff };
 }
 
-function savedRestart(instance: Pick<Superagent, "store" | "config">, state: GatewayRestartRecord["state"] = "started", oldOwnerPid = 2_000_000_001) {
-  const input = applicationCommand("1750000000000000700", route("original-restart-route"), "/restart");
+test.each(["idle", "busy", "disabled", "typed"] as const)("Discord release update %s preserves HEAD work", async scenario => {
+  const { runtime, config, store, main, requests, handoff, residentLane } = restartFixture();
+  config.discord = { ...config.discord!, releaseUpdates: scenario !== "disabled" };
+  const target = { version: "9.10.11", sha256: "a".repeat(64) };
+  const dm = route(null, { guildId: null, channelId: "15" });
+  const source = { ...applicationCommand("1750000000000000789", dm, "/restart superagent-release"),
+    id: "discord:2:interaction:1750000000000000789" };
+  const selection = scenario === "typed" ? source : { ...source, releaseUpdate: target };
+  handoff.respond = async request => ({
+    ...request, state: "accepted", gatewayPid: process.pid, headPid: process.pid,
+    sessionId: "session-main", sessionFile: hostPaths(config, "main").sessionFile, releaseUpdate: target,
+  });
+  const resident = scenario === "idle" ? residentLane("release-resident", route("55")) : undefined;
+  await runtime.start();
+  if (scenario === "busy") main.state.hasOwnedRunningWork = true;
+  await admit(runtime, selection);
+  await admit(runtime, selection);
+  expect(main.abortCount).toBe(0);
+  expect(main.commands.some(command => command.type === "shutdown_host")).toBe(false);
+  expect(main.prompts).toEqual([]);
+  if (scenario === "idle") {
+    expect(store.input(selection.id)?.releaseUpdate).toEqual(target);
+    expect(requests, store.output(`${selection.id}:restart-result`)?.text).toHaveLength(1);
+    expect(store.output(requests[0]!.ackOutputId)?.text).toContain("v9.10.11");
+    expect(JSON.parse(store.getMeta("head:restart-fence")!)).toMatchObject({
+      releaseUpdate: target, state: "accepted",
+      checkpoint: { residents: expect.arrayContaining([expect.objectContaining({
+        id: resident!.lane.id, pid: resident!.host.state.hostPid, sessionId: resident!.lane.sessionId,
+      })]) },
+    });
+    expect(resident!.host.commands.some(command => command.type === "shutdown_host")).toBe(false);
+    expect(store.output(`${selection.id}:restart-result`)).toBeNull();
+  } else {
+    expect(requests).toEqual([]);
+    if (scenario === "busy") {
+      // The original request already has a sent ACK; the durable result, not
+      // that input state, proves that the update did not reach the handoff.
+      expect(store.output(`${selection.id}:restart-ack`)?.state).toBe("sent");
+      expect(store.output(`${selection.id}:restart-result`)?.text).toContain("HEAD is busy");
+      expect(JSON.parse(store.getMeta(`head:restart:${selection.id}`)!).state).toBe("refused");
+    } else {
+      expect(store.input(selection.id)?.state).toBe("cancelled");
+    }
+    expect(store.getMeta("head:restart-fence") || "").toBe("");
+  }
+});
+
+function savedRestart(instance: Pick<Superagent, "store" | "config">, state: GatewayRestartRecord["state"] = "started",
+  oldOwnerPid = 2_000_000_001, releaseUpdate?: Inbound["releaseUpdate"]) {
+  const input = releaseUpdate ? {
+    ...applicationCommand("1750000000000000700", route(null, { guildId: null, channelId: "15" }), "/restart superagent-release"),
+    id: "discord:2:interaction:1750000000000000700", releaseUpdate,
+  } : applicationCommand("1750000000000000700", route("original-restart-route"), "/restart");
   instance.store.receive(input, "main", { [`user-source:${input.id}`]: "true" });
   const restart = { requestId: crypto.randomUUID(),
     inputId: input.id, ackOutputId: `${input.id}:restart-ack`, ownerPid: oldOwnerPid,
-    sessionId: "session-main", sessionFile: hostPaths(instance.config, "main").sessionFile, state: "accepted" };
+    sessionId: "session-main", sessionFile: hostPaths(instance.config, "main").sessionFile, state: "accepted",
+    ...(releaseUpdate && { releaseUpdate }) };
   instance.store.settle(input.id, "done", { id: restart.ackOutputId, text: "Original restart ACK" });
   instance.store.claimOutput(restart.ackOutputId);
   instance.store.finishOutput(restart.ackOutputId, "sent", "original-ack-receipt");
@@ -8962,7 +9014,7 @@ function savedRestart(instance: Pick<Superagent, "store" | "config">, state: Gat
   instance.store.setMeta("head:restart-fence", JSON.stringify(restart));
   const receipt: GatewayRestartRecord = { requestId: restart.requestId, inputId: input.id, ackOutputId: restart.ackOutputId,
     headPid: oldOwnerPid, gatewayPid: 2_000_000_002, sessionId: restart.sessionId, sessionFile: restart.sessionFile,
-    state, successorPid: process.pid, replacementPid: process.pid };
+    state, successorPid: process.pid, replacementPid: process.pid, ...(releaseUpdate && { releaseUpdate }) };
   instance.store.setMeta(`gateway:restart:${restart.requestId}`, JSON.stringify(receipt));
   instance.store.setMeta("gateway:restart", JSON.stringify(receipt));
   instance.store.setMeta("gateway:head", JSON.stringify({ pid: process.pid, sessionId: restart.sessionId, sessionFile: restart.sessionFile }));
@@ -9736,6 +9788,47 @@ describe("controlled Gateway AND HEAD restart", () => {
     expect(instance.requests).toEqual([]);
     expect(instance.main.prompts).toEqual([]);
   });
+
+  test.each(["ready", "preset unavailable", "model changed", "no checkpoint"] as const)(
+    "release completion requires verified replacement HEAD readiness and an active-version receipt (%s)", async scenario => {
+      const instance = restartFixture();
+      const { config, store, runtime, main, messenger, nativePresets, requests } = instance;
+      config.discord = { ...config.discord!, releaseUpdates: true };
+      const target = { version: "9.10.11", sha256: "a".repeat(64) };
+      const { input, restart, receipt } = savedRestart(instance, "started", 2_000_000_001, target);
+      if (scenario !== "no checkpoint") {
+        const checkpoint = { ...restart, checkpoint: { goalActive: false, model: executionModel,
+          thinkingLevel: main.state.thinkingLevel, residents: [] } };
+        store.setMeta("head:restart-fence", JSON.stringify(checkpoint));
+        store.setMeta(`head:restart:${input.id}`, JSON.stringify(checkpoint));
+      }
+      if (scenario === "preset unavailable") nativePresets.delete("high");
+      if (scenario === "model changed") main.state.model = otherModel;
+      await runtime.start();
+      const readinessKey = `head:release-ready:${restart.requestId}`;
+      const result = `${input.id}:restart-result`;
+      expect(store.getMeta("gateway:active-release")).toBeNull();
+      expect(requests).toEqual([]);
+      if (scenario !== "ready") {
+        expect(store.getMeta(readinessKey)).toBeNull();
+        expect(JSON.parse(store.getMeta("head:restart-fence")!).state).toBe("failed");
+        expect(store.output(result)?.state).toBe("sent");
+        return;
+      }
+      expect(JSON.parse(store.getMeta(readinessKey)!)).toEqual({
+        gatewayPid: receipt.successorPid, headPid: receipt.replacementPid,
+      });
+      expect(store.output(result)).toBeNull();
+      store.setMeta("gateway:active-release", JSON.stringify({ requestId: "other", target, ulwRoot: null }));
+      await runtime.kick();
+      expect(store.output(result)).toBeNull();
+      store.setMeta("gateway:active-release", JSON.stringify({ requestId: restart.requestId, target, ulwRoot: null }));
+      await runtime.kick();
+      await runtime.kick();
+      expect(store.getMeta("head:restart-fence")).toBe("");
+      expect(messenger.sent.filter(output => output.id === result)).toHaveLength(1);
+      expect(store.output(result)).toMatchObject({ route: input.route, state: "sent" });
+    });
 
   test("an old ACK from a newly restricted room cannot restart or checkpoint HEAD", async () => {
     const instance = restartFixture();

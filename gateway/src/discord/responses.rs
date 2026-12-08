@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -182,10 +183,15 @@ fn requested(pending: &Pending, action: &str, callback: &Callback, kind: u8) -> 
 }
 
 impl State {
-    pub(super) async fn interaction(&self, raw: Value, ready: bool, fresh: bool) -> Effect<()> {
+    pub(super) async fn interaction(self: &Arc<Self>, raw: Value, ready: bool, fresh: bool) -> Effect<()> {
         let Ok(interaction) = serde_json::from_value::<Interaction>(raw) else {
             return Ok(());
         };
+        if let Some(data) = interaction.data.as_ref()
+            && data["custom_id"].as_str().is_some_and(|id| id.starts_with(super::releases::PREFIX))
+        {
+            return self.release_interaction(&interaction, data, ready, fresh).await;
+        }
         let guild = interaction.guild_id.as_deref();
         if self.ctx.has_group_guild(guild) {
             let Some(channel_id) = interaction.channel_id() else { return Ok(()) };

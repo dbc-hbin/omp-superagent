@@ -229,6 +229,30 @@ the old `omp-sa omp-update` command, disable that job (`local.omp-sa.omp-update`
 
 ### Update an Existing Installation
 
+**Discord owner DM.** A running Discord Gateway checks the official Superagent
+GitHub Releases feed at startup and every 15 minutes and announces a newer stable release in the
+configured owner's one-to-one DM. It does not post to a server or update by
+itself. To enable installation from the release card, set
+`discord.releaseUpdates` to `true` in the local config and restart the Gateway
+to load it. Select the exact version in the DM's dropdown. Run `/update` in
+that DM to check again or get a fresh card, for example after a busy refusal.
+Register the new Discord command with `omp-sa discord-commands --config FILE --apply`
+if this bot's commands were registered before `/update` was available.
+
+The selection applies only to this Gateway and HEAD. It refuses to interrupt
+busy HEAD work, does not restart independent lanes or workers, and does not
+update stock OMP. It verifies the official archive and stages it under
+`stateDir/releases`, keeping the original CLI and its managed Superkit cache
+in place. The original `omp-sa start --config FILE` and login launcher follow
+the selected release; keep the original installation and state directory.
+The next start retains the previous version until the replacement HEAD verifies
+the same native session, presets, and model/effort checkpoint. Only then does
+the DM report a completed update.
+If staging or shutdown is refused, address the reason before selecting again.
+If ownership or shutdown is uncertain, inspect status and follow the runbook
+below; don't retry a selection blindly.
+
+**Manual package or source replacement.**
 **Do not replace files while an affected process can still use them.** Schedule a quiet
 window: hold new work, avoid concurrent starts/restarts or login activation, and let
 active work, approvals, goals, deliveries and owned services settle. Inventory every

@@ -10,6 +10,8 @@ export interface DiscordConfig {
   allowedGuildIds: string[];
   allowedChannelIds: string[];
   readonly requireAddressing?: boolean;
+  /** Allow the authenticated owner DM to switch this instance to an official release. */
+  readonly releaseUpdates?: boolean;
   readonly editProgressInPlace?: boolean;
   readonly allowCrossChannelThreads?: boolean;
   readonly crossChannelThreadScope?: "allowlist" | "guild";
@@ -214,14 +216,30 @@ export async function loadStateDirectory(path: string): Promise<string> {
   return stateDirectory(record(await Bun.file(absolute).json(), "config"), dirname(absolute));
 }
 
-/** Bind lifecycle authority to the same bytes that produced the normalized configuration. */
-export async function loadConfigSnapshot(path: string) {
+interface ConfigSource {
+  readonly path: string;
+  readonly value: unknown;
+  readonly sourceHash: string;
+  readonly stateDir: string;
+}
+
+/** Select a staged parser by state without interpreting its config schema. */
+export async function loadConfigSource(path: string): Promise<ConfigSource> {
   const absolute = resolve(path);
   const bytes = await Bun.file(absolute).arrayBuffer();
+  const value: unknown = await new Blob([bytes]).json();
   return {
-    config: parseConfig(await new Blob([bytes]).json(), absolute),
+    path: absolute,
+    value,
     sourceHash: Bun.CryptoHasher.hash("sha256", bytes, "hex"),
+    get stateDir() { return stateDirectory(record(value, "config"), dirname(absolute)); },
   };
+}
+
+/** Bind lifecycle authority to the same bytes that produced the normalized configuration. */
+export async function loadConfigSnapshot(path: string) {
+  const source = await loadConfigSource(path);
+  return { config: parseConfig(source.value, source.path), sourceHash: source.sourceHash };
 }
 
 /** Validate an in-memory setup candidate with exactly the same policy as a saved config. */
@@ -252,6 +270,9 @@ export function parseConfig(value: unknown, path: string): Config {
   const requireAddressing = discord?.requireAddressing;
   if (requireAddressing !== undefined && typeof requireAddressing !== "boolean")
     throw new Error("discord.requireAddressing must be a boolean");
+  const releaseUpdates = discord?.releaseUpdates;
+  if (releaseUpdates !== undefined && typeof releaseUpdates !== "boolean")
+    throw new Error("discord.releaseUpdates must be a boolean");
   const editProgressInPlace = discord?.editProgressInPlace;
   if (editProgressInPlace !== undefined && typeof editProgressInPlace !== "boolean")
     throw new Error("discord.editProgressInPlace must be a boolean");
@@ -332,6 +353,7 @@ export function parseConfig(value: unknown, path: string): Config {
       allowedGuildIds: ids(discord.allowedGuildIds, "discord.allowedGuildIds"),
       allowedChannelIds: discordChannels,
       requireAddressing: requireAddressing ?? false,
+      ...(releaseUpdates === true ? { releaseUpdates } : {}),
       editProgressInPlace: editProgressInPlace ?? false,
       allowCrossChannelThreads: allowCrossChannelThreads ?? false,
       crossChannelThreadScope: crossChannelThreadScope ?? "allowlist",

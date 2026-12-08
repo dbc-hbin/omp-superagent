@@ -14,6 +14,7 @@
     "allowedGuildIds": ["REPLACE_WITH_GUILD_ID"],
     "allowedChannelIds": ["REPLACE_WITH_PARENT_CHANNEL_ID"],
     "requireAddressing": false,
+    "releaseUpdates": false,
     "editProgressInPlace": false
   },
   "telegram": {

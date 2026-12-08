@@ -4,12 +4,12 @@ use serde_json::{Value, json};
 use std::{os::unix::fs::MetadataExt, process};
 use tokio::time::{Instant, sleep};
 
-use crate::{adapter::EffectError, store::AuthorityError};
+use crate::{adapter::EffectError, release::Target, store::AuthorityError};
 
 use super::{
     Lifecycle, LifecycleConfig, Phase,
     fs::{Endpoint, WAIT_SLICE, alive, socket_stat},
-    handoff::{PREPARATION_TIMEOUT, spawn_runner},
+    handoff::{preparation_timeout, spawn_runner},
     host_rpc::Head,
     restart_record::{
         self as restart, ACTIVE, FENCE, Fence, Plan, Record, Request, SOCKET, STOP, Stage, plan_key,
@@ -30,12 +30,49 @@ const RUNNER_REJECTED: &str =
     "Successor configuration, credentials, native profile, or ownership could not be prepared; no process was stopped.";
 
 impl Lifecycle {
+    pub(super) fn confirm_release_restart(&self) -> Result<()> {
+        let store = &self.0.store;
+        let Some(record) = restart::record(store, None)? else { return Ok(()) };
+        let Some(target) = &record.release_update else { return Ok(()) };
+        let pid = process::id();
+        if record.state != Stage::Started || record.successor_pid != Some(pid) {
+            return Ok(());
+        }
+        let state = self.state()?;
+        let Some(head) = &state.head else { return Ok(()) };
+        if state.phase != Phase::Running || !state.transport_ready || *self.0.closing.borrow()
+            || Some(head.pid) != record.replacement_pid
+            || head.session_id != record.session_id || head.session_file != record.session_file
+            || head.loaded_superkit_path.is_none()
+        {
+            return Ok(());
+        }
+        let id = &record.request.request_id;
+        let current: Option<Value> = restart::meta(store.get_meta(crate::release::ACTIVE_RELEASE)?)?;
+        if current.as_ref().is_some_and(|selected| selected["requestId"] == *id)
+            || store.get_meta(&format!("head:release-ready:{id}"))?.is_none()
+        {
+            return Ok(());
+        }
+        let plan = restart::plan(store, id)?.context("Missing release restart plan")?;
+        restart::validate_config(&self.0.config, &plan)?;
+        restart::validate_runtime(&self.0.config, &record, &plan)?;
+        if !alive(head.pid)? {
+            return Ok(());
+        }
+        store.confirm_release_restart(
+            &serde_json::to_value(&record)?,
+            &json!({"requestId": id, "target": target, "ulwRoot": plan.release_ulw_root}),
+        )
+    }
+
     pub(super) async fn validate_replacement(&self, id: &str) -> Result<()> {
         let store = &self.0.store;
         let record = restart::record(store, Some(id))?.context("Missing durable restart record")?;
         let plan = restart::plan(store, id)?.context("Missing durable restart plan")?;
         let session_file = super::rotation::session_file(&self.0.config, store)?;
         restart::validate_plan(&self.0.config, &record, &plan, &session_file).await?;
+        restart::validate_runtime(&self.0.config, &record, &plan)?;
         let pid = Some(process::id());
         ensure!(
             record.state == Stage::HeadStopped
@@ -56,14 +93,24 @@ impl Lifecycle {
     ) -> std::result::Result<Value, EffectError> {
         let request = Request::deserialize(&value)
             .map_err(|_| EffectError::rejected("Invalid Gateway restart request"))?;
-        self.0.store.validate_restart(&value).map_err(wire_error)?;
+        let source = self.0.store.validate_restart(&value).map_err(wire_error)?;
+        let update = if let Some(target) = source.get("releaseUpdate") {
+            let target = Target::deserialize(target)
+                .map_err(|_| EffectError::rejected("Invalid release selection"))?;
+            if !self.0.config.release_updates || !target.is_newer(env!("OMP_SUPERAGENT_VERSION")) {
+                return Err(EffectError::rejected("Release updates are disabled or this release is no longer newer"));
+            }
+            Some(target)
+        } else {
+            None
+        };
         let (record, head, generation) = {
             let store = &self.0.store;
             let mut state = self.state().map_err(wire_error)?;
             if let Some(existing) =
                 restart::record(store, Some(&request.request_id)).map_err(wire_error)?
             {
-                if !existing.request.same(&request) {
+                if !existing.request.same(&request) || existing.release_update != update {
                     return Err(EffectError::rejected("Restart request identity conflict"));
                 }
                 return serde_json::to_value(existing)
@@ -72,7 +119,7 @@ impl Lifecycle {
             let head = state.head.clone().ok_or_else(|| {
                 EffectError::rejected("Owned HEAD is unavailable; restart was not authorized")
             })?;
-            let record = Record::accept(request, &head);
+            let record = Record::accept(request, &head, update);
             if *self.0.closing.borrow()
                 || state.phase != Phase::Running
                 || restart::active_record(store)
@@ -180,6 +227,12 @@ impl Lifecycle {
                 normalized_config_hash: candidate.normalized_hash,
                 socket,
                 head: head.clone(),
+                release_ulw_root: if record.release_update.is_some() {
+                    self.0.ulw.get().context("Managed Superkit root is unavailable")?
+                        .release_root().map(ToOwned::to_owned)
+                } else {
+                    None
+                },
                 runner_pid: None,
                 runner_ready: None,
                 launch_pid: None,
@@ -256,7 +309,7 @@ impl Lifecycle {
                 return Ok(());
             }
             self.check_accepted_config(&plan)?;
-            let runner = spawn_runner(config, id, &plan.config_hash).map_err(|_| {
+            let runner = spawn_runner(config, record, &plan).map_err(|_| {
                 EffectError::rejected(
                     "Successor could not be spawned; native shutdown was not requested",
                 )
@@ -268,7 +321,7 @@ impl Lifecycle {
             store.set_meta(&plan_key(id), &serde_json::to_string(&plan)?)?;
             runner
         };
-        let deadline = Instant::now() + PREPARATION_TIMEOUT;
+        let deadline = Instant::now() + preparation_timeout(record);
         loop {
             let saved =
                 restart::record(store, Some(id))?.context("Successor lost its durable request")?;

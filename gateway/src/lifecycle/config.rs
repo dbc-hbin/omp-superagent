@@ -62,6 +62,8 @@ struct Token {
 struct Discord {
     token_env: String,
     voice: Option<Voice>,
+    #[serde(default)]
+    release_updates: bool,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +99,7 @@ pub struct LifecycleConfig {
     pub(super) source_hash: String,
     pub(super) normalized_hash: String,
     pub(super) resume_profile_hash: String,
+    pub(super) release_updates: bool,
     restart_context: Value,
 }
 
@@ -148,9 +151,11 @@ impl LifecycleConfig {
             .context("Invalid native subagent concurrency")?;
         let mut credentials = Vec::new();
         let mut voice_credential = None;
+        let mut release_updates = false;
         if let Some(discord) = raw.discord {
             credentials.push(discord.token_env);
             voice_credential = discord.voice.and_then(|voice| voice.api_key_env);
+            release_updates = discord.release_updates;
         }
         if let Some(telegram) = raw.telegram {
             credentials.push(telegram.token_env);
@@ -165,8 +170,8 @@ impl LifecycleConfig {
             credentials
                 .iter()
                 .chain(voice_credential.iter())
-                .all(|name| name != GATEWAY_START_CONFIG_ENV),
-            "Gateway startup config marker cannot be used as a credential"
+                .all(|name| ![GATEWAY_START_CONFIG_ENV, crate::release::TARGET_ENV, crate::release::ULW_ROOT_ENV].contains(&name.as_str())),
+            "Gateway lifecycle markers cannot be used as credentials"
         );
         let mut restart_context = config.clone();
         restart_context.sort_all_objects();
@@ -180,7 +185,12 @@ impl LifecycleConfig {
         for field in ["maxHosts", "maxSubagents", "idleMs", "headIdleMs", "model"] {
             context.remove(field);
         }
-        let resume_profile_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&restart_context)?));
+        // Release opt-in changes lifecycle authorization, not the saved native profile.
+        let mut resume_context = restart_context.clone();
+        if let Some(discord) = resume_context.get_mut("discord").and_then(Value::as_object_mut) {
+            discord.remove("releaseUpdates");
+        }
+        let resume_profile_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&resume_context)?));
         Ok(Self {
             path: raw.path,
             cwd: raw.head_cwd,
@@ -201,6 +211,7 @@ impl LifecycleConfig {
             source_hash,
             normalized_hash,
             resume_profile_hash,
+            release_updates,
             restart_context,
         })
     }
@@ -268,6 +279,7 @@ fn head_environment_from<'a>(
         "OMP_RPC_SOCKET", "OMP_SUPERAGENT_HOST_SOCKET", "OMP_SUPERAGENT_NATIVE_SOCKET",
         "OMP_SUPERAGENT_HOST_CONFIG", GATEWAY_TOKEN_ENV, RESTART_CONFIG_ENV, RUNNER_CONFIG_ENV,
         GATEWAY_START_CONFIG_ENV, LEGACY_REPAIR_KEY_ENV,
+        crate::release::TARGET_ENV,
     ]) {
         environment.remove(OsStr::new(name));
     }
