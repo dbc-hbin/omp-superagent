@@ -28,7 +28,7 @@ struct OptionValue {
     value: String,
 }
 
-fn command(data: &Value) -> Option<String> {
+pub(crate) fn command(data: &Value) -> Option<String> {
     let command = ChatCommand::deserialize(data).ok()?;
     if command.kind != 1 {
         return None;

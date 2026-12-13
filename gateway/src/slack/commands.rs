@@ -44,12 +44,12 @@ pub(super) fn control_text(text: String) -> String {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum SlashTextError {
+pub(crate) enum SlashTextError {
     Unregistered,
     UnexpectedArgument,
 }
 
-fn slash_text(name: &str, text: &str) -> Result<String, SlashTextError> {
+pub(crate) fn slash_text(name: &str, text: &str) -> Result<String, SlashTextError> {
     let name = name
         .strip_prefix("/superagent-")
         .ok_or(SlashTextError::Unregistered)?;

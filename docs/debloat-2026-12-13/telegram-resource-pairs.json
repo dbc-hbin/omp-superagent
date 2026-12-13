@@ -1,0 +1,111 @@
+{
+  "scope": "16 identical offline HTTP outcome cases; client/test process only, not the complete daemon or throughput",
+  "pairs": 7,
+  "cpuCount": 18,
+  "load": [
+    1.40380859375,
+    3.7880859375,
+    3.76611328125
+  ],
+  "nativeExecutableSha256": "0dc6dee903fd34b33789002868b89cd685a82297ed830619e7973b3a8a7a5684",
+  "rows": [
+    {
+      "pair": 0,
+      "arm": "rust",
+      "maxRssBytes": 19054592,
+      "wallSeconds": 0.01,
+      "exit": 0
+    },
+    {
+      "pair": 0,
+      "arm": "sdk",
+      "maxRssBytes": 28786688,
+      "wallSeconds": 0.02,
+      "exit": 0
+    },
+    {
+      "pair": 1,
+      "arm": "sdk",
+      "maxRssBytes": 29016064,
+      "wallSeconds": 0.02,
+      "exit": 0
+    },
+    {
+      "pair": 1,
+      "arm": "rust",
+      "maxRssBytes": 19038208,
+      "wallSeconds": 0.0,
+      "exit": 0
+    },
+    {
+      "pair": 2,
+      "arm": "rust",
+      "maxRssBytes": 19038208,
+      "wallSeconds": 0.0,
+      "exit": 0
+    },
+    {
+      "pair": 2,
+      "arm": "sdk",
+      "maxRssBytes": 28917760,
+      "wallSeconds": 0.02,
+      "exit": 0
+    },
+    {
+      "pair": 3,
+      "arm": "sdk",
+      "maxRssBytes": 29081600,
+      "wallSeconds": 0.02,
+      "exit": 0
+    },
+    {
+      "pair": 3,
+      "arm": "rust",
+      "maxRssBytes": 19054592,
+      "wallSeconds": 0.0,
+      "exit": 0
+    },
+    {
+      "pair": 4,
+      "arm": "rust",
+      "maxRssBytes": 19087360,
+      "wallSeconds": 0.0,
+      "exit": 0
+    },
+    {
+      "pair": 4,
+      "arm": "sdk",
+      "maxRssBytes": 28983296,
+      "wallSeconds": 0.02,
+      "exit": 0
+    },
+    {
+      "pair": 5,
+      "arm": "sdk",
+      "maxRssBytes": 28868608,
+      "wallSeconds": 0.02,
+      "exit": 0
+    },
+    {
+      "pair": 5,
+      "arm": "rust",
+      "maxRssBytes": 19038208,
+      "wallSeconds": 0.0,
+      "exit": 0
+    },
+    {
+      "pair": 6,
+      "arm": "rust",
+      "maxRssBytes": 19038208,
+      "wallSeconds": 0.0,
+      "exit": 0
+    },
+    {
+      "pair": 6,
+      "arm": "sdk",
+      "maxRssBytes": 28770304,
+      "wallSeconds": 0.02,
+      "exit": 0
+    }
+  ]
+}

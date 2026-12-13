@@ -1,0 +1,8 @@
+{
+  "baseline": "9b831e82b1d773530657f7dc40eecb1fc2b2e719",
+  "sourceRoot": "/Users/hanbinnoh/Documents/omp-superagent",
+  "artifact": "/Users/hanbinnoh/Documents/omp-superagent/host-owner/bin/omp-head-core-darwin-arm64.dylib",
+  "artifactSha256": "a6e3ce179f5ee3ba9ac8cba6c9d2e96cab7f9a915e69035071a2907bc9c51289",
+  "artifactBytes": 534688,
+  "note": "Original staged baseline FFI artifact was reused read-only during both benchmark arms; recorded after measurement while original checkout/artifact remained unchanged."
+}

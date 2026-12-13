@@ -6,7 +6,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent";
 import { type Config, hostPaths, privateDirectory } from "../../src/config/config";
-import type { Approval, Inbound, Lane, MessageActivity, MessageReference, Messenger, OutputRecord, Route } from "../../src/contracts";
+import type { Approval, Inbound, Lane, MessageActivity, MessageReference, OutputRecord, Route } from "../../src/contracts";
 import { decisionId } from "../../src/lane/decisions";
 import { gatewayPaths } from "../../src/gateway/gateway-protocol";
 import type { GatewayStatus } from "../../src/gateway/gateway-wire";
@@ -23,41 +23,22 @@ import { nativeTestCommand, nativeTestUlwPackage } from "./native-command";
 import { offlineMnemopi } from "./native-memory";
 import { within } from "./native-subprocess";
 import { nativeJournalDispatches } from "./native-tool-transport";
+import { RecordingMessenger as NativeMessenger } from "./recording-messenger";
 
-type Handlers = Parameters<Messenger["start"]>[0];
 const interrupted = new AbortController();
 let detectNativeFailure: (() => Promise<void>) | undefined;
-class RecordingMessenger implements Messenger {
-  readonly sent: OutputRecord[] = [];
+class RecordingMessenger extends NativeMessenger {
+  async openAttachment(): Promise<never> { throw new Error("No attachments are authorized by this proof"); }
   readonly activities: Array<{ message: MessageReference; activity: MessageActivity }> = [];
   readonly approvalAttempts: string[] = [];
-  handlers?: Handlers;
-  async start(handlers: Handlers): Promise<void> { this.handlers = handlers; }
-  async deliver(input: Inbound): Promise<void> {
-    assert(this.handlers, "Actual Gateway messenger is not receiving");
-    await this.handlers.message(input);
-  }
-  async send(output: OutputRecord): Promise<string> {
-    this.sent.push(structuredClone(output));
-    return `gateway-native-receipt:${output.id}`;
-  }
-  assertRoute(route: Route): void {
-    assert.equal(route.platform, "discord");
-    assert.equal(route.accountId, "2");
-    assert.equal(route.authorityId, "1");
-  }
+  constructor() { super("gateway-native"); }
   async setActivity(message: MessageReference, activity: MessageActivity): Promise<void> {
     this.activities.push({ message: { route: structuredClone(message.route), messageId: message.messageId }, activity });
   }
-  async showApproval(approval: Approval): Promise<string> {
+  override async showApproval(approval: Approval): Promise<string> {
     this.approvalAttempts.push(approval.id);
     throw new Error("Unexpected native Gateway approval");
   }
-  async dismissApproval(_approval: Approval): Promise<void> { throw new Error("Unexpected native Gateway approval dismissal"); }
-  async createThread(_route: Route, _title: string): Promise<Route> { throw new Error("The original independent topic already exists"); }
-  async fetchAfter(): Promise<Inbound[]> { return []; }
-  async openAttachment(): Promise<never> { throw new Error("No attachments are authorized by this proof"); }
-  async stop(): Promise<void> { this.handlers = undefined; }
 }
 
 async function until(predicate: () => boolean | Promise<boolean>, label: string): Promise<void> {

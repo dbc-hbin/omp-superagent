@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { parseSessionEntries, type SessionHeader } from "@oh-my-pi/pi-coding-agent";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type Config, hostPaths, privateDirectory } from "../../src/config/config";
-import { physicalRouteKey, type Approval, type Inbound, type Lane, type LanePresetSnapshot, type Messenger, type OutputRecord,
+import { physicalRouteKey, type Inbound, type Lane, type LanePresetSnapshot, type OutputRecord,
   type Route, type ThreadInfo, type ThreadUpdate } from "../../src/contracts";
 import { buildHostArgs, HostConnection, startHost, type HostOptions } from "../../src/omp/host";
 import { Superagent } from "../../src/runtime/controller";
@@ -21,37 +21,19 @@ import { nativeTestUlwPackage } from "./native-command";
 import { requestIds } from "./native-request-envelope";
 import { offlineMnemopi } from "./native-memory";
 import { fixtureManagedUlw, nativeProcessAlive, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./native-subprocess";
+import { RecordingMessenger as NativeMessenger } from "./recording-messenger";
 
 const managedUlwPath = nativeTestUlwPackage() ?? fixtureManagedUlw;
 const selectionProviderFixture = path.resolve(import.meta.dir, "model-selection-extension.ts");
 const networkGuardFixture = path.resolve(import.meta.dir, "native-extension.ts");
 const reply = "Socket host smoke response";
 
-type Handlers = Parameters<Messenger["start"]>[0];
-export class RecordingMessenger implements Messenger {
-  readonly sent: OutputRecord[] = [];
+export class RecordingMessenger extends NativeMessenger {
+  async openAttachment(): Promise<never> { throw new Error("Native fixture has no authorized attachments"); }
   readonly threadTitles: string[] = [];
-  handlers?: Handlers;
   private readonly threads = new Map<string, ThreadInfo>();
   setThread(thread: ThreadInfo): void { this.threads.set(physicalRouteKey(thread.route), thread); }
   thread(route: Route): ThreadInfo | undefined { return this.threads.get(physicalRouteKey(route)); }
-  async start(handlers: Handlers): Promise<void> { this.handlers = handlers; }
-  async deliver(input: Inbound): Promise<void> {
-    if (!this.handlers) throw new Error("Messenger has not started");
-    await this.handlers.message(input);
-  }
-  async send(output: OutputRecord): Promise<string> {
-    this.sent.push(structuredClone(output));
-    return `native-receipt:${output.id}`;
-  }
-  assertRoute(route: Route): void {
-    if (route.platform !== "discord" || route.accountId !== "2" || route.authorityId !== "1") {
-      throw new Error("Unexpected native fixture route");
-    }
-  }
-  async showApproval(_approval: Approval): Promise<string> { throw new Error("Unexpected native dialog"); }
-  async dismissApproval(_approval: Approval): Promise<void> { throw new Error("Unexpected native dialog dismissal"); }
-  async createThread(_route: Route, _title: string): Promise<Route> { throw new Error("The independent thread already exists"); }
   async inspectThread(route: Route): Promise<ThreadInfo> {
     const thread = this.thread(route);
     if (!thread) throw new Error("Unexpected work thread");
@@ -63,9 +45,6 @@ export class RecordingMessenger implements Messenger {
     this.threadTitles.push(thread.title);
     return structuredClone(thread);
   }
-  async fetchAfter(_route: Route, _messageId: string): Promise<Inbound[]> { return []; }
-  async openAttachment(): Promise<never> { throw new Error("Native fixture has no authorized attachments"); }
-  async stop(): Promise<void> { this.handlers = undefined; }
 }
 
 const processExited = (pid: number) =>

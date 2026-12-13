@@ -1,5 +1,5 @@
 //! One-shot operator REST calls. No daemon, adapter session or listener is started.
-mod discord;
+pub(crate) mod discord;
 mod slack;
 mod telegram;
 

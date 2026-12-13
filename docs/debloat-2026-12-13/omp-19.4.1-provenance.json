@@ -1,0 +1,9 @@
+{
+  "root": "/private/tmp/omp-sa-stock-1941-53l7a_um",
+  "executable": "/private/tmp/omp-sa-stock-1941-53l7a_um/omp",
+  "asset": "omp-darwin-arm64",
+  "source": "https://github.com/can1357/oh-my-pi/releases/download/v19.4.1/omp-darwin-arm64",
+  "checksums": "https://github.com/can1357/oh-my-pi/releases/download/v19.4.1/SHA256SUMS.txt",
+  "sha256": "c8539978d3e7d82889252b170f1605b2ad1003315690a8c3568d1337958a1413",
+  "version": "omp/19.4.1"
+}

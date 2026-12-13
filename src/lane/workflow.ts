@@ -1,13 +1,10 @@
-import { WORKFLOW_NAMES, type Inbound, type InputRecord, type WorkflowActivation, type WorkflowChoice, type WorkflowName } from "../contracts";
+import { SUPERKIT_WORKFLOWS, WORKFLOW_NAMES, type Inbound, type InputRecord, type WorkflowActivation, type WorkflowChoice, type WorkflowName } from "../contracts";
 
 // Public commands and leading delimiters match omp-superkit ulw.ts at c11a6e4.
 // Skill paths and persisted native keys are deliberately not public selectors.
-const legacyCommands = {
-  super: "ulw", "super-plan": "ulw-plan", "super-loop": "ulw-loop", "super-run": "ulw-execute",
-  "super-graph": "mass-ulw", "super-research": "ulw-research",
-} as const satisfies Record<Exclude<WorkflowName, "jevify">, string>;
-type LegacyWorkflowName = typeof legacyCommands[keyof typeof legacyCommands];
-const canonical = new RegExp(String.raw`^(${Object.keys(legacyCommands).join("|")})\b(?![-_.]?[A-Za-z0-9])(?=[\s:.,!?]|$)`, "i");
+const legacyWorkflow = (name: WorkflowName) => name === "super" ? "ulw" : SUPERKIT_WORKFLOWS.find(([command]) => command === name)?.[1];
+type LegacyWorkflowName = NonNullable<ReturnType<typeof legacyWorkflow>>;
+const canonical = new RegExp(String.raw`^(${WORKFLOW_NAMES.filter(name => name !== "jevify").join("|")})\b(?![-_.]?[A-Za-z0-9])(?=[\s:.,!?]|$)`, "i");
 const aliases: Array<[WorkflowName, RegExp]> = [
   ["super-research", /^(?:ulw|mass[\s-]*ulw|ulw[\s-]*mass|mulw|meth)[\s-]*research\b/i],
   ["super-graph", /^(?:mass[\s-]*ulw|ulw[\s-]*mass|mulw|meth)\b/i],
@@ -18,10 +15,6 @@ const aliases: Array<[WorkflowName, RegExp]> = [
 const identifierTail = /^(?:[-_][A-Za-z0-9]|\.[A-Za-z0-9]|[-_.]?[A-Za-z0-9]*[/\\])/;
 const leadingUri = /^\s*\/?[a-z][a-z0-9+.-]*:\/\//i;
 const nativeWords = /(?<![\p{L}\p{N}_./\\-])(?<!::)(?:ultrathink|orchestrate|workflowz|jevify)(?![\p{L}\p{N}_/\\-])(?!\.[\p{L}\p{N}_-])(?!\()/u;
-const nativeWord: Partial<Record<WorkflowName, string>> = {
-  "super-plan": "ultrathink", "super-loop": "orchestrate", "super-run": "orchestrate",
-  "super-graph": "workflowz", "super-research": "workflowz",
-};
 
 /** Parse the spelling of an invocation; only admission may choose it. */
 function invocation(text: string): { name: WorkflowName; length: number; legacy?: true } | null {
@@ -104,7 +97,7 @@ export function ownerWorkflowRequest(input: Inbound, task: string, unverifiedSla
 /** Read old coordination identities without making aliases valid manager inputs. */
 export function storedWorkflowName(name: string): WorkflowName {
   for (const canonical of WORKFLOW_NAMES) {
-    if (canonical === name || canonical !== "jevify" && legacyCommands[canonical] === name) return canonical;
+    if (canonical === name || legacyWorkflow(canonical) === name) return canonical;
   }
   throw new Error("Unknown stored workflow identity");
 }
@@ -154,7 +147,7 @@ export function workflowPrompt(activation: WorkflowActivation, source: WorkflowS
   const invocationText = selected ? source.text.slice(0, selected.length) : "";
   const argumentsText = source.text.slice(invocationText.length);
   const explicitDelimiter = selected ? /^\S/.exec(argumentsText)?.[0] ?? "" : "";
-  const keyword = nativeWord[activation.name];
+  const keyword = SUPERKIT_WORKFLOWS.find(([command]) => command === activation.name)?.[2];
   // Apply only the native bridge's default. A raw user mention, even quoted or
   // negated, suppresses that default and is left for OMP's native prose matcher.
   // Check before adding context, whose metadata must not change this decision.
@@ -186,7 +179,6 @@ export function advertisedWorkflow(value: unknown, name: WorkflowName, managed?:
 
 /** Pre-rename extension registrations, not the new extension's legacy aliases. */
 export function advertisedLegacyWorkflow(value: unknown, name: WorkflowName, managed?: unknown): LegacyWorkflowName | undefined {
-  if (name === "jevify") return undefined;
-  const legacy = legacyCommands[name];
-  return advertisedManagedCommand(value, legacy, `Run the OMP-adapted ${legacy} workflow`, managed, true) ? legacy : undefined;
+  const legacy = legacyWorkflow(name);
+  return legacy && advertisedManagedCommand(value, legacy, `Run the OMP-adapted ${legacy} workflow`, managed, true) ? legacy : undefined;
 }

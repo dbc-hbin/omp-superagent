@@ -18,6 +18,10 @@ struct Publication {
 
 type Published = (String, Option<Instant>, Delivery);
 
+#[cfg(test)]
+#[path = "session_contract_tests.rs"]
+mod tests;
+
 impl Service {
     pub(super) async fn media(
         &self,

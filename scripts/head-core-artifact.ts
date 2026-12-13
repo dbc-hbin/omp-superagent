@@ -30,9 +30,6 @@ export async function verifyHeadCore(path: string): Promise<void> {
     },
     omp_head_git_index_prefix_v1: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.u32 },
     omp_head_object_end_v1: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.u32 },
-    omp_head_completion_index_v1: {
-      args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32], returns: FFIType.i32,
-    },
   });
   try {
     const history = Buffer.from('[[{"id":7,"state":"success","context":"build","target_url":null,"created_at":""}]]');
@@ -85,17 +82,6 @@ export async function verifyHeadCore(path: string): Promise<void> {
     const journal = Buffer.concat([header, Buffer.from("\n{}")]);
     if (library.symbols.omp_head_object_end_v1(ptr(journal), journal.length) !== header.length) {
       throw new Error(`Journal object boundary ABI failed for ${path}`);
-    }
-    const input = Buffer.from(JSON.stringify({ type: "custom_message", customType: "launch-completion", details: {
-      daemons: [{ id: "s", owner: "o", state: "exited", startedAt: 1, restartCount: 0, exitedAt: 2 }],
-    } }) + "\n");
-    const generation = JSON.stringify(["o", "s", null, 1, 0]);
-    const exited = JSON.stringify(["o", "s", null, "1", "0", "2"]);
-    const expected = JSON.stringify([[generation], [exited], []]);
-    const output = Buffer.alloc(256);
-    const written = library.symbols.omp_head_completion_index_v1(ptr(input), input.length, ptr(output), output.length);
-    if (written !== expected.length || output.toString("utf8", 0, written) !== expected) {
-      throw new Error(`HEAD completion index ABI failed for ${path}`);
     }
   } finally {
     library.close();

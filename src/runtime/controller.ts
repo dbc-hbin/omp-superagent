@@ -1503,6 +1503,14 @@ export class Superagent {
     }
   }
 
+  private clearRun(live: Live): void {
+    live.input = undefined;
+    live.result = undefined;
+    live.assistantOutcome = undefined;
+    live.text = "";
+    live.running = false;
+  }
+
   private releaseHeadRecoveryAdmission(head: Live, inputId: string): void {
     // A delayed original frame cannot retain admission or produce another answer.
     for (const [requestId, admitted] of head.admitted) {
@@ -1510,13 +1518,7 @@ export class Superagent {
       this.activity(admitted.input, false);
       head.admitted.delete(requestId);
     }
-    if (head.input?.id === inputId) {
-      head.input = undefined;
-      head.result = undefined;
-      head.assistantOutcome = undefined;
-      head.text = "";
-      head.running = false;
-    }
+    if (head.input?.id === inputId) this.clearRun(head);
     head.busy = false;
   }
 
@@ -5102,11 +5104,7 @@ export class Superagent {
           }
           this.retirePausedAdmission(live, requestId, receipt, true);
         }
-        live.input = undefined;
-        live.result = undefined;
-        live.running = false;
-        live.assistantOutcome = undefined;
-        live.text = "";
+        this.clearRun(live);
       }
       for (const approval of this.store.approvals(id)) {
         if (this.store.resolveApproval(approval.id, approval.generation, "cancelled")) {
@@ -5127,15 +5125,7 @@ export class Superagent {
       try { await live.connection.client.abortAndRestoreQueue(); } catch (error) { failures.push(error); }
       await Promise.all([...pendingResponses.values()].map(receipt => receipt.worker?.response));
       const state = await this.state(live);
-      if (state.goal?.enabled) {
-        try { successful(await live.connection.request({ type: "goal", op: "pause" }), "pause goal"); }
-        catch (error) { failures.push(error); }
-      }
-      try {
-        for (const child of await live.connection.client.getSubagents()) {
-          try { await live.connection.client.cancelSubagent(child.id); } catch (error) { failures.push(error); }
-        }
-      } catch (error) { failures.push(error); }
+      await this.pauseGoalAndCancelChildren(live, state, failures);
       const paused = await this.state(live);
       live.busy = !paused.isSettled;
       this.store.updateLane(id, live.generation, { runtimeState: paused.isSettled ? "idle" : "running", lastActivityAt: Date.now() });
@@ -6053,11 +6043,7 @@ export class Superagent {
         this.store.settle(admitted.input.id, "uncertain");
     }
     head.admitted.clear();
-    head.input = undefined;
-    head.result = undefined;
-    head.running = false;
-    head.assistantOutcome = undefined;
-    head.text = "";
+    this.clearRun(head);
     await Promise.all([...this.operations.values(), ...this.modelChanges.values(), this.headStopTail]);
     await this.awaitInflightOutputs();
     this.assertRestartCurrent(restart);
@@ -6836,14 +6822,20 @@ export class Superagent {
         head.admitted.delete(requestId);
       }
     }
-    if (head?.input && cancelledInputIds.includes(head.input.id)) {
-      head.input = undefined;
-      head.result = undefined;
-      head.assistantOutcome = undefined;
-      head.text = "";
-      head.running = false;
-    }
+    if (head?.input && cancelledInputIds.includes(head.input.id)) this.clearRun(head);
     this.store.submit(input.id, `sg-stop-${key(input.id)}`, head?.generation ?? Number(this.store.getMeta("main:generation") ?? "0"));
+  }
+
+  private async pauseGoalAndCancelChildren(live: Live, state: RuntimeState, failures: unknown[]): Promise<void> {
+    if (state.goal?.enabled) {
+      try { successful(await live.connection.request({ type: "goal", op: "pause" }), "pause goal"); }
+      catch (error) { failures.push(error); }
+    }
+    try {
+      for (const child of await live.connection.client.getSubagents()) {
+        try { await live.connection.client.cancelSubagent(child.id); } catch (error) { failures.push(error); }
+      }
+    } catch (error) { failures.push(error); }
   }
 
   private async stopControl(input: InputRecord, target: string | null): Promise<void> {
@@ -6886,15 +6878,7 @@ export class Superagent {
         for (const pending of state.pendingUiRequests ?? []) {
           if (typeof pending.id === "string" && !dismissed.has(pending.id)) live.connection.uiResponse(pending.id, { cancelled: true });
         }
-        if (state.goal?.enabled) {
-          try { successful(await live.connection.request({ type: "goal", op: "pause" }), "pause goal"); }
-          catch (error) { failures.push(error); }
-        }
-        try {
-          for (const child of await live.connection.client.getSubagents()) {
-            try { await live.connection.client.cancelSubagent(child.id); } catch (error) { failures.push(error); }
-          }
-        } catch (error) { failures.push(error); }
+        await this.pauseGoalAndCancelChildren(live, state, failures);
         const actual = await this.state(live);
         live.busy = !actual.isSettled;
         const legacyShellUnverified = this.store.inputs("main").some(candidate =>

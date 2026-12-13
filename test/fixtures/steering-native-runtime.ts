@@ -5,7 +5,7 @@ import * as net from "node:net";
 import * as path from "node:path";
 import { parseSessionEntries, type FileEntry } from "@oh-my-pi/pi-coding-agent";
 import { type Config, hostPaths, privateDirectory } from "../../src/config/config";
-import type { Approval, Inbound, Lane, MessageReference, Messenger, OutputRecord, Route } from "../../src/contracts";
+import type { Inbound, Lane, MessageReference, OutputRecord, Route } from "../../src/contracts";
 import { HostConnection, startHost, type HostFrame, type HostOptions } from "../../src/omp/host";
 import { Superagent } from "../../src/runtime/controller";
 import { Store } from "../../src/storage/store";
@@ -15,45 +15,35 @@ import { nativeRequestEnvelope } from "./native-request-envelope";
 import { steeringContinuationJobGate, steeringJobGate, steeringModel, steeringRecord } from "./steering-native-extension";
 import { offlineMnemopi } from "./native-memory";
 import { fixtureManagedUlw, nativeProcessAlive, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./native-subprocess";
+import { RecordingMessenger as NativeMessenger } from "./recording-messenger";
 
 const managedUlwPath = nativeTestUlwPackage() ?? fixtureManagedUlw;
 
-type Handlers = Parameters<Messenger["start"]>[0];
 type Trace = { sequence: number; socketPath: string; frame: HostFrame; inputStates?: Record<string, string> };
 type Admission = { socketPath: string; id: string | undefined; command: Record<string, unknown>; response: unknown };
 type Gate = { token: string; run: number; sessionId: string; pid: number; socket: net.Socket };
 type Observation = { phase: string; run: number; sessionId: string; requestId?: string; requestIds?: string[]; sourceIds?: string[]; token?: string };
 
-class RecordingMessenger implements Messenger {
-  handlers?: Handlers;
-  readonly sent: Array<OutputRecord & { sequence: number; inputStates: Record<string, string> }> = [];
+class RecordingMessenger extends NativeMessenger {
+  async openAttachment(): Promise<never> { throw new Error("Native steering fixture has no attachments"); }
+  override readonly sent: Array<OutputRecord & { sequence: number; inputStates: Record<string, string> }> = [];
   readonly creations: Array<{ route: Route; title: string; sourceMessageId?: string; destination: Route }> = [];
-  constructor(private readonly snapshot: () => { sequence: number; inputStates: Record<string, string> }) {}
-  async start(handlers: Handlers): Promise<void> { this.handlers = handlers; }
-  assertRoute(route: Route): void {
-    if (!this.handlers || route.platform !== "discord" || route.accountId !== "2" || route.authorityId !== "1")
-      throw new Error("Unexpected native steering fixture route");
+  constructor(private readonly snapshot: () => { sequence: number; inputStates: Record<string, string> }) { super(); }
+  override assertRoute(route: Route): void {
+    if (!this.handlers) throw new Error("Recording messenger has not started");
+    super.assertRoute(route);
   }
-  async deliver(input: Inbound): Promise<void> {
-    if (!this.handlers) throw new Error("Recording Messenger is not started");
-    await this.handlers.message(input);
-  }
-  async send(output: OutputRecord): Promise<string> {
+  override async send(output: OutputRecord): Promise<string> {
     this.sent.push({ ...structuredClone(output), ...this.snapshot() });
     return String(9000 + this.sent.length);
   }
   async canCreateThread(): Promise<boolean> { return true; }
-  async createThread(route: Route, title: string, sourceMessageId?: string): Promise<Route> {
+  override async createThread(route: Route, title: string, sourceMessageId?: string): Promise<Route> {
     // Recording adapter only: these are platform-shaped native route IDs, not live-account API calls.
     const destination = { ...route, threadId: String(8001 + this.creations.length) };
     this.creations.push({ route: structuredClone(route), title, sourceMessageId, destination });
     return destination;
   }
-  async showApproval(_approval: Approval): Promise<string> { throw new Error("Unexpected native steering approval"); }
-  async dismissApproval(): Promise<void> { throw new Error("Unexpected native steering approval dismissal"); }
-  async fetchAfter(): Promise<Inbound[]> { return []; }
-  async openAttachment(): Promise<never> { throw new Error("Native steering fixture has no attachments"); }
-  async stop(): Promise<void> { this.handlers = undefined; }
 }
 
 function users(entries: readonly FileEntry[]): Array<{ requestId: string; sourceId: string }> {

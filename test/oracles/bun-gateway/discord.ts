@@ -11,11 +11,9 @@ import { changeDiscordPurpose, discordPurposeNotes, discordPurposeRequest } from
 import { validateDecisionAnswer, validateDecisionResponse } from "../../../src/lane/decisions";
 import { parseDialog, type Dialog } from "../../../src/messaging/dialog.ts";
 import { approvalCardToken, DeliveryError } from "../../../src/messaging/delivery.ts";
-import { parseDiscordCommand } from "./discord-commands.ts";
-import { extractDiscordCards, renderDiscordMarkdown, type DiscordEmbed } from "./discord-markdown.ts";
-import { DiscordVoice } from "./discord-voice";
+import { parseDiscordCommand } from "../../fixtures/messenger-contract";
+import { extractDiscordCards, renderDiscordMarkdown, type DiscordEmbed } from "../../fixtures/discord-format";
 import { VOICE_DRAFT_HEADER } from "./discord-voice-draft";
-import type { DiscordVoiceConfig } from "../../../src/config/config";
 
 // Reference (not copied): gimso2x/ompbot @ 4d2eb28d0bf66644892dc0fc333580d0eb7e7780,
 // src/discord/{adapter,attachments,channel,transport}.ts (MIT, ompbot contributors).
@@ -46,8 +44,6 @@ export interface DiscordMessengerOptions {
   ownerId: string;
   allowedGuildIds: string[];
   allowedChannelIds: string[];
-  voice?: DiscordVoiceConfig;
-  voiceApiKey?: string;
   /** A supported discord.js Client, primarily for deterministic transport tests. */
   client?: Client;
   /** Attachment HTTP boundary; Discord credentials are never sent to the CDN. */
@@ -121,30 +117,13 @@ export class DiscordMessenger implements Messenger {
   private intake: Promise<void> = Promise.resolve();
   private readonly pending = new Map<string, Pending>();
   private readonly report: (error: unknown) => void;
-  private readonly voice?: DiscordVoice;
-  private voiceConnected = false;
-  private voiceEpoch = 0;
-  private readonly onVoiceDisconnect = () => {
-    this.voiceConnected = false;
-    this.voiceEpoch++;
-    this.voice?.close();
-  };
   private readonly onMessage = (message: Message) => {
-    // Revocation and work-mode starts must use the call state at event receipt,
-    // not after stalled intake. The owner command fences older queued starts.
-    if (this.voice && this.voiceConnected && this.admission?.resolvedReady && !this.admission.stopped &&
-      !message.partial && DiscordVoice.isPriorityControl(message.content) && message.channelId === this.options.voice?.textChannelId &&
-      this.route(message.channel)?.guildId) {
-      this.voice.command(message);
-      return;
-    }
-    this.enqueue(message, true);
+    this.enqueue(message);
   };
-  private readonly onEdit = (_old: Message | PartialMessage, message: Message | PartialMessage) => { this.enqueue(message, false); };
+  private readonly onEdit = (_old: Message | PartialMessage, message: Message | PartialMessage) => { this.enqueue(message); };
   private readonly onInteraction = (interaction: Interaction) => { void this.interact(interaction).catch(this.report); };
   private readonly onReconnect = () => {
     if (!this.connected) return;
-    this.voiceConnected = true;
     const admission = this.admission;
     this.intake = this.intake.then(async () => {
       if (await this.admitted(admission)) await this.handlers?.reconnect?.();
@@ -155,11 +134,8 @@ export class DiscordMessenger implements Messenger {
     this.guilds = new Set(options.allowedGuildIds);
     this.channels = new Set(options.allowedChannelIds);
     this.report = options.onError ?? (error => console.error("Discord event failed:", error));
-    if (options.voice) this.voice = new DiscordVoice(options.voice, options.ownerId,
-      options.voiceApiKey !== options.token ? options.voiceApiKey : undefined, this.report);
     this.client = options.client ?? new Client({
-      intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages, GatewayIntentBits.MessageContent,
-        ...(options.voice ? [GatewayIntentBits.GuildVoiceStates] : [])],
+      intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages, GatewayIntentBits.MessageContent],
       partials: [Partials.Channel, Partials.Message],
       allowedMentions: NO_MENTIONS,
       rest: { retries: 0, rejectOnRateLimit: () => true },
@@ -191,8 +167,6 @@ export class DiscordMessenger implements Messenger {
     this.client.on(Events.MessageUpdate, this.onEdit);
     this.client.on(Events.InteractionCreate, this.onInteraction);
     this.client.on(Events.ShardResume, this.onReconnect);
-    this.client.on(Events.ShardDisconnect, this.onVoiceDisconnect);
-    this.client.on(Events.ShardReconnecting, this.onVoiceDisconnect);
     this.client.on(Events.ShardReady, this.onReconnect);
     this.client.on(Events.Error, this.report);
     try {
@@ -204,7 +178,6 @@ export class DiscordMessenger implements Messenger {
         finally { this.client.off(Events.ClientReady, ready); }
       }
       this.connected = true;
-      this.voiceConnected = true;
     } catch (error) { await this.stop(); throw error; }
   }
 
@@ -222,9 +195,8 @@ export class DiscordMessenger implements Messenger {
     return { platform: "discord", accountId, authorityId: this.options.ownerId, guildId, channelId, threadId };
   }
 
-  private enqueue(message: Message | PartialMessage, fresh: boolean): void {
+  private enqueue(message: Message | PartialMessage): void {
     const admission = this.admission;
-    const voiceEpoch = this.voiceConnected && admission?.resolvedReady ? this.voiceEpoch : null;
     this.intake = this.intake.then(async () => {
       if (!await this.admitted(admission)) return;
       // Check destination and known author before even fetching a partial message.
@@ -233,12 +205,6 @@ export class DiscordMessenger implements Messenger {
       const full = message.partial ? await message.fetch() : message;
       const inbound = this.normalize(full, "pointer");
       if (inbound) {
-        if (this.isVoiceControl(inbound)) {
-          if (!fresh || message.partial || voiceEpoch !== this.voiceEpoch || !this.voiceConnected) return;
-          const work = this.voice?.command(full);
-          if (work) await this.handlers?.message({ ...inbound, text: work, attachments: [], reply: undefined });
-          return;
-        }
         await this.resolveReply(full, inbound);
         await this.handlers?.message(inbound);
       }
@@ -278,11 +244,6 @@ export class DiscordMessenger implements Messenger {
       ...(reply ? { reply } : {}),
       discordContext: this.context(route, message.channel),
     };
-  }
-
-  private isVoiceControl(input: Inbound): boolean {
-    return input.route.guildId !== null && input.route.threadId === null &&
-      input.route.channelId === this.options.voice?.textChannelId && DiscordVoice.isControl(input.text);
   }
 
   /** Cached objects only: optional metadata must never delay or discard intake. */
@@ -832,7 +793,7 @@ export class DiscordMessenger implements Messenger {
       if (!messages.length) break;
       for (const message of messages) {
         const input = this.normalize(message, "pointer");
-        if (input && !this.isVoiceControl(input) && physicalRouteKey(input.route) === physicalRouteKey(route)) {
+        if (input && physicalRouteKey(input.route) === physicalRouteKey(route)) {
           await this.resolveReply(message, input);
           inputs.push(input);
         }
@@ -1016,7 +977,6 @@ export class DiscordMessenger implements Messenger {
 
   async stop(): Promise<void> {
     this.connected = false;
-    this.onVoiceDisconnect();
     if (this.admission) {
       this.admission.stopped = true;
       this.admission.stop();
@@ -1025,8 +985,6 @@ export class DiscordMessenger implements Messenger {
     this.client.off(Events.MessageUpdate, this.onEdit);
     this.client.off(Events.InteractionCreate, this.onInteraction);
     this.client.off(Events.ShardResume, this.onReconnect);
-    this.client.off(Events.ShardDisconnect, this.onVoiceDisconnect);
-    this.client.off(Events.ShardReconnecting, this.onVoiceDisconnect);
     this.client.off(Events.ShardReady, this.onReconnect);
     this.client.off(Events.Error, this.report);
     await this.intake;

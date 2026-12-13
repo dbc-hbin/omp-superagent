@@ -92,7 +92,7 @@ fn text_option(description: &str) -> Value {
     json!({ "type": 3, "name": "text", "description": description, "required": false })
 }
 
-fn definitions() -> Vec<Value> {
+pub(crate) fn definitions() -> Vec<Value> {
     catalog()
         .iter()
         .map(|command| {

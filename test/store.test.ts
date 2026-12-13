@@ -7,7 +7,7 @@ import { basename, join } from "node:path";
 import { Client, Collection, type ClientUser, type Message } from "discord.js";
 import { physicalRoute, physicalRouteKey, routeKey, routingConversation, type Approval, type Inbound, type Lane, type LaneModel, type Route } from "../src/contracts.ts";
 import { DiscordMessenger } from "./oracles/bun-gateway/discord.ts";
-import { extractDiscordCards } from "./oracles/bun-gateway/discord-markdown.ts";
+import { extractDiscordCards } from "./fixtures/discord-format";
 import { GatewayStore } from "./oracles/bun-gateway/gateway-store";
 import { Store } from "../src/storage/store.ts";
 import { lanePlacement, readLaneRows } from "../src/lane/lane-rows";

@@ -291,7 +291,7 @@ nativeTest("stock recovery journal projection matches the full caller and remove
   }
 }, 30_000);
 
-nativeTest("actual stock HEAD loads the Rust completion index in its own process", async () => {
+nativeTest("actual stock HEAD reads exact completion proof in its own process", async () => {
   const { root, options } = await nativeHostOptions(["primary"]);
   let host: HostConnection | undefined;
   let passed = false;

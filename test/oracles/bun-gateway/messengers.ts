@@ -1,5 +1,5 @@
 import type { Config } from "../../../src/config/config";
-import { credentialEnvNames, requireMessengerCredentials, voiceApiKeyEnv } from "../../../src/config/config";
+import { requireMessengerCredentials } from "../../../src/config/config";
 import type { Approval, Attachment, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, Inbound, MessageActivity, MessageReference, OutputRecord, Platform, Route, ThreadInfo, ThreadUpdate } from "../../../src/contracts";
 import type { DownloadMessenger as Messenger } from "../../fixtures/inbound-attachments";
 import { physicalRouteKey } from "../../../src/contracts";
@@ -130,13 +130,8 @@ export function createMessenger(config: Config, store: Pick<GatewayStore, "getMe
   requireMessengerCredentials(config);
   const adapters: Partial<Record<Platform, Messenger>> = {};
   if (config.discord) {
-    const keyName = voiceApiKeyEnv(config);
-    const key = keyName && process.env[keyName];
-    // Different variable names can still contain the same secret. Never use a
-    // configured transport token as a bearer credential on the OpenAI socket.
-    const shared = key && credentialEnvNames(config).some(name => name !== keyName && process.env[name] === key);
     adapters.discord = new DiscordMessenger({
-      ...config.discord, token: process.env[config.discord.tokenEnv]!, voiceApiKey: shared ? undefined : key, store, onError,
+      ...config.discord, token: process.env[config.discord.tokenEnv]!, store, onError,
     });
   }
   if (config.telegram) adapters.telegram = new TelegramMessenger({

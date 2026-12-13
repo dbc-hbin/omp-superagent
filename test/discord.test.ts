@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { ApplicationCommandOptionType, Attachment as DiscordAttachment, AttachmentBuilder, ChannelType, Collection, Events, MessageFlags, MessageFlagsBitField, PermissionFlagsBits, type Client, type Message, type MessageCreateOptions } from "discord.js";
 import { DiscordMessenger, deliveryError, discordAttachmentAllowed, discordNonce, parseDiscordControl, type DiscordMessengerOptions } from "./oracles/bun-gateway/discord.ts";
 import { VOICE_DRAFT_HEADER } from "./oracles/bun-gateway/discord-voice-draft";
+import { nativeTests } from "./fixtures/native-example";
 import { DeliveryError } from "../src/messaging/delivery.ts";
 import { parseDialog } from "../src/messaging/dialog.ts";
 import { Store } from "../src/storage/store";
@@ -122,7 +123,7 @@ function inbound(channel: Channel, patch: Record<string, unknown> = {}): Message
   } as unknown as Message;
 }
 
-async function fixture(options: Pick<DiscordMessengerOptions, "fetch" | "store" | "voice"> = {}, admit?: (id: string, response: DialogResponse, route: Route) => Promise<void>) {
+async function fixture(options: Pick<DiscordMessengerOptions, "fetch" | "store"> = {}, admit?: (id: string, response: DialogResponse, route: Route) => Promise<void>) {
   const gateway = new Gateway();
   const channel = new Channel();
   gateway.channelMap.set(channel.id, channel);
@@ -210,74 +211,11 @@ describe("shared native dialog normalization", () => {
 });
 
 describe("Discord routing and parsing", () => {
-  test("voice controls require a fresh owner message; edits, redelivery and catchup never open paid sessions", async () => {
-    const { messenger, gateway, channel, received } = await fixture({ voice: {
-      apiKeyEnv: "SUPERAGENT_TEST_ABSENT_VOICE_KEY", channelId: "401", textChannelId: "parent",
-      model: "speech", backendModel: "delegate", voice: "selected", maxSessionSeconds: 60,
-    } });
-    try {
-      const message = inbound(channel, { content: "/voice start", createdTimestamp: Date.now() });
-      gateway.emit(Events.MessageCreate, { ...message, author: { id: "someone-else", bot: false } });
-      gateway.emit(Events.MessageUpdate, message, { ...message, editedTimestamp: Date.now() });
-      channel.history.set("100", message);
-      expect(await messenger.fetchAfter(route, "99")).toEqual([]);
-      await drain();
-      expect(channel.sent).toHaveLength(0);
-      gateway.emit(Events.ShardDisconnect);
-      gateway.emit(Events.MessageCreate, message);
-      gateway.emit(Events.ShardResume);
-      await drain();
-      expect(channel.sent).toHaveLength(0);
-      gateway.emit(Events.MessageCreate, message);
-      gateway.emit(Events.MessageCreate, message);
-      gateway.emit(Events.MessageCreate, inbound(channel, { id: "101" }));
-      await drain();
-      expect(channel.sent.map(payload => payload.content)).toEqual(["A separate voice provider key is required. No Live session was opened."]);
-      expect(received.map(input => input.text)).toEqual(["hello"]);
-      gateway.emit(Events.MessageCreate, inbound(channel, { id: "102", content: "/voice start", createdTimestamp: Date.now() }));
-      gateway.emit(Events.MessageCreate, inbound(channel, { id: "103", content: "/voice stop", createdTimestamp: Date.now() }));
-      expect(channel.sent.at(-1)?.content).toBe("Voice is off.");
-      await drain();
-      expect(channel.sent).toHaveLength(2);
-    } finally { await messenger.stop(); }
-  });
-  test.each(["/voice work off", "/voice start work", "/voice start share"])("owner %s uses the call at receipt, even while a reply lookup is stalled", async text => {
-    const { messenger, gateway, channel, received } = await fixture({ voice: {
-      apiKeyEnv: "SUPERAGENT_TEST_ABSENT_VOICE_KEY", channelId: "401", textChannelId: "parent",
-      model: "speech", backendModel: "delegate", voice: "selected", maxSessionSeconds: 60,
-    } });
-    const started = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const fetchReply = channel.messages.fetch;
-    channel.messages.fetch = async query => {
-      started.resolve();
-      await release.promise;
-      return fetchReply(query);
-    };
-    try {
-      gateway.emit(Events.MessageCreate, inbound(channel, { id: "101", type: 19,
-        reference: { messageId: "100", guildId: channel.guildId, channelId: channel.id } }));
-      await started.promise;
-      if (text === "/voice work off") {
-        gateway.emit(Events.MessageCreate, inbound(channel, { id: "102", content: "/voice start", createdTimestamp: Date.now() }));
-      }
-      const control = inbound(channel, { id: "103", content: text, createdTimestamp: Date.now() });
-      gateway.emit(Events.MessageCreate, { ...control, author: { id: "not-the-owner", bot: false } });
-      expect(channel.sent).toHaveLength(0);
-
-      gateway.emit(Events.MessageCreate, control);
-
-      expect(channel.sent).toHaveLength(1);
-      expect(received).toEqual([]);
-      release.resolve();
-      await drain();
-      expect(received.map(input => input.id)).toEqual([`discord:${bot}:101:original`]);
-      if (text === "/voice work off") expect(channel.sent[1]?.content).toContain("No Live session was opened");
-    } finally {
-      release.resolve();
-      await messenger.stop();
-    }
-  });
+  test("native voice controls require a fresh owner and bypass stalled evidence without replay", async () => {
+    for (const filter of ["discord::voice::policy::tests::", "discord::voice::session::media::tests::",
+      "discord::tests::addressing_tests::normalized_voice_controls_are_live_only_and_confirmation_requires_the_draft"])
+      expect(await nativeTests(filter)).toBeGreaterThan(0);
+  }, 120_000);
   test("an ordinary reply to a voice draft never includes the unconfirmed task, even from history", async () => {
     const { messenger, gateway, channel, received } = await fixture();
     try {

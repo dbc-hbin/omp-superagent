@@ -15,7 +15,7 @@ mod addressing;
 mod approvals;
 mod cards;
 mod collaboration;
-mod commands;
+pub(crate) mod commands;
 mod dialogs;
 mod dispatch;
 pub(crate) mod embeds;

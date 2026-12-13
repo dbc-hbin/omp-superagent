@@ -53,7 +53,7 @@ impl Fixture {
             "HOME" | "PATH" => Some(self.home().as_os_str().to_owned()),
             "CODEX_HOME" => Some(self.home().join("managed").into_os_string()),
             "TMPDIR" => Some(self.home().join("fake-temp").into_os_string()),
-            "OPENAI_API_KEY" | "HTTPS_PROXY" | "RUST_LOG" => Some("fixture-untrusted".into()),
+            "OPENAI_API_KEY" | "DISCORD_BOT_TOKEN" | "HTTPS_PROXY" | "PYTHONPATH" | "RUST_LOG" => Some("fixture-untrusted".into()),
             _ => None,
         }
     }
@@ -65,7 +65,7 @@ impl Fixture {
 [ "$3" = stdio:// ] && [ "$4" = -c ] && [ "$5" = analytics.enabled=false ] || exit 40
 [ "$PATH" = "$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/bin:/usr/bin" ] &&
 [ "$CODEX_HOME" = "$HOME/managed" ] && [ "$TMPDIR" = "$HOME/fake-temp" ] &&
-[ "$RUST_LOG" = off ] && [ -z "${OPENAI_API_KEY+x}${HTTPS_PROXY+x}" ] || exit 41
+[ "$RUST_LOG" = off ] && [ -z "${OPENAI_API_KEY+x}${DISCORD_BOT_TOKEN+x}${HTTPS_PROXY+x}${PYTHONPATH+x}" ] || exit 41
 [ "$PWD" != "$HOME" ] && [ -z "$(/bin/ls -A)" ] || exit 42
 printf '%s\n' "$PWD" > "$HOME/cwd"
 : > "$HOME/trace"

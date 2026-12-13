@@ -330,6 +330,14 @@ export type InputState = "pending" | "submitted" | "done" | "uncertain" | "cance
 export type ActiveInputState = Extract<InputState, "pending" | "submitted" | "uncertain">;
 export const WORKFLOW_NAMES = ["super", "super-plan", "super-loop", "super-run", "super-graph", "super-research", "jevify"] as const;
 export type WorkflowName = typeof WORKFLOW_NAMES[number];
+/** Canonical command, legacy skill/command ID, and native default keyword. */
+export const SUPERKIT_WORKFLOWS = [
+  ["super-plan", "ulw-plan", "ultrathink"],
+  ["super-run", "ulw-execute", "orchestrate"],
+  ["super-loop", "ulw-loop", "orchestrate"],
+  ["super-graph", "mass-ulw", "workflowz"],
+  ["super-research", "ulw-research", "workflowz"],
+] as const;
 export interface WorkflowChoice {
   name: WorkflowName;
   reason: string;

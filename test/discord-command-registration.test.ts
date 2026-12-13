@@ -6,7 +6,7 @@ import { homepage, version } from "../package.json";
 import { main } from "../src/cli";
 import type { Config } from "../src/config/config";
 import { registerDiscordCommands } from "../src/messaging/discord-command-registration";
-import { DISCORD_COMMANDS } from "./fixtures/discord-commands";
+import { DISCORD_COMMANDS } from "./fixtures/messenger-contract";
 import { loopbackOperator } from "./fixtures/operator";
 import { testResources } from "./fixtures/test-resources";
 

@@ -8,7 +8,7 @@ import { validateDecisionAnswer, validateDecisionResponse } from "../../../src/l
 import { approvalCardToken, DeliveryError } from "../../../src/messaging/delivery.ts";
 import { compareMessageIds } from "../../../src/routing/message-order.ts";
 import { SLACK_COMMANDS } from "../../../src/messaging/messenger-commands.ts";
-import { parseSlackCommand } from "./slack-commands.ts";
+import { parseSlackCommand, slackSections as sections } from "../../fixtures/messenger-contract";
 
 type RecordValue = Record<string, unknown>;
 type Handlers = Parameters<Messenger["start"]>[0];
@@ -76,18 +76,6 @@ function failure(error: unknown): DeliveryError {
   }
   const status = typeof record.statusCode === "number" ? record.statusCode : undefined;
   return new DeliveryError("Slack transport failed", status && status >= 400 && status < 500 && status !== 408 ? "rejected" : "uncertain");
-}
-
-function sections(text: string): Block[] {
-  const chunks: string[] = [];
-  // Split only at Unicode code-point boundaries. No user text is ever interpreted as mrkdwn.
-  let chunk = "";
-  for (const point of text || "(empty)") {
-    if (chunk.length + point.length > TEXT_LIMIT) { chunks.push(chunk); chunk = ""; }
-    chunk += point;
-  }
-  chunks.push(chunk);
-  return chunks.map(value => ({ type: "section", text: plain(value) }));
 }
 
 /** Official WebClient/SocketMode SDKs own HTTP and WebSocket protocol handling. */

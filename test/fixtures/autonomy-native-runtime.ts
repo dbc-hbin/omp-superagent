@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent";
 import { type Config, hostPaths, privateDirectory } from "../../src/config/config";
-import type { Approval, Attachment, Inbound, Messenger, OutputRecord, Route } from "../../src/contracts";
+import type { Attachment, Inbound, Messenger, Route } from "../../src/contracts";
 import { HostConnection, startHost } from "../../src/omp/host";
 import { Superagent } from "../../src/runtime/controller";
 import { Store } from "../../src/storage/store";
@@ -13,36 +13,26 @@ import { autonomyModel } from "./autonomy-native-extension";
 import { offlineMnemopi } from "./native-memory";
 import { fixtureAttachmentSpool } from "./inbound-attachments";
 import { fixtureManagedUlw, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./native-subprocess";
+import { RecordingMessenger as NativeMessenger } from "./recording-messenger";
 
 const until = (predicate: () => boolean | Promise<boolean>, label: string) =>
   waitForNativeCondition(predicate, 40_000, `Native autonomy deadline: ${label}`);
 
-class RecordingMessenger implements Messenger {
-  readonly sent: OutputRecord[] = [];
+class RecordingMessenger extends NativeMessenger {
   readonly downloads: Array<{ route: Route; attachment: Attachment }> = [];
   private nextThreadId = 8001;
-  constructor(private readonly stateDir: string) {}
-  async start(): Promise<void> {}
-  assertRoute(route: Route): void {
-    if (route.platform !== "discord" || route.accountId !== "2" || route.authorityId !== "1")
-      throw new Error("Unexpected native autonomy fixture route");
-  }
-  async send(output: OutputRecord): Promise<string> {
-    this.sent.push(structuredClone(output));
-    return `autonomy-receipt:${output.id}`;
-  }
+  constructor(private readonly stateDir: string) { super("autonomy"); }
+  override async start(): Promise<void> {}
   async canCreateThread(): Promise<boolean> { return true; }
-  async createThread(route: Route): Promise<Route> { return { ...route, threadId: String(this.nextThreadId++) }; }
-  async showApproval(_approval: Approval): Promise<string> { throw new Error("Unexpected native autonomy approval"); }
-  async dismissApproval(): Promise<void> {}
-  async fetchAfter(): Promise<Inbound[]> { return []; }
+  override async createThread(route: Route): Promise<Route> { return { ...route, threadId: String(this.nextThreadId++) }; }
+  override async dismissApproval(): Promise<void> {}
   openAttachment: Messenger["openAttachment"] = (batch, signal) =>
     fixtureAttachmentSpool(this.stateDir, batch, signal, async (route, attachment) => {
       if (attachment.url !== "adapter-file:resume-correction") throw new Error("Unexpected native fixture attachment");
       this.downloads.push({ route, attachment });
       return new Response("Apply the exact owner correction.\n");
     });
-  async stop(): Promise<void> {}
+  override async stop(): Promise<void> {}
 }
 
 /** Real managed Host/role/goal lifecycle with a local deterministic provider and recording transport. */

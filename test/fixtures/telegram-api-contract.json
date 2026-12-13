@@ -1,0 +1,149 @@
+[
+  {
+    "name": "confirmed response",
+    "status": 200,
+    "body": "{\"ok\":true,\"result\":{\"message_id\":123}}",
+    "expected": {
+      "certainty": "confirmed",
+      "retryAfterMs": null,
+      "result": {
+        "message_id": 123
+      }
+    }
+  },
+  {
+    "name": "proxy html after write",
+    "status": 400,
+    "body": "<html>Proxy failure</html>",
+    "expected": {
+      "certainty": "uncertain",
+      "retryAfterMs": null
+    }
+  },
+  {
+    "name": "missing authoritative error code",
+    "status": 400,
+    "body": "{\"ok\":false,\"description\":\"missing error code\"}",
+    "expected": {
+      "certainty": "uncertain",
+      "retryAfterMs": null
+    }
+  },
+  {
+    "name": "HTTP and envelope disagree",
+    "status": 400,
+    "body": "{\"ok\":false,\"error_code\":403,\"description\":\"contradicts HTTP400\"}",
+    "expected": {
+      "certainty": "uncertain",
+      "retryAfterMs": null
+    }
+  },
+  {
+    "name": "error envelope also claims a result",
+    "status": 400,
+    "body": "{\"ok\":false,\"error_code\":400,\"result\":true}",
+    "expected": {
+      "certainty": "uncertain",
+      "retryAfterMs": null
+    }
+  },
+  {
+    "name": "success envelope with HTTP error",
+    "status": 400,
+    "body": "{\"ok\":true,\"result\":{\"message_id\":123}}",
+    "expected": {
+      "certainty": "uncertain",
+      "retryAfterMs": null
+    }
+  },
+  {
+    "name": "success envelope also claims an error",
+    "status": 200,
+    "body": "{\"ok\":true,\"result\":{\"message_id\":123},\"error_code\":400}",
+    "expected": {
+      "certainty": "uncertain",
+      "retryAfterMs": null
+    }
+  },
+  {
+    "name": "authoritative rate limit",
+    "status": 429,
+    "body": "{\"ok\":false,\"error_code\":429,\"parameters\":{\"retry_after\":2}}",
+    "expected": {
+      "certainty": "rejected",
+      "retryAfterMs": 2000
+    }
+  },
+  {
+    "name": "authoritative denial on HTTP200",
+    "status": 200,
+    "body": "{\"ok\":false,\"error_code\":403}",
+    "expected": {
+      "certainty": "rejected",
+      "retryAfterMs": null
+    }
+  },
+  {
+    "name": "server error has unknown effect",
+    "status": 500,
+    "body": "{\"ok\":false,\"error_code\":500}",
+    "expected": {
+      "certainty": "uncertain",
+      "retryAfterMs": null
+    }
+  },
+  {
+    "name": "request timeout has unknown effect",
+    "status": 408,
+    "body": "{\"ok\":false,\"error_code\":408}",
+    "expected": {
+      "certainty": "uncertain",
+      "retryAfterMs": null
+    }
+  },
+  {
+    "name": "redirect response",
+    "status": 302,
+    "body": "{\"ok\":true,\"result\":{\"message_id\":123}}",
+    "expected": {
+      "certainty": "uncertain",
+      "retryAfterMs": null
+    }
+  },
+  {
+    "name": "nonboolean success marker",
+    "status": 200,
+    "body": "{\"ok\":\"yes\",\"result\":{\"message_id\":123}}",
+    "expected": {
+      "certainty": "uncertain",
+      "retryAfterMs": null
+    }
+  },
+  {
+    "name": "missing success result",
+    "status": 200,
+    "body": "{\"ok\":true}",
+    "expected": {
+      "certainty": "uncertain",
+      "retryAfterMs": null
+    }
+  },
+  {
+    "name": "out of range error code",
+    "status": 200,
+    "body": "{\"ok\":false,\"error_code\":700}",
+    "expected": {
+      "certainty": "uncertain",
+      "retryAfterMs": null
+    }
+  },
+  {
+    "name": "null successful result",
+    "status": 200,
+    "body": "{\"ok\":true,\"result\":null}",
+    "expected": {
+      "certainty": "uncertain",
+      "retryAfterMs": null
+    }
+  }
+]

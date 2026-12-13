@@ -35,6 +35,7 @@ mod faults;
 mod group;
 mod picker;
 mod result_attachment;
+mod sdk_contract;
 
 const WAIT: Duration = Duration::from_secs(5);
 

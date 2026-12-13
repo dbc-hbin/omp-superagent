@@ -3,15 +3,6 @@ import type { DiscordVoiceConfig } from "../../../src/config/config";
 import { VoiceDrafts } from "./discord-voice-draft";
 import type { openVoiceLink } from "./discord-voice-link";
 import type { openLive } from "./openai-live";
-import type { openCodexLive } from "./codex-live";
-
-// Keep codecs and the provider out of setup, login, and ordinary text traffic.
-const connectDiscord: typeof openVoiceLink = async (...args) =>
-  (await import("./discord-voice-link")).openVoiceLink(...args);
-const connectProvider: typeof openLive = async (...args) =>
-  (await import("./openai-live")).openLive(...args);
-const connectSubscription: typeof openCodexLive = async (...args) =>
-  (await import("./codex-live")).openCodexLive(...args);
 
 type DraftPermission = "off" | "call" | "one";
 
@@ -28,11 +19,10 @@ export class DiscordVoice {
   private readonly startedAt = Date.now();
 
   constructor(private readonly config: DiscordVoiceConfig, private readonly owner: string,
-    private readonly apiKey: string | undefined, private readonly report: (error: unknown) => void, private readonly link = connectDiscord,
-    private readonly live = connectProvider, private readonly subscription = connectSubscription) {}
-
-  static isControl(text: string): boolean { return /^\/voice(?:\s|$)/i.test(text.trim()); }
-  static isPriorityControl(text: string): boolean { return /^\/voice (?:stop|work off|start (?:work|share))$/.test(text.trim()); }
+    private readonly apiKey: string | undefined, private readonly report: (error: unknown) => void,
+    private readonly link: typeof openVoiceLink, private readonly live: typeof openLive,
+    private readonly subscription: (options: { voice: string }, handlers: Parameters<typeof openLive>[1],
+      signal: AbortSignal) => ReturnType<typeof openLive>) {}
 
   /** Only called for authorized, original MessageCreate events, never catchup or edits. */
   command(message: Message): string | null {

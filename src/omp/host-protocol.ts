@@ -128,10 +128,6 @@ export function indexServiceCompletions(entries: readonly unknown[]) {
       if (!generationEvidenceBlocked && hasValidGeneration(observed)) byGeneration.add(serviceGenerationKey(observed));
     }
   }
-  return completionProof(byGeneration, exact);
-}
-
-export function completionProof(byGeneration: ReadonlySet<string>, exact: Record<"exited" | "failed", ReadonlySet<string>>) {
   return {
     hasGeneration: (key: string) => byGeneration.has(key),
     hasCompletion: (daemon: Frame | ServiceUnit) => {

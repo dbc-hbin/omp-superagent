@@ -78,7 +78,7 @@ pub(super) fn plain(text: &str) -> Value {
     json!({ "type": "plain_text", "text": text, "emoji": false })
 }
 
-pub(super) fn sections(text: &str) -> Vec<Value> {
+pub(crate) fn sections(text: &str) -> Vec<Value> {
     let mut blocks = Vec::new();
     let mut start = 0;
     let mut len = 0;

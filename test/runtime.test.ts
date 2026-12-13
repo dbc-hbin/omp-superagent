@@ -12,7 +12,7 @@ import type { Approval, DialogResponse, GatewayRestartRecord, GatewayRestartRequ
 import { physicalRoute, physicalRouteKey, routeKey, routingConversation } from "../src/contracts";
 import { containsMagicKeyword } from "@oh-my-pi/pi-coding-agent/session/magic-keywords";
 import { type Config, hostPaths } from "../src/config/config";
-import { parseDiscordCommand } from "./oracles/bun-gateway/discord-commands";
+import { parseDiscordCommand } from "./fixtures/messenger-contract";
 import { PR_REVIEW_INPUT_PREFIX, type HostOptions } from "../src/omp/host";
 import { HostChannel, HostRequestTimeout, LANE_MODEL_PROMOTION_RECEIPT, type WorkerDispatchRefusal } from "../src/omp/host-protocol";
 import { DeliveryError } from "../src/messaging/delivery";
@@ -591,6 +591,14 @@ function fixture(maxHosts = 3, downloadAttachment?: AttachmentDownload, adapters
   });
   fixtures.push({ runtime, directory });
   return { runtime, config, directory, store, messenger, main, hosts, residentLane, launched, errors, launchBehavior, nativePresets, persistedPresets, presetPersistence };
+}
+
+async function runningLane(sourceId: string, id = "one", destination = route("11")) {
+  const current = fixture();
+  const lane = savedLane(current.store, current.config, id, destination);
+  await current.runtime.start();
+  await delegate(current.runtime, message(sourceId, lane.route));
+  return { ...current, lane, host: current.hosts.get(lane.socketPath)! };
 }
 
 async function reopenStoppedFixture(runtime: Superagent, options: {
@@ -6418,11 +6426,7 @@ describe("event-driven nonterminal progress", () => {
   });
 
   test("failed, aborted, empty, thinking, tool results and raw final messages never generate lane progress", async () => {
-    const { runtime, config, store, hosts, main, messenger } = fixture();
-    const lane = savedLane(store, config, "excluded-progress", route("work-topic"));
-    await runtime.start();
-    await delegate(runtime, message("excluded-lane-source", lane.route));
-    const worker = hosts.get(lane.socketPath)!;
+    const { runtime, store, main, messenger, lane, host: worker } = await runningLane("excluded-lane-source", "excluded-progress", route("work-topic"));
     for (const message of [
       { role: "assistant", stopReason: "error", content: [{ type: "text", text: "Private failed text" }] },
       { role: "assistant", stopReason: "aborted", content: [{ type: "text", text: "Private aborted text" }] },
@@ -16228,11 +16232,7 @@ describe("real Store runtime coordination", () => {
   });
 
   test("pause persists before abort failure, pauses goal, cancels native children and stale approvals", async () => {
-    const { runtime, store, config, hosts, messenger } = fixture();
-    const lane = savedLane(store, config, "one", route("11"));
-    await runtime.start();
-    await delegate(runtime, message("130", lane.route));
-    const host = hosts.get(lane.socketPath)!;
+    const { runtime, store, messenger, lane, host } = await runningLane("130");
     host.children = [{ id: "child-a" }, { id: "child-b" }];
     host.state.goal = { enabled: true, mode: "active" };
     const dialog = { type: "extension_ui_request", method: "confirm", id: "dialog-1", title: "Allow?" };
@@ -17021,11 +17021,7 @@ describe("real Store runtime coordination", () => {
   });
 
   test("obsolete generation callbacks cannot settle or publish an old native request", async () => {
-    const { runtime, store, config, hosts, messenger } = fixture();
-    const lane = savedLane(store, config, "one", route("11"));
-    await runtime.start();
-    await delegate(runtime, message("139", lane.route));
-    const host = hosts.get(lane.socketPath)!;
+    const { runtime, store, messenger, lane, host } = await runningLane("139");
     store.nextGeneration(lane.id);
     host.complete("stale callback");
     await runtime.kick();
@@ -18692,11 +18688,7 @@ describe("real Store runtime coordination", () => {
 
   for (const stopReason of ["error", "aborted"] as const) {
     test(`goal continuation ${stopReason} supersedes the originating successful yield`, async () => {
-      const { runtime, store, config, hosts, messenger } = fixture();
-      const lane = savedLane(store, config, "one", route("11"));
-      await runtime.start();
-      await delegate(runtime, message("230", lane.route));
-      const host = hosts.get(lane.socketPath)!;
+      const { runtime, store, messenger, lane, host } = await runningLane("230");
       host.state.goal = { enabled: true, mode: "active" };
       host.state.isStreaming = false;
       host.emit({ type: "message_end", message: {
@@ -18733,11 +18725,7 @@ describe("real Store runtime coordination", () => {
   }
 
   test("goal continuation recovered native success supersedes an earlier failure without latching transient errors", async () => {
-    const { runtime, store, config, hosts, messenger } = fixture();
-    const lane = savedLane(store, config, "one", route("11"));
-    await runtime.start();
-    await delegate(runtime, message("231", lane.route));
-    const host = hosts.get(lane.socketPath)!;
+    const { runtime, store, messenger, lane, host } = await runningLane("231");
     host.state.goal = { enabled: true, mode: "active" };
     host.state.isStreaming = false;
     host.emit({ type: "prompt_result", id: host.prompts[0]!.id, status: "error", agentInvoked: true, sessionSettled: false });
@@ -18767,11 +18755,7 @@ describe("real Store runtime coordination", () => {
   });
 
   test("goal continuation ownership preserves originating command failure without later native success", async () => {
-    const { runtime, store, config, hosts, messenger } = fixture();
-    const lane = savedLane(store, config, "one", route("11"));
-    await runtime.start();
-    await delegate(runtime, message("232", lane.route));
-    const host = hosts.get(lane.socketPath)!;
+    const { runtime, store, messenger, lane, host } = await runningLane("232");
     host.emit({ type: "message_end", message: {
       role: "assistant", content: [{ type: "text", text: "Partial original response" }], stopReason: "stop",
     } });
@@ -18788,11 +18772,7 @@ describe("real Store runtime coordination", () => {
   });
 
   test("goal continuation aborted after durable pause cannot reopen or post the cancelled request", async () => {
-    const { runtime, store, config, hosts, messenger } = fixture();
-    const lane = savedLane(store, config, "one", route("11"));
-    await runtime.start();
-    await delegate(runtime, message("233", lane.route));
-    const host = hosts.get(lane.socketPath)!;
+    const { runtime, store, messenger, lane, host } = await runningLane("233");
     host.state.goal = { enabled: true, mode: "active" };
     host.emit({ type: "prompt_result", id: host.prompts[0]!.id, status: "completed", agentInvoked: true, sessionSettled: false });
     await runtime.kick();

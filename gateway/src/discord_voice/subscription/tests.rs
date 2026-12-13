@@ -9,7 +9,8 @@ use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 fn drafts_require_recent_distinct_owner_speech_and_the_original_receipt() {
     let mut gate = SpeechGate::default();
     let now = Instant::now();
-    let spoken = || Some("keep MyPath.ts unchanged".to_owned());
+    let dictated = "src/GPUPath.ts에서 dispatch(\"keep_case\")를 확인해 줘.\n테스트는 2개만 추가하고 설정은 바꾸지 마.";
+    let spoken = || Some(dictated.to_owned());
     assert!(matches!(
         gate.offer("silent".into(), spoken(), now),
         Event::Reject(_)
@@ -22,7 +23,7 @@ fn drafts_require_recent_distinct_owner_speech_and_the_original_receipt() {
     gate.speech(now);
     assert!(matches!(
         gate.offer("first".into(), spoken(), now),
-        Event::Draft { .. }
+        Event::Draft { id, text: Some(text) } if id == "first" && text == dictated
     ));
     gate.speech(now + SPEECH_GAP);
     assert!(matches!(

@@ -188,23 +188,16 @@ const toOutput = (row: OutputRow): OutputRecord => ({
 const toApproval = (row: ApprovalRow): Approval => ({
   ...JSON.parse(row.data) as Approval, state: row.state, remoteId: row.remote_id,
 });
+const inboundOptionalFields = [
+  "discordPeerBotId", "discordNameAddressed", "discordOriginalText", "routingText", "slackVerifiedRoutingBody",
+  "telegramProtectedCommand", "telegramOriginalText", "ownerWrittenPrefix", "interactionId", "releaseUpdate",
+  "invocationId", "pickerSelection", "reply", "unresolvedReply", "discordContext",
+] as const satisfies readonly (keyof Inbound)[];
 const inboundData = (input: Inbound): Inbound => ({
   id: input.id, route: input.route, messageId: input.messageId, text: input.text,
-  ...(input.discordPeerBotId === undefined ? {} : { discordPeerBotId: input.discordPeerBotId }),
-  ...(input.discordNameAddressed === undefined ? {} : { discordNameAddressed: input.discordNameAddressed }),
-  ...(input.discordOriginalText === undefined ? {} : { discordOriginalText: input.discordOriginalText }),
-  ...(input.routingText === undefined ? {} : { routingText: input.routingText }),
-  ...(input.slackVerifiedRoutingBody === true ? { slackVerifiedRoutingBody: true } : {}),
-  ...(input.telegramProtectedCommand === undefined ? {} : { telegramProtectedCommand: input.telegramProtectedCommand }),
-  ...(input.telegramOriginalText === undefined ? {} : { telegramOriginalText: input.telegramOriginalText }),
-  ...(input.ownerWrittenPrefix === undefined ? {} : { ownerWrittenPrefix: input.ownerWrittenPrefix }),
-  ...(input.interactionId === undefined ? {} : { interactionId: input.interactionId }),
-  ...(input.releaseUpdate === undefined ? {} : { releaseUpdate: input.releaseUpdate }),
-  ...(input.invocationId === undefined ? {} : { invocationId: input.invocationId }),
-  ...(input.pickerSelection === undefined ? {} : { pickerSelection: input.pickerSelection }),
-  ...(input.reply === undefined ? {} : { reply: input.reply }),
-  ...(input.unresolvedReply === undefined ? {} : { unresolvedReply: input.unresolvedReply }),
-  ...(input.discordContext === undefined ? {} : { discordContext: input.discordContext }),
+  ...Object.fromEntries(inboundOptionalFields
+    .filter(key => key === "slackVerifiedRoutingBody" ? input[key] === true : input[key] !== undefined)
+    .map(key => [key, input[key]])),
   receivedAt: input.receivedAt, attachments: input.attachments,
 });
 function inboundIdentity(input: Inbound) {
@@ -292,15 +285,14 @@ export class Store implements StorePort {
       db.run("PRAGMA synchronous = FULL");
       db.run("PRAGMA foreign_keys = ON");
       db.run(SCHEMA);
-      const laneColumns = db.query<{ name: string }, []>("PRAGMA table_info(lanes)").all();
-      if (!laneColumns.some(column => column.name === "remote")) db.run("ALTER TABLE lanes ADD COLUMN remote TEXT");
-      const outputColumns = db.query("PRAGMA table_info(outputs)").all() as Array<{ name: string }>;
-      if (!outputColumns.some(column => column.name === "reply_to")) db.run("ALTER TABLE outputs ADD COLUMN reply_to TEXT");
-      if (!outputColumns.some(column => column.name === "picker")) db.run("ALTER TABLE outputs ADD COLUMN picker TEXT");
-      if (!outputColumns.some(column => column.name === "result_attachment")) db.run("ALTER TABLE outputs ADD COLUMN result_attachment TEXT");
-      if (!outputColumns.some(column => column.name === "edit_of")) db.run("ALTER TABLE outputs ADD COLUMN edit_of TEXT");
-      if (!outputColumns.some(column => column.name === "status")) db.run("ALTER TABLE outputs ADD COLUMN status INTEGER NOT NULL DEFAULT 0");
-      if (!outputColumns.some(column => column.name === "physical_route")) db.run("ALTER TABLE outputs ADD COLUMN physical_route TEXT");
+      for (const [table, additions] of Object.entries({
+        lanes: { remote: "TEXT" },
+        outputs: { reply_to: "TEXT", picker: "TEXT", result_attachment: "TEXT", edit_of: "TEXT", status: "INTEGER NOT NULL DEFAULT 0", physical_route: "TEXT" },
+      })) {
+        const columns = new Set(db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(column => column.name));
+        for (const [name, type] of Object.entries(additions))
+          if (!columns.has(name)) db.run(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+      }
       db.run("CREATE INDEX IF NOT EXISTS outputs_route_queue ON outputs(state, physical_route, sequence)");
       const missingPhysical = db.query<{ id: string; route: string }, []>("SELECT id, route FROM outputs WHERE physical_route IS NULL").all();
       if (missingPhysical.length) {
@@ -329,7 +321,7 @@ export class Store implements StorePort {
       this.db.run(`UPDATE inputs SET state = CASE state WHEN 'pending' THEN 'cancelled' ELSE 'uncertain' END
         WHERE state IN ('pending','submitted') AND ${retiredScopeId("id")}`);
       this.retireScopeOutputs();
-      if (this.db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'scope_reviews'").get()) {
+      if (this.hasTable("scope_reviews")) {
         this.db.run("UPDATE scope_reviews SET state = 'closed', correction_requested = 0 WHERE state <> 'closed' OR correction_requested <> 0");
       }
       const active = this.getMeta("main:active-lane-recovery");
@@ -657,7 +649,7 @@ export class Store implements StorePort {
     // has no head receipt yet either; it fences the choice like a pending ledger row.
     const deferred = this.deferredRouting.choices(input, deadline);
     // Gateway creates the shared ingress ledger; standalone Store use has none.
-    const ledger = this.db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'gateway_events'").get() !== null;
+    const ledger = this.hasTable("gateway_events");
     const questionId = `${input.id}:workspace`;
     const slackQuestionTs = slackWorkspaceQuestionTimestamp(this, input);
     const choices: readonly { readonly cwd: string }[] = JSON.parse(this.getMeta(`topic-history:${input.id}`) ?? "[]");
@@ -798,7 +790,7 @@ export class Store implements StorePort {
   }
 
   hasPendingLaneResult(target: string): boolean {
-    if (this.hasLegacyScopeReviews() && this.db.query(`SELECT 1 FROM scope_reviews AS review
+    if (this.hasTable("scope_reviews") && this.db.query(`SELECT 1 FROM scope_reviews AS review
       JOIN outputs ON outputs.id IN (review.id || ':answer', review.correction_id || ':answer')
       WHERE review.lane_id = ? AND outputs.state IN ('pending','sending','uncertain') LIMIT 1`).get(target)) return true;
     return this.db.query(`SELECT 1 FROM inputs AS run
@@ -1771,8 +1763,8 @@ export class Store implements StorePort {
       EXISTS (SELECT 1 FROM outputs WHERE state IN ('pending','sending','uncertain'))`).get() !== null;
   }
 
-  private hasLegacyScopeReviews(): boolean {
-    return this.db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'scope_reviews'").get() !== null;
+  private hasTable(name: "scope_reviews" | "gateway_effects" | "gateway_events"): boolean {
+    return this.db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(name) !== null;
   }
 
   private retireScopeOutputs(): void {
@@ -1781,7 +1773,7 @@ export class Store implements StorePort {
       error = 'Retired scope workflow; delivery interrupted before a durable receipt'
       WHERE state = 'sending' AND ${scope}`);
     const pending = this.db.query<OutputRow, []>(`SELECT * FROM outputs WHERE state = 'pending' AND ${scope}`).all();
-    const hasReviews = pending.length > 0 && this.hasLegacyScopeReviews();
+    const hasReviews = pending.length > 0 && this.hasTable("scope_reviews");
     const fail = this.db.query(`UPDATE outputs SET state = 'failed',
       error = 'Retired scope workflow; no delivery attempted' WHERE id = ?`);
     for (const row of pending) {
@@ -1851,7 +1843,7 @@ export class Store implements StorePort {
       if (isRetiredScopeInput(output.id) || isRetiredScopeInput(output.sourceId)) {
         // Only the existing immutable answer can be sent. Do not consult live
         // lane/HEAD ownership or mutate its historical reply/edit destination.
-        if (this.hasLegacyScopeReviews() && this.isSettledLegacyScopeAnswer(output)) {
+        if (this.hasTable("scope_reviews") && this.isSettledLegacyScopeAnswer(output)) {
           return this.db.query("UPDATE outputs SET state = 'sending' WHERE id = ? AND state = 'pending'").run(id).changes === 1;
         }
         this.db.query("UPDATE outputs SET state = 'failed', error = 'Retired scope workflow; no delivery attempted' WHERE id = ?").run(id);
@@ -1870,7 +1862,7 @@ export class Store implements StorePort {
       }
       if (this.isSlackJoinedNotice(output)) {
         const retry = this.slackJoinedRetry(id);
-        const prior = this.hasGatewayEffects() ? this.gatewaySendAttempts(id, SLACK_JOINED_RETRY_LIMIT + 1) : [];
+        const prior = this.hasTable("gateway_effects") ? this.gatewaySendAttempts(id, SLACK_JOINED_RETRY_LIMIT + 1) : [];
         // While claimed, this fixes the pre-existing effects. A previous
         // retry's receipt cannot stand in for a new claim that never reached IPC.
         this.setMeta(`${SLACK_JOINED_RETRY}${id}`, JSON.stringify({
@@ -2318,7 +2310,7 @@ export class Store implements StorePort {
       let remoteId = approval.remoteId;
       let uncertainDismissal = false;
       const dismissals = new Set<string>();
-      if (this.db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'gateway_effects'").get()) {
+      if (this.hasTable("gateway_effects")) {
         const effects = this.db.query<{ operation: string; arguments: string; result: string | null }, [string]>(`
           SELECT operation, arguments, result FROM gateway_effects
           WHERE operation IN ('showApproval','dismissApproval') AND json_valid(arguments)
@@ -2382,7 +2374,7 @@ export class Store implements StorePort {
 
   recoverDeliveries(): void {
     this.db.transaction(() => {
-      const gateway = this.hasGatewayEffects();
+      const gateway = this.hasTable("gateway_effects");
       // Distinguish a complete receipt already durable at startup from one
       // arriving after the old send has been quarantined. Never clear a prior hold.
       if (gateway) this.recoverSlackDeliveries();
@@ -2413,10 +2405,6 @@ export class Store implements StorePort {
     }).immediate();
   }
 
-  private hasGatewayEffects(): boolean {
-    return this.db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'gateway_effects'").get() !== null;
-  }
-
   private gatewaySendAttempts(id: string, limit: number): GatewaySendAttempt[] {
     return this.db.query<GatewaySendAttempt, [string, number]>(`SELECT id, arguments,
       CASE WHEN state = 'complete' AND json_valid(result) THEN result END AS result
@@ -2428,7 +2416,7 @@ export class Store implements StorePort {
     return this.db.transaction(() => {
       const output = this.output(id);
       return output?.state === "sending" && output.route.platform === "slack"
-        && this.hasGatewayEffects() && this.reconcileSlackPlainPost(output);
+        && this.hasTable("gateway_effects") && this.reconcileSlackPlainPost(output);
     }).immediate();
   }
 
@@ -2436,7 +2424,7 @@ export class Store implements StorePort {
     return this.db.transaction(() => {
       const output = this.output(id);
       return output?.state === "sending" && this.isSlackJoinedNotice(output)
-        && this.hasGatewayEffects() && this.reconcileSlackJoinedReceipt(output);
+        && this.hasTable("gateway_effects") && this.reconcileSlackJoinedReceipt(output);
     }).immediate();
   }
 

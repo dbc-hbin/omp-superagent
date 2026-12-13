@@ -286,49 +286,124 @@ async fn catchup_preserves_gateway_and_head_only_admissions_across_policy_change
 
 #[tokio::test]
 async fn normalized_voice_controls_are_live_only_and_confirmation_requires_the_draft() {
-    let temporary = Temp::new();
-    let store = Arc::new(Store::open(&temporary.0).unwrap());
-    let (hub, ws, mut observed, _, server, responses, _) = discord_fixture_with_store(json!({
-        "discord":{"requireAddressing":true,"voice":{"channelId":"150","textChannelId":"88",
-            "voice":"alloy","maxSessionSeconds":60,"auth":"subscription"}}
-    }), &store).await;
-    let mut socket = start(&hub, &ws, true).await;
-    // The voice service checks freshness and monotonic source IDs, not the
-    // WebSocket sequence. Use actual current Discord-style snowflakes.
-    let now = OffsetDateTime::now_utc();
-    let base = (u64::try_from(now.unix_timestamp_nanos() / 1_000_000).unwrap() - 1_420_070_400_000) << 22;
-    let stamp = now.format(&Rfc3339).unwrap();
-    let mut confirm = reply(&(base + 1).to_string(), "<@71> /voice confirm");
-    confirm["mentions"] = json!([{"id":"71","bot":true}]);
-    confirm["timestamp"] = json!(stamp);
-    confirm["referenced_message"] = bot_message();
-    let mut revoke = mention(&(base + 2).to_string(), "/voice work off <@71>");
-    revoke["timestamp"] = json!(stamp);
-    let mut stop = mention(&(base + 3).to_string(), "/voice stop <@71>");
-    stop["timestamp"] = json!(stamp);
-    respond(&responses, HISTORY, StatusCode::OK, json!([confirm, stop, mention("205", "<@71> ordinary")]));
-    dispatch(&mut socket, 3, "MESSAGE_CREATE", message("155", None, "99", "42", "ready")).await;
-    assert_eq!(event(&hub, &store).await["input"]["messageId"], "155");
-    let catchup = hub.effect("fetchAfter", &[parent(), json!("199")]).await.unwrap();
-    assert_eq!(catchup.as_array().unwrap().len(), 1);
-    assert_eq!(catchup[0]["text"], "ordinary");
-    dispatch(&mut socket, 4, "MESSAGE_CREATE", confirm).await;
-    let refused = received(&mut observed, "/channels/88/messages").await;
-    assert!(refused["content"].as_str().unwrap().starts_with("No matching active voice draft"));
-    // Position both priority controls behind a held ordinary candidate: they
-    // must execute on the socket path, not wait for read-only REST evidence.
-    respond(&responses, "/channels/88/messages/111", StatusCode::TOO_MANY_REQUESTS,
-        json!({"retry_after":300.0}));
-    dispatch(&mut socket, 5, "MESSAGE_CREATE", reply("206", "waiting on evidence")).await;
-    received(&mut observed, "/channels/88/messages/111").await;
-    dispatch(&mut socket, 6, "MESSAGE_CREATE", revoke).await;
-    assert_eq!(received(&mut observed, "/channels/88/messages").await["content"],
-        "Voice work drafts are off. Unconfirmed drafts can no longer be submitted.");
-    dispatch(&mut socket, 7, "MESSAGE_CREATE", stop).await;
-    assert_eq!(received(&mut observed, "/channels/88/messages").await["content"], "Voice is off.");
-    assert_eq!(store.pending().unwrap(), 0);
-    hub.stop().await.unwrap();
-    server.abort();
+    async fn notice(observed: &mut mpsc::UnboundedReceiver<(String, Value)>) -> Value {
+        time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (path, body) = observed.recv().await.unwrap();
+                if path == "/channels/88/messages/111" {
+                    assert!(body.is_null()); // Read-only evidence may retry while it remains unavailable.
+                    continue;
+                }
+                assert_eq!(path, "/channels/88/messages");
+                return body;
+            }
+        })
+        .await
+        .expect("priority voice notice waited for ordinary evidence")
+    }
+    for (status, unavailable) in [
+        (StatusCode::TOO_MANY_REQUESTS, json!({"retry_after":300.0})),
+        (StatusCode::SERVICE_UNAVAILABLE, Value::Null),
+    ] {
+        let temporary = Temp::new();
+        let store = Arc::new(Store::open(&temporary.0).unwrap());
+        let (hub, ws, mut observed, _, server, responses, _) = discord_fixture_with_store(
+            json!({
+                "discord":{"requireAddressing":true,"voice":{"channelId":"150","textChannelId":"88",
+                    "voice":"alloy","maxSessionSeconds":60,"auth":"subscription"}}
+            }),
+            &store,
+        )
+        .await;
+        let mut socket = start(&hub, &ws, true).await;
+        // The voice service checks freshness and monotonic source IDs, not the
+        // WebSocket sequence. Use actual current Discord-style snowflakes.
+        let now = OffsetDateTime::now_utc();
+        let base = (u64::try_from(now.unix_timestamp_nanos() / 1_000_000).unwrap()
+            - 1_420_070_400_000)
+            << 22;
+        let stamp = now.format(&Rfc3339).unwrap();
+        let mut confirm = reply(&(base + 1).to_string(), "<@71> /voice confirm");
+        confirm["mentions"] = json!([{"id":"71","bot":true}]);
+        confirm["timestamp"] = json!(stamp);
+        confirm["referenced_message"] = bot_message();
+        let mut revoke = mention(&(base + 2).to_string(), "/voice work off <@71>");
+        revoke["timestamp"] = json!(stamp);
+        let mut stop = mention(&(base + 5).to_string(), "/voice stop <@71>");
+        stop["timestamp"] = json!(stamp);
+        respond(
+            &responses,
+            HISTORY,
+            StatusCode::OK,
+            json!([confirm, stop, mention("205", "<@71> ordinary")]),
+        );
+        dispatch(
+            &mut socket,
+            3,
+            "MESSAGE_CREATE",
+            message("155", None, "99", "42", "ready"),
+        )
+        .await;
+        assert_eq!(event(&hub, &store).await["input"]["messageId"], "155");
+        let catchup = hub
+            .effect("fetchAfter", &[parent(), json!("199")])
+            .await
+            .unwrap();
+        assert_eq!(catchup.as_array().unwrap().len(), 1);
+        assert_eq!(catchup[0]["text"], "ordinary");
+        dispatch(&mut socket, 4, "MESSAGE_CREATE", confirm).await;
+        let refused = received(&mut observed, "/channels/88/messages").await;
+        assert!(
+            refused["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("No matching active voice draft")
+        );
+        // Position both priority controls behind a held ordinary candidate: they
+        // must execute on the socket path, not wait for read-only REST evidence.
+        respond(&responses, "/channels/88/messages/111", status, unavailable);
+        dispatch(
+            &mut socket,
+            5,
+            "MESSAGE_CREATE",
+            reply("206", "waiting on evidence"),
+        )
+        .await;
+        received(&mut observed, "/channels/88/messages/111").await;
+        dispatch(&mut socket, 6, "MESSAGE_CREATE", revoke).await;
+        assert_eq!(
+            notice(&mut observed).await["content"],
+            "Voice work drafts are off. Unconfirmed drafts can no longer be submitted."
+        );
+        for (index, text) in ["/voice start work <@71>", "/voice start share <@71>"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut start = mention(&(base + 3 + index as u64).to_string(), text);
+            start["timestamp"] = json!(stamp);
+            dispatch(&mut socket, 7 + index as u64, "MESSAGE_CREATE", start).await;
+            assert_eq!(
+                notice(&mut observed).await["content"],
+                "Join the configured voice channel alone before starting voice. The bot must not already be connected."
+            );
+        }
+        dispatch(&mut socket, 9, "MESSAGE_CREATE", stop).await;
+        assert_eq!(notice(&mut observed).await["content"], "Voice is off.");
+        assert_eq!(store.pending().unwrap(), 0);
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            respond(
+                &responses,
+                "/channels/88/messages/111",
+                StatusCode::OK,
+                bot_message(),
+            );
+            let preserved = event(&hub, &store).await;
+            assert_eq!(preserved["input"]["messageId"], "206");
+            assert_eq!(preserved["input"]["text"], "waiting on evidence");
+        }
+        hub.stop().await.unwrap();
+        server.abort();
+    }
 }
 
 #[tokio::test]

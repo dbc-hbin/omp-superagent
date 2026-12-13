@@ -221,10 +221,11 @@ fn legacy_quarantine_uses_an_ordered_recovery_index_without_rewriting_events() -
         }
         // A legacy Bun writer can serialize unpaired surrogates. Neither
         // SQLite string normalization nor a failed Rust decode can promote one.
-        let surrogate = message("surrogate", "/restartTAIL")
-            .to_string()
-            .replace("TAIL", r"\uD800");
-        insert.execute(params!["message:surrogate", surrogate, None::<i64>])?;
+        for (id, text) in [("surrogate", r"/restart\uD800"),
+            ("surrogate-command", r"/st\uD800op head"), ("surrogate-tail", r"/restart\uDC00")] {
+            let data = message(id, "SURROGATE").to_string().replace("SURROGATE", text);
+            insert.execute(params![format!("message:{id}"), data, None::<i64>])?;
+        }
         for (id, data) in [
             ("message:legacy-control", control_data.clone()),
             ("reconnect:first", first_barrier.to_string()),
