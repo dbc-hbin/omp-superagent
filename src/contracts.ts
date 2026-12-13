@@ -440,35 +440,6 @@ export interface ApprovalResolution {
   headSelection?: { readonly reviewId: string; readonly reason: string };
 }
 
-export interface HeadRecoveryDecision {
-  attemptId: string;
-  decision: "release" | "hold";
-  evidenceEntryIds: string[];
-  reason: string;
-}
-
-export interface HeadRecoveryAttempt {
-  attemptId: string;
-  inputId: string;
-  requestId: string;
-  generation: number;
-  sessionId: string;
-  sessionFile: string;
-  hostPid: number;
-  recoveryRequestId: string;
-  promptDigest: string;
-  stopBoundary: string | null;
-  cursor: string | null;
-  boundary: string;
-  evidenceEntryIds: string[];
-  evidenceFingerprint: string;
-  state: "prepared" | "submitted" | "decided" | "settled" | "held";
-  decision?: HeadRecoveryDecision;
-  outcome?: "done" | "cancelled";
-  blocked?: boolean;
-  abandonedByOwner?: true;
-}
-
 export interface HeadRecoveryEffect {
   id: string;
   kind: string;
@@ -577,8 +548,6 @@ export interface StorePort {
   settleCronControl(inputId: string, update: CronUpdate): boolean;
   resolveLaneInput(controlId: string, laneId: string, inputId: string, output: { readonly id: string; readonly text: string }): boolean;
   headRecoveryEffects(inputId: string): HeadRecoveryEffect[];
-  prepareHeadRecovery(attempt: HeadRecoveryAttempt): boolean;
-  commitHeadRecovery(expected: HeadRecoveryAttempt, decided: HeadRecoveryAttempt): boolean;
   queueOutput(output: Omit<OutputRecord, "state" | "remoteId" | "error" | "editOf">): boolean;
   /** Atomically replace this native Host's outstanding job bindings and enqueue observed results. */
   saveHeadJobs(bindingKey: string, owners: readonly (readonly [string, string, string])[],

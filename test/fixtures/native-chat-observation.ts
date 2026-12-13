@@ -5,8 +5,10 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadConfig } from "../../src/config/config";
 import type { Inbound, OutputRecord, Route } from "../../src/contracts";
+import { nativeRequestScope, nativeTerminalOutcome } from "../../src/omp/native-outcome";
 import { gatewayFixture, until } from "./native-rust-gateway";
 import { nativeJournalDispatches } from "./native-tool-transport";
 
@@ -45,42 +47,30 @@ function field(value: unknown, key: string): unknown {
 }
 
 // Read the journal only after a confirmed output fails the settlement assertion.
-async function nativeReceipt(requestId: string, sourceId: string) {
+async function nativeOutcome(requestId: string, sourceId: string) {
   try {
     const entries = parseSessionEntries(await readFile(fixture.sessionFile, "utf8"));
-    for (let index = entries.length - 1; index >= 0; index--) {
-      const entry = entries[index];
-      if (!entry) continue;
-      if (entry.type !== "custom" || entry.customType !== "rpc_prompt_result") continue;
-      const data: unknown = entry.data;
-      if (!data || typeof data !== "object" || !("frame" in data)) continue;
-      const frame = data.frame;
-      if (!frame || typeof frame !== "object" || !("id" in frame) || frame.id !== requestId
-        || !("status" in frame)) continue;
-      const status = frame.status;
-      const error = "error" in frame && frame.error && typeof frame.error === "object" ? frame.error : null;
-      // Only emit native protocol enums and primitive flags; provider errors can contain raw text and paths.
-      return {
-        status: status === "completed" || status === "aborted" || status === "error" ? status : "unknown",
-        agentInvoked: "agentInvoked" in frame && typeof frame.agentInvoked === "boolean" ? frame.agentInvoked : null,
-        ...(error && { failureKind: closeFailureKind("message" in error ? error.message : null),
-          ...laneCloseReceipts(entries, index, sourceId) }),
-        ...(error && "code" in error && error.code === "cost_cap" ? { errorCode: error.code } : {}),
-        ...(error && "httpStatus" in error && typeof error.httpStatus === "number"
-          && Number.isInteger(error.httpStatus) && error.httpStatus >= 400 && error.httpStatus <= 599 ? { httpStatus: error.httpStatus } : {}),
-        ...(error && "retryable" in error && typeof error.retryable === "boolean" ? { retryable: error.retryable } : {}),
-      };
-    }
-    return { status: "receipt-missing" };
+    const scope = nativeRequestScope(entries, { requestId }, { historical: true });
+    const outcome = scope && nativeTerminalOutcome(scope);
+    if (!scope || !outcome) return { status: "native-outcome-unavailable" };
+    const error = outcome.error;
+    // Only emit native outcome enums and primitive flags; provider errors can contain raw text and paths.
+    return {
+      status: outcome.status,
+      ...(error && { failureKind: closeFailureKind(error.message),
+        ...laneCloseReceipts(scope, scope.findIndex(entry => entry.id === outcome.entryId), sourceId) }),
+      ...(error && typeof error.httpStatus === "number" && Number.isInteger(error.httpStatus)
+        && error.httpStatus >= 400 && error.httpStatus <= 599 ? { httpStatus: error.httpStatus } : {}),
+    };
   } catch {
     return { status: "journal-unavailable" };
   }
 }
 
-function laneCloseReceipts(entries: ReturnType<typeof parseSessionEntries>, terminalIndex: number, sourceId: string) {
+function laneCloseReceipts(entries: readonly SessionEntry[], terminalIndex: number, sourceId: string) {
   const closeReceipts = [];
   // The fixture uses the envelope's original source ID, not the hashed native
-  // RPC ID used to find the terminal frame. Never emit either tool args or text.
+  // request ID used to locate its branch. Never emit either tool args or text.
   const prefix = `observation-proof:${sourceId}:lane_close:`;
   let closeReceiptsTruncated = false;
   for (let index = terminalIndex - 1; index >= 0; index--) {
@@ -154,7 +144,7 @@ try {
     const source = inputRow.get(output.sourceId);
     if (source?.state !== "done") {
       const requestId = source?.request_id ?? null;
-      const native = requestId ? await nativeReceipt(requestId, output.sourceId) : null;
+      const native = requestId ? await nativeOutcome(requestId, output.sourceId) : null;
       assert.equal(source?.state, "done", `Sent observation output did not settle its source: ${JSON.stringify({
         stage: label, outputId: output.id, sourceId: output.sourceId, sourceState: source?.state ?? null, requestId, native,
       })}`);

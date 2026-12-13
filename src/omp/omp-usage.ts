@@ -1,12 +1,11 @@
 import { createHmac } from "node:crypto";
 import { delimiter } from "node:path";
+import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import { extractProfileFlags } from "@oh-my-pi/pi-coding-agent/cli/profile-bootstrap";
 import { Type, type Static } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { credentialEnvNames, type Config } from "../config/config";
 
-// Parse only fields used from the CLI JSON. The stock extension loader does not
-// resolve the SDK usage module's internal omptype import.
 const scopeIdentityFields = {
   accountId: Type.Optional(Type.Unknown()),
   projectId: Type.Optional(Type.Unknown()),
@@ -19,32 +18,9 @@ const identityFields = {
 };
 const identitySchema = Type.Object(identityFields);
 const accountSchema = Type.Object({ provider: Type.String(), ...identityFields });
-const limitSchema = Type.Object({
-  label: Type.String(),
-  amount: Type.Object({
-    unit: Type.String(),
-    used: Type.Optional(Type.Number()),
-    limit: Type.Optional(Type.Number()),
-    remaining: Type.Optional(Type.Number()),
-    usedFraction: Type.Optional(Type.Number()),
-    remainingFraction: Type.Optional(Type.Number()),
-  }),
-  window: Type.Optional(Type.Object({
-    id: Type.String(),
-    label: Type.String(),
-    resetsAt: Type.Optional(Type.Number()),
-    resetLabel: Type.Optional(Type.String()),
-  })),
-  scope: Type.Optional(Type.Object(scopeIdentityFields)),
-  status: Type.Optional(Type.String()),
-});
 const responseSchema = Type.Object({
   generatedAt: Type.Optional(Type.Number()),
-  reports: Type.Array(Type.Object({
-    provider: Type.String(),
-    limits: Type.Array(limitSchema),
-    metadata: Type.Optional(identitySchema),
-  })),
+  reports: Type.Array(Type.Unknown()),
   accountsWithoutUsage: Type.Optional(Type.Array(accountSchema)),
   disabledCredentials: Type.Optional(Type.Array(accountSchema)),
 });
@@ -59,7 +35,7 @@ const publicMeters = new Map([
   ["Claude 7 Day (Opus)", "Opus"], ["Claude 7 Day (Sonnet)", "Sonnet"], ["Claude 7 Day (Fable)", "Fable"],
 ]);
 
-function limitLine(limit: Static<typeof limitSchema>, today: string, index: number): string {
+function limitLine(limit: UsageLimit, today: string, index: number, usedFraction: number | undefined): string {
   const { amount, label, window } = limit;
   // Native redaction does not cover provider-controlled display labels. Render
   // only known meter categories or a numbered bucket, never provider free text.
@@ -68,14 +44,10 @@ function limitLine(limit: Static<typeof limitSchema>, today: string, index: numb
   const name = period && meter ? `${period} (${meter})` : period ?? meter ?? `사용량 항목 ${index + 1}`;
   const remaining = amount.remaining ?? (amount.limit !== undefined && amount.used !== undefined
     ? Math.max(0, amount.limit - amount.used) : undefined);
-  let fraction = amount.remainingFraction;
+  let fraction = usedFraction === undefined ? undefined : 1 - usedFraction;
   if (fraction === undefined) {
-    if (amount.usedFraction !== undefined) fraction = 1 - amount.usedFraction;
-    else if (amount.limit !== undefined && amount.limit > 0 && remaining !== undefined) fraction = remaining / amount.limit;
-    else if (amount.unit === "percent") {
-      if (remaining !== undefined) fraction = remaining / 100;
-      else if (amount.used !== undefined) fraction = 1 - amount.used / 100;
-    }
+    if (amount.limit !== undefined && amount.limit > 0 && remaining !== undefined) fraction = remaining / amount.limit;
+    else if (amount.unit === "percent" && remaining !== undefined) fraction = remaining / 100;
   }
   const parts: string[] = [];
   if (fraction !== undefined && Number.isFinite(fraction)) parts.push(`${number.format(Math.max(0, fraction) * 100)}% 남음`);
@@ -130,7 +102,7 @@ async function runUsageCli(
 
 function usageAccountLabel(
   identity: Static<typeof identitySchema> | undefined,
-  limits: readonly Static<typeof limitSchema>[] = [],
+  limits: readonly UsageLimit[] = [],
 ): string {
   // Accept only short OMP redaction masks, not raw emails, markup or provider diagnostics.
   const mask = (value: unknown) => typeof value === "string"
@@ -148,10 +120,13 @@ function usageAccountLabel(
 
 /** Use the configured stock OMP's profile and publish only the quota projection. */
 export async function readOmpUsage(config: Config, environment: NodeJS.ProcessEnv = process.env): Promise<string> {
+  const { usageReportSchema, resolveUsedFraction } = await import("@oh-my-pi/pi-ai");
   const { stdout, code } = await runUsageCli(config, { args: ["--json", "--redact"] }, environment);
   if (code !== 0) throw new Error(`OMP usage exited with code ${code}`);
   const response = usageJson(stdout);
   if (!Value.Check(responseSchema, response)) throw new Error("Unsupported OMP usage response");
+  if (!response.reports.every((report): report is UsageReport => usageReportSchema.allows(report)))
+    throw new Error("Unsupported OMP usage report");
 
   const today = new Date(response.generatedAt ?? Date.now()).toDateString();
   const accounts = new Map<string, { readonly label: string; readonly lines: readonly string[] }[]>();
@@ -162,7 +137,7 @@ export async function readOmpUsage(config: Config, environment: NodeJS.ProcessEn
   };
   for (const report of response.reports) {
     addAccount(report.provider, usageAccountLabel(report.metadata, report.limits), report.limits.length
-      ? report.limits.map((limit, index) => limitLine(limit, today, index)) : ["• 남은 한도 미확인"]);
+      ? report.limits.map((limit, index) => limitLine(limit, today, index, resolveUsedFraction(limit))) : ["• 남은 한도 미확인"]);
   }
   for (const account of response.accountsWithoutUsage ?? []) {
     addAccount(account.provider, usageAccountLabel(account), ["• 남은 한도 미확인"]);

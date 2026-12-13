@@ -71,20 +71,20 @@ test.each([
   if (bytes === null) expect(await Bun.file(file).exists()).toBe(false);
 });
 
-test("multi-read worker headers retain JavaScript string identity and reject invalid UTF-8 inside the object", async () => {
+test("multi-read worker headers use the SDK string and encoding semantics", async () => {
   const path = join(await mkdtemp(join(isolated, "worker-")), "session.jsonl");
   const prefix = Buffer.from(`{"nested":{"text":${JSON.stringify('{\\"}'.repeat(16384))}},"type":"session","id":"`);
   await writeFile(path, Buffer.concat([prefix, Buffer.from('\\ud800"}'), Buffer.from([0xff])]));
   expect(await readNativeSessionId(path, await stat(path))).toBe("\ud800");
   await writeFile(path, Buffer.concat([prefix, Buffer.from([0xff]), Buffer.from('"}')]));
-  await expect(readNativeSessionId(path)).rejects.toBeInstanceOf(NativeJournalFormatError);
+  expect(await readNativeSessionId(path)).toBe("\uFFFD");
   await writeFile(path, prefix);
   await expect(readNativeSessionId(path)).rejects.toBeInstanceOf(NativeJournalFormatError);
   const damagedTitle = Buffer.from(titleSlot + line(header));
   damagedTitle[damagedTitle.indexOf("Journal identity")] = 0xff;
   for (const bytes of [line({ ...header, id: "" }), damagedTitle]) {
     await writeFile(path, bytes);
-    await expect(readNativeSessionId(path)).rejects.toBeInstanceOf(NativeJournalFormatError);
+    expect(await readNativeSessionId(path)).toBe(await readSessionHeaderId(path));
   }
 });
 
@@ -113,23 +113,17 @@ test("Gateway's reader accepts ENOTDIR as missing but a directory or oversized h
   }
 });
 
+
 const pid = 42;
 const ownerPid = 43;
-const instanceKey = "stock-host-instance";
-// OMP terminal frames can lack a command id; the owner identifies observations by their journal entry id.
-const frame = { type: "prompt_result", status: "completed", agentInvoked: true, sessionSettled: true };
-const literalFrame = { ...frame, details: { "$serde_json::private::RawValue": '{"sample":"draft"}' } };
 type Row = Readonly<Record<string, unknown>>;
-const rows = (sessionFile: string) => {
-  const identity = { hostPid: pid, instanceKey, sessionId, sessionFile, runOrdinal: 1 };
-  const start = { type: "custom", id: "start", parentId: null, timestamp, customType: "rpc_agent_start", data: identity };
-  const receipt = { type: "custom", id: "result", parentId: start.id, timestamp, customType: "rpc_prompt_result",
-    data: { ...identity, frame } };
-  return { start, receipt };
-};
+const activation = { type: "custom", id: "activation", parentId: null, timestamp, customType: "session_activation" };
+const leaf = { type: "message", id: "answer", parentId: activation.id, timestamp,
+  message: { role: "assistant", content: [{ type: "text", text: "Native answer" }], stopReason: "stop" } };
+const journalCheckpoint = { activationId: activation.id, leafId: leaf.id };
 
 async function exitFixture(
-  journal: (entries: ReturnType<typeof rows>) => string | Buffer | null,
+  journal: string | Buffer | null,
   overrides: Readonly<Record<string, unknown>> = {},
   stage?: (dir: string, receiptPath: string) => Promise<void>,
 ) {
@@ -137,172 +131,104 @@ async function exitFixture(
   const sessionFile = join(dir, "session.jsonl");
   const socketPath = join(dir, "host.sock");
   const receiptPath = `${socketPath}.exit.json`;
-  const bytes = journal(rows(sessionFile));
-  if (bytes !== null) await writeFile(sessionFile, bytes);
+  if (journal !== null) await writeFile(sessionFile, journal);
   await stage?.(dir, receiptPath);
   const result = await rust(["exit", sessionFile, socketPath], {
-    pid, ownerPid, sessionId, instanceKey, runOrdinal: 1, expectedObservations: [["result", frame]],
-    workerAttempt: "fixture-attempt", code: 0, signal: null, observationFailure: false, ...overrides,
+    pid, ownerPid, sessionId, nativeActivationId: activation.id, journalCheckpoint, nativeDrainComplete: true,
+    workerAttempt: "fixture-attempt", code: 0, signal: null, ...overrides,
   });
-  if (bytes !== null) expect((await readFile(sessionFile)).equals(Buffer.from(bytes))).toBe(true);
+  if (journal !== null) expect((await readFile(sessionFile)).equals(Buffer.from(journal))).toBe(true);
   expect((await readdir(dir)).filter(name => name.startsWith("host.sock.exit.json."))).toEqual([]);
   const receipt = Bun.file(receiptPath);
   return { result, receipt: await receipt.exists() ? await receipt.json() : null, receiptPath, sessionFile };
 }
 
-test.each([
-  { condition: "all observations are present", lastOrdinal: 4, terminal: true, flushed: true },
-  { condition: "a terminal observation is missing", lastOrdinal: 4, terminal: false, flushed: false },
-  { condition: "the last ordinal is just below four", lastOrdinal: 3.9999999999999996, terminal: true, flushed: false },
-])("native exit verification checks whether $condition", async ({ lastOrdinal, terminal, flushed }) => {
-  const { result, receipt, receiptPath, sessionFile } = await exitFixture(({ start, receipt }) => {
-    const starts = [1, 2, 3, lastOrdinal].map((runOrdinal, index) => ({
-      ...start, id: `start-${index}`, parentId: index === 0 ? null : `start-${index - 1}`, data: { ...start.data, runOrdinal },
-    }));
-    return titleSlot + [header, ...starts, ...(terminal ? [{ ...receipt, parentId: `start-${starts.length - 1}` }] : [])]
-      .map(line).join("");
-  }, { runOrdinal: 4 });
-  expect(result.code, result.stderr).toBe(flushed ? 0 : 1);
-  expect(result.stdout).toBe("");
-  expect(receipt).toEqual({ pid, ownerPid, sessionId, sessionFile, workerAttempt: "fixture-attempt", code: 0,
-    signal: null, persisted: true, observationsFlushed: flushed });
-  expect((await stat(receiptPath)).mode & 0o777).toBe(0o600);
-});
-
-test.each([
-  { prefixKind: "a title slot after a blank line", prefix: "\n" + titleSlot },
-  { prefixKind: "a title slot across multiple lines", prefix: JSON.stringify(JSON.parse(titleSlot), null, 2) + "\n" },
-  { prefixKind: "a BOM before a slotless header", prefix: "\uFEFF" },
-  { prefixKind: "a BOM between title and header", prefix: titleSlot + "\uFEFF" },
-])("Gateway and exit proof reject $prefixKind", async ({ prefix }) => {
-  const { sessionFile, result, receipt } = await exitFixture(({ start, receipt }) =>
-    prefix + [header, start, receipt].map(line).join(""));
-  expect(await readSessionHeaderId(sessionFile)).toBeUndefined();
-  await expect(readNativeSessionId(sessionFile)).rejects.toBeInstanceOf(NativeJournalFormatError);
-  const identity = await rust(["session-id", sessionFile]);
-  expect(identity.code).toBe(1);
-  expect(identity.stdout).toBe("");
-  expect(result.code).toBe(1);
-  expect(receipt).toMatchObject({ persisted: false, observationsFlushed: false });
-});
-
-test.each([16382, 16383, 16384, 16385])("exit proof rejects a body record prefixed with a BOM at byte %i", async offset => {
-  const { result, receipt } = await exitFixture(({ start, receipt }) => {
-    const records = [header, start, receipt].map(line).join("");
-    const padding = " ".repeat(offset - Buffer.byteLength(records) - 1) + "\n";
-    return records + padding + "\uFEFF" + line({ type: "message" });
-  });
-  expect(result.code).toBe(1);
-  expect(receipt).toMatchObject({ persisted: false, observationsFlushed: false });
-});
-
-test.each([0, 32 * 1024])("body UTF-8 damage after %i padding bytes affects exit proof, not identity", async padding => {
-  const { sessionFile, result, receipt } = await exitFixture(({ start, receipt }) => Buffer.concat([
-    Buffer.from(titleSlot + [header, start, receipt].map(line).join("") + '{"type":"message","text":"' + "a".repeat(padding)),
-    Buffer.from([0xff]), Buffer.from('"}\n'),
-  ]));
-  expect(await readSessionHeaderId(sessionFile)).toBe(sessionId);
-  expect(await readNativeSessionId(sessionFile)).toBe(sessionId);
-  const identity = await rust(["session-id", sessionFile]);
-  expect(identity).toEqual({ code: 0, stdout: `${JSON.stringify(sessionId)}\n`, stderr: "" });
-  expect(result.code).toBe(1);
-  expect(receipt).toMatchObject({ persisted: false, observationsFlushed: false });
-});
-
-test("exit proof accepts multiline records after a title with native surrounding whitespace", async () => {
-  const { result, receipt } = await exitFixture(({ start, receipt }) => {
-    const entry = { type: "message", note: Array.from({ length: 2048 }, () => '"}한{') };
-    return " \uFEFF\u00a0" + titleSlot + [header, start, receipt].map(line).join("") + JSON.stringify(entry, null, 2) + "\n";
-  });
-  expect(result.code).toBe(0);
-  expect(receipt).toMatchObject({ persisted: true, observationsFlushed: true });
-});
-
-test("exit proof accepts opaque extension keys and still uses the last escaped observation ID", async () => {
-  const { result, receipt } = await exitFixture(({ start, receipt }) => {
-    const observation = line({ ...receipt, ["data\uD800"]: "extension" })
-      .replace('"id":', String.raw`"id":"earlier","\u0069d":`);
-    return line(header) + line(start) + observation;
-  });
-  expect(result.code).toBe(0);
-  expect(receipt).toMatchObject({ persisted: true, observationsFlushed: true });
-});
-
-test("exit proof finds inline observations off the active branch without reading compacted blobs or spills", async () => {
-  const { receipt, receiptPath, result, sessionFile } = await exitFixture(({ start, receipt }) => {
-    // Size forces several chunks. The branch's ordinary tool payload carries references, not observations.
-    const media = { type: "image", data: `blob:sha256:${"f".repeat(64)}`, mimeType: "image/png" };
-    const tool = { type: "message", id: "tool", parentId: start.id, timestamp, message: {
-      role: "toolResult", toolCallId: "fixture-spill", toolName: "mcp_fixture", isError: false,
-      content: [{ type: "text", text: `${"한글".repeat(8_000)}\uFEFF\nFull output: local://1.log` }, media],
-      details: { serverName: "fixture", mcpToolName: "sample", meta: { truncation: { artifactId: "1" } } },
-    } };
-    const compact = { type: "compaction", id: "compact", parentId: tool.id, timestamp,
-      summary: "Reduced history", firstKeptEntryId: tool.id, tokensBefore: 12_000 };
-    const unrelated = { type: "future_omp_annotation", id: "note", parentId: compact.id, timestamp,
-      detail: "\uD800" }; // JSON permits even an isolated, escaped UTF-16 code unit.
-    return titleSlot + [header, start, receipt, tool, compact, unrelated].map(line).join("");
-  });
+test("native exit verifies the SDK checkpoint and permits native disposal metadata after its leaf", async () => {
+  const nativeExit = { type: "custom", id: "exit", parentId: leaf.id, timestamp, customType: "session_exit",
+    data: { reason: "shutdown", kind: "normal", recordedAt: timestamp } };
+  const { result, receipt, receiptPath, sessionFile } = await exitFixture(
+    titleSlot + [header, { ...activation, id: "earlier-activation" }, activation, leaf, nativeExit].map(line).join(""));
   expect(result).toEqual({ code: 0, stdout: "", stderr: "" });
-  expect(receipt).toEqual({ pid, ownerPid, sessionId, sessionFile, code: 0, workerAttempt: "fixture-attempt",
+  expect(receipt).toEqual({ pid, ownerPid, sessionId, sessionFile, workerAttempt: "fixture-attempt", code: 0,
     signal: null, persisted: true, observationsFlushed: true });
   expect((await stat(receiptPath)).mode & 0o777).toBe(0o600);
 });
 
-const negativeCases: readonly {
-  case: string;
-  persisted: boolean;
-  entries: (records: ReturnType<typeof rows>) => readonly Row[];
-  first?: Row;
-  tail?: string;
-  overrides?: Readonly<Record<string, unknown>>;
-}[] = [
-  { case: "malformed JSON after all observations", persisted: false, entries: ({ start, receipt }) => [start, receipt], tail: "{broken}\n" },
-  { case: "an illegal escape after an unpaired surrogate in a property name", persisted: false,
-    entries: ({ start, receipt }) => [start, receipt], tail: String.raw`{"type":"message","\ud800\q":0}` + "\n" },
-  { case: "nonhex digits in a property-name Unicode escape", persisted: false,
-    entries: ({ start, receipt }) => [start, receipt], tail: String.raw`{"type":"message","\ud800\u12xz":0}` + "\n" },
-  { case: "an unescaped control byte in a property name", persisted: false,
-    entries: ({ start, receipt }) => [start, receipt], tail: '{"type":"message","bad\u0001key":0}\n' },
-  { case: "a non-string property name", persisted: false,
-    entries: ({ start, receipt }) => [start, receipt], tail: '{"type":"message",[]:0}\n' },
-  { case: "a missing value for an opaque extension key", persisted: false,
-    entries: ({ start, receipt }) => [start, receipt], tail: String.raw`{"type":"message","\ud800":}` + "\n" },
-  { case: "a trailing object comma", persisted: false, entries: ({ start, receipt }) => [start, receipt], tail: '{"type":"message",}\n' },
-  { case: "two records on the same physical line", persisted: false, entries: ({ start, receipt }) => [start, receipt],
-    tail: '{"type":"message"} {"type":"message"}\n' },
-  { case: "complete JSON without the closing newline", persisted: false, entries: ({ start, receipt }) => [start, receipt], tail: '{"type":"message"}' },
-  { case: "non-JSON blank whitespace", persisted: false, entries: ({ start, receipt }) => [start, receipt], tail: "\u00a0\uFEFF\n" },
-  { case: "a later matching header after a different header", persisted: false,
-    first: { ...header, id: "other" }, entries: ({ start, receipt }) => [start, receipt, header] },
-  { case: "a repeated matching header", persisted: false, entries: ({ start, receipt }) => [start, receipt, header] },
-  { case: "a different header even when the run and receipt match", persisted: false,
-    first: { ...header, id: "other" }, entries: ({ start, receipt }) => [start, receipt] },
-  { case: "a missing run start", persisted: true, entries: ({ receipt }) => [receipt] },
-  { case: "a duplicate run ordinal", persisted: true, entries: ({ start, receipt }) => [start, { ...start, id: "duplicate" }, receipt] },
-  { case: "a result from another native instance", persisted: true,
-    entries: ({ start, receipt }) => [start, { ...receipt, data: { ...receipt.data, instanceKey: "prior-instance" } }] },
-  { case: "a partial result payload", persisted: true,
-    entries: ({ start, receipt }) => [start, { ...receipt, data: { ...receipt.data, frame: { type: "prompt_result", status: "completed" } } }] },
-  { case: "a result that substitutes parsed JSON for literal metadata", persisted: true,
-    entries: ({ start, receipt }) => [start, { ...receipt, data: { ...receipt.data, frame: { ...frame, details: { sample: "draft" } } } }],
-    overrides: { expectedObservations: [["result", literalFrame]] } },
-  { case: "a result replaced by a spill link", persisted: true,
-    entries: ({ start, receipt }) => [start, { ...receipt, data: { ...receipt.data, frame: "local://1.log" } }] },
-  { case: "a previous flush failure even with all observations present", persisted: true,
-    entries: ({ start, receipt }) => [start, receipt], overrides: { observationFailure: true } },
-];
-
-test.each(negativeCases)("exit proof fences $case", async ({ persisted, entries, first, tail, overrides }) => {
-  const { result, receipt } = await exitFixture(
-    records => [first ?? header, ...entries(records)].map(line).join("") + (tail ?? ""), overrides);
-  expect(result.code).toBe(1);
-  expect(result.stdout).toBe("");
+test.each([
+  { condition: "missing activation", entries: [leaf], persisted: false, replace: false },
+  { condition: "another activation", entries: [{ ...activation, id: "other" }, leaf], persisted: false, replace: false },
+  { condition: "a later activation", entries: [activation, leaf, { ...activation, id: "restarted" }], persisted: false, replace: false },
+  { condition: "missing native leaf", entries: [activation], persisted: true, replace: true },
+  { condition: "no guarded shutdown checkpoint", entries: [activation, leaf], persisted: true, replace: true,
+    overrides: { journalCheckpoint: null } },
+  { condition: "an unfinished original turn", entries: [activation, { type: "message", id: "request", parentId: activation.id,
+    timestamp, message: { role: "user", content: "Uncertain original request", timestamp: 1 } }], persisted: true, replace: true,
+    overrides: { journalCheckpoint: null } },
+  { condition: "incomplete native channel drain", entries: [activation, leaf], persisted: true, replace: false,
+    overrides: { nativeDrainComplete: false } },
+])("exit separates process replacement from graceful flush: $condition", async ({ entries, overrides, persisted, replace }) => {
+  const { result, receipt } = await exitFixture([header, ...entries].map(line).join(""), overrides);
+  expect(result.code).toBe(replace ? 0 : 1);
   expect(receipt).toMatchObject({ persisted, observationsFlushed: false });
 });
 
+test("an empty active branch still requires the exact persisted SDK activation", async () => {
+  const { result, receipt } = await exitFixture([header, activation].map(line).join(""),
+    { journalCheckpoint: { activationId: activation.id, leafId: null } });
+  expect(result.code).toBe(0);
+  expect(receipt).toMatchObject({ persisted: true, observationsFlushed: true });
+});
+
+test.each([
+  { format: "a completed final record without a newline",
+    bytes: [header, activation].map(line).join("") + JSON.stringify(leaf) },
+  { format: "multiline records",
+    bytes: " \uFEFF\u00a0" + titleSlot + [header, activation, leaf].map(value => JSON.stringify(value, null, 2) + "\n").join("") },
+  { format: "opaque escaped keys and duplicate IDs resolved by the SDK parser",
+    bytes: [header, activation].map(line).join("") +
+      line({ ...leaf, ["metadata\uD800"]: "extension" }).replace('"id":', String.raw`"id":"earlier","\u0069d":`) },
+  { format: "native UTF-8 replacement in an unrelated body field",
+    bytes: Buffer.concat([Buffer.from([header, activation, leaf].map(line).join("") + '{"type":"message","text":"'),
+      Buffer.from([0xff]), Buffer.from('"}\n')]) },
+])("exit accepts SDK journal syntax: $format", async ({ bytes }) => {
+  const { result, receipt } = await exitFixture(bytes);
+  expect(result.code, result.stderr).toBe(0);
+  expect(receipt).toMatchObject({ persisted: true, observationsFlushed: true });
+});
+
+test.each([16382, 16383, 16384, 16385])("SDK handles a body BOM at byte %i", async offset => {
+  const records = [header, activation, leaf].map(line).join("");
+  const padding = " ".repeat(offset - Buffer.byteLength(records) - 1) + "\n";
+  const { result, receipt } = await exitFixture(records + padding + "\uFEFF" + line({ type: "message" }));
+  expect(result.code).toBe(0);
+  expect(receipt).toMatchObject({ persisted: true, observationsFlushed: true });
+});
+
+test.each([
+  { condition: "malformed JSON", bytes: [header, activation, leaf].map(line).join("") + "{broken}\n" },
+  { condition: "an incomplete final record", bytes: [header, activation, leaf].map(line).join("") + '{"type":' },
+  { condition: "another session header", bytes: [{ ...header, id: "other" }, activation, leaf].map(line).join("") },
+  { condition: "a repeated header", bytes: [header, activation, leaf, header].map(line).join("") },
+])("exit rejects $condition", async ({ bytes }) => {
+  const { result, receipt } = await exitFixture(bytes);
+  expect(result.code).toBe(1);
+  expect(receipt).toMatchObject({ persisted: false, observationsFlushed: false });
+});
+
+test("native checkpoint verification does not resolve tool output blobs or spills", async () => {
+  const tool: Row = { type: "message", id: "tool", parentId: activation.id, timestamp, message: {
+    role: "toolResult", toolCallId: "fixture-spill", toolName: "mcp_fixture", isError: false,
+    content: [{ type: "text", text: `${"한글".repeat(8_000)}\nFull output: local://1.log` },
+      { type: "image", data: `blob:sha256:${"f".repeat(64)}`, mimeType: "image/png" }],
+  } };
+  const { result, receipt } = await exitFixture(
+    titleSlot + [header, activation, tool, { ...leaf, parentId: "tool" }].map(line).join(""));
+  expect(result).toEqual({ code: 0, stdout: "", stderr: "" });
+  expect(receipt).toMatchObject({ persisted: true, observationsFlushed: true });
+});
+
 test("exit proof fails without publishing a receipt for a missing journal", async () => {
-  const { result, receipt, sessionFile } = await exitFixture(() => null);
+  const { result, receipt, sessionFile } = await exitFixture(null);
   expect(result.code).toBe(1);
   expect(receipt).toBeNull();
   expect(await Bun.file(sessionFile).exists()).toBe(false);
@@ -311,7 +237,7 @@ test("exit proof fails without publishing a receipt for a missing journal", asyn
 test("an exit receipt atomically replaces an old link without modifying its target", async () => {
   const sentinel = "untouched prior receipt target";
   const { result, receiptPath, receipt } = await exitFixture(
-    ({ start, receipt }) => [header, start, receipt].map(line).join(""), {}, async (dir, path) => {
+    [header, activation, leaf].map(line).join(""), {}, async (dir, path) => {
       const unrelated = join(dir, "old-target");
       await writeFile(unrelated, sentinel);
       await symlink(unrelated, path);
@@ -320,23 +246,4 @@ test("an exit receipt atomically replaces an old link without modifying its targ
   expect((await lstat(receiptPath)).isFile()).toBe(true);
   expect(await readFile(join(dirname(receiptPath), "old-target"), "utf8")).toBe(sentinel);
   expect(receipt).toMatchObject({ persisted: true, observationsFlushed: true });
-});
-
-test("exit proof matches precisely the current launches and exact observation IDs and frames", async () => {
-  const comparison = { ...frame, details: { latency: 1, values: [0, 1] } };
-  const { result, receipt } = await exitFixture(({ start, receipt }) => [
-    header,
-    { ...start, data: { ...start.data, instanceKey: "previous-host" } },
-    start,
-    { ...start, id: "outside-run", data: { ...start.data, runOrdinal: 3 } },
-    { ...start, id: "start-2", data: { ...start.data, runOrdinal: 2 } },
-    { ...receipt, id: "stale", data: { ...receipt.data, frame: "local://1.log" } },
-    { ...receipt, data: { ...receipt.data, frame: { ...comparison, details: { latency: 1, values: [1, 0] } } } },
-    { ...receipt, data: { ...receipt.data, frame: { details: { values: [0, 1], latency: 1 }, ...frame } } },
-    { ...receipt, id: "result-2", data: { ...receipt.data, frame: literalFrame, runOrdinal: 2 } },
-  ].map(line).join("").replaceAll('"latency":1', '"latency":1.0'), {
-    runOrdinal: 2, expectedObservations: [["result", comparison], ["result-2", literalFrame]], signal: "SIGTERM", code: null,
-  });
-  expect(result.code).toBe(0);
-  expect(receipt).toMatchObject({ code: null, signal: "SIGTERM", persisted: true, observationsFlushed: true });
 });

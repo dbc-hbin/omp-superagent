@@ -72,8 +72,6 @@ impl Fixture {
         let (owner, pump, control) = Self::start_control(
             identity,
             helper,
-            OBSERVATION_FRAMES,
-            OBSERVATION_BYTES,
             INVENTORY_CONCURRENCY,
         );
         let (stock, fake_native) = UnixStream::pair().unwrap();
@@ -92,14 +90,10 @@ impl Fixture {
     pub(super) fn start_control(
         identity: OnceLock<Identity>,
         helper: Option<Helper>,
-        frames: usize,
-        bytes: usize,
         inventory_slots: usize,
     ) -> (Arc<Owner>, Pump, Wire) {
         let (native, pump) = Channel::new(Link::Stdio);
         let (control, control_pump) = Channel::new(Link::Control);
-        let (observations, queue) = mpsc::channel(frames);
-        let (progress, observed) = watch::channel(0);
         let owner = Arc::new(Owner {
             native,
             helper: helper.unwrap_or_else(|| Helper {
@@ -112,16 +106,11 @@ impl Fixture {
             identity,
             native_pid: 1,
             state: Mutex::default(),
-            observations,
-            observation_bytes: Arc::new(Semaphore::new(bytes)),
-            observed,
             inventory_slots: Semaphore::new(inventory_slots),
         });
         let (lifecycle, fake_control) = UnixStream::pair().unwrap();
         let (input, output) = lifecycle.into_split();
         let _control_reader = control.start(control_pump, input, output, |_, _| ready(()), ready);
-        let worker = Arc::clone(&owner);
-        tokio::spawn(async move { worker.observe(queue, progress).await });
         (owner, pump, Wire::new(fake_control))
     }
 
@@ -226,6 +215,7 @@ async fn stock_state_cannot_advertise_unattested_owner_capabilities() {
             .set(Identity {
                 session_id: "session".into(),
                 session_file: "/session.jsonl".into(),
+                native_activation_id: "activation".into(),
                 generation: None,
                 instance_key: None,
                 worker_attempt: None,
@@ -250,7 +240,7 @@ async fn stock_state_cannot_advertise_unattested_owner_capabilities() {
             .await;
         let snapshot = fixture.control.frame().await;
         let mut control_state = json!({"hostPid": 1, "sessionId": "session", "sessionFile": "/session.jsonl",
-            "hasOwnedRunningWork": false});
+            "nativeActivationId": "activation", "hasOwnedRunningWork": false});
         if let Some(commands) = &commands {
             control_state["managedSuperkitCommands"] = commands.clone();
         }
@@ -272,7 +262,7 @@ async fn stock_state_cannot_advertise_unattested_owner_capabilities() {
 }
 
 #[tokio::test]
-async fn journal_cursor_waits_for_durable_observations_and_validates_its_owner() {
+async fn journal_cursor_uses_native_storage_and_validates_its_activation() {
     let mut fixture = Fixture::new().await;
     let owner = Arc::clone(&fixture.owner);
     assert!(
@@ -281,6 +271,7 @@ async fn journal_cursor_waits_for_durable_observations_and_validates_its_owner()
             .set(Identity {
                 session_id: "session".into(),
                 session_file: "/session.jsonl".into(),
+                native_activation_id: "activation".into(),
                 generation: Some(json!(2)),
                 instance_key: Some(json!("instance")),
                 worker_attempt: None,
@@ -293,47 +284,22 @@ async fn journal_cursor_waits_for_durable_observations_and_validates_its_owner()
     );
     let identity = json!({
         "hostPid": 1, "sessionId": "session", "sessionFile": "/session.jsonl",
-        "generation": 2, "instanceKey": "instance",
+        "generation": 2, "instanceKey": "instance", "nativeActivationId": "activation",
     });
     let completion = json!({"type": "prompt_result", "id": "finished", "status": "completed"});
     owner.native_event(completion.clone()).await.unwrap();
-    let observation = fixture.control.frame().await;
-    assert_eq!(observation["type"], "observe");
-    assert_eq!(observation["frame"], completion);
-
-    let mut cursor = std::pin::pin!(owner.journal_cursor());
-    tokio::select! {
-        biased;
-        result = &mut cursor => panic!("cursor finished before observation acknowledgement: {result:?}"),
-        () = ready(()) => {}
-    }
-    // A cursor dispatched before the pending ACK would be ahead of this
-    // marker on the control channel. No timer or scheduling assumption.
-    owner
-        .control()
-        .unwrap()
-        .send(json!({"type": "marker"}))
-        .unwrap();
-    assert_eq!(fixture.control.frame().await["type"], "marker");
-    fixture
-        .control
-        .reply(
-            &observation,
-            json!({"success": true, "data": {"entryId": "receipt"}}),
-        )
-        .await;
-    let (result, ()) = tokio::join!(cursor, async {
+    assert_eq!(fixture.peer.frame().await, completion);
+    let (result, ()) = tokio::join!(owner.journal_cursor(), async {
         let request = fixture.control.frame().await;
         assert_eq!(request["type"], "get_journal_cursor");
         let mut data = identity.clone();
-        data["leafId"] = json!("receipt");
+        data["leafId"] = json!("native-message");
         fixture
             .control
             .reply(&request, json!({"success": true, "data": data}))
             .await;
     });
-    assert_eq!(result.unwrap().as_deref(), Some("receipt"));
-    assert_eq!(fixture.peer.frame().await, completion);
+    assert_eq!(result.unwrap().as_deref(), Some("native-message"));
 
     for (key, value, ok) in [
         ("leafId", Some(Value::Null), true),
@@ -341,6 +307,7 @@ async fn journal_cursor_waits_for_durable_observations_and_validates_its_owner()
         ("leafId", Some(json!(7)), false),
         ("generation", Some(json!(3)), false),
         ("instanceKey", Some(json!("other-instance")), false),
+        ("nativeActivationId", Some(json!("other-activation")), false),
     ] {
         fixture.admit(json!({"type": "get_journal_cursor", "id": "lookup"}));
         let request = fixture.control.frame().await;
@@ -423,16 +390,6 @@ async fn late_abort_and_prompt_error_keeps_terminal_caller_id() {
     fixture.native.send(terminal.clone()).await;
 
     terminal["id"] = json!("caller");
-    let observation = fixture.control.frame().await;
-    assert_eq!(observation["type"], "observe");
-    assert_eq!(observation["frame"], terminal);
-    fixture
-        .control
-        .reply(
-            &observation,
-            json!({"success": true, "data": {"entryId": "receipt"}}),
-        )
-        .await;
     assert_eq!(fixture.peer.frame().await, terminal);
 }
 
@@ -456,8 +413,6 @@ async fn local_prompt_response_uses_native_outcome_without_a_synthetic_receipt()
         fixture.peer.frame().await,
         json!({"type": "response", "command": "prompt", "id": "local", "success": true, "data": {"agentInvoked": false}}),
     );
-    fixture.owner.observations_flushed().await.unwrap();
-    assert!(fixture.owner.state().unwrap().expected_observations.is_empty());
     let mut reconnect = Fixture::connect(&fixture.owner).await;
     reconnect
         .send(json!({"type": "get_host_admission", "id": "reconnect"}))

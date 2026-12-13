@@ -5,6 +5,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent";
 import { HostConnection } from "../../src/omp/host";
+import { nativeBranch, nativePromptDigest, nativeRequestScope, nativeTerminalOutcome, type NativeJournalOutcome } from "../../src/omp/native-outcome";
 import type { Head } from "./native-rust-gateway";
 import { nativeRequestEnvelope } from "./native-request-envelope";
 
@@ -14,12 +15,10 @@ export type TopicJournal = {
   readonly prompts: readonly {
     readonly entryId: string; readonly requestId: string | null;
     readonly sourceId: string | null; readonly route: string | null;
+    readonly outcome: Pick<NativeJournalOutcome, "entryId" | "status"> | null;
     readonly previous?: { readonly sessionId: string; readonly evidence: string };
   }[];
   readonly replies: readonly string[];
-  readonly results: readonly {
-    readonly id: string; readonly status: string; readonly sessionId: string; readonly sessionFile: string;
-  }[];
 };
 
 export type TopicCheckpoint = {
@@ -108,8 +107,7 @@ if (import.meta.main) {
       assert(header, `Missing stock OMP session header: ${file}`);
       const prompts: Array<TopicJournal["prompts"][number]> = [];
       const replies: string[] = [];
-      const results: Array<TopicJournal["results"][number]> = [];
-      for (const entry of entries) {
+      for (const entry of nativeBranch(entries)) {
         if (entry.type === "message") {
           const message = entry.message;
           if (message.role !== "user" && message.role !== "assistant") continue;
@@ -119,22 +117,18 @@ if (import.meta.main) {
             replies.push(text);
           } else {
             const request = nativeRequestEnvelope(text);
+            const scope = nativeRequestScope(entries, { requestId: request?.requestId ?? "",
+              nativePromptDigest: nativePromptDigest(text) }, { historical: true });
+            const outcome = scope?.[0]?.id === entry.id && nativeTerminalOutcome(scope);
             const historical = request && /^Previous task evidence .+\n(\{.+\})$/m.exec(request.envelope);
             prompts.push({ entryId: entry.id, requestId: request?.requestId ?? null, sourceId: request?.sourceId ?? null,
+              outcome: outcome ? { entryId: outcome.entryId, status: outcome.status } : null,
               route: request ? /^Original authorized conversation: (.+)$/m.exec(request.envelope)?.[1] ?? null : null,
               ...(historical ? { previous: JSON.parse(historical[1]!) } : {}) });
           }
-        } else if (entry.type === "custom" && entry.customType === "rpc_prompt_result") {
-          const data: unknown = entry.data;
-          assert(data && typeof data === "object" && "frame" in data && "sessionId" in data
-            && typeof data.sessionId === "string" && "sessionFile" in data && typeof data.sessionFile === "string");
-          const frame = data.frame;
-          assert(frame && typeof frame === "object" && "id" in frame && typeof frame.id === "string"
-            && "status" in frame && typeof frame.status === "string");
-          results.push({ id: frame.id, status: frame.status, sessionId: data.sessionId, sessionFile: data.sessionFile });
         }
       }
-      console.log(JSON.stringify({ sessionId: header.id, cwd: header.cwd, prompts, replies, results } satisfies TopicJournal));
+      console.log(JSON.stringify({ sessionId: header.id, cwd: header.cwd, prompts, replies } satisfies TopicJournal));
       break;
     }
     default: assert.fail(`Unknown topic proof SDK operation: ${mode}`);

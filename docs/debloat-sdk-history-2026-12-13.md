@@ -1,5 +1,8 @@
 # SDK responsibility transfer, with Git-history audit
 
+This is a historical phase report. The subsequent [SDK ownership transfer](debloat-sdk-ownership-2026-12-13.md)
+supersedes its current-state descriptions of observation persistence, recovery and settings editing.
+
 Date: 2026-12-13. Worktree: `/Users/hanbinnoh/Documents/omp-superagent-debloat`.
 Branch: `debloat/moonshot-20261213`.
 Base: `e9b3cc8d4b64ee3ebe41565fe1eb671e14ce9436`.
@@ -180,10 +183,9 @@ checks also remain where a generic PID helper gives EINVAL different meaning.
 
 ### Conditional settings writes
 
-The retained [native-settings.ts](../src/omp/native-settings.ts) already uses
-SDK locking/atomic-file utilities. Its additional responsibility is a
-conditional decision under the same lock, including stopped-sync and
-memory-consent gates.
+At this audit's baseline, [native-settings.ts](../src/omp/native-settings.ts)
+used SDK locking/atomic-file utilities around its own YAML editor. Its
+conditional decision includes stopped-sync and memory-consent gates.
 
 A disposable-profile counterexample established why a direct Settings setter
 is not equivalent:
@@ -198,6 +200,21 @@ when the application made its earlier absent-entry decision. A public
 under-lock conditional/accept hook was not found. Keeping this gate preserves
 a meaningful established behavior rather than preserving an SDK-avoidance
 optimization.
+
+The subsequent SDK transfer removes that YAML editor, path mutation code and
+legacy-key migration emulation. Authorized writes now use `Settings.loadIsolated`,
+public `writeEntry`/`writeValue`/`unsetGlobalValue`, `flush` and native readback.
+OMP owns validation, migration, per-path merge/conflict handling, YAML formatting
+and persistence. Its ordinary storage initialization is permitted in the selected
+owned profile. Read-only inspection still uses `Settings.loadReadOnly` and never
+opens account storage.
+
+Only the conditional staging guard remains: reload and validate consent under
+the native file lock, stage the public SDK mutation, then release the guard
+before the SDK acquires its own save lock. SDK readback determines which edits
+actually persisted. The focused preset/setup consumers verify operator changes
+both before staging and before native flush, unrelated settings/account data,
+project/overlay refusals, the selected profile and read-only inspection.
 
 ## Verification
 

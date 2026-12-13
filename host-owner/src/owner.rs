@@ -23,14 +23,14 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
     net::{UnixListener, UnixStream},
     process::Command,
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    sync::{Semaphore, watch},
     task::JoinHandle,
     time::timeout,
 };
 
 use crate::{
     commands,
-    exit_receipt::{ExitProof, ExitVerification, ExitingHost},
+    exit_receipt::{ExitProof, ExitVerification, ExitingHost, NativeCheckpoint},
     transport::{Channel, Error, Link, Packet, Pump, REQUEST_TIMEOUT, Result, new_id},
     wire, worker_attachments,
     worker_checkout::{CheckoutPin, CheckoutProof},
@@ -39,12 +39,9 @@ use crate::{
 
 pub(crate) mod native_exec;
 
-const OBSERVATION_BYTES: usize = wire::MAX_REASSEMBLED_BYTES * 2;
-const OBSERVATION_FRAMES: usize = 1024;
 const INVENTORY_QUERIES: usize = 64;
 const INVENTORY_CONCURRENCY: usize = 8;
 const PEER_LIMIT: usize = 64;
-const OBSERVATION_ERROR: &str = "A durable native observation failed; residency remains held";
 const NATIVE_PROFILE_ENV: &str = "OMP_SUPERAGENT_NATIVE_PROFILE";
 
 #[derive(Deserialize)]
@@ -95,15 +92,13 @@ pub(crate) struct Owner {
     identity: OnceLock<Identity>,
     native_pid: u32,
     state: Mutex<State>,
-    observations: mpsc::Sender<Observation>,
-    observation_bytes: Arc<Semaphore>,
-    observed: watch::Receiver<u64>,
     inventory_slots: Semaphore,
 }
 
 struct Identity {
     session_id: String,
     session_file: String,
+    native_activation_id: String,
     generation: Option<Value>,
     instance_key: Option<Value>,
     worker_attempt: Option<String>,
@@ -137,11 +132,10 @@ pub(crate) struct State {
     worker_result_prompts: HashMap<String, WorkerResultPrompt>,
     pub(crate) unresolved_effect: bool,
     shutdown_settled: bool,
+    shutdown_checkpoint: Option<NativeCheckpoint>,
     child_exited: bool,
-    pub(crate) observation_failed: bool,
-    queued_observations: u64,
+    native_failed: bool,
     pub(crate) run_ordinal: u64,
-    expected_observations: HashMap<String, Arc<Value>>,
     inventory: HashMap<InventoryKey, Vec<String>>,
     inventory_waiters: usize,
 }
@@ -161,7 +155,7 @@ impl State {
         self.maintenance_active
             || self.unresolved_effect
             || self.child_exited
-            || self.observation_failed
+            || self.native_failed
     }
 
     pub(crate) fn invalidate_memory_read(&mut self) {
@@ -238,24 +232,6 @@ pub(crate) struct GoalResume {
 pub(crate) struct ReplyVoice {
     pub(crate) id: String,
     pub(crate) claimable: bool,
-}
-
-struct Observation {
-    packet: Packet,
-    sequence: u64,
-    run: u64,
-    kind: ObservationKind,
-    _bytes: OwnedSemaphorePermit,
-}
-
-struct ObservationSlot<'a> {
-    frame: mpsc::Permit<'a, Observation>,
-    bytes: OwnedSemaphorePermit,
-}
-
-enum ObservationKind {
-    Event,
-    PromptResult,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Serialize)]
@@ -350,12 +326,16 @@ impl Owner {
     pub(crate) fn fence_shutdown(&self, reply: &Value) -> Result<()> {
         let mut state = self.state()?;
         state.unresolved_effect = true;
-        state.shutdown_settled = self.identity.get().is_some_and(|identity| {
-            identity.worker_attempt.is_some()
-                && reply["shutdown"] == true
+        let checkpoint = serde_json::from_value::<NativeCheckpoint>(reply["journalCheckpoint"].clone()).ok();
+        state.shutdown_checkpoint = checkpoint.filter(|checkpoint| self.identity.get().is_some_and(|identity| {
+            reply["shutdown"] == true
                 && reply["sessionId"].as_str() == Some(&identity.session_id)
                 && reply["sessionFile"].as_str() == Some(&identity.session_file)
-        });
+                && checkpoint.activation_id == identity.native_activation_id
+                && reply["journalCheckpoint"].get("leafId").is_some()
+                && checkpoint.leaf_id.as_ref().is_none_or(|id| !id.is_empty())
+        }));
+        state.shutdown_settled = self.is_worker() && state.shutdown_checkpoint.is_some();
         Ok(())
     }
 
@@ -396,131 +376,16 @@ impl Owner {
         Ok(())
     }
 
-    pub(crate) fn observations_known(&self, state: &State) -> bool {
-        !state.child_exited && !state.observation_failed
+    pub(crate) fn native_available(&self, state: &State) -> bool {
+        !state.child_exited && !state.native_failed
     }
 
-    fn observation_failure(&self) {
+    fn native_failure(&self) {
         if let Ok(mut state) = self.state() {
-            state.observation_failed = true;
-        }
-    }
-
-    fn observation_enqueue_failure(&self) {
-        if let Ok(mut state) = self.state() {
-            state.observation_failed = true;
+            state.native_failed = true;
             for peer in state.peers.values() {
                 peer.close();
             }
-        }
-    }
-
-    async fn reserve_observation(&self, packet: &Packet) -> Result<Option<ObservationSlot<'_>>> {
-        if self.state()?.observation_failed {
-            return Ok(None);
-        }
-        let unavailable = Error::Unavailable(OBSERVATION_ERROR);
-        if packet.bytes() > OBSERVATION_BYTES {
-            return Err(unavailable);
-        }
-        let bytes = u32::try_from(packet.bytes()).map_err(|_| unavailable)?;
-        // Only the stdout reader reserves these slots. Leave the lifecycle
-        // control reader free to deliver the ACKs that let the worker drain.
-        let frame = self.observations.reserve().await.map_err(|_| unavailable)?;
-        let bytes = Arc::clone(&self.observation_bytes)
-            .acquire_many_owned(bytes)
-            .await
-            .map_err(|_| unavailable)?;
-        Ok(Some(ObservationSlot { frame, bytes }))
-    }
-
-    fn enqueue(
-        state: &mut State,
-        slot: Option<ObservationSlot<'_>>,
-        packet: Packet,
-        kind: ObservationKind,
-    ) -> Result<()> {
-        let Some(slot) = slot else { return Ok(()) };
-        if state.observation_failed {
-            return Ok(());
-        }
-        let sequence = state
-            .queued_observations
-            .checked_add(1)
-            .ok_or(Error::Unavailable(OBSERVATION_ERROR))?;
-        slot.frame.send(Observation {
-            packet,
-            sequence,
-            run: state.run_ordinal,
-            kind,
-            _bytes: slot.bytes,
-        });
-        state.queued_observations = sequence;
-        Ok(())
-    }
-
-    pub(crate) async fn observations_flushed(&self) -> Result<()> {
-        let sequence = self.state()?.queued_observations;
-        let mut observed = self.observed.clone();
-        observed
-            .wait_for(|completed| *completed >= sequence)
-            .await
-            .map_err(|_| Error::Unavailable(OBSERVATION_ERROR))?;
-        if self.state()?.observation_failed {
-            Err(Error::Unavailable(OBSERVATION_ERROR))
-        } else {
-            Ok(())
-        }
-    }
-
-    async fn record(&self, event: &Observation) -> Result<()> {
-        let control = self.control()?;
-        let data = data(
-            control
-                .request(json!({
-                    "type": "observe",
-                    "customType": "rpc_prompt_result",
-                    "frame": event.packet.frame.as_ref(),
-                    "runOrdinal": event.run,
-                    "hostPid": self.native_pid,
-                }))
-                .await?,
-        )?;
-        let id = data["entryId"]
-            .as_str()
-            .ok_or(Error::Unavailable(OBSERVATION_ERROR))?;
-        self.state()?
-            .expected_observations
-            .insert(id.to_owned(), Arc::clone(&event.packet.frame));
-        Ok(())
-    }
-
-    async fn observe(&self, mut queue: mpsc::Receiver<Observation>, observed: watch::Sender<u64>) {
-        while let Some(event) = queue.recv().await {
-            if !self.state().map_or(true, |state| state.observation_failed) {
-                let publish = match event.kind {
-                    ObservationKind::Event => true,
-                    ObservationKind::PromptResult => {
-                        if self.record(&event).await.is_err() {
-                            self.observation_failure();
-                            false
-                        } else {
-                            true
-                        }
-                    }
-                };
-                if publish
-                    && let Ok(state) = self.state()
-                    && !state.observation_failed
-                {
-                    for peer in state.peers.values() {
-                        if peer.send_packet(event.packet.clone()).is_err() {
-                            peer.close();
-                        }
-                    }
-                }
-            }
-            observed.send_replace(event.sequence);
         }
     }
 
@@ -561,12 +426,11 @@ impl Owner {
                 .as_str()
                 .is_some_and(|path| path.ends_with("/host-extension.ts"))
         {
-            self.state()?.observation_failed = true;
+            self.state()?.native_failed = true;
         }
         let terminal_prompt = frame["type"] == "prompt_result";
         let mut terminal_id = None;
-        // The single stdout reader owns terminal retirement. Resolve the
-        // public ID before measuring bytes; retire it only with the enqueue.
+        // The single stdout reader translates native IDs before forwarding.
         if let Some(id) = frame["id"].as_str() {
             let mut state = self.state()?;
             if terminal_prompt
@@ -582,7 +446,6 @@ impl Owner {
             }
         }
         let packet = Packet::new(frame)?;
-        let slot = self.reserve_observation(&packet).await?;
         let frame = packet.frame.as_ref();
         let mut state = self.state()?;
         if frame["type"] == "agent_start" {
@@ -590,7 +453,7 @@ impl Owner {
             state.run_ordinal = state
                 .run_ordinal
                 .checked_add(1)
-                .ok_or(Error::Unavailable(OBSERVATION_ERROR))?;
+                .ok_or(Error::Unavailable("Native run sequence is unavailable"))?;
         }
         if state.worker_result_version {
             state.observe_worker_result_input(frame);
@@ -620,12 +483,11 @@ impl Owner {
                 _ => {}
             }
         }
-        let kind = if terminal_prompt {
-            ObservationKind::PromptResult
-        } else {
-            ObservationKind::Event
-        };
-        Self::enqueue(&mut state, slot, packet, kind)?;
+        for peer in state.peers.values() {
+            if peer.send_packet(packet.clone()).is_err() {
+                peer.close();
+            }
+        }
         Ok(())
     }
 
@@ -644,7 +506,7 @@ impl Owner {
                 let owner = Arc::clone(&events);
                 async move {
                     if owner.native_event(frame).await.is_err() {
-                        owner.observation_enqueue_failure();
+                        owner.native_failure();
                     }
                 }
             },
@@ -652,7 +514,7 @@ impl Owner {
                 let owner = Arc::clone(&responses);
                 async move {
                     if owner.native_response(&frame).is_err() {
-                        owner.observation_enqueue_failure();
+                        owner.native_failure();
                     }
                     frame
                 }
@@ -667,6 +529,7 @@ impl Owner {
             .ok_or(Error::Unavailable("Native launch identity mismatch"))?;
         if owned["sessionId"].as_str() != Some(identity.session_id.as_str())
             || owned["sessionFile"].as_str() != Some(identity.session_file.as_str())
+            || owned["nativeActivationId"].as_str() != Some(identity.native_activation_id.as_str())
             || owned["hostPid"].as_u64() != Some(u64::from(self.native_pid))
             || owned.get("generation") != identity.generation.as_ref()
             || owned.get("instanceKey") != identity.instance_key.as_ref()
@@ -712,7 +575,6 @@ impl Owner {
         {
             return Err(Error::Unavailable("Native journal cursor is unavailable"));
         }
-        self.observations_flushed().await?;
         let mut owned = data(
             self.control()?
                 .request(json!({"type": "get_journal_cursor"}))
@@ -764,7 +626,6 @@ impl Owner {
     }
 
     pub(crate) async fn snapshot(&self) -> Result<Value> {
-        self.observations_flushed().await?;
         let control = self.control()?;
         let (active, stock_thinking_levels) = {
             let state = self.state()?;
@@ -789,9 +650,9 @@ impl Owner {
         {
             return Err(Error::Unavailable("Native identity/generation changed"));
         }
-        if !owned["hasOwnedRunningWork"].is_boolean() || owned["observationHeld"] == true {
+        if !owned["hasOwnedRunningWork"].is_boolean() {
             return Err(Error::Unavailable(
-                "Native owned work or durable observations cannot be authoritatively established; residency remains held",
+                "Native owned work cannot be authoritatively established; residency remains held",
             ));
         }
         let Value::Object(mut native) = native else {
@@ -1192,27 +1053,16 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
         .context("Native stdout is unavailable")?;
     let stdin = child.stdin.take().context("Native stdin is unavailable")?;
     let (native, pump) = Channel::new(Link::Stdio);
-    let (observations, observation_queue) = mpsc::channel(OBSERVATION_FRAMES);
-    let (observation_progress, observed) = watch::channel(0);
     let owner = Arc::new(Owner {
         native,
         helper,
         native_pid,
-        observations,
-        observed,
         state: Mutex::default(),
         control: OnceLock::new(),
         identity: OnceLock::new(),
-        observation_bytes: Arc::new(Semaphore::new(OBSERVATION_BYTES)),
         inventory_slots: Semaphore::new(INVENTORY_CONCURRENCY),
     });
     let drain = owner.start_native(pump, stdout, stdin);
-    let worker = Arc::clone(&owner);
-    tokio::spawn(async move {
-        worker
-            .observe(observation_queue, observation_progress)
-            .await
-    });
 
     let publish_reaped = async |settled_session_id: Option<&str>| {
         if let Some(attempt) = worker_attempt.as_deref() {
@@ -1464,6 +1314,9 @@ async fn initialize(owner: &Arc<Owner>, manifest: &Manifest) -> anyhow::Result<(
                 .context("Native session identity is unavailable")?
                 .to_owned(),
             session_file: manifest.options.session_file.clone(),
+            native_activation_id: identity["nativeActivationId"]
+                .as_str().filter(|id| !id.is_empty())
+                .context("Native session activation is unavailable")?.to_owned(),
             instance_key: identity.get("instanceKey").cloned(),
             generation: identity.get("generation").cloned(),
             worker_attempt,
@@ -1530,23 +1383,12 @@ async fn exit(
     drain: JoinHandle<bool>,
     socket_path: &Path,
 ) -> anyhow::Result<Termination> {
-    // Process exit may arrive ahead of pipe EOF. Consume all remaining frames
-    // before sampling the journal expectations.
-    if !matches!(timeout(REQUEST_TIMEOUT, drain).await, Ok(Ok(true))) {
+    // Reap and drain the real native process before verifying its SDK checkpoint.
+    let native_drain_complete = matches!(timeout(REQUEST_TIMEOUT, drain).await, Ok(Ok(true)))
+        && !owner.state()?.native_failed;
+    if !native_drain_complete {
         owner.native.close();
-        owner.observation_failure();
     }
-    if owner.observations_flushed().await.is_err() {
-        owner.observation_failure();
-    }
-    let (observations, run_ordinal, observation_failure) = {
-        let mut state = owner.state()?;
-        (
-            std::mem::take(&mut state.expected_observations),
-            state.run_ordinal,
-            state.observation_failed,
-        )
-    };
     let identity = owner
         .identity
         .get()
@@ -1563,15 +1405,16 @@ async fn exit(
             worker_attempt: identity.worker_attempt.clone().filter(|attempt| !attempt.is_empty()),
             signal: signal(status).map(str::to_owned),
         },
-        instance_key: identity.instance_key.clone(),
-        expected_observations: observations,
-        run_ordinal,
-        observation_failure,
+        native_activation_id: identity.native_activation_id.clone(),
+        journal_checkpoint: owner.state()?.shutdown_checkpoint.take(),
+        native_drain_complete,
     };
     let (failure, timed_out) = match verification.verify_and_publish(socket_path, |input| async move {
         owner.helper.call(Operation::Exit, &input).await.map_err(Into::into)
     }).await {
         Ok(ExitProof::Verified) => (None, false),
+        Ok(ExitProof::Reaped) if !owner.is_worker() => (None, false),
+        Ok(ExitProof::Reaped) => (Some("native journal checkpoint unconfirmed".into()), false),
         Ok(ExitProof::Unconfirmed(reason)) => (Some(reason.into()), false),
         Ok(ExitProof::TimedOut(reason)) => (Some(reason.into()), true),
         // Display only the fixed stage context, not the underlying I/O error.
@@ -1751,7 +1594,5 @@ async fn reaped_worker_socket_cleanup_keeps_a_replaced_path() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(test)]
-mod observation_flow;
 #[cfg(test)]
 mod ordering;

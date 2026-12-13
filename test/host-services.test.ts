@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import { daemonEndpoint, daemonLockPath, daemonTokenPath } from "@oh-my-pi/pi-coding-agent/daemon/paths";
 import { DAEMON_PROTOCOL_VERSION } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { FileLock } from "@oh-my-pi/pi-natives";
+import { isolateDaemonForSmokeTest, probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { ServiceUnit } from "../src/omp/host-protocol";
 import { listServiceUnits } from "../src/omp/host-services";
 
@@ -27,7 +28,7 @@ function isolateDaemon(): void {
   delete process.env.OMP_DAEMON_TCP;
 }
 
-test("inventory reads the live service after a cold daemon publishes its socket", async () => {
+test.each([true, false])("inventory waits for the native daemon and preserves its list result (success: %s)", async success => {
   isolateDaemon();
   const token = crypto.randomUUID();
   writeFileSync(daemonTokenPath(), token, { mode: 0o600 });
@@ -53,8 +54,9 @@ test("inventory reads the live service after a cold daemon publishes its socket"
           socket.end();
           return;
         }
-        socket.end(JSON.stringify({ id: request.id, ok: true,
-          result: { units: [{ ...service, kind: "proc", scope: { kind: "global" } }] } }) + "\n");
+        socket.end(JSON.stringify(success ? { id: request.id, ok: true,
+          result: { units: [{ ...service, kind: "proc", scope: { kind: "global" } }] } }
+          : { id: request.id, ok: false, error: "native ownership unavailable" }) + "\n");
       });
     });
   });
@@ -66,8 +68,9 @@ test("inventory reads the live service after a cold daemon publishes its socket"
   const startup = setTimeout(() => server.listen(daemonEndpoint(), listening.resolve), 2_500);
   try {
     expect(lock.acquired).toBe(true);
-    const [units] = await Promise.all([listServiceUnits(), listening.promise]);
-    expect(units).toEqual([service]);
+    if (success) expect(await listServiceUnits()).toEqual([service]);
+    else await expect(listServiceUnits()).rejects.toThrow("native ownership unavailable");
+    await listening.promise;
   } finally {
     clearTimeout(startup);
     for (const socket of clients) socket.destroy();
@@ -76,9 +79,12 @@ test("inventory reads the live service after a cold daemon publishes its socket"
   }
 }, 15_000);
 
-test("inventory with no daemon lock and no endpoint reads the offline store at once", async () => {
-  isolateDaemon();
-  const started = performance.now();
-  expect(await listServiceUnits()).toEqual([]);
-  expect(performance.now() - started).toBeLessThan(1_000);
-});
+test("inventory lets the SDK start the native daemon and then reads its authoritative empty inventory", async () => {
+  const cleanup = await isolateDaemonForSmokeTest();
+  try {
+    expect(await listServiceUnits()).toEqual([]);
+    const daemon = await probeDaemon({ strict: true });
+    expect(daemon).toBeDefined();
+    daemon?.close();
+  } finally { await cleanup(); }
+}, 20_000);

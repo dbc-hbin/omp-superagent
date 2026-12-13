@@ -363,8 +363,8 @@ messenger message.
 Lane observation reads request only the entries appended
 after the source-bound journal cursor (`get_entries` with `since`). A missing
 cursor fails the observation rather than replaying another request's history.
-When only a starting position is needed, the managed owner waits for its queued
-observations to be journaled and returns the native leaf ID, not the transcript.
+When only a starting position is needed, the extension reads the SDK session
+leaf directly. The owner does not append or drain a separate observation journal.
 Already-running owners without that capability keep using their stock response.
 Ownership and outcome checks that need the full journal still read it. The
 runtime exposes observation timestamps and `ownerCurrent`, not a guarantee
@@ -500,26 +500,35 @@ does the helper prepare the session. A worker records its launch fence before
 sending the manifest. Discovery and preparation have separate deadlines, which
 inherited output pipes cannot extend.
 
-The Gateway and Host owner also use that SDK helper for journal interpretation.
-[Header identity](../../src/omp/native-journal.ts) uses stock
-`sessionHeaderFromPrefix` with an exact, bounded UTF-8 prefix. Full exit proof
-uses stock `visitEntriesFromFileStream` through the retained descriptor's
-`/dev/fd` alias. Positional validation first checks UTF-8, record-prefix BOMs
-and the closing newline; SDK parsing owns title slots, JSON framing and
-malformed-record detection. The reader holds the descriptor across both passes
-and checks device, inode, size and nanosecond modification/change timestamps.
-Memory scales with the largest record, not the complete transcript.
-A missing descriptor-filesystem alias cannot supply persistence proof.
+Configuration inspection uses `Settings.loadReadOnly`. Authorized mutations use
+[SDK Settings persistence](../../src/omp/native-settings.ts), including normal
+AgentStorage initialization or migration in the selected profile. The application
+checks conditional edit authority before staging; OMP owns validation, conflict
+handling, YAML formatting, merging and flush. Inspection does not open writable storage.
 
-Only the first physical line may be a title slot with surrounding JavaScript
-whitespace. A BOM before a JSON record is invalid; U+FEFF inside a string is
-ordinary data. Identity lookup stops at the header. Exit verification checks
-all original inline entries, including observations outside the active branch,
-without resolving blobs or spill links. The SDK helper matches the owner's
-expected instance, starts and terminal observations; the
-[Rust publisher](../../host-owner/src/exit_receipt.rs) retains authoritative
-exit identity, the shared verification deadline and atomic private receipt
-publication. Malformed or changed journals remain unconfirmed.
+The Gateway and Host owner use that SDK helper for journal interpretation.
+[Header identity](../../src/omp/native-journal.ts) uses stock
+`sessionHeaderFromPrefix` with a bounded prefix. Full exit proof uses
+`visitEntriesFromFileStream` through the retained descriptor's `/dev/fd` alias.
+The SDK owns title slots, UTF-8 decoding, BOM and final-record acceptance, JSON
+framing and malformed-record detection. The reader checks the same device,
+inode, size and nanosecond modification/change timestamps after parsing.
+Memory scales with the largest record; a missing descriptor alias or changed
+journal cannot prove persistence.
+
+Guarded shutdown calls the native session's `ensureOnDisk` and `flush`, then
+captures its activation ID and leaf after checking the same root is idle.
+The Rust owner verifies that exact checkpoint in the native journal after its
+event channel has drained and the native child has been reaped. Only this proves
+the affirmative graceful-flush receipt. An abrupt exit can release an ordinary
+pipe owner when the latest activation in the stable same-session SDK journal
+matches its captured activation and the event channel has drained. Gateway replacement
+retains its exact child, owner and socket identity fences; original request completion and
+uncertain external effects are reconciled separately without replay. Remote worker
+result admission still requires the guarded checkpoint. There is no custom
+start/result observation queue or persisted RPC completion ledger. The
+[Rust publisher](../../host-owner/src/exit_receipt.rs) binds the private exit
+receipt to the actual owner and child identity and publishes it atomically.
 
 On the private v2 interrupt channel,
 queue restoration uses the SDK's reassembled-frame byte limit: this is the value of
@@ -535,7 +544,8 @@ instead of fetching the same full state again on the new connection.
 The stock CLI's ordinary event stream reaches clients unchanged. The managed
 controller uses the public SDK's `readRpcInputFrames` and frame codec; it keeps
 persistent caller-ID correlation and requires a final newline before accepting
-a response. The installed CLI owns `set_event_filter`; Superagent does not
+a response. Native and private commands share the SDK's `RpcOutputWriter`, which
+owns ordered backpressure, disk spooling and write-failure cleanup. The installed CLI owns `set_event_filter`; Superagent does not
 change it implicitly. Model and recovery reads use ordinary stock `get_entries`
 after pending observation persistence, without private projection modes.
 The [native owner contract test](../../test/owner-contract.test.ts) checks
@@ -546,14 +556,17 @@ The [Host extension](../../src/host-extension.ts) uses the exact registered
 where available, or the older public `hasPendingAsyncWork()` where appropriate;
 owned services, child work and unconfirmed completions still need separate
 checks. The configured CLI must advertise the OMP 19 daemon process interface.
-The read-only [SDK daemon observation](../../src/omp/host-services.ts) never starts
-or takes over services, and probe failure never becomes an empty result.
+The [SDK daemon observation](../../src/omp/host-services.ts) uses the public
+`daemonClient("startup-only")` and closes that connection after its inventory
+request. OMP owns daemon startup, upgrades and service restoration under the
+native profile. Inventory or authentication failure never becomes an empty result.
 The retired OMP 18 broker interface is refused before launch.
 The existing SDK helper owns each inventory query; there is no separate native
 daemon-protocol shortcut or inventory manifest.
-The SDK daemon probe can wait up to eight seconds for a lock-holding daemon
-to listen. The Host bounds the entire inventory request, including queueing,
-helper startup and the probe, to its existing ten-second budget.
+The SDK owns daemon connection retries. The Host bounds the entire inventory
+request, including queueing, helper startup and daemon connection, to its existing
+ten-second budget; a connection or upgrade exceeding that budget leaves ownership
+unconfirmed.
 A terminal service row is not confirmation that its native completion was
 delivered. Reconcile exact ownership and matching completion journal evidence
 with the yield queue. Name collision checks do not make service launch atomic

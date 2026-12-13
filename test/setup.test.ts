@@ -227,13 +227,14 @@ async function nativeMemoryCase(before: string, after = "") {
   mkdirSync(home);
   const policy = new URL("../src/omp/managed-memory.ts", import.meta.url).href;
   const nativeSettings = import.meta.resolve("@oh-my-pi/pi-coding-agent/config/settings");
+  const nativeStorage = import.meta.resolve("@oh-my-pi/pi-coding-agent/session/agent-storage");
   const nativeBackend = import.meta.resolve("@oh-my-pi/pi-coding-agent/memory-backend/settings");
   const nativeDirs = import.meta.resolve("@oh-my-pi/pi-utils/dirs");
   const nativeLocks = import.meta.resolve("@oh-my-pi/pi-utils/file-lock");
   const child = Bun.spawn([process.execPath, "--no-env-file", "-e", `
     import { YAML } from "bun";
     import { spyOn } from "bun:test";
-    import { mkdir, readdir, rename, rm } from "node:fs/promises";
+    import { mkdir, readdir, realpath, rename, rm } from "node:fs/promises";
     import { join } from "node:path";
     import net from "node:net";
     import tls from "node:tls";
@@ -247,6 +248,7 @@ async function nativeMemoryCase(before: string, after = "") {
     globalThis.WebSocket = class { constructor() { deny(); } };
     // Intentional dynamic imports exercise the credential-safe config-only boundary.
     const { Settings } = await import(${JSON.stringify(nativeSettings)});
+    const { AgentStorage } = await import(${JSON.stringify(nativeStorage)});
     const nativeLocks = await import(${JSON.stringify(nativeLocks)});
     const { cfgMemoryBackend } = await import(${JSON.stringify(nativeBackend)});
     const { getAgentDir, getAgentDbPath, getProjectAgentDir, getMemoriesDir, MAIN_CONFIG_FILENAMES } =
@@ -295,11 +297,11 @@ async function nativeMemoryCase(before: string, after = "") {
 }
 
 describe("effective native memory configuration", () => {
-  test("fresh read-only setup writes config without creating account storage", async () => {
+  test("authorized fresh setup uses native SDK persistence without starting memory", async () => {
     const result = await nativeMemoryCase("");
     expect(result.result).toMatchObject({ memory: { status: "enabled" }, updated: true });
     expect(result.disk).toEqual({ memory: { backend: "mnemopi" } });
-    expect(result.agentDbExists).toBe(false);
+    expect(result.agentDbExists).toBe(true);
     expect(result.memoryFiles).toEqual([]);
   }, 30_000);
 
@@ -400,14 +402,14 @@ describe("effective native memory configuration", () => {
     expect(result.project.memory.backend).toBeNull();
   }, 30_000);
 
-  test("config-only persistence never opens or changes native account/token storage", async () => {
+  test("native settings persistence preserves unrelated account data", async () => {
     const result = await nativeMemoryCase(`
       await writeConfig({ memory: { backend: "off" }, mnemopi: { bank: "keep" } });
-      const accountBytes = "native-account-file-must-not-be-opened-or-migrated";
-      await Bun.write(getAgentDbPath(agentDir), accountBytes);
+      const storage = await AgentStorage.open(getAgentDbPath(agentDir));
+      storage.setCache("fixture-owned-data", "keep", Math.floor(Date.now() / 1000) + 600);
     `, `
-      if (await Bun.file(getAgentDbPath(agentDir)).text() !== accountBytes)
-        throw new Error("Native account storage changed during setup");
+      if (storage.getCache("fixture-owned-data") !== "keep")
+        throw new Error("Unrelated native account data changed during setup");
     `);
     expect(result.result).toMatchObject({ memory: { status: "enabled" }, updated: true });
     expect(result.effective).toBe("mnemopi");
@@ -436,39 +438,35 @@ describe("effective native memory configuration", () => {
     expect(result.memoryFiles).toEqual([]);
   }, 30_000);
 
-  test("a concurrently enabled backend wins and readback accepts it", async () => {
+  test("a backend enabled after SDK staging wins and readback accepts it", async () => {
     const result = await nativeMemoryCase(`
       await writeConfig({ memory: { backend: "off" } });
       const withFileLock = nativeLocks.withFileLock;
-      let edited = false;
+      const writePath = await realpath(configPath);
+      let saves = 0;
       spyOn(nativeLocks, "withFileLock").mockImplementation(async (file, callback, options) => {
-        if (!edited) {
-          edited = true;
+        if (file === writePath && ++saves === 2) {
           await writeConfig({ memory: { backend: "local" }, mnemopi: { bank: "external" } });
         }
         return withFileLock(file, callback, options);
       });
-    `);
+    `, `if (saves !== 2) throw new Error("Expected conditional staging and native flush locks");`);
     expect(result.result).toMatchObject({ memory: { status: "enabled", backend: "local" }, updated: false });
     expect(result.effective).toBe("local");
     expect(result.disk).toEqual({ memory: { backend: "local" }, mnemopi: { bank: "external" } });
   }, 30_000);
 
-  test.each(["explicit", "legacy"])("preserves a backend enabled after the locked native read (%s)", async format => {
+  test.each(["explicit", "legacy"])("preserves a backend enabled before conditional native staging (%s)", async format => {
     const staged = format === "legacy" ? {} : { memory: { backend: "off" } };
     const external = format === "legacy" ? { memories: { enabled: true } }
       : { memory: { backend: "local" }, memories: { enabled: false } };
     const result = await nativeMemoryCase(`
       await writeConfig(${JSON.stringify(staged)});
-      const loadReadOnly = Settings.loadReadOnly;
-      const load = spyOn(Settings, "loadReadOnly").mockImplementation(async options => {
-        const snapshot = await loadReadOnly(options);
-        // The initial staging read has no explicit agentDir. Save without
-        // taking the lock once the writer has obtained its native snapshot.
-        if (options.agentDir === agentDir) {
-          load.mockRestore();
-          await writeConfig(${JSON.stringify(external)});
-        }
+      const loadIsolated = Settings.loadIsolated;
+      const load = spyOn(Settings, "loadIsolated").mockImplementation(async options => {
+        const snapshot = await loadIsolated(options);
+        load.mockRestore();
+        await writeConfig(${JSON.stringify(external)});
         return snapshot;
       });
     `);

@@ -18,6 +18,7 @@ import { serviceTierSettingToTier } from "@oh-my-pi/pi-coding-agent/config/servi
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { SESSION_ACTIVATION_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { readCompletionProof } from "./omp/head-completion-index";
 import { HostChannel, LANE_MODEL_PROMOTION_RECEIPT, PR_REVIEW_GITHUB_ENV, PR_REVIEW_SYSTEM_PROMPT, indexServiceCompletions, serviceGenerationKey, terminalService, type FastModeState, type Frame, type ServiceUnit } from "./omp/host-protocol";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -96,7 +97,6 @@ export default function hostExtension(pi: ExtensionAPI): void {
   let context: ExtensionContext | undefined;
   let server: net.Server | undefined;
   let mutationHeld = false;
-  let observationHeld = false;
   let runOrdinal = 0;
   let instanceKey: string | undefined;
   const selectedSuperkit = process.env[MANAGED_ULW_ENV];
@@ -214,8 +214,15 @@ export default function hostExtension(pi: ExtensionAPI): void {
     instanceKey ??= session.instanceKey;
     return { ref, session, id: session.sessionManager.getSessionId(), file: session.sessionManager.getSessionFile() };
   };
+  const nativeActivationId = (session: ReturnType<typeof rootSession>) => {
+    const activation = session.sessionManager.getEntriesView().findLast(entry =>
+      entry.type === "custom" && entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE);
+    if (!activation) throw new Error("Native session activation is unavailable");
+    return activation.id;
+  };
   const ownerIdentity = ({ id, file, ref, session }: ReturnType<typeof exact>) => ({
     hostPid: process.pid, sessionId: id, sessionFile: file, generation: ref.generation, instanceKey: session.instanceKey,
+    nativeActivationId: nativeActivationId(session),
     ...(workerAttempt ? { workerAttempt, workerCwd: context?.cwd } : {}),
     ...(workerCheckout && { workerCheckoutProof: workerCheckout.proof }),
   });
@@ -345,17 +352,6 @@ export default function hostExtension(pi: ExtensionAPI): void {
   // The view is live: callers only inspect it synchronously, before appending or yielding.
   const entries = (manager: NativeSession["sessionManager"]) =>
     manager.getEntriesView();
-  const observation = (customType: string, data: Frame) => {
-    const { session, id, file } = exact();
-    try {
-      pi.appendEntry(customType, { ...data, sessionId: id, sessionFile: file, instanceKey: session.instanceKey });
-      session.sessionManager.flushSync();
-      const entry = entries(session.sessionManager).at(-1);
-      if (entry?.type !== "custom" || entry.customType !== customType)
-        throw new Error("Native observation entry identity is unavailable");
-      return entry.id;
-    } catch (error) { observationHeld = true; throw error; }
-  };
   const assertSameRoot = (identity: ReturnType<typeof exact>) => {
     const current = exact();
     if (current.ref !== identity.ref || current.session !== identity.session
@@ -562,7 +558,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
   };
   const localIdle = () => {
     const { session } = exact();
-    return !mutationHeld && !observationHeld && !session.isDisposed && !session.isBusyForSnapshot && !session.isStreaming
+    return !mutationHeld && !session.isDisposed && !session.isBusyForSnapshot && !session.isStreaming
       && !session.isCompacting && !session.hasAdmittedSubmission && !session.hasPostPromptWork
       && session.queuedMessageCount === 0 && !pendingNativeWake(session)
       && !session.yieldQueue.has()
@@ -751,27 +747,25 @@ export default function hostExtension(pi: ExtensionAPI): void {
       const proof = await confirmWorkerCheckout(identity, workerCheckout.pin);
       return { ...ownerIdentity(identity), workerCheckoutProof: proof };
     }
-    if (command.type === "observe") {
-      if (command.customType !== "rpc_prompt_result") throw new Error("Unsupported native observation");
-      return { entryId: observation("rpc_prompt_result", {
-        frame: command.frame, runOrdinal: command.runOrdinal, hostPid: command.hostPid,
-      }) };
-    }
     if (command.type === "get_journal_cursor") {
       const identity = exact();
-      if (observationHeld) throw new Error("Durable native observations are unavailable");
-      return { ...ownerIdentity(identity), leafId: identity.session.sessionManager.getLeafId() };
+      const journal = identity.session.sessionManager;
+      const leafId = journal.getLeafId();
+      await journal.ensureOnDisk();
+      await journal.flush();
+      assertSameRoot(identity);
+      return { ...ownerIdentity(identity), leafId };
     }
     if (command.type === "copy_worker_result_attachment") {
       const identity = exact();
       const { id, file, session } = identity;
-      if (!workerResults || !context || !file || command.runOrdinal !== runOrdinal || mutationHeld || observationHeld ||
+      if (!workerResults || !context || !file || command.runOrdinal !== runOrdinal || mutationHeld ||
           session.isDisposed || session.isSessionTransitioning !== false)
         throw new Error("Worker result attachment is unavailable");
       const scope = { cwd: context.cwd, sessionId: id, sessionFile: file, agentDir: session.settings.getAgentDir(), configPath };
       const copy = command.op === "reserve" ? await workerResults.reserve(command, scope) : workerResults.copy(command, scope);
       assertSameRoot(identity);
-      if (command.runOrdinal !== runOrdinal || mutationHeld || observationHeld)
+      if (command.runOrdinal !== runOrdinal || mutationHeld)
         throw new Error("Worker result attachment is unavailable");
       return { ...ownerIdentity(identity), copy };
     }
@@ -838,7 +832,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
         && running.length === wakes.jobs.length && wakes.jobs.every(id => running.some(job => job.id === id))
         && session.isRunActive === true && !session.isDisposed && !session.isBusyForSnapshot && !session.isSessionTransitioning
         && !session.hasAdmittedSubmission && !session.hasPostPromptWork && session.queuedMessageCount === 0
-        && !session.yieldQueue.has() && !session.getGoalModeState()?.enabled && !mutationHeld && !observationHeld;
+        && !session.yieldQueue.has() && !session.getGoalModeState()?.enabled && !mutationHeld;
       // Only an owner that implements the cursor command can advertise it to peers.
       const active = session.model;
       return { ...ownerIdentity(ownership.identity), loadedSuperkitPath, prReviewPolicy, settingsScope: "session", modelSettings: snapshot(),
@@ -860,7 +854,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
         ...(replyVoice?.available() ? { replyVoiceControlVersion: 2 } : {}),
         ...(running ? { headJobs: { running: running.map(job => job.id), awaitingOnly } } : {}),
         fastMode: headFastMode(ownership.identity.session),
-        hasOwnedRunningWork: ownership.unknown ? undefined : ownership.busy, mutationHeld, observationHeld,
+        hasOwnedRunningWork: ownership.unknown ? undefined : ownership.busy, mutationHeld,
         admitted: ownership.identity.session.hasAdmittedSubmission,
         postPromptWork: ownership.identity.session.hasPostPromptWork,
         ...(typeof ownership.identity.session.configuredThinkingLevel === "function"
@@ -997,6 +991,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
       const ownership = await owned(true);
       await ownership.identity.session.waitForIdle();
       await ownership.identity.session.sessionManager.ensureOnDisk();
+      await ownership.identity.session.sessionManager.flush();
       const finalOwnership = await owned(true);
       if (exact().ref !== ownership.identity.ref || !localIdle() || ownership.unknown || finalOwnership.unknown
         || ownership.busy || finalOwnership.busy) throw new Error("session_busy");
@@ -1011,14 +1006,16 @@ export default function hostExtension(pi: ExtensionAPI): void {
       // The owner has fenced its inputs and revalidated stock state/UI. Nothing
       // awaits between this final native guard, disposal fence and shutdown.
       ownership.identity.session.sessionManager.flushSync();
+      const journalCheckpoint = { activationId: nativeActivationId(ownership.identity.session),
+        leafId: ownership.identity.session.sessionManager.getLeafId() };
       ownership.identity.session.beginDispose();
       context!.shutdown();
-      return { shutdown: true, sessionId: ownership.identity.id, sessionFile: ownership.identity.file };
+      return { shutdown: true, sessionId: ownership.identity.id, sessionFile: ownership.identity.file, journalCheckpoint };
     }
     throw new Error("Unsupported private native control");
   };
   pi.on("agent_start", (_event, ctx) => {
-    if (context?.agent.kind === "main") observation("rpc_agent_start", { runOrdinal: ++runOrdinal, hostPid: process.pid });
+    if (context?.agent.kind === "main") runOrdinal++;
     if (ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID && ctx.sessionManager === context?.sessionManager)
       workerResults?.setActive(true);
   });

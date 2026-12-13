@@ -186,14 +186,13 @@ export default function nativeFixture(pi: ExtensionAPI): void {
   });
 
   if (recoveryFixture) pi.registerCommand("fixture-recovery-evidence", {
-    description: "Append synthetic malformed and foreign observation data",
+    description: "Append unrelated array and foreign fixture data",
     handler: async (args, ctx) => {
       if (args.trim() === "large-history") pi.appendEntry("provider_refusal", { stopType: "sensitive",
         content: [{ type: "text", text: "synthetic old output ".repeat(64 * 1024) }] });
       const sessionId = ctx.sessionManager.getSessionId();
-      pi.appendEntry("rpc_agent_start", [{ sessionId, runOrdinal: 1 }]);
-      pi.appendEntry("rpc_prompt_result", { sessionId, sessionFile: "/foreign-fake.jsonl", hostPid: 900,
-        frame: { status: "completed", id: "foreign-only", agentInvoked: false, sessionSettled: true, fixture: { z: 0, a: 1 } } });
+      pi.appendEntry("fixture-array-evidence", [{ sessionId }]);
+      pi.appendEntry("fixture-foreign-evidence", { sessionId, sessionFile: "/foreign-fake.jsonl", fixture: { z: 0, a: 1 } });
     },
   });
 

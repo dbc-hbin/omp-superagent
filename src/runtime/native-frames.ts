@@ -1,5 +1,9 @@
 import type { DialogResponse, LaneModel, LanePresetSnapshot, LocalHostIdentity } from "../contracts";
 import type { FastModeState } from "../omp/host-protocol";
+import { parseTextSignature } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
+import { nativeRequestScope, nativeTerminalOutcome, writtenRequest, type NativeRequestOwner } from "../omp/native-outcome";
 import { headRecoveryEvidence, laneQuotaExhausted, type RecoveryJournalOwner } from "./head-recovery";
 
 export interface RuntimeState {
@@ -80,26 +84,15 @@ export function nativePromptResult(frame: Record<string, unknown>): NativePrompt
     ...(typeof error.retryable === "boolean" ? { retryable: error.retryable } : {}) };
 }
 
-export function restartPromptReceipt(entries: unknown[], state: Pick<RuntimeState, "sessionId" | "sessionFile">, requestId: string): NativePromptResult | undefined {
-  const receipt = entries.map(record).find(entry => entry.type === "custom" && entry.customType === "rpc_prompt_result"
-    && record(entry.data).sessionId === state.sessionId && record(entry.data).sessionFile === state.sessionFile
-    && record(record(entry.data).frame).id === requestId);
-  const frame = record(record(receipt).data).frame;
-  return frame ? nativePromptResult(record(frame)) : undefined;
+export function restartPromptOutcome(entries: unknown[], owner: NativeRequestOwner): NativePromptResult | undefined {
+  const scope = nativeRequestScope(entries, owner);
+  const outcome = scope && nativeTerminalOutcome(scope);
+  return outcome ? nativePromptResult({ ...outcome, agentInvoked: true }) : undefined;
 }
 
-function textSignature(part: unknown): { id?: string; phase?: "commentary" | "final_answer" } {
+function textSignature(part: unknown): Partial<NonNullable<ReturnType<typeof parseTextSignature>>> {
   const signature = record(part).textSignature;
-  if (typeof signature !== "string") return {};
-  try {
-    const parsed = record(JSON.parse(signature));
-    return parsed.v === 1 && typeof parsed.id === "string"
-      ? { id: parsed.id, ...(parsed.phase === "commentary" || parsed.phase === "final_answer" ? { phase: parsed.phase } : {}) }
-      : {};
-  } catch (error) {
-    if (error instanceof SyntaxError) return {};
-    throw error;
-  }
+  return parseTextSignature(typeof signature === "string" ? signature : undefined) ?? {};
 }
 export function assistantText(value: unknown): string | null {
   const message = record(value);
@@ -110,6 +103,22 @@ export function assistantText(value: unknown): string | null {
     .map(part => String(record(part).text ?? "")).join("");
   return text.trim() ? text : null;
 }
+
+/** Carry the latest reply through native TODO/thinking tails, never across a request or failed turn. */
+export function nativeReplyText(entries: readonly SessionEntry[]): string | null {
+  let text: string | null = null;
+  for (const entry of entries) {
+    if (writtenRequest(entry) || entry.type === "custom" && entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE) {
+      text = null;
+      continue;
+    }
+    if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+    text = entry.message.stopReason === "error" || entry.message.stopReason === "aborted"
+      ? null : assistantText(entry.message) ?? text;
+  }
+  return text;
+}
+
 export function assistantProgress(value: unknown): { text: string; identity: string } | null {
   const message = record(value);
   if (message.role !== "assistant" || !Array.isArray(message.content)

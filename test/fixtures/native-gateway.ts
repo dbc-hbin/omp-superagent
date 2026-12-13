@@ -166,7 +166,7 @@ function cleanup(): Promise<void> {
     await fs.writeFile(path.join(root!, "release-bootstrap"), "cleanup", { mode: 0o600 });
     await fs.writeFile(path.join(root!, "release-observation"), "cleanup", { mode: 0o600 });
     await fs.writeFile(path.join(root!, "release-observation-final"), "cleanup", { mode: 0o600 });
-    await fs.writeFile(path.join(root!, "release-recovery"), "cleanup", { mode: 0o600 });
+    await fs.writeFile(path.join(root!, "release-original-801"), "cleanup", { mode: 0o600 });
     if (soulScenario) await fs.writeFile(path.join(root!, soulSteerRelease), "", { mode: 0o600 });
     if (starting) {
       try { gateway = await within(starting, 40_000, "Native Gateway startup exceeded signal cleanup deadline"); }

@@ -13,6 +13,7 @@ import { processAlive } from "../oracles/bun-gateway/gateway-restart";
 import { loadCredentials } from "../../src/config/credentials";
 import { DeliveryError } from "../../src/messaging/delivery";
 import { HostConnection } from "../../src/omp/host";
+import { nativeBranch, nativeRequestScope, nativeTerminalOutcome } from "../../src/omp/native-outcome";
 import { nativeDisabledProviders } from "./native-extension";
 import { nativeRequestEnvelope } from "./native-request-envelope";
 import { nativeTestArgv } from "./native-command";
@@ -58,6 +59,9 @@ interface Event {
 }
 interface InputRow { readonly state: string; readonly request_id: string | null }
 interface OwnedProcess { readonly pid: number; readonly group: number; readonly argv: string; readonly native: boolean; readonly runner: boolean }
+
+const nativeTerminals = (entries: readonly unknown[]) => nativeBranch(entries).filter(entry => entry.type === "message"
+  && entry.message.role === "assistant" && ["stop", "length", "aborted", "error"].includes(entry.message.stopReason));
 
 const rootSetting = process.env.OMP_RESTART_NATIVE_ROOT;
 assert(rootSetting && path.isAbsolute(rootSetting) && process.env.HOME === path.join(rootSetting, "home"));
@@ -413,35 +417,31 @@ try {
     assert.equal(saved.ownedRuns, 1);
     const admission = stateOf("handoff:904:lane");
     assert(admission?.request_id);
+    const requestId = admission.request_id;
     assert.equal(admission.state, "submitted");
     assert.deepEqual(saved.requestIds, [admission.request_id]);
     let entries = parseSessionEntries(await fs.readFile(lane.sessionFile, "utf8"));
-    assert.equal(entries.filter(entry => entry.type === "custom" && entry.customType === "rpc_prompt_result").length, 0);
+    const requestScope = () => nativeRequestScope(entries, { requestId }, { historical: true });
+    const initialScope = requestScope();
+    assert(initialScope, "The real native user entry must match the admitted lane request");
+    assert.equal(nativeTerminalOutcome(initialScope), null);
     const observer = await HostConnection.connect(lane.socketPath);
     connections.add(observer);
     assert.equal((await observer.client.getState()).hostPid, lane.pid);
     await fs.writeFile(path.join(root, "release-lane"), "Let only the first native lane turn yield successfully while HEAD is detached.\n", { mode: 0o600 });
     await until(async () => {
       entries = parseSessionEntries(await fs.readFile(lane.sessionFile, "utf8"));
+      const scope = requestScope();
+      const firstYield = scope?.findIndex(entry => entry.type === "message"
+        && entry.message.role === "assistant" && entry.message.stopReason === "stop") ?? -1;
       return (await events("native-events.jsonl")).some(event => event.kind === "lane-detached-continuation" && event.pid === lane.pid)
-        && entries.some(entry => {
-          if (entry.type !== "custom" || entry.customType !== "rpc_prompt_result") return false;
-          const data = entry.data;
-          if (!data || typeof data !== "object" || !("frame" in data)) return false;
-          const frame = data.frame;
-          return frame && typeof frame === "object" && "id" in frame && frame.id === admission.request_id
-            && "status" in frame && frame.status === "completed";
-        });
+        && !!scope && firstYield >= 0 && nativeTerminalOutcome(scope.slice(0, firstYield + 1))?.status === "completed";
     }, "first successful native prompt result followed by a real autonomous lane goal continuation while detached");
-    const leaf = entries.findIndex(entry => entry.id === saved.entryId);
+    const branch = nativeBranch(entries);
+    const leaf = branch.findIndex(entry => entry.id === saved.entryId);
     assert(leaf >= 0);
-    const starts = entries.slice(leaf + 1).filter(entry => {
-      if (entry.type !== "custom" || entry.customType !== "rpc_agent_start") return false;
-      const data = entry.data;
-      return data && typeof data === "object" && "sessionId" in data && data.sessionId === lane.sessionId
-        && "sessionFile" in data && data.sessionFile === lane.sessionFile;
-    });
-    assert.equal(starts.length, 1, "Exactly one real continuation start must be durable after the checkpoint, not inferred from the older completed receipt");
+    const continuations = branch.slice(leaf + 1).filter(entry => entry.type === "custom_message" && entry.customType === "goal-continuation");
+    assert.equal(continuations.length, 1, "The SDK must persist exactly one autonomous goal continuation after the checkpoint");
     let recoveryWindowReceipt: Record<string, unknown> | undefined;
     let heldResponse: Event | undefined;
     if (recoveryWindow) {
@@ -459,20 +459,14 @@ try {
       assert.equal(heldResponse.response.command, "get_entries");
       assert.equal(heldResponse.response.success, true);
       assert.deepEqual(JSON.parse(heldResponse.bytes ?? "null"), heldResponse.response);
-      const snapshot = heldResponse.response.data.entries;
-      const receiptIndex = snapshot.findIndex(entry => {
-        if (entry.type !== "custom" || entry.customType !== "rpc_prompt_result") return false;
-        const data = entry.data;
-        if (!data || typeof data !== "object" || !("frame" in data)) return false;
-        const frame = data.frame;
-        return frame && typeof frame === "object" && "id" in frame && frame.id === admission.request_id
-          && "status" in frame && frame.status === "completed";
-      });
-      const startIndex = snapshot.findIndex(entry => entry.id === starts[0]?.id);
+      const snapshot = nativeRequestScope(heldResponse.response.data.entries, { requestId }, { historical: true });
+      assert(snapshot, "The held snapshot must retain the exact admitted native user entry");
+      const startIndex = snapshot.findIndex(entry => entry.id === continuations[0]?.id);
       const yieldIndex = snapshot.findIndex(entry => entry.type === "message"
         && entry.message.role === "assistant" && entry.message.stopReason === "stop");
-      assert(receiptIndex >= 0 && yieldIndex >= 0 && startIndex > yieldIndex,
-        "The held original snapshot contains the completed original receipt and a continuation after its successful assistant yield");
+      assert(yieldIndex >= 0 && startIndex > yieldIndex,
+        "The held original snapshot contains the successful assistant yield followed by the SDK's goal continuation");
+      assert.equal(nativeTerminalOutcome(snapshot.slice(0, yieldIndex + 1))?.status, "completed");
       assert.equal(snapshot.some(entry => entry.type === "message" && entry.message.role === "assistant"
         && (entry.message.stopReason === "aborted" || entry.message.stopReason === "error")), false);
       assert.equal((await observer.client.getState()).isStreaming, true, "The lane is still executing after the actual restoration snapshot was taken");
@@ -495,8 +489,8 @@ try {
       assert.equal(observerResponse.success, true, "An independent observer must not be caught by the HEAD restoration response gate");
       assert.equal(observerResponse.id, observerRequestId);
       recoveryWindowReceipt = { replacementHeadPid: requested.pid, activeNativeStateAtSnapshot: active,
-        heldResponse, snapshotReceiptIndex: receiptIndex, snapshotYieldIndex: yieldIndex,
-        snapshotContinuationStartIndex: startIndex, observerRequestId, observerResponse };
+        heldResponse, snapshotYieldIndex: yieldIndex,
+        snapshotContinuationIndex: startIndex, observerRequestId, observerResponse };
     }
     if (abortedLane) await observer.client.abortAndRestoreQueue();
     else await fs.writeFile(path.join(root, "release-lane-outcome"), "The actual local provider continuation now returns its terminal error.\n", { mode: 0o600 });
@@ -556,7 +550,7 @@ try {
       assert.equal(stateOf("handoff:904:lane")?.state, "submitted", "Only the gated replacement may recover the detached native outcome");
       assert.equal(stateOf("report:handoff:904:lane"), null);
     }
-    detachedLaneReceipt = { checkpoint: saved, originalAdmission: admission, nativeStartsAfterCheckpoint: starts,
+    detachedLaneReceipt = { checkpoint: saved, originalAdmission: admission, nativeContinuationsAfterCheckpoint: continuations,
       nativeEntriesBeforeReattach: recoveryWindow ? undefined : entries,
       nativeStateBeforeReattach: recoveryWindow ? undefined : await observer.client.getState(), recoveryWindow: recoveryWindowReceipt };
     if (!recoveryWindow) await fs.writeFile(path.join(root, "release-successor-launch"), "Launch the replacement only after the lane's later native terminal outcome is durable.\n", { mode: 0o600 });
@@ -715,16 +709,14 @@ try {
       memory: { saved: memorySeed, recalled: remembered } };
   }
   const nativeEntries = parseSessionEntries(await fs.readFile(mainPaths.sessionFile, "utf8"));
-  const journal = nativeEntries.filter(entry => entry.type === "custom" && entry.customType === "rpc_prompt_result").map(entry => {
-    assert(entry.type === "custom");
-    const data = entry.data;
-    assert(data && typeof data === "object" && "sessionId" in data && "sessionFile" in data && "frame" in data);
-    const frame = data.frame;
-    assert(frame && typeof frame === "object" && "id" in frame && "status" in frame);
-    return { sessionId: data.sessionId, sessionFile: data.sessionFile, frame: { id: frame.id, status: frame.status } };
-  });
-  assert.equal(journal.filter(entry => entry.sessionId === before.sessionId && entry.sessionFile === before.sessionFile
-    && entry.frame.id === originalAdmission.request_id && entry.frame.status === (scenario === "settled-goal" ? "completed" : "aborted")).length, 1);
+  const nativeHistory = nativeBranch(nativeEntries);
+  const activation = nativeHistory.findIndex(entry => entry.id === after.nativeActivationId);
+  assert(activation > 0, "The successor's SDK activation must follow the predecessor's durable native outcome");
+  const originalScope = nativeRequestScope(nativeHistory.slice(0, activation),
+    { requestId: originalAdmission.request_id }, { historical: true });
+  assert(originalScope, "The predecessor outcome must belong to the original authorized source");
+  const originalOutcome = nativeTerminalOutcome(originalScope);
+  assert.equal(originalOutcome?.status, scenario === "settled-goal" ? "completed" : "aborted");
   if (card) {
     assert(ledger);
     const approval = card;
@@ -778,7 +770,7 @@ try {
     assert.equal((await events("native-events.jsonl")).filter(event => event.kind === "lane-held").length, 1);
     laneReadback = { id: survivingLane.id, pid: actual.hostPid, sessionId: actual.sessionId, sessionFile: actual.sessionFile,
       input: stateOf("handoff:904:lane"), report: reportReadback,
-      nativeReceipts: laneEntries.filter(entry => entry.type === "custom" && (entry.customType === "rpc_prompt_result" || entry.customType === "rpc_agent_start")) };
+      nativeOutcomes: nativeTerminals(laneEntries) };
   }
   await fs.writeFile(path.join(root, "release-resume"), "Complete the existing native goal.\n", { mode: 0o600 });
   let resumedCard: Approval | undefined;
@@ -881,7 +873,7 @@ try {
   const recoveredInput = stateOf(resumedId);
   const queuedInput = stateOf(queued.id);
   const finalNativeState = await successor.client.getState();
-  const nativeReceipts = entries.filter(entry => entry.type === "custom" && entry.customType === "rpc_prompt_result");
+  const nativeOutcomes = nativeTerminals(entries);
   const completedFileEffects = (await fs.readFile(path.join(root, "head/completed-effect.log"), "utf8")).split("\n").filter(Boolean);
   const locations = {
     root, evidence: path.join(root, "evidence.json"), coordination: path.join(root, "coordination.sqlite"),
@@ -904,7 +896,7 @@ try {
     recovery: { inputId: resumedId, input: recoveredInput, originalInputId: original.id,
       originalNativeRequestId: originalAdmission.request_id, originalInput: stateOf(original.id),
       queuedInputId: queued.id, queuedInput, goalModeEntries: modes,
-      nativeJournalReceipts: nativeReceipts, goalCompletionEntries: entries.filter(entry => entry.type === "custom" && entry.customType === "goal-completed") },
+      originalOutcome, nativeOutcomes, goalCompletionEntries: entries.filter(entry => entry.type === "custom" && entry.customType === "goal-completed") },
     beforeRestart: before, resumedState: after,
     newApproval: resumedCard ?? null,
     headRestartCheckpoint: metadata("head:restart:902"),

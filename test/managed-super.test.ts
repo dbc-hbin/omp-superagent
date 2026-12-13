@@ -830,7 +830,7 @@ test("loadable releases without a conventional skills directory activate, and a 
   expect(activeManagedUlw(f.options)).toBe(active);
 }, 60_000);
 
-test("an older published latest release cannot replace the live package; a crashed SQLite lock owner needs no lock-file deletion", async () => {
+test("an older published latest release cannot replace the live package; a crashed native lock owner needs no lock-file deletion", async () => {
   const f = await fixture();
   await updateManagedUlw(f.options);
   await writeFile(join(f.remote, "resource.txt"), "resource-v2");
@@ -845,10 +845,10 @@ test("an older published latest release cannot replace the live package; a crash
     releaseTag: second.tag, upstreamReleaseTag: f.first.tag, upstreamRevision: f.first.revision,
   });
   f.selectLatest(second);
-  const lockPath = join(f.managed, "update.sqlite");
-  const before = (await lstat(lockPath)).ino;
-  const owner = Bun.spawn([process.execPath, "-e", `import { Database } from 'bun:sqlite';
-const db = new Database(${JSON.stringify(lockPath)}); db.exec('BEGIN IMMEDIATE');
+  const lockPath = join(f.managed, "update");
+  const before = (await lstat(`${lockPath}.lock`)).ino;
+  const owner = Bun.spawn([process.execPath, "-e", `import { acquireFileLock } from ${JSON.stringify(import.meta.resolve("@oh-my-pi/pi-utils/file-lock"))};
+const lock = await acquireFileLock(${JSON.stringify(lockPath)});
 console.log('locked'); await Bun.stdin.text();`], { cwd: f.root, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   try {
     const reader = owner.stdout.getReader();
@@ -858,7 +858,7 @@ console.log('locked'); await Bun.stdin.text();`], { cwd: f.root, stdin: "pipe", 
     owner.kill("SIGKILL");
     await owner.exited;
     await updateManagedUlw(f.options);
-    expect((await lstat(lockPath)).ino).toBe(before);
+    expect((await lstat(`${lockPath}.lock`)).ino).toBe(before);
     expect(activeManagedUlw(f.options)).toBe(secondPath);
     expect(managedUlwStatus(f.options).error).toBeNull();
   } finally { owner.kill("SIGKILL"); await owner.exited; }

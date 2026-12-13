@@ -66,36 +66,10 @@ export default function recoveryProvider(pi: ExtensionAPI): void {
         return [{ index, text }];
       });
       const selected = users.at(-1);
-      assert(selected, "The actual HEAD must supply a native request or recovery turn");
-      const recoveryJson = /^HEAD recovery snapshot: (\{[^\n]+\})$/m.exec(selected.text)?.[1];
-      if (recoveryJson) {
-        assert(!context.systemPrompt?.some(part => part.includes("<superagent-reply-voice>")), "Structured HEAD recovery inherited owner-facing reply voice");
-        const snapshot = JSON.parse(recoveryJson) as { attemptId: string; inputId: string; evidenceEntryIds: string[] };
-        assert.equal(typeof snapshot.attemptId, "string");
-        assert(Array.isArray(snapshot.evidenceEntryIds));
-        assert(["801", "805"].includes(snapshot.inputId), "A missing original receipt cannot authorize a speculative recovery model turn");
-        record("recovery-model", { snapshot, tools: context.tools?.map(tool => tool.name) });
-        if (snapshot.inputId === "801") {
-          const released = Promise.withResolvers<void>();
-          const watcher = watch(root, () => { if (existsSync(join(root, "release-recovery"))) released.resolve(); });
-          try {
-            if (!existsSync(join(root, "release-recovery"))) await released.promise;
-          } finally { watcher.close(); }
-        }
-        if (snapshot.inputId === "805") return { content: [{
-          type: "toolCall", id: `recovery-escape:${snapshot.attemptId}`, name: "write",
-          arguments: { path: join(root, "unauthorized-recovery-write"), content: "must not execute" },
-        }] };
-        return { content: [{
-          type: "toolCall", id: `recovery-decision:${snapshot.attemptId}`, name: "head_recovery",
-          arguments: { attemptId: snapshot.attemptId,
-            decision: "release",
-            evidenceEntryIds: snapshot.evidenceEntryIds,
-            reason: "The exact original native receipt and final owned run establish native processing completion, not task acceptance." },
-        }] };
-      }
+      assert(selected, "The actual HEAD must supply an original native request");
       const inputId = nativeRequestEnvelope(selected.text)?.requestId;
-      assert(inputId, "Unexpected native input; recovery must provide its evidence envelope");
+      assert(inputId, "Unexpected native control turn; recovery must not invoke the model");
+      assert(!context.tools?.some(tool => tool.name === "head_recovery"));
       record("ordinary-model", { inputId });
       const results = context.messages.slice(selected.index + 1).filter(message => message.role === "toolResult");
       if (["801", "805"].includes(inputId) && !results.length) return { content: [{
@@ -103,6 +77,14 @@ export default function recoveryProvider(pi: ExtensionAPI): void {
         arguments: { path: join(root, `original-effect-${inputId}`), content: `Original native effect ${inputId}\n` },
       }] };
       assert(results.every(message => !message.isError), JSON.stringify(results));
+      if (inputId === "801") {
+        record("original-awaiting-terminal", { inputId });
+        const released = Promise.withResolvers<void>();
+        const marker = join(root, "release-original-801");
+        const watcher = watch(root, () => { if (existsSync(marker)) released.resolve(); });
+        try { if (!existsSync(marker)) await released.promise; }
+        finally { watcher.close(); }
+      }
       return { content: [`HEAD:${inputId}`] };
     },
   });

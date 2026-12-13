@@ -16,6 +16,8 @@ import { providerRefusalData } from "@oh-my-pi/pi-coding-agent/session/provider-
 import type { ModelUsageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { headRecoveryEvidence, laneQuotaExhausted, settledLaneReceipt } from "../src/runtime/head-recovery";
 import { recoveryEvidenceFromReply } from "../src/runtime/native-frames";
+import { nativePromptDigest } from "../src/omp/native-outcome";
+import { workflowContext } from "../src/lane/workflow";
 
 const codexMessage = "Codex error event: The usage limit has been reached (code=usage_limit_reached)";
 const codexError = { provider: "openai-codex", model: "gpt-5.4", message: codexMessage, retryable: false };
@@ -28,8 +30,10 @@ const googleQuotaBody = JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED",
   details: [{ "@type": googleErrorInfo, reason: "QUOTA_EXHAUSTED" }] } });
 
 test.each<{ name: string; failure: unknown }>([
-  { name: "exact Codex code", failure: { code: "usage_limit_reached", httpStatus: 429 } },
-  { name: "OpenAI structured error type", failure: { type: "insufficient_quota", httpStatus: 429 } },
+  { name: "native assistant UsageLimit flag without prose", failure: { ...assistantError, errorId: create(Flag.UsageLimit) } },
+  { name: "native RPC UsageLimit flag without prose", failure: { errorId: create(Flag.UsageLimit) } },
+  { name: "native billing status without prose", failure: { httpStatus: 402 } },
+  { name: "native opaque quota status", failure: { httpStatus: 429, message: "429" } },
   { name: "native Codex error event", failure: codexError },
   { name: "native Codex response failure", failure: { ...codexError,
     message: "Codex response failed (code=usage_limit_reached, status=failed)" } },
@@ -53,64 +57,40 @@ test.each<{ name: string; failure: unknown }>([
 
 test.each<{ name: string; failure: unknown }>([
   { name: "bare status", failure: billingError },
-  { name: "bare native UsageLimit flag", failure: { ...assistantError, errorId: create(Flag.UsageLimit), errorStatus: 429 } },
-  { name: "transient assistant error", failure: { ...assistantError,
-    errorId: create(Flag.Transient | Flag.UsageLimit), errorMessage: codexMessage } },
-  { name: "transient receipt error", failure: { ...codexError, retryable: true, code: "usage_limit_reached" } },
-  { name: "Codex retry code, with quota words in its detail", failure: { ...codexError,
-    message: "Codex error event: insufficient_quota was mentioned (code=rate_limit_exceeded)" } },
-  { name: "local session cost cap", failure: { ...codexError, code: "cost_cap" } },
-  { name: "generic quota code", failure: { code: "quota_exceeded", httpStatus: 429 } },
-  { name: "transient code outranks a quota-like type", failure: { code: "rate_limit_error", type: "insufficient_quota" } },
+  { name: "per-minute native throttle", failure: { ...billingError, retryable: true,
+    message: "Rate limit reached for requests per minute (code=rate_limit_exceeded)" } },
+  { name: "local session cost cap", failure: { code: "cost_cap", message: "Local session cost cap reached", retryable: false } },
   { name: "DashScope per-minute throttle", failure: { type: "insufficient_quota", httpStatus: 429,
     message: `${billingDetail} See https://help.aliyun.com/error-code#token-limit` } },
-  { name: "OpenAI billing prose without any code", failure: { ...billingError, message: `429 ${billingDetail}` } },
-  { name: "quota only in a diagnostic param", failure: { ...billingError,
-    message: `429 ${billingDetail} (type=rate_limit_error param=insufficient_quota)` } },
-  { name: "ambiguous type on a transient receipt", failure: { ...billingError, retryable: true,
-    message: `429 ${billingDetail} (type=insufficient_quota)` } },
-  { name: "contradictory HTTP status", failure: { ...billingError, httpStatus: 503,
-    message: `429 ${billingDetail} (type=insufficient_quota)` } },
-  { name: "non-Codex provider quoting Codex", failure: { ...codexError, provider: "openai" } },
-  { name: "an incompatible API with matching prose", failure: { ...assistantError, provider: "custom",
-    api: "anthropic-messages", errorMessage: "429 Gateway (type=insufficient_quota param=insufficient_quota)", errorStatus: 429 } },
-  { name: "Google plain quota prose", failure: { ...billingError, provider: "google",
-    message: "Google API error (429): RESOURCE_EXHAUSTED: QUOTA_EXHAUSTED" } },
-  { name: "Google RPC JSON pasted into an unrelated error", failure: { ...billingError, provider: "google",
-    message: `Google API returned the following example: ${googleQuotaBody}` } },
-  { name: "Google RPC suffix followed by a pasted quotation", failure: { ...billingError, provider: "google",
-    message: `Google API error (429): the docs say "${googleQuotaBody}"` } },
-  { name: "Google RPC response with a contradictory transport status", failure: { ...billingError, provider: "google-antigravity",
-    message: `Cloud Code Assist API error (429): ${googleQuotaBody}`, httpStatus: 503 } },
-  { name: "foreign provider quoting Google's native error", failure: { ...billingError,
-    message: `Cloud Code Assist API error (429): ${googleQuotaBody}` } },
-  { name: "Google quota text in assistant content rather than error data", failure: { ...assistantError, provider: "google",
+  { name: "native model capacity", failure: { ...billingError, provider: "google",
+    message: `Google API error (429): ${googleQuotaBody.replace("QUOTA_EXHAUSTED", "MODEL_CAPACITY_EXHAUSTED")}` } },
+  { name: "Google quota text in assistant content rather than error metadata", failure: { ...assistantError, provider: "google",
     api: "google-generative-ai", errorStatus: 429, errorMessage: "Generic error",
-    content: [{ type: "text", text: `Google API error (429): Balance exhausted ${googleQuotaBody}` }] } },
+    content: [{ type: "text", text: `Google API error (429): ${googleQuotaBody}` }] } },
   { name: "Cursor generic 429", failure: { ...billingError, provider: "cursor", message: "Cursor RunSSE failed with HTTP 429" } },
-  { name: "Cursor Connect diagnostic rather than decoded code", failure: { ...billingError, provider: "cursor",
-    message: `Connect error resource_exhausted: ${cursorQuotaMessage}` } },
-  { name: "Cursor machine text without native HTTP status", failure: { provider: "cursor", retryable: true, message: cursorQuotaMessage } },
-  { name: "foreign provider quoting Cursor's native error", failure: { ...billingError, message: cursorQuotaMessage } },
-  { name: "quoted provider error", failure: { ...codexError, message: `The user quoted "${codexMessage}"` } },
-  { name: "Codex HTTP prose without a native status", failure: { ...codexError, message: "You have hit your ChatGPT usage limit." } },
-  { name: "Codex assistant without native classification", failure: { ...assistantError,
-    errorMessage: "You have hit your ChatGPT usage limit.", errorStatus: 429 } },
+  { name: "server overload", failure: { httpStatus: 503, message: "Service overloaded" } },
   { name: "raw prose", failure: codexMessage },
-  { name: "formatted detail without native receipt metadata", failure: { provider: codexError.provider, message: codexMessage } },
   { name: "user message", failure: { ...codexError, role: "user", code: "usage_limit_reached" } },
   { name: "assistant text instead of error metadata", failure: { ...assistantError,
     content: [{ type: "text", text: codexMessage }], errorMessage: "Connection closed" } },
   { name: "aborted assistant", failure: { ...assistantError, errorMessage: codexMessage, stopReason: "aborted" } },
-])("leaves non-quota failure recovery to HEAD: $name", ({ failure }) => {
+])("leaves native non-quota outcomes outside the quota hold: $name", ({ failure }) => {
   expect(laneQuotaExhausted(failure)).toBe(false);
 });
 
 test.each([
+  { provider: "openai", httpStatus: 429, message: billingDetail },
+  { provider: "custom-openai-compatible", httpStatus: 429, message: "insufficient_quota" },
+  { provider: "cursor", httpStatus: 429, message: cursorQuotaMessage },
+])("uses public SDK quota text classification for $provider", failure => {
+  expect(laneQuotaExhausted(failure)).toBe(true);
+});
+
+test.each([
   ["usage_limit_reached", true],
-  ["usage_not_included", false],
+  ["usage_not_included", true],
   ["rate_limit_exceeded", false],
-] as const)("uses stock Codex HTTP classification, not its friendly wording (%s)", async (type, exhausted) => {
+] as const)("classifies the stock Codex formatted HTTP outcome (%s)", async (type, exhausted) => {
   const http = new Response(JSON.stringify({ error: { type, plan_type: "plus" } }), { status: 429 });
   const native = await finalize(await CodexApiError.fromResponse(http), {
     api: "openai-codex-responses", provider: codexError.provider,
@@ -125,7 +105,8 @@ test.each([
   ["insufficient_quota", true],
   ["rate_limit_exceeded", false],
 ] as const)("distinguishes billing from throttling in a stock OpenAI 429 (%s)", async (code, exhausted) => {
-  const http = new Response(JSON.stringify({ error: { type: code, param: null, code, message: billingDetail } }), { status: 429 });
+  const message = code === "insufficient_quota" ? billingDetail : "Rate limit reached for requests per minute";
+  const http = new Response(JSON.stringify({ error: { type: code, param: null, code, message } }), { status: 429 });
   const error = await captureOpenAIHttpError(http);
   const native = await finalize(error, {
     provider: "openai", api: "openai-responses", capturedErrorResponse: error.captured,
@@ -164,11 +145,11 @@ test.each([
   { reason: "MODEL_CAPACITY_EXHAUSTED", api: "google-vertex", provider: "google-vertex", wire: "stream", exhausted: false },
   { reason: "MODEL_CAPACITY_EXCEEDED", api: "google-generative-ai", provider: "google", wire: "http", simultaneousQuota: true, exhausted: false },
   { reason: "QUOTA_EXHAUSTED", api: "google-generative-ai", provider: "google", wire: "http",
-    type: "type.googleapis.com/google.rpc.QuotaFailure", exhausted: false },
-  { reason: "QUOTA_EXHAUSTED_WINDOW", api: "google-generative-ai", provider: "google", wire: "http", exhausted: false },
+    type: "type.googleapis.com/google.rpc.QuotaFailure", exhausted: true },
+  { reason: "QUOTA_EXHAUSTED_WINDOW", api: "google-generative-ai", provider: "google", wire: "http", exhausted: true },
 ] as const)("classifies Google $wire ErrorInfo $reason for receipts and continuations (quota=$exhausted)", async row => {
   const info = { "@type": "type" in row ? row.type : googleErrorInfo, reason: row.reason, domain: "googleapis.com" };
-  const details = "simultaneousQuota" in row ? [{ ...info, reason: "QUOTA_EXHAUSTED" }, info] : [info];
+  const details = "simultaneousQuota" in row ? [info, { ...info, reason: "QUOTA_EXHAUSTED" }] : [info];
   const failure = { ...("noHttpStatus" in row ? {} : { code: 429 }), status: "RESOURCE_EXHAUSTED", message: "Request blocked", details };
   const body = JSON.stringify({ error: failure }, null, 2);
   // Current SDK removed its Cloud Code Assist adapter; older stock Hosts still emit this envelope.
@@ -210,48 +191,60 @@ test.each([[44, true], [45, false], [50, false]] as const)(
   },
 );
 
-test("a settled quota failure proves no tool effects without relaxing the HEAD quota hold", () => {
-  const owner = { sessionId: "lane-session", sessionFile: "/private/lane.jsonl", requestId: "lane-prompt", cursor: null };
-  const run = { sessionId: owner.sessionId, sessionFile: owner.sessionFile, hostPid: 42, instanceKey: "host", runOrdinal: 1 };
-  const entries = [
-    { id: "start", type: "custom", customType: "rpc_agent_start", data: run },
-    { id: "prompt", type: "message", message: { role: "user" } },
-    { id: "assistant", type: "message", message: { ...assistantError, model: codexError.model,
-      errorMessage: codexMessage, content: [] } },
-    { id: "receipt", timestamp: "2026-01-01T00:00:00Z", type: "custom", customType: "rpc_prompt_result",
-      data: { ...run, frame: { id: owner.requestId, status: "error", agentInvoked: true, sessionSettled: true, error: codexError } } },
-  ];
-  expect(headRecoveryEvidence(entries, owner)).toMatchObject({
+
+const timestamp = "2026-01-01T00:00:00Z";
+const sourceId = "discord:lane:original";
+const requestId = `sg-${nativePromptDigest(sourceId)}-1`;
+const activation = { id: "activation", type: "custom", customType: "session_activation" };
+const userEntry = { id: "prompt", type: "message", message: { role: "user", timestamp: Date.parse(timestamp),
+  content: workflowContext(`Request ID: ${sourceId}\n\nOriginal source ID: ${sourceId}\n\nOriginal authorized conversation: discord:lane\n\nTask: work`) } };
+const assistantEntry = { id: "assistant", type: "message", message: { ...assistantError,
+  api: "openai-codex-responses", model: codexError.model, timestamp: Date.parse(timestamp), usage: emptyUsage,
+  errorMessage: codexMessage, errorStatus: 429, content: [] } };
+type Row = { readonly id: string; readonly type: string; readonly [key: string]: unknown };
+const chain = (...entries: readonly Row[]) => entries.map((entry, index) => ({
+  ...entry, parentId: entries[index - 1]?.id ?? null, timestamp,
+}));
+const owner = { sessionId: "lane-session", sessionFile: "/private/lane.jsonl", requestId, hostPid: 42, cursor: activation.id };
+const settledEntries = chain(activation, userEntry, assistantEntry);
+const toolStart = { id: "tool-start", type: "custom", customType: "tool_execution_start",
+  data: { toolCallId: "lookup", toolName: "lookup", startedAt: timestamp } };
+const toolResult = { id: "tool-result", type: "message",
+  message: { role: "toolResult", toolCallId: "lookup", toolName: "lookup", content: [], isError: false, timestamp: 0 } };
+
+test("a native quota failure proves no tool effects without relaxing the HEAD quota hold", () => {
+  expect(headRecoveryEvidence(settledEntries, owner)).toMatchObject({
     settledToolFreeError: true, toolFreeFailure: false, quotaFailure: { model: { provider: codexError.provider, id: codexError.model } },
   });
-  const tool = { id: "tool", type: "custom", customType: "tool_execution_start" };
-  expect(headRecoveryEvidence([...entries.slice(0, 2), tool, ...entries.slice(2)], owner)).toMatchObject({
+  expect(headRecoveryEvidence(chain(activation, userEntry, toolStart, toolResult, assistantEntry), owner)).toMatchObject({
+    settledToolFreeError: false, toolFreeFailure: false, quotaFailure: null,
+  });
+  expect(headRecoveryEvidence(chain(activation, userEntry, toolStart, assistantEntry), owner)).toMatchObject({
     settledToolFreeError: false, toolFreeFailure: false, quotaFailure: null,
   });
 });
 
-const receiptOwner = {
-  sessionId: "lane-session", sessionFile: "/private/lane.jsonl", requestId: "lane-prompt", hostPid: 42,
-};
-const receiptRun = { ...receiptOwner, instanceKey: "host", runOrdinal: 1 };
-const startEntry = { id: "start", type: "custom", customType: "rpc_agent_start", data: receiptRun };
-const userEntry = { id: "prompt", type: "message", message: { role: "user" } };
-const assistantEntry = { id: "assistant", type: "message", message: { ...assistantError, errorMessage: codexMessage } };
-const receiptTicket = { type: "prompt_result", id: receiptOwner.requestId, sessionSettled: true, agentInvoked: true };
-const receiptFrame = { ...receiptTicket, status: "error", error: codexError };
-const receiptEntry = { id: "receipt", type: "custom", customType: "rpc_prompt_result", data: { ...receiptRun, frame: receiptFrame } };
-const settledEntries = [startEntry, userEntry, assistantEntry, receiptEntry];
+test("native quota flags preserve the hold without mutating journal evidence or its fingerprint", () => {
+  const message = Object.freeze({ ...assistantEntry.message, errorMessage: "Provider request stopped",
+    errorId: create(Flag.UsageLimit) });
+  const entries = chain(activation, userEntry, { ...assistantEntry, message });
+  const before = JSON.stringify(entries);
+  expect(laneQuotaExhausted(message)).toBe(true);
+  const evidence = headRecoveryEvidence(entries, owner);
+  expect(evidence).toMatchObject({ settledToolFreeError: true, toolFreeFailure: false,
+    quotaFailure: { model: { provider: codexError.provider, id: codexError.model } } });
+  expect(JSON.stringify(entries)).toBe(before);
+  expect(headRecoveryEvidence(entries, owner)?.fingerprint).toBe(evidence?.fingerprint);
+});
 
-const effectOwner = { ...receiptOwner, cursor: null };
-
-test("a recovery journal read preserves stock evidence and does not reinterpret a refusal", () => {
+test("a recovery journal read preserves SDK evidence and does not reinterpret a refusal", () => {
   const operation = "read native failure evidence";
-  const expected = headRecoveryEvidence(settledEntries, effectOwner);
+  const expected = headRecoveryEvidence(settledEntries, owner);
   expect(expected).not.toBeNull();
-  expect(recoveryEvidenceFromReply({ success: true, data: { entries: settledEntries } }, effectOwner, operation)).toEqual(expected);
-  expect(() => recoveryEvidenceFromReply({ success: false, error: "fixture unavailable" }, effectOwner, operation))
+  expect(recoveryEvidenceFromReply({ success: true, data: { entries: settledEntries } }, owner, operation)).toEqual(expected);
+  expect(() => recoveryEvidenceFromReply({ success: false, error: "fixture unavailable" }, owner, operation))
     .toThrow("read native failure evidence was not acknowledged by the native host");
-  expect(recoveryEvidenceFromReply({ success: true, data: { entries: "malformed" } }, effectOwner, operation)).toBeNull();
+  expect(recoveryEvidenceFromReply({ success: true, data: { entries: "malformed" } }, owner, operation)).toBeNull();
 });
 
 const refusalAssistant: AssistantMessage = {
@@ -259,9 +252,6 @@ const refusalAssistant: AssistantMessage = {
   provider: "anthropic", api: "anthropic-messages", model: "refusal-fixture", timestamp: 0, usage: emptyUsage,
   errorMessage: "Refusal (reasoning_extraction): blocked by provider policy",
 };
-const refusalReceipt = { ...receiptEntry, data: { ...receiptEntry.data, frame: { ...receiptFrame,
-  error: { provider: refusalAssistant.provider, model: refusalAssistant.model, message: refusalAssistant.errorMessage, retryable: false },
-} } };
 const passiveRefusalContent: AssistantMessage["content"] = [
   { type: "thinking", thinking: "Partial reasoning" },
   { type: "redactedThinking", data: "opaque" },
@@ -271,11 +261,11 @@ const passiveRefusalContent: AssistantMessage["content"] = [
 const refusalEntry = { id: "refusal", type: "custom", customType: "provider_refusal",
   data: providerRefusalData({ ...refusalAssistant, content: passiveRefusalContent }) };
 const passiveExit = { id: "exit", type: "custom", customType: "session_exit",
-  data: { kind: "normal", reason: "dispose", recordedAt: "2026-01-01T00:00:00Z" } };
+  data: { kind: "normal", reason: "dispose", recordedAt: timestamp } };
 
 test("a native pre-tool refusal with passive output remains tool-free across restart bookkeeping", () => {
   const snapshot = { id: "snapshot", type: "custom_message", customType: "eval-state-context", content: "Kernel state", display: false };
-  expect(headRecoveryEvidence([startEntry, userEntry, refusalEntry, refusalReceipt, passiveExit, snapshot], effectOwner))
+  expect(headRecoveryEvidence(chain(activation, userEntry, refusalEntry, passiveExit, snapshot), owner))
     .toMatchObject({ settledToolFreeError: true, toolFreeFailure: true, quotaFailure: null });
 });
 
@@ -284,39 +274,38 @@ test.each([
   { type: "anthropicServerTool", block: { type: "web_search_tool_result", tool_use_id: "srvtoolu_lookup", content: [] } },
   { type: "toolCall", id: "tool-call", name: "lookup", arguments: {} },
   { type: "image", data: "cG5n", mimeType: "image/png" },
-] satisfies AssistantMessage["content"])("a failed turn with $type is not tool-free in either native journal projection", part => {
+] satisfies AssistantMessage["content"])("a native failure with $type does not authorize tool-free recovery", part => {
   const failed = { ...refusalAssistant, content: [...passiveRefusalContent, part] };
-  const assistant = { id: "failed", type: "message", message: failed };
-  const refusal = { ...refusalEntry, data: providerRefusalData(failed) };
-  expect([assistant, refusal].map(entry =>
-    headRecoveryEvidence([startEntry, userEntry, entry, refusalReceipt], effectOwner)?.settledToolFreeError))
-    .toEqual([false, false]);
+  for (const entry of [
+    { id: "failed", type: "message", message: failed },
+    { ...refusalEntry, data: providerRefusalData(failed) },
+  ]) {
+    const evidence = headRecoveryEvidence(chain(activation, userEntry, entry), owner);
+    expect(evidence?.settledToolFreeError ?? false).toBe(false);
+    expect(evidence?.toolFreeFailure ?? false).toBe(false);
+  }
 });
 
 test.each([
   { name: "one web search", server: { webSearch: 1, webFetch: 0 }, toolFree: false },
   { name: "one web fetch", server: { webSearch: 0, webFetch: 1 }, toolFree: false },
   { name: "both counters zero", server: { webSearch: 0, webFetch: 0 }, toolFree: true },
-])("classifies $name from native usage without any retained tool blocks", ({ server, toolFree }) => {
+])("classifies $name from native usage without retained tool blocks", ({ server, toolFree }) => {
   const failed = { ...refusalAssistant, content: passiveRefusalContent,
     usage: { ...emptyUsage, input: 12, output: 4, totalTokens: 16, server } };
   const assistant = { id: "failed", type: "message", message: failed };
   const refusal = { ...refusalEntry, data: providerRefusalData(failed) };
-  const usage = { id: "usage", type: "model_usage", parentId: userEntry.id, timestamp: "2026-01-01T00:00:00Z",
+  const usage = { id: "usage", type: "model_usage", parentId: userEntry.id, timestamp,
     purpose: "recap", api: failed.api, provider: failed.provider, model: failed.model, usage: failed.usage,
     stopReason: failed.stopReason } satisfies ModelUsageEntry;
-  const prove = (...entries: readonly unknown[]) =>
-    headRecoveryEvidence([startEntry, userEntry, ...entries], effectOwner)?.settledToolFreeError;
-
-  expect({
-    assistant: prove(assistant, refusalReceipt),
-    refusal: prove(refusal, refusalReceipt),
-    usageOnlyBeforeReceipt: prove(usage, refusalReceipt),
-    usageOnlyAfterReceipt: prove(refusalReceipt, usage),
-  }).toEqual({ assistant: toolFree, refusal: toolFree, usageOnlyBeforeReceipt: toolFree, usageOnlyAfterReceipt: toolFree });
+  const prove = (...entries: readonly Row[]) =>
+    headRecoveryEvidence(chain(activation, userEntry, ...entries), owner)?.settledToolFreeError;
+  expect({ assistant: prove(assistant), refusal: prove(refusal),
+    separateUsageBefore: prove(usage, refusalEntry), separateUsageAfter: prove(refusalEntry, usage) })
+    .toEqual({ assistant: toolFree, refusal: toolFree, separateUsageBefore: toolFree, separateUsageAfter: toolFree });
 });
 
-test.each<{ name: string; before?: unknown; after?: unknown }>([
+test.each<{ name: string; before?: Row; after?: Row }>([
   { name: "a future assistant block",
     before: { id: "assistant", type: "message", message: { ...refusalAssistant, content: [{ type: "futureToolResult" }] } } },
   { name: "an opaque provider history payload", before: { id: "assistant", type: "message", message: { ...refusalAssistant,
@@ -326,72 +315,86 @@ test.each<{ name: string; before?: unknown; after?: unknown }>([
   { name: "a future refusal block", before: { ...refusalEntry, data: { ...refusalEntry.data, content: [{ type: "futureToolResult" }] } } },
   { name: "an unknown custom entry", after: { id: "marker", type: "custom", customType: "extension-work-start" } },
   { name: "an unknown custom message", after: { id: "message", type: "custom_message", customType: "extension-prompt", content: "Continue" } },
-  { name: "a later provider refusal", after: { ...refusalEntry, id: "later-refusal" } },
   { name: "a later exit with pending tools", after: { ...passiveExit,
     data: { ...passiveExit.data, pendingToolCalls: [{ toolName: "lookup", toolCallId: "late-tool" }] } } },
-])("does not prove a tool-free failure with $name", ({ before, after }) => {
-  const entries = [startEntry, userEntry, before ?? refusalEntry, refusalReceipt, ...(after ? [after] : [])];
-  expect(headRecoveryEvidence(entries, effectOwner)).toMatchObject({ settledToolFreeError: false, toolFreeFailure: false, quotaFailure: null });
+])("does not release a tool-free failure with $name", ({ before, after }) => {
+  const evidence = headRecoveryEvidence(chain(activation, userEntry, before ?? refusalEntry, ...(after ? [after] : [])), owner);
+  expect(evidence?.settledToolFreeError ?? false).toBe(false);
+  expect(evidence?.toolFreeFailure ?? false).toBe(false);
 });
 
 test.each([
-  { provider: "cursor", model: "composer-2.5", message: cursorQuotaMessage },
-  { provider: "google-antigravity", model: "gemini-fixture",
+  { provider: "cursor", api: "cursor-agent", model: "composer-2.5", message: cursorQuotaMessage },
+  { provider: "google-antigravity", api: "google-gemini-cli", model: "gemini-fixture",
     message: `Cloud Code Assist API error (429): ${googleQuotaBody.replace("QUOTA_EXHAUSTED", "INSUFFICIENT_G1_CREDITS_BALANCE")}` },
 ])("$provider quota leaves HEAD held without granting Codex auto-release", error => {
-  const receipt = { ...refusalReceipt, data: { ...receiptRun, frame: { ...receiptFrame,
-    error: { ...error, httpStatus: 429, retryable: true },
-  } } };
-  expect(headRecoveryEvidence([startEntry, userEntry, receipt], effectOwner))
+  const terminal = { ...assistantEntry, message: { ...assistantEntry.message, ...error, errorMessage: error.message } };
+  expect(headRecoveryEvidence(chain(activation, userEntry, terminal), owner))
     .toMatchObject({ settledToolFreeError: true, toolFreeFailure: false, quotaFailure: null });
 });
 
-test("recovers the owned terminal receipt after tools without borrowing an intermediate assistant response", () => {
-  const intermediate = { id: "intermediate", type: "message", message: { role: "assistant", stopReason: "toolUse" } };
-  const tool = { id: "tool", type: "message", message: { role: "toolResult" } };
-  const usage = { id: "usage", type: "model_usage" };
-  const exit = { id: "exit", type: "custom", customType: "session_exit", data: { kind: "normal", reason: "dispose" } };
-  expect(settledLaneReceipt([startEntry, userEntry, intermediate, tool, assistantEntry, receiptEntry, usage, exit], receiptOwner))
-    .toEqual({ frame: receiptFrame, assistant: assistantEntry.message });
+test("recovers the native terminal after finished tools without borrowing an intermediate response", () => {
+  const intermediate = { id: "intermediate", type: "message", message: { ...assistantEntry.message, stopReason: "toolUse",
+    content: [{ type: "toolCall", id: "lookup", name: "lookup", arguments: {} }] } };
+  const outcome = settledLaneReceipt(chain(activation, userEntry, intermediate, toolStart, toolResult, assistantEntry, passiveExit), owner);
+  expect(outcome).toMatchObject({ frame: { id: requestId, status: "error", agentInvoked: true, sessionSettled: true,
+    error: { provider: codexError.provider, model: codexError.model, message: codexMessage } } });
+  expect(outcome?.assistant).toEqual(assistantEntry.message);
 });
 
-test.each<{ name: string; journal: unknown[] }>([
-  { name: "wrong PID", journal: [...settledEntries.slice(0, 3), { ...receiptEntry, data: { ...receiptEntry.data, hostPid: 43 } }] },
-  { name: "wrong instance", journal: [...settledEntries.slice(0, 3), { ...receiptEntry, data: { ...receiptEntry.data, instanceKey: "different" } }] },
-  { name: "wrong ordinal", journal: [...settledEntries.slice(0, 3), { ...receiptEntry, data: { ...receiptEntry.data, runOrdinal: 2 } }] },
-  { name: "foreign start", journal: [{ ...startEntry, data: { ...receiptRun, sessionFile: "/private/other.jsonl" } }, ...settledEntries.slice(1)] },
-  { name: "different request", journal: [...settledEntries.slice(0, 3),
-    { ...receiptEntry, data: { ...receiptEntry.data, frame: { ...receiptFrame, id: "other-prompt" } } }] },
-  { name: "unsettled receipt", journal: [...settledEntries.slice(0, 3),
-    { ...receiptEntry, data: { ...receiptEntry.data, frame: { ...receiptFrame, sessionSettled: false } } }] },
-  { name: "no original user message", journal: [startEntry, assistantEntry, receiptEntry] },
-  { name: "overlapping user", journal: [startEntry, userEntry, { ...userEntry, id: "second-user" }, assistantEntry, receiptEntry] },
-  { name: "second run before receipt", journal: [startEntry, userEntry,
-    { ...startEntry, id: "second-run", data: { ...receiptRun, runOrdinal: 2 } }, assistantEntry, receiptEntry] },
-  { name: "second receipt", journal: [...settledEntries, { ...receiptEntry, id: "second-receipt" }] },
-  { name: "later assistant", journal: [...settledEntries, { ...assistantEntry, id: "later-assistant" }] },
-  { name: "later tool execution", journal: [...settledEntries, { id: "later-tool", type: "custom", customType: "tool_execution_start" }] },
-])("refuses to recover when receipt ownership is uncertain: $name", ({ journal }) => {
-  expect(settledLaneReceipt(journal, receiptOwner)).toBeNull();
+test.each<{ name: string; entries: Row[] }>([
+  { name: "different source", entries: chain(activation, { ...userEntry,
+    message: { ...userEntry.message, content: workflowContext("Request ID: another-source\n\nTask: quoted work") } }, assistantEntry) },
+  { name: "missing original user", entries: chain(activation, assistantEntry) },
+  { name: "duplicated source", entries: chain(activation, userEntry, { ...userEntry, id: "second-user" }, assistantEntry) },
+  { name: "overlapping unrelated user", entries: chain(activation, userEntry,
+    { ...userEntry, id: "second-user", message: { ...userEntry.message, content: "Another request" } }, assistantEntry) },
+  { name: "agent-attributed user", entries: chain(activation,
+    { ...userEntry, message: { ...userEntry.message, attribution: "agent" } }, assistantEntry) },
+  { name: "synthetic user", entries: chain(activation,
+    { ...userEntry, message: { ...userEntry.message, synthetic: true } }, assistantEntry) },
+  { name: "unfinished native tool", entries: chain(activation, userEntry, assistantEntry, toolStart) },
+  { name: "retired custom completion without native output", entries: chain(activation, userEntry,
+    { id: "legacy", type: "custom", customType: "rpc_prompt_result",
+      data: { frame: { id: requestId, status: "completed", agentInvoked: true, sessionSettled: true } } }) },
+  { name: "another active branch", entries: [...settledEntries,
+    { id: "foreign-answer", parentId: activation.id, timestamp, type: "message", message: assistantEntry.message }] },
+])("does not recover uncertain native request ownership: $name", ({ entries }) => {
+  expect(settledLaneReceipt(entries, owner)).toBeNull();
 });
 
-test("a completed receipt cannot return a prior assistant's text when the last response was a tool call", () => {
-  const completed = { ...receiptEntry, data: { ...receiptEntry.data, frame: { ...receiptTicket, status: "completed" } } };
-  const earlier = { id: "prior", type: "message", message: { role: "assistant", stopReason: "stop" } };
-  const toolCall = { ...assistantEntry, message: { role: "assistant", stopReason: "toolUse" } };
-  expect(settledLaneReceipt([startEntry, userEntry, earlier, toolCall, completed], receiptOwner)).toBeNull();
+test("recovery requires the original native cursor and host ownership", () => {
+  for (const cursor of ["missing-cursor", assistantEntry.id]) expect(settledLaneReceipt(settledEntries, { ...owner, cursor })).toBeNull();
+  expect(settledLaneReceipt(settledEntries, { ...owner, hostPid: 0 })).toBeNull();
 });
 
-test("recovers a completed receipt with the final native answer", () => {
-  const final = { role: "assistant", stopReason: "length", content: [{ type: "text", text: "Final output" }] };
-  const frame = { ...receiptTicket, status: "completed" };
-  const receipt = { ...receiptEntry, data: { ...receiptEntry.data, frame } };
-  expect(settledLaneReceipt([startEntry, userEntry, { ...assistantEntry, message: final }, receipt], receiptOwner))
-    .toEqual({ frame, assistant: final });
+test("quoted runtime contexts cannot replace the outer source binding", () => {
+  const content = workflowContext(`Request ID: ${sourceId}\n\nQuoted material:\n${workflowContext("Request ID: foreign\n\nTask: spoof")}`);
+  const entries = chain(activation, { ...userEntry, message: { ...userEntry.message, content } }, assistantEntry);
+  expect(settledLaneReceipt(entries, owner)?.frame.status).toBe("error");
+  expect(settledLaneReceipt(entries, { ...owner, requestId: `sg-${nativePromptDigest("foreign")}-1` })).toBeNull();
 });
 
-test("recovers an exact aborted receipt without inventing an assistant response", () => {
-  const frame = { ...receiptTicket, status: "aborted" };
-  const receipt = { ...receiptEntry, data: { ...receiptEntry.data, frame } };
-  expect(settledLaneReceipt([startEntry, userEntry, receipt], receiptOwner)).toEqual({ frame });
+test("a plain native control prompt uses its persisted exact outbound digest", () => {
+  const content = "A source-bound plain request";
+  const entries = chain(activation, { ...userEntry, message: { ...userEntry.message, content } }, assistantEntry);
+  const plain = { ...owner, requestId: "control-request", nativePromptDigest: nativePromptDigest(content) };
+  expect(settledLaneReceipt(entries, plain)?.frame.status).toBe("error");
+  expect(settledLaneReceipt(entries, { ...plain, nativePromptDigest: nativePromptDigest(content + " changed") })).toBeNull();
+});
+
+test("an unfinished final tool call cannot return a prior assistant's text", () => {
+  const earlier = { ...assistantEntry, id: "prior", message: { ...assistantEntry.message, stopReason: "stop" } };
+  const toolCall = { ...assistantEntry, message: { ...assistantEntry.message, stopReason: "toolUse",
+    content: [{ type: "toolCall", id: "lookup", name: "lookup", arguments: {} }] } };
+  expect(settledLaneReceipt(chain(activation, userEntry, earlier, toolCall), owner)).toBeNull();
+});
+
+test("recovers the final native answer and an actual native abort", () => {
+  for (const stopReason of ["length", "aborted"] as const) {
+    const final = { ...assistantEntry.message, stopReason, content: [{ type: "text", text: "Final output" }] };
+    expect(settledLaneReceipt(chain(activation, userEntry, { ...assistantEntry, message: final }), owner))
+      .toMatchObject({ frame: { id: requestId, status: stopReason === "aborted" ? "aborted" : "completed",
+        agentInvoked: true, sessionSettled: true }, assistant: final });
+  }
 });

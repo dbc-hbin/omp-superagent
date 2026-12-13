@@ -3,12 +3,10 @@ import { open, stat, type FileHandle } from "node:fs/promises";
 import { sessionHeaderFromPrefix } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
 import { visitEntriesFromFileStream } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { parseTitleSlotLine } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { isRecord } from "@oh-my-pi/pi-utils";
 
 const HEADER_LIMIT = 1024 * 1024;
 const CHUNK_BYTES = 16 * 1024;
-const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 type FileIdentity = Pick<Stats, "dev" | "ino">;
 type Journal = { readonly file: FileHandle; readonly initial: Stats };
@@ -41,17 +39,7 @@ async function openJournal(path: string, expected?: FileIdentity): Promise<Journ
 }
 
 function headerId(prefix: Buffer): string | undefined {
-  const parsed = sessionHeaderFromPrefix(prefix);
-  if (!parsed?.header.id) return undefined;
-  // The SDK replaces invalid UTF-8. Identity requires exact prefix bytes;
-  // damage after the complete header does not invalidate that identity.
-  try {
-    utf8.decode(prefix.subarray(0, parsed.end));
-  } catch (error) {
-    if (error instanceof TypeError) throw new NativeJournalFormatError();
-    throw error;
-  }
-  return parsed.header.id;
+  return sessionHeaderFromPrefix(prefix)?.header.id;
 }
 
 /** Read a bounded identity prefix. Only a missing path is reported as absent. */
@@ -89,44 +77,6 @@ export async function visitNativeJournal(
     const initial = await file.stat({ bigint: true });
     const size = Number(initial.size);
     if (!size || !Number.isSafeInteger(size)) return false;
-    // Positional validation leaves the descriptor offset at zero for the SDK.
-    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-    const buffer = Buffer.allocUnsafe(CHUNK_BYTES);
-    let firstLine: string[] | undefined = [];
-    let lineStart = true;
-    const validPrefix = (text: string): boolean => {
-      if (firstLine) {
-        const newline = text.indexOf("\n");
-        firstLine.push(newline < 0 ? text : text.slice(0, newline));
-        if (newline < 0) return true;
-        const line = firstLine.join("");
-        firstLine = undefined;
-        if (/^[ \t\r]*\uFEFF/.test(line) && !parseTitleSlotLine(line.trim())) return false;
-        text = text.slice(newline + 1);
-      }
-      // Bun's JSONL decoder strips a BOM at each parse window. Only the
-      // first title line may have one outside a JSON string.
-      for (const character of text) {
-        if (character === "\n") lineStart = true;
-        else if (lineStart && character !== " " && character !== "\t" && character !== "\r") {
-          if (character === "\uFEFF") return false;
-          lineStart = false;
-        }
-      }
-      return true;
-    };
-    let lastByte: number | undefined;
-    for (let offset = 0; offset < size;) {
-      const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
-      if (!bytesRead) return false;
-      offset += bytesRead;
-      lastByte = buffer[bytesRead - 1];
-      try { if (!validPrefix(decoder.decode(buffer.subarray(0, bytesRead), { stream: true }))) return false; }
-      catch (error) { if (error instanceof TypeError) return false; throw error; }
-    }
-    try { decoder.decode(); }
-    catch (error) { if (error instanceof TypeError) return false; throw error; }
-    if (lastByte !== 0x0a) return false;
     let valid = true;
     let headerSeen = false;
     let consumed = 0;

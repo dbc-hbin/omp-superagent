@@ -11,7 +11,7 @@ import { nativeToolExchanges, nativeToolTurn } from "./native-tool-transport";
 const provider = "gateway-native";
 const model = "local";
 const managers = [
-  "head_recovery", "head_set_model", "cron_create", "lane_models", "lane_init_presets", "lane_set_model", "lane_start",
+  "head_set_model", "cron_create", "lane_models", "lane_init_presets", "lane_set_model", "lane_start",
   "lane_inspect", "lane_message", "lane_pause", "lane_resume", "lane_review_decision", "lane_close", "thread_inspect",
   "lane_thread_update", "discord_context", "discord_purpose_list", "discord_purpose_set", "discord_purpose_clear",
   "pr_watch", "pr_watch_list", "decision_list", "decision_inspect", "decision_withdraw",

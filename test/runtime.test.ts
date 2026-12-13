@@ -29,8 +29,6 @@ import { record, type RuntimeHost, type RuntimeState } from "../src/runtime/nati
 import { PresetRoleSync } from "../src/runtime/preset-sync";
 import { Store } from "../src/storage/store";
 import type { LaneReport } from "../src/lane/lane-report";
-import type { HeadRecoveryAttempt, HeadRecoveryDecision } from "../src/contracts";
-import { headRecoveryEvidence } from "../src/runtime/head-recovery";
 import { HEAD_ROTATION_KEY, type HeadRotation, type RotationNative } from "../src/runtime/head-rotation";
 import { decisionId } from "../src/lane/decisions";
 import { isLaneModel } from "../src/lane/lane-models";
@@ -45,23 +43,6 @@ import { workerScratchLaneId, workerScratchRequest } from "../src/worker/worker-
 import { remoteLanePaths } from "../src/worker/worker-wire";
 import { WORKER_RESULT_CHUNK } from "../src/worker/worker-result-wire";
 import type { RemotePlacement, WorkerLaneRef, WorkerLaunch, WorkerRegistration } from "../src/worker/worker-wire";
-
-test("a delayed durable receipt cannot cancel a later native run", () => {
-  const owner = { sessionId: "native-session", sessionFile: "/private/session.jsonl", requestId: "original", cursor: null };
-  const entries = [
-    { id: "start-1", type: "custom", customType: "rpc_agent_start",
-      data: { ...owner, hostPid: 123, runOrdinal: 1 } },
-    { id: "start-2", type: "custom", customType: "rpc_agent_start",
-      data: { ...owner, hostPid: 123, runOrdinal: 2 } },
-    { id: "late-receipt", type: "custom", customType: "rpc_prompt_result",
-      data: { ...owner, hostPid: 123, runOrdinal: 1,
-        frame: { id: "original", status: "aborted", agentInvoked: true } } },
-  ];
-  expect(headRecoveryEvidence(entries, owner)?.outcome).toBeNull();
-  const data = entries[2]!.data;
-  data.runOrdinal = 2;
-  expect(headRecoveryEvidence(entries, owner)?.outcome).toBe("cancelled");
-});
 
 const executionModel: LaneModel = { provider: "fixture", id: "capable" };
 const otherModel: LaneModel = { provider: "fixture", id: "efficient" };
@@ -186,9 +167,13 @@ class HostTransport implements RuntimeHost {
       const since = command.since;
       const index = typeof since === "string" ? this.entries.findIndex(entry =>
         entry !== null && typeof entry === "object" && "id" in entry && entry.id === since) : -1;
+      const journal = this.entries.map((value, position) => ({
+        parentId: position ? record(this.entries[position - 1]).id ?? null : null,
+        timestamp: new Date().toISOString(), ...record(value),
+      }));
       const response = since !== undefined && index < 0
         ? { success: false, code: "unknown_since", error: "Unknown entries cursor" }
-        : { success: true, data: { entries: structuredClone(this.entries.slice(index + 1)), leafId: this.leafId() } };
+        : { success: true, data: { entries: structuredClone(journal.slice(index + 1)), leafId: this.leafId() } };
       const after = this.afterEntries?.();
       if (after) await after;
       return response;
@@ -274,9 +259,8 @@ class HostTransport implements RuntimeHost {
       if (this.beforePrompt) await this.beforePrompt();
       if (!this.local) {
         if (this.journalLeaf) this.entries.push({
-          id: `start-${id}`, type: "custom", customType: "rpc_agent_start",
-          data: { sessionId: this.state.sessionId, sessionFile: this.state.sessionFile },
-        }, { id: `user-${id}`, type: "message", message: { role: "user", content: command.message } });
+          id: `user-${id}`, parentId: this.leafId(), type: "message", message: { role: "user", content: command.message },
+        });
         this.state.isSettled = false;
         this.state.isStreaming = true;
         if (!this.joinSteers || command.streamingBehavior !== "steer") this.emit({ type: "agent_start" });
@@ -319,7 +303,9 @@ class HostTransport implements RuntimeHost {
     const prompt = this.prompts[index]!;
     this.state.isStreaming = false;
     this.state.isSettled = true;
-    this.emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } });
+    const assistant = { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] };
+    if (this.journalLeaf) this.entries.push({ id: `answer-${prompt.id}`, parentId: this.leafId(), type: "message", message: assistant });
+    this.emit({ type: "message_end", message: assistant });
     this.emit({ type: "prompt_result", id: prompt.id, agentInvoked: true, status: "completed", sessionSettled: true });
     this.emit({ type: "session_settled" });
   }
@@ -3727,7 +3713,7 @@ test.each([
     host.state.isStreaming = false;
     host.state.isSettled = true;
     host.emit({ type: "prompt_result", id: prompt.id, status: "error", agentInvoked: true, sessionSettled: true,
-      error: { type: "insufficient_quota", httpStatus: 429 } });
+      error: { message: "insufficient_quota", httpStatus: 429 } });
     host.emit({ type: "session_settled" });
     await waitForOutput(messenger, `${receipt.id}:answer`);
     const notice = messenger.sent.find(output => output.id === `${receipt.id}:answer`);
@@ -4946,904 +4932,150 @@ describe("source-bound Discord topic management", () => {
 });
 
 describe("same-HEAD evidence recovery", () => {
-  const nativeEntry = (main: HostTransport, id: string, customType: string, extra: Record<string, unknown> = {}) => ({
-    id, type: "custom", customType,
-    data: { sessionId: main.state.sessionId, sessionFile: main.state.sessionFile, ...extra },
-  });
-  function journal(main: HostTransport, requestId: string, outcome = "completed") {
+  const requestId = (id: string) => "sg-" + createHash("sha256").update(id).digest("hex").slice(0, 24) + "-0";
+  const prompt = (id: string) => "\u0060\u0060\u0060superagent-runtime-context\nRequest ID: " + id + "\nOriginal source ID: " + id + "\n\u0060\u0060\u0060\nOriginal authorized work";
+  function journal(id: string, stopReason = "stop", extra: Record<string, unknown> = {}) {
     return [
-      nativeEntry(main, "original-start", "rpc_agent_start"),
-      { id: "original-user", type: "message", message: { role: "user", content: "Original authorized work" } },
-      { id: "original-assistant", type: "message", message: { role: "assistant",
-        stopReason: outcome === "completed" ? "stop" : outcome, content: [{ type: "text", text: "Not an acceptance receipt" }] } },
-      nativeEntry(main, "original-receipt", "rpc_prompt_result", { frame: { id: requestId, status: outcome, agentInvoked: true } }),
+      { id: "original-user", parentId: null, timestamp: new Date().toISOString(), type: "message",
+        message: { role: "user", content: prompt(id) } },
+      { id: "original-assistant", parentId: "original-user", timestamp: new Date(Date.now() - 1).toISOString(),
+        type: "message", message: { role: "assistant", stopReason, content: [{ type: "text", text: "Original answer" }], ...extra } },
     ];
   }
-  function saved(instance: ReturnType<typeof fixture>, id = "held-original") {
+  function saved(instance: ReturnType<typeof fixture>, id = "held-original", stopReason = "stop", extra: Record<string, unknown> = {}) {
     const { store, main } = instance;
-    store.receive(message(id, route("original-recovery-route")), "main", { [`user-source:${id}`]: "true" });
-    store.submit(id, `native-${id}`, 0);
-    store.setMeta(`head-native-owner:${id}`, JSON.stringify({ requestId: `native-${id}`, generation: 0,
-      sessionId: main.state.sessionId, sessionFile: main.state.sessionFile, cursor: null }));
-    main.entries = journal(main, `native-${id}`);
-    main.journalLeaf = true;
-    return id;
-  }
-  function attempt(instance: ReturnType<typeof fixture>, id = "held-original"): HeadRecoveryAttempt {
-    return JSON.parse(instance.store.getMeta(`head:recovery:${id}`)!);
-  }
-  function decision(value: HeadRecoveryAttempt, choice: "release" | "hold" = "release"): HeadRecoveryDecision {
-    return { attemptId: value.attemptId, decision: choice, evidenceEntryIds: value.evidenceEntryIds,
-      reason: "Exact native receipt and latest attributable run were inspected." };
-  }
-  function settleControl(instance: ReturnType<typeof fixture>, value: HeadRecoveryAttempt) {
-    instance.main.state.isSettled = true;
-    instance.main.state.isStreaming = false;
-    instance.main.entries.push(nativeEntry(instance.main, `recovery-receipt-${value.attemptId}`, "rpc_prompt_result", {
-      frame: { id: value.recoveryRequestId, status: "aborted", agentInvoked: true },
+    store.receive(message(id, route("original-recovery-route")), "main", { ["user-source:" + id]: "true" });
+    store.submit(id, requestId(id), 0);
+    store.setMeta("head-native-owner:" + id, JSON.stringify({
+      requestId: requestId(id), generation: 0, sessionId: main.state.sessionId, sessionFile: main.state.sessionFile, cursor: null,
     }));
-    instance.main.emit({ type: "prompt_result", id: value.recoveryRequestId, status: "aborted", agentInvoked: true });
-    instance.main.emit({ type: "session_settled" });
-  }
-
-  const quotaError = { provider: "openai-codex", model: "gpt-6.2-astra", retryable: false,
-    message: "Codex error event: The usage limit has been reached (code=usage_limit_reached)" };
-  const quotaRun = { hostPid: process.pid, runOrdinal: 1, instanceKey: "fixture-quota-instance" };
-
-  test.each([
-    quotaError.message,
-    "Codex response failed: The usage limit has been reached (code=usage_limit_reached, status=failed)",
-  ])("a settled native quota refusal automatically releases later HEAD work after recovery (%s)", async errorMessage => {
-    const now = Date.now();
-    const clock = spyOn(Date, "now").mockReturnValue(now);
-    const checked = Promise.withResolvers<void>();
-    let recovered = false;
-    const { runtime, main, store, messenger } = fixture(3, undefined, {
-      readHeadQuota: async () => { checked.resolve(); return recovered; },
-    });
-    main.state.model = { provider: quotaError.provider, id: quotaError.model };
+    main.entries = journal(id, stopReason, extra);
     main.journalLeaf = true;
-    try {
-      await runtime.start();
-      await admit(runtime, headMessage("quota-refusal", route("failed-route")));
-      const original = main.prompts[0];
-      if (!original) throw new Error("Original HEAD request was not admitted");
-      const error = { ...quotaError, message: errorMessage };
-      const frame = { type: "prompt_result", id: original.id, status: "error", agentInvoked: true, sessionSettled: true, error };
-      main.entries[0] = nativeEntry(main, "quota-start", "rpc_agent_start", quotaRun);
-      main.entries.push(
-        { id: "quota-error", type: "message", message: { role: "assistant", provider: error.provider,
-          model: error.model, stopReason: "error", content: [] } },
-        { ...nativeEntry(main, "quota-receipt", "rpc_prompt_result", { ...quotaRun, frame }), timestamp: new Date(now - 1).toISOString() },
-      );
-      main.state.isStreaming = false;
-      main.state.isSettled = true;
-      main.emit(frame);
-      await messenger.whenSent(1);
-      await admit(runtime, headMessage("after-quota", route("later-route")));
-      await checked.promise;
-      expect(store.input("quota-refusal")?.state).toBe("uncertain");
-      expect(store.input("after-quota")?.state).toBe("pending");
-      expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id]);
-
-      recovered = true;
-      clock.mockReturnValue(now + 10 * 60_000);
-      await runtime.kick();
-      await main.whenPrompts(2);
-      expect(store.input("quota-refusal")?.state).toBe("cancelled");
-      const later = store.input("after-quota");
-      expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id, later?.requestId ?? "missing"]);
-      expect(later?.state).toBe("submitted");
-      main.complete("Later work answered");
-      await messenger.whenSent(3);
-      await runtime.kick();
-      expect(store.input("after-quota")?.state).toBe("done");
-      expect(messenger.sent.at(-1)).toMatchObject({ sourceId: "after-quota", route: route("later-route"), text: "Later work answered" });
-    } finally { clock.mockRestore(); }
-  });
-
-  const refusalRun = { hostPid: process.pid, runOrdinal: 1, instanceKey: "fixture-refusal-instance" };
-  const refusalError = { provider: executionModel.provider, model: executionModel.id, retryable: false,
-    message: "Refusal (reasoning_extraction): blocked by provider policy" };
-  async function failHeadRun(instance: ReturnType<typeof fixture>, beforeRefusal: unknown[] = []) {
-    const { main } = instance;
-    const original = main.prompts.at(-1);
-    if (!original) throw new Error("Original HEAD request was not admitted");
-    const frame = { type: "prompt_result", id: original.id, status: "error", agentInvoked: true, sessionSettled: true,
-      error: refusalError };
-    const start = main.entries.findIndex(entry => (entry as { id?: string }).id === `start-${original.id}`);
-    main.entries[start] = nativeEntry(main, `start-${original.id}`, "rpc_agent_start", refusalRun);
-    main.entries.push(...beforeRefusal,
-      { id: "provider-refusal", type: "custom", customType: "provider_refusal",
-        data: { provider: refusalError.provider, model: refusalError.model, errorMessage: refusalError.message,
-          stopType: "refusal", category: "reasoning_extraction", content: [] } },
-      { type: "model_usage", id: "refusal-usage", provider: refusalError.provider, model: refusalError.model },
-      nativeEntry(main, "refusal-receipt", "rpc_prompt_result", { ...refusalRun, frame }),
-    );
-    main.state.isStreaming = false;
-    main.state.isSettled = true;
-    main.emit(frame);
-    main.emit({ type: "session_settled" });
-    return original;
-  }
-
-  test("a settled tool-free provider refusal closes as failed and later HEAD work proceeds", async () => {
-    const instance = fixture();
-    const { runtime, main, store, messenger } = instance;
-    main.journalLeaf = true;
-    await runtime.start();
-    await admit(runtime, headMessage("refused", route("refused-route")));
-    const original = await failHeadRun(instance);
-    await messenger.whenSent(1);
-    expect(store.input("refused")?.state).toBe("cancelled");
-    expect(messenger.sent[0]).toMatchObject({ sourceId: "refused", route: route("refused-route") });
-    expect(messenger.sent[0]!.text).toContain("다음 요청은 계속 처리합니다");
-    expect(messenger.sent[0]!.text).not.toContain("/resolve");
-
-    await admit(runtime, headMessage("after-refusal", route("later-route")));
-    await main.whenPrompts(2);
-    const later = store.input("after-refusal");
-    expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id, later?.requestId ?? "missing"]);
-    main.complete("Later work answered");
-    await messenger.whenSent(2);
-    await runtime.kick();
-    expect(store.input("after-refusal")?.state).toBe("done");
-    expect(messenger.sent.at(-1)).toMatchObject({ sourceId: "after-refusal", text: "Later work answered" });
-  });
-
-  test("a provider failure after a started tool stays uncertain, names /resolve and notices the hold once", async () => {
-    const instance = fixture();
-    const { runtime, main, store, messenger } = instance;
-    main.journalLeaf = true;
-    await runtime.start();
-    await admit(runtime, headMessage("tool-then-refusal", route("refused-route")));
-    await failHeadRun(instance, [
-      { id: "tool-call", type: "message", message: { role: "assistant", stopReason: "toolUse",
-        content: [{ type: "toolCall", id: "started-tool", name: "bash", arguments: {} }] } },
-      { id: "tool-start", type: "custom", customType: "tool_execution_start", data: { toolCallId: "started-tool", toolName: "bash" } },
-      { id: "tool-result", type: "message", message: { role: "toolResult", toolCallId: "started-tool" } },
-    ]);
-    await messenger.whenSent(1);
-    expect(store.input("tool-then-refusal")?.state).toBe("uncertain");
-    expect(messenger.sent[0]).toMatchObject({ sourceId: "tool-then-refusal" });
-    expect(messenger.sent[0]!.text).toContain("/resolve tool-then-refusal");
-
-    await admit(runtime, headMessage("held-first", route("later-route")));
-    await messenger.whenSent(2);
-    expect(messenger.sent[1]).toMatchObject({ id: "held-first:head-held:tool-then-refusal", sourceId: "held-first", route: route("later-route") });
-    expect(messenger.sent[1]!.text).toContain("/resolve tool-then-refusal");
-    await admit(runtime, headMessage("held-second", route("later-route")));
-    await runtime.kick();
-    // The queue pass records a notice synchronously; a later held message gets none.
-    expect(store.output("held-second:head-held:tool-then-refusal")).toBeNull();
-    expect(messenger.sent.filter(output => output.id.includes(":head-held"))).toHaveLength(1);
-    expect(store.input("held-first")?.state).toBe("pending");
-    expect(store.input("held-second")?.state).toBe("pending");
-    expect(main.prompts).toHaveLength(1);
-  });
-
-  test.each(["clear", "missing job result", "hasPendingAsyncWork", "hasOwnedRunningWork", "late goal", "late dialog", "unexplained journal tail"] as const)(
-    "a verified policy refusal releases other conversations only after delivery and final native idle (%s)", async activity => {
-      const instance = fixture();
-      const { runtime, main, store, messenger } = instance;
-      const source = headMessage("policy-refusal", route("original-route"));
-      const same = headMessage("same-conversation", source.route);
-      const other = headMessage("other-conversation", route("other-route"));
-      const detachedJob = activity === "clear" || activity === "missing job result";
-      main.journalLeaf = true;
-      await runtime.start();
-      await admit(runtime, source);
-      const progress = `${source.id}:previous-progress`;
-      store.queueOutput({ id: progress, sourceId: source.id, route: source.route, text: "Progress before refusal" });
-      store.claimOutput(progress);
-      store.finishOutput(progress, "uncertain");
-
-      const original = await failHeadRun(instance);
-      await messenger.whenSent(1);
-      expect(store.input(source.id)?.state).toBe("uncertain");
-      if (activity !== "unexplained journal tail") {
-        await admit(runtime, other);
-        expect(store.input(other.id)?.state).toBe("pending");
-      }
-      expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id]);
-
-      if (activity === "unexplained journal tail") {
-        main.entries.push({ id: "foreign-tool-start", type: "custom", customType: "tool-execution-start" });
-      } else if (!detachedJob) main.beforeCursor = () => {
-        main.beforeCursor = undefined;
-        if (activity === "late goal" || activity === "late dialog") main.afterState = () => {
-          main.afterState = undefined;
-          if (activity === "late goal") {
-            main.state.goal = { enabled: false, mode: "active", goal: { id: "late-goal", status: "paused" } };
-            main.emit({ type: "goal_updated", state: main.state.goal });
-          } else {
-            const dialog = { type: "extension_ui_request", id: "late-dialog", method: "confirm",
-              title: "Late native dialog", message: "Await native confirmation" };
-            main.state.pendingUiRequests = [dialog];
-            main.emit(dialog);
-          }
-        };
-        else if (activity === "hasPendingAsyncWork" || activity === "hasOwnedRunningWork") main.state[activity] = true;
-      };
-      // Authoritative readback of the known original message, not another send.
-      store.finishOutput(progress, "sent", "verified-progress-message");
-      if (activity === "unexplained journal tail") await admit(runtime, other);
-      await runtime.kick();
-      if (activity === "unexplained journal tail") {
-        expect(store.input(source.id)?.state).toBe("uncertain");
-        expect(store.input(other.id)?.state).toBe("pending");
-        expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id]);
-        expect(store.output(`${other.id}:head-held:${source.id}`)?.text).toContain(`/resolve ${source.id}`);
-        return;
-      }
-      if (!detachedJob) {
-        expect(store.input(other.id)?.state).toBe("pending");
-        expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id]);
-        main.state.hasPendingAsyncWork = false;
-        main.state.hasOwnedRunningWork = false;
-        main.state.goal = null;
-        main.state.pendingUiRequests = [];
-        await runtime.kick();
-      }
-      await main.whenPrompts(2);
-      expect(store.input(other.id)).toMatchObject({ state: "submitted", requestId: main.prompts[1]?.id });
-      if (detachedJob) {
-        main.emit({ type: "message_end", message: { role: "user", content: main.prompts[1]!.command.message } });
-        main.emit({ type: "message_end", message: {
-          role: "toolResult", toolName: "bash", toolCallId: "launch-other-job", isError: false,
-          details: { async: { state: "running", jobId: "bg_1", type: "bash" } },
-        } });
-        yieldHeadAnswer(main, main.prompts[1]!, "Other conversation answered");
-      } else main.complete("Other conversation answered");
-      await runtime.kick();
-      expect(store.input(other.id)?.state).toBe("done");
-      expect(messenger.sent.find(output => output.id === `${other.id}:answer`)).toMatchObject({
-        text: "Other conversation answered", route: other.route,
-      });
-      expect(store.input(source.id)?.state).toBe("uncertain");
-      await admit(runtime, same);
-      expect(store.input(same.id)?.state).toBe("pending");
-      expect(main.prompts).toHaveLength(2);
-      if (detachedJob) {
-        const later = headMessage("after-detached-job", route("third-route"));
-        if (activity === "clear") {
-          await admit(runtime, later);
-          expect(store.input(later.id)?.state).toBe("pending");
-          main.emit({ type: "message_end", message: { role: "custom", customType: "async-result",
-            content: "Verified job result", details: { jobs: [{ jobId: "bg_1", status: "completed" }] } } });
-        }
-        Object.assign(main.state, { isSettled: true, isStreaming: false, hasPendingAsyncWork: false,
-          hasOwnedRunningWork: false, headJobs: { running: [], awaitingOnly: false } });
-        main.emit({ type: "session_settled" });
-        if (activity === "clear") {
-          await main.whenPrompts(3);
-          expect(store.input(later.id)?.state).toBe("submitted");
-        } else {
-          await messenger.whenSent(4);
-          expect(messenger.sent.find(output => output.id.startsWith(`${other.id}:job-result:`))).toMatchObject({
-            sourceId: other.id, route: other.route, text: expect.stringContaining("작업 결과를 확인할 수 없습니다"),
-          });
-        }
-        expect(store.input(same.id)?.state).toBe("pending");
-      }
-    },
-  );
-
-  test.each(["observed", "missing UI frame", "arrives after stall"] as const)(
-    "a stalled HEAD approval (%s) is announced once despite status reads and its card resumes work (#94)", async delivery => {
-    const { runtime, main, store, messenger } = fixture();
-    const origin = route("stalled-route");
-    await runtime.start();
-    await admit(runtime, headMessage("stalled", origin));
-    await main.whenPrompts(1);
-    const frame = { type: "extension_ui_request", id: "reset-offer", method: "select",
-      title: "Spend a saved Claude rate-limit reset?", options: ["Yes", "No"] };
-    if (delivery !== "arrives after stall") main.state.pendingUiRequests = [frame];
-    if (delivery === "observed") {
-      main.emit(frame);
-      await messenger.whenApproval();
-    }
-    const openedAt = performance.now();
-    const clock = spyOn(performance, "now").mockReturnValue(openedAt + HEAD_STALL_MS - 60_000);
-    try {
-      await runtime.kick();
-      expect(store.input("stalled")?.state).toBe("submitted");
-      expect(store.output("stalled:stall-wait")).toBeNull();
-      // Native get_state replies are visible on the frame stream, but aren't
-      // evidence that the original turn has resumed.
-      main.emit({ type: "response", id: "status-read", command: "get_state", success: true });
-
-      clock.mockReturnValue(openedAt + HEAD_STALL_MS + 60_000);
-      await runtime.kick();
-      await new Promise<void>(resolve => setImmediate(resolve));
-      expect(store.output("stalled:stall-wait")).toMatchObject({ sourceId: "stalled", route: origin });
-      await messenger.whenSent(1);
-      if (delivery === "arrives after stall") {
-        main.state.pendingUiRequests = [frame];
-        main.emit(frame);
-        await messenger.whenApproval();
-      }
-      expect(messenger.shown.size).toBe(1);
-      const card = [...messenger.shown.values()][0];
-      const handlers = messenger.handlers;
-      if (!card || !handlers) throw new Error("The original approval card was not shown");
-      expect(card.route).toEqual(origin);
-      if (delivery === "missing UI frame") {
-        const receipt = store.approval(card.id)?.remoteId;
-        if (!receipt || !handlers.reconnect) throw new Error("Missing confirmed card or reconnect handler");
-        messenger.shown.clear();
-        await handlers.reconnect();
-        expect(messenger.shown.get(card.id)).toMatchObject({ remoteId: receipt, route: origin });
-      }
-      clock.mockReturnValue(openedAt + 3 * HEAD_STALL_MS);
-      await admit(runtime, headMessage("after-stall", origin));
-      expect(messenger.sent.filter(output => output.id === "stalled:stall-wait")).toHaveLength(1);
-      expect(store.input("stalled")?.state).toBe("submitted");
-      expect(store.input("after-stall")?.state).toBe("pending");
-      expect(main.prompts).toHaveLength(1);
-
-      await handlers.answer(card.id, { value: "No" }, origin);
-      expect(main.responses).toEqual([{ id: frame.id, response: { value: "No" } }]);
-      main.complete("The original turn finished after the owner answered.");
-      await main.whenPrompts(2);
-      expect(store.input("stalled")?.state).toBe("done");
-      expect(store.output("stalled:answer")?.route).toEqual(origin);
-      expect(store.input("after-stall")).toMatchObject({ state: "submitted", requestId: main.prompts[1]?.id });
-    } finally { clock.mockRestore(); }
-  });
-
-  test("native progress postpones the HEAD stall check, and idle without a result holds the original without replay (#94)", async () => {
-    const { runtime, main, store } = fixture();
-    const origin = route("silent-route");
-    await runtime.start();
-    await admit(runtime, headMessage("silent", origin));
-    await main.whenPrompts(1);
-    const startedAt = performance.now();
-    const progressAt = startedAt + HEAD_STALL_MS - 60_000;
-    const clock = spyOn(performance, "now").mockReturnValue(progressAt);
-    try {
-      main.emit({ type: "message_update", messageId: "active-reply",
-        assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "progress" } });
-      main.state.isStreaming = false;
-      main.state.isSettled = true;
-      clock.mockReturnValue(startedAt + HEAD_STALL_MS + 60_000);
-      await runtime.kick();
-      expect(store.input("silent")?.state).toBe("submitted");
-
-      clock.mockReturnValue(progressAt + HEAD_STALL_MS);
-      await runtime.kick();
-      await new Promise<void>(resolve => setImmediate(resolve));
-      expect(store.input("silent")?.state).toBe("uncertain");
-      expect(store.output("silent:stalled")).toMatchObject({ sourceId: "silent", route: origin });
-      await admit(runtime, headMessage("after-silent", origin));
-      expect(store.input("after-silent")?.state).toBe("pending");
-      expect(main.prompts).toHaveLength(1);
-
-      await admit(runtime, message("resolve-silent", origin, "/resolve silent"));
-      await main.whenPrompts(2);
-      expect(store.input("silent")?.state).toBe("cancelled");
-      expect(store.input("after-silent")).toMatchObject({ state: "submitted", requestId: main.prompts[1]?.id });
-    } finally { clock.mockRestore(); }
-  });
-
-  test("a missed HEAD approval with unconfirmed card delivery is not cancelled or presented again (#94)", async () => {
-    const { runtime, main, store, messenger } = fixture();
-    const origin = route("unconfirmed-card");
-    await runtime.start();
-    await admit(runtime, headMessage("missed-approval", origin));
-    const frame = { type: "extension_ui_request", id: "unconfirmed-reset", method: "select",
-      title: "Spend a saved Claude rate-limit reset?", options: ["Yes", "No"] };
-    main.state.pendingUiRequests = [frame];
-    let presentations = 0;
-    messenger.showApproval = async () => {
-      presentations++;
-      throw new DeliveryError("Approval delivery could not be verified", "uncertain");
-    };
-    const clock = spyOn(performance, "now").mockReturnValue(performance.now() + HEAD_STALL_MS + 1);
-    try {
-      await runtime.kick();
-      await new Promise<void>(resolve => setImmediate(resolve));
-      expect(store.approvals("main")).toMatchObject([{ requestId: frame.id, route: origin }]);
-      expect(store.output("missed-approval:stall-wait")?.route).toEqual(origin);
-
-      main.emit(frame);
-      await messenger.handlers?.reconnect?.();
-      expect(presentations).toBe(1);
-      expect(main.responses).toEqual([]);
-      expect(main.state.pendingUiRequests).toEqual([frame]);
-      expect(store.input("missed-approval")?.state).toBe("submitted");
-    } finally { clock.mockRestore(); }
-  });
-
-  function heldRefusal(instance: ReturnType<typeof fixture>, afterReceipt: unknown[]) {
-    const { main, store } = instance;
-    const id = saved(instance, "held-refusal");
-    main.entries = [
-      nativeEntry(main, "refusal-start", "rpc_agent_start", refusalRun),
-      { id: "refusal-user", type: "message", message: { role: "user", content: "Original authorized work" } },
-      { id: "provider-refusal", type: "custom", customType: "provider_refusal", data: { stopType: "refusal", content: [] } },
-      nativeEntry(main, "refusal-receipt", "rpc_prompt_result", { ...refusalRun,
-        frame: { id: `native-${id}`, status: "error", agentInvoked: true, sessionSettled: true, error: refusalError } }),
-      // A restart appends native lifecycle and extension state records after the settled receipt.
-      { id: "restart-exit", type: "custom", customType: "session_exit", data: { reason: "dispose", kind: "normal", recordedAt: "2026-01-01T00:00:00Z" } },
-      { id: "restart-context", type: "custom_message", customType: "eval-state-context", content: "state" },
-      ...afterReceipt,
-    ];
-    store.settle(id, "uncertain");
     return id;
   }
 
-  test("a restart closes an already held tool-free failure from the exact native journal", async () => {
+  test.each(["stop", "aborted"])("native %s settles the original request without a recovery model turn or replay", async status => {
     const instance = fixture();
-    const { runtime, main, store, messenger } = instance;
-    const id = heldRefusal(instance, []);
-    await runtime.start();
-    await admit(runtime, headMessage("after-restart"));
-    await main.whenPrompts(1);
-    expect(store.input(id)?.state).toBe("cancelled");
-    expect(messenger.sent.find(output => output.id === `${id}:tool-free-failure`)).toMatchObject({ sourceId: id });
-    expect(main.prompts.map(prompt => prompt.id)).toEqual([store.input("after-restart")?.requestId ?? "missing"]);
+    const id = saved(instance, "native-terminal", status);
+    await instance.runtime.start();
+    await instance.runtime.kick();
+    expect(instance.store.input(id)?.state).toBe(status === "stop" ? "done" : "cancelled");
+    expect(instance.main.prompts).toEqual([]);
+    expect(instance.main.abortCount).toBe(0);
+    expect(instance.store.output(id + ":answer")).toMatchObject({ sourceId: id, route: route("original-recovery-route") });
+    instance.main.emit({ type: "session_settled" });
+    await instance.runtime.kick();
+    expect(instance.messenger.sent.filter(output => output.id === id + ":answer")).toHaveLength(1);
   });
 
-  test.each([
-    ["an unattributed assistant message", { id: "late-assistant", type: "message", message: { role: "assistant", stopReason: "aborted", content: [] } }],
-    ["a later tool start", { id: "late-tool", type: "custom", customType: "tool_execution_start", data: { toolCallId: "late" } }],
-  ] as const)("%s after the settled receipt keeps a restarted refusal on hold", async (_, late) => {
+  test.each(["fresh", "owner-delivered", "uncertain-effect"] as const)("recovered joined HEAD requests share one source-bound answer: %s", async scenario => {
     const instance = fixture();
-    const { runtime, main, store } = instance;
-    const id = heldRefusal(instance, [late]);
+    const id = saved(instance, "cohort-owner");
+    const { store, main, runtime, messenger } = instance;
+    const joined = message("cohort-joined", route("original-recovery-route"));
+    store.receive(joined, "main", { ["user-source:" + joined.id]: "true" });
+    store.submit(joined.id, requestId(joined.id), 0);
+    const owner = JSON.parse(store.getMeta("head-native-owner:" + id)!);
+    owner.requestIds = [requestId(id), requestId(joined.id)];
+    store.setMeta("head-native-owner:" + id, JSON.stringify(owner));
+    store.setMeta("head-native-owner:" + joined.id, JSON.stringify({ ...owner, requestId: requestId(joined.id) }));
+    store.setMeta("steering-owner:" + id, id);
+    store.setMeta("steering-owner:" + joined.id, id);
+    main.entries.splice(1, 0, { id: "joined-user", parentId: "original-user", type: "message",
+      message: { role: "user", content: prompt(joined.id) } });
+    main.entries[2] = { ...record(main.entries[2]), parentId: "joined-user" };
+    if (scenario === "owner-delivered")
+      store.settle(id, "done", { id: id + ":answer", text: "Original answer" });
+    if (scenario === "uncertain-effect") {
+      store.queueOutput({ id: "cohort-ambiguous-send", sourceId: joined.id, route: joined.route, text: "Uncertain external effect" });
+      store.claimOutput("cohort-ambiguous-send");
+      store.finishOutput("cohort-ambiguous-send", "uncertain");
+    }
     await runtime.start();
-    await admit(runtime, headMessage("after-unproven-restart"));
-    expect(store.input(id)?.state).toBe("uncertain");
-    expect(store.input("after-unproven-restart")?.state).toBe("pending");
-    expect(main.prompts).toEqual([]);
-  });
-
-  test.each(["prior tool execution", "foreign native PID", "foreign native instance", "different native run"] as const)(
-    "%s keeps a later Codex quota failure on manual hold", async scenario => {
-    const now = Date.now();
-    const instance = fixture(3, undefined, { readHeadQuota: async () => true });
-    const { runtime, main, store } = instance;
-    const error = quotaError;
-    main.state.model = { provider: error.provider, id: error.model };
-    const id = saved(instance, "quota-after-tool");
-    const receiptRun = scenario === "foreign native PID" ? { ...quotaRun, hostPid: quotaRun.hostPid + 1 }
-      : scenario === "foreign native instance" ? { ...quotaRun, instanceKey: "other-instance" }
-        : scenario === "different native run" ? { ...quotaRun, runOrdinal: quotaRun.runOrdinal + 1 } : quotaRun;
-    main.entries[0] = nativeEntry(main, "quota-start", "rpc_agent_start", quotaRun);
-    main.entries.splice(2, 2,
-      ...(scenario === "prior tool execution" ? [{ id: "tool-attempt", type: "message", message: { role: "assistant", stopReason: "toolUse",
-        content: [{ type: "toolCall", id: "previous-tool", name: "write", arguments: {} }] } },
-      { id: "tool-result", type: "message", message: { role: "toolResult", toolCallId: "previous-tool" } }] : []),
-      { id: "quota-error", type: "message", message: { role: "assistant", provider: error.provider,
-        model: error.model, stopReason: "error", content: [] } },
-      { ...nativeEntry(main, "quota-receipt", "rpc_prompt_result", {
-        ...receiptRun,
-        frame: { id: `native-${id}`, status: "error", agentInvoked: true, sessionSettled: true, error },
-      }), timestamp: new Date(now - 1).toISOString() },
-    );
-    await runtime.start();
-    await admit(runtime, headMessage("after-unsafe-quota"));
-    expect(store.input(id)?.state).toBe("uncertain");
-    expect(store.input("after-unsafe-quota")?.state).toBe("pending");
-    expect(main.prompts).toEqual([]);
-  });
-
-  test("an unbroadcast native receipt during quota lookup invalidates auto-release", async () => {
-    const readStarted = Promise.withResolvers<void>();
-    const quotaReply = Promise.withResolvers<boolean>();
-    const journalRead = Promise.withResolvers<void>();
-    const instance = fixture(3, undefined, { readHeadQuota: () => { readStarted.resolve(); return quotaReply.promise; } });
-    const { runtime, main, store } = instance;
-    main.state.model = { provider: quotaError.provider, id: quotaError.model };
-    const id = saved(instance, "quota-before-foreign-receipt");
-    main.entries[0] = nativeEntry(main, "quota-start", "rpc_agent_start", quotaRun);
-    main.entries.splice(2, 2,
-      { id: "quota-error", type: "message", message: { role: "assistant", provider: quotaError.provider,
-        model: quotaError.model, stopReason: "error", content: [] } },
-      { ...nativeEntry(main, "quota-receipt", "rpc_prompt_result", { ...quotaRun,
-        frame: { id: `native-${id}`, status: "error", agentInvoked: true, sessionSettled: true, error: quotaError },
-      }), timestamp: new Date(Date.now() - 1).toISOString() },
-    );
-    try {
-      await runtime.start();
-      await admit(runtime, headMessage("after-foreign-receipt"));
-      await readStarted.promise;
-      main.entries.push(nativeEntry(main, "unbroadcast-receipt", "rpc_prompt_result", {
-        ...quotaRun, frame: { id: "unrelated-no-agent", status: "completed", agentInvoked: false, sessionSettled: true },
-      }));
-      main.afterEntries = async () => { journalRead.resolve(); };
-      quotaReply.resolve(true);
-      await journalRead.promise;
-      const status = applicationCommand("1550450500000000001");
-      await admit(runtime, status);
-      expect(store.input(status.id)?.state).toBe("done");
-      expect(store.input(id)?.state).toBe("uncertain");
-      expect(store.input("after-foreign-receipt")?.state).toBe("pending");
-      expect(main.prompts).toEqual([]);
-    } finally { quotaReply.resolve(false); }
-  });
-
-  test("a normal session_exit suffix after a quota refusal keeps the quota hold without closing as tool-free", async () => {
-    const now = Date.now();
-    const instance = fixture(3, undefined, { readHeadQuota: async () => false });
-    const { runtime, main, store } = instance;
-    main.state.model = { provider: quotaError.provider, id: quotaError.model };
-    const id = saved(instance, "quota-restarted");
-    main.entries = [
-      nativeEntry(main, "quota-start", "rpc_agent_start", quotaRun),
-      { id: "quota-user", type: "message", message: { role: "user", content: "Original authorized work" } },
-      { id: "quota-error", type: "message", message: { role: "assistant", provider: quotaError.provider,
-        model: quotaError.model, stopReason: "error", content: [] } },
-      { ...nativeEntry(main, "quota-receipt", "rpc_prompt_result", { ...quotaRun,
-        frame: { id: `native-${id}`, status: "error", agentInvoked: true, sessionSettled: true, error: quotaError } }),
-      timestamp: new Date(now - 1).toISOString() },
-      { id: "restart-exit", type: "custom", customType: "session_exit", data: { reason: "dispose", kind: "normal", recordedAt: "2026-01-01T00:00:00Z" } },
-      { id: "restart-context", type: "custom_message", customType: "eval-state-context", content: "state" },
-    ];
-    store.settle(id, "uncertain");
-    await runtime.start();
-    await admit(runtime, headMessage("after-restarted-quota"));
-    expect(store.input(id)?.state).toBe("uncertain");
-    expect(store.output(`${id}:tool-free-failure`)).toBeNull();
-    expect(store.input("after-restarted-quota")?.state).toBe("pending");
-    expect(main.prompts).toEqual([]);
-  });
-
-  test.each(["unavailable quota adapter", "changed HEAD model"] as const)(
-    "%s keeps a Codex quota failure held instead of closing as tool-free", async scenario => {
-    const now = Date.now();
-    const instance = scenario === "unavailable quota adapter"
-      ? fixture()
-      : fixture(3, undefined, { readHeadQuota: async () => true });
-    const { runtime, main, store, messenger } = instance;
-    main.state.model = scenario === "changed HEAD model"
-      ? { ...executionModel }
-      : { provider: quotaError.provider, id: quotaError.model };
-    main.journalLeaf = true;
-    await runtime.start();
-    await admit(runtime, headMessage("quota-unverified", route("failed-route")));
-    const original = main.prompts[0];
-    if (!original) throw new Error("Original HEAD request was not admitted");
-    const frame = { type: "prompt_result", id: original.id, status: "error", agentInvoked: true, sessionSettled: true, error: quotaError };
-    main.entries[0] = nativeEntry(main, "quota-start", "rpc_agent_start", quotaRun);
-    main.entries.push(
-      { id: "quota-error", type: "message", message: { role: "assistant", provider: quotaError.provider,
-        model: quotaError.model, stopReason: "error", content: [] } },
-      { ...nativeEntry(main, "quota-receipt", "rpc_prompt_result", { ...quotaRun, frame }), timestamp: new Date(now - 1).toISOString() },
-    );
-    main.state.isStreaming = false;
-    main.state.isSettled = true;
-    main.emit(frame);
-    await messenger.whenSent(1);
-    await admit(runtime, headMessage("after-unverified-quota", route("later-route")));
     await runtime.kick();
-    expect(store.input("quota-unverified")?.state).toBe("uncertain");
-    expect(store.output("quota-unverified:tool-free-failure")).toBeNull();
-    expect(store.input("after-unverified-quota")?.state).toBe("pending");
-    expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id]);
-  });
-
-  test("a hold notice persisted before a crash reuses its snapshot after restart even if uncertain inputs change", async () => {
-    const instance = fixture();
-    const { runtime, main, store, messenger, errors } = instance;
-    store.receive(headMessage("blocker-1", route("failed-route")), "main", { "user-source:blocker-1": "true" });
-    store.submit("blocker-1", "native-blocker-1", 0);
-    store.settle("blocker-1", "uncertain");
-
-    const waiting = headMessage("waiting-1", route("later-route"));
-    store.receive(waiting, "main", { "user-source:waiting-1": "true" });
-    store.queueOutput({ id: "waiting-1:head-held:blocker-1", sourceId: "waiting-1", route: route("later-route"),
-      text: "크래시 전 저장된 대기 안내 스냅샷" });
-    expect(store.getMeta("head:hold-notice:blocker-1")).toBeNull();
-
-    store.receive(headMessage("blocker-2", route("failed-route")), "main", { "user-source:blocker-2": "true" });
-    store.submit("blocker-2", "native-blocker-2", 0);
-    store.settle("blocker-2", "uncertain");
-
-    await runtime.start();
-    await messenger.whenSent(1);
+    main.emit({ type: "session_settled" });
     await runtime.kick();
-
-    expect(errors).toEqual([]);
-    expect(messenger.sent.filter(output => output.id === "waiting-1:head-held:blocker-1")).toHaveLength(1);
-    expect(messenger.sent.find(output => output.id === "waiting-1:head-held:blocker-1")).toMatchObject({
-      sourceId: "waiting-1", route: route("later-route"), text: "크래시 전 저장된 대기 안내 스냅샷",
-    });
-    expect(store.getMeta("head:hold-notice:blocker-1")).toBe("waiting-1");
-    expect(store.input("waiting-1")?.state).toBe("pending");
+    expect([store.input(id)?.state, store.input(joined.id)?.state])
+      .toEqual(scenario === "uncertain-effect" ? ["uncertain", "uncertain"] : ["done", "done"]);
+    expect(messenger.sent.filter(output => output.id.endsWith(":answer"))).toEqual(scenario === "uncertain-effect" ? [] : [
+      expect.objectContaining({ id: id + ":answer", sourceId: id, route: joined.route, text: "Original answer" }),
+    ]);
+    expect(store.output(joined.id + ":answer")).toBeNull();
     expect(main.prompts).toEqual([]);
-
-    await admit(runtime, message("resolve-1", route("control-route"), "/resolve blocker-1"));
-    await admit(runtime, message("resolve-2", route("control-route"), "/resolve blocker-2"));
-    await main.whenPrompts(1);
-    expect(store.input("waiting-1")?.state).toBe("submitted");
-    expect(main.prompts[0]?.id).toBe(store.input("waiting-1")?.requestId ?? "missing");
   });
 
-  test("one waiting input that meets a second blocker gets that blocker's own notice", () => {
-    // Exercise the real notice builder: its output identity must include the
-    // blocker, or the second blocker is marked notified without a notice.
-    const { runtime, store, messenger } = fixture();
-    const makeBlocker = (id: string) => {
-      store.receive(headMessage(id, route("failed-route")), "main", { [`user-source:${id}`]: "true" });
-      store.submit(id, `native-${id}`, 0);
-      store.settle(id, "uncertain");
-    };
-    makeBlocker("blocker-1");
-    store.receive(headMessage("waiting-1", route("later-route")), "main", { "user-source:waiting-1": "true" });
-    const waiting = store.input("waiting-1");
-    if (!waiting) throw new Error("waiting input was not recorded");
-    const notifier: { noticeHeadHold: (input: typeof waiting) => void } = runtime as unknown as typeof notifier;
-    const notice = () => notifier.noticeHeadHold(waiting);
-
-    notice();
-    expect(store.output("waiting-1:head-held:blocker-1")?.text).toContain("blocker-1");
-    expect(store.getMeta("head:hold-notice:blocker-1")).toBe("waiting-1");
-
-    store.settle("blocker-1", "done");
-    makeBlocker("blocker-2");
-    notice();
-    expect(store.getMeta("head:hold-notice:blocker-2")).toBe("waiting-1");
-    expect(store.output("waiting-1:head-held:blocker-2")?.text).toContain("blocker-2");
-    expect(store.outputs().map(output => output.id).filter(id => id.includes(":head-held"))).toHaveLength(2);
-  });
-
-  test.each(["already pending", "observed during the journal read"] as const)(
-    "a settled HEAD confirmation %s keeps its original route and queued work waits", async timing => {
-      const instance = fixture();
-      const { runtime, main, store, messenger } = instance;
-      const origin = route("confirm-route");
-      const frame = { type: "extension_ui_request", id: "confirm-outstanding", method: "confirm",
-        title: "Finish the original request?", message: "This remains on the original route." };
-      main.journalLeaf = true;
-      await runtime.start();
-      await admit(runtime, headMessage("confirmation-held", origin));
-      if (timing === "already pending") main.state.pendingUiRequests = [frame];
-      else main.afterEntries = () => {
-        main.afterEntries = undefined;
-        main.state.pendingUiRequests = [frame];
-      };
-
-      // No UI event is delivered: Host state knows the dialog before fanout.
-      const original = await failHeadRun(instance);
-      await messenger.whenApproval();
-      const card = [...messenger.shown.values()][0]!;
-      expect(card).toMatchObject({ requestId: frame.id, route: origin, state: "pending" });
-      expect(store.input("confirmation-held")?.state).toBe("submitted");
-      expect(store.output("confirmation-held:answer")).toBeNull();
-
-      await admit(runtime, headMessage("after-confirmation", route("later-route")));
-      expect(store.input("after-confirmation")?.state).toBe("pending");
-      expect(main.prompts).toHaveLength(1);
-
-      messenger.dismissApproval = async () => { throw new Error("Messenger card cleanup failed"); };
-      if (timing === "already pending") {
-        main.state.pendingUiRequests = [];
-        main.emit({ type: "extension_ui_request", method: "cancel", targetId: frame.id });
-      } else {
-        // Stock can acknowledge a response without another lifecycle event.
-        main.uiResponse = (id, response) => {
-          main.responses.push({ id, response });
-          main.state.pendingUiRequests = [];
-        };
-        await expect(messenger.handlers!.answer(card.id, { confirmed: true }, origin))
-          .rejects.toMatchObject({ certainty: "uncertain" });
-        expect(main.responses).toEqual([{ id: frame.id, response: { confirmed: true } }]);
-      }
-      await main.whenPrompts(2);
-      expect(store.input("confirmation-held")?.state).toBe("cancelled");
-      expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id, store.input("after-confirmation")?.requestId ?? "missing"]);
-    },
-  );
-
-  test("a transient final state read failure does not strand a completed HEAD prompt", async () => {
-    const { runtime, main, store, messenger, errors } = fixture();
-    const original = headMessage("completed-readback", route("original-route"));
+  test.each(["retained", "error", "refusal"] as const)("recovered HEAD reply survives an empty native tail only after its last failure: %s", async scenario => {
+    const instance = fixture();
+    const id = saved(instance, "head-empty-tail");
+    const { main, runtime, messenger } = instance;
+    if (scenario === "error") main.entries.push({ id: "tail-failure", type: "message", message: {
+      role: "assistant", stopReason: "error", content: [], errorMessage: "Private error",
+    } });
+    if (scenario === "refusal") main.entries.push({ id: "tail-failure", type: "custom", customType: "provider_refusal",
+      data: { errorMessage: "Private refusal", errorStatus: 400 } });
+    main.entries.push({ id: "todo-tail", type: "message", message: { role: "user", synthetic: true, content: "Native TODO reminder" } },
+      { id: "empty-tail", type: "message", message: { role: "assistant", stopReason: "stop", content: [] } });
     await runtime.start();
-    await admit(runtime, original);
-    await main.whenPrompts(1);
-    const requestId = store.input(original.id)?.requestId;
-    if (!requestId) throw new Error("Missing original native admission");
-
-    let reads = 0;
-    const failed = new Error("Transient native state read failure");
-    main.beforeState = () => { if (++reads === 1) throw failed; };
-    main.complete("Native work is complete.");
-    await new Promise<void>(resolve => setImmediate(resolve));
-    expect(errors).toContain(failed);
-    expect(reads).toBe(1);
-    expect(store.input(original.id)?.state).toBe("submitted");
-    expect(store.output(`${original.id}:answer`)).toBeNull();
-
-    // There is no further native frame. The ordinary pump wake rechecks only
-    // verified settlement and publishes a single answer on the original route.
     await runtime.kick();
-    await new Promise<void>(resolve => setImmediate(resolve));
-    expect(reads).toBe(2);
-    expect(store.input(original.id)?.state).toBe("done");
-    expect(store.output(`${original.id}:answer`)?.state).toBe("sent");
-    expect(main.prompts.map(prompt => prompt.id)).toEqual([requestId]);
-    expect(messenger.attempted).toHaveLength(1);
-    expect(messenger.sent).toMatchObject([{ sourceId: original.id, route: original.route, text: "Native work is complete.",
-      replyTo: { route: original.route, messageId: original.messageId } }]);
+    const answer = messenger.sent.find(output => output.id === id + ":answer");
+    expect(answer?.text).toBe(scenario === "retained" ? "Original answer" : "원래 OMP 세션에서 요청 처리가 종료된 것을 확인했습니다.");
+    expect(instance.store.input(id)?.state).toBe("done");
+    expect(main.prompts).toEqual([]);
   });
 
-  test("a failed final state read and failed card presentation do not strand HEAD", async () => {
-    const instance = fixture();
-    const { runtime, main, store, messenger } = instance;
-    const failedRead = Promise.withResolvers<void>();
-    const origin = route("confirm-route");
-    const frame = { type: "extension_ui_request", id: "undeliverable-confirmation", method: "confirm",
-      title: "Original confirmation", message: "The messenger cannot present this card." };
+  test("lost prompt acknowledgement recovers the durable native answer and allows the next conversation", async () => {
+    const { runtime, main, store, messenger } = fixture();
     main.journalLeaf = true;
-    await runtime.start();
-    await admit(runtime, headMessage("presentation-failed", origin));
-    messenger.showApproval = async approval => {
-      expect(approval.route).toEqual(origin);
-      throw new DeliveryError("Card presentation rejected", "rejected");
-    };
-    main.uiResponse = (id, response) => {
-      main.responses.push({ id, response });
-      main.state.pendingUiRequests = [];
-    };
-    main.afterEntries = () => {
-      main.afterEntries = undefined;
-      main.state.pendingUiRequests = [frame];
-      main.beforeState = () => {
-        main.beforeState = undefined;
-        failedRead.resolve();
-        throw new Error("Transient native state read failure");
-      };
-    };
-
-    const original = await failHeadRun(instance);
-    await failedRead.promise;
-    await admit(runtime, headMessage("after-failed-presentation", route("later-route")));
-    // No UI fanout or cancellation event arrives. A normal wake can re-read
-    // the dialog, and the explicit native cancellation must be sent once.
-    await main.whenPrompts(2);
-    expect(main.responses).toEqual([{ id: frame.id, response: { cancelled: true } }]);
-    expect(store.input("presentation-failed")?.state).toBe("cancelled");
-    expect(main.prompts.map(prompt => prompt.id)).toEqual([original.id,
-      store.input("after-failed-presentation")?.requestId ?? "missing"]);
-  });
-
-  test.each(["hasPendingAsyncWork", "hasOwnedRunningWork"] as const)(
-    "HEAD stays uncertain when %s appears during the failure journal read", async activity => {
-      const instance = fixture();
-      const { runtime, main, store, messenger } = instance;
-      main.journalLeaf = true;
-      await runtime.start();
-      await admit(runtime, headMessage("async-failure"));
-      main.afterEntries = () => {
-        main.afterEntries = undefined;
-        main.state[activity] = true;
-      };
-      await failHeadRun(instance);
-      await messenger.whenSent(1);
-      expect(store.input("async-failure")?.state).toBe("uncertain");
-      expect(messenger.sent[0]?.text).toContain("/resolve async-failure");
-
-      await admit(runtime, headMessage("after-async-failure", route("later-route")));
-      expect(store.input("after-async-failure")?.state).toBe("pending");
-      expect(main.prompts).toHaveLength(1);
-    },
-  );
-
-  test("a native continuation reported by the final state supersedes the old failure", async () => {
-    const instance = fixture();
-    const { runtime, main, store, messenger } = instance;
-    const rechecked = Promise.withResolvers<void>();
-    main.journalLeaf = true;
-    await runtime.start();
-    await admit(runtime, headMessage("continuing-failure"));
-    main.afterEntries = () => {
-      main.afterEntries = undefined;
-      // A continuation can be advertised before its agent_start fanout.
-      main.state.isSettled = false;
-      main.state.isStreaming = true;
-      main.beforeState = () => {
-        main.beforeState = undefined;
-        rechecked.resolve();
-      };
-    };
-    await failHeadRun(instance);
-    await rechecked.promise;
-    await admit(runtime, headMessage("after-continuation", route("later-route")));
-    expect(store.input("continuing-failure")?.state).toBe("submitted");
-    expect(store.input("after-continuation")?.state).toBe("pending");
-    expect(store.output("continuing-failure:answer")).toBeNull();
-
-    main.emit({ type: "agent_start" });
-    main.emit({ type: "message_end", message: { role: "assistant", stopReason: "stop",
-      content: [{ type: "text", text: "The continuing run answered." }] } });
-    main.complete("The continuing run answered.");
-    await messenger.whenSent(1);
-    expect(messenger.sent[0]).toMatchObject({ sourceId: "continuing-failure", text: "The continuing run answered." });
-    expect(store.input("continuing-failure")?.state).toBe("done");
-  });
-
-  test("actual prompt acknowledgement loss uses durable receipts once, fences queued work, and notifies only the original route", async () => {
-    const instance = fixture();
-    const { runtime, main, store, messenger } = instance;
-    main.journalLeaf = true;
-    const recoveryStarted = Promise.withResolvers<void>();
-    main.onFrame(frame => {
-      if (frame.type === "agent_start" && main.prompts.at(-1)?.id.startsWith("sg-recovery-")) recoveryStarted.resolve();
-    });
     main.beforePrompt = () => {
-      const prompt = main.prompts.at(-1)!;
-      if (prompt.id.startsWith("sg-recovery-")) return;
-      main.entries = journal(main, prompt.id);
-      throw new Error("The original native result was durable before the transport acknowledgement was lost");
+      main.entries = journal("lost-original");
+      main.beforePrompt = undefined;
+      throw new Error("Native answer persisted before acknowledgement loss");
     };
     await runtime.start();
     await admit(runtime, headMessage("lost-original", route("original-recovery-route")));
-    await recoveryStarted.promise;
-    const value = attempt(instance, "lost-original");
-    const snapshot = JSON.parse(String(main.prompts[1]!.command.message).split("\n").find(line =>
-      line.startsWith("HEAD recovery snapshot: "))!.slice("HEAD recovery snapshot: ".length));
-    expect(snapshot).toMatchObject({ attemptId: value.attemptId, inputId: "lost-original",
-      evidenceEntryIds: value.evidenceEntryIds, evidence: { outcome: "done", receiptStatus: "completed" } });
-    expect(store.input("lost-original")?.state).toBe("uncertain");
-    await admit(runtime, headMessage("queued-after-loss", route("later-route")));
-    expect(store.input("queued-after-loss")?.state).toBe("pending");
-    expect(main.prompts).toHaveLength(2);
-    const result = await runtime.decideHeadRecovery(decision(value));
-    expect(result.outcome).toBe("done");
-    expect(runtime.headRecoveryActive()).toBe(true);
-    expect(store.input("lost-original")?.state).toBe("uncertain");
-    expect(store.output(`lost-original:recovery:${value.attemptId}`)).toBeNull();
-    // Delayed uncorrelated frames cannot overwrite original work with recovery text.
-    main.emit({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "INTERNAL RECOVERY ONLY" }] } });
-    main.emit({ type: "prompt_result", id: value.requestId, status: "aborted", agentInvoked: true });
-    expect(store.input("queued-after-loss")?.state).toBe("pending");
-    main.beforePrompt = undefined;
-    settleControl(instance, value);
-    await main.whenPrompts(3);
+    await messenger.whenSent(1);
     await runtime.kick();
-    expect(runtime.headRecoveryActive()).toBe(false);
     expect(store.input("lost-original")?.state).toBe("done");
-    expect(store.input("queued-after-loss")?.state).toBe("submitted");
-    const recovered = messenger.sent.filter(output => output.id === `lost-original:recovery:${value.attemptId}`);
-    expect(recovered).toMatchObject([{ sourceId: "lost-original", route: route("original-recovery-route") }]);
-    expect(messenger.sent.map(output => output.text).join("\n")).not.toContain("INTERNAL RECOVERY ONLY");
-    main.emit({ type: "session_settled" });
-    await runtime.kick();
-    expect(main.prompts.filter(prompt => prompt.id.startsWith("sg-recovery-"))).toHaveLength(1);
+    expect(messenger.sent.find(output => output.id === "lost-original:answer"))
+      .toMatchObject({ text: "Original answer", route: route("original-recovery-route") });
+    await admit(runtime, headMessage("later-request", route("later-route")));
+    await main.whenPrompts(2);
+    expect(main.prompts.map(item => item.id)).toEqual([requestId("lost-original"), requestId("later-request")]);
   });
 
-  test.each(["missing", "wrong-request", "wrong-session", "wrong-file", "latest-error", "foreign-user", "missing-owner"] as const)(
-    "%s evidence stays held without model speculation or replay", async scenario => {
+  test.each(["missing", "wrong-request", "wrong-session", "wrong-file", "wrong-generation", "foreign-user", "missing-owner", "pending-tool"] as const)(
+    "%s native evidence stays held", async scenario => {
       const instance = fixture();
       const id = saved(instance);
       const { main, runtime, store } = instance;
       if (scenario === "missing") main.entries.pop();
-      if (scenario === "wrong-request") main.entries = journal(main, "another-native-request");
-      if (scenario === "wrong-session" || scenario === "wrong-file") {
-        const data = (main.entries.at(-1) as { data: Record<string, unknown> }).data;
-        data[scenario === "wrong-session" ? "sessionId" : "sessionFile"] = "other-native-identity";
+      if (scenario === "wrong-request") main.entries = journal("foreign-request");
+      if (["wrong-session", "wrong-file", "wrong-generation"].includes(scenario)) {
+        const owner = JSON.parse(store.getMeta("head-native-owner:" + id)!);
+        owner[scenario === "wrong-session" ? "sessionId" : scenario === "wrong-file" ? "sessionFile" : "generation"] = "foreign";
+        store.setMeta("head-native-owner:" + id, JSON.stringify(owner));
       }
-      if (scenario === "latest-error") main.entries.push(nativeEntry(main, "later-start", "rpc_agent_start"),
-        { id: "later-failure", type: "message", message: { role: "assistant", stopReason: "error" } });
-      if (scenario === "foreign-user") main.entries.push({ id: "other-user", type: "message", message: { role: "user", content: "Unowned native work" } });
-      if (scenario === "missing-owner") store.setMeta(`head-native-owner:${id}`, "");
+      if (scenario === "foreign-user") main.entries.push({ id: "foreign", parentId: "original-assistant",
+        type: "message", message: { role: "user", content: "Independent native work" } });
+      if (scenario === "missing-owner") store.setMeta("head-native-owner:" + id, "");
+      if (scenario === "pending-tool") main.entries[1] = { ...record(main.entries[1]), message: {
+        role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "pending-call", name: "bash", arguments: {} }],
+      } };
       await runtime.start();
       await runtime.kick();
       expect(store.input(id)?.state).toBe("uncertain");
       expect(main.prompts).toEqual([]);
+      expect(store.output(id + ":answer")).toBeNull();
       expect(main.abortCount).toBe(0);
-      expect(runtime.headRecoveryActive()).toBe(false);
     });
 
   test.each([
     { isSettled: false, isStreaming: true }, { isCompacting: true }, { queuedMessageCount: 1 },
     { hasPendingAsyncWork: true }, { hasPendingAsyncWork: undefined }, { hasOwnedRunningWork: true },
-    { goal: { enabled: true, goal: { id: "other-goal", status: "active" } } },
-    { goal: { enabled: false, goal: { id: "paused-goal", status: "paused" } } },
-    { pendingUiRequests: [{ id: "native-owner-ui", method: "confirm" }] },
-  ] as Partial<RuntimeState>[])("native guard %j prevents any recovery turn", async patch => {
+    { goal: { enabled: true, goal: { id: "goal", status: "active" } } },
+    { goal: { enabled: false, goal: { id: "goal", status: "paused" } } },
+    { pendingUiRequests: [{ id: "native-ui", method: "confirm" }] },
+  ] as Partial<RuntimeState>[])("native work guard %j keeps the original request held", async patch => {
     const instance = fixture();
     const id = saved(instance);
     Object.assign(instance.main.state, patch);
@@ -5853,222 +5085,135 @@ describe("same-HEAD evidence recovery", () => {
     expect(instance.main.abortCount).toBe(0);
   });
 
-  test("a still-running uncertain original retains its approval route and goal owner", async () => {
+  test.each(["output", "gateway-effect"] as const)("an ambiguous %s prevents native reconciliation", async effect => {
+    const instance = fixture();
+    const id = saved(instance);
+    if (effect === "output") {
+      instance.store.queueOutput({ id: "ambiguous-send", sourceId: id, route: route("original-recovery-route"), text: "Original effect" });
+      instance.store.claimOutput("ambiguous-send");
+      instance.store.finishOutput("ambiguous-send", "uncertain");
+    } else {
+      const gateway = new GatewayStore(instance.config.stateDir);
+      try { gateway.beginEffect("ambiguous-effect", "send", [{ sourceId: id }]); }
+      finally { gateway.close(); }
+    }
+    await instance.runtime.start();
+    await instance.runtime.kick();
+    expect(instance.store.input(id)?.state).toBe("uncertain");
+    expect(instance.main.prompts).toEqual([]);
+    expect(instance.store.output(id + ":answer")).toBeNull();
+  });
+
+  test("a late native run or user request invalidates a snapshot before release", async () => {
+    const instance = fixture();
+    const id = saved(instance);
+    instance.main.afterEntries = () => {
+      instance.main.afterEntries = undefined;
+      instance.main.entries.push({ id: "new-user", parentId: "original-assistant", type: "message",
+        message: { role: "user", content: "New work" } });
+      instance.main.emit({ type: "agent_start" });
+      instance.main.state.isSettled = false;
+      instance.main.state.isStreaming = true;
+    };
+    await instance.runtime.start();
+    expect(instance.store.input(id)?.state).toBe("uncertain");
+    expect(instance.main.prompts).toEqual([]);
+  });
+
+  test("a newly durable native answer wakes recovery once", async () => {
+    const instance = fixture();
+    const id = saved(instance);
+    const answer = instance.main.entries.pop();
+    await instance.runtime.start();
+    expect(instance.store.input(id)?.state).toBe("uncertain");
+    instance.main.entries.push(answer);
+    instance.main.emit({ type: "session_settled" });
+    await instance.messenger.whenSent(1);
+    await instance.runtime.kick();
+    expect(instance.store.input(id)?.state).toBe("done");
+    instance.main.emit({ type: "session_settled" });
+    await instance.runtime.kick();
+    expect(instance.messenger.sent.filter(output => output.id === id + ":answer")).toHaveLength(1);
+    expect(instance.main.prompts).toEqual([]);
+  });
+
+  test("a settled tool-free native provider failure releases later work without replay", async () => {
+    const instance = fixture();
+    const id = saved(instance, "tool-free-error", "error", {
+      provider: "fixture", model: "capable", content: [], errorMessage: "Invalid model configuration", errorStatus: 400,
+    });
+    await instance.runtime.start();
+    await instance.runtime.kick();
+    expect(instance.store.input(id)?.state).toBe("cancelled");
+    await admit(instance.runtime, headMessage("after-tool-free-error"));
+    await instance.main.whenPrompts(1);
+    expect(instance.main.prompts[0]!.id).toBe(requestId("after-tool-free-error"));
+  });
+
+  test("native quota evidence holds until the original account and model report recovery", async () => {
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    let recovered = false;
+    const checked = Promise.withResolvers<void>();
+    const instance = fixture(3, undefined, { readHeadQuota: async () => { checked.resolve(); return recovered; } });
+    const model = { provider: "openai-codex", id: "gpt-6.2-astra" };
+    instance.main.state.model = model;
+    const id = saved(instance, "native-quota", "error", {
+      ...model, model: model.id, content: [], errorMessage: "The usage limit has been reached (code=usage_limit_reached)",
+    });
+    try {
+      await instance.runtime.start();
+      await admit(instance.runtime, headMessage("after-quota", route("later-route")));
+      await checked.promise;
+      expect(instance.store.input(id)?.state).toBe("uncertain");
+      expect(instance.store.input("after-quota")?.state).toBe("pending");
+      recovered = true;
+      clock.mockReturnValue(now + 10 * 60_000);
+      await instance.runtime.kick();
+      await instance.main.whenPrompts(1);
+      expect(instance.store.input(id)?.state).toBe("cancelled");
+      expect(instance.main.prompts[0]!.id).toBe(requestId("after-quota"));
+    } finally { clock.mockRestore(); }
+  });
+
+  test("retired recovery metadata cannot replace native quiescence or cause a control turn", async () => {
+    const instance = fixture();
+    const id = saved(instance);
+    instance.store.setMeta("head:recovery-active", id);
+    instance.main.state.hasOwnedRunningWork = true;
+    await instance.runtime.start();
+    expect(instance.store.getMeta("head:recovery-active")).toBe(id);
+    instance.main.state.hasOwnedRunningWork = false;
+    instance.main.emit({ type: "session_settled" });
+    await instance.messenger.whenSent(1);
+    await instance.runtime.kick();
+    expect(instance.store.getMeta("head:recovery-active")).toBe(id);
+    expect(instance.store.input(id)?.state).toBe("done");
+    expect(instance.main.prompts).toEqual([]);
+  });
+
+  test("a still-running uncertain request retains its approval and goal source", async () => {
     const { runtime, main, store, messenger } = await startedFixture();
     main.beforePrompt = () => {
       main.state.isSettled = false;
       main.state.isStreaming = true;
       main.emit({ type: "agent_start" });
-      throw new Error("Original admission acknowledgement was lost while work continued");
+      throw new Error("Original acknowledgement lost while work continued");
     };
-    await admit(runtime, headMessage("uncertain-approval-owner", route("original-approval")));
+    await admit(runtime, headMessage("uncertain-owner", route("original-approval")));
     main.beforePrompt = undefined;
-    expect(store.input("uncertain-approval-owner")?.state).toBe("uncertain");
-    const request = { type: "extension_ui_request", method: "confirm", id: "original-dialog", title: "Original owner decision" };
+    const request = { type: "extension_ui_request", method: "confirm", id: "original-dialog", title: "Original decision" };
     main.state.pendingUiRequests = [request];
     main.emit(request);
     await messenger.whenApproval();
-    const approval = [...messenger.shown.values()][0]!;
-    expect(approval).toMatchObject({ target: "main", requestId: "original-dialog", route: route("original-approval") });
+    expect([...messenger.shown.values()][0]).toMatchObject({ target: "main", requestId: "original-dialog", route: route("original-approval") });
     expect(main.responses).toEqual([]);
     main.emit({ type: "goal_updated", state: { goal: { id: "original-goal" } } });
-    expect(JSON.parse(store.getMeta(`head:goal-source:${main.state.sessionId}:original-goal`)!))
-      .toMatchObject({ inputId: "uncertain-approval-owner", requestId: main.prompts[0]!.id });
-    await admit(runtime, headMessage("after-uncertain-approval"));
-    expect(store.input("after-uncertain-approval")?.state).toBe("pending");
+    expect(JSON.parse(store.getMeta("head:goal-source:" + main.state.sessionId + ":original-goal")!))
+      .toMatchObject({ inputId: "uncertain-owner", requestId: main.prompts[0]!.id });
+    await admit(runtime, headMessage("after-uncertain-owner"));
+    expect(store.input("after-uncertain-owner")?.state).toBe("pending");
     expect(main.prompts).toHaveLength(1);
-    expect(runtime.headRecoveryActive()).toBe(false);
-  });
-
-  test.each(["hold", "blocked", "invalid-evidence", "native-abort", "no-decision"] as const)(
-    "one isolated %s decision never replays original work", async scenario => {
-      const instance = fixture();
-      const id = saved(instance);
-      if (scenario === "native-abort") instance.main.entries = journal(instance.main, `native-${id}`, "aborted");
-      await instance.runtime.start();
-      const value = attempt(instance);
-      expect(instance.main.prompts).toHaveLength(1);
-      if (scenario === "blocked") {
-        instance.runtime.blockHeadRecoveryTool();
-        await expect(instance.runtime.decideHeadRecovery(decision(value))).rejects.toThrow("unchanged exact native evidence");
-      } else if (scenario === "invalid-evidence") {
-        await expect(instance.runtime.decideHeadRecovery({ ...decision(value), evidenceEntryIds: ["fabricated"] })).rejects.toThrow("unchanged exact native evidence");
-      } else if (scenario !== "no-decision") {
-        await instance.runtime.decideHeadRecovery(decision(value, scenario === "hold" ? "hold" : "release"));
-      }
-      settleControl(instance, value);
-      await instance.runtime.kick();
-      // Receipt settlement is an event-driven background drain. Joining the
-      // original-route outbox send proves its commit without polling.
-      await instance.messenger.whenSent(2);
-      expect(instance.store.input(id)?.state).toBe(scenario === "native-abort" ? "cancelled" : "uncertain");
-      expect(instance.store.output(`${id}:recovery:${value.attemptId}`)).toMatchObject({
-        sourceId: id, route: route("original-recovery-route"), state: "sent",
-      });
-      instance.main.emit({ type: "session_settled" });
-      await instance.runtime.kick();
-      expect(instance.main.prompts).toHaveLength(1);
-    });
-
-  test.each(["resolve", "stop", "changed-run"] as const)("a concurrent %s wins over a stale decision", async race => {
-    const instance = fixture();
-    const id = saved(instance);
-    await instance.runtime.start();
-    const value = attempt(instance);
-    if (race === "changed-run") {
-      instance.main.beforeEntries = () => {
-        instance.main.beforeEntries = undefined;
-        instance.main.entries.push(nativeEntry(instance.main, "foreign-run", "rpc_agent_start"));
-        instance.main.emit({ type: "agent_start" });
-      };
-    } else {
-      await admit(instance.runtime, message(`manual-${race}`, route("control-route"),
-        race === "resolve" ? `/resolve ${id}` : "/stop head"));
-    }
-    await expect(instance.runtime.decideHeadRecovery(decision(value))).rejects.toThrow();
-    expect(instance.store.input(id)?.state).toBe(race === "resolve" ? "cancelled" : "uncertain");
-    expect(instance.store.output(`${id}:recovery:${value.attemptId}`)).toBeNull();
-    expect(instance.main.prompts).toHaveLength(1);
-  });
-
-  test.each(["foreign-run", "stop", "effect"] as const)("a %s after the proposal prevents final release", async change => {
-    const instance = fixture();
-    const id = saved(instance);
-    await instance.runtime.start();
-    const value = attempt(instance);
-    await instance.runtime.decideHeadRecovery(decision(value));
-    expect(instance.store.input(id)?.state).toBe("uncertain");
-    if (change === "foreign-run") {
-      instance.main.entries.push(nativeEntry(instance.main, "later-native-start", "rpc_agent_start"),
-        { id: "later-native-error", type: "message", message: { role: "assistant", stopReason: "error" } });
-    } else if (change === "stop") {
-      await admit(instance.runtime, message("stop-after-proposal", route("owner-control"), "/stop head"));
-    } else {
-      instance.store.queueOutput({ id: "late-ambiguous-effect", sourceId: id, route: route("original-recovery-route"), text: "Original effect" });
-      instance.store.claimOutput("late-ambiguous-effect");
-      instance.store.finishOutput("late-ambiguous-effect", "uncertain");
-    }
-    settleControl(instance, value);
-    await instance.messenger.whenSent(change === "stop" ? 3 : 2);
-    expect(instance.store.input(id)?.state).toBe("uncertain");
-    expect(attempt(instance)).toMatchObject({ state: "settled", decision: { decision: "hold" } });
-    expect(instance.runtime.headRecoveryActive()).toBe(false);
-    expect(instance.main.prompts).toHaveLength(1);
-  });
-
-  test("an interrupted prepared/submitted recovery binding is never resent without its exact receipt", async () => {
-    const instance = fixture();
-    const id = saved(instance);
-    const prepared: HeadRecoveryAttempt = {
-      attemptId: "interrupted-attempt", inputId: id, requestId: `native-${id}`, generation: 0,
-      sessionId: instance.main.state.sessionId, sessionFile: instance.main.state.sessionFile!,
-      hostPid: process.pid, recoveryRequestId: "lost-recovery-rpc", stopBoundary: null, cursor: null,
-      promptDigest: "interrupted-prompt-digest",
-      boundary: "original-receipt", evidenceEntryIds: ["original-receipt"], evidenceFingerprint: "persisted-before-send",
-      state: "prepared",
-    };
-    instance.store.settle(id, "uncertain");
-    expect(instance.store.prepareHeadRecovery(prepared)).toBe(true);
-    await instance.runtime.start();
-    expect(instance.runtime.headRecoveryActive()).toBe(true);
-    expect(instance.main.prompts).toEqual([]);
-    instance.main.emit({ type: "prompt_result", id: "not-the-recovery", status: "completed", agentInvoked: true });
-    await instance.runtime.kick();
-    expect(instance.runtime.headRecoveryActive()).toBe(true);
-    settleControl(instance, prepared);
-    await instance.runtime.kick();
-    expect(instance.main.prompts).toEqual([]);
-    expect(instance.store.input(id)?.state).toBe("uncertain");
-  });
-
-  test("a newly journaled original receipt triggers recovery, while duplicate unchanged events dispatch only once", async () => {
-    const instance = fixture();
-    const id = saved(instance);
-    const receipt = instance.main.entries.pop();
-    await instance.runtime.start();
-    expect(instance.main.prompts).toEqual([]);
-    instance.main.entries.push(receipt);
-    instance.main.emit({ type: "prompt_result", id: `native-${id}`, status: "completed", agentInvoked: true });
-    instance.main.emit({ type: "session_settled" });
-    await instance.main.whenPrompts(1);
-    instance.main.emit({ type: "prompt_result", id: `native-${id}`, status: "completed", agentInvoked: true });
-    await instance.runtime.kick();
-    expect(instance.main.prompts).toHaveLength(1);
-    expect(instance.store.input(id)?.state).toBe("uncertain");
-  });
-
-  test("lost recovery transport after decision binding reconciles its exact durable receipt on reconnect without resending", async () => {
-    const instance = fixture();
-    const id = saved(instance);
-    const { runtime, main, store, hosts, config } = instance;
-    main.beforePrompt = async () => {
-      const prompt = main.prompts.at(-1)!;
-      const value = attempt(instance);
-      main.entries.push(nativeEntry(main, "recovery-start", "rpc_agent_start"),
-        { id: "recovery-user", type: "message", message: { role: "user", content: prompt.command.message } });
-      main.state.isSettled = false;
-      main.state.isStreaming = true;
-      await runtime.decideHeadRecovery(decision(value));
-      main.state.isSettled = true;
-      main.state.isStreaming = false;
-      throw new Error("Recovery decision and native receipt were durable before connection loss");
-    };
-    await runtime.start();
-    expect(store.input(id)?.state).toBe("uncertain");
-    expect(runtime.headRecoveryActive()).toBe(true);
-    await admit(runtime, headMessage("after-recovery-reconnect"));
-    expect(store.input("after-recovery-reconnect")?.state).toBe("pending");
-    const replacement = new HostTransport(main.state.sessionFile!, main.state.sessionId);
-    replacement.entries = structuredClone(main.entries);
-    replacement.entries.push(nativeEntry(main, "recovery-durable-receipt", "rpc_prompt_result", {
-      frame: { id: attempt(instance).recoveryRequestId, status: "aborted", agentInvoked: true },
-    }));
-    replacement.journalLeaf = true;
-    hosts.set(hostPaths(config, "main").socketPath, replacement);
-    await main.close();
-    await replacement.whenPrompts(1);
-    expect(runtime.headRecoveryActive()).toBe(false);
-    expect(store.input(id)?.state).toBe("done");
-    expect(store.input("after-recovery-reconnect")?.state).toBe("submitted");
-    expect(main.prompts).toHaveLength(1);
-    expect(replacement.prompts.some(prompt => prompt.id.startsWith("sg-recovery-"))).toBe(false);
-    expect(attempt(instance).state).toBe("settled");
-  });
-
-  test.each(["unadmitted", "proposed"] as const)("owner resolve abandons a receipt-less %s recovery only after native quiescence", async stage => {
-    const instance = fixture();
-    const id = saved(instance);
-    instance.main.beforePrompt = async () => {
-      if (stage === "proposed") {
-        const prompt = instance.main.prompts.at(-1)!;
-        instance.main.entries.push(nativeEntry(instance.main, "recovery-start", "rpc_agent_start"),
-          { id: "recovery-user", type: "message", message: { role: "user", content: prompt.command.message } });
-        instance.main.state.isSettled = false;
-        instance.main.state.isStreaming = true;
-        await instance.runtime.decideHeadRecovery(decision(attempt(instance)));
-        instance.main.state.isSettled = true;
-        instance.main.state.isStreaming = false;
-      }
-      throw new Error("Recovery control has no observable native receipt");
-    };
-    await instance.runtime.start();
-    const value = attempt(instance);
-    expect(instance.runtime.headRecoveryActive()).toBe(true);
-    expect(instance.store.input(id)?.state).toBe("uncertain");
-    expect(instance.main.entries.some(entry => (entry as { id?: string }).id === `start-${value.recoveryRequestId}`)).toBe(false);
-    instance.main.state.hasOwnedRunningWork = true;
-    await admit(instance.runtime, message("resolve-receiptless", route("owner-route"), `/resolve ${id}`));
-    expect(instance.store.input(id)?.state).toBe("cancelled");
-    expect(instance.runtime.headRecoveryActive()).toBe(true);
-    instance.main.state.hasOwnedRunningWork = false;
-    instance.main.beforePrompt = undefined;
-    instance.main.emit({ type: "session_settled" });
-    await admit(instance.runtime, headMessage("work-after-abandonment"));
-    await instance.main.whenPrompts(2);
-    expect(instance.runtime.headRecoveryActive()).toBe(false);
-    expect(attempt(instance)).toMatchObject({ attemptId: value.attemptId, state: "held", abandonedByOwner: true });
-    expect(instance.store.input("work-after-abandonment")?.state).toBe("submitted");
-    expect(instance.main.prompts.filter(prompt => prompt.id.startsWith("sg-recovery-"))).toHaveLength(1);
   });
 });
 
@@ -6510,12 +5655,8 @@ describe("lane failure recovery", () => {
   function failLaneRun(worker: HostTransport, errorMessage: string, toolStarted: boolean): Record<string, unknown> {
     const prompt = worker.prompts.at(-1);
     const model = worker.state.model;
-    const startId = `start-${prompt?.id}`;
-    const start = worker.entries.findIndex(entry => entry !== null && typeof entry === "object" && "id" in entry && entry.id === startId);
-    if (!prompt || !model || start < 0) throw new Error("Expected one admitted, journaled lane prompt");
-    const run = { sessionId: worker.state.sessionId, sessionFile: worker.state.sessionFile,
-      hostPid: worker.state.hostPid, instanceKey: "fixture-lane-host", runOrdinal: 1 };
-    worker.entries[start] = { id: startId, type: "custom", customType: "rpc_agent_start", data: run };
+    if (!prompt || !model || !worker.entries.some(entry => record(entry).id === `user-${prompt.id}`))
+      throw new Error("Expected one admitted, journaled lane prompt");
     if (toolStarted) {
       const tool = { type: "tool_execution_start", toolCallId: "started-tool", toolName: "bash" };
       worker.entries.push({ id: `tool-${prompt.id}`, type: "custom", customType: tool.type, data: tool });
@@ -6525,11 +5666,7 @@ describe("lane failure recovery", () => {
       content: [], errorMessage };
     const frame = { type: "prompt_result", id: prompt.id, status: "error", agentInvoked: true, sessionSettled: true,
       error: { provider: model.provider, model: model.id, retryable: false, message: errorMessage } };
-    worker.entries.push(
-      { id: `error-${prompt.id}`, type: "message", message: assistant },
-      { id: `receipt-${prompt.id}`, timestamp: new Date().toISOString(), type: "custom", customType: "rpc_prompt_result",
-        data: { ...run, frame } },
-    );
+    worker.entries.push({ id: `error-${prompt.id}`, timestamp: new Date().toISOString(), type: "message", message: assistant });
     worker.state.isStreaming = false;
     worker.state.isSettled = true;
     worker.emit({ type: "message_end", message: assistant });
@@ -6881,24 +6018,11 @@ describe("lane failure recovery", () => {
       worker.beforePrompt = undefined;
       const prompt = worker.prompts.at(-1);
       if (!prompt) throw new Error("Missing admitted native request");
-      const run = { sessionId: worker.state.sessionId, sessionFile: worker.state.sessionFile,
-        hostPid: worker.state.hostPid, instanceKey: "silent-lane-host", runOrdinal: 1 };
       const assistant = { role: "assistant", provider: codexModel.provider, model: codexModel.id,
         ...(outcome === "quota" ? { stopReason: "error", errorMessage: codexQuota, content: [] }
           : { stopReason: "stop", content: [{ type: "text", text: answer }] }) };
-      const frame = { type: "prompt_result", id: prompt.id, agentInvoked: true, sessionSettled: true,
-        ...(outcome === "quota" ? { status: "error",
-          error: { provider: codexModel.provider, model: codexModel.id, retryable: false, message: codexQuota } }
-          : { status: "completed" }) };
-      worker.entries.push(
-        { id: `start-${prompt.id}`, type: "custom", customType: "rpc_agent_start", data: run },
-        { id: `user-${prompt.id}`, type: "message", message: { role: "user", content: prompt.command.message } },
-      );
-      terminal.push(
-        { id: `assistant-${prompt.id}`, type: "message", message: assistant },
-        { id: `receipt-${prompt.id}`, type: "custom", customType: "rpc_prompt_result", timestamp: new Date().toISOString(),
-          data: { ...run, frame } },
-      );
+      worker.entries.push({ id: `user-${prompt.id}`, type: "message", message: { role: "user", content: prompt.command.message } });
+      terminal.push({ id: `assistant-${prompt.id}`, timestamp: new Date().toISOString(), type: "message", message: assistant });
       if (timing === "already journaled") worker.entries.push(...terminal);
       else worker.afterEntries = () => {
         // The transport already captured the response without the final receipt.
@@ -9927,6 +9051,15 @@ describe("controlled Gateway AND HEAD restart", () => {
     }
     store.receive(original, lane.id, input.upstream ? { [`handoff-source:${original.id}`]: source.id } : {});
     store.submit(original.id, input.requestId, lane.generation);
+    const admissionEntries = [
+      { id: `${input.entryId}-source`, type: "custom", customType: "source-boundary" },
+      { id: `${input.entryId}-user`, type: "message", message: { role: "user", content: original.text } },
+    ];
+    const journalOwner = { sessionId: native.state.sessionId, sessionFile: lane.sessionFile, generation: lane.generation,
+      requestId: input.requestId, cursor: admissionEntries[0]!.id,
+      nativePromptDigest: createHash("sha256").update(original.text).digest("hex").slice(0, 24) };
+    store.setMeta(`lane-observation-owner:${original.id}`, JSON.stringify(journalOwner));
+    native.journalLeaf = true;
     const { restart } = savedRestart(instance);
     const checkpoint = { ...restart, checkpoint: {
       goalActive: false, model: executionModel, thinkingLevel: "high",
@@ -9935,22 +9068,19 @@ describe("controlled Gateway AND HEAD restart", () => {
     } };
     store.setMeta(`head:restart:${restart.inputId}`, JSON.stringify(checkpoint));
     store.setMeta("head:restart-fence", JSON.stringify(checkpoint));
-    return { ...instance, lane, native, original, source, restart };
+    return { ...instance, lane, native, original, source, restart, admissionEntries, journalOwner };
   }
 
   test("a retired submitted workflow still reconciles its observed native completion without replay", async () => {
-    const { runtime, config, lane, native, original } = survivingLaneFixture({
+    const { runtime, config, lane, native, original, admissionEntries } = survivingLaneFixture({
       laneId: "retired-native-owner", destination: route("retired-native-owner"), inputId: "retired-native-input",
       requestId: "retired-native-ticket", entryId: "retired-checkpoint",
     });
     native.entries = [
+      ...admissionEntries,
       { id: "retired-checkpoint", type: "custom", customType: "checkpoint" },
       { id: "retired-native-answer", type: "message", message: { role: "assistant", stopReason: "stop",
         content: [{ type: "text", text: "Observed result from the original native owner" }] } },
-      { type: "custom", customType: "rpc_prompt_result", data: {
-        sessionId: native.state.sessionId, sessionFile: lane.sessionFile,
-        frame: { id: "retired-native-ticket", status: "completed", agentInvoked: true },
-      } },
     ];
     await runtime.stop();
     const oldDb = new Database(join(config.stateDir, "coordination.sqlite"));
@@ -9970,14 +9100,9 @@ describe("controlled Gateway AND HEAD restart", () => {
     expect(native.commands.some(command => command.type === "goal" || command.type === "prompt")).toBe(false);
   });
 
-  test.each([
-    ["journal", ["observation-cursor", undefined]],
-    ["buffered", ["observation-cursor", "journal-wait", undefined]],
-    ["buffered-at-checkpoint", ["observation-cursor", "observation-cursor", undefined]],
-    ["eval-journal", ["observation-source-start", undefined]],
-    ["empty-origin", [undefined, undefined]],
-  ] as const)("restart restores source-bound lane observations in %s order without resetting clocks or replaying work", async (timing, readCursors) => {
-    const { store, runtime, lane, native, original } = survivingLaneFixture({
+  test.each(["journal", "buffered", "buffered-at-checkpoint", "eval-journal", "empty-origin"] as const)(
+    "restart restores source-bound lane observations in %s order without resetting clocks or replaying work", async timing => {
+    const { store, runtime, lane, native, original, admissionEntries, journalOwner } = survivingLaneFixture({
       laneId: "observation-recovery", destination: route("observation-topic"), inputId: "observation-original",
       requestId: "observation-request", entryId: "observation-cursor",
     });
@@ -9993,6 +9118,7 @@ describe("controlled Gateway AND HEAD restart", () => {
     const originalWait = toolResult("journal-wait", "original-dependency", 1000);
     native.entries = [
       { type: "message", id: "unowned-before", message: toolResult("old-unowned", "wrong-before-checkpoint", 500) },
+      ...admissionEntries,
       { id: "observation-cursor", type: "custom", customType: "checkpoint" },
       { type: "message", id: "journal-wait", message: originalWait },
     ];
@@ -10000,13 +9126,13 @@ describe("controlled Gateway AND HEAD restart", () => {
       const start = { id: "observation-source-start", type: "custom", customType: "source-start" };
       native.entries = [
         ...(timing === "eval-journal" ? [native.entries[0], start] : []),
+        admissionEntries[1],
         { id: "native-eval-report", type: "custom", customType: "superagent-lane-report",
           timestamp: new Date(1000).toISOString(), data: originalWait.details },
         { id: "observation-cursor", type: "custom", customType: "checkpoint" },
       ];
       store.setMeta(`lane-observation-owner:${original.id}`, JSON.stringify({
-        sessionId: native.state.sessionId, sessionFile: lane.sessionFile, generation: lane.generation,
-        requestId: "observation-request", cursor: timing === "eval-journal" ? start.id : null,
+        ...journalOwner, cursor: timing === "eval-journal" ? start.id : null,
       }));
     }
     if (timing === "buffered-at-checkpoint") native.entries.pop();
@@ -10019,8 +9145,6 @@ describe("controlled Gateway AND HEAD restart", () => {
     };
     await runtime.start();
     await runtime.kick();
-    const reads = native.commands.filter(command => command.type === "get_entries");
-    expect(reads.map(command => command.since)).toEqual([...readCursors]);
     const expected = buffered ? { target: "newer-dependency", since: 2000 } : { target: "original-dependency", since: 1000 };
     expect(store.lane(lane.id)?.observation).toMatchObject({
       inputId: original.id, requestId: "observation-request", sessionId: native.state.sessionId, lastEvidenceAt: null,
@@ -10038,26 +9162,20 @@ describe("controlled Gateway AND HEAD restart", () => {
   for (const outcome of ["completed", "error", "aborted"] as const)
   test.each(["before-attachment", "after-attachment", "between-state-and-entries", "entries-snapshot", "publication"] as const)(`surviving lane ${outcome} %s is recovered from authoritative runs without replay`, async timing => {
     const window = timing !== "before-attachment" && timing !== "after-attachment";
-    const { store, main, runtime, messenger, lane, native, original, source } = survivingLaneFixture({
+    const { store, main, runtime, messenger, lane, native, original, source, admissionEntries } = survivingLaneFixture({
       laneId: "restart-surviving-lane", destination: route("surviving-topic"), inputId: "surviving-original-request",
       requestId: "surviving-native-request", entryId: "snapshot-leaf",
       ...(window && { upstream: message("surviving-parent-user", route("original-window-source")) }),
     });
-    native.entries = [{ id: "snapshot-leaf", type: "custom", customType: "checkpoint" }];
+    native.entries = [...admissionEntries, { id: "snapshot-leaf", type: "custom", customType: "checkpoint" }];
     const recordYield = () => {
       const message = { role: "assistant", stopReason: "stop",
         content: [{ type: "text", text: window ? "Earlier successful native yield" : "Recovered original lane result" }] };
-      native.entries.push({ type: "message", id: "final-assistant", message }, {
-        type: "custom", customType: "rpc_prompt_result", data: {
-          sessionId: native.state.sessionId, sessionFile: lane.sessionFile,
-          frame: { id: "surviving-native-request", status: "completed", agentInvoked: true },
-        },
-      });
+      native.entries.push({ type: "message", id: "final-assistant", message });
       return message;
     };
-    const start = { type: "custom", customType: "rpc_agent_start", data: {
-      sessionId: native.state.sessionId, sessionFile: lane.sessionFile,
-    } };
+    const start = { id: "native-continuation", type: "custom_message", customType: "goal-continuation",
+      attribution: "agent", content: "Continue the original goal", display: false };
     if (window) { recordYield(); native.entries.push(start); }
     const recordCompletion = () => {
       let message = window
@@ -10065,9 +9183,7 @@ describe("controlled Gateway AND HEAD restart", () => {
       if (outcome !== "completed" || window) {
         message = { role: "assistant", stopReason: outcome === "completed" ? "stop" : outcome,
           content: [{ type: "text", text: outcome === "completed" ? "Recovered original lane result" : "Private detached continuation diagnostics" }] };
-        if (!window) native.entries.push({ type: "custom", customType: "rpc_agent_start", data: {
-          sessionId: native.state.sessionId, sessionFile: lane.sessionFile,
-        } });
+        if (!window) native.entries.push(start);
         native.entries.push({ type: "message", id: "continuation-assistant", message });
       }
       native.state.isSettled = true;
@@ -10130,37 +9246,62 @@ describe("controlled Gateway AND HEAD restart", () => {
     expect(main.prompts).toHaveLength(1);
   });
 
-  test.each(["retained", "before-checkpoint", "error", "aborted", "retry"] as const)("surviving lane empty-tail recovery respects its checkpoint boundary: %s", async scenario => {
-    const { store, main, runtime, messenger, lane, native, original, restart } = survivingLaneFixture({
+  test.each(["retained", "before-checkpoint", "error", "aborted", "retry", "provider-refusal", "provider-refusal-retry"] as const)("surviving lane empty-tail recovery respects its checkpoint boundary: %s", async scenario => {
+    const { store, main, runtime, messenger, lane, native, original, restart, admissionEntries } = survivingLaneFixture({
       laneId: "retention-recovery", destination: route("retention-recovery"), inputId: "retention-recovery-original",
       requestId: "retention-recovery-native", entryId: "retention-checkpoint",
     });
-    const assistant = (text: string, stopReason = "stop") => ({ type: "message", message: {
+    let sequence = 0;
+    const assistant = (text: string, stopReason = "stop") => ({ id: `retained-assistant-${sequence++}`, type: "message", message: {
       role: "assistant", stopReason, content: [{ type: "text", text }],
     } });
-    native.entries = [assistant("Unrelated old session secret"), {
-      id: "retention-checkpoint", ...assistant("Unowned pre-checkpoint answer"),
+    native.entries = [assistant("Unrelated old session secret"), ...admissionEntries, {
+      ...assistant("Unowned pre-checkpoint answer"), id: "retention-checkpoint",
     }];
     if (scenario !== "before-checkpoint") native.entries.push(assistant("Earlier owned answer"));
-    native.entries.push({ type: "custom", customType: "rpc_prompt_result", data: {
-      sessionId: native.state.sessionId, sessionFile: lane.sessionFile,
-      frame: { id: "retention-recovery-native", status: scenario === "retry" ? "error" : "completed", agentInvoked: true },
-    } });
     if (scenario === "error" || scenario === "aborted" || scenario === "retry") {
-      native.entries.push({ type: "custom", customType: "rpc_agent_start", data: {
-        sessionId: native.state.sessionId, sessionFile: lane.sessionFile,
-      } }, assistant("Private detached diagnostics", scenario === "retry" ? "error" : scenario));
+      native.entries.push({ id: "retained-continuation", type: "custom_message", customType: "goal-continuation",
+        attribution: "agent", content: "Continue the original goal", display: false },
+      assistant("Private detached diagnostics", scenario === "retry" ? "error" : scenario));
     }
     if (scenario === "retained" || scenario === "retry") native.entries.push(assistant("Latest owned answer"));
-    if (scenario !== "error" && scenario !== "aborted") native.entries.push(
-      { type: "message", message: { role: "user", content: "TODO reminder: finish remaining work" } },
+    let settleRefusal: (() => void) | undefined;
+    if (scenario === "provider-refusal" || scenario === "provider-refusal-retry") {
+      const refuse = () => native.entries.push(
+        { id: "refused-continuation", type: "custom_message", customType: "goal-continuation",
+          attribution: "agent", content: "Continue the original goal", display: false },
+        { id: "native-refusal", type: "custom", customType: "provider_refusal", data: {
+          api: "openai-responses", provider: executionModel.provider, model: executionModel.id,
+          stopType: "refusal", errorMessage: "Private detached diagnostics", timestamp: Date.now(),
+          content: [{ type: "text", text: "Private detached diagnostics" }],
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        } },
+      );
+      if (scenario === "provider-refusal") {
+        native.state.isSettled = false;
+        native.state.isStreaming = true;
+        settleRefusal = () => {
+          refuse();
+          native.state.isSettled = true;
+          native.state.isStreaming = false;
+          native.emit({ type: "session_settled" });
+        };
+      } else refuse();
+    }
+    if (scenario !== "error" && scenario !== "aborted" && scenario !== "provider-refusal") native.entries.push(
+      { id: "native-todo", type: "message", message: { role: "user", synthetic: true, content: "TODO reminder: finish remaining work" } },
       assistant(""), assistant(" \n\t"),
-      { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "Private reasoning" }] } },
+      { id: "native-thinking", type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "Private reasoning" }] } },
     );
     await runtime.start();
+    if (settleRefusal) {
+      expect(store.input(original.id)?.state).toBe("submitted");
+      settleRefusal(); // A native custom refusal supersedes the cached earlier completion.
+    }
     await main.whenPrompts(1);
     await runtime.kick();
-    expect(store.input(original.id)?.state).toBe(scenario === "error" ? "uncertain" : scenario === "aborted" ? "cancelled" : "done");
+    expect(store.input(original.id)?.state).toBe(scenario === "error" || scenario === "provider-refusal" ? "uncertain" : scenario === "aborted" ? "cancelled" : "done");
     const report = store.input(`report:${original.id}`);
     expect(report).toMatchObject({ route: original.route });
     expect(report!.text).not.toContain("Unrelated old session secret");
@@ -10175,19 +9316,15 @@ describe("controlled Gateway AND HEAD restart", () => {
   });
 
   test.each(["error", "aborted"] as const)("a recovered older %s cannot settle a newer run started during final journal read", async olderOutcome => {
-    const { store, main, runtime, lane, native, original } = survivingLaneFixture({
+    const { store, main, runtime, lane, native, original, admissionEntries } = survivingLaneFixture({
       laneId: "recovery-newer-run", destination: route("newer-run"), inputId: "newer-run-original",
       requestId: "newer-run-native", entryId: "newer-run-checkpoint",
     });
-    const start = () => ({ type: "custom", customType: "rpc_agent_start", data: {
-      sessionId: native.state.sessionId, sessionFile: lane.sessionFile,
-    } });
-    native.entries = [{ id: "newer-run-checkpoint", type: "custom", customType: "checkpoint" }, {
-      type: "custom", customType: "rpc_prompt_result", data: {
-        sessionId: native.state.sessionId, sessionFile: lane.sessionFile,
-        frame: { id: "newer-run-native", status: "completed", agentInvoked: true },
-      },
-    }, start(), { type: "message", message: {
+    let sequence = 0;
+    const start = () => ({ id: `newer-run-${sequence++}`, type: "custom_message", customType: "goal-continuation",
+      attribution: "agent", content: "Continue the original goal", display: false });
+    native.entries = [...admissionEntries, { id: "newer-run-checkpoint", type: "custom", customType: "checkpoint" },
+      start(), { id: "older-assistant", type: "message", message: {
       role: "assistant", stopReason: olderOutcome, content: [{ type: "text", text: "Older private failure" }],
     } }];
     let started = false;
@@ -10208,7 +9345,7 @@ describe("controlled Gateway AND HEAD restart", () => {
     expect(store.input(`report:${original.id}`)).toBeNull();
     expect(main.prompts).toEqual([]);
     const finalMessage = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Newer run verified completion" }] };
-    native.entries.push({ type: "message", message: finalMessage });
+    native.entries.push({ id: "newer-assistant", type: "message", message: finalMessage });
     native.state.isSettled = true;
     native.state.isStreaming = false;
     native.emit({ type: "message_end", message: finalMessage });
@@ -11381,7 +10518,7 @@ esac
         provider: "openai-codex", fetchedAt: 2, metadata: { email: "private-other@example.test", accountId: "a9*" },
         limits: [{
           id: "five-hour", label: "5 Hour", scope: { provider: "openai-codex" },
-          amount: { unit: "percent", usedFraction: 0.09 },
+          amount: { unit: "percent", usedFraction: 0.09, used: 99, limit: 100, remainingFraction: 0.01 },
           window: { id: "5h", label: "5 Hour", resetsAt: new Date(2027, 0, 10, 20, 15).getTime() },
         }],
       }, {
@@ -11393,10 +10530,11 @@ esac
         }],
       }, {
         provider: "deepai-code", fetchedAt: 4,
-        limits: [{ label: "Daily for meter-private@example.test", scope: { accountId: "de*" },
+        limits: [{ id: "daily", label: "Daily for meter-private@example.test", scope: { provider: "deepai-code", accountId: "de*" },
           window: { id: "daily", label: "Daily quota org_7b2" },
           amount: { unit: "requests", remaining: 140, limit: 200 } },
-        { label: "org_7b2", amount: { unit: "account_76532", remaining: 9, limit: 10 } }],
+        { id: "other", label: "org_7b2", scope: { provider: "deepai-code" },
+          amount: { unit: "unknown", remaining: 9, limit: 10 }, notes: ["account_76532"] }],
       }, {
         provider: "google-antigravity", fetchedAt: 5, metadata: { projectId: "pr*" },
         limits: [],
@@ -11444,7 +10582,7 @@ EOF
 [ -z "$OMP_SUPERAGENT_GATEWAY_TOKEN" ] && [ "$PI_CONFIG_FILES" = "base.yml${delimiter}extra.yml${delimiter}final policy.yml" ] &&
   [ "$#" -eq 6 ] && [ "$1" = usage ] && [ "$2" = --json ] && [ "$3" = --redact ] &&
   [ "$4" = --no-extensions ] && [ "$5" = "--extension=local provider.ts" ] && [ "$6" = "--extension=usage hook.ts" ] || exit 2
-echo '{"reports":[{"provider":"explicit-extension","limits":[]}]}'
+echo '{"reports":[{"provider":"explicit-extension","fetchedAt":1,"limits":[]}]}'
 `, { mode: 0o700 });
     await runtime.start();
     const input = message("usage-explicit-extension", route(), "/usage");
@@ -11556,22 +10694,13 @@ exit ${code}
 
   function journalSilentHeadCompletion(main: HostTransport, text: string, mismatch?: "request" | "session"): void {
     const prompt = main.prompts[0]!;
-    const startId = `start-${prompt.id}`;
-    const start = main.entries.findIndex(entry => entry !== null
-      && typeof entry === "object" && "id" in entry && entry.id === startId);
-    if (start < 0) throw new Error("Missing journaled HEAD admission");
-    const run = { sessionId: main.state.sessionId, sessionFile: main.state.sessionFile, hostPid: main.state.hostPid,
-      instanceKey: main.state.instanceKey, runOrdinal: 2 };
-    main.entries[start] = { id: startId, type: "custom", customType: "rpc_agent_start", data: run };
-    main.entries.push(
-      { id: `assistant-${prompt.id}`, type: "message", message: { role: "assistant", stopReason: "stop",
-        content: [{ type: "text", text }] } },
-      { id: `receipt-${prompt.id}`, type: "custom", customType: "rpc_prompt_result", data: {
-        ...run, ...(mismatch === "session" && { sessionId: "another-native-session" }),
-        frame: { type: "prompt_result", id: mismatch === "request" ? "another-native-request" : prompt.id,
-          status: "completed", agentInvoked: true, sessionSettled: true },
-      } },
-    );
+    const user = main.entries.find(entry => record(entry).id === `user-${prompt.id}`);
+    if (!user) throw new Error("Missing journaled HEAD admission");
+    if (mismatch === "request") record(user).message = { role: "user", content: "Another native request" };
+    if (mismatch === "session") main.state.sessionId = "another-native-session";
+    main.entries.push({ id: `assistant-${prompt.id}`, type: "message", message: {
+      role: "assistant", stopReason: "stop", content: [{ type: "text", text }],
+    } });
     // The journal and state RPC caught up; all terminal frames were lost.
     main.state.isStreaming = false;
     main.state.isSettled = true;
@@ -18093,21 +17222,17 @@ describe("real Store runtime coordination", () => {
     const opening = worker?.prompts[0];
     if (!worker || !opening) throw new Error("Missing the original delegated native prompt");
     expect(containsMagicKeyword(String(opening.command.message), "orchestrate")).toBe(false);
-    const receipts: Record<string, unknown>[] = [];
-    worker.onFrame(frame => { if (frame.type === "prompt_result") receipts.push(frame); });
     main.complete("");
     worker.complete("Release validation inspected.");
     await main.whenPrompts(2); // Settle the opening through the original manager-report path.
     main.complete("");
     await runtime.kick();
-    const receipt = receipts[0];
-    if (!receipt) throw new Error("Missing native completion receipt for the delegated opening");
+    const receipt = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Release validation inspected." }] };
     const timestamp = new Date(openedAt).toISOString();
-    const writeJournal = (completion: Record<string, unknown>, laterTurns: readonly object[] = []) => writeFileSync(lane.sessionFile, [
+    const writeJournal = (completion: Record<string, unknown>, laterTurns: readonly object[] = [], userText = opening.command.message) => writeFileSync(lane.sessionFile, [
       { type: "session", version: 3, id: worker.state.sessionId, timestamp, cwd: lane.cwd },
-      { type: "message", id: "delegated-owner-opening", parentId: null, timestamp, message: { role: "user", content: opening.command.message } },
-      { type: "custom", customType: "rpc_prompt_result", id: "delegated-completion", parentId: "delegated-owner-opening", timestamp,
-        data: { sessionId: worker.state.sessionId, sessionFile: lane.sessionFile, frame: completion } },
+      { type: "message", id: "delegated-owner-opening", parentId: null, timestamp, message: { role: "user", content: userText } },
+      { type: "message", id: "delegated-completion", parentId: "delegated-owner-opening", timestamp, message: completion },
       ...laterTurns,
     ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
     const advisory = async (id: string, text: string, source = route(null)) => {
@@ -18119,7 +17244,7 @@ describe("real Store runtime coordination", () => {
       await runtime.kick();
       return prompt;
     };
-    writeJournal({ ...receipt, id: "forged-receipt" });
+    writeJournal(receipt, [], "Unowned native request");
     expect(await advisory("172", "Check release validation.")).toContain('"candidateCount":0');
 
     writeJournal(receipt);
@@ -18158,13 +17283,11 @@ describe("real Store runtime coordination", () => {
     await reported;
     main.complete("");
     await runtime.kick();
-    const generatedReceipt = receipts.find(frame => frame.id === followup.id);
-    if (!generatedReceipt) throw new Error("Missing the generated lane_message completion");
     const later = new Date(generated.receivedAt).toISOString();
     writeJournal(receipt, [
       { type: "message", id: "generated-message", parentId: "delegated-completion", timestamp: later, message: { role: "user", content: followup.command.message } },
-      { type: "custom", customType: "rpc_prompt_result", id: "generated-completion", parentId: "generated-message", timestamp: later,
-        data: { sessionId: worker.state.sessionId, sessionFile: lane.sessionFile, frame: generatedReceipt } },
+      { type: "message", id: "generated-completion", parentId: "generated-message", timestamp: later,
+        message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Checked expiry." }] } },
     ]);
     expect(await advisory("178", "Inspect certificate expiry.")).toContain('"candidateCount":0');
 

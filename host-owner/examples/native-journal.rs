@@ -3,10 +3,10 @@
 #[path = "../src/exit_receipt.rs"]
 mod exit_receipt;
 
-use std::{env, io, path::PathBuf, process::{ExitCode, Stdio}, sync::Arc};
+use std::{env, io, path::PathBuf, process::{ExitCode, Stdio}};
 
 use anyhow::{Context as _, bail};
-use exit_receipt::{ExitProof, ExitVerification, ExitingHost};
+use exit_receipt::{ExitProof, ExitVerification, ExitingHost, NativeCheckpoint};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{io::AsyncWriteExt, process::Command};
@@ -31,13 +31,12 @@ struct ExitInput {
     pid: u32,
     owner_pid: u32,
     session_id: String,
+    native_activation_id: String,
     code: Option<i32>,
     signal: Option<String>,
-    instance_key: Option<Value>,
     worker_attempt: Option<String>,
-    run_ordinal: u64,
-    observation_failure: bool,
-    expected_observations: Vec<(String, Value)>,
+    journal_checkpoint: Option<NativeCheckpoint>,
+    native_drain_complete: bool,
 }
 
 async fn run() -> anyhow::Result<bool> {
@@ -63,15 +62,13 @@ async fn run() -> anyhow::Result<bool> {
                     worker_attempt: input.worker_attempt,
                     signal: input.signal,
                 },
-                instance_key: input.instance_key,
-                run_ordinal: input.run_ordinal,
-                observation_failure: input.observation_failure,
-                expected_observations: input.expected_observations.into_iter()
-                    .map(|(id, frame)| (id, Arc::new(frame))).collect(),
+                native_activation_id: input.native_activation_id,
+                journal_checkpoint: input.journal_checkpoint,
+                native_drain_complete: input.native_drain_complete,
             };
-            Ok(exit.verify_and_publish(&socket_path, |input| async move {
+            Ok(matches!(exit.verify_and_publish(&socket_path, |input| async move {
                 sdk("verify-exit", &input).await
-            }).await? == ExitProof::Verified)
+            }).await?, ExitProof::Verified | ExitProof::Reaped))
         }
         _ => bail!("Unknown fixture operation"),
     }

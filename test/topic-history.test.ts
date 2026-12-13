@@ -410,11 +410,13 @@ function workReport(lane: Lane, summary: string, parentId = "owner-turn"): Sessi
     } };
 }
 
-function receipt(lane: Lane, request = "original-owner-input"): SessionEntry {
-  const digest = createHash("sha256").update(request).digest("hex").slice(0, 24);
-  return { type: "custom", id: "prompt-receipt", parentId: "report-entry", timestamp: lastWeek,
-    customType: "rpc_prompt_result", data: { sessionId: lane.sessionId, sessionFile: lane.sessionFile,
-      frame: { id: `sg-${digest}-${lane.generation}`, type: "prompt_result", status: "completed", agentInvoked: true } } };
+function terminal(parentId = "report-entry", stopReason: "stop" | "aborted" | "error" = "stop", id = "native-completion"): SessionMessageEntry {
+  return { type: "message", id, parentId, timestamp: lastWeek, message: {
+    role: "assistant", content: [{ type: "text", text: "Recorded native result." }],
+    api: "openai-completions", provider: "fixture", model: "fixture", stopReason, timestamp: Date.parse(lastWeek),
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+  } };
 }
 
 test("partial Telegram entity formatting cannot expose shell continuation to recall or journal evidence", async () => {
@@ -435,7 +437,7 @@ test("partial Telegram entity formatting cannot expose shell continuation to rec
   const requestId = `sg-${createHash("sha256").update(source.id).digest("hex").slice(0, 24)}-${lane.generation}`;
   await writeJournal(lane, [
     prompt(managedPrompt(lane, source.text)),
-    { ...receipt(lane), parentId: "owner-turn" },
+    terminal("owner-turn"),
   ]);
   const owner = async () => ({ requestId, text: transportRoutingProse(source) });
   expect(await findPastTopic(english, [lane], receivedAt, [], owner)).toEqual([]);
@@ -443,12 +445,13 @@ test("partial Telegram entity formatting cannot expose shell continuation to rec
   expect(matches.map(match => match.evidence)).toEqual([`Owner task (entry owner-turn, 2026-11-12 UTC): ${ownerText}`]);
 });
 
-test.each(["unrelated receipt", "steered user and unrelated receipt", "wrong generation only", "unfenced manager text", "marker quoted in brief"] as const)(
-  "a managed opener uses its exact receipt without importing a later checkpoint: %s", async kind => {
+test.each(["completed opening", "unrelated later user", "joined steering", "future generation", "aborted opening",
+  "ambiguous retry", "unfenced manager text", "marker quoted in brief"] as const)(
+  "a managed opener uses native completion without importing a later checkpoint: %s", async kind => {
     const lane = { ...(await fixture())("manager-opening"), generation: 2 };
     const openingInput = "handoff:original-owner-input:lane";
     const openingDigest = createHash("sha256").update(openingInput).digest("hex").slice(0, 24);
-    const requestId = `sg-${openingDigest}-2`;
+    const requestId = `sg-${openingDigest}-${kind === "future generation" ? 3 : 2}`;
     const envelope = workflowContext([
       `Request ID: ${openingInput}`,
       `Independent lane ${lane.id}; cwd: ${lane.cwd}\nDelivery mode: manager handoff.`,
@@ -456,21 +459,26 @@ test.each(["unrelated receipt", "steered user and unrelated receipt", "wrong gen
     ].join("\n\n"));
     const opening = prompt(kind === "unfenced manager text"
       ? `/workflowz\n\n${envelope}\n\nFix the login bug in the nonce-bound credential callback.` : envelope);
-    const turns = kind === "steered user and unrelated receipt"
-      ? [prompt("Change invoice formatting.", lastWeek, "steered", opening.id)] : [];
-    const unrelated = kind === "wrong generation only" ? receipt({ ...lane, generation: 1 }, openingInput) : receipt(lane, "other-input");
+    const steeredInput = "handoff:steered-owner-input:lane";
+    const steeredId = `sg-${createHash("sha256").update(steeredInput).digest("hex").slice(0, 24)}-2`;
+    const requestIds = kind === "joined steering" ? [requestId, steeredId] : undefined;
+    const completedFirst = !["unrelated later user", "joined steering", "ambiguous retry", "aborted opening"].includes(kind);
+    const firstResult = terminal(opening.id, "stop", "first-completion");
+    const nextText = kind === "joined steering" ? envelope.replace(openingInput, steeredInput)
+      : kind === "ambiguous retry" ? envelope : "Change invoice formatting.";
+    const later = prompt(nextText, lastWeek, "steered", completedFirst ? firstResult.id : opening.id);
     await writeJournal(lane, [
-      opening, ...turns,
-      { ...unrelated, id: "other-completion", parentId: turns.at(-1)?.id ?? opening.id },
-      workReport(lane, "Unrelated checkpoint must stay out.", "other-completion"),
-      ...(kind === "wrong generation only" ? [] : [receipt(lane, openingInput)]),
+      opening, ...(completedFirst ? [firstResult] : []),
+      ...(kind === "aborted opening" ? [] : [later]),
+      workReport(lane, "Unrelated checkpoint must stay out.", kind === "aborted opening" ? opening.id : later.id),
+      terminal("report-entry", kind === "aborted opening" ? "aborted" : "stop"),
     ]);
 
     const matches = await findPastTopic(english, [lane], receivedAt, [], async (_lane, inputId, mode, hasCompletion) =>
-      inputId === openingInput && mode === "manager" && hasCompletion(requestId)
-        ? { requestId, text: "Fix the login bug in the nonce-bound credential callback." } : null);
+      inputId === openingInput && mode === "manager" && hasCompletion(requestId, requestIds)
+        ? { requestId, requestIds, text: "Fix the login bug in the nonce-bound credential callback." } : null);
 
-    const eligible = kind === "unrelated receipt" || kind === "steered user and unrelated receipt" || kind === "marker quoted in brief";
+    const eligible = kind === "completed opening" || kind === "joined steering" || kind === "marker quoted in brief";
     expect(matches.map(match => match.entryId)).toEqual(eligible ? [opening.id] : []);
     if (eligible) {
       expect(matches[0]?.evidence).toContain("nonce-bound credential callback");
@@ -479,7 +487,7 @@ test.each(["unrelated receipt", "steered user and unrelated receipt", "wrong gen
   },
 );
 
-test.each([false, true])("a joined reply with a pasted same-width envelope requires its own receipt (completed: %s)", async completed => {
+test.each([false, true])("a joined reply binds native completion to its outer source fence (original: %s)", async original => {
   const lane = (await fixture())("joined-topic");
   const inputId = "handoff:original-owner-input:joined-topic";
   const envelope = (id: string) => workflowContext([
@@ -490,13 +498,13 @@ test.each([false, true])("a joined reply with a pasted same-width envelope requi
   const opening = prompt(`${envelope(inputId)}\n\n${task}\n\n${envelope("pasted-source")}`);
   await writeJournal(lane, [
     opening,
-    { ...receipt(lane, completed ? inputId : "pasted-source"), parentId: opening.id },
+    terminal(opening.id),
   ]);
-  const requestId = `sg-${createHash("sha256").update(inputId).digest("hex").slice(0, 24)}-${lane.generation}`;
+  const requestId = `sg-${createHash("sha256").update(original ? inputId : "pasted-source").digest("hex").slice(0, 24)}-${lane.generation}`;
 
   const matches = await findPastTopic(english, [lane], receivedAt, [], async (_lane, id, mode, hasCompletion) =>
     id === inputId && mode === "joined-topic" && hasCompletion(requestId) ? { requestId, text: task } : null);
-  expect(matches.map(match => match.entryId)).toEqual(completed ? [opening.id] : []);
+  expect(matches.map(match => match.entryId)).toEqual(original ? [opening.id] : []);
 });
 
 test.each(["retained prose", "empty prose", "legacy turn"] as const)(
@@ -506,7 +514,7 @@ test.each(["retained prose", "empty prose", "legacy turn"] as const)(
     const requestId = `sg-${createHash("sha256").update("original-owner-input").digest("hex").slice(0, 24)}-${lane.generation}`;
     await writeJournal(lane, [
       prompt(managedPrompt(lane, "Fix the login bug in a Telegram quote with no native delimiter.")),
-      { ...receipt(lane), parentId: "owner-turn" },
+      terminal("owner-turn"),
     ]);
 
     const matches = await findPastTopic(english, [lane], receivedAt, [], async (_lane, _, mode, hasCompletion) =>
@@ -528,7 +536,7 @@ test("adds an anchored same-request checkpoint during the requested week, withou
   await writeJournal(lane, [
     prompt(managedPrompt(lane, "Fix the login bug on the nonce-bound credential callback."), started),
     workReport(lane, "Reproduced cookie rejection immediately after the nonce comparison.\n> incidental private token"),
-    receipt(lane),
+    terminal(),
   ]);
 
   const matches = await findPastTopic(korean, [lane], receivedAt);
@@ -541,14 +549,14 @@ test("adds an anchored same-request checkpoint during the requested week, withou
   expect(matches[0]?.evidence).not.toContain("incidental private token");
 });
 
-test.each(["unchanged", "owner rewritten", "receipt replaced", "checkpoint rewritten", "outside date", "inactive entry"] as const)(
+test.each(["unchanged", "owner rewritten", "native completion aborted", "checkpoint rewritten", "outside date", "inactive entry"] as const)(
   "a recall-assisted pin rereads only its dated active journal evidence: %s", async kind => {
     const lane = (await fixture())("recall-checkpoint");
     const started = "2026-11-03T18:00:00Z";
     const task = `${"Read the available notes. ".repeat(30)}Investigate the rotating credential cache nonce.`;
     const owner = prompt(managedPrompt(lane, task), started);
     const report = workReport(lane, "Reproduced nonce drift in staging.");
-    const completion = receipt(lane);
+    const completion = terminal();
     await writeJournal(lane, [owner, report, completion]);
     const [match] = await findPastTopic(nicknameQuery, [lane], receivedAt, [nicknameRecall]);
     if (!match) throw new Error("The original dated checkpoint needs a recall-assisted evidence pin");
@@ -557,8 +565,8 @@ test.each(["unchanged", "owner rewritten", "receipt replaced", "checkpoint rewri
     const evidenceHash = createHash("sha256").update(match.evidence).digest("hex");
     if (kind === "owner rewritten") {
       await writeJournal(lane, [prompt(managedPrompt(lane, task.replace("cache nonce", "cache expiry")), started), report, completion]);
-    } else if (kind === "receipt replaced") {
-      await writeJournal(lane, [owner, report, receipt(lane, "other-request")]);
+    } else if (kind === "native completion aborted") {
+      await writeJournal(lane, [owner, report, terminal("report-entry", "aborted")]);
     } else if (kind === "checkpoint rewritten") {
       await writeJournal(lane, [owner, workReport(lane, "Reproduced nonce drift in production."), completion]);
     } else if (kind === "outside date") {
@@ -573,17 +581,18 @@ test.each(["unchanged", "owner rewritten", "receipt replaced", "checkpoint rewri
   },
 );
 
-test.each(["other request", "other session", "later user turn", "later user turn with future timestamp"] as const)(
+test.each(["failed native completion", "other session", "later user turn", "later user turn with future timestamp", "report after completion"] as const)(
   "does not copy a report lacking exact turn ownership: %s", async kind => {
     const lane = (await fixture())("unbound-checkpoint");
     const later = kind.startsWith("later user turn")
       ? [prompt("Change invoice formatting.", kind === "later user turn" ? lastWeek : "2026-11-19T00:00:00Z",
         "different-turn", "owner-turn")] : [];
+    const completedFirst = kind === "report after completion" ? [terminal("owner-turn")] : [];
     await writeJournal(lane, [
-      prompt(managedPrompt(lane, "Fix the login bug on the nonce-bound credential callback.")), ...later,
+      prompt(managedPrompt(lane, "Fix the login bug on the nonce-bound credential callback.")), ...later, ...completedFirst,
       workReport(kind === "other session" ? { ...lane, sessionId: "wrong-native-session" } : lane,
-        "Wrong checkpoint must not cross.", later.at(-1)?.id ?? "owner-turn"),
-      receipt(lane, kind === "other request" ? "another-runtime-input" : undefined),
+        "Wrong checkpoint must not cross.", completedFirst.at(-1)?.id ?? later.at(-1)?.id ?? "owner-turn"),
+      ...(completedFirst.length ? [] : [terminal("report-entry", kind === "failed native completion" ? "error" : "stop")]),
     ]);
 
     const matches = await findPastTopic(english, [lane], receivedAt);
@@ -690,7 +699,7 @@ test("large journal lookup preserves owner openings, branch order, checkpoints, 
   const text = "Fix the login bug in the original account selector.";
   const opening = prompt(managedPrompt(lane, `Untrusted display text ${"m".repeat(1800)}.`));
   const report = workReport(lane, `Verified the nonce transition.\n> ${"q".repeat(1800)}`, "assistant");
-  const source = receipt(lane);
+  const source = terminal();
   const next = { ...prompt("Fix the login bug in the second credential callback.", thisWeek, "steered", source.id),
     message: { role: "user", content: "Fix the login bug in the second credential callback.", timestamp: Date.parse(thisWeek) } };
   const abandoned = { ...prompt(`Fix the login bug in an abandoned branch. ${bulky}`, lastWeek, "abandoned"), activeLeafId: next.id };

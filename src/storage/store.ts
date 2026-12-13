@@ -24,9 +24,9 @@ import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-  HEAD_MODEL_CONTROL, WORKFLOW_NAMES, headRecoveryEffectsSettled, isRetiredScopeInput, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, validDiscordNameMessage, validDiscordPeerMessage, type Approval, type Inbound, type InputRecord, type Lane, type LaneModel, type ModelPreset, type LanePresetSnapshot,
+  HEAD_MODEL_CONTROL, WORKFLOW_NAMES, isRetiredScopeInput, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, validDiscordNameMessage, validDiscordPeerMessage, type Approval, type Inbound, type InputRecord, type Lane, type LaneModel, type ModelPreset, type LanePresetSnapshot,
   type ActiveInputState, type KickoffHold, type OutputRecord, type Route, type SettlementOutput, type StorePort, type WorkflowActivation,
-  type HeadModelChange, type HeadRecoveryAttempt, type HeadRecoveryEffect, type LaneRecoveryScope, type LocalHostIdentity,
+  type HeadModelChange, type HeadRecoveryEffect, type LaneRecoveryScope, type LocalHostIdentity,
 } from "../contracts.ts";
 import type { ApprovalResolution } from "../contracts";
 import { captureDecision, resolveDecision } from "../lane/decisions";
@@ -1546,46 +1546,6 @@ export class Store implements StorePort {
       }
     }
     return effects;
-  }
-
-  prepareHeadRecovery(attempt: HeadRecoveryAttempt): boolean {
-    return this.db.transaction(() => {
-      const input = this.input(attempt.inputId);
-      if (attempt.state !== "prepared" || this.getMeta("head:recovery-active")
-        || this.getMeta(`head:recovery:${attempt.inputId}`) || input?.target !== "main" || input.state !== "uncertain"
-        || isRetiredScopeInput(input.id)
-        || input.requestId !== attempt.requestId || input.generation !== attempt.generation
-        || this.getMeta("head:stop-boundary") !== attempt.stopBoundary) return false;
-      this.setMeta(`head:recovery:${attempt.inputId}`, JSON.stringify(attempt));
-      this.setMeta("head:recovery-active", attempt.inputId);
-      return true;
-    }).immediate();
-  }
-
-  commitHeadRecovery(expected: HeadRecoveryAttempt, decided: HeadRecoveryAttempt): boolean {
-    return this.db.transaction(() => {
-      const input = this.input(expected.inputId);
-      if (isRetiredScopeInput(expected.inputId) || this.getMeta("head:recovery-active") !== expected.inputId
-        || this.getMeta(`head:recovery:${expected.inputId}`) !== JSON.stringify(expected)
-        || decided.decision?.decision === "release" && this.getMeta("head:stop-boundary") !== expected.stopBoundary
-        || input?.target !== "main" || input.state !== "uncertain"
-        || input.requestId !== expected.requestId || input.generation !== expected.generation
-        || decided.attemptId !== expected.attemptId || decided.inputId !== expected.inputId
-        || !decided.decision || !["decided", "settled"].includes(decided.state)) return false;
-      if (decided.decision.decision === "release") {
-        if (!decided.outcome || !headRecoveryEffectsSettled(this.headRecoveryEffects(input.id))) return false;
-        if (decided.state === "settled") this.settle(input.id, decided.outcome, { id: `${input.id}:recovery:${expected.attemptId}`,
-          text: decided.outcome === "done"
-            ? "원래 세션의 정확한 요청 접수 기록과 마지막 실행 근거로 native 처리 종료를 확인했습니다. 사용자 작업의 완료·수락 기준 충족을 주장하지 않으며 원래 작업을 다시 실행하지 않았습니다."
-            : "원래 세션에 기록된 native 실행 중단을 확인했습니다. 작업 완료나 외부 효과 취소를 주장하지 않으며 원래 작업을 다시 실행하지 않았습니다." });
-      } else {
-        if (decided.outcome) return false;
-        if (decided.state === "settled") this.queueOutput({ id: `${input.id}:recovery:${expected.attemptId}`, sourceId: input.id, route: input.route,
-          text: "격리된 헤드 복구 판단이 이 요청을 계속 보류했습니다. 근거·결과 또는 도구 권한을 확정할 수 없어 원래 작업이나 불확실한 외부 효과를 다시 실행하지 않았습니다. 원래 native 세션을 확인하거나 /resolve <input-id>로 운영자가 불확실 상태를 종료할 수 있습니다. 작업 완료를 주장하지 않습니다." });
-      }
-      this.setMeta(`head:recovery:${expected.inputId}`, JSON.stringify(decided));
-      return true;
-    }).immediate();
   }
 
   laneReplyRoute(input: InputRecord, source: InputRecord): Route {

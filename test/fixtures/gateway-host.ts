@@ -50,11 +50,11 @@ await stockHostFixture({
       restart: async notice => { await appendFile(join(config.stateDir, "restart-notices.jsonl"), `${JSON.stringify(notice)}\n`); },
     });
   },
-  async shutdown(channel) {
+  async shutdown(channel, checkpoint) {
     await appendFile(join(config.stateDir, "shutdowns.jsonl"), `${JSON.stringify({ pid: process.pid })}\n`);
     if (existsSync(join(config.stateDir, "ambiguous-shutdown"))) { channel.destroy(); return; }
     const busy = existsSync(join(config.stateDir, "busy")) || existsSync(join(config.stateDir, "busy-shutdown"));
-    return busy ? { success: false, error: "Host is busy" } : { data: {} };
+    return busy ? { success: false, error: "Host is busy" } : checkpoint;
   },
   exit: () => messenger.stop(),
 });

@@ -100,7 +100,7 @@ if (!workerRoot) {
     }
   });
 
-  test("read-only stock settings initialize and persist defaults without creating or opening account storage", async () => {
+  test("inspection stays read-only while authorized writes use the selected native profile", async () => {
     const root = await fs.mkdtemp(path.join(workerRoot!, "readonly-"));
     const agent = path.join(root, "agent");
     const cwd = path.join(root, "project");
@@ -109,20 +109,23 @@ if (!workerRoot) {
     const settings = await Settings.loadReadOnly({ cwd, agentDir: agent });
     fixtures.push({ root, settings });
     const manager = new NativePresetManager(settings, async () => models, () => true);
+    await manager.inspect();
+    expect(await Bun.file(getAgentDbPath(agent)).exists()).toBe(false);
+    expect(await fs.readdir(agent)).toEqual([]);
     const created = await manager.initialize({ high: choice(opus) });
     expect(created.created).toEqual(["high"]);
     const selection = await manager.resolve("high");
     expect(selection.model).toEqual(id(opus));
     expect(await manager.persistSelection(selection)).toEqual(selection.snapshot);
     expect((await manager.inspect()).settings).toEqual(selection.snapshot);
-    expect(await Bun.file(getAgentDbPath(agent)).exists()).toBe(false);
+    expect(await Bun.file(getAgentDbPath(agent)).exists()).toBe(true);
+    expect(await Bun.file(getAgentDbPath()).exists()).toBe(false);
     expect(await fs.readdir(agent)).not.toContain("auth.json");
-    const account = "opaque account storage must remain unopened";
-    await fs.mkdir(path.dirname(getAgentDbPath(agent)), { recursive: true });
-    await fs.writeFile(getAgentDbPath(agent), account);
+    const storage = await AgentStorage.open(getAgentDbPath(agent));
+    storage.setCache("fixture-owned-data", "keep", Math.floor(Date.now() / 1000) + 600);
     expect((await manager.initialize({ low: choice(sonnet) })).created).toEqual(["low"]);
     expect(await manager.persistSelection(selection)).toEqual(selection.snapshot);
-    expect(await fs.readFile(getAgentDbPath(agent), "utf8")).toBe(account);
+    expect(storage.getCache("fixture-owned-data")).toBe("keep");
   });
 
   test("unresolved legacy-only config refuses edits without opening or migrating it", async () => {

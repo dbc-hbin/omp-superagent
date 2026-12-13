@@ -5,7 +5,7 @@ import { appendFile, chmod, lstat, mkdir, readFile, rm, writeFile } from "node:f
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { parseSessionContent, readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { main } from "../src/cli";
 import { hostPaths, type Config } from "../src/config/config";
 import type { GatewayRestartRecord, GatewayRestartRequest, Inbound } from "../src/contracts";
@@ -410,7 +410,14 @@ test("detached restart replaces both processes, preserving the native session an
       return true;
     });
     expect(started).toMatchObject({ successorPid: after.gateway.pid, replacementPid: after.head.pid, sessionId: id, sessionFile });
-    expect(await readFile(sessionFile, "utf8")).toBe(transcript);
+    const original = parseSessionContent(transcript).entries;
+    const resumed = parseSessionContent(await readFile(sessionFile, "utf8"));
+    expect(resumed.malformedRecords).toBe(0);
+    expect(resumed.entries.slice(0, original.length)).toEqual(original);
+    expect(resumed.entries.slice(original.length)).toEqual([expect.objectContaining({
+      type: "custom", customType: "session_activation", id: expect.any(String),
+    })]);
+    expect(original.some(entry => entry.id === resumed.entries.at(-1)!.id)).toBe(false);
     const startedHosts = await launches(f.root);
     expect(startedHosts).toHaveLength(2);
     expect(startedHosts.every(launch => !launch.credentialPresent)).toBe(true);

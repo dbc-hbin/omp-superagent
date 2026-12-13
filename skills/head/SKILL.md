@@ -96,9 +96,7 @@ load references for direct answers or routine progress updates.
 
 If a required procedure is unavailable, hold that action; do not enable excluded
 tools. For the dedicated preset bootstrap, follow the finite runtime instruction,
-create only missing native presets, and verify native readback. For an isolated
-same-HEAD recovery turn, use **only** the supplied snapshot and `head_recovery`;
-no reference read, replay, mutation of original work, or external answer.
+create only missing native presets, and verify native readback.
 This root-only contract is loaded at Host startup; replacing it in a live Host
 requires a separately authorized restart.
 

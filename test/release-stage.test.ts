@@ -58,13 +58,14 @@ function nativeHeader(executable: boolean) {
   return data;
 }
 
-function tarEntry(path: string, body: Buffer, mode: number, kind = "0") {
+function tarEntry(path: string, body: Buffer, mode: number, kind = "0", link = "") {
   const header = Buffer.alloc(512);
   header.write(`package/${path}`);
   header.write(mode.toString(8).padStart(7, "0"), 100);
   header.write(body.length.toString(8).padStart(11, "0"), 124);
   header.fill(32, 148, 156);
   header.write(kind, 156);
+  header.write(link, 157);
   header.write("ustar\0", 257);
   header.write(header.reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, "0") + "\0", 148);
   return Buffer.concat([header, body, Buffer.alloc((512 - body.length % 512) % 512)]);
@@ -403,7 +404,6 @@ test.each([
   ["wrong version", { manifest: { version: "9.8.8" } }, "name or version mismatch"],
   ["wrong name", { manifest: { name: "other" } }, "name or version mismatch"],
   ["non-executable Gateway", { mode: 0o644 }, "EACCES"],
-  ["path traversal", { escapedPath: "../../escaped" }, "tar path"],
   ["non-registry dependency", { manifest: { dependencies: { example: "file:../other" } } }, "registry version specs"],
   ["an absent Bun engine", { manifest: { engines: undefined } }, "valid engines.bun version range"],
   ["malformed Bun engine syntax", { manifest: { engines: { bun: "garbage" } } }, "valid engines.bun version range"],
@@ -415,21 +415,43 @@ test.each([
   expect(await readdir(join(state, "releases"))).toEqual([]);
 });
 
-test.each([
-  ["effective traversal", [paxRecord("path=package/safe/../../escaped")], "tar path"],
-  ["duplicate effective path", [paxRecord("path=package/package.json")], "Duplicate"],
-  ["duplicate path records", [paxRecord("path=package/docs/one"), paxRecord("path=package/docs/two")], "Unsupported release PAX metadata"],
-  ["size override", [paxRecord("size=100"), paxRecord("path=package/etc")], "Unsupported release PAX metadata"],
-  ["target redirect", [paxRecord("linkpath=../outside"), paxRecord("path=package/etc")], "Unsupported release PAX metadata"],
-  ["invalid record length", ["100 path=package/etc\n"], "Invalid release PAX record length"],
-] as const)("rejects PAX %s despite a harmless fallback path", async (_case, records, error) => {
+test("native release extraction contains paths and materializes canonical archive content", async () => {
   const state = await privateState();
-  const { target, archive } = fixture({ extraEntries: [
-    tarEntry("PaxHeader/harmless", Buffer.from(records.join("")), 0o644, "x"),
-    tarEntry("docs/harmless", Buffer.from("contents"), 0o644),
+  const outside = join(state, "outside");
+  await writeFile(outside, "untouched");
+  const { target, archive } = fixture({ escapedPath: "../../../../outside", extraEntries: [
+    tarEntry("docs/current", Buffer.from("first"), 0o644),
+    tarEntry("docs/current", Buffer.from("native last entry"), 0o644),
+    tarEntry("docs/copy", Buffer.alloc(0), 0o644, "2", "current"),
+    tarEntry("PaxHeader/escape", Buffer.from(paxRecord("path=package/../../../../outside")), 0o644, "x"),
+    tarEntry("docs/fallback", Buffer.from("outside"), 0o644),
+    tarEntry("PaxHeader/paths", Buffer.from(paxRecord("path=package/docs/one") + paxRecord("path=package/docs/two")), 0o644, "x"),
+    tarEntry("docs/fallback", Buffer.from("native PAX path"), 0o644),
   ] });
   mockFetch(async () => new Response(archive));
+  const root = await stageRelease(state, target);
+  expect(await readFile(outside, "utf8")).toBe("untouched");
+  expect((await readdir(join(root, "docs"))).sort()).toEqual(["copy", "current", "two"]);
+  for (const name of ["current", "copy"]) {
+    expect(await readFile(join(root, "docs", name), "utf8")).toBe("native last entry");
+    const entry = await lstat(join(root, "docs", name));
+    expect(entry.isFile() && entry.nlink === 1 && (entry.mode & 0o777) === 0o400).toBe(true);
+  }
+  expect(await readFile(join(root, "docs/two"), "utf8")).toBe("native PAX path");
+});
+
+test.each([
+  ["external link", [tarEntry("docs/link", Buffer.alloc(0), 0o644, "2", "../../../../outside")], "unresolved link"],
+  ["missing link", [tarEntry("docs/link", Buffer.alloc(0), 0o644, "2", "missing")], "unresolved link"],
+  ["malformed PAX", [tarEntry("PaxHeader/bad", Buffer.from("100 path=package/etc\n"), 0o644, "x")], "PAX"],
+] as const)("native release extraction refuses %s without publishing or changing outside files", async (_case, entries, error) => {
+  const state = await privateState();
+  const outside = join(state, "outside");
+  await writeFile(outside, "untouched");
+  const { target, archive } = fixture({ extraEntries: [...entries] });
+  mockFetch(async () => new Response(archive));
   await expect(stageRelease(state, target)).rejects.toThrow(error);
+  expect(await readFile(outside, "utf8")).toBe("untouched");
   expect(await readdir(join(state, "releases"))).toEqual([]);
 });
 

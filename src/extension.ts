@@ -211,20 +211,8 @@ export default function superagentExtension(pi: ExtensionAPI): void {
     }
     if (event.toolName === "lane_watch" && ctx.agent.kind !== "main")
       return { block: true, reason: "Lane watches are restricted to the main superagent head" };
-    if (event.toolName === "head_recovery" && ctx.agent.kind !== "main")
-      return { block: true, reason: "HEAD recovery is restricted to the original main head" };
     if (["cron_create", "decision_list", "decision_inspect", "decision_withdraw"].includes(event.toolName) && ctx.agent.kind !== "main")
       return { block: true, reason: "Lane management is restricted to the main superagent head" };
-    if (runtime?.headRecoveryActive() && (ctx.agent.kind !== "main" || event.toolName !== "head_recovery")) {
-      runtime.blockHeadRecoveryTool();
-      return { block: true, reason: "The isolated HEAD recovery turn permits only head_recovery; original work is not replayed" };
-    }
-  });
-  pi.on("turn_end", (_event, ctx) => {
-    // Abort after the hook has delivered its block/tool result, not inside
-    // tool_call: native abort can release an awaiting hook without its result.
-    // Native prompt bounds remain authoritative; no watchdog or turn budget.
-    if (ctx.agent.kind === "main" && runtime?.headRecoveryActive()) ctx.abort();
   });
   registerManagerTool({
     name: "decision_list", label: "List owner decisions", approval: "read",
@@ -262,17 +250,6 @@ export default function superagentExtension(pi: ExtensionAPI): void {
       reason: Type.String({ minLength: 1, pattern: "\\S" }),
     }, { additionalProperties: false }),
     run: (head, params) => head.withdrawDecision(params.id, params.sourceId, params.reason),
-  });
-  registerManagerTool({
-    name: "head_recovery", label: "Decide isolated HEAD recovery", approval: "write", loadMode: "essential",
-    description: "Only during the runtime's internal same-HEAD recovery turn: propose hold or evidence-backed release of its exact original request. Native code validates receipt/session/file/generation and stable original-run evidence. Never replays work, discards uncertainty, or claims user-task acceptance.",
-    parameters: Type.Object({
-      attemptId: Type.String({ minLength: 1 }),
-      decision: Type.Union([Type.Literal("release"), Type.Literal("hold")]),
-      evidenceEntryIds: Type.Array(Type.String({ minLength: 1 })),
-      reason: Type.String({ minLength: 1 }),
-    }, { additionalProperties: false }),
-    run: (head, params) => head.decideHeadRecovery(params),
   });
   registerManagerTool({
     name: "cron_create", label: "Register a scheduled job", approval: "exec", loadMode: "essential",

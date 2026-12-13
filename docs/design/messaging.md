@@ -308,15 +308,20 @@ a link.
 ### Uncertain submissions
 
 Do not replay an ambiguous native prompt, approval response or external mutation.
-[HEAD recovery](../../src/runtime/head-recovery.ts) can run a separate, evidence-bound
-reconciliation turn in the existing head under a native tool gate. The model may
-propose `release` or `hold` through `head_recovery`; code rechecks the exact
-request/session/file/generation, native `rpc_prompt_result` and run boundaries,
-and actual quiescence before applying an outcome. Native completion is not task
-acceptance. Missing or contradictory evidence and uncertain remote effects
-remain held. Recovery cannot dispatch, answer approvals, run tools outside its
-gate or repeat the original request. A later stop or manual resolution invalidates
-older recovery work.
+[HEAD recovery](../../src/runtime/head-recovery.ts) reads the SDK's active native
+branch and terminal assistant outcome. Durable admission metadata binds the
+original request, session, file, generation, cursor and authorized steering cohort;
+an exact outbound prompt digest also binds inputs without the runtime context
+fence. SDK branch, user-provenance, pending-tool and restorable-turn readers own
+execution interpretation. A reset, foreign request, missing source, pending tool
+or unfinished native turn cannot supply completion.
+
+After native quiescence is confirmed and all external effects are terminal,
+reconciliation settles the original input and restores its answer through the
+same source-bound outbox ID. It uses no recovery model prompt, special recovery
+tool or parallel decision state machine. Native completion is not task acceptance.
+Contradictory evidence and uncertain remote effects remain held. A later native
+event, stop or changed request ownership invalidates an in-flight read.
 
 An exact, settled HEAD `openai-codex` quota refusal with no tool calls or
 partial answer can also close as cancelled without a recovery model turn.
@@ -333,12 +338,11 @@ not spend a saved reset or retry the original input; later inputs keep their
 durable order. The quota and credential contracts were checked against the
 [pinned OMP SDK](../../DESIGN.md#stock-omp-and-verification-scope).
 
-Any other settled HEAD failure (`prompt_result` status `error`) whose exact
-native run journal contains only its single prompt, failed model replies without
-tool calls, native `provider_refusal` entries and usage records closes as
-cancelled at settlement, with a failure notice and without replay. The same
-receipt identity, run ordinal, session and file binding as the quota rule
-applies. Automatic closure requires that the native session still be idle
+Any other settled HEAD failure whose source-bound native branch contains only
+its prompt, failed model replies without tool calls, native `provider_refusal`
+entries and usage records closes as cancelled with a failure notice and without
+replay. The SDK owns provider quota classification; the same original request,
+session, file and cursor binding applies. Automatic closure requires that the native session still be idle
 after reading its journal and that every output have a terminal delivery
 state. An outstanding native confirmation retains its original owner route
 and delays settlement until the native dialog is answered or cancelled. An
@@ -492,8 +496,12 @@ a dialog, or replays a prompt.
   quote and code entities are excluded from lookup, not from the delivered
   message. Older Telegram records without a verified prose view cannot supply
   that evidence. For a manager-opened session, verify the live account on the
-  original route as well as the destination, and match the opening request's own
-  completed native receipt even if another input steered the run. Restricted
+  original route as well as the destination. Bind its outer request identity to
+  the SDK's active native branch and completed assistant outcome; the controller
+  supplies the exact durable cohort when another authorized input steered the run.
+  A trusted work report becomes a checkpoint only before the next user entry and
+  the native completion. Historical lookup does not require a duplicated RPC
+  completion journal. Restricted
   group rooms, HEAD, other bot accounts and unrelated local OMP sessions are not candidates. Natural
   language dates refer to the original request timestamp, using UTC calendar boundaries.
   Unlike ordinary advisory routing, this path requires active, searchable Mnemopi

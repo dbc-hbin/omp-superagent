@@ -9,6 +9,7 @@ fn ordinary_identity(worker: bool) -> OnceLock<Identity> {
     OnceLock::from(Identity {
         session_id: "worker-session".into(),
         session_file: "/worker-session.jsonl".into(),
+        native_activation_id: "activation".into(),
         generation: None,
         instance_key: None,
         worker_attempt: worker.then(|| "worker-attempt".into()),
@@ -44,27 +45,24 @@ async fn reaped_worker_disconnects_without_promoting_unverified_persistence() {
         fixture.native.send(json!({"type": "agent_start"})).await;
         assert_eq!(fixture.peer.frame().await["type"], "agent_start");
         fixture.native.send(terminal.clone()).await;
-        let observed = fixture.control.frame().await;
-        assert_eq!(observed["type"], "observe");
-        assert_eq!(observed["frame"], terminal);
+        assert_eq!(fixture.peer.frame().await, terminal);
 
         let mut journal_entries = vec![
             json!({"type": "session", "id": start.session_id}),
-            json!({"type": "custom", "id": "run-start", "customType": "rpc_agent_start",
-                "data": {"hostPid": fixture.owner.native_pid, "runOrdinal": 1}}),
+            json!({"type": "custom", "id": "activation", "customType": "session_activation"}),
         ];
         if flushed {
             journal_entries.push(json!({
-                "type": "custom", "id": "terminal", "customType": "rpc_prompt_result",
-                "data": {"frame": terminal}
+                "type": "message", "id": "terminal", "parentId": "activation",
+                "message": {"role": "assistant", "content": [], "stopReason": "stop"}
             }));
         }
         let transcript = journal_entries.iter().map(|entry| format!("{entry}\n")).collect::<String>();
         fs::write(&journal, &transcript).await.unwrap();
-        fixture.control.reply(&observed, json!({
-            "success": true, "data": {"entryId": "terminal"}
-        })).await;
-        assert_eq!(fixture.peer.frame().await, terminal);
+        fixture.owner.fence_shutdown(&json!({"shutdown": true,
+            "sessionId": start.session_id, "sessionFile": start.session_file,
+            "journalCheckpoint": {"activationId": "activation", "leafId": "terminal"},
+        })).unwrap();
         fixture.owner.state().unwrap().child_exited = true;
         fixture.native.output.shutdown().await.unwrap();
 
@@ -83,6 +81,26 @@ async fn reaped_worker_disconnects_without_promoting_unverified_persistence() {
         assert_eq!(receipt["workerAttempt"], "worker-attempt");
         assert_eq!(fs::read_to_string(journal).await.unwrap(), transcript);
         fs::remove_dir_all(directory).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shutdown_checkpoint_belongs_to_the_exact_native_activation() {
+    let fixture = Fixture::with_identity(worker_identity()).await;
+    let reply = json!({"shutdown": true, "sessionId": "worker-session", "sessionFile": "/worker-session.jsonl",
+        "journalCheckpoint": {"activationId": "activation", "leafId": "answer"}});
+    fixture.owner.fence_shutdown(&reply).unwrap();
+    assert!(fixture.owner.state().unwrap().shutdown_settled);
+    for replacement in [
+        json!({"activationId": "old-activation", "leafId": "answer"}),
+        json!({"activationId": "activation"}),
+        Value::Null,
+    ] {
+        let mut other = reply.clone();
+        other["journalCheckpoint"] = replacement;
+        fixture.owner.fence_shutdown(&other).unwrap();
+        assert!(fixture.owner.state().unwrap().shutdown_checkpoint.is_none());
+        assert!(!fixture.owner.state().unwrap().shutdown_settled);
     }
 }
 
@@ -130,6 +148,7 @@ async fn pinned_worker_peer_rejects_pipelined_work_before_stock_dispatch() {
             None => json!({"success": false}),
             Some(proof) => json!({"success": true, "data": {
                 "sessionId": owned.session_id, "sessionFile": owned.session_file,
+                "nativeActivationId": owned.native_activation_id,
                 "hostPid": 1, "workerAttempt": owned.worker_attempt,
                 "workerCheckoutProof": proof,
             }}),
@@ -183,6 +202,7 @@ async fn worker_work_fences_refuse_before_stock_enqueue_even_across_checkout_att
                 revision: "a".repeat(40),
             });
             let proof = json!({"sessionId": owned.session_id, "sessionFile": owned.session_file,
+                "nativeActivationId": owned.native_activation_id,
                 "hostPid": 1, "workerAttempt": owned.worker_attempt, "workerCheckoutProof": pin});
             owned.worker_checkout_proof = Some(pin);
             let mut fixture = Fixture::with_identity(identity).await;
@@ -440,7 +460,7 @@ async fn answer_idle_check(fixture: &mut Fixture, worker: bool) {
 fn memory_control_identity() -> Value {
     json!({
         "sessionId": "worker-session", "sessionFile": "/worker-session.jsonl",
-        "hostPid": 1, "workerAttempt": "worker-attempt",
+        "hostPid": 1, "workerAttempt": "worker-attempt", "nativeActivationId": "activation",
     })
 }
 
@@ -539,9 +559,6 @@ async fn worker_result_attachment_copy_requires_the_consumed_prompt_and_authenti
 
     fixture.native.send(json!({"type": "prompt_result", "id": native["id"], "status": "completed",
         "agentInvoked": true, "sessionSettled": true})).await;
-    let observed = fixture.control.frame().await;
-    assert_eq!(observed["type"], "observe");
-    fixture.control.reply(&observed, json!({"success": true, "data": {"entryId": "terminal-copy-parent"}})).await;
     assert_eq!(fixture.peer.frame().await["id"], "owner-turn");
     assert_eq!(other.frame().await["id"], "owner-turn");
 
@@ -673,6 +690,7 @@ async fn restricted_review_socket_cannot_use_the_ordinary_lane_model_endpoint() 
     let identity = OnceLock::from(Identity {
         session_id: "review-session".into(),
         session_file: "/review-session.jsonl".into(),
+        native_activation_id: "review-activation".into(),
         generation: None,
         instance_key: None,
         worker_attempt: None,
@@ -794,18 +812,19 @@ async fn journal_reads_keep_stock_errors_and_peer_response_limits() {
 }
 
 #[tokio::test]
-async fn journal_reads_cannot_cross_a_failed_observation() {
+async fn journal_reads_and_real_results_do_not_require_a_second_writer() {
     let mut fixture = Fixture::with_identity(worker_identity()).await;
-    fixture.owner.native_event(json!({"type": "prompt_result", "id": "turn", "status": "completed"})).await.unwrap();
-    let observation = fixture.control.frame().await;
-    assert_eq!(observation["type"], "observe");
+    let terminal = json!({"type": "prompt_result", "id": "turn", "status": "completed"});
+    fixture.owner.native_event(terminal.clone()).await.unwrap();
+    assert_eq!(fixture.peer.frame().await, terminal);
     fixture.admit(json!({"type": "get_entries", "id": "query"}));
-    fixture.control.reply(&observation, json!({"success": false, "error": "fixture observation failed"})).await;
+    let request = fixture.native.frame().await;
+    assert_eq!(request["type"], "get_entries");
+    fixture.native.reply(&request, json!({"success": true, "data": {"leafId": null, "entries": []}})).await;
     assert_eq!(fixture.peer.frame().await, json!({"type": "response", "command": "get_entries",
-        "id": "query", "success": false, "error": "Durable native observations are unavailable"}));
-    // A marker on the owner's stock channel proves no evidence read reached stdin.
-    fixture.owner.native.send(json!({"type": "sentinel"})).unwrap();
-    assert_eq!(fixture.native.frame().await["type"], "sentinel");
+        "id": "query", "success": true, "data": {"leafId": null, "entries": []}}));
+    fixture.owner.control().unwrap().send(json!({"type": "marker"})).unwrap();
+    assert_eq!(fixture.control.frame().await["type"], "marker");
 }
 
 #[tokio::test]

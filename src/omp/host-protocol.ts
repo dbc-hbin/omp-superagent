@@ -1,7 +1,9 @@
 import { EventEmitter } from "node:events";
 import { Readable, type Writable } from "node:stream";
-import { MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, RpcFrameEncoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
+import { RpcFrameDecoder, RpcFrameEncoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { readRpcInputFrames } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
+import { RpcOutputWriter } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-output";
+import type { RpcAgentProcess } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import type { RpcResponse, RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import type { ServiceTierByFamily } from "@oh-my-pi/pi-ai";
@@ -29,6 +31,7 @@ export type HostState = RpcSessionState & {
   hostPid: number;
   adapterOwnerPid: number;
   adapterProtocol: "owned-stock-stdio-v1";
+  readonly nativeActivationId: string;
   readonly loadedSuperkitPath?: string;
   /** Missing on old Hosts; an empty list attests that no supported command is currently owned. */
   readonly managedSuperkitCommands?: readonly string[];
@@ -140,13 +143,18 @@ export class HostChannel extends EventEmitter {
   readonly pending = new Map<string, {
     resolve(value: Response): void; reject(error: Error): void; timer?: ReturnType<typeof setTimeout>;
   }>();
-  readonly exited: Promise<void>;
+  readonly stdin: RpcAgentProcess["stdin"];
+  readonly exited: Promise<number>;
   readonly ready = Promise.withResolvers<void>();
   readonly encoder = new RpcFrameEncoder();
+  readonly #writer: RpcOutputWriter;
   #closed = false;
-  constructor(readonly input: Readable, readonly output: Writable, readonly framed = false) {
+  #error = "";
+  constructor(readonly input: Readable, readonly output: Writable, readonly framed = false, readonly disconnect?: () => void) {
     super();
-    const closed = Promise.withResolvers<void>();
+    this.#writer = new RpcOutputWriter(output, error => this.destroy(error));
+    this.stdin = { write: data => this.#writer.write([typeof data === "string" ? data : Buffer.from(data).toString("utf8")]) };
+    const closed = Promise.withResolvers<number>();
     this.exited = closed.promise;
     const decoder = new RpcFrameDecoder();
     const finish = () => {
@@ -156,10 +164,12 @@ export class HostChannel extends EventEmitter {
       this.ready.reject(error);
       for (const item of this.pending.values()) { clearTimeout(item.timer); item.reject(error); }
       this.pending.clear();
-      closed.resolve();
+      void this.#writer.close().catch(() => {});
+      closed.resolve(this.#error ? 1 : 0);
     };
     void this.ready.promise.catch(() => {});
-    output.on("error", finish);
+    input.on("error", error => { this.#error = error.message; });
+    output.on("error", error => { this.#error = error.message; finish(); });
     // Stock accepts an EOF-terminated command; a detached Host must not turn a
     // truncated response into a receipt. Everything before that boundary is SDK-owned.
     let terminated = true;
@@ -191,21 +201,10 @@ export class HostChannel extends EventEmitter {
   }
   send(frame: Frame): void {
     if (this.#closed || this.output.destroyed) throw new Error("Host is disconnected");
-    for (const data of this.framed ? this.encoder.encodeFrames(frame) : [`${JSON.stringify(frame)}\n`]) {
-      // Include protocol-v2 base64/chunk overhead within a bounded wire queue.
-      if (Buffer.byteLength(data) + this.output.writableLength > MAX_RPC_REASSEMBLED_BYTES * 2) {
-        this.destroy(new Error("Host write backlog exceeded its bound"));
-        throw new Error("Host write backlog exceeded its bound");
-      }
-      this.output.write(data);
-    }
+    this.#writer.write(this.framed ? this.encoder.encodeFrames(frame) : [`${JSON.stringify(frame)}\n`]);
   }
   request(frame: Frame, id: string = crypto.randomUUID(), timeoutMs = 10_000): Promise<Response> {
     if (this.pending.has(id)) throw new Error(`Request ${id} is already outstanding`);
-    if (Buffer.byteLength(JSON.stringify(frame)) > 16 * 1024 * 1024) {
-      this.destroy();
-      return Promise.reject(new Error("Host write backlog exceeded its bound"));
-    }
     const result = Promise.withResolvers<Response>();
     const timer = timeoutMs > 0 ? setTimeout(() => {
       this.pending.delete(id);
@@ -218,7 +217,10 @@ export class HostChannel extends EventEmitter {
     return result.promise;
   }
   destroy(error?: Error): void {
+    if (error) this.#error = error.message;
     this.input.destroy(error);
     this.output.destroy();
   }
+  peekStderr(): string { return this.#error; }
+  kill(): void { this.disconnect?.(); this.destroy(); }
 }

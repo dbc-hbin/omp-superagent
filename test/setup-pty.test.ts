@@ -399,8 +399,10 @@ Bun.spawn = function (...args) {
         if (native === null) expect(await exists(context.nativeConfig)).toBe(false);
         else expect(await fs.readFile(context.nativeConfig, "utf8")).toBe(nativeOriginal);
       }
-      if (context.nativeDbOriginal === undefined) expect(await exists(context.nativeDb)).toBe(false);
-      else expect(await fs.readFile(context.nativeDb, "utf8")).toBe(context.nativeDbOriginal);
+      if (!memorySaved) {
+        if (context.nativeDbOriginal === undefined) expect(await exists(context.nativeDb)).toBe(false);
+        else expect(await fs.readFile(context.nativeDb, "utf8")).toBe(context.nativeDbOriginal);
+      }
       expect(await fs.readFile(nativeEnv, "utf8")).toBe(nativeEnvBytes);
       expect(await fs.readFile(nativeAuth, "utf8")).toBe(nativeAuthBytes);
       expect(await fs.readFile(nativeModels, "utf8")).toBe(nativeModelsBytes);
@@ -595,12 +597,14 @@ ptyTest("actual traced setup wrapper prepares all messengers privately; explicit
     expect(parseEnv(credentialBytes)).toEqual(secrets);
     expect((await fs.stat(`${context.config}.env`)).mode & 0o777).toBe(0o600);
     const explicit = "pty-explicit-environment-wins";
+    const nativeDbAfterSave = await fs.readFile(context.nativeDb);
     const proof = await doctor(context, { DISCORD_BOT_TOKEN: explicit });
     expect(proof.result.memory).toMatchObject({ status: "enabled", source: "global", backend: "mnemopi" });
     expect(proof.result.platforms).toEqual(["discord", "telegram", "slack"]);
     expect(proof.result.credentials).toEqual(Object.fromEntries(defaultNames.map(name => [name, true])));
     expect(await fs.readFile(context.config, "utf8")).toBe(bytes);
     expect(await fs.readFile(`${context.config}.env`, "utf8")).toBe(credentialBytes);
+    expect(await fs.readFile(context.nativeDb)).toEqual(nativeDbAfterSave);
     const audit = await context.audit();
     for (const [name, value] of Object.entries(secrets)) {
       expect(proof.observed.hashes[name]).toBe(hash(name === "DISCORD_BOT_TOKEN" ? explicit : value));
@@ -889,7 +893,7 @@ ptyTest("existing setup saves only the explicitly consented native profile's bac
     expect(YAML.parse(await fs.readFile(profileConfig, "utf8"))).toEqual({
       memory: { backend: "mnemopi" }, mnemopi: { bank: "preserve-bank" },
     });
-    expect(await exists(path.join(profile, "agent.db"))).toBe(false);
+    expect(await exists(path.join(profile, "agent.db"))).toBe(true);
     expect(await fs.readFile(context.config, "utf8")).toBe(original.config);
     expect(parseEnv(await fs.readFile(`${context.config}.env`, "utf8"))).toEqual({
       [customName]: "pty-refreshed-without-judge-inspection", [unrelatedName]: "pty-unrelated-must-not-load",
@@ -960,6 +964,7 @@ ptyTest("final save preserves concurrent native changes and reports the now-effe
       expect(transcript).not.toContain(credential);
       expect(await fs.readFile(nativePath, "utf8")).toBe(bytes);
       expect(parseEnv(await fs.readFile(`${context.config}.env`, "utf8"))).toEqual({ TELEGRAM_BOT_TOKEN: credential });
+      expect(await exists(context.nativeDb)).toBe(false);
       await context.inert(false, layer === "global");
     } finally { await context.cleanup(); }
   }

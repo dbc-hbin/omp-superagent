@@ -564,7 +564,7 @@ async fn idle(owner: &Owner) -> Result<()> {
     if state.active_commands == 0
         && state.requests.is_empty()
         && state.ui.is_empty()
-        && owner.observations_known(&state)
+        && owner.native_available(&state)
         && value["isSettled"] == true
         && value["isStreaming"] == false
         && value["isCompacting"] == false
@@ -589,7 +589,7 @@ async fn worker_memory(owner: &Owner, command: &mut Command, peer: &Channel) -> 
     let page = owner.worker_memory_page(std::mem::take(&mut command.frame)).await;
     let state = owner.state()?;
     if state.memory_read != Some(false) || state.fenced() || state.active_commands != 0
-        || !state.requests.is_empty() || !state.ui.is_empty() || !owner.observations_known(&state)
+        || !state.requests.is_empty() || !state.ui.is_empty() || !owner.native_available(&state)
     {
         return command.respond(peer, busy("Host is busy (session_busy)"));
     }
@@ -714,12 +714,6 @@ async fn execute(
         }
         "get_journal_cursor" => {
             return Ok(json!({"success": true, "data": {"leafId": owner.journal_cursor().await?}}));
-        }
-        "get_entries" => {
-            owner
-                .observations_flushed()
-                .await
-                .map_err(|_| Error::Unavailable("Durable native observations are unavailable"))?;
         }
         _ => {}
     }

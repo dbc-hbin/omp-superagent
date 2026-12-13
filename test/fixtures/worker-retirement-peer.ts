@@ -20,5 +20,4 @@ await stockHostFixture({
     }
     process.stderr.write("Worker fixture activated\n");
   },
-  shutdown: () => ({ data: { shutdown: true, sessionFile, sessionId } }),
 });

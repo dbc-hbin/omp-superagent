@@ -4,10 +4,11 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize } from "node:path";
-import { resolveSessionLeafId, type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent, type SessionLoadResult } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { Inbound, Lane } from "../contracts";
 import { parseLaneReportResult } from "../lane/lane-report";
+import { nativeBranch, nativePromptDigest, nativeRequestScope, nativeTerminalOutcome } from "../omp/native-outcome";
 
 export interface TopicMatch {
   readonly laneId: string;
@@ -372,7 +373,7 @@ function promptText(content: unknown): string {
 
 export const joinedTopicProvenance = "Input provenance: bound owner topic reply.";
 
-/** OMP journals the RPC completion ID; the fenced request identifies its input. */
+/** The outer controller fence identifies the independently authorized source. */
 function journalRequest(raw: string, lane: Lane) {
   const headers = [...raw.matchAll(/^(`{3,})superagent-runtime-context\nRequest ID: ([^\r\n]{1,512})\n/gm)];
   if (!headers.length) return;
@@ -398,32 +399,7 @@ function journalRequest(raw: string, lane: Lane) {
   if (!manager && !topicReply) return false;
   const fencedManager = manager && leading && closeBeforeText < 0 && !body.slice(0, end).includes(header[1]);
   const joinedTopic = manager && scope[laneIndex + 2] === joinedTopicProvenance && scope[laneIndex + 3]?.startsWith("Brief: ");
-  return { inputId, digest: createHash("sha256").update(inputId).digest("hex").slice(0, 24), manager, fencedManager, topicReply, joinedTopic };
-}
-
-function journalReceipt(data: unknown, lane: Lane) {
-  if (!record(data) || data.sessionId !== lane.sessionId || data.sessionFile !== lane.sessionFile || !record(data.frame)) return;
-  const { id, type, status, agentInvoked } = data.frame;
-  if (typeof id !== "string" || type !== "prompt_result") return;
-  const match = /^sg-([a-f0-9]{24})-([1-9]\d{0,9})$/.exec(id);
-  if (!match || Number(match[2]) > lane.generation) return;
-  return { id, digest: match[1], completed: status === "completed" && agentInvoked === true };
-}
-
-function activeBranch(entries: readonly SessionEntry[]): readonly SessionEntry[] {
-  const byId = new Map(entries.map(entry => [entry.id, entry]));
-  if (byId.size !== entries.length) return [];
-  let id = resolveSessionLeafId(entries);
-  const path: SessionEntry[] = [];
-  while (id !== null) {
-    const entry = byId.get(id);
-    if (!entry) return [];
-    if (entry.type === "reset_boundary") break;
-    path.push(entry);
-    byId.delete(id); // A repeated active ancestor is a corrupt cycle.
-    id = entry.parentId;
-  }
-  return path.reverse();
+  return { inputId, digest: nativePromptDigest(inputId), manager, fencedManager, topicReply, joinedTopic };
 }
 
 function journalBranch({ entries, invalidHeader, malformedRecords }: SessionLoadResult,
@@ -431,10 +407,7 @@ function journalBranch({ entries, invalidHeader, malformedRecords }: SessionLoad
   const [header, ...body] = entries;
   if (invalidHeader || malformedRecords || !record(header) || header.type !== "session" || header.id !== lane.sessionId
     || header.cwd !== lane.cwd) return [];
-  const branch = body.filter((entry): entry is SessionEntry => record(entry) && typeof entry.type === "string" && entry.type !== "session"
-    && typeof entry.id === "string" && nativeId.test(entry.id) && (entry.parentId === null || typeof entry.parentId === "string")
-    && (entry.activeLeafId === undefined || entry.activeLeafId === null || typeof entry.activeLeafId === "string"));
-  return branch.length === body.length ? activeBranch(branch) : [];
+  return nativeBranch(body);
 }
 
 /** Reuse OMP's title-slot aware parser and leaf replay without opening an OMP session. */
@@ -489,12 +462,8 @@ type MatchedTurn = {
   readonly at: number;
   readonly excerpts: readonly [string, ...string[]];
   readonly direct: boolean;
-  readonly digest: string | undefined;
-  readonly ownerRequestId: string | undefined;
-  proposed?: Checkpoint;
   checkpoint?: Checkpoint;
   summaryInWindow?: boolean;
-  receiptSeen?: boolean;
 };
 
 type TopicQuery = {
@@ -505,9 +474,11 @@ type TopicQuery = {
 
 type TopicSelection = { readonly anchors: ReadonlySet<string>; readonly firstWords: ReadonlySet<string> } | { readonly entryId: string };
 type JournalQuery = TopicQuery & { readonly selection: TopicSelection };
-/** Resolve durable owner prose only after verifying its route and the exact completion. */
+/** Resolve durable owner prose only after verifying its route and native request cohort. */
 type OwnerOpening = (lane: Lane, inputId: string, mode: "manager" | "topic" | "joined-topic",
-  hasCompletion: (requestId: string) => boolean) => Promise<{ readonly text: string; readonly requestId: string } | null>;
+  hasCompletion: (requestId: string, requestIds?: readonly string[]) => boolean) => Promise<{
+    readonly text: string; readonly requestId: string; readonly requestIds?: readonly string[];
+  } | null>;
 
 function topicQuery(text: string, receivedAt: number): TopicQuery | null {
   const query = request(text);
@@ -522,21 +493,10 @@ async function matchJournal(entries: readonly SessionEntry[], lane: Lane, query:
   const entryTime = (entry: SessionEntry) => typeof entry.timestamp === "string" && entry.timestamp.length <= 40
     ? Date.parse(entry.timestamp) : NaN;
   const eligible = (at: number) => Number.isFinite(at) && at >= 0 && at <= query.receivedAt;
-  // A steered input can be written before the original completion. Index the
-  // active branch by exact RPC ID instead of letting another turn or receipt
-  // consume the opener's proof. Reports have no such ID; keep their narrower scope.
-  const receipts = new Map<string, { readonly index: number; readonly completed: boolean }>();
-  if (ownerOpening) {
-    for (const [index, entry] of entries.entries()) {
-      if (entry.type !== "custom" || entry.customType !== "rpc_prompt_result" || !eligible(entryTime(entry))) continue;
-      const receipt = journalReceipt(entry.data, lane);
-      if (receipt && !receipts.has(receipt.id)) receipts.set(receipt.id, { index, completed: receipt.completed });
-    }
-  }
   const { selection } = query;
   const spellings = Array.from(query.terms, term => [term, ...Array.from(aliases).filter(([, alias]) => alias === term).map(([stem]) => stem)]);
   let current: MatchedTurn | undefined;
-  for (const [index, entry] of entries.entries()) {
+  for (const entry of entries) {
     const at = entryTime(entry);
     const user = entry.type === "message" && record(entry.message) && entry.message.role === "user" ? entry.message : null;
     // Any later native user turn ends the previous request's checkpoint scope,
@@ -557,19 +517,24 @@ async function matchJournal(entries: readonly SessionEntry[], lane: Lane, query:
       if (request?.manager && !request.fencedManager && !request.joinedTopic) continue;
       const mode = request?.joinedTopic ? "joined-topic" : request?.manager ? "manager" : lane.route.platform === "telegram" ? "topic" : null;
       let ownerText: string;
-      let ownerRequestId: string | undefined;
+      const completed = (requestId: string, requestIds?: readonly string[]) => {
+        const id = /^sg-([a-f0-9]{24})-([1-9]\d{0,9})$/.exec(requestId);
+        if (!request || id?.[1] !== request.digest || Number(id[2]) > lane.generation) return null;
+        const scope = nativeRequestScope(entries, { requestId, requestIds }, { historical: true });
+        if (scope?.[0]?.id !== entry.id) return null;
+        const outcome = nativeTerminalOutcome(scope);
+        return outcome?.status === "completed" && eligible(Date.parse(outcome.timestamp)) ? { scope, outcome } : null;
+      };
+      let completion: ReturnType<typeof completed> = null;
       if (mode !== null) {
         if (!ownerOpening || !request || mode === "topic" && !request.topicReply) continue;
-        const hasCompletion = (id: string) => {
-          const receipt = receipts.get(id);
-          return id.startsWith(`sg-${request.digest}-`) && receipt?.completed === true && receipt.index > index;
-        };
-        const opening = await ownerOpening(lane, request.inputId, mode, hasCompletion);
-        if (opening === null || !hasCompletion(opening.requestId)) continue;
-        ownerRequestId = opening.requestId;
+        const opening = await ownerOpening(lane, request.inputId, mode, (id, ids) => completed(id, ids) !== null);
+        completion = opening && completed(opening.requestId, opening.requestIds);
+        if (!opening || !completion) continue;
         ownerText = opening.text;
       } else {
         ownerText = raw;
+        if (request) completion = completed(`sg-${request.digest}-${lane.generation}`);
       }
       const task = ownerRoutingProse(ownerText).slice(0, MAX_FIELD);
       if (refersToPastTopic(task.slice(0, MAX_QUERY))) continue; // Prior continuation echoes are not independent task evidence.
@@ -579,22 +544,18 @@ async function matchJournal(entries: readonly SessionEntry[], lane: Lane, query:
       const [excerpt, ...alternates] = direct ? [direct] : "entryId" in selection ? [...excerptWindows(clean)]
         : [recalledExcerpt(lines, clean, selection.anchors, selection.firstWords)];
       if (excerpt) {
-        current = { id: entry.id, at, excerpts: [excerpt, ...alternates], direct: !!direct, digest: request?.digest, ownerRequestId };
-        matches.push(current);
-      }
-    } else if (current && entry.type === "custom") {
-      if (entry.customType === "rpc_prompt_result" && !current.receiptSeen) {
-        current.receiptSeen = true;
-        const receipt = journalReceipt(entry.data, lane);
-        if (receipt?.completed && receipt.digest === current.digest
-          && (current.ownerRequestId === undefined || receipt.id === current.ownerRequestId)
-          && current.proposed) current.checkpoint = current.proposed;
-      } else if (entry.customType === "superagent-lane-report" && current.digest && !current.receiptSeen) {
-        const event = parseLaneReportResult({ details: entry.data });
-        if (event?.sessionId === lane.sessionId && event.report.status !== "waiting") {
+        current = { id: entry.id, at, excerpts: [excerpt, ...alternates], direct: !!direct };
+        // Cohort completion can follow steering; a report still belongs only to
+        // its own user turn and must precede the native terminal postcondition.
+        for (const candidate of completion?.scope.slice(1) ?? []) {
+          if (candidate.id === completion?.outcome.entryId || candidate.type === "message" && candidate.message.role === "user") break;
+          if (candidate.type !== "custom" || candidate.customType !== "superagent-lane-report" || !eligible(entryTime(candidate))) continue;
+          const event = parseLaneReportResult({ details: candidate.data });
+          if (event?.sessionId !== lane.sessionId || event.report.status === "waiting") continue;
           const text = visibleLine(event.report.summary, MAX_FIELD).slice(0, CHECKPOINT);
-          if (text) current.proposed = { id: entry.id, at, text };
+          if (text) current.checkpoint = { id: candidate.id, at: entryTime(candidate), text };
         }
+        matches.push(current);
       }
     } else if (current?.direct && within(at) && (entry.type === "compaction" || entry.type === "branch_summary")
       && typeof entry.summary === "string" && matchingExcerpt(visibleLine(entry.summary, MAX_FIELD), query.terms, spellings)) {

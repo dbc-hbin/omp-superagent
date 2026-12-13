@@ -4,11 +4,12 @@ import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as path from "node:path";
 import { EventEmitter, once } from "node:events";
-import { duplexPair, PassThrough, type Duplex } from "node:stream";
+import { duplexPair, PassThrough, Writable, type Duplex } from "node:stream";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry, MAIN_AGENT_ID, type AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { SESSION_ACTIVATION_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { main } from "../src/cli";
 import hostExtension from "../src/host-extension";
 import { MANAGED_ULW_ENV } from "../src/omp/managed-super";
@@ -189,9 +190,11 @@ test("native ownership snapshots resample registration and attachment without tr
     wakeSources = undefined;
     constructor(id: string) {
       this.instanceKey = id;
-      const journal: unknown[] = [];
+      const activationId = crypto.randomUUID();
+      const journal: unknown[] = [{ type: "custom", customType: SESSION_ACTIVATION_CUSTOM_TYPE,
+        id: activationId, parentId: null, timestamp: new Date().toISOString() }];
       this.sessionManager = {
-        getSessionId: () => id, getSessionFile: () => path.join(root, id + ".jsonl"), getLeafId: () => null,
+        getSessionId: () => id, getSessionFile: () => path.join(root, id + ".jsonl"), getLeafId: () => activationId,
         getEntriesView: () => journal, appendCustomEntry: (customType: string, data: unknown) => {
           journal.push({ type: "custom", customType, data });
         },
@@ -272,7 +275,9 @@ test("native ownership snapshots resample registration and attachment without tr
       child.runStartedAt = 1;
       expect(registry.attachSession("child", child as unknown as SessionHandle, childFile, childRef)).toBe(true);
     }
-  })).toMatchObject({ calls: 3, response: { success: true, data: { hasOwnedRunningWork: true } } });
+  })).toMatchObject({ calls: 3, response: { success: true, data: {
+    hasOwnedRunningWork: true, nativeActivationId: head.sessionManager.getLeafId(),
+  } } });
   expect(await read()).toMatchObject({ calls: 1, response: { success: true, data: { hasOwnedRunningWork: true } } });
 
   const removeChild = () => { expect(registry.unregister("child", childRef)).toBe(true); };
@@ -523,13 +528,45 @@ test("out-of-order requests retain explicit identities and duplicate outstanding
   expect(await second).toMatchObject({ id: "second-id", data: { original: "second-id" } });
 });
 
-test("socket writes are bounded and fail rather than retaining an unbounded prompt", async () => {
-  const host = await fixture();
-  const connection = await connect(host.socketPath);
-  cleanups.push(() => connection.close());
-  await expect(connection.request({ type: "prompt", message: "x".repeat(17 * 1024 * 1024) }, "too-large")).rejects.toThrow("backlog");
-  await connection.exited;
-  expect(host.received.some(frame => frame.id === "too-large")).toBe(false);
+test("native and private commands keep their order through SDK output backpressure", async () => {
+  const input = new PassThrough();
+  const chunks: Buffer[] = [];
+  const delivered = Promise.withResolvers<void>();
+  let releaseFirst: (() => void) | undefined;
+  const output = new Writable({ highWaterMark: 1, write(chunk, _encoding, callback) {
+    chunks.push(Buffer.from(chunk));
+    if (!releaseFirst) { releaseFirst = callback; return; }
+    callback();
+    if (Buffer.concat(chunks).toString().includes('"id":"third"')) delivered.resolve();
+  } });
+  const channel = new HostChannel(input, output);
+  const frames = [{ type: "prompt", id: "first", message: "한🙂" },
+    { type: "get_state", id: "second" }, { type: "abort", id: "third" }];
+  try {
+    channel.send(frames[0]!);
+    channel.stdin.write(JSON.stringify(frames[1]) + "\n");
+    channel.send(frames[2]!);
+    releaseFirst!();
+    await delivered.promise;
+    expect(Buffer.concat(chunks).toString().trim().split("\n").map(line => JSON.parse(line))).toEqual(frames);
+  } finally { channel.destroy(); await channel.exited; }
+});
+
+test("SDK output failure rejects outstanding commands without replay", async () => {
+  const input = new PassThrough();
+  const sent: HostFrame[] = [];
+  const output = new Writable({ write(chunk, _encoding, callback) {
+    sent.push(JSON.parse(String(chunk)));
+    callback(sent.length === 2 ? new Error("fixture output refused") : undefined);
+  } });
+  const channel = new HostChannel(input, output);
+  const pending = channel.request({ type: "prompt", message: "uncertain effect" }, "persisted-prompt");
+  channel.stdin.write('{"type":"get_state","id":"native-state"}\n');
+  await expect(pending).rejects.toThrow("Host disconnected");
+  await channel.exited;
+  expect(input.destroyed).toBe(true);
+  expect(sent.map(frame => frame.id)).toEqual(["persisted-prompt", "native-state"]);
+  expect(channel.peekStderr()).toContain("fixture output refused");
 });
 
 test("rejects shared socket directories, permissive sockets, symlinks, and non-sockets", async () => {
@@ -751,11 +788,11 @@ await writeFile(${JSON.stringify(identityPath)}, JSON.stringify({ pid: process.p
 // independently of stdin EOF to exercise fixture custody of both processes.
 await stockHostFixture({
   sessionFile: process.argv[process.argv.indexOf("--session") + 1],
-  state: () => ({ observationHeld: true }),
+  state: () => ({ hasOwnedRunningWork: "unknown" }),
   exit: () => new Promise(() => {}),
 });
 `);
-  await expect(startFixtureHost(launch)).rejects.toThrow("Native owned work or durable observations cannot be authoritatively established");
+  await expect(startFixtureHost(launch)).rejects.toThrow("Native owned work cannot be authoritatively established");
   const { pid, ownerPid }: { pid: number; ownerPid: number } = await Bun.file(identityPath).json();
   expect(pid).not.toBe(ownerPid);
   // Native control remains live even when the owner's shutdown closes its pipes.

@@ -90,8 +90,12 @@ async function checkOwner(mode: "clean" | "child-nonzero") {
     assert.ok(typeof nativePid === "number" && Number.isSafeInteger(nativePid) && nativePid > 1 && nativePid !== ownerPid);
     assert.equal(typeof instanceKey, "string");
     assert.match(instanceKey, /^[0-9a-f-]{36}$/);
+    const nativeJournal = await readFile(sessionFile, "utf8");
+    const nativeActivation = JSON.parse(nativeJournal.trim().split("\n").at(-1)!);
+    assert.equal(nativeActivation.customType, "session_activation");
+    const nativeActivationId: string = nativeActivation.id;
     const state = (busy: boolean) => ({ data: {
-      hostPid: nativePid, adapterOwnerPid: ownerPid, instanceKey, sessionFile, sessionId, loadedSuperkitPath: managedUlwPath,
+      hostPid: nativePid, adapterOwnerPid: ownerPid, instanceKey, sessionFile, sessionId, nativeActivationId, loadedSuperkitPath: managedUlwPath,
       adapterProtocol: "owned-stock-stdio-v1", admitted: false, fixtureAskDialog: true, fixtureNativeProtocol: 2,
       generation: 1, goal: null, hasOwnedRunningWork: false, hasPendingAsyncWork: false,
       isCompacting: false, isSettled: !busy, isStreaming: busy,
@@ -130,7 +134,8 @@ async function checkOwner(mode: "clean" | "child-nonzero") {
     assert.equal(Buffer.byteLength(unicode), 1_305_000);
     assert.equal(createHash("sha256").update(unicode).digest("hex"), "36d8ed470dbaa300724d1f3fabd9884becfbb68f50df6f99869dfd36ca55c844");
 
-    await second.call("shutdown_host", {}, { data: { shutdown: true } });
+    await second.call("shutdown_host", {}, { data: { shutdown: true, sessionId, sessionFile,
+      journalCheckpoint: { activationId: nativeActivationId, leafId: nativeActivationId } } });
     const exitCode = await within(owner.exited, 5_000, "owner did not exit after shutdown");
     assert.equal(exitCode, mode === "clean" ? 0 : 1);
     assert.equal(owner.signalCode, null);
@@ -141,7 +146,7 @@ async function checkOwner(mode: "clean" | "child-nonzero") {
       code: mode === "clean" ? 0 : 23, signal: null, persisted: true, observationsFlushed: true,
       pid: nativePid, ownerPid, sessionId, sessionFile,
     });
-    assert.equal(await readFile(sessionFile, "utf8"), `${JSON.stringify(header)}\n`);
+    assert.equal(await readFile(sessionFile, "utf8"), nativeJournal);
   } finally {
     for (const peer of peers) peer.destroy();
     if (owner) {

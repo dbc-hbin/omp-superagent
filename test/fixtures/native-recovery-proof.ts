@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent";
@@ -13,7 +13,6 @@ interface Event {
   kind: string;
   pid: number;
   inputId?: string;
-  snapshot?: { inputId: string; attemptId: string; evidenceEntryIds: string[] };
 }
 
 export async function runNativeRecoveryProof(options: {
@@ -46,7 +45,7 @@ export async function runNativeRecoveryProof(options: {
     return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map(line => JSON.parse(line));
   };
   const entries = async () => parseSessionEntries(await fs.readFile(main.sessionFile, "utf8"));
-  const recoveryCalls = async (id: string) => (await events()).filter(event => event.kind === "recovery-model" && event.snapshot?.inputId === id);
+  const modelCalls = async (id: string) => (await events()).filter(event => event.kind === "ordinary-model" && event.inputId === id);
   const waitSettled = (label: string) => until(async () => {
     const actual = await head.client.getState();
     return actual.isSettled && !actual.isStreaming && !actual.hasOwnedRunningWork && !actual.hasPendingAsyncWork;
@@ -57,85 +56,82 @@ export async function runNativeRecoveryProof(options: {
   };
 
   await messenger.deliver(headInput("801"));
-  await until(async () => (await recoveryCalls("801")).length === 1, "same HEAD model receives original durable completion evidence");
-  assert.equal(state("801"), "uncertain");
+  await until(async () => (await events()).some(event => event.kind === "original-awaiting-terminal" && event.inputId === "801"),
+    "original native request completes its real tool before the final answer");
+  assert.equal(state("801"), "submitted");
   await messenger.deliver(headInput("802"));
-  await until(() => state("802") === "pending", "later ordinary input is durably held throughout recovery");
+  await until(() => state("802") === "pending", "later ordinary input is durably held while the original native turn runs");
   assert.equal(await fs.readFile(path.join(root, "original-effect-801"), "utf8"), "Original native effect 801\n");
   const during = await head.client.getState();
   assert.equal(during.hostPid, original.hostPid);
   assert.equal(during.sessionId, original.sessionId);
   assert.deepEqual(during.model, original.model);
-  await fs.writeFile(path.join(root, "release-recovery"), "verified queued hold", { mode: 0o600 });
-  await until(() => {
-    const saved = db.query("SELECT value FROM metadata WHERE key='head:recovery:801'").get() as { value: string } | null;
-    const attempt = saved ? JSON.parse(saved.value) as { state: string; decision?: { decision: string } } : null;
-    assert(!(attempt?.state === "settled" && attempt.decision?.decision === "hold"),
-      `Native evidence-backed release was refused: ${saved?.value}`);
-    return state("801") === "done" && state("802") === "done"
-      && messenger.sent.some(output => output.text === "HEAD:802");
-  }, "validated HEAD decision releases later work after its native turn settles");
-  await waitSettled("native recovery and queued reply settle");
-  const decisionEntries = (await entries()).filter(entry => entry.type === "message" && entry.message.role === "assistant")
-    .flatMap(entry => entry.type === "message" && entry.message.role === "assistant"
-      ? entry.message.content.filter(part => part.type === "toolCall" && part.name === "head_recovery") : []);
-  assert.equal(decisionEntries.length, 1, "The actual model must invoke the production recovery tool");
-  const first = (await recoveryCalls("801"))[0]!;
-  assert(first.snapshot?.evidenceEntryIds.length);
-  assert.equal(first.pid, original.hostPid);
-  assert(messenger.sent.some(output => output.sourceId === "801"), "Reconciliation is reported on the original request");
+  await fs.writeFile(path.join(root, "release-original-801"), "verified queued hold", { mode: 0o600 });
+  await until(() => state("801") === "done" && state("802") === "done"
+    && messenger.sent.some(output => output.id === "801:answer" && output.text === "HEAD:801")
+    && messenger.sent.some(output => output.text === "HEAD:802"),
+  "native SDK outcome restores the original answer and releases later work");
+  await waitSettled("original and queued native replies settle");
+  assert.equal((await modelCalls("801")).length, 2, "Only the original tool and answer model calls run");
+  assert.equal((await events()).filter(event => event.kind === "dropped-terminal" && event.inputId === "801").length, 1);
   assert(messenger.sent.every(output => JSON.stringify(output.route) === JSON.stringify(route)));
   const originalOutputs = messenger.sent.filter(output => output.sourceId === "801").map(output => output.id);
+  assert.equal(originalOutputs.filter(id => id === "801:answer").length, 1);
   await messenger.deliver(headInput("801"));
   await status("810");
-  await waitSettled("duplicate delivery and status leave recovery settled");
-  assert.equal((await recoveryCalls("801")).length, 1);
+  await waitSettled("duplicate delivery and status leave the original outcome settled");
+  assert.equal((await modelCalls("801")).length, 2);
   assert.deepEqual(messenger.sent.filter(output => output.sourceId === "801").map(output => output.id), originalOutputs,
-    "Duplicate ingress and lifecycle reads cannot resend a reconciliation notification");
+    "Duplicate ingress and lifecycle reads cannot resend the original answer");
 
   await messenger.deliver(headInput("803"));
-  await until(() => state("803") === "uncertain", "lost admission remains uncertain without a native receipt");
+  await until(() => state("803") === "uncertain", "lost admission remains uncertain without an original native request");
   await messenger.deliver(headInput("804"));
-  await until(() => state("804") === "pending", "missing original receipt fences ordinary work");
-  await waitSettled("missing receipt does not create speculative native execution");
+  await until(() => state("804") === "pending", "missing original native admission fences ordinary work");
+  await waitSettled("missing admission does not create speculative native execution");
   await status("811");
   assert.equal(state("803"), "uncertain");
   assert.equal(state("804"), "pending");
-  assert.equal((await recoveryCalls("803")).length, 0);
+  assert.equal((await modelCalls("803")).length, 0);
   assert(messenger.sent.some(output => output.sourceId === "811" && output.text.includes('"803"')));
   assert.equal((await events()).filter(event => event.kind === "unadmitted-prompt").length, 1);
   await messenger.deliver(input("812", "/resolve 803"));
-  await until(() => state("803") === "cancelled" && state("804") === "done", "owner escape hatch remains usable after automatic hold");
+  await until(() => state("803") === "cancelled" && state("804") === "done", "owner discard releases missing admission without replay");
 
+  {
+    using effectsDb = new Database(path.join(root, "coordination.sqlite"), { strict: true });
+    effectsDb.query("INSERT INTO gateway_effects(id,operation,arguments,state) VALUES (?,?,?,'attempted')").run(
+      "recovery-ambiguous-send", "send", JSON.stringify([{ sourceId: "805", text: "PRIVATE_EFFECT_PAYLOAD" }]));
+  }
   await messenger.deliver(headInput("805"));
-  await until(async () => (await recoveryCalls("805")).length === 1, "restricted recovery reaches adversarial tool call");
-  await waitSettled("blocked recovery tool ends its isolated native turn");
+  await until(async () => state("805") === "uncertain"
+    && (await events()).some(event => event.kind === "dropped-terminal" && event.inputId === "805"),
+  "original native completion survives a lost response with unresolved external effects");
+  await waitSettled("original request settles while its external effect remains uncertain");
   await messenger.deliver(headInput("806"));
   await status("813");
   assert.equal(state("805"), "uncertain");
   assert.equal(state("806"), "pending");
-  assert.equal(await fs.stat(path.join(root, "unauthorized-recovery-write")).then(() => true, error => {
-    if (error.code === "ENOENT") return false;
-    throw error;
-  }), false, "Recovery must not execute a model-requested filesystem mutation");
-  assert.equal((await recoveryCalls("805")).length, 1);
+  assert.equal((await modelCalls("805")).length, 2);
+  assert.equal(await fs.readFile(path.join(root, "original-effect-805"), "utf8"), "Original native effect 805\n");
+  assert(!messenger.sent.some(output => output.id === "805:answer" || output.text.includes("PRIVATE_EFFECT_PAYLOAD")));
+  const effect = () => db.query("SELECT state,result FROM gateway_effects WHERE id='recovery-ambiguous-send'").get();
+  assert.deepEqual(effect(), { state: "attempted", result: null });
   await messenger.deliver(input("814", "/resolve 805"));
-  await until(() => state("805") === "cancelled" && state("806") === "done", "manual resolution releases rejected recovery without replay");
-  await waitSettled("all original and control requests settle");
+  await until(() => state("805") === "cancelled" && state("806") === "done", "owner discard releases unresolved effects without replay");
+  await waitSettled("all original requests settle");
+  assert.deepEqual(effect(), { state: "attempted", result: null });
 
   const journal = await entries();
-  const denied = journal.flatMap(entry => entry.type === "message" && entry.message.role === "toolResult"
-    && entry.message.toolCallId.startsWith("recovery-escape:") ? [entry.message] : []);
-  assert.equal(denied.length, 1, "The real native executor must record the recovery tool restriction");
-  assert.equal(denied[0]!.isError, true);
-  assert.match(JSON.stringify(denied[0]!.content), /recovery/i);
-  const originalRequests = requestIds(journal);
-  assert.deepEqual(originalRequests, ["801", "802", "804", "805", "806"], "No lost original prompt is replayed");
+  assert.deepEqual(requestIds(journal), ["801", "802", "804", "805", "806"], "No lost original prompt is replayed");
+  assert.equal(journal.filter(entry => entry.type === "message" && entry.message.role === "user").length, 5,
+    "Recovery adds no model control turn");
+  assert(!journal.some(entry => entry.type === "message" && entry.message.role === "assistant"
+    && entry.message.content.some(part => part.type === "toolCall" && part.name === "head_recovery")));
   const effects = journal.flatMap(entry => entry.type === "message" && entry.message.role === "toolResult"
     && entry.message.toolCallId.startsWith("original-effect:") ? [entry.message] : []);
   assert.equal(effects.length, 2);
   assert(effects.every(effect => !effect.isError));
-  assert.equal(await fs.readFile(path.join(root, "original-effect-805"), "utf8"), "Original native effect 805\n");
   assert.deepEqual(db.query("SELECT id FROM lanes").all(), [], "Recovery creates no independent lane or supervisor");
   const final = await head.client.getState();
   assert.equal(final.hostPid, original.hostPid);

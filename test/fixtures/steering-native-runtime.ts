@@ -133,7 +133,12 @@ export async function nativeSteeringRuntime(): Promise<void> {
     }
     connections.add(connection);
     connection.onFrame(frame => {
-      trace.push({ sequence: ++sequence, socketPath, frame: structuredClone(frame),
+      // Query responses repeat the entire journal; retain their status, not a
+      // fresh transcript copy per poll. Native events remain complete for assertions.
+      const recorded = frame.type === "response" ? {
+        type: frame.type, id: frame.id, command: frame.command, success: frame.success,
+      } : frame;
+      trace.push({ sequence: ++sequence, socketPath, frame: structuredClone(recorded),
         ...(frame.type === "prompt_result" || frame.type === "session_settled"
           ? { inputStates: inputStates() } : {}) });
     });

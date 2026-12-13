@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
@@ -324,24 +323,16 @@ const LAUNCH_MARKER = "MANAGED_ULW_LAUNCH ";
 const LAUNCH_ERROR_MARKER = "MANAGED_ULW_LAUNCH_ERROR ";
 
 async function launchPhase<T>(deadline: number, message: string, run: (assertActive: () => void) => Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let timedOut = false;
+  const { withTimeout } = await import("@oh-my-pi/pi-utils/async");
+  let finished = false;
   const assertActive = () => {
-    if (timedOut || performance.now() >= deadline) throw new Error(message);
+    if (finished || performance.now() >= deadline) throw new Error(message);
   };
   try {
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        // Once reported, timeout is final even if a caller observes the clock
-        // before the absolute deadline (timer granularity or rounding).
-        timedOut = true;
-        reject(new Error(message));
-      }, Math.max(0, Math.ceil(deadline - performance.now())));
-    });
-    const result = await Promise.race([timeout, run(assertActive)]);
+    const result = await withTimeout(run(assertActive), Math.max(0, Math.ceil(deadline - performance.now())), message);
     assertActive();
     return result;
-  } finally { clearTimeout(timer); }
+  } finally { finished = true; }
 }
 
 /** Snapshot native discovery in the exact environment the installed CLI will use. */
@@ -693,17 +684,8 @@ export async function updateManagedUlw(options: ManagedUlwOptions = {}): Promise
   const root = rootFor(options, manifest);
   await mkdir(dirname(root), { recursive: true });
   await initialize(root);
-  const lock = new Database(join(root, "update.sqlite"));
-  lock.exec("PRAGMA busy_timeout=0");
-  const deadline = Date.now() + manifest.commandTimeoutMs * 4;
-  try {
-    for (;;) {
-      try { lock.exec("BEGIN IMMEDIATE"); break; }
-      catch (error) {
-        if (!(error instanceof Error) || !/locked|busy/i.test(error.message) || Date.now() >= deadline) throw error;
-        await Bun.sleep(25);
-      }
-    }
+  const { withFileLock } = await import("@oh-my-pi/pi-utils/file-lock");
+  return withFileLock(join(root, "update"), async () => {
     let stage: string | undefined;
     let upstreamRevision: string | null = null;
     let upstreamReleaseTag: string | null = null;
@@ -798,7 +780,6 @@ export async function updateManagedUlw(options: ManagedUlwOptions = {}): Promise
       // Never delete an immutable revision or any path outside this invocation's
       // exclusively-created staging directory.
       if (stage) await rm(stage, { recursive: true, force: true });
-      lock.exec("ROLLBACK");
     }
-  } finally { lock.close(); }
+  }, { retries: Math.ceil(manifest.commandTimeoutMs * 4 / 25) + 1, retryDelayMs: 25 });
 }

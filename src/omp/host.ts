@@ -7,10 +7,7 @@ import * as path from "node:path";
 import { Readable, type Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import {
-  RpcClient,
-  type RpcAgentProcess,
-} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
+import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { RPC_GOAL_CONTINUATION_MODE } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
 import { HostChannel, PR_REVIEW_GITHUB_ENV, PR_REVIEW_SYSTEM_PROMPT, type HostResponse, type HostState } from "./host-protocol";
 import { requireHostOwner } from "./host-owner-path";
@@ -23,8 +20,6 @@ import { activeManagedUlw, managedUlwLaunch, MANAGED_ULW_ENV, MANAGED_ULW_FIXTUR
 
 const CONNECT_TIMEOUT_MS = 5_000;
 const START_TIMEOUT_MS = 30_000;
-const MAX_PENDING_BYTES = 16 * 1024 * 1024;
-const MAX_PENDING_WRITES = 4096;
 export const PR_REVIEW_INPUT_PREFIX = "Static PR review input:\n";
 
 // These settings are scoped to the private launch overlay. In particular no
@@ -118,62 +113,6 @@ async function socketIdentity(socketPath: string): Promise<Stats> {
   return stat;
 }
 
-/** RpcClient owns framing, negotiation, correlation, and events. This only carries bytes. */
-class SocketProcess implements RpcAgentProcess {
-  readonly stdout: ReadableStream<Uint8Array>;
-  readonly exited: Promise<number>;
-  readonly stdin: RpcAgentProcess["stdin"];
-  readonly #pending = new Set<(error: Error) => void>();
-  #error = "";
-
-  constructor(readonly input: Readable, readonly output: Writable, readonly disconnect: (error?: Error) => void) {
-    // Node and Bun publish incompatible getReader overloads for the same WHATWG stream.
-    this.stdout = Readable.toWeb(input) as unknown as ReadableStream<Uint8Array>;
-    const { promise, resolve } = Promise.withResolvers<number>();
-    this.exited = promise;
-    input.once("close", () => {
-      const error = new Error(this.#error || "RPC socket disconnected; request outcome may be unknown");
-      for (const reject of this.#pending) reject(error);
-      resolve(this.#error ? 1 : 0);
-    });
-    input.on("error", error => { this.#error = error.message; });
-    if (input !== (output as NodeJS.EventEmitter)) output.on("error", error => { this.#error = error.message; });
-    this.stdin = { write: data => this.#write(data) };
-  }
-
-  peekStderr(): string { return this.#error; }
-
-  // RpcClient.stop() is a detach operation for this transport, never a host signal.
-  kill(): void { this.disconnect(); }
-
-  #write(data: string | Uint8Array): Promise<void> {
-    if (this.output.destroyed || !this.output.writable) {
-      return Promise.reject(new Error("RPC socket is disconnected"));
-    }
-    const bytes = typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
-    if (this.output.writableLength + bytes > MAX_PENDING_BYTES || this.#pending.size >= MAX_PENDING_WRITES) {
-      return Promise.reject(new Error("RPC socket write backlog exceeded its bound"));
-    }
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
-    const finish = (error?: Error | null) => {
-      if (!this.#pending.delete(finish)) return;
-      clearTimeout(timer);
-      if (error) reject(error);
-      else resolve();
-    };
-    const timer = setTimeout(() => {
-      const error = new Error("RPC socket write timed out; request outcome may be unknown");
-      finish(error);
-      this.disconnect(error);
-    }, CONNECT_TIMEOUT_MS);
-    timer.unref();
-    this.#pending.add(finish);
-    try { this.output.write(data, finish); }
-    catch (error) { finish(error instanceof Error ? error : new Error(String(error))); }
-    return promise;
-  }
-}
-
 class AdapterClient extends RpcClient {
   override async getState(): Promise<HostState> {
     return await super.getState() as HostState;
@@ -189,11 +128,15 @@ export class HostConnection {
   get localIdentity() { return this.#localIdentity; }
   #close: Promise<void> | undefined;
 
-  private constructor(transport: SocketProcess) {
+  private constructor(transport: HostChannel) {
     this.exited = transport.exited.then(() => {});
-    this.#channel = new HostChannel(transport.input, transport.output);
+    this.#channel = transport;
     this.#channel.on("frame", frame => this.#emit(frame));
-    this.client = new AdapterClient({ spawn: () => transport });
+    const stdout = Readable.toWeb(transport.input) as unknown as ReadableStream<Uint8Array>;
+    this.client = new AdapterClient({ spawn: () => ({
+      stdin: transport.stdin, stdout, exited: transport.exited,
+      peekStderr: () => transport.peekStderr(), kill: () => transport.kill(),
+    }) });
   }
 
   static async connect(socketPath: string, timeoutMs = CONNECT_TIMEOUT_MS): Promise<HostConnection> {
@@ -213,7 +156,7 @@ export class HostConnection {
    * again in the native handshake on this exact SSH stream, before sending any input. */
   static async fromWorker(input: Readable, output: Writable, disconnect: () => void,
     expected: { pid: number; sessionId: string; sessionFile: string }) {
-    const connection = new HostConnection(new SocketProcess(input, output, disconnect));
+    const connection = new HostConnection(new HostChannel(input, output, false, disconnect));
     const timeout = setTimeout(disconnect, CONNECT_TIMEOUT_MS);
     try {
       const state = await connection.#handshake();
@@ -249,7 +192,7 @@ export class HostConnection {
   static async #open(socketPath: string, timeoutMs: number, managed: boolean) {
     const before = await socketIdentity(socketPath);
     const socket = net.createConnection(socketPath);
-    const transport = new SocketProcess(socket, socket, error => socket.destroy(error));
+    const transport = new HostChannel(socket, socket);
     const connection = new HostConnection(transport);
     const timeout = setTimeout(() => socket.destroy(new Error("RPC socket connection/identity probe timed out")), timeoutMs);
     timeout.unref();

@@ -13,7 +13,8 @@ import { offlineMnemopi } from "./fixtures/native-memory";
 import { renderReplyVoice, replyVoiceProfile } from "../src/omp/soul";
 import { Store } from "../src/storage/store";
 import type { RecoveryJournalOwner } from "../src/runtime/head-recovery";
-import { record, recoveryEvidenceFromReply, restartPromptReceipt, successful } from "../src/runtime/native-frames";
+import { record, recoveryEvidenceFromReply, restartPromptOutcome, successful } from "../src/runtime/native-frames";
+import { nativePromptDigest } from "../src/omp/native-outcome";
 import { nativeDefaultModelEvidence, readModelJournal } from "../src/runtime/model-journal";
 
 const nativeTest = process.env.OMP_SUPERAGENT_NATIVE_TEST === "1" ? test : test.skip;
@@ -187,52 +188,42 @@ nativeTest("stock journal reads retain recovery proof across large tool output a
       if (leafId !== null && typeof leafId !== "string") throw new Error("Invalid fixture cursor");
       return leafId;
     };
-    const prove = async (label: string, owner: RecoveryJournalOwner, requestId: string) => {
+    const binding = { sessionId: state.sessionId, sessionFile: options.sessionFile };
+    const prompt = async (requestId: string, message: string, agentInvoked = true): Promise<RecoveryJournalOwner> => {
+      const owner = { ...binding, cursor: await cursor(), requestId, nativePromptDigest: nativePromptDigest(message) };
+      const completion = observe(host, frame => frame.type === "prompt_result" && frame.id === requestId);
+      try {
+        expect(await host.request({ type: "prompt", message }, requestId)).toMatchObject({ success: true });
+        expect(await completion.promise).toMatchObject({ status: "completed", agentInvoked, sessionSettled: true });
+      } finally { completion.cancel(); }
+      return owner;
+    };
+    const prove = async (label: string, owner: RecoveryJournalOwner, completed = true) => {
       const response = await host.request({ type: "get_entries" });
       const data = successful(response, "read restart evidence");
       if (!Array.isArray(data.entries)) throw new Error("Missing fixture entries");
-      expect(restartPromptReceipt(data.entries, state, requestId)?.status).toBe("completed");
+      expect(restartPromptOutcome(data.entries, owner)?.status).toBe(completed ? "completed" : undefined);
       const evidence = recoveryEvidenceFromReply(response, owner, "read fixture evidence");
-      if (owner.requestId === requestId) expect(evidence).toMatchObject({ outcome: "done" });
+      if (completed) expect(evidence).toMatchObject({ outcome: "done" });
       else expect(evidence).toBeNull();
-      if (label === "large-tool") {
-        expect(Buffer.byteLength(JSON.stringify(data))).toBeGreaterThan(5 * 1024 * 1024);
-      }
+      if (label === "large-tool") expect(Buffer.byteLength(JSON.stringify(data))).toBeGreaterThan(5 * 1024 * 1024);
       return evidence;
     };
-    const binding = { sessionId: state.sessionId, sessionFile: options.sessionFile };
-    const first = { ...binding, cursor: await cursor(), requestId: "recovery-control" };
-    await checkpoint(host, "recovery-control", first.requestId);
-    await prove("near-empty", first, first.requestId);
+    const first = await prompt("recovery-control", "Native recovery near an empty journal");
+    await prove("near-empty", first);
+    const mixed = await prompt("recovery-with-foreign-data", "/fixture-recovery-evidence", false);
+    await prove("local-command-has-no-native-turn", mixed, false);
+    await prove("foreign-only", { ...mixed, requestId: "foreign-only", nativePromptDigest: nativePromptDigest("Foreign request") }, false);
+    const afterForeign = await prompt("after-foreign-data", "Native recovery after foreign extension metadata");
+    await prove("foreign-metadata-before-cursor", afterForeign);
 
-    const mixed = { ...binding, cursor: await cursor(), requestId: "recovery-with-foreign-data" };
-    const mixedCompletion = observe(host, frame => frame.type === "prompt_result" && frame.id === mixed.requestId);
-    try {
-      expect(await host.request({ type: "prompt", message: "/fixture-recovery-evidence" }, mixed.requestId)).toMatchObject({ success: true });
-      expect(await mixedCompletion.promise).toMatchObject({ status: "completed", agentInvoked: false, sessionSettled: true });
-    } finally { mixedCompletion.cancel(); }
-    await prove("malformed-foreign", mixed, mixed.requestId);
-    await prove("foreign-only", { ...mixed, requestId: "foreign-only" }, mixed.requestId);
-
-    const large = { ...binding, cursor: await cursor(), requestId: "recovery-large" };
-    const largeCompletion = observe(host, frame => frame.type === "prompt_result" && frame.id === large.requestId);
-    try {
-      expect(await host.request({ type: "prompt", message: "[native-recovery-payload]" }, large.requestId)).toMatchObject({ success: true });
-      expect(await largeCompletion.promise).toMatchObject({ status: "completed", agentInvoked: true, sessionSettled: true });
-    } finally { largeCompletion.cancel(); }
-    expect(await prove("large-tool", large, large.requestId)).toMatchObject({ settledToolFreeError: false, toolFreeFailure: false });
-    const historyId = "recovery-old-history";
-    const settled = observe(host, f => f.type === "prompt_result" && f.id === historyId);
-    try {
-      expect(await host.request({ type: "prompt", message: "/fixture-recovery-evidence large-history" }, historyId)).toMatchObject({ success: true });
-      expect(await settled.promise).toMatchObject({ status: "completed" });
-    } finally { settled.cancel(); }
-    const scoped = { ...binding, cursor: await cursor(), requestId: "after-history" };
+    const large = await prompt("recovery-large", "[native-recovery-payload]");
+    expect(await prove("large-tool", large)).toMatchObject({ settledToolFreeError: false, toolFreeFailure: false });
+    await prompt("recovery-old-history", "/fixture-recovery-evidence large-history", false);
+    const scoped = await prompt("after-history", "Native recovery after unrelated historical output");
     expect(typeof scoped.cursor).toBe("string");
-    await checkpoint(host, "after-history", scoped.requestId);
     const all = await host.request({ type: "get_entries" });
-    const original = recoveryEvidenceFromReply(all, scoped, "read all evidence");
-    expect(original).toMatchObject({ outcome: "done" });
+    expect(recoveryEvidenceFromReply(all, scoped, "read all evidence")).toMatchObject({ outcome: "done" });
     expect(recoveryEvidenceFromReply(all, { ...scoped, cursor: "missing-fixture-cursor" }, "read missing evidence")).toBeNull();
     expect(Buffer.byteLength(JSON.stringify(successful(all, "measure evidence")))).toBeGreaterThan(1024 * 1024);
     expect(await host.request({ type: "shutdown_host" })).toMatchObject({ success: true });
@@ -513,6 +504,7 @@ nativeTest("actual OMP preserves approvals and structured owner decisions across
     connections.add(first);
     const initial = await first.client.getState();
     expect(initial.hostPid).toBe(child.pid);
+    expect(typeof initial.nativeActivationId).toBe("string");
     expect(initial.sessionFile).toBe(options.sessionFile);
     expect(initial.model).toMatchObject({ provider: "socket-host-smoke", id: "local" });
     for (const entry of managedEntries) {
@@ -540,7 +532,7 @@ nativeTest("actual OMP preserves approvals and structured owner decisions across
     connections.add(second);
     const reattached = await second.client.getState();
     expect(reattached).toMatchObject({ sessionId: initial.sessionId, sessionFile: options.sessionFile, hostPid: child.pid,
-      adapterOwnerPid: initial.adapterOwnerPid, journalCursorVersion: 1 });
+      adapterOwnerPid: initial.adapterOwnerPid, nativeActivationId: initial.nativeActivationId, journalCursorVersion: 1 });
     await assertResidentFixtureOwner(root, { nativePid: child.pid, ownerPid: reattached.adapterOwnerPid });
     expect(reattached.pendingUiRequests).toContainEqual(expect.objectContaining({ id: dialog.id, message: "original-approval-token" }));
     expect(await second.request({ type: "shutdown_host" }, "native-still-refused-shutdown")).toMatchObject({ success: false, code: "session_busy" });
@@ -561,8 +553,8 @@ nativeTest("actual OMP preserves approvals and structured owner decisions across
     if (!journal.success || journal.command !== "get_entries") throw new Error("Stock journal query failed");
     const leaf = parseSessionEntries(await fs.readFile(options.sessionFile, "utf8"))
       .find(entry => entry.type !== "session" && entry.id === journal.data.leafId);
-    expect(leaf).toMatchObject({ type: "custom", customType: "rpc_prompt_result", data: {
-      sessionId: initial.sessionId, frame: { id: "native-checkpoint-after", status: "completed" },
+    expect(leaf).toMatchObject({ type: "custom", customType: RECORD_TYPE, data: {
+      sessionId: initial.sessionId, phase: "checkpoint", token: "after-answer",
     } });
     expect(cursor).toEqual({ type: "response", command: "get_journal_cursor", id: "native-cursor-after-reattach",
       success: true, data: { leafId: journal.data.leafId } });
@@ -709,6 +701,11 @@ nativeTest("actual OMP preserves approvals and structured owner decisions across
     expect((await fs.stat(options.sessionFile)).size).toBeGreaterThan(0);
     const entries = parseSessionEntries(await fs.readFile(options.sessionFile, "utf8"));
     expect(entries[0]).toMatchObject({ type: "session", id: initial.sessionId });
+    expect(entries).toContainEqual(expect.objectContaining({
+      type: "custom", id: initial.nativeActivationId, customType: "session_activation",
+    }));
+    expect(entries.some(entry => entry.type === "custom"
+      && (entry.customType === "rpc_agent_start" || entry.customType === "rpc_prompt_result"))).toBe(false);
     const header = entries.find(entry => entry.type === "session");
     expect(await fs.realpath(header!.cwd)).toBe(await fs.realpath(cwd));
     const records = entries.filter(entry => entry.type === "custom" && entry.customType === RECORD_TYPE)
@@ -749,7 +746,7 @@ nativeTest("actual OMP preserves approvals and structured owner decisions across
     } finally { await legacy.close(); }
     await expect(startHost({ ...options, sessionFile: legacyFile, socketPath: path.join(root, "legacy.sock"),
       env: { ...options.env, OMP_DAEMON_DIR: path.join(root, "empty-daemon") } }))
-      .rejects.toThrow("Native owned work or durable observations cannot be authoritatively established; residency remains held");
+      .rejects.toThrow("Native owned work cannot be authoritatively established; residency remains held");
     succeeded = true;
   } catch (cause) {
     const tail = await fs.readFile(options.logPath, "utf8").then(text => text.slice(-16_384), () => "<native log unavailable>");

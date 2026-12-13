@@ -1,11 +1,9 @@
 use std::{
-    collections::HashMap,
     fs::{self, OpenOptions},
     future::Future,
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -21,18 +19,16 @@ const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) struct ExitVerification {
     #[serde(flatten)]
     pub(crate) host: ExitingHost,
-    pub(crate) instance_key: Option<Value>,
-    pub(crate) run_ordinal: u64,
-    pub(crate) observation_failure: bool,
-    #[serde(serialize_with = "serialize_observations")]
-    pub(crate) expected_observations: HashMap<String, Arc<Value>>,
+    pub(crate) native_activation_id: String,
+    pub(crate) journal_checkpoint: Option<NativeCheckpoint>,
+    pub(crate) native_drain_complete: bool,
 }
 
-fn serialize_observations<S: serde::Serializer>(
-    frames: &HashMap<String, Arc<Value>>, serializer: S,
-) -> Result<S::Ok, S::Error> {
-    frames.iter().map(|(id, frame)| (id, frame.as_ref()))
-        .collect::<HashMap<_, _>>().serialize(serializer)
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativeCheckpoint {
+    pub(crate) activation_id: String,
+    pub(crate) leaf_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -66,6 +62,7 @@ struct Receipt {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ExitProof {
     Verified,
+    Reaped,
     Unconfirmed(&'static str),
     TimedOut(&'static str),
 }
@@ -83,10 +80,14 @@ impl ExitVerification {
         let verification: Verification = serde_json::from_value(
             result.context("journal could not be read or verified")?,
         ).context("journal verification did not return its result")?;
-        let proof = if verification.persisted && verification.observations_flushed {
-            ExitProof::Verified
+        let proof = if verification.persisted && self.native_drain_complete {
+            if verification.observations_flushed {
+                ExitProof::Verified
+            } else {
+                ExitProof::Reaped
+            }
         } else {
-            ExitProof::Unconfirmed("native journal or observations unconfirmed")
+            ExitProof::Unconfirmed("native activation or channel drain unconfirmed")
         };
         let receipt = Receipt { host: self.host, verification };
         let socket_path = socket_path.to_owned();

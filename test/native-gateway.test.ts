@@ -6,7 +6,9 @@ const nativeTest = process.env.OMP_SUPERAGENT_NATIVE_TEST === "1" ? test : test.
 const scenarios = ["create", "valid", "failed", "skipped", "interrupted", "recovery", "chat-observations"] as const;
 for (const scenario of scenarios) {
   const chatObservations = scenario === "chat-observations";
-  const testName = chatObservations
+  const testName = scenario === "recovery"
+    ? "native SDK outcome recovery restores original answers and holds unresolved admission or external effects without replay"
+    : chatObservations
     ? "ordinary owner chat runs native presence, PR/CI and lane observation tools on the original routes"
     : `production Gateway native preset startup (${scenario}) preserves setup state, queued input and actual head ownership`;
   nativeTest(testName, () => runNativeGatewayProof({

@@ -9,6 +9,7 @@ import { loadConfig } from "../src/config/config";
 import { routeKey, type Inbound, type Lane, type OutputRecord, type Route } from "../src/contracts";
 import { gatewayCall } from "../src/gateway/gateway-protocol";
 import type { GatewayStatus } from "../src/gateway/gateway-wire";
+import { nativePromptDigest } from "../src/omp/native-outcome";
 import { assertResidentFixtureOwner, waitForFixtureProcessExit } from "./fixtures/host-fixture-processes";
 import { offlineMnemopi } from "./fixtures/native-memory";
 import { gatewayFixture, until, type Head } from "./fixtures/native-rust-gateway";
@@ -93,15 +94,21 @@ async function verifyJournal(fixture: Fixture, owner: JournalIdentity, expected:
   assert.deepEqual(journal.prompts.map(({ sourceId, route }) => ({ sourceId, route })),
     expected.turns.map(({ input }) => ({ sourceId: input.id, route: routeKey(input.route) })));
   assert.deepEqual(journal.replies, expected.turns.map(({ answer }) => answer));
-  const receipts = ledger(fixture, db => journal.prompts.map(({ requestId }) => {
+  ledger(fixture, db => journal.prompts.forEach(({ requestId, outcome }) => {
     assert(requestId);
-    const input = db.query<{ request_id: string | null; state: string }, [string]>(
-      "SELECT request_id,state FROM inputs WHERE id=?",
+    const input = db.query<{ request_id: string | null; state: string; generation: number; target: string }, [string]>(
+      "SELECT request_id,state,generation,target FROM inputs WHERE id=?",
     ).get(requestId);
     assert(input?.state === "done" && input.request_id, `Missing native admission for ${requestId}`);
-    return { id: input.request_id, status: "completed", sessionId: owner.sessionId, sessionFile: owner.sessionFile };
+    assert.equal(input.request_id, `sg-${nativePromptDigest(requestId)}-${input.generation}`);
+    const saved = db.query<{ value: string }, [string]>("SELECT value FROM metadata WHERE key=?")
+      .get(`${input.target === "main" ? "head-native-owner" : "lane-observation-owner"}:${requestId}`);
+    assert(saved, `Missing native source binding for ${requestId}`);
+    const admitted = JSON.parse(saved.value);
+    assert(admitted.requestId === input.request_id && admitted.sessionId === owner.sessionId
+      && admitted.sessionFile === owner.sessionFile, `Native source ownership differs for ${requestId}`);
+    assert.equal(outcome?.status, "completed", `Native request did not complete for ${requestId}`);
   }));
-  assert.deepEqual(journal.results, receipts, `Native prompt results differ for ${owner.sessionFile}`);
   return journal;
 }
 

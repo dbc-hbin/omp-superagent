@@ -1,4 +1,4 @@
-import { chmod, realpath, writeFile } from "node:fs/promises";
+import { appendFile, chmod, realpath, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { HostChannel, type Frame } from "../../src/omp/host-protocol";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -24,13 +24,16 @@ export async function stockHostFixture(options: {
   sessionFile: string;
   state?: () => Frame;
   handle?: (command: Frame, channel: HostChannel) => Promise<Frame | undefined> | Frame | undefined;
-  shutdown?: (channel: HostChannel) => Promise<Frame | undefined> | Frame | undefined;
+  shutdown?: (channel: HostChannel, checkpoint: Frame) => Promise<Frame | undefined> | Frame | undefined;
   exit?: () => Promise<void>;
   beforeReady?: () => Promise<void>;
   activated?: () => Promise<Frame | undefined | void>;
   connected?: () => void;
 }): Promise<void> {
   const sessionId = options.sessionId ?? await readSessionHeaderId(options.sessionFile);
+  const nativeActivationId = crypto.randomUUID();
+  await appendFile(options.sessionFile, `${JSON.stringify({ type: "custom", id: nativeActivationId,
+    parentId: null, timestamp: new Date().toISOString(), customType: "session_activation" })}\n`);
   const profile: NativeProfileBinding | null = JSON.parse(process.env[NATIVE_PROFILE_ENV] ?? "null");
   if (profile) {
     const { getAgentDir, findSessionFiles } = await import("@oh-my-pi/pi-coding-agent");
@@ -40,7 +43,7 @@ export async function stockHostFixture(options: {
     }, profile);
   }
   const state = () => ({
-    sessionId, sessionFile: options.sessionFile, isSettled: true,
+    sessionId, sessionFile: options.sessionFile, nativeActivationId, isSettled: true,
     isStreaming: false, isCompacting: false, hasPendingAsyncWork: false, queuedMessageCount: 0,
     goal: null, ...options.state?.(),
   });
@@ -63,19 +66,20 @@ export async function stockHostFixture(options: {
     channel.on("frame", (command: Frame) => {
       void (async () => {
         if (command.type === "shutdown_host") {
-          const result = await options.shutdown?.(channel);
+          const checkpoint = { data: { shutdown: true, sessionId, sessionFile: options.sessionFile,
+            journalCheckpoint: { activationId: nativeActivationId, leafId: nativeActivationId } } };
+          const result = await options.shutdown?.(channel, checkpoint);
           if (result === undefined && options.shutdown) return;
-          respond(channel, command, result ?? { data: { shutdown: true } });
+          respond(channel, command, result ?? checkpoint);
         } else if (command.type === "snapshot") {
-          respond(channel, command, { data: { ...state(), hostPid: process.pid, generation: 1,
+          respond(channel, command, { data: { hasOwnedRunningWork: false, ...state(), hostPid: process.pid, generation: 1,
             loadedSuperkitPath: process.env.OMP_SUPERAGENT_MANAGED_ULW_PATH,
             nativeProfile: profile?.profile,
             settingsScope: "session", modelSettings: { modelRoles: {}, defaultThinkingLevel: "high" },
-            hasOwnedRunningWork: false, mutationHeld: false, admitted: false, postPromptWork: false } });
+            mutationHeld: false, admitted: false, postPromptWork: false } });
         } else if (command.type === "activate") {
           respond(channel, command, await options.activated?.() ?? { data: {} });
-        } else if (command.type === "observe") respond(channel, command, { data: {} });
-        else if (command.type === "set_model_preset")
+        } else if (command.type === "set_model_preset")
           respond(channel, command, { data: { name: command.name, preset: command.preset, settingsScope: "session" } });
         else respond(channel, command, { success: false, error: "Unsupported fixture control" });
       })();
