@@ -327,7 +327,7 @@ describe("durable coordination store", () => {
       ]);
     });
 
-  test("queue state snapshots preserve payload identity, order and legacy decoding errors", () => {
+  test("queue state snapshots preserve payload identity and order for unsupported workflow history", () => {
     const { store, path } = fixture();
     for (const [id, target] of [["z-first", "main"], ["other", null], ["a-last", "main"], ["done", "main"]] as const)
       store.receive(inbound(id), target);
@@ -336,11 +336,11 @@ describe("durable coordination store", () => {
     db.run("UPDATE inputs SET state = 'uncertain', data = json_set(data,'$.id','old-payload-id') WHERE id = 'a-last'");
     const expected: ReturnType<Store["queueStates"]> = [{ id: "z-first", state: "pending" }, { id: "old-payload-id", state: "uncertain" }];
     expect(store.queueStates("main")).toEqual(expected);
-    db.run("UPDATE inputs SET data = json_set(data,'$.workflow',json(?)) WHERE id = 'a-last'", [JSON.stringify({ name: "unknown" })]);
-    expect(() => store.inputs("main")).toThrow("Unknown stored workflow identity");
-    expect(() => store.queueStates("main")).toThrow("Unknown stored workflow identity");
-    db.run("UPDATE inputs SET data = json_set(data,'$.workflow.name','ulw') WHERE id = 'a-last'");
-    expect(store.queueStates("main")).toEqual(expected);
+    for (const name of ["unknown", "ulw"]) {
+      db.run("UPDATE inputs SET data = json_set(data,'$.workflow',json(?)) WHERE id = 'a-last'", [JSON.stringify({ name })]);
+      expect(store.inputs("main")).toMatchObject(expected.map(input => ({ ...input, workflow: null })));
+      expect(store.queueStates("main")).toEqual(expected);
+    }
   });
 
   test("interrupted preparation is durable and evidence snapshots expose no gateway arguments, result or token", () => {
@@ -935,7 +935,7 @@ describe("durable coordination store", () => {
     const metadata = { [`handoff-source:${handoff.id}`]: original.id };
     expect(store.receive(handoff, managed.id, metadata, workflow)).toBe(true);
     expect(store.receive(handoff, managed.id, metadata, workflow)).toBe(false);
-    for (const changed of [null, { ...workflow, name: "super-loop" as const }, { ...workflow, reason: "A different choice" },
+    for (const changed of [null, { ...workflow, name: "super-run" as const }, { ...workflow, reason: "A different choice" },
       { ...workflow, sourceId: "foreign" }, { ...workflow, provenance: "user" as const }]) {
       expect(() => store.receive(handoff, managed.id, metadata, changed)).toThrow("Workflow identity conflict");
     }
@@ -950,51 +950,62 @@ describe("durable coordination store", () => {
     expect(reopened.input(original.id)?.text).toBe(original.text);
   });
 
-  test("reads pre-SUPER rows without requeueing a handoff or reinterpreting previously ordinary text", () => {
-    const { store, path } = fixture();
-    const managed = admitLane(store);
-    const pendingBeforeUpgrade = store.inputs(managed.id, "pending");
-    const original = { ...inbound("old-workflow-source", route({ threadId: "old-source" })), text: "/ulw-plan inspect",
-      attachments: [{ id: "file", name: "reference.txt", size: 12, contentType: "text/plain",
-        url: "https://cdn.discordapp.com/attachments/1/2/reference.txt?ex=original" }] };
-    const handoff = { ...original, id: "old-workflow-handoff", route: managed.route, text: "Plan only the bounded change" };
-    const ordinary = { ...inbound("old-ordinary-text"), text: "super-plan change the repository" };
-    const userActivation = { name: "ulw-plan", reason: "Original invocation", sourceId: original.id, provenance: "user" as const };
-    const headActivation = { ...userActivation, reason: "Typed planning handoff", provenance: "head" as const };
-    store.close();
-    const oldDb = new Database(path);
-    try {
-      const insert = oldDb.query("INSERT INTO inputs(id, data, target, state, request_id, generation) VALUES (?, ?, ?, ?, ?, ?)");
-      insert.run(original.id, JSON.stringify({ ...original, workflow: userActivation }), "main", "pending", null, null);
-      insert.run(handoff.id, JSON.stringify({ ...handoff, workflow: headActivation }), managed.id, "submitted", "old-ticket", 7);
-      insert.run(ordinary.id, JSON.stringify(ordinary), "main", "done", "ordinary-ticket", 1);
-      const source = oldDb.query("INSERT INTO metadata(key, value) VALUES (?, ?)");
-      source.run(`user-source:${original.id}`, "true");
-      source.run(`handoff-source:${handoff.id}`, original.id);
-      source.run(`user-source:${ordinary.id}`, "true");
-    } finally {
-      oldDb.close();
-    }
-    const reopened = open(path);
-    expect(reopened.input(original.id)).toMatchObject({ ...original, workflow: { ...userActivation, name: "super-plan" } });
-    expect(reopened.input(handoff.id)).toMatchObject({ ...handoff, workflow: { ...headActivation, name: "super-plan" },
-      target: managed.id, state: "submitted", requestId: "old-ticket", generation: 7 });
-    expect(reopened.input(ordinary.id)).toMatchObject({ ...ordinary, workflow: null, state: "done", requestId: "ordinary-ticket" });
-    expect(reopened.receive(ordinary, "main")).toBe(false);
-    expect(() => reopened.receive(ordinary, "main", {}, { ...userActivation, name: "super-plan", sourceId: ordinary.id })).toThrow("Workflow identity conflict");
-    expect(reopened.receive(handoff, "main", {}, { ...headActivation, name: "super-plan" })).toBe(false);
-    expect(() => reopened.receive(handoff, managed.id, {}, { ...headActivation, name: "super-loop" })).toThrow("Workflow identity conflict");
-    expect(reopened.inputs(managed.id, "pending")).toEqual(pendingBeforeUpgrade);
-    const refreshed = { ...original, attachments: [{ ...original.attachments[0]!, url: "https://cdn.discordapp.com/attachments/1/2/reference.txt?ex=refreshed" }] };
-    expect(reopened.receive(refreshed, "main", {}, { ...userActivation, name: "super-plan" })).toBe(false);
-    const onDisk = new Database(path, { readonly: true });
-    try {
-      const data = onDisk.query<{ data: string }, [string]>("SELECT data FROM inputs WHERE id = ?");
-      expect(JSON.parse(data.get(original.id)!.data)).toEqual({ ...refreshed, workflow: userActivation });
-      expect(JSON.parse(data.get(handoff.id)!.data)).toEqual({ ...handoff, workflow: headActivation });
-      expect(JSON.parse(data.get(ordinary.id)!.data)).toEqual(ordinary);
-    } finally {
-      onDisk.close();
+  test("retired workflow records cancel pending work, retain submitted receipts and preserve immutable history", () => {
+    for (const name of ["ulw-plan", "super-loop"]) {
+      const { store, path } = fixture();
+      const managed = admitLane(store);
+      const pendingBeforeUpgrade = store.inputs(managed.id, "pending");
+      const original = { ...inbound("retired-source"), text: `/${name} inspect` };
+      const handoff = { ...original, id: "retired-handoff", route: managed.route, text: "Inspect the bounded change" };
+      const completed = inbound("retired-completed");
+      const ordinary = { ...inbound("old-ordinary-text"), text: "super-plan was an ordinary heading" };
+      const workflow = { name, reason: "Original selection", sourceId: original.id, provenance: "user" };
+      const handoffWorkflow = { ...workflow, provenance: "head" };
+      store.close();
+      const oldDb = new Database(path);
+      try {
+        const insert = oldDb.query("INSERT INTO inputs(id,data,target,state,request_id,generation) VALUES (?,?,?,?,?,?)");
+        insert.run(original.id, JSON.stringify({ ...original, workflow }), "main", "pending", null, null);
+        insert.run(handoff.id, JSON.stringify({ ...handoff, workflow: handoffWorkflow }), managed.id, "submitted", "native-ticket", 7);
+        insert.run(completed.id, JSON.stringify({ ...completed, workflow }), "main", "done", "completed-ticket", 1);
+        insert.run(ordinary.id, JSON.stringify(ordinary), "main", "done", "ordinary-ticket", 1);
+        const metadata = oldDb.query("INSERT INTO metadata(key,value) VALUES (?,?)");
+        metadata.run(`user-source:${original.id}`, "true");
+        metadata.run(`handoff-source:${handoff.id}`, original.id);
+      } finally { oldDb.close(); }
+      const reopened = open(path);
+      expect(reopened.input(original.id)).toMatchObject({ ...original, workflow: null, state: "cancelled" });
+      expect(reopened.input(handoff.id)).toMatchObject({ ...handoff, workflow: null,
+        target: managed.id, state: "submitted", requestId: "native-ticket", generation: 7 });
+      expect(reopened.input(completed.id)).toMatchObject({ ...completed, workflow: null, state: "done", requestId: "completed-ticket" });
+      expect(reopened.input(ordinary.id)).toMatchObject({ ...ordinary, workflow: null, state: "done" });
+      expect(reopened.output(`${original.id}:workflow-retired`)).toMatchObject({
+        sourceId: original.id, route: original.route, text: expect.stringContaining("대기 작업을 취소"),
+      });
+      expect(reopened.receive(original, "main")).toBe(false);
+      expect(reopened.receive(handoff, managed.id)).toBe(false);
+      expect(reopened.receive(completed, "main")).toBe(false);
+      expect(() => reopened.receive(original, "main", {}, {
+        ...workflow, name: "super-plan", provenance: "user",
+      })).toThrow("Workflow identity conflict");
+      expect(reopened.inputs(managed.id, "pending")).toEqual(pendingBeforeUpgrade);
+      // A delayed observed native result can still settle its exact original receipt.
+      expect(reopened.settle(handoff.id, "done", { id: "native-answer", text: "Observed native completion" })).toBe(true);
+      expect(reopened.input(handoff.id)).toMatchObject({ state: "done", requestId: "native-ticket", generation: 7 });
+      expect(reopened.input(`report:${handoff.id}`)?.text).toContain("Observed native completion");
+      const onDisk = new Database(path, { readonly: true });
+      try {
+        const data = onDisk.query<{ data: string }, [string]>("SELECT data FROM inputs WHERE id=?");
+        expect(JSON.parse(data.get(original.id)!.data)).toEqual({ ...original, workflow });
+        expect(JSON.parse(data.get(handoff.id)!.data)).toEqual({ ...handoff, workflow: handoffWorkflow });
+        expect(JSON.parse(data.get(completed.id)!.data)).toEqual({ ...completed, workflow });
+        expect(JSON.parse(data.get(ordinary.id)!.data)).toEqual(ordinary);
+      } finally { onDisk.close(); }
+      reopened.close();
+      const again = open(path);
+      expect(again.input(original.id)?.state).toBe("cancelled");
+      expect(again.input(handoff.id)?.state).toBe("done");
+      expect(again.outputs().filter(output => output.id === `${original.id}:workflow-retired`)).toHaveLength(1);
     }
   });
 
@@ -1002,7 +1013,7 @@ describe("durable coordination store", () => {
     const { store } = fixture();
     const managed = admitLane(store);
     const source = inbound("actual-user");
-    const workflow = { name: "super-loop" as const, sourceId: source.id, reason: "Original invocation", provenance: "user" as const };
+    const workflow = { name: "super-run" as const, sourceId: source.id, reason: "Original invocation", provenance: "user" as const };
     store.receive(source, "main", { [`user-source:${source.id}`]: "true" }, workflow);
     const copied = { ...source, id: "copied", workflow };
     store.receive(copied, managed.id);

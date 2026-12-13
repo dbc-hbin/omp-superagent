@@ -943,13 +943,6 @@ async fn execute(
             let mut state = owner.state()?;
             state.requests.remove(&id);
             state.retire_worker_result_prompt(&id, false);
-        } else if response["data"]["agentInvoked"] == false {
-            // Native already accepted the command. A lost durable observation
-            // is not a rejection and must not invite a replay.
-            owner
-                .prompt_acknowledged(&id)
-                .await
-                .map_err(|_| Error::Disconnected)?;
         }
     }
     Ok(response)

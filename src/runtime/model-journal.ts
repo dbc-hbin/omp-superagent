@@ -1,9 +1,8 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { resolveRoutedModelSelector } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { LaneModel } from "../contracts";
 import { LANE_MODEL_PROMOTION_RECEIPT } from "../omp/host-protocol";
-import { codingModels, isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
+import { isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
 import { record, successful, type RuntimeHost } from "./native-frames";
 
 type JournaledModelChange = {
@@ -18,8 +17,6 @@ type ModelJournal = {
   readonly changes: JournaledModelChange[];
   readonly promotionReceipt?: unknown;
 };
-
-type ModelJournalQuery = { readonly kind: "default" } | { readonly kind: "fallback"; readonly after?: string };
 
 /** Prefer exact catalog IDs over optional native selector suffixes, never a prefix match. */
 function recordedModel(selector: string, catalog: unknown[]): LaneModel | undefined {
@@ -38,11 +35,10 @@ function modelChange(id: string, { model, role, resolvedModelIsFallback }: Recor
 }
 
 /** Interpret the exact stock response on its active branch. */
-function modelJournal({ entries, leafId }: Record<string, unknown>, query: ModelJournalQuery): ModelJournal | null {
+function modelJournal({ entries, leafId }: Record<string, unknown>): ModelJournal | null {
   if (!Array.isArray(entries)) return null;
   if (leafId === null && entries.length === 0) return { leaf: null, changes: [] };
   if (typeof leafId !== "string" || !leafId) return null;
-  const after = query.kind === "fallback" ? query.after : undefined;
   const byId = new Map<string, Record<string, unknown>>();
   for (const value of entries) {
     const entry = record(value);
@@ -52,17 +48,12 @@ function modelJournal({ entries, leafId }: Record<string, unknown>, query: Model
   const changes: JournaledModelChange[] = [];
   const branch: Record<string, unknown>[] = [];
   const seen = new Set<string>();
-  let crossed = after === undefined;
   let cursor: string | null = leafId;
   while (cursor !== null) {
     const entry = byId.get(cursor);
     if (!entry || seen.has(cursor) || (entry.parentId !== null && (typeof entry.parentId !== "string" || !entry.parentId))) return null;
     seen.add(cursor);
     branch.push(entry);
-    if (cursor === after) {
-      if (!changes.length) return null; // The newest model entry must be strictly after the boundary.
-      crossed = true;
-    }
     if (entry.type === "model_change") {
       const change = modelChange(cursor, entry);
       if (!change) return null;
@@ -70,22 +61,18 @@ function modelJournal({ entries, leafId }: Record<string, unknown>, query: Model
     }
     cursor = entry.parentId;
   }
-  if (!crossed) return null;
   let promotionReceipt: unknown;
-  if (query.kind === "default") {
-    const saved = changes.find(change => (change.role ?? "default") === "default");
-    if (saved) {
-      const index = branch.findIndex(entry => entry.id === saved.id);
-      promotionReceipt = branch.slice(0, index).find(entry => entry.type === "custom"
-        && entry.customType === LANE_MODEL_PROMOTION_RECEIPT && record(entry.data).entryId === saved.id)?.data;
-    }
+  const saved = changes.find(change => (change.role ?? "default") === "default");
+  if (saved) {
+    const index = branch.findIndex(entry => entry.id === saved.id);
+    promotionReceipt = branch.slice(0, index).find(entry => entry.type === "custom"
+      && entry.customType === LANE_MODEL_PROMOTION_RECEIPT && record(entry.data).entryId === saved.id)?.data;
   }
   return { leaf: leafId, changes, promotionReceipt };
 }
 
-export async function readModelJournal(connection: Pick<RuntimeHost, "request">, query: ModelJournalQuery,
-  operation: string): Promise<ModelJournal | null> {
-  return modelJournal(successful(await connection.request({ type: "get_entries" }), operation), query);
+export async function readModelJournal(connection: Pick<RuntimeHost, "request">, operation: string): Promise<ModelJournal | null> {
+  return modelJournal(successful(await connection.request({ type: "get_entries" }), operation));
 }
 
 /** Read the configured default; the caller still fences against a moving native leaf. */
@@ -116,33 +103,4 @@ export async function nativeDefaultModelEvidence(journal: ModelJournal | null, r
     }
   }
   return { leaf, selected };
-}
-
-/** Check the fallback chain on the exact active branch, not unrelated journal rows. */
-export async function recordedFallbackEvidence(journal: ModelJournal | null, models: {
-  readonly configured: LaneModel;
-  readonly actual: LaneModel;
-  readonly readCatalog: () => Promise<unknown[]>;
-}): Promise<{ readonly leaf: string; readonly entryId: string } | null> {
-  if (!journal || journal.leaf === null) return null;
-  const { leaf, changes } = journal;
-  // Consecutive flagged retry hops belong to the same configured selection.
-  // An unflagged ephemeral change can also be context promotion, not retry.
-  const firstNonRetry = changes.findIndex(change =>
-    change.role !== EPHEMERAL_MODEL_CHANGE_ROLE || change.resolvedModelIsFallback !== true);
-  if (firstNonRetry < 1) return null;
-  const configured = changes[firstNonRetry];
-  // A fresh flagged retry may follow an unflagged row on the configured
-  // model after cooldown. That row is only the source, never the evidence
-  // that another model is permitted now.
-  if ((configured.role !== undefined && configured.role !== "default" && configured.role !== EPHEMERAL_MODEL_CHANGE_ROLE)
-    || configured.resolvedModelIsFallback === true) return null;
-  const catalog = await models.readCatalog();
-  const available = codingModels(catalog);
-  if (!available.some(candidate => sameLaneModel(candidate, models.configured))
-    || !available.some(candidate => sameLaneModel(candidate, models.actual))
-    || !sameLaneModel(recordedModel(configured.model, catalog), models.configured)) return null;
-  const latest = changes[0];
-  if (!sameLaneModel(recordedModel(latest.model, catalog), models.actual)) return null;
-  return { leaf, entryId: latest.id };
 }

@@ -5,7 +5,7 @@ import { readManagedUlwPackage } from "./managed-super";
 import { superkitWorkflows } from "./superkit-skills";
 
 const supportedCommands = [
-  "super", "superstack", "ulw", ...superkitWorkflows.flatMap(([command, legacy]) => [command, legacy]),
+  "super", "superstack", ...superkitWorkflows,
 ] as const;
 type ManagedPackage = ReturnType<typeof readManagedUlwPackage>;
 type ExtensionRunner = NonNullable<AgentSession["extensionRunner"]>;
@@ -22,12 +22,6 @@ function sessionPackage(session: AgentSession, path: string): ManagedPackage {
   const selected = readManagedUlwPackage(path);
   selectedPackages.set(session, selected);
   return selected;
-}
-
-function liveRunner(session: AgentSession): ExtensionRunner | undefined {
-  const runner = session.extensionRunner;
-  return runner && typeof runner.getLoadedExtensions === "function" && typeof runner.isExtensionActive === "function"
-    ? runner : undefined;
 }
 
 function activeManagedExtensions(runner: ExtensionRunner, { packagePath, extensionFiles }: ManagedPackage) {
@@ -47,7 +41,7 @@ export async function verifyHostSuperkit(session: AgentSession, selected: string
   if (!selected) throw new Error("Managed omp-superkit launch path is missing");
   const managed = sessionPackage(session, selected);
   const missingModule = () => {
-    const runner = liveRunner(session);
+    const runner = session.extensionRunner;
     if (!runner) throw new Error("Installed OMP cannot report its active extensions");
     const active = new Set(activeManagedExtensions(runner, managed).map(({ file }) => file));
     return managed.extensionFiles.find(file => !active.has(file));
@@ -63,8 +57,8 @@ export async function verifyHostSuperkit(session: AgentSession, selected: string
 
 /** Only attest dispatch winners owned by active manifest modules. */
 export function managedSuperkitCommandNames(session: AgentSession, verifiedPackagePath: string): readonly string[] {
-  const runner = liveRunner(session);
-  if (!runner || typeof runner.getCommand !== "function") return [];
+  const runner = session.extensionRunner;
+  if (!runner) return [];
   const active = activeManagedExtensions(runner, sessionPackage(session, verifiedPackagePath));
   return supportedCommands.filter(name => {
     const winner = runner.getCommand(name);

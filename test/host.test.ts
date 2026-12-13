@@ -16,7 +16,6 @@ import { buildHostArgs, connect, HostConnection, HostStartError, startHost, type
 import { HostChannel, HostRequestTimeout, indexServiceCompletions, serviceGenerationKey } from "../src/omp/host-protocol";
 import { assertResidentFixtureOwner, stopHostFixtures, waitForFixtureProcessExit } from "./fixtures/host-fixture-processes";
 import { writeStockHostExecutable } from "./fixtures/stock-host";
-import { hostOwnerExecutable } from "../src/omp/host-owner-path";
 import { offlineMnemopi } from "./fixtures/native-memory";
 
 test("adapter correlation times out without replay and still observes a late original response", async () => {
@@ -172,6 +171,7 @@ test("native ownership snapshots resample registration and attachment without tr
     readonly extensionRunner = {
       getLoadedExtensions: () => [{ path: "fixture", resolvedPath: path.join(managed, "index.ts") }],
       isExtensionActive: () => true,
+      getCommand: () => undefined,
     };
     readonly agent = {};
     readonly instanceKey: string;
@@ -192,7 +192,7 @@ test("native ownership snapshots resample registration and attachment without tr
       const journal: unknown[] = [];
       this.sessionManager = {
         getSessionId: () => id, getSessionFile: () => path.join(root, id + ".jsonl"), getLeafId: () => null,
-        getEntries: () => journal, appendCustomEntry: (customType: string, data: unknown) => {
+        getEntriesView: () => journal, appendCustomEntry: (customType: string, data: unknown) => {
           journal.push({ type: "custom", customType, data });
         },
         ensureOnDisk: async () => {}, flushSync() {},
@@ -898,7 +898,7 @@ test("wake preparation never recreates, follows a symlink to, or adopts a differ
       path.resolve(import.meta.dir, "../src/host-sdk-helper.ts"), "launch"], {
       cwd: root, env: { HOME: root, PATH: process.env.PATH, PI_CODING_AGENT_DIR: agentDir },
       stdin: Buffer.from(JSON.stringify(discovery) + "\n" + JSON.stringify({ options: launch, args, configPath,
-        processBackend: "daemon", headHibernationSessionId: expected, expectedNativeProfile })),
+        headHibernationSessionId: expected, expectedNativeProfile })),
       stdout: "ignore", stderr: "ignore", timeout: 5_000,
     });
     return child.exited;
@@ -915,38 +915,3 @@ test("wake preparation never recreates, follows a symlink to, or adopts a differ
   await fs.writeFile(launch.sessionFile, header(expected));
   expect(await prepare()).toBe(0);
 }, 20_000);
-
-test("repeated Host starts reuse the executable inspection and prepare in one helper spawn", async () => {
-  const roots = [await directory(true), await directory(true)];
-  const executable = path.join(roots[0]!, "host.ts");
-  await writeStockHostExecutable(executable, `
-import { recordHostFixture } from ${JSON.stringify(path.resolve(import.meta.dir, "fixtures/host-fixture-processes.ts"))};
-import { stockHostFixture } from ${JSON.stringify(path.resolve(import.meta.dir, "fixtures/stock-host.ts"))};
-recordHostFixture(process.env.TEST_HOST_FIXTURE_ROOT);
-await stockHostFixture({ sessionFile: process.argv[process.argv.indexOf("--session") + 1] });
-`);
-  const helper = [process.execPath, "--no-env-file", path.resolve(import.meta.dir, "../src/host-sdk-helper.ts"), "launch"];
-  const spawned: string[][][] = [];
-  const spy = spyOn(Bun, "spawn");
-  try {
-    for (const root of roots) {
-      spy.mockClear();
-      const launch = { ...options(root), command: [executable] };
-      launch.env = { ...launch.env, TEST_HOST_FIXTURE_ROOT: root };
-      await startFixtureHost(launch);
-      // node:child_process launches the resident owner through Bun.spawn's
-      // options form; its argv ends in a fresh private manifest path.
-      spawned.push(spy.mock.calls.map(([command]) => Array.isArray(command) ? command
-        : [(command as unknown as { cmd: string[] }).cmd[0]!]));
-      expect(await Bun.file(launch.sessionFile).exists()).toBe(true);
-    }
-  } finally { spy.mockRestore(); }
-  // Before: three CLI probes, launch discovery, session preparation and the
-  // owner on every start (6 spawns). Now the probes run once per executable
-  // identity and one helper both discovers the launch and prepares the
-  // session: 5 spawns for the first start, 2 for each later one.
-  expect(spawned).toEqual([
-    [[executable, "--version"], [executable, "--help"], [executable, "ps", "--help"], helper, [hostOwnerExecutable]],
-    [helper, [hostOwnerExecutable]],
-  ]);
-}, 60_000);

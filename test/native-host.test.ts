@@ -374,7 +374,7 @@ for (const role of ["lane", "head"] as const) {
         try {
           const readCatalog = async (): Promise<never> => { throw new Error("The model promotion receipt must own selection"); };
           const ordinary = await nativeDefaultModelEvidence(
-            await readModelJournal(runtimePeer, { kind: "default" }, "read selected model"), readCatalog, "fixture");
+            await readModelJournal(runtimePeer, "read selected model"), readCatalog, "fixture");
           expect(ordinary.selected).toEqual(chosen);
           expect(await runtimePeer.request({ type: "get_journal_cursor" })).toMatchObject({ success: true, data: { leafId: ordinary.leaf } });
         } finally { await runtimePeer.close(); }
@@ -458,9 +458,9 @@ nativeTest("stock OpenAI transport sends ephemeral reply voice exactly once and 
     }
     expect(await pending).toMatchObject({ success: true, id: "held-input", data: { agentInvoked: false } });
     const heldEntries = parseSessionEntries(await fs.readFile(options.sessionFile, "utf8"));
-    expect(heldEntries).toContainEqual(expect.objectContaining({
+    expect(heldEntries).not.toContainEqual(expect.objectContaining({
       type: "custom", customType: "rpc_prompt_result",
-      data: expect.objectContaining({ frame: { type: "prompt_result", id: "held-input", status: "completed", agentInvoked: false } }),
+      data: expect.objectContaining({ frame: expect.objectContaining({ id: "held-input" }) }),
     }));
     for (const [id, message, eligible] of [
       ["silent", "/fixture-state local-command", true],

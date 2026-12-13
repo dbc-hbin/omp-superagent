@@ -63,7 +63,7 @@ impl LifecycleConfig {
 pub(super) async fn inspect_omp(
     config: &LifecycleConfig,
     environment: &BTreeMap<OsString, OsString>,
-) -> Result<(Vec<String>, &'static str)> {
+) -> Result<Vec<String>> {
     use nix::unistd::{AccessFlags, access};
     let (program, tail) = config
         .command
@@ -101,16 +101,8 @@ pub(super) async fn inspect_omp(
         "Installed stock OMP is missing RPC, session, extension, or model capabilities"
     );
     let process_help = omp_probe(&path, environment, &["ps", "--help"], OPERATION_TIMEOUT).await?;
-    let backend = match (
-        has_flag(&process_help, "--global"),
-        has_flag(&process_help, "--signal"),
-    ) {
-        (true, false) => "broker",
-        (false, true) => "daemon",
-        (true, true) | (false, false) => {
-            anyhow::bail!("Installed stock OMP process ownership interface is unrecognized")
-        }
-    };
+    ensure!(has_flag(&process_help, "--signal") && !has_flag(&process_help, "--global"),
+        "Installed stock OMP requires the daemon process interface (OMP 19 or later)");
     let path = if path.is_absolute() {
         path
     } else {
@@ -121,7 +113,7 @@ pub(super) async fn inspect_omp(
         .into_string()
         .map_err(|_| anyhow::anyhow!("OMP executable path is not UTF-8"))?;
     let command = std::iter::once(path).chain(tail.iter().cloned()).collect();
-    Ok((command, backend))
+    Ok(command)
 }
 
 fn has_flag(help: &str, flag: &str) -> bool {

@@ -77,9 +77,7 @@ async fn native_stdout_waits_for_frame_and_byte_capacity_without_losing_observat
             "success": true, "data": {"agentInvoked": false}});
         let query_response = json!({"type": "response", "command": "get_entries", "id": "query",
             "success": true, "data": {"entries": []}});
-        let mut frames = vec![error.clone(), late_error, terminal.clone()];
-        frames.insert(if frame_limited { 3 } else { 0 }, no_agent_response.clone());
-        frames.push(query_response.clone());
+        let frames = vec![error.clone(), late_error, terminal.clone(), no_agent_response.clone(), query_response.clone()];
         let (reads, mut read_count) = watch::channel(0);
         let stdout = Stdout {
             frames: frames
@@ -117,23 +115,16 @@ async fn native_stdout_waits_for_frame_and_byte_capacity_without_losing_observat
                 json!({"success": true, "data": {"entryId": "first"}}),
             )
             .await;
-        let durable_ids = if frame_limited {
-            ["client-active", "client-no-agent"]
-        } else {
-            ["client-no-agent", "client-active"]
-        };
-        for id in durable_ids {
-            let observation = lifecycle.frame().await;
-            assert_eq!(observation["type"], "observe");
-            assert_eq!(observation["frame"]["id"], id);
-            assert_eq!(observation["runOrdinal"], 1);
-            lifecycle
-                .reply(
-                    &observation,
-                    json!({"success": true, "data": {"entryId": id}}),
-                )
-                .await;
-        }
+        let observation = lifecycle.frame().await;
+        assert_eq!(observation["type"], "observe");
+        assert_eq!(observation["frame"]["id"], "client-active");
+        assert_eq!(observation["runOrdinal"], 1);
+        lifecycle
+            .reply(
+                &observation,
+                json!({"success": true, "data": {"entryId": "client-active"}}),
+            )
+            .await;
         assert_eq!(
             no_agent.response(Some(REQUEST_TIMEOUT)).await.unwrap(),
             no_agent_response
@@ -147,7 +138,6 @@ async fn native_stdout_waits_for_frame_and_byte_capacity_without_losing_observat
             .await
             .unwrap()
             .unwrap();
-        owner.prompt_acknowledged("no-agent").await.unwrap();
 
         let mut error = error;
         error["id"] = json!("client-active");

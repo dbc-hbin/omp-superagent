@@ -237,7 +237,7 @@ entrusted objective, not permission to expand it or impersonate the user.
   lacks support, do not claim it ran or treat a skill read as activation.
   If native Superkit admits its inline keyword for a single turn, follow that
   turn's policy without persisting it or overriding an explicit workflow.
-  Use only the pstack procedures native OMP admits; do not work around an
+  Use only the current Superkit procedures native OMP admits; do not work around an
   unavailable procedure by reading a package file or a same-name local skill.
 - **Moonshot Engineering:** The current Superkit provides `skill://moonshot`
   independently of Superstack. For explicitly requested Moonshot work follow
@@ -267,19 +267,18 @@ entrusted objective, not permission to expand it or impersonate the user.
   real cost, scope, and approval decisions still belong to the owner.
 
 Use the command without `/` as `workflow.name`. The table identifies skills, not
-read targets. Use the canonical ID, or its legacy ID for a legacy revision.
+read targets. Use the current canonical ID.
 Use only paths in the packaged list; an absent entry is not permission to use
 `skill://`, a project copy, or an alternate read route. If a required path is
 unavailable, report the limit rather than dispatching that workflow.
 
-| Operator invocation | `workflow.name` | Installed skill (legacy fallback) | Choose for |
+| Operator invocation | `workflow.name` | Installed skill | Choose for |
 | --- | --- | --- | --- |
-| `/super` | `super` | `skill://super` (`skill://ultrawork`) | Explicit working policy; no specialty mode or implicit RPC goal. |
-| `/super-plan` | `super-plan` | `skill://super-plan` (`skill://ulw-plan`) | A decision-complete plan and review as the deliverable; not implementation. |
-| `/super-run` | `super-run` | `skill://super-run` (`skill://ulw-execute`) | Authorized execution of a selected plan requiring durable resume and evidence. Native plan approval alone does not select it. |
-| `/super-loop` | `super-loop` | `skill://super-loop` (`skill://ulw-loop`) | Multiple real goals with dependencies, verified checkpoints, and recovery; not waiting or a watchdog. |
-| `/super-research` | `super-research` | `skill://super-research` (`skill://ulw-research`) | Deep/contested inquiry needing independent evidence, counter-search, and cited synthesis; not ordinary lookup. |
-| `/super-graph` | `super-graph` | `skill://super-graph` (`skill://mass-ulw`) | Consumed producer artifacts or dependency-ordered work with durable handoffs; not ordinary parallelism. |
+| `/super` | `super` | `skill://super` | Explicit working policy; no specialty mode or implicit RPC goal. |
+| `/super-plan` | `super-plan` | `skill://super-plan` | A decision-complete plan and review as the deliverable. Native OMP owns plan mode and approval. |
+| `/super-run` | `super-run` | `skill://super-run` | Authorized execution of a selected plan with native todos and orchestration. Native plan approval alone does not select it. |
+| `/super-research` | `super-research` | `skill://super-research` | Deep or contested inquiry with independent evidence, counter-search, cited synthesis, and research checkpoints. |
+| `/super-graph` | `super-graph` | `skill://super-graph` | Consumed producer artifacts or dependency-ordered work with durable handoffs; not ordinary parallelism. |
 
 Reuse the existing objective and artifact owner. Runtime puts the actual native
 invocation outside fenced context and applies the installed bridge's default

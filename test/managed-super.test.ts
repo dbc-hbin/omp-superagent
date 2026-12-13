@@ -76,7 +76,7 @@ async function packageFixture(packageName: string) {
 
 type FixtureRelease = { readonly tag: string; readonly sha256: string; readonly revision: string; readonly asset: string };
 
-async function fixture(packageName = "omp-ulw", metadataAuthorization: string | null = null) {
+async function fixture(packageName = "omp-superkit", metadataAuthorization: string | null = null) {
   const local = await packageFixture(packageName);
   const { root, remote } = local;
   const managed = join(root, "managed");
@@ -212,7 +212,7 @@ test("stock launch refuses resource roots that would resurrect a disabled siblin
 }, 60_000);
 
 test("stock launch excludes a second ULW reached through native ambient symlink discovery", async () => {
-  const f = await launchFixture("omp-ulw", "omp-superkit");
+  const f = await launchFixture("omp-superkit", "omp-superkit");
   await writeFile(f.configPath, JSON.stringify({ extensions: [f.unrelated] }));
   await symlink(f.oldUlw, join(f.agentDir, "extensions/old-ulw"));
   const launch = await f.launch();
@@ -426,7 +426,7 @@ test("combined discovery and preparation publish under the same effective native
   }, {
     stderr: 2, timeoutMs: 10_000,
     manifest: () => ({ options: { command: [process.execPath], cwd: f.root, sessionFile },
-      args, configPath: f.configPath, processBackend: "daemon" }),
+      args, configPath: f.configPath }),
   });
 
   const links = await readdir(join(agentDir, "sessions"), { recursive: true, withFileTypes: true });
@@ -455,7 +455,7 @@ test("SDK preparation does not create a journal or publish links after its disco
       await rename(alias, join(f.root, "previous-alias"));
       await symlink(foreign, alias);
       return { options: { command: [process.execPath], cwd: f.root, sessionFile },
-        args, configPath: f.configPath, processBackend: "daemon" };
+        args, configPath: f.configPath };
     },
   })).rejects.toThrow("Native session preparation failed");
 
@@ -529,7 +529,7 @@ test("real preparation CLI installs the latest published asset, not the newer br
   expect(installed).toBe(f.releasePath(f.first));
   expect(await readFile(join(installed, "resource.txt"), "utf8")).toBe("resource-v1");
   expect(await readFile(join(installed, "release-only.txt"), "utf8")).toBe("published asset bytes");
-  expect(JSON.parse(await readFile(join(installed, "package.json"), "utf8")).omp.skills).toEqual(["./skills"]);
+  expect(await readFile(join(installed, "package.json"), "utf8")).toBe(await readFile(join(f.remote, "package.json"), "utf8"));
   expect((await lstat(join(installed, "index.ts"))).mode & 0o222).toBe(0);
   const provenance = JSON.parse(await readFile(join(installed, "../provenance.json"), "utf8"));
   expect(provenance).toEqual({
@@ -542,9 +542,15 @@ test("real preparation CLI installs the latest published asset, not the newer br
   expect(await command(["git", "status", "--porcelain"], f.remote)).toBe("");
 }, 60_000);
 
+test("preparation rejects a retired ULW package instead of activating its workflows", async () => {
+  const f = await fixture("omp-ulw");
+  await expect(updateManagedUlw(f.options)).rejects.toThrow("Superkit ZIP must contain one package");
+  expect(managedUlwStatus(f.options).revision).toBeNull();
+}, 60_000);
+
 test("preparation uses the release token only for official GitHub metadata", async () => {
   const token = "ghs_123_fixture.payload.signature";
-  const f = await fixture("omp-ulw", `Bearer ${token}`);
+  const f = await fixture("omp-superkit", `Bearer ${token}`);
   const officialApi = "https://api.github.com/repos/dbc-hbin/omp-superkit/releases/latest";
   const taggedApi = new URL(`tags/${f.first.tag}`, officialApi).href;
   const curl = Bun.which("curl");

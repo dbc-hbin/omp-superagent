@@ -204,11 +204,11 @@ exceptions, judge limits, model adoption, and the private overlay contract.
 
 The current source uses Git, **Bun >= 1.4.4** (`packageManager: bun@1.4.4`), and a local
 Unix socket. Installing Superagent does not install or update the OMP CLI. The Host uses
-the stock `omp` already on your `PATH`. Rather than gating by version number, the Host checks interfaces for
-`rpc-ui`, session resumption, extensions, model selection, and process observation. CI tests
-the latest official OMP release. Older versions, such as OMP 18, can be checked by tag.
-`doctor` reports the executable path selected by `command`, its version, and the service
-backend. It does not guarantee login or runtime compatibility. The Host performs actual RPC
+the stock `omp` already on your `PATH`. The Host checks interfaces for `rpc-ui`, session
+resumption, extensions, model selection, and the OMP 19 daemon. The retired OMP 18 broker
+interface is unsupported. CI tests the latest official OMP release.
+`doctor` reports the executable path selected by `command`, its version, and the required
+capabilities. It does not guarantee login or runtime compatibility. The Host performs actual RPC
 initialization and ownership checks.
 
 Before upgrading from 18 to 19, check the background services owned by the existing Host.

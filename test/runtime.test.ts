@@ -25,7 +25,7 @@ import { GatewayStore } from "./oracles/bun-gateway/gateway-store";
 import { compareMessageIds } from "../src/routing/message-order";
 import { readOmpUsage } from "../src/omp/omp-usage";
 import { HEAD_STALL_MS, Superagent, type RuntimeAdapters } from "../src/runtime/controller";
-import type { RuntimeHost, RuntimeState } from "../src/runtime/native-frames";
+import { record, type RuntimeHost, type RuntimeState } from "../src/runtime/native-frames";
 import { PresetRoleSync } from "../src/runtime/preset-sync";
 import { Store } from "../src/storage/store";
 import type { LaneReport } from "../src/lane/lane-report";
@@ -86,7 +86,7 @@ class HostTransport implements RuntimeHost {
   workflowAvailable = true;
   workflowCommands = [
     { name: "super", source: "extension", description: "Enable SUPER mode" },
-    ...["super-plan", "super-loop", "super-run", "super-graph", "super-research"].map(name => ({
+    ...["super-plan", "super-run", "super-graph", "super-research"].map(name => ({
       name, source: "extension", description: `Run the ${name} workflow`,
     })),
   ];
@@ -131,7 +131,8 @@ class HostTransport implements RuntimeHost {
     this.state = { sessionFile, sessionId, instanceKey: crypto.randomUUID(), journalCursorVersion: 1, model, thinkingLevel: "high", isCompacting: false, queuedMessageCount: 0, settingsScope: "session",
       modelSettings: { modelRoles: { default: "fixture/capable", smol: "fixture/efficient" }, defaultThinkingLevel: Effort.High },
       contextUsage: { tokens: 321, contextWindow: 200_000, percent: 0.1605 },
-      hostPid: process.pid, isSettled: true, isStreaming: false, hasPendingAsyncWork: false, hasOwnedRunningWork: false, pendingUiRequests: [], goal: null };
+      hostPid: process.pid, isSettled: true, isStreaming: false, hasPendingAsyncWork: false, hasOwnedRunningWork: false, pendingUiRequests: [], goal: null,
+      managedSuperkitCommands: this.workflowCommands.map(command => command.name) };
     const deferred = Promise.withResolvers<void>();
     this.exited = deferred.promise;
     this.exit = () => deferred.resolve();
@@ -2628,7 +2629,7 @@ describe("remote lane ownership", () => {
     expect(f.main.prompts.some(prompt => JSON.stringify(prompt.command.message).includes(original.text))).toBe(false);
   });
 
-  test("worker lane fallback evidence comes from its owned native connection, not the controller filesystem", async () => {
+  test("worker lane model selection comes from its owned native connection without a fallback journal scan", async () => {
     const f = remoteFixture();
     await f.runtime.start();
     const source = headMessage("worker-fallback-evidence", route("30"));
@@ -2636,15 +2637,19 @@ describe("remote lane ownership", () => {
     const host = f.workerHost();
     expect(existsSync(lane.sessionFile)).toBe(false);
     host.state.model = otherModel;
-    recordedModelChanges(host, [
-      { model: "fixture/capable" },
-      { model: "fixture/efficient", role: "fallback", fallback: true },
-    ]);
+    const before = host.commands.filter(command => command.type === "get_entries").length;
 
     expect(await f.runtime.inspect(lane.id)).toMatchObject({ modelCheck: { expected: executionModel, actual: otherModel, error: null } });
     expect(f.store.lane(lane.id)?.model).toEqual(executionModel);
-    expect(host.commands.some(command => command.type === "get_entries" && !("sessionFile" in command))).toBe(true);
+    expect(host.commands.filter(command => command.type === "get_entries")).toHaveLength(before);
     expect(existsSync(lane.sessionFile)).toBe(false);
+    const replacement = await f.replaceConnection();
+    await f.runtime.resume(lane.id);
+    expect(await f.runtime.inspect(lane.id)).toMatchObject({ modelCheck: { actual: otherModel, error: null } });
+    expect(replacement.prompts).toEqual([]);
+    await delegate(f.runtime, message("worker-native-model-followup", lane.route, "Continue with the native selected model."));
+    expect(replacement.prompts).toHaveLength(1);
+    expect(f.store.lane(lane.id)?.model).toEqual(executionModel);
   });
 
   test("an owner reply steers a running worker lane explicitly placed in the parent's existing thread", async () => {
@@ -9933,6 +9938,38 @@ describe("controlled Gateway AND HEAD restart", () => {
     return { ...instance, lane, native, original, source, restart };
   }
 
+  test("a retired submitted workflow still reconciles its observed native completion without replay", async () => {
+    const { runtime, config, lane, native, original } = survivingLaneFixture({
+      laneId: "retired-native-owner", destination: route("retired-native-owner"), inputId: "retired-native-input",
+      requestId: "retired-native-ticket", entryId: "retired-checkpoint",
+    });
+    native.entries = [
+      { id: "retired-checkpoint", type: "custom", customType: "checkpoint" },
+      { id: "retired-native-answer", type: "message", message: { role: "assistant", stopReason: "stop",
+        content: [{ type: "text", text: "Observed result from the original native owner" }] } },
+      { type: "custom", customType: "rpc_prompt_result", data: {
+        sessionId: native.state.sessionId, sessionFile: lane.sessionFile,
+        frame: { id: "retired-native-ticket", status: "completed", agentInvoked: true },
+      } },
+    ];
+    await runtime.stop();
+    const oldDb = new Database(join(config.stateDir, "coordination.sqlite"));
+    try {
+      oldDb.query("UPDATE inputs SET data=json_set(data,'$.workflow',json(?)),state='submitted' WHERE id=?").run(
+        JSON.stringify({ name: "super-loop", reason: "Original pre-retirement selection", sourceId: original.id, provenance: "user" }), original.id);
+    } finally { oldDb.close(); }
+    const { reopened, restarted } = await reopenStoppedFixture(runtime, {
+      resident: { lane, host: native }, refuseLaunch: "Retired work cannot launch another native owner",
+    });
+    await restarted.kick();
+    expect(reopened.input(original.id)).toMatchObject({ state: "done", workflow: null,
+      requestId: "retired-native-ticket", generation: lane.generation });
+    expect(reopened.input(`report:${original.id}`)?.text).toContain("Observed result from the original native owner");
+    expect(reopened.input(`report:${original.id}`)).toMatchObject({ target: "main", workflow: null });
+    expect(native.prompts).toEqual([]);
+    expect(native.commands.some(command => command.type === "goal" || command.type === "prompt")).toBe(false);
+  });
+
   test.each([
     ["journal", ["observation-cursor", undefined]],
     ["buffered", ["observation-cursor", "journal-wait", undefined]],
@@ -12136,7 +12173,7 @@ describe("trusted workflow activation", () => {
     expect(main.commands.some(command => command.type === "goal")).toBe(false);
   });
 
-  test("maps a genuine ULW alias to the canonical Host command without changing the original route or request", async () => {
+  test("retired aliases remain ordinary user text without acquiring a workflow or changing the route", async () => {
     const { runtime, store, main } = await startedFixture();
     const dm = route(null, { guildId: null });
     await admit(runtime, message("1750000000000000000", dm, "/new"));
@@ -12144,12 +12181,14 @@ describe("trusted workflow activation", () => {
     await admit(runtime, original);
     const stored = store.input(original.id)!;
     const prompt = String(main.prompts[0]!.command.message);
-    expect(prompt).toStartWith("super-plan ultrathink\n\nulw-plan inspect this repository\n");
+    expect(prompt).toStartWith("```superagent-runtime-context\n");
+    expect(prompt).toEndWith("ulw-plan inspect this repository");
+    expect(containsMagicKeyword(prompt, "ultrathink")).toBe(false);
     expect(prompt).toContain(`\nRequest ID: ${original.id}\n`);
     expect(prompt).toContain(`Original source ID: ${original.id}`);
     expect(prompt).toContain(`Original authorized conversation: ${routeKey(stored.route)}`);
     expect(prompt).not.toContain("/head ulw-plan");
-    expect(stored).toMatchObject({ text: original.text, target: "main", workflow: { name: "super-plan", provenance: "user", sourceId: original.id } });
+    expect(stored).toMatchObject({ text: original.text, target: "main", workflow: null });
     const topic = store.input("1750000000000000000");
     if (!topic) throw new Error("Expected the original /new boundary");
     expect(stored.route).toEqual(topic.route);
@@ -12228,14 +12267,14 @@ describe("trusted workflow activation", () => {
     expect(store.input(original.id)).toMatchObject({ text: original.text, route: original.route, target: "main", workflow: null });
     expect(await runtime.startLane(start)).toMatchObject({ id: lane.id });
     await expect(runtime.startLane({ ...start, workflow: undefined })).rejects.toThrow("Workflow identity conflict");
-    await expect(runtime.startLane({ ...start, workflow: { ...workflow, name: "super-loop" } })).rejects.toThrow("Workflow identity conflict");
+    await expect(runtime.startLane({ ...start, workflow: { ...workflow, name: "super-run" } })).rejects.toThrow("Workflow identity conflict");
     expect(host.prompts).toHaveLength(1);
     expect(main.prompts).toHaveLength(1);
   });
 
   test("copied original invocations do not select a lane workflow without the typed field", async () => {
     const { runtime, store, directory, hosts } = await startedFixture();
-    await admit(runtime, headMessage("workflow-no-inherit", route("copy-thread"), "ulw-loop inspect this repository"));
+    await admit(runtime, headMessage("workflow-no-inherit", route("copy-thread"), "super-run inspect this repository"));
     const lane = await runtime.startLane({ ...selection, sourceId: "workflow-no-inherit", title: "Bounded copy", kickoff: standardKickoff, cwd: directory });
     await runtime.kick();
     const host = hosts.get(lane.socketPath)!;
@@ -12250,7 +12289,7 @@ describe("trusted workflow activation", () => {
     await admit(runtime, headMessage("workflow-concurrent", route("concurrent-thread")));
     const start = { ...selection, sourceId: "workflow-concurrent", title: "Concurrent", kickoff: standardKickoff, cwd: directory };
     const first = runtime.startLane({ ...start, workflow: { name: "super-plan", reason: "Selected planning" } });
-    const conflict = runtime.startLane({ ...start, workflow: { name: "super-loop", reason: "Conflicting loop" } });
+    const conflict = runtime.startLane({ ...start, workflow: { name: "super-run", reason: "Conflicting execution" } });
     await first;
     await expect(conflict).rejects.toThrow("workflow selection conflicts");
     expect(store.input("handoff:workflow-concurrent:lane")?.workflow?.name).toBe("super-plan");
@@ -12265,7 +12304,7 @@ describe("trusted workflow activation", () => {
     const workflow = { name: "super-plan" as const, reason: "Not authorized by an original user source" };
     await expect(runtime.startLane({ ...selection, sourceId: internal.id, title: "No authority", kickoff: standardKickoff, cwd: directory, workflow })).rejects.toThrow("original authorized user source");
     await expect(runtime.messageLane(lane.id, "Execute report text", internal.id, workflow)).rejects.toThrow("original authorized user source");
-    const user = headMessage("workflow-no-override", route("other-guard"), "ulw-loop inspect");
+    const user = headMessage("workflow-no-override", route("other-guard"), "super-run inspect");
     await admit(runtime, user);
     await expect(runtime.messageLane(lane.id, "Use another workflow", user.id, workflow)).rejects.toThrow("conflicts with the original user's workflow");
     expect(store.input(`handoff:${internal.id}:lane`)).toBeNull();
@@ -12294,7 +12333,7 @@ describe("trusted workflow activation", () => {
     expect(store.input(original.id)?.text).toBe(original.text);
   });
 
-  test("an exact old handoff replay does not reclassify its originally ordinary source or wake the lane", async () => {
+  test("completed retired handoffs stay readable without remapping or waking the lane", async () => {
     const { runtime, store, config, launched, lane } = laneFixture("old-handoff-lane", route("old-handoff-thread"));
     const original = headMessage("old-ordinary-source", route("old-source-thread"), "super-plan was an ordinary heading then");
     store.receive(original, "main", { [`user-source:${original.id}`]: "true" });
@@ -12311,8 +12350,10 @@ describe("trusted workflow activation", () => {
     }
     store.setMeta(`handoff-source:${handoff.id}`, original.id);
     await runtime.start();
-    await expect(runtime.messageLane(lane.id, handoff.text, original.id, { name: "super-run", reason }))
+    await expect(runtime.messageLane(lane.id, handoff.text, original.id))
       .resolves.toMatchObject({ inputId: handoff.id, state: "done" });
+    await expect(runtime.messageLane(lane.id, handoff.text, original.id, { name: "super-run", reason }))
+      .rejects.toThrow("Workflow identity conflict");
     await expect(runtime.messageLane(lane.id, handoff.text, original.id, { name: "super-plan", reason }))
       .rejects.toThrow("Workflow identity conflict");
     expect(store.input(original.id)).toMatchObject({ text: original.text, workflow: null });
@@ -12320,7 +12361,7 @@ describe("trusted workflow activation", () => {
     expect(launched).toEqual([]);
   });
 
-  test("a pending pre-rename planning handoff does not interpret its ordinary source heading as a delimiter", async () => {
+  test("a pending canonical planning handoff does not interpret its ordinary source heading as a delimiter", async () => {
     const { runtime, store, config, hosts, lane } = laneFixture("pending-old-handoff", route("pending-old-handoff-thread"));
     const heading = "super-plan: inspect this repository";
     const original = headMessage("pending-old-source", route("pending-old-source-thread"), heading);
@@ -12330,7 +12371,7 @@ describe("trusted workflow activation", () => {
     const db = new Database(join(config.stateDir, "coordination.sqlite"));
     try {
       db.query("INSERT INTO inputs(id,data,target) VALUES (?,?,?)").run(handoff.id, JSON.stringify({ ...handoff,
-        workflow: { name: "ulw-plan", reason: "The head selected planning", sourceId: original.id, provenance: "head" },
+        workflow: { name: "super-plan", reason: "The head selected planning", sourceId: original.id, provenance: "head" },
       }), lane.id);
     } finally {
       db.close();
@@ -12373,39 +12414,22 @@ describe("trusted workflow activation", () => {
     expect(messenger.sent[0]).toMatchObject({ sourceId: original.id, route: original.route, text: expect.stringContaining("/superstack") });
   });
 
-  test("an already running pre-SUPER Host uses the graph-only old registration, not a new alias description", async () => {
-    const old = fixture();
-    old.main.workflowCommands = [
-      { name: "mass-ulw", source: "extension", description: "Run the OMP-adapted mass-ulw workflow" },
-      { name: "ulw-plan", source: "extension", description: "Run the OMP-adapted ulw-plan workflow" },
-    ];
-    await old.runtime.start();
-    const source = headMessage("old-workflow-host", route(), "super-graph schedule the dependencies");
-    await admit(old.runtime, source);
-    expect(old.main.prompts[0]!.command.message).toStartWith("mass-ulw workflowz\n\nsuper-graph schedule the dependencies\n");
-    expect(old.store.input(source.id)).toMatchObject({ text: source.text, workflow: {
-      name: "super-graph", sourceId: source.id, provenance: "user",
-    } });
-    await admit(old.runtime, source);
-    expect(old.main.prompts).toHaveLength(1);
-    old.main.complete("The dependency plan is ready");
-    await old.runtime.kick();
-    const compact = headMessage("old-workflow-compact", route(), "ulwplan inspect the repository");
-    await admit(old.runtime, compact);
-    expect(old.main.prompts[1]!.command.message).toStartWith("ulwplan ultrathink inspect the repository\n");
-    expect(old.store.input(compact.id)).toMatchObject({ text: compact.text, workflow: { name: "super-plan", provenance: "user" } });
-    expect(old.main.commands.some(command => command.type === "goal")).toBe(false);
-
-    const current = fixture();
-    current.main.workflowCommands = [
-      { name: "super-graph", source: "skill", description: "Run the super-graph workflow" },
-      { name: "mass-ulw", source: "extension", description: "Legacy alias for /super-graph" },
-    ];
-    await current.runtime.start();
-    await admit(current.runtime, source);
-    expect(current.main.prompts).toEqual([]);
-    expect(current.store.input(source.id)?.state).toBe("cancelled");
-    expect(current.messenger.sent[0]?.text).toContain("SUPER");
+  test("retired registrations and missing managed attestation cannot dispatch current workflows", async () => {
+    for (const legacy of [true, false]) {
+      const current = fixture();
+      if (legacy) current.main.workflowCommands = [
+        { name: "mass-ulw", source: "extension", description: "Run the OMP-adapted mass-ulw workflow" },
+      ];
+      else current.main.state = { ...current.main.state, managedSuperkitCommands: undefined };
+      await current.runtime.start();
+      const source = headMessage("unsupported-workflow-host", route(), "super-graph schedule the dependencies");
+      await admit(current.runtime, source);
+      expect(current.main.prompts).toEqual([]);
+      expect(current.store.input(source.id)).toMatchObject({ state: "cancelled", workflow: { name: "super-graph" } });
+      expect(current.messenger.sent[0]?.text).toContain("SUPER");
+      await admit(current.runtime, source);
+      expect(current.main.prompts).toEqual([]);
+    }
   });
 
   test("cancelled source cannot activate selected handoffs, including cancellation while reading capability", async () => {
@@ -12616,8 +12640,46 @@ describe("HEAD Superstack", () => {
   });
 });
 
+test.each([
+  ["enabled", "", true, "done"],
+  ["disabled", " off", false, "done"],
+  ["opposite", "", false, "uncertain"],
+  ["unknown", " off", undefined, "uncertain"],
+] as const)("a lost Superstack response uses its native branch postcondition without replay (%s)", async (_scenario, args, observed, state) => {
+  const { runtime, main, store, messenger } = fixture();
+  advertiseHeadSuperstack(main);
+  const toggle = message("lost-stack", route("51"), `/superstack${args}`);
+  const later = headMessage("after-lost-stack", route("52"));
+  await runtime.start();
+  main.local = true;
+  main.beforePrompt = () => {
+    if (observed !== undefined) recordHeadSuperstackBranch(main, observed);
+    else {
+      main.journalLeaf = true;
+      main.entries.push({ id: "unknown-stack", parentId: null, type: "custom", customType: "omp-superstack:state", data: "unknown" });
+    }
+    throw new Error("Native local response was lost");
+  };
+  await admit(runtime, toggle);
+  main.beforePrompt = undefined;
+  main.local = false;
+  await runtime.kick();
+  expect(store.input(toggle.id)?.state).toBe(state);
+  expect(main.entries.some(value => record(value).customType === "rpc_prompt_result")).toBe(false);
+  expect(main.prompts.map(prompt => prompt.command.message)).toEqual([`superstack${args}`]);
+  await admit(runtime, toggle);
+  await admit(runtime, later);
+  expect(store.input(later.id)?.state).toBe(state === "done" ? "submitted" : "pending");
+  expect(main.prompts).toHaveLength(state === "done" ? 2 : 1);
+  const notices = messenger.sent.filter(output => output.sourceId === toggle.id);
+  expect(notices.length).toBeGreaterThan(0);
+  expect(notices.every(output => routeKey(output.route) === routeKey(toggle.route))).toBe(true);
+  if (state === "uncertain") expect(notices.at(-1)?.text).toContain("/resolve");
+  else expect(notices.at(-1)?.text).toContain(observed ? "켜져" : "꺼져");
+});
+
 describe("explicit lane-local model changes", () => {
-  test.each(["verified fallback", "unrecognized active model"] as const)(
+  test.each(["retry fallback", "context promotion"] as const)(
     "an owner selecting the %s persists it before release and cold restore", async origin => {
       const { runtime, store, config, hosts, launched, launchBehavior } = fixture();
       const pid = 2147483647;
@@ -12626,7 +12688,7 @@ describe("explicit lane-local model changes", () => {
       host.state.hostPid = pid;
       host.shutdownDisconnect = true;
       recordedModelChanges(host, [{ model: "fixture/capable" },
-        { model: "fixture/efficient", role: "fallback", fallback: origin === "verified fallback" }]);
+        { model: "fixture/efficient", role: "fallback", fallback: origin === "retry fallback" }]);
       legacyTranscript(lane, executionModel);
       hosts.set(lane.socketPath, host);
       markMockHostEndpoint(host, lane.socketPath);
@@ -12634,7 +12696,7 @@ describe("explicit lane-local model changes", () => {
       store.setMeta(quotaKey, "held-native-work");
       await runtime.start();
       expect(await runtime.inspect(lane.id)).toMatchObject({ model: executionModel, state: { model: otherModel },
-        modelCheck: { error: origin === "verified fallback" ? null : expect.stringContaining("model drift") } });
+        modelCheck: { error: null } });
 
       const choice = message("11084", lane.route, "/model --lane fixture/efficient");
       await admit(runtime, choice);
@@ -13265,10 +13327,10 @@ describe("explicit lane-local model changes", () => {
     expect(host.prompts).toHaveLength(1);
   });
 
-  test("explicit idle authorization may resolve operator drift, preserving the observed native identity on retry", async () => {
+  test("explicit idle model changes preserve the observed native identity on retry", async () => {
     const { runtime, store, lane, host } = await residentFixture("switch-drift", route("54"));
     host.state.model = otherModel;
-    expect(await runtime.inspect(lane.id)).toMatchObject({ modelCheck: { error: expect.stringContaining("model drift") } });
+    expect(await runtime.inspect(lane.id)).toMatchObject({ modelCheck: { actual: otherModel, error: null } });
     const sourceId = modelChangeSource(store, "change-resolve-drift");
     const change = { id: lane.id, sourceId, model: executionModel, modelReason: "Operator explicitly authorizes restoring this idle lane's selected model." };
     host.modelSetResult = "throw-before";
@@ -13518,29 +13580,79 @@ describe("authoritative per-lane model selection", () => {
     expect(host.prompts).toEqual([]);
   });
 
-  test("live operator drift and revoked lane availability hold followups without model mutation", async () => {
+  test("native model changes serve followups while revoked native availability still holds them", async () => {
     const { runtime, store, config, hosts, main, lane } = laneFixture("live-drift", route("26"), process.pid);
     const host = new HostTransport(lane.sessionFile, "session-live-drift");
     host.nativeModelAvailability = true;
     hosts.set(lane.socketPath, host);
     await runtime.start();
     host.state.model = otherModel;
-    expect(await runtime.inspect(lane.id)).toMatchObject({ modelCheck: { expected: executionModel, actual: otherModel, error: expect.stringContaining("model drift") } });
+    expect(await runtime.inspect(lane.id)).toMatchObject({ modelCheck: { expected: executionModel, actual: otherModel, error: null } });
     await delegate(runtime, message("2050", lane.route));
-    expect(host.prompts).toEqual([]);
-    expect(delegated(store, "2050")?.state).toBe("pending");
+    expect(host.prompts).toHaveLength(1);
+    host.complete("The native selected model served this conversation.");
+    await runtime.kick();
     host.state.model = executionModel;
     host.models = [otherModel];
+    await delegate(runtime, message("2051", lane.route));
     await expect(runtime.resume(lane.id)).rejects.toThrow("not an available native chat model");
-    expect(host.prompts).toEqual([]);
+    expect(host.prompts).toHaveLength(1);
+    expect(delegated(store, "2051")?.state).toBe("pending");
     expect(host.commands.some(command => command.type === "set_lane_model")).toBe(false);
     host.models = [executionModel];
     main.catalogSuccess = false;
     await runtime.resume(lane.id);
-    expect(host.prompts).toHaveLength(1);
+    expect(host.prompts).toHaveLength(2);
   });
 
-  test("model readback after attachment transfer prevents dispatch after an operator change", async () => {
+  test("an unconfirmed initial model remains held after generation commit and controller restart", async () => {
+    const { runtime, store, hosts, launchBehavior, lane } = laneFixture("initial-model-crash", route("25c"));
+    launchBehavior.model = otherModel;
+    await runtime.start();
+    await delegate(runtime, message("initial-model-before-crash", lane.route));
+    const host = hosts.get(lane.socketPath)!;
+    expect(host.prompts).toEqual([]);
+    // Persist exactly the crash boundary: generation advanced, no later model metadata write.
+    const advanced = store.nextGeneration(lane.id);
+    store.updateLane(lane.id, advanced.generation, { pid: process.pid });
+    await runtime.stop();
+    const replacement = new HostTransport(lane.sessionFile, host.state.sessionId, otherModel);
+    const { reopened, restarted } = await reopenStoppedFixture(runtime, { resident: { lane, host: replacement } });
+    expect(await restarted.inspect(lane.id)).toMatchObject({ generation: advanced.generation,
+      modelCheck: { expected: executionModel, actual: otherModel, error: expect.stringContaining("model drift") } });
+    await expect(restarted.resume(lane.id)).rejects.toThrow("model drift");
+    expect(replacement.prompts).toEqual([]);
+    expect(await restarted.changeModel({ id: lane.id, sourceId: modelChangeSource(reopened, "initial-model-explicit-repair"),
+      model: otherModel, modelReason: "Explicitly authorize this native model after inspecting the failed launch." }))
+      .toMatchObject({ model: otherModel, modelCheck: { actual: otherModel, error: null } });
+  });
+
+  test("a native model event during readback cannot restore a stale menu checkmark", async () => {
+    const { runtime, store, lane, host } = await residentFixture("model-menu-race", route("25m"));
+    const captured = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    host.afterState = async () => { host.afterState = undefined; captured.resolve(); await release.promise; };
+    const reading = runtime.inspect(lane.id);
+    await captured.promise;
+    host.state.model = otherModel;
+    host.emit({ type: "model_changed", model: otherModel });
+    release.resolve();
+    await reading;
+    const open = applicationCommand("11125", lane.route, "/model");
+    await admit(runtime, open);
+    const picker = store.output(`${open.id}:head-control`)?.picker;
+    if (picker?.kind !== "model" || !picker.modelTargets?.lane) throw new Error("Missing bound model menu");
+    expect(picker.modelTargets.lane.current).toBeUndefined();
+    await runtime.inspect(lane.id);
+    const refreshed = applicationCommand("11126", lane.route, "/model");
+    await admit(runtime, refreshed);
+    expect(store.output(`${refreshed.id}:head-control`)?.picker).toMatchObject({
+      kind: "model", modelTargets: { lane: { current: "fixture/efficient", currentProvider: "fixture" } },
+    });
+    expect(host.prompts).toEqual([]);
+  });
+
+  test("model readback after attachment transfer accepts the current native selection on the original lane", async () => {
     const transferring = Promise.withResolvers<void>();
     const downloaded = Promise.withResolvers<void>();
     const { runtime, store, residentLane } = fixture(3, async () => {
@@ -13556,9 +13668,9 @@ describe("authoritative per-lane model selection", () => {
     host.state.model = otherModel;
     downloaded.resolve();
     await admission;
-    expect(host.prompts).toEqual([]);
-    expect(delegated(store, input.id)?.state).toBe("pending");
-    expect(await runtime.inspect(lane.id)).toMatchObject({ modelCheck: { expected: executionModel, actual: otherModel } });
+    expect(host.prompts).toHaveLength(1);
+    expect(delegated(store, input.id)).toMatchObject({ target: lane.id, route: lane.route, state: "submitted" });
+    expect(await runtime.inspect(lane.id)).toMatchObject({ modelCheck: { expected: executionModel, actual: otherModel, error: null } });
   });
 
   test("availability is rechecked before unloaded launch and generation changes", async () => {
@@ -13585,7 +13697,8 @@ describe("authoritative per-lane model selection", () => {
     host.complete("legacy live response");
     await runtime.kick();
     host.state.model = executionModel;
-    await expect(runtime.resume(lane.id)).rejects.toThrow("model drift");
+    await runtime.resume(lane.id);
+    expect(await runtime.inspect(lane.id)).toMatchObject({ modelCheck: { actual: executionModel, error: null } });
     expect(store.lane(lane.id)?.model).toEqual(otherModel);
     expect(store.lane(lane.id)?.modelReason).toBe(adopted.modelReason);
     expect(launched).toEqual([]);
@@ -13687,7 +13800,7 @@ describe("authoritative per-lane model selection", () => {
     expect(delegated(store, "2140")?.state).toBe("pending");
   });
 
-  test("an attached lane uses its flagged fallback without changing the configured model or claiming it answered", async () => {
+  test("an attached native selection and a later explicit model change appear in the bound menu with native effort intact", async () => {
     const { runtime, store, config, hosts, messenger, lane } = laneFixture("restart-fallback", route("27b"), process.pid);
     const host = new HostTransport(lane.sessionFile, "session-restart-fallback", otherModel);
     recordedModelChanges(host, [
@@ -13700,7 +13813,7 @@ describe("authoritative per-lane model selection", () => {
     expect(store.lane(lane.id)).toMatchObject(selection);
     expect(store.lane(lane.id)?.runtimeState).not.toBe("interrupted");
     expect(host.prompts).toEqual([]);
-    const notice = messenger.sent.find(output => output.id.startsWith(`model-fallback-selected:${lane.id}:`))!;
+    const notice = messenger.sent.find(output => output.id.startsWith(`model-native-selected:${lane.id}:`))!;
     expect(notice.text).toContain("현재 모델: fixture/efficient");
     expect(notice.text).not.toContain("생성한");
     expect(notice.route).toEqual(lane.route);
@@ -13708,7 +13821,19 @@ describe("authoritative per-lane model selection", () => {
     await admit(runtime, open);
     const picker = store.output(`${open.id}:head-control`)?.picker;
     if (picker?.kind !== "model" || !picker.modelTargets?.lane) throw new Error("Missing bound model menu");
-    expect(picker.modelTargets.lane.current).toBeUndefined();
+    expect(picker.modelTargets.lane.current).toBe("fixture/efficient");
+    expect(picker.modelTargets.lane.currentProvider).toBe("fixture");
+    expect(await runtime.changeModel({ id: lane.id, sourceId: modelChangeSource(store, "native-model-explicit-choice"),
+      model: executionModel, modelReason: "Choose the original model for this conversation." }))
+      .toMatchObject({ model: executionModel, modelCheck: { actual: executionModel, error: null }, state: { thinkingLevel: "high" } });
+    const reopened = applicationCommand("11024", lane.route, "/model");
+    await admit(runtime, reopened);
+    expect(store.output(`${reopened.id}:head-control`)?.picker).toMatchObject({
+      kind: "model", modelTargets: { lane: { current: "fixture/capable", currentProvider: "fixture" } },
+    });
+    await delegate(runtime, message("native-model-explicit-followup", lane.route));
+    expect(host.prompts).toHaveLength(1);
+    expect(store.lane(lane.id)?.model).toEqual(executionModel);
   });
 
   test("an owned cold resume accepts the configured model without a reverse journal entry", async () => {
@@ -13752,15 +13877,17 @@ describe("authoritative per-lane model selection", () => {
     expect(resumed.prompts).toEqual([]);
     expect(store.lane(lane.id)).toMatchObject({ ...selection, generation: 1, workState: "open" });
 
-    // Restored journals retain the last fallback entry. It is already
-    // consumed, so later drift with no new transition cannot reuse it.
+    // Later native selection is authoritative even when the historical retry row is unchanged.
     resumed.state.model = otherModel;
-    await expect(runtime.resume(lane.id)).rejects.toThrow("model drift");
+    await runtime.resume(lane.id);
+    expect(await runtime.inspect(lane.id)).toMatchObject({ modelCheck: { actual: otherModel, error: null } });
+    expect(resumed.prompts).toEqual([]);
     expect(store.lane(lane.id)?.model).toEqual(executionModel);
-    expect(messenger.sent.filter(output => output.id.startsWith(`model-fallback-selected:${lane.id}:`))).toHaveLength(1);
+    await messenger.whenSent(2);
+    expect(messenger.sent.filter(output => output.id.startsWith(`model-native-selected:${lane.id}:`))).toHaveLength(2);
   });
 
-  test("a fresh restore cannot reuse an unobserved old fallback marker on repeated validation", async () => {
+  test("a fresh restore accepts native fallback readback without replaying the completed source", async () => {
     const f = fixture(3, undefined, { startHost: async options => {
       f.launched.push(options);
       const host = new HostTransport(options.sessionFile, "session-unobserved-fallback", otherModel);
@@ -13780,59 +13907,17 @@ describe("authoritative per-lane model selection", () => {
     const source = message("resume-unobserved-fallback", lane.route);
     store.receive(source, "main");
     store.settle(source.id, "done");
-    await expect(runtime.resume(lane.id, source.id)).rejects.toThrow("could not be restored");
-    await expect(runtime.resume(lane.id, source.id)).rejects.toThrow("model drift");
+    await runtime.resume(lane.id, source.id);
+    await runtime.resume(lane.id, source.id);
     expect(f.launched).toHaveLength(1);
     expect(f.hosts.get(lane.socketPath)?.prompts).toEqual([]);
-    expect(store.lane(lane.id)).toMatchObject({ ...selection, runtimeState: "interrupted" });
-    expect(messenger.sent).toEqual([]);
-  });
-
-  test("cold configured readback allows only a new flagged retry after the restored journal cursor", async () => {
-    const f = fixture(3, undefined, { startHost: async options => {
-      f.launched.push(options);
-      const host = new HostTransport(options.sessionFile, "session-cold-retry-cursor", executionModel);
-      recordedModelChanges(host, [
-        { model: "fixture/capable" },
-        { model: "fixture/efficient", role: "fallback", fallback: true },
-      ]);
-      f.hosts.set(options.socketPath, host);
-      return { pid: process.pid };
-    } });
-    const { runtime, store, config, messenger } = f;
-    const lane = savedLane(store, config, "cold-retry-cursor", route("27g"));
-    store.updateLane(lane.id, lane.generation, { sessionId: "session-cold-retry-cursor", workState: "paused" });
-    mkdirSync(dirname(lane.sessionFile), { recursive: true });
-    writeFileSync(lane.sessionFile, JSON.stringify({ type: "session", version: 3, id: "session-cold-retry-cursor", cwd: lane.cwd }) + "\n");
-    await runtime.start();
-    const source = message("resume-cold-retry-cursor", lane.route);
-    store.receive(source, "main");
-    store.settle(source.id, "done");
-    await runtime.resume(lane.id, source.id);
-    const host = f.hosts.get(lane.socketPath)!;
-    expect(f.launched).toHaveLength(1);
-    expect(await runtime.inspect(lane.id)).toMatchObject({ modelCheck: { actual: executionModel, error: null } });
-
-    // A later mismatch cannot borrow an unobserved retry row at or before the
-    // configured cold readback, even if an ordinary entry advances the leaf.
-    host.state.model = otherModel;
-    await expect(runtime.resume(lane.id)).rejects.toThrow("model drift");
-    host.entries.push({ type: "message", id: "post-restore-message", parentId: "change-1" });
-    await expect(runtime.resume(lane.id)).rejects.toThrow("model drift");
-    expect(messenger.sent).toEqual([]);
-    expect(host.prompts).toEqual([]);
-
-    host.entries.push({ type: "model_change", id: "post-restore-fallback", parentId: "post-restore-message",
-      model: "fixture/efficient", role: "fallback", resolvedModelIsFallback: true });
-    await runtime.resume(lane.id);
-    await delegate(runtime, message("new-cold-retry-cursor", lane.route));
-    await host.whenPrompts(1);
-    expect(store.lane(lane.id)).toMatchObject(selection);
+    expect(store.lane(lane.id)).toMatchObject({ ...selection, workState: "open" });
+    expect(await runtime.inspect(lane.id)).toMatchObject({ modelCheck: { actual: otherModel, error: null } });
     await messenger.whenSent(1);
-    expect(messenger.sent.filter(output => output.id.startsWith(`model-fallback-selected:${lane.id}:`))).toHaveLength(1);
+    expect(messenger.sent.filter(output => output.id.startsWith(`model-native-selected:${lane.id}:`))).toHaveLength(1);
   });
 
-  test("warm cooldown uses the configured model again without trusting an unflagged switch", async () => {
+  test("native cooldown and later fallback serve authorized work without duplicate notices", async () => {
     const { runtime, store, config, hosts, messenger, lane } = laneFixture("warm-model-restore", route("27d"), process.pid);
     const host = new HostTransport(lane.sessionFile, "session-warm-model-restore", otherModel);
     const journal = [
@@ -13852,55 +13937,24 @@ describe("authoritative per-lane model selection", () => {
     expect(await runtime.inspect(lane.id)).toMatchObject({ modelCheck: { actual: executionModel, error: null } });
     expect(store.lane(lane.id)).toMatchObject(selection);
     expect(host.prompts).toEqual([]);
-    expect(messenger.sent.filter(output => output.id.startsWith(`model-fallback-selected:${lane.id}:`))).toHaveLength(1);
+    expect(messenger.sent.filter(output => output.id.startsWith(`model-native-selected:${lane.id}:`))).toHaveLength(1);
 
-    // A new, flagged retry after cooldown is distinct evidence and may serve
-    // a later authorized request without changing the configured model.
+    // A later native selection serves new work without a second permission ledger.
     host.state.model = otherModel;
     recordedModelChanges(host, [...journal, { model: "fixture/capable", role: "fallback", fallback: false },
       { model: "fixture/efficient", role: "fallback", fallback: true }]);
     await delegate(runtime, message("new-flagged-fallback-after-cooldown", lane.route));
     await host.whenPrompts(1);
     expect(store.lane(lane.id)).toMatchObject(selection);
-    await messenger.whenSent(2);
-    expect(new Set(messenger.sent.filter(output => output.id.startsWith(`model-fallback-selected:${lane.id}:`)).map(output => output.id)).size).toBe(2);
+    expect(messenger.sent.filter(output => output.id.startsWith(`model-native-selected:${lane.id}:`))).toHaveLength(1);
   });
 
-  test("a model change while reading retry evidence cannot authorize the old readback", async () => {
-    const { runtime, store, messenger, lane, host } = await residentFixture("retry-evidence-race", route("27e"));
-    host.state.model = otherModel;
-    recordedModelChanges(host, [
-      { model: "fixture/capable" },
-      { model: "fixture/efficient", role: "fallback", fallback: true },
-    ]);
-    host.afterEntries = () => {
-      host.afterEntries = undefined;
-      host.state.model = executionModel;
-    };
-    await expect(runtime.resume(lane.id)).rejects.toThrow("model drift");
+  test("a model event cannot replace owned native readback or dispatch work", async () => {
+    const { runtime, store, messenger, lane, host } = await residentFixture("native-model-event", route("27e"));
+    host.emit({ type: "retry_fallback_applied", from: executionModel, to: otherModel, role: "default" });
+    expect(await runtime.inspect(lane.id)).toMatchObject({ modelCheck: { actual: executionModel, error: null } });
     expect(store.lane(lane.id)).toMatchObject(selection);
     expect(messenger.sent).toEqual([]);
-    expect(host.prompts).toEqual([]);
-  });
-
-  test.each([
-    ["no retry evidence", [{ model: "fixture/capable" }]],
-    ["ordinary model selection", [{ model: "fixture/capable" }, { model: "fixture/efficient" }]],
-    ["unflagged context promotion", [{ model: "fixture/capable" }, { model: "fixture/efficient", role: "fallback", fallback: false }]],
-    ["unrelated native source", [{ model: "fixture/unrelated" }, { model: "fixture/efficient", role: "fallback", fallback: true }]],
-    ["off-branch fallback", [{ model: "fixture/capable" }, { model: "fixture/efficient", role: "fallback", fallback: true },
-      { model: "fixture/capable", parent: 0 }]],
-    ["distinct literal suffix", [{ model: "fixture/capable" }, { model: "fixture/efficient:low", role: "fallback", fallback: true }]],
-  ] as const)("does not reconcile model drift on %s", async (_scenario, entries) => {
-    const { runtime, store, config, hosts, main } = fixture();
-    main.models.push({ provider: "fixture", id: "efficient:low" }, { provider: "fixture", id: "unrelated" });
-    const lane = savedLane(store, config, "drift-held", route("28a"), process.pid);
-    const host = new HostTransport(lane.sessionFile, "session-drift-held", otherModel);
-    recordedModelChanges(host, [...entries]);
-    hosts.set(lane.socketPath, host);
-    await runtime.start();
-    await expect(runtime.resume(lane.id)).rejects.toThrow("model drift");
-    expect(store.lane(lane.id)).toMatchObject({ model: executionModel, runtimeState: "interrupted" });
     expect(host.prompts).toEqual([]);
   });
 });
@@ -14027,11 +14081,8 @@ describe("frozen native preset lane choices", () => {
     expect(launched).toHaveLength(1);
     expect(launched[0]).not.toHaveProperty("model");
     const host = hosts.get(lane.socketPath)!;
-    // The restored model is read back with a journal boundary before the
-    // independent prompt admission cursor is acquired. No other mutation runs.
-    expect(host.commands.map(command => command.type)).toEqual([
-      "set_lane_model", "get_journal_cursor", "get_entries", "get_journal_cursor", "prompt",
-    ]);
+    expect(host.commands.map(command => command.type).filter(type => type === "set_lane_model" || type === "prompt"))
+      .toEqual(["set_lane_model", "prompt"]);
     expect(host.state.model).toEqual(otherModel);
     expect(store.getMeta(`lane-model:${lane.id}:apply`)).toBe("");
     expect(host.prompts).toHaveLength(1);

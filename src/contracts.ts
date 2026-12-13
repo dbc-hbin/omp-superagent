@@ -249,13 +249,6 @@ export interface LaneModel {
   provider: string;
   id: string;
 }
-export const laneFallbackKey = (id: string) => `lane-model:${id}:fallback`;
-export interface LaneFallbackReceipt {
-  readonly sessionId: string;
-  readonly generation: number;
-  readonly hostPid: number;
-  readonly entryId: string;
-}
 export const HEAD_MODEL_CONTROL = "head:model-control";
 export interface HeadModelChange {
   readonly sourceId: string;
@@ -328,16 +321,15 @@ export interface Lane {
 
 export type InputState = "pending" | "submitted" | "done" | "uncertain" | "cancelled";
 export type ActiveInputState = Extract<InputState, "pending" | "submitted" | "uncertain">;
-export const WORKFLOW_NAMES = ["super", "super-plan", "super-loop", "super-run", "super-graph", "super-research", "jevify"] as const;
-export type WorkflowName = typeof WORKFLOW_NAMES[number];
-/** Canonical command, legacy skill/command ID, and native default keyword. */
+/** Current Superkit command and native default keyword. */
 export const SUPERKIT_WORKFLOWS = [
-  ["super-plan", "ulw-plan", "ultrathink"],
-  ["super-run", "ulw-execute", "orchestrate"],
-  ["super-loop", "ulw-loop", "orchestrate"],
-  ["super-graph", "mass-ulw", "workflowz"],
-  ["super-research", "ulw-research", "workflowz"],
+  ["super-plan", "ultrathink"],
+  ["super-run", "orchestrate"],
+  ["super-graph", "workflowz"],
+  ["super-research", "workflowz"],
 ] as const;
+export const WORKFLOW_NAMES = ["super", ...SUPERKIT_WORKFLOWS.map(([name]) => name), "jevify"] as const;
+export type WorkflowName = typeof WORKFLOW_NAMES[number];
 export interface WorkflowChoice {
   name: WorkflowName;
   reason: string;
@@ -619,8 +611,6 @@ export interface StorePort {
   adoptLaneModel(id: string, generation: number, model: LaneModel, reason: string): boolean;
   changeLaneModel(id: string, generation: number, expected: LaneModel | null, model: LaneModel, reason: Lane["modelReason"],
     preset: ModelPreset | null, snapshot: LanePresetSnapshot | null, metadata?: Readonly<Record<string, string>>, operatorSourceId?: string): boolean;
-  recordLaneFallback(id: string, configured: LaneModel, previous: string | null, receipt: LaneFallbackReceipt,
-    notice: Pick<OutputRecord, "id" | "sourceId" | "route" | "text">): boolean;
   putApproval(approval: Approval, ownerInputId?: string): void;
   approval(id: string): Approval | null;
   approvals(target?: string): Approval[];

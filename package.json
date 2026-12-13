@@ -47,7 +47,7 @@
     "release": "bun --no-env-file scripts/release.ts",
     "start": "bun --no-env-file src/cli.ts start",
     "setup": "bash scripts/setup.sh",
-    "prepare:ulw": "bun scripts/prepare-super.ts",
+    "prepare:superkit": "bun scripts/prepare-super.ts",
     "prepare": "bun run build:native --install",
     "postinstall": "bun --no-env-file scripts/prepare-worker-memory.ts && bun scripts/prepare-super.ts"
   },

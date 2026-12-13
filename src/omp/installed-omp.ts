@@ -1,5 +1,5 @@
-import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -28,129 +28,14 @@ export function resolveOmpCommand(command: string[], path = process.env.PATH ?? 
   return [executable, ...args];
 }
 
-type InstalledOmp = Awaited<ReturnType<typeof probeInstalledOmp>>;
-const inspected = new Map<string, { identity: string; result: Promise<InstalledOmp> }>();
-const EXECUTION_ENV_KEYS = [
-  "PATH",
-  "LD_LIBRARY_PATH",
-  "LD_PRELOAD",
-  "DYLD_LIBRARY_PATH",
-  "DYLD_FALLBACK_LIBRARY_PATH",
-  "DYLD_INSERT_LIBRARIES",
-] as const;
-
-function fileIdentity(filePath: string): [string, ...string[]] {
-  const target = realpathSync(filePath);
-  const { dev, ino, size, mtimeNs, ctimeNs } = statSync(target, { bigint: true });
-  return [target, dev.toString(), ino.toString(), size.toString(), mtimeNs.toString(), ctimeNs.toString()];
-}
-
-function readShebangTokens(filePath: string): string[] | null {
-  const fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
-  try {
-    if (!fstatSync(fd).isFile()) throw new Error("OMP executable must be a regular file");
-    const buffer = Buffer.allocUnsafe(256);
-    const bytes = readSync(fd, buffer, 0, buffer.length, 0);
-    if (bytes < 2 || buffer[0] !== 0x23 || buffer[1] !== 0x21) return null;
-    const line = buffer.subarray(2, bytes).toString("utf8");
-    const newline = line.indexOf("\n");
-    if (newline < 0 && bytes === buffer.length) return [];
-    const trimmed = (newline >= 0 ? line.slice(0, newline) : line).replace(/\r$/, "").trim();
-    return trimmed ? trimmed.split(/[ \t]+/) : [];
-  } finally {
-    closeSync(fd);
-  }
-}
-
-function resolveEnvCommand(tokens: readonly string[], path: string): string | null {
-  // Only cache forms whose interpreter search uses the provided PATH
-  // unchanged. env options, assignments, quoting and substitutions can
-  // change the interpreter; use the uncached real probe for those forms.
-  const target = tokens[1] === "-S" ? tokens[2] : tokens.length === 2 ? tokens[1] : undefined;
-  if (!target || target.startsWith("-") || !/^[\w./+-]+$/.test(target)) return null;
-  if (isAbsolute(target) || target.includes("/")) return resolve(target);
-  return Bun.which(target, { PATH: path });
-}
-
-/**
- * The kernel-executed file plus its shebang interpreter and loader environment:
- * replacing, rewriting or retargeting the binary/script, or changing PATH/LD_*
- * changes this identity. Returns null when a required shebang target is missing.
- */
-function executionIdentity(
-  executable: string, path: string, credentials: readonly string[], environment: NodeJS.ProcessEnv,
-): string | null {
-  const files: [string, ...string[]][] = [];
-  const seen = new Set<string>();
-  let current: string | null = executable;
-  for (let depth = 0; current; depth++) {
-    if (depth === 4) return null;
-    const id = fileIdentity(current);
-    if (seen.has(id[0])) return null;
-    seen.add(id[0]);
-    files.push(id);
-    const tokens = readShebangTokens(id[0]);
-    if (!tokens) break;
-    const interpreter = tokens[0];
-    if (!interpreter) return null;
-    const resolvedInterp = isAbsolute(interpreter) || interpreter.includes("/")
-      ? resolve(interpreter)
-      : Bun.which(interpreter, { PATH: path });
-    if (!resolvedInterp) return null;
-    if (basename(interpreter) === "env") {
-      files.push(fileIdentity(resolvedInterp));
-      const target = resolveEnvCommand(tokens, path);
-      if (!target) return null;
-      current = target;
-      continue;
-    }
-    current = resolvedInterp;
-  }
-  const env = EXECUTION_ENV_KEYS.map(name => credentials.includes(name) ? null : environment[name] ?? null);
-  return JSON.stringify({ files, env });
-}
-
-/**
- * Inspect CLI metadata only; never open an agent or provider session.
- * Results are reused in this process while the configured executable's file
- * identity, shebang interpreter, and execution environment are unchanged, so
- * repeated Host starts do not respawn the probes.
- */
+/** Inspect CLI metadata in the supplied environment without opening an agent session. */
 export async function inspectInstalledOmp(
   command: string[], credentials: string[] = [], environment: NodeJS.ProcessEnv = process.env, cwd = process.cwd(),
-): Promise<InstalledOmp> {
+) {
   const path = environment.PATH ?? "";
   const [entry] = resolveOmpCommand(command, path, cwd);
   const executable = entry && (isAbsolute(entry) ? entry : Bun.which(entry, { PATH: path }));
   if (!executable) throw new Error(`Cannot find the configured OMP executable ${entry ?? ""} on PATH`);
-  const inspect = () => probeInstalledOmp(executable, credentials, environment, cwd);
-  const identify = () => {
-    try {
-      const identity = executionIdentity(executable, path, credentials, environment);
-      return identity === null ? null : JSON.stringify([cwd, identity]);
-    } catch { return null; } // An unidentifiable executable must be probed without caching.
-  };
-  const identity = identify();
-  if (identity === null) return inspect();
-  const cached = inspected.get(executable);
-  if (cached?.identity === identity) return cached.result;
-  const result = inspect();
-  inspected.set(executable, { identity, result });
-  const forget = () => { if (inspected.get(executable)?.result === result) inspected.delete(executable); };
-  try {
-    const value = await result;
-    // A file replaced while it was probed may not be the one that answered.
-    if (identify() !== identity) forget();
-    return value;
-  } catch (error) {
-    forget();
-    throw error;
-  }
-}
-
-async function probeInstalledOmp(
-  executable: string, credentials: string[], environment: NodeJS.ProcessEnv, cwd: string,
-) {
   const env = { ...environment };
   for (const name of credentials) delete env[name];
   const probe = async (...args: string[]) => {
@@ -172,16 +57,12 @@ async function probeInstalledOmp(
   const flags = ["--mode", "--resume", "--extension", "--model"];
   if (!flags.every(flag => new RegExp(`${flag}(?=[\\s,=])`).test(help)) || !/(?<![\w-])rpc-ui(?![\w-])/.test(help))
     throw new Error(`OMP ${version} at ${executable} must support public stdio RPC (rpc-ui), session resume, extensions, and model selection`);
-  // Match the selected executable's process interface, not the package SDK or
-  // a failed/empty daemon observation. Both CLIs advertise these on ps only.
+  // Refuse the retired broker before querying the current SDK daemon.
   const processes = await probe("ps", "--help");
-  const broker = /--global(?=[\s,=])/.test(processes);
-  const daemon = /--signal(?=[\s,=])/.test(processes);
-  if (broker === daemon)
-    throw new Error(`OMP ${version} at ${executable} has an unrecognized process ownership interface (ps --help)`);
-  const processBackend = broker ? "broker" as const : "daemon" as const;
+  if (!/--signal(?=[\s,=])/.test(processes) || /--global(?=[\s,=])/.test(processes))
+    throw new Error("Installed stock OMP requires the daemon process interface (OMP 19 or later)");
   return {
-    executable, version, processBackend,
+    executable, version,
     stdioRpc: true, sessions: true, extensions: true, modelSelection: true,
   };
 }

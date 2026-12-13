@@ -5,55 +5,44 @@ import { superkitWorkflows, type SuperkitSkill } from "../../src/omp/superkit-sk
 
 export function superkitSkillLayout(skills: readonly SuperkitSkill[]) {
   const byId = new Map(skills.map(skill => [skill.name, skill]));
-  const canonical = byId.has("super") || superkitWorkflows.some(([command]) => byId.has(command));
   const requireSkill = (id: string) => {
     const skill = byId.get(id);
     assert(skill, `Native Superkit skill discovery must retain skill://${id} and its installed path`);
     return skill;
   };
   return {
-    directive: requireSkill(canonical ? "super" : "ultrawork"),
-    workflow: ([command, legacyId]: typeof superkitWorkflows[number]) => requireSkill(canonical ? command : legacyId),
+    directive: requireSkill("super"),
+    workflow: (command: typeof superkitWorkflows[number]) => requireSkill(command),
   };
 }
 
-const directiveFormats = [
-  { mode: "super-mode", policy: "omp-super-policy", journal: "omp-super" },
-  { mode: "ultrawork-mode", policy: "omp-ulw-policy", journal: "omo-ultrawork" },
-] as const;
-
 export function readSuperkitDirective(skill: SuperkitSkill) {
   const text = readFileSync(skill.filePath, "utf8");
-  for (const { mode, policy, journal } of directiveFormats) {
-    const body = new RegExp(`<${mode}>([\\s\\S]*?)</${mode}>`).exec(text)?.[1];
-    if (body?.trim()) return {
-      policy: `<${policy}>\n<${mode}>${body}</${mode}>\n</${policy}>`,
-      directiveType: `${journal}:directive`,
-      stateType: `${journal}:state`,
-    };
-  }
-  throw new Error(`Missing directive in ${skill.filePath}`);
+  const body = /<super-mode>([\s\S]*?)<\/super-mode>/.exec(text)?.[1];
+  assert(body?.trim(), `Missing directive in ${skill.filePath}`);
+  return {
+    policy: `<omp-super-policy>\n<super-mode>${body}</super-mode>\n</omp-super-policy>`,
+    directiveType: "omp-super:directive",
+    stateType: "omp-super:state",
+  };
 }
 
 export function superkitPolicyTags(text: string) {
   return {
-    open: directiveFormats.reduce((count, { policy }) => count + text.split(`<${policy}>`).length - 1, 0),
-    close: directiveFormats.reduce((count, { policy }) => count + text.split(`</${policy}>`).length - 1, 0),
+    open: text.split("<omp-super-policy>").length - 1,
+    close: text.split("</omp-super-policy>").length - 1,
   };
 }
 
-export function matchesSuperkitPointer(content: unknown, [command, legacyId]: typeof superkitWorkflows[number], skill: SuperkitSkill): boolean {
+export function matchesSuperkitPointer(content: unknown, command: typeof superkitWorkflows[number], skill: SuperkitSkill): boolean {
   if (typeof content !== "string") return false;
   const path = skill.filePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const target = new RegExp(`(?:^|(?<=[\\s\`"'(<]))(?:${path}|skill://${skill.name})(?=$|[\\s\`"')>,;!?]|\\.(?=$|\\s))`, "g");
   const invocation = new RegExp(`(?:^|[^\\w./\\\\-])/?${command}(?![\\w/\\\\-]|\\.[\\w-])`);
-  for (const id of [command, legacyId]) {
-    const open = `<omp-${id}-pointer>`;
-    const close = `</omp-${id}-pointer>`;
-    if (!content.startsWith(open) || !content.endsWith(close)) continue;
-    // Neither the tag nor the path alone is an invocation.
-    const parts = content.slice(open.length, -close.length).split(target);
-    return parts.length > 1 && parts.some(part => invocation.test(part));
-  }
-  return false;
+  const open = `<omp-${command}-pointer>`;
+  const close = `</omp-${command}-pointer>`;
+  if (!content.startsWith(open) || !content.endsWith(close)) return false;
+  // Neither the tag nor the path alone is an invocation.
+  const parts = content.slice(open.length, -close.length).split(target);
+  return parts.length > 1 && parts.some(part => invocation.test(part));
 }

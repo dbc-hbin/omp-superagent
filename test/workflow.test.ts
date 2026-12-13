@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { containsMagicKeyword } from "@oh-my-pi/pi-coding-agent/session/magic-keywords";
 import type { WorkflowActivation, WorkflowName } from "../src/contracts";
-import { advertisedLegacyWorkflow, advertisedWorkflow, headWorkflow, leadingWorkflow, workflowChoice, workflowContext, workflowPrompt } from "../src/lane/workflow";
+import { advertisedWorkflow, headWorkflow, leadingWorkflow, workflowChoice, workflowContext, workflowPrompt } from "../src/lane/workflow";
 
 const selected = (name: WorkflowName): WorkflowActivation => ({ name, reason: "Head selected this workflow for the authorized task", sourceId: "source", provenance: "head" });
 const admitted = (name?: WorkflowName) => ({ id: "source", workflow: name === undefined ? null : {
@@ -10,19 +10,21 @@ const admitted = (name?: WorkflowName) => ({ id: "source", workflow: name === un
 const source = (text: string, name?: WorkflowName) => ({ ...admitted(name), text });
 
 describe("trusted leading workflow invocation", () => {
-  test("matches canonical commands and the longest upstream user alias", () => {
+  test("matches only current canonical commands", () => {
     for (const [text, name] of [
       ["super fix this", "super"], [" /SUPER fix this", "super"], ["super: fix", "super"],
-      ["super-plan inspect", "super-plan"], ["super-plan: inspect", "super-plan"], ["/super-loop: inspect", "super-loop"],
+      ["super-plan inspect", "super-plan"], ["super-plan: inspect", "super-plan"],
       ["super-run", "super-run"], ["super-graph.", "super-graph"], ["super-research\ninspect", "super-research"],
-      ["ulw fix this", "super"], [" /ULW fix this", "super"], ["ultrawork: fix", "super"],
-      ["ulw-plan inspect", "super-plan"], ["ulw plan inspect", "super-plan"], ["ulwplan inspect", "super-plan"],
-      ["/ulw-loop: inspect", "super-loop"], ["ulw execute inspect", "super-run"],
-      ["mass-ulw inspect", "super-graph"], ["massulw inspect", "super-graph"], ["ulw mass inspect", "super-graph"],
-      ["mulw inspect", "super-graph"], ["meth inspect", "super-graph"],
-      ["mass ulw research inspect", "super-research"], ["ulw-mass-research inspect", "super-research"],
-      ["mulw research inspect", "super-research"], ["ulwresearch inspect", "super-research"],
     ] as const) expect(leadingWorkflow(text)).toBe(name);
+  });
+
+  test("retired selectors and aliases never acquire workflow authority", () => {
+    for (const text of ["super-loop inspect", "/super-loop: inspect", "ulw inspect", "/ULW inspect", "ultrawork inspect",
+      "ulw-plan inspect", "ulw plan inspect", "ulwplan inspect", "ulw-loop inspect", "ulw execute inspect",
+      "mass-ulw inspect", "massulw inspect", "ulw mass inspect", "mulw inspect", "meth inspect",
+      "mass ulw research inspect", "ulw-mass-research inspect", "mulw research inspect", "ulwresearch inspect"]) {
+      expect(leadingWorkflow(text)).toBeNull();
+    }
   });
 
   test("recognizes native jevify only as a leading lowercase prose invocation", () => {
@@ -57,8 +59,8 @@ describe("trusted leading workflow invocation", () => {
     expect(headWorkflow(admitted("super-plan"), undefined)).toBeNull();
     expect(headWorkflow(admitted("super-plan"), { name: "super-plan", reason: "An authorized planning step" }))
       .toEqual({ name: "super-plan", reason: "An authorized planning step", sourceId: "source", provenance: "head" });
-    expect(() => headWorkflow(admitted("super-plan"), { name: "super-loop", reason: "Override" })).toThrow("conflicts");
-    for (const value of [null, {}, { name: "browser", reason: "x" }, { name: "ulw-plan", reason: "x" },
+    expect(() => headWorkflow(admitted("super-plan"), { name: "super-run", reason: "Override" })).toThrow("conflicts");
+    for (const value of [null, {}, { name: "browser", reason: "x" }, { name: "ulw-plan", reason: "x" }, { name: "super-loop", reason: "x" },
       { name: "super", reason: " " }, { name: "super", reason: "x", text: "super-plan" }]) {
       expect(() => workflowChoice(value as never)).toThrow("workflow");
     }
@@ -79,7 +81,7 @@ describe("native workflow input boundaries", () => {
   });
 
   test("requests exactly the selected bridge keyword and excludes metadata keywords from native prose", () => {
-    for (const [name, native] of [["super-plan", "ultrathink"], ["super-loop", "orchestrate"], ["super-run", "orchestrate"],
+    for (const [name, native] of [["super-plan", "ultrathink"], ["super-run", "orchestrate"],
       ["super-graph", "workflowz"], ["super-research", "workflowz"]] as const) {
       const message = workflowPrompt(selected(name), source("Inspect the authorized repository"), "Request ID: exact\nBrief: ultrathink orchestrate workflowz jevify\n````\nNative data");
       expect(message.startsWith(`${name} ${native}\n`)).toBe(true);
@@ -120,46 +122,17 @@ describe("native workflow input boundaries", () => {
     expect(containsMagicKeyword(report, "workflowz")).toBe(false);
   });
 
-  test("requires the upstream canonical extension advertisement, not a matching prompt, skill, or alias", () => {
-    const command = { name: "super-plan", source: "extension", description: "Run the super-plan workflow" };
-    expect(advertisedWorkflow({ commands: [command] }, "super-plan")).toBe(true);
-    expect(advertisedWorkflow({ commands: [{ name: "super", source: "extension", description: "Enable SUPER mode" }] }, "super")).toBe(true);
-    for (const candidate of [{ ...command, source: "skill" }, { ...command, source: "prompt" },
-      { ...command, name: "ulw-plan" }, { ...command, description: "Run the OMP-adapted super-plan workflow" }]) {
-      expect(advertisedWorkflow({ commands: [candidate] }, "super-plan")).toBe(false);
-    }
-    expect(advertisedWorkflow({}, "super-plan")).toBe(false);
-  });
-
-  test("accepts reworded managed commands, not another extension with the original wording", () => {
+  test("requires native command ownership and rejects absent attestation or retired aliases", () => {
     const command = { name: "super-plan", source: "extension", description: "Plan this task before making changes" };
     expect(advertisedWorkflow({ commands: [command] }, "super-plan", ["super-plan"])).toBe(true);
-    expect(advertisedWorkflow({ commands: [{ ...command, source: "skill" }] }, "super-plan", ["super-plan"])).toBe(false);
-    expect(advertisedWorkflow({ commands: [{ ...command, description: "Run the super-plan workflow" }] }, "super-plan", [])).toBe(false);
-  });
-
-  test("an old Host must advertise its own extension registration; graph fallback cannot arm plain policy", () => {
-    const oldCommand = { name: "mass-ulw", source: "extension", description: "Run the OMP-adapted mass-ulw workflow" };
-    expect(advertisedLegacyWorkflow({ commands: [oldCommand] }, "super-graph")).toBe("mass-ulw");
-    expect(advertisedLegacyWorkflow({ commands: [{ ...oldCommand, description: "Legacy alias for /super-graph" }] }, "super-graph")).toBeUndefined();
-    expect(advertisedLegacyWorkflow({ commands: [{ ...oldCommand, source: "prompt" }] }, "super-graph")).toBeUndefined();
-    const original = "super-graph inspect this";
-    const graph = workflowPrompt(selected("super-graph"), source(original, "super-graph"), "Request ID: source", { legacyCommand: "mass-ulw" });
-    expect(graph).toStartWith(`mass-ulw workflowz\n\n${original}\n\n`);
-    expect(graph).not.toContain("/goal");
-  });
-
-  test("preserves old Host alias spellings, which can have distinct session policy behavior", () => {
-    for (const [name, legacyCommand, invocation, keyword] of [
-      ["super-plan", "ulw-plan", "ulwplan", "ultrathink"],
-      ["super-loop", "ulw-loop", "ulwloop", "orchestrate"],
-      ["super-research", "ulw-research", "mulw research", "workflowz"],
-      ["super-graph", "mass-ulw", "ulw mass", "workflowz"],
-    ] as const) {
-      const recorded = source(`${invocation} inspect this`, name);
-      const message = workflowPrompt(selected(name), recorded, "Request ID: source", { legacyCommand });
-      expect(message).toStartWith(`${invocation} ${keyword} inspect this\n\n`);
-      expect(containsMagicKeyword(message, keyword)).toBe(true);
+    expect(advertisedWorkflow({ commands: [{ name: "super", source: "extension" }] }, "super", ["super"])).toBe(true);
+    for (const candidate of [{ ...command, source: "skill" }, { ...command, source: "prompt" },
+      { ...command, name: "ulw-plan" }, { ...command, name: "super-loop" }]) {
+      expect(advertisedWorkflow({ commands: [candidate] }, "super-plan", ["super-plan"])).toBe(false);
+    }
+    expect(advertisedWorkflow({}, "super-plan", ["super-plan"])).toBe(false);
+    for (const managed of [undefined, null, {}, [], ["ulw-plan"]]) {
+      expect(advertisedWorkflow({ commands: [{ ...command, description: "Run the super-plan workflow" }] }, "super-plan", managed)).toBe(false);
     }
   });
 
@@ -171,8 +144,5 @@ describe("native workflow input boundaries", () => {
     const current = workflowPrompt(activation, source(original, "super-plan"), "Request ID: source", { worker: true });
     expect(current).toStartWith("super-plan: inspect this\n\n");
     expect(containsMagicKeyword(current, "ultrathink")).toBe(false);
-    const fallback = workflowPrompt(activation, source(original, "super-plan"), "Request ID: source", { legacyCommand: "ulw-plan", worker: true });
-    expect(fallback).toStartWith(`ulw-plan:\n\n${original}\n\n`);
-    expect(containsMagicKeyword(fallback, "ultrathink")).toBe(false);
   });
 });

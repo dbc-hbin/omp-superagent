@@ -350,7 +350,7 @@ impl<'a> PreparedHost<'a> {
             owned::metadata(&config.head_socket)?.is_none(),
             "Existing HEAD endpoint requires explicit adoption"
         );
-        let (mut command, backend) = inspect_omp(config, &launch.environment).await?;
+        let mut command = inspect_omp(config, &launch.environment).await?;
         if let Some(plan) = sleep_resume {
             ensure!(session_file == plan.original.session_file
                 && expected_id.as_deref() == Some(plan.original.session_id.as_str()),
@@ -398,7 +398,7 @@ impl<'a> PreparedHost<'a> {
         let mut manifest = json!({
             "options": { "command": command, "cwd": config.cwd, "sessionFile": session_file, "managedUlwPath": package,
                 "socketPath": config.head_socket, "modelSettings": settings.as_ref().map(|saved| &saved.settings) },
-            "args": args, "configPath": config_path, "memoryWriteDir": launch_helper.discovery.memory_write_dir, "processBackend": backend,
+            "args": args, "configPath": config_path, "memoryWriteDir": launch_helper.discovery.memory_write_dir,
             "helperPath": helper, "nativeSocket": native_socket,
         });
         if let Some(plan) = rotation.filter(|plan| plan.mode == Mode::Rotate) {

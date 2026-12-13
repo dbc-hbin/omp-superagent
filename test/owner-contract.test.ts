@@ -69,7 +69,7 @@ async function checkOwner(mode: "clean" | "child-nonzero") {
       writeFile(manifest, JSON.stringify({
         options: { cwd: root, sessionFile, socketPath, command: [stock], logPath: join(root, "owner.log"), subagentConcurrency: 1, managedUlwPath },
         args: ["--mode", "rpc-ui", "--session", sessionFile, "--cwd", root, "--config", configPath, "--no-tools"],
-        nativeSocket: join(root, "n.sock"), configPath, processBackend: "broker",
+        nativeSocket: join(root, "n.sock"), configPath,
         helperPath: join(import.meta.dir, "../src/host-sdk-helper.ts"), toolsExplicitlySelected: false, noTools: true,
       }), privateFile),
     ]);

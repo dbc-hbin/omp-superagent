@@ -370,29 +370,21 @@ else process.exit(8);
     }
   });
 
-  test("reuses an inspection until the configured executable file changes, never a failure", async () => {
+  test("observes executable changes and replacements on each inspection", async () => {
     const f = await executable();
-    const calls = async () => (await Bun.file(f.audit).text()).trim().split("\n").length;
-    const [first, concurrent] = await Promise.all([inspectInstalledOmp([f.command]), inspectInstalledOmp([f.command])]);
-    expect(concurrent).toEqual(first);
-    expect(await inspectInstalledOmp([f.command])).toEqual(first);
-    expect(await calls()).toBe(3);
+    const first = await inspectInstalledOmp([f.command]);
 
     const source = await Bun.file(f.command).text();
     writeFileSync(f.command, source.replace("rpc, rpc-ui", "rpc"));
     await expect(inspectInstalledOmp([f.command])).rejects.toThrow("public stdio RPC (rpc-ui)");
-    // --version and --help ran again; the refused help stops before ps --help.
-    expect(await calls()).toBe(5);
     writeFileSync(f.command, source);
     await expect(inspectInstalledOmp([f.command])).resolves.toEqual(first);
-    expect(await calls()).toBe(8);
 
     // A different file behind the same configured path is a new executable.
     const replacement = await executable("20.0.0");
     rmSync(f.command);
     symlinkSync(replacement.command, f.command);
     await expect(inspectInstalledOmp([f.command])).resolves.toMatchObject({ version: "20.0.0" });
-    expect(await calls()).toBe(8);
   });
 
   test("rejects a configured FIFO without blocking the inspector", async () => {
@@ -412,7 +404,7 @@ else process.exit(8);
     expect(await inspector.exited).toBe(0);
   });
 
-  test("invalidates cached inspection when PATH removes a script's shebang interpreter", async () => {
+  test("uses the supplied PATH to resolve a script's interpreter", async () => {
     const f = await executable();
     const interpDir = mkdtempSync(join(tmpdir(), "superagent-interp-"));
     const emptyDir = mkdtempSync(join(tmpdir(), "superagent-empty-"));
@@ -430,24 +422,7 @@ else process.exit(8);
     await expect(inspectInstalledOmp([f.command], [], envWithInterp)).resolves.toEqual(first);
   });
 
-  test("does not reuse inspection through an env shebang that replaces PATH", async () => {
-    const f = await executable();
-    const selected = mkdtempSync(join(realpathSync("/tmp"), "superagent-env-selected-"));
-    const inherited = mkdtempSync(join(realpathSync("/tmp"), "superagent-env-inherited-"));
-    dirs.push(selected, inherited);
-    const interpName = "omp-custom-bun-interp";
-    symlinkSync(process.execPath, join(selected, interpName));
-    symlinkSync(process.execPath, join(inherited, interpName));
-    const scriptBody = await Bun.file(f.command).text();
-    writeFileSync(f.command, scriptBody.replace(/^#!.*\n/, `#!/usr/bin/env -S PATH=${selected} ${interpName}\n`));
-    const env = { PATH: `${inherited}:/usr/bin:/bin` };
-
-    await expect(inspectInstalledOmp([f.command], [], env)).resolves.toMatchObject({ version: testedVersion });
-    rmSync(join(selected, interpName));
-    await expect(inspectInstalledOmp([f.command], [], env)).rejects.toThrow("failed");
-  });
-
-  test.each(["18.22.2", "20.0.0", `${testedVersion}-preview`])("reports OMP %s when the CLI exposes the required capabilities", async version => {
+  test.each(["20.0.0", `${testedVersion}-preview`])("reports OMP %s when the CLI exposes the required capabilities", async version => {
     const f = await executable(version);
     await expect(inspectInstalledOmp([f.command])).resolves.toMatchObject({ version, executable: f.command });
   });
@@ -459,9 +434,13 @@ else process.exit(8);
     await expect(inspectInstalledOmp([plain.command])).rejects.toThrow("public stdio RPC (rpc-ui)");
   });
 
-  test("doctor reports the configured OMP 18 executable without activating services", async () => {
-    const installedVersion = "18.22.2";
-    const f = await executable(installedVersion, undefined, "--global SERVICE");
+  test("refuses the retired OMP 18 broker interface", async () => {
+    const f = await executable("18.22.2", undefined, "--global SERVICE");
+    await expect(inspectInstalledOmp([f.command])).rejects.toThrow("requires the daemon process interface");
+  });
+
+  test("doctor reports the configured OMP executable without activating services", async () => {
+    const f = await executable();
     const path = await config({ command: [f.command] });
     mkdirSync(join(f.directory, "agent"), { mode: 0o700 });
     await Bun.write(join(f.directory, "agent/config.yml"), JSON.stringify(offlineMnemopi));
@@ -474,7 +453,7 @@ else process.exit(8);
     ]);
     expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
     expect(JSON.parse(stdout)).toMatchObject({
-      omp: { executable: f.command, version: installedVersion, processBackend: "broker", stdioRpc: true },
+      omp: { executable: f.command, version: testedVersion, stdioRpc: true },
       nativeTuiAttach: false, messengersActivated: false,
       memory: { status: "enabled", source: "global", backend: "mnemopi" },
       credentials: { DISCORD_BOT_TOKEN: false },

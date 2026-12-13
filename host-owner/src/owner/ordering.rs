@@ -437,7 +437,7 @@ async fn late_abort_and_prompt_error_keeps_terminal_caller_id() {
 }
 
 #[tokio::test]
-async fn failed_local_prompt_observation_disconnects_and_fences() {
+async fn local_prompt_response_uses_native_outcome_without_a_synthetic_receipt() {
     let mut fixture = Fixture::new().await;
     fixture
         .peer
@@ -452,33 +452,26 @@ async fn failed_local_prompt_observation_disconnects_and_fences() {
             json!({"success": true, "data": {"agentInvoked": false}}),
         )
         .await;
-    let observation = fixture.control.frame().await;
-    assert_eq!(observation["type"], "observe");
     assert_eq!(
-        observation["frame"],
-        json!({"type": "prompt_result", "id": "local", "agentInvoked": false, "status": "completed"}),
+        fixture.peer.frame().await,
+        json!({"type": "response", "command": "prompt", "id": "local", "success": true, "data": {"agentInvoked": false}}),
     );
-    fixture
-        .control
-        .reply(
-            &observation,
-            json!({"success": false, "error": "cannot persist"}),
-        )
-        .await;
-
-    // No success or definite-rejection frame is safe to send now.
-    assert_eq!(fixture.peer.read().await, None);
+    fixture.owner.observations_flushed().await.unwrap();
+    assert!(fixture.owner.state().unwrap().expected_observations.is_empty());
     let mut reconnect = Fixture::connect(&fixture.owner).await;
     reconnect
         .send(json!({"type": "get_host_admission", "id": "reconnect"}))
         .await;
     let admission = reconnect.frame().await;
     assert_eq!(admission["id"], "reconnect");
-    assert_eq!(admission["data"]["fenced"], true);
+    assert_eq!(admission["data"]["fenced"], false);
     reconnect
         .send(json!({"type": "prompt", "id": "next", "message": "test"}))
         .await;
-    let refused = reconnect.frame().await;
-    assert_eq!(refused["id"], "next");
-    assert_eq!(refused["success"], false);
+    let next = fixture.native.frame().await;
+    assert_eq!(next["type"], "prompt");
+    fixture.native.reply(&next, json!({"success": true})).await;
+    let admitted = reconnect.frame().await;
+    assert_eq!(admitted["id"], "next");
+    assert_eq!(admitted["success"], true);
 }

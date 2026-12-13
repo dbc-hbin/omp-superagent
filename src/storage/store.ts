@@ -24,9 +24,9 @@ import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-  HEAD_MODEL_CONTROL, headRecoveryEffectsSettled, isRetiredScopeInput, laneFallbackKey, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, validDiscordNameMessage, validDiscordPeerMessage, type Approval, type Inbound, type InputRecord, type Lane, type LaneModel, type ModelPreset, type LanePresetSnapshot,
+  HEAD_MODEL_CONTROL, WORKFLOW_NAMES, headRecoveryEffectsSettled, isRetiredScopeInput, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, validDiscordNameMessage, validDiscordPeerMessage, type Approval, type Inbound, type InputRecord, type Lane, type LaneModel, type ModelPreset, type LanePresetSnapshot,
   type ActiveInputState, type KickoffHold, type OutputRecord, type Route, type SettlementOutput, type StorePort, type WorkflowActivation,
-  type HeadModelChange, type HeadRecoveryAttempt, type HeadRecoveryEffect, type LaneFallbackReceipt, type LaneRecoveryScope, type LocalHostIdentity,
+  type HeadModelChange, type HeadRecoveryAttempt, type HeadRecoveryEffect, type LaneRecoveryScope, type LocalHostIdentity,
 } from "../contracts.ts";
 import type { ApprovalResolution } from "../contracts";
 import { captureDecision, resolveDecision } from "../lane/decisions";
@@ -34,7 +34,7 @@ import { isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-mode
 import { laneData, readLaneRows, toLane, type LaneRow } from "../lane/lane-rows";
 import { compareMessageIds, slackOutputTimestamp, slackWorkspaceQuestionTimestamp } from "../routing/message-order";
 import { readWorkerPlacementDirective, workerPlacementDirectiveKind } from "../messaging/written-directives";
-import { storedWorkflowName, workflowChoice } from "../lane/workflow";
+import { workflowChoice } from "../lane/workflow";
 import { laneWaitKey, type LaneReport } from "../lane/lane-report";
 import { laneWatchReplySource } from "../lane/lane-watch";
 import { discordWorkThreadOwnerKey, recordedDiscordWorkThreadSource } from "../messaging/discord-work-thread";
@@ -173,7 +173,8 @@ interface ApprovalRow { data: string; state: Approval["state"]; remote_id: strin
 
 const toInput = (row: InputRow): InputRecord => {
   const { workflow, ...input } = JSON.parse(row.data) as Inbound & { workflow?: Omit<WorkflowActivation, "name"> & { name: string } };
-  return { ...input, workflow: workflow ? { ...workflow, name: storedWorkflowName(workflow.name) } : null, target: row.target, state: row.state,
+  const name = WORKFLOW_NAMES.find(name => name === workflow?.name);
+  return { ...input, workflow: workflow && name ? { ...workflow, name } : null, target: row.target, state: row.state,
     requestId: row.request_id, generation: row.generation };
 };
 const toOutput = (row: OutputRow): OutputRecord => ({
@@ -306,6 +307,18 @@ export class Store implements StorePort {
       this.writerLock = lock;
       this.retireScopeRecords();
       this.retireScopeApprovals();
+      this.db.transaction(() => {
+        const retired = this.db.query<{ id: string }, string[]>(`SELECT id FROM inputs
+          WHERE state = 'pending' AND json_extract(data, '$.workflow.name') IS NOT NULL
+            AND json_extract(data, '$.workflow.name') NOT IN (${WORKFLOW_NAMES.map(() => "?").join(",")})`).all(...WORKFLOW_NAMES);
+        for (const input of retired) {
+          // Submitted work stays with its native owner and existing completion recovery.
+          this.settle(input.id, "cancelled", {
+            id: `${input.id}:workflow-retired`,
+            text: "요청한 워크플로는 현재 Superkit에서 지원하지 않아 대기 작업을 취소했습니다. 지원되는 워크플로로 새 요청을 보내 주세요.",
+          });
+        }
+      }).immediate();
     } catch (error) {
       db?.close(true);
       lock?.close(true);
@@ -457,7 +470,7 @@ export class Store implements StorePort {
         const refreshed = reconcileInboundRedelivery(existing, input);
         if (existing.state === "pending" && refreshed) {
           // Refresh only URLs. In particular, do not rewrite the original
-          // activation in a pre-rename input as a side effect of redelivery.
+          // activation as a side effect of redelivery.
           this.db.query("UPDATE inputs SET data = json_set(data, '$.attachments', json(?)) WHERE id = ? AND state = 'pending'")
             .run(JSON.stringify(refreshed.attachments), input.id);
         }
@@ -760,7 +773,7 @@ export class Store implements StorePort {
 
   queueStates(target: string): Pick<InputRecord, "id" | "state">[] {
     const { statement, bindings } = this.activeInputQuery(target);
-    // Keep the original decoder (including legacy workflow errors), but do not
+    // Use the input decoder, but do not
     // retain message bodies for a status read or while awaiting a native lane.
     return Array.from(statement.iterate(...bindings), row => {
       const { id, state } = toInput(row);
@@ -2197,19 +2210,6 @@ export class Store implements StorePort {
       lane.modelPresetSnapshot = snapshot === null ? null : structuredClone(snapshot);
       this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?").run(laneData(lane), id, generation);
       for (const [key, value] of Object.entries(metadata)) this.setMeta(key, value);
-      return true;
-    }).immediate();
-  }
-
-  recordLaneFallback(id: string, configured: LaneModel, previous: string | null, receipt: LaneFallbackReceipt,
-    notice: Pick<OutputRecord, "id" | "sourceId" | "route" | "text">): boolean {
-    return this.db.transaction(() => {
-      const lane = this.lane(id);
-      const key = laneFallbackKey(id);
-      if (!lane || lane.generation !== receipt.generation || lane.sessionId !== receipt.sessionId || lane.pid !== receipt.hostPid
-        || lane.modelPreset !== null || !sameLaneModel(lane.model, configured) || this.getMeta(key) !== previous
-        || routeKey(lane.route) !== routeKey(notice.route) || !this.queueOutput(notice)) return false;
-      this.setMeta(key, JSON.stringify(receipt));
       return true;
     }).immediate();
   }

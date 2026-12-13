@@ -220,8 +220,8 @@ test("the actual staged CLI uses only the selected config and release for start,
   const marker = join(state, "operation-ran");
   const omp = join(state, "omp-fixture");
   await writeFile(omp, `#!/bin/sh
-if [ "$1" = "--version" ]; then printf 'omp/19.4.4\\n';
-elif [ "$1" = "ps" ]; then printf '%s\\n' '--global ';
+if [ "$1" = "--version" ]; then printf 'omp/19.6.0\\n';
+elif [ "$1" = "ps" ]; then printf '%s\\n' '--signal SIGNAL';
 else printf '%s\\n' '--mode --resume --extension --model rpc-ui'; fi
 `, { mode: 0o700 });
   const configValue = { stateDir: ".", headCwd: ".", command: [omp], maxHosts: 2, maxSubagents: 2, idleMs: 0,

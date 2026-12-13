@@ -67,7 +67,7 @@ if (shadowLane) {
   await fs.mkdir(path.join(shadowLaneDirectory, "references"));
   await fs.writeFile(path.join(shadowLaneDirectory, "references/workflow.md"), "# Project-local workflow\n");
 }
-const shadowedWorkflowIds = ["super-run", "ulw-execute"] as const;
+const shadowedWorkflowIds = ["super-run"] as const;
 if (selection === "shadow") {
   for (const name of shadowedWorkflowIds) await skill(path.join(workspace, ".omp/skills", name), name);
 }
@@ -328,7 +328,7 @@ try {
   const read = session.getToolByName("read")!;
   const readText = async (uri: string) => (await read.execute(`native-read-${uri}`, { path: uri }))
     .content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
-  if (superkit?.version && Bun.semver.satisfies(superkit.version, ">=0.3.3")) {
+  if (superkit) {
     const moonshot = discovered.find(skill => skill.name === "moonshot");
     assert(moonshot && moonshot.filePath.startsWith(superkit.packagePath + path.sep));
     assert.equal(await readText("skill://moonshot:raw"), await fs.readFile(moonshot.filePath, "utf8"));
@@ -341,7 +341,7 @@ try {
 
   const workflows = emitted?.workflows;
   if (workflows && superkit) {
-    const plan = workflows["super-plan"] ?? workflows["ulw-plan"];
+    const plan = workflows["super-plan"];
     assert(plan && plan.startsWith(superkit.packagePath + path.sep), "Packaged native plan path must stay available");
     assert.equal(await readText(`${plan}:raw`), await fs.readFile(plan, "utf8"));
     if (selection === "shadow") {
@@ -593,13 +593,13 @@ try {
     assert.equal(runner.getRegisteredTool("lane_scope_accept"), undefined, "HEAD must not register the retired scope acceptance tool");
     // OMP's real tool validator must expose canonical workflow choices, not input aliases or skill IDs.
     const reason = "Selected method serves the authorized objective";
-    for (const name of ["super", "super-plan", "super-run", "super-loop", "super-research", "super-graph", "jevify"]) {
+    for (const name of ["super", "super-plan", "super-run", "super-research", "super-graph", "jevify"]) {
       const workflow = { name, reason };
       check("lane_start", { sourceId: "source", title: "title", cwd: workspace, kickoff, ...modelChoice, workflow }, true);
       check("lane_message", { id: "lane", text: "instruction", sourceId: "source", workflow }, true);
     }
     for (const workflow of [
-      ...["arbitrary", "/super", "ulw", "ultrawork", "ulw-plan", "ulw-execute", "ulw-loop", "ulw-research", "mass-ulw"]
+      ...["arbitrary", "/super", "super-loop", "ulw", "ultrawork", "ulw-plan", "ulw-execute", "ulw-loop", "ulw-research", "mass-ulw"]
         .map(name => ({ name, reason })),
       { name: "super-plan" },
       { name: "super", reason: "" },
@@ -638,17 +638,13 @@ try {
     const layout = superkitSkillLayout(packageSuperkitSkills(session.skills, superkit.packagePath));
     const directive = readSuperkitDirective(layout.directive);
     const workflowBranch = structuredClone(sessionManager.getBranch());
-    for (const command of ["super-graph", "super-loop", "super-research"] as const) {
-      const workflow = superkitWorkflows.find(([name]) => name === command);
+    for (const retired of ["ulw", "ulw-plan", "super-loop"]) assert.equal(runner.getCommand(retired), undefined);
+    for (const command of ["super-graph", "super-research"] as const) {
+      const workflow = superkitWorkflows.find(name => name === command);
       assert(workflow);
       const activation = await runner.emitBeforeAgentStart(`${command} Inspect the requested implementation.`, undefined, [...nativeBase]);
       const pointers = (activation?.messages ?? []).flatMap(message =>
         typeof message === "object" && "customType" in message && message.customType === directive.directiveType ? [message] : []);
-      if (command === "super-loop" && !runner.getCommand(command)) {
-        assert.equal(pointers.length, 0, "A retired command must not select another workflow implicitly");
-        assert.deepEqual(sessionManager.getBranch(), workflowBranch, "A retired command cannot arm work");
-        continue;
-      }
       assert.equal(pointers.length, 1, `${command} must select exactly one native pointer`);
       assert(matchesSuperkitPointer(pointers[0]?.content, workflow, layout.workflow(workflow)),
         `${command} must point to its installed skill`);

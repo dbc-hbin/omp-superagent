@@ -479,7 +479,7 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
   let cleanup: Promise<void> | undefined;
   const cleanLaunch = () => cleanup ??= fs.rm(launchDirectory, { recursive: true });
   try {
-    const { executable, processBackend } = await inspectInstalledOmp(options.command, [], options.env,
+    const { executable } = await inspectInstalledOmp(options.command, [], options.env,
       options.worker ? launchDirectory : undefined);
     options = { ...options, command: [executable, ...options.command.slice(1)] };
     const initialSettings = options.modelPreset?.preset ?? options.modelSettings;
@@ -539,7 +539,7 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
           workerMemory = privateMemory;
         }
         manifest = { options: launchOptions, args: await buildHostArgs(options, configPath, composition), configPath,
-          memoryWriteDir: composition.memoryWriteDir, processBackend, helperPath,
+          memoryWriteDir: composition.memoryWriteDir, helperPath,
           ...(options.worker?.nativeProfile && { workerNativeProfile: true }),
           ...(workerMemory && { workerMemoryProfile: composition.workerMemory?.profile }),
           nativeSocket: path.join(path.dirname(options.socketPath), `.n-${crypto.randomUUID().slice(0, 8)}.sock`) };

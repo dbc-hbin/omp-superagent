@@ -46,7 +46,7 @@ export async function runNativeUlwProof(options: {
   until(predicate: () => boolean | Promise<boolean>, label: string): Promise<void>;
 }): Promise<void> {
   const { packagePath, root, config, db, gateway, messenger, connections, owned } = options;
-  const selectedWorkflows = superkitWorkflows.filter(([command]) => command === "super-plan" || command === "super-run");
+  const selectedWorkflows = superkitWorkflows.filter(command => command === "super-plan" || command === "super-run");
   const main = hostPaths(config, "main");
   const route: Route = { platform: "discord", accountId: "2", authorityId: "1", guildId: "3", channelId: "4", threadId: null };
   const thread = { ...route, threadId: "50" };
@@ -56,7 +56,7 @@ export async function runNativeUlwProof(options: {
     "Plan this separate local topic using the verified workspace.",
     "super inspect this local proof without creating a native goal.",
     "/super-plan inspect native planning activation in the main conversation.",
-    "ulw-execute inspect native execution activation in the main conversation.",
+    "/super-run inspect native execution activation in the main conversation.",
     "Continue the same independent local topic under an explicitly selected execution workflow.",
     "Classify the independent findings in the same topic using the head-selected bulk method.",
     "jevify inspect native bulk classification activation in the main conversation.",
@@ -115,11 +115,10 @@ export async function runNativeUlwProof(options: {
   const laneEntries = parseSessionEntries(await fs.readFile(lane.sessionFile, "utf8"));
   const headSkills = nativeSuperkitSkills(headEntries);
   const laneSkills = nativeSuperkitSkills(laneEntries);
-  for (const [role, state, skills] of [["head", headState, headSkills.skills], ["lane", laneState, laneSkills.skills]] as const) {
+  for (const [role, state] of [["head", headState], ["lane", laneState]] as const) {
     for (const name of WORKFLOW_NAMES) {
       if (name === "jevify") continue;
-      const expected = name !== "super-loop" || skills.some(skill => skill.name === "super-loop" || skill.name === "ulw-loop");
-      assert.equal(state.managedSuperkitCommands?.includes(name) ?? false, expected,
+      assert.equal(state.managedSuperkitCommands?.includes(name) ?? false, true,
         `Actual ${role} Host must attest only /${name} registered by the selected package`);
     }
   }
@@ -137,8 +136,8 @@ export async function runNativeUlwProof(options: {
   for (const [index, item] of inputs.entries()) {
     const original = headRequests.find(request => request.id === item.id)!;
     // Native specialised invocation may insert its default keyword immediately
-    // after the alias; the complete original task arguments must remain once.
-    const originalTask = texts[index]!.replace(/^(?:\/super-plan|ulw-execute)\s+/, "");
+    // after the command; the complete original task arguments must remain once.
+    const originalTask = texts[index]!.replace(/^\/super-(?:plan|run)\s+/, "");
     assert.equal(original.text.split(originalTask).length - 1, 1, "Original user task must occur exactly once in its native envelope");
     assert.equal(input(item.id)?.target, "main");
     assert.equal(input(item.id)?.record.text, item.text, "Durable original text remains immutable across native keyword expansion and replay");
@@ -200,7 +199,7 @@ export async function runNativeUlwProof(options: {
       const command = notice === "ultrathink-notice" ? "super-plan" : notice === "orchestrate-notice" ? "super-run" : undefined;
       assert.equal(record.directives.length, command ? 1 : 0, "Native jevify and ordinary replies/reports must not inherit an earlier SUPER directive");
       if (command) {
-        const workflow = selectedWorkflows.find(([name]) => name === command);
+        const workflow = selectedWorkflows.find(name => name === command);
         assert(workflow);
         assert(matchesSuperkitPointer(record.directives[0], workflow, layout.workflow(workflow)),
           `Actual ${record.role} directive must point from ${command} to its installed skill`);

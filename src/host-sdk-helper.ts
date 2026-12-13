@@ -13,7 +13,6 @@ type Manifest = {
   readonly options: Omit<HostOptions, "env">;
   readonly args: string[];
   readonly configPath: string;
-  readonly processBackend: "broker" | "daemon";
   readonly headRotationSelection?: RotationSelection;
   readonly headHibernationSessionId?: string;
   readonly expectedNativeProfile?: NativeProfile;
@@ -151,10 +150,8 @@ async function run(operation: string | undefined, manifest: Manifest, input: unk
     }
     case "inventory": {
       const { projectDir, serviceName } = input as { projectDir?: string; serviceName?: string };
-      const list = manifest.processBackend === "broker"
-        ? (await import("./omp/host-broker-services")).brokerServiceInventory(options.cwd)
-        : (await import("./omp/host-services")).listServiceUnits;
-      return { units: await list(projectDir ?? undefined, serviceName ?? undefined) };
+      const { listServiceUnits } = await import("./omp/host-services");
+      return { units: await listServiceUnits(projectDir ?? undefined, serviceName ?? undefined) };
     }
     case "fit": {
       const { id, restored, remaining, maxResponseBytes } = input as { id: string; restored: RpcAbortAndRestoreQueueResult;

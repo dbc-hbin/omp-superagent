@@ -545,10 +545,10 @@ The [Host extension](../../src/host-extension.ts) uses the exact registered
 `AgentSession` and native persistence/lifecycle guards. Use native `wakeSources`
 where available, or the older public `hasPendingAsyncWork()` where appropriate;
 owned services, child work and unconfirmed completions still need separate
-checks. The configured CLI's advertised process interface selects the read-only
-[OMP 18 broker](../../src/omp/host-broker-services.ts) or [OMP 19 daemon](../../src/omp/host-services.ts)
-observation path. Do not start or take over their services, treat probe failure
-as an empty result, or invent native service generations for old broker records.
+checks. The configured CLI must advertise the OMP 19 daemon process interface.
+The read-only [SDK daemon observation](../../src/omp/host-services.ts) never starts
+or takes over services, and probe failure never becomes an empty result.
+The retired OMP 18 broker interface is refused before launch.
 The existing SDK helper owns each inventory query; there is no separate native
 daemon-protocol shortcut or inventory manifest.
 The SDK daemon probe can wait up to eight seconds for a lock-holding daemon
@@ -671,26 +671,17 @@ nonpersistent Settings overlay. Snapshot capture uses `saveModelPreset` on an
 overlay; application uses `applyModelPresetOverrides` and `applyModelPreset`.
 The thin setter retains temporary-model journal semantics and the implicit
 startup preserve-active-model path. Only the private launch config is persisted.
-Resume and reconnect check native
-readback; unavailability or drift holds dispatch without silently selecting a
-different model. A running lane may accept OMP's selected retry fallback
-without changing its durable configured model. The current model must match
-the newest flagged `model_change` on the active native journal branch, and the
-uninterrupted flagged chain must start at the configured model. The controller
-queries the attached native owner for the leaf and entries, including for
-remote workers; it does not open worker paths. Exact catalog IDs take precedence
-over native selector suffixes. An unflagged ephemeral switch, including context
-promotion, does not authorize another model.
-
-Warm recovery and cold resume may both return the Host to the original model.
-Normal readback recognizes that model directly without relying on a reverse
-journal entry. A newly restored Host must confirm the configured model and
-record its active journal cursor before using retry evidence. Only a flagged
-row after that cursor on the active branch can authorize a fallback, even
-across reconnects. A current owner/generation receipt and a notice, written
-together, prevent the same row from re-authorizing drift after recovery or
-owner replacement. The notice reports which model is selected, not which model
-generated an answer. Frozen preset lanes remain excluded. An authorized
+Resume and reconnect use the authenticated native owner's current available
+model. OMP owns ordinary model changes, retry fallback, context promotion and
+cooldown; the coordinator does not scan fallback journal rows or maintain a
+second permission ledger. Native readback supplies the model shown in the
+bound conversation's menu. A deduplicated notice reports a changed current
+selection on the original route without claiming which model produced an
+answer. The saved lane model remains the last explicitly requested choice.
+Unavailability still holds dispatch. A new launch must confirm the exact
+requested model before its first prompt; that unresolved selection remains
+held across reconnect or owner replacement. Frozen presets and static PR
+review selections retain their model/settings constraints. An authorized
 `lane_set_model` can change one eligible idle lane with durable intent and
 returns that change's own readback. The managed Host fences ordinary lane
 model switches as maintenance and rechecks native activity before invoking
@@ -803,13 +794,13 @@ or report is not the selection field. Preserve the original text and native
 keyword interpretation; keep generated metadata fenced. Selection is
 serialized, not injected as steering. A conflict or missing advertised
 capability does not silently downgrade a selected SUPER request to ordinary work.
-New managed Hosts attest which registered commands actually resolve to a loaded
+Managed Hosts attest which registered commands actually resolve to a loaded
 Superkit module. Dispatch requires that attestation and the native extension
-advertisement, not the command's human help wording. A resident Host without
-the attestation still uses the legacy description checks.
+advertisement. Human help wording cannot substitute for package ownership;
+a Host without the attestation cannot dispatch a selected workflow.
 
 HEAD supports native Superstack as a separate branch-local mode, based on
-[omp-superkit `12d19ec96eb44e87acec9492269cbe638392cbef`](https://github.com/dbc-hbin/omp-superkit/tree/12d19ec96eb44e87acec9492269cbe638392cbef).
+[omp-superkit v0.6.3](https://github.com/dbc-hbin/omp-superkit/tree/a973ea21c7f1372714151b2a7cfaecd5fe993cc0).
 For an original owner request routed to HEAD, a leading `/superstack` or
 `superstack` is pinned at admission before checking the native Host's command
 advertisement at dispatch. Discord's physically written text must corroborate
@@ -820,28 +811,32 @@ It is not a messenger control, a lane `workflow` value, or a native goal.
 The native task prefix is followed immediately by the original route envelope,
 so later task prose cannot establish background job ownership. A pending
 selection fences later HEAD prompts and steers. Bare enable and exact `off`
-wait for full native idle and carry no task or envelope. A matching native
-no-model receipt and current-branch journal state confirm the toggle; verified
-non-application cancels, and unavailable evidence holds later work without
-replay. Native flags still govern whether the policy is applied; edits, quoted
+wait for full native idle and carry no task or envelope. The current native
+branch state can satisfy these idempotent controls after a lost response, under
+the same exact session, generation and source authority. A contrary state needs
+an actual native completion before cancellation; unavailable evidence holds
+later work without replay. Native flags still govern whether the policy is applied; edits, quoted
 text and reports do not select it. An older Host without the command holds the
 explicit request instead of running it as ordinary work.
 
+The owner forwards stock `agentInvoked: false` responses without inventing a
+`prompt_result` or a second receipt acknowledgement. Actual OMP completion
+events still use the native journal. A lost non-durable local response requires
+an authoritative native postcondition, native completion evidence, or explicit
+owner resolution; it never authorizes resubmission.
+
 SUPER's commands and defaults are based on
-[omp-superkit `c11a6e4e185f9c31f484a05a13528ef724337bc1`](https://github.com/dbc-hbin/omp-superkit/tree/c11a6e4e185f9c31f484a05a13528ef724337bc1).
-[Revision `e8825367bed06985ccb1ee1e635dce850e22bbb9`](https://github.com/dbc-hbin/omp-superkit/tree/e8825367bed06985ccb1ee1e635dce850e22bbb9)
-moved the workflow instructions into canonical skills and retained the original IDs as aliases.
+[omp-superkit v0.6.3](https://github.com/dbc-hbin/omp-superkit/tree/a973ea21c7f1372714151b2a7cfaecd5fe993cc0).
 Use a leading invocation; the `/` is optional in request text. These are OMP
 extension commands, not registered messenger controls.
 
-| OMP command | `workflow.name` | Canonical OMP skill | Legacy skill | Default native keyword |
-| --- | --- | --- | --- | --- |
-| `/super` | `super` | `skill://super` | `skill://ultrawork` | None |
-| `/super-plan` | `super-plan` | `skill://super-plan` | `skill://ulw-plan` | `ultrathink` |
-| `/super-run` | `super-run` | `skill://super-run` | `skill://ulw-execute` | `orchestrate` |
-| `/super-loop` | `super-loop` | `skill://super-loop` | `skill://ulw-loop` | `orchestrate` |
-| `/super-research` | `super-research` | `skill://super-research` | `skill://ulw-research` | `workflowz` |
-| `/super-graph` | `super-graph` | `skill://super-graph` | `skill://mass-ulw` | `workflowz` |
+| OMP command | `workflow.name` | OMP skill | Default native keyword |
+| --- | --- | --- | --- |
+| `/super` | `super` | `skill://super` | None |
+| `/super-plan` | `super-plan` | `skill://super-plan` | `ultrathink` |
+| `/super-run` | `super-run` | `skill://super-run` | `orchestrate` |
+| `/super-research` | `super-research` | `skill://super-research` | `workflowz` |
+| `/super-graph` | `super-graph` | `skill://super-graph` | `workflowz` |
 
 Plain SUPER arms the session without selecting a specialty workflow or implicitly
 creating a goal in RPC. SUPER Graph selects the graph workflow, not plain SUPER
@@ -851,28 +846,29 @@ the native notice, subject to native settings and Eval availability, with no
 extension-command preflight. Installation, profile load, skill application,
 actual native activation, goal creation, and work completion are separate facts.
 
-On upgrade, old ULW invocations remain valid in original user text. The bridge
-preserves that text and supplies a canonical selector to a Host that advertises
-the canonical command. New structured choices use only the canonical values above
-(or `jevify`), not legacy aliases or a `skill://` ID. Existing durable workflow
-records, skill IDs, flags and native journal types are not renamed. A resident
-pre-upgrade Host can still receive the mapped old command if it advertises
-that original extension registration; a compatibility alias on a current Host
-does not stand in for its missing canonical command.
+Use only these current workflow values or `jevify`. Superkit removed ULW aliases
+in [7078efa](https://github.com/dbc-hbin/omp-superkit/commit/7078efa1488ae7013665425a002cfffbbe8b312a)
+and replaced Super Loop with native Plan/Run ownership and standalone Research
+checkpoints in [e4594fe](https://github.com/dbc-hbin/omp-superkit/commit/e4594fe9294b8597f69f8810fc31e08027b49f63).
+The bridge neither recognizes retired selectors nor maps them to another workflow.
+On opening coordination storage, queued retired selections are cancelled with a
+notice. Already submitted work retains its native receipt and follows the existing
+owner's completion recovery without replay. Original JSON remains immutable,
+and completed records remain readable. No old command, skill, flag, or
+journal format is used to dispatch new work.
 
 ## Managed omp-superkit integration
 
 [Preparation](../../scripts/prepare-super.ts) runs during `postinstall` or
-`bun run prepare:ulw`, even if OMP is not installed. The
+`bun run prepare:superkit`, even if OMP is not installed. The
 [declared source](../../upstream/super.json) is the official `omp-superkit`
 repository's GitHub latest stable release. The installer uses the packaged ZIP,
 not GitHub's source archives or the default branch. It accepts a renamed sole
 ZIP asset and finds the package manifest at the archive root or under one wrapper
-directory. The packaging contract was
-verified against [v0.1.0](https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.1.0)
-at `79076625ffc145b757a3b93ece209a0ef667895d`; the ZIP includes the materialized
-frontend references. [Managed installation](../../src/omp/managed-super.ts) and
-duplicate detection recognize both `omp-superkit` and the legacy `omp-ulw` package ID.
+directory. [Managed installation](../../src/omp/managed-super.ts) accepts only the
+current `omp-superkit` package ID. Discovery excludes configured copies of both
+that package and retired `omp-ulw` packages, so an obsolete extension cannot
+reactivate alongside the managed release.
 Release metadata is public. CI authenticates only the metadata request to the
 official latest or exact stable tag endpoint to avoid the shared runner's
 anonymous quota. The token is not sent to asset, Git, or dependency downloads,
@@ -889,21 +885,20 @@ tags the same commit. Ignore arbitrary dependency lifecycle scripts and run an
 isolated OMP SDK session loads the package root and verifies that every
 manifest-declared extension binds and is active, using the same check as a
 stock Host. Installation does not run workflows or model turns, or require
-specific Superkit commands, skills, prompt markers or session entries. If the
-manifest omits skills, an existing `skills/` directory is discovered as a
-legacy default; it is not required. CI runs private workflow/prompt assertions
+specific Superkit commands, skills, prompt markers or session entries. The SDK
+discovers package skills directly; the installer never rewrites a release
+manifest to add resource declarations. CI runs private workflow/prompt assertions
 with a separate checksum-verified release fixture.
-The HEAD and lane contracts follow
-the native routing of [Superkit v0.3.3 (`e7bec90`)](https://github.com/dbc-hbin/omp-superkit/tree/e7bec90001aa90dc955970696d8035d8bd04ade9):
+The HEAD and lane contracts follow the native routing of
+[Superkit v0.6.3](https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.6.3):
 Superstack controls access to pstack procedures; standalone Moonshot does not
 inherit that gate or start a goal. Superagent keeps its own route and approval
 rules and does not ship copies of those procedures. At
 [upstream `7078efa`](https://github.com/dbc-hbin/omp-superkit/commit/7078efa148)
 Superkit removed the legacy aliases and switched pointer tags to canonical
-names. [v0.2.2](https://github.com/dbc-hbin/omp-superkit/tree/93982d9fe30e2a68611c82b8f87fbdeb82dc635e)
-also uses native command discovery to resolve enabled skills during prompt
-composition. Older layouts still use the full legacy skills. Serialize preparation via
-the update lock and atomically publish `active.json` only after validation.
+names. Native command discovery resolves enabled skills during prompt
+composition. Serialize preparation via the update lock and publish
+`active.json` with the SDK atomic writer only after validation.
 Once installed, activate only releases from the same source whose tagged commit
 matches or is a descendant of the active commit. Retain the last valid active
 package and report failures. Do not delete older

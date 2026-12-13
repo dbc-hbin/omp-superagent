@@ -276,14 +276,10 @@ export default function hostExtension(pi: ExtensionAPI): void {
       throw new ReviewIsolationError("Static PR review workspace identity is unavailable");
     if (!reviewStream || session.agent.streamFn !== reviewStream)
       throw new ReviewIsolationError("Static PR review provider dispatch guard is unavailable");
-    const enabled = session.getEnabledToolNames?.();
+    const enabled = session.getEnabledToolNames();
     if (!Array.isArray(enabled) || enabled.length)
       throw new ReviewIsolationError("Static PR review cannot establish an empty native enabled tool set");
-    // OMP 19.1 calls its separately mounted tool surface tool commands.
-    const mounted: unknown = typeof session.getMountedToolCommandNames === "function"
-      ? session.getMountedToolCommandNames()
-      : "getMountedXdevToolNames" in session && typeof session.getMountedXdevToolNames === "function"
-        ? session.getMountedXdevToolNames() : undefined;
+    const mounted = session.getMountedToolCommandNames();
     if (!Array.isArray(mounted) || mounted.length)
       throw new ReviewIsolationError("Static PR review cannot establish an empty native device tool set");
     if (!Array.isArray(session.agent.state.tools) || session.agent.state.tools.length ||
@@ -296,8 +292,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
     if (typeof session.agent.streamFn !== "function") throw new ReviewIsolationError("Native provider dispatch guard is unavailable");
     const runner = session.extensionRunner;
     const self = realpathSync(fileURLToPath(import.meta.url));
-    if (!runner || typeof runner.getLoadedExtensions !== "function" || typeof runner.isExtensionActive !== "function"
-        || session.hasPendingDeferredExtensions)
+    if (!runner || session.hasPendingDeferredExtensions)
       throw new ReviewIsolationError("Native extension inventory is unavailable in static PR review");
     const extensions = runner.getLoadedExtensions();
     const other = extensions.filter(extension => extension.resolvedPath !== self);
@@ -347,10 +342,9 @@ export default function hostExtension(pi: ExtensionAPI): void {
     pi.on("before_agent_start", () => ({ systemPrompt: [PR_REVIEW_SYSTEM_PROMPT] }));
   }
 
-  // The view is live: callers only inspect it synchronously, before appending
-  // or yielding. Older supported CLIs may expose only the copying API.
+  // The view is live: callers only inspect it synchronously, before appending or yielding.
   const entries = (manager: NativeSession["sessionManager"]) =>
-    typeof manager.getEntriesView === "function" ? manager.getEntriesView() : manager.getEntries();
+    manager.getEntriesView();
   const observation = (customType: string, data: Frame) => {
     const { session, id, file } = exact();
     try {

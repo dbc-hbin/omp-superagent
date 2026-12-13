@@ -17,18 +17,17 @@ the standalone `skill://moonshot` when the current native routing admits it
 for an explicit owner objective. A routine fix, review, or quoted mention
 does not select it. Neither method expands the lane's authority.
 
-Use the canonical ID below, or its legacy ID for a legacy revision. A matching
+Use the current canonical ID below. A matching
 full native policy already delivered to this turn counts. Otherwise read the
 absolute path for that ID in **Packaged SUPER workflow files admitted by native
 OMP**. If the Host supplied a workflow pointer, its path must match the packaged
 entry. An absent or mismatched path is a capability limit: do not read a
 same-name `skill://` target or substitute another method.
 
-| `workflow.name` | Installed skill | Fallback when the legacy revision has no canonical skill |
-| --- | --- | --- |
-| `super` | `skill://super` | `skill://ultrawork` |
-| `super-plan` | `skill://super-plan` | `skill://ulw-plan` |
-| `super-run` | `skill://super-run` | `skill://ulw-execute` |
-| `super-loop` | `skill://super-loop` | `skill://ulw-loop` |
-| `super-research` | `skill://super-research` | `skill://ulw-research` |
-| `super-graph` | `skill://super-graph` | `skill://mass-ulw` |
+| `workflow.name` | Installed skill |
+| --- | --- |
+| `super` | `skill://super` |
+| `super-plan` | `skill://super-plan` |
+| `super-run` | `skill://super-run` |
+| `super-research` | `skill://super-research` |
+| `super-graph` | `skill://super-graph` |

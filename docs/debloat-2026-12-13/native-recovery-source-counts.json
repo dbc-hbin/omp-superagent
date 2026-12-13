@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-13",
+  "repository": "https://github.com/dbc-hbin/omp-superagent",
+  "branch": "debloat/moonshot-20261213",
+  "baselines": {
+    "original": "9b831e82b1d773530657f7dc40eecb1fc2b2e719",
+    "turnStart": "73c967ee2873990850d0fb8f061854bca46abf4e"
+  },
+  "definition": "Git-tracked authored .ts, .rs, .py, .sh, .mjs and .sql plus new unignored files of those types; includes tests, fixtures, SDK bridges and benchmark source. No credit for source moves. Excludes dependencies, binaries, documents, lockfiles and recorded measurements. Runtime grouping denotes paths under src/, host-owner/, gateway/ and head-core/ and includes inline Rust tests.",
+  "digest": "SHA-256 of sorted relative UTF-8 pathname, NUL, original file bytes, NUL for every counted file.",
+  "counts": {
+    "original": {
+      "files": 607,
+      "lines": 189384,
+      "nonblank": 179018,
+      "sha256": "da85551d57d831ac201df704d71c05fc2ea4cd09a9d6f28b7d17afcaf1531d0e",
+      "groups": {
+        "runtime": {
+          "files": 403,
+          "lines": 109352
+        },
+        "scripts_and_other": {
+          "files": 16,
+          "lines": 1804
+        },
+        "tests": {
+          "files": 188,
+          "lines": 78228
+        }
+      }
+    },
+    "turn_start": {
+      "files": 590,
+      "lines": 178259,
+      "nonblank": 168508,
+      "sha256": "4b29d0d597973d4533c2996c19f9d970dd5cfb410557dd467a2191f4147d8685",
+      "groups": {
+        "runtime": {
+          "files": 407,
+          "lines": 109823
+        },
+        "scripts_and_other": {
+          "files": 14,
+          "lines": 1471
+        },
+        "tests": {
+          "files": 169,
+          "lines": 66965
+        }
+      }
+    },
+    "current": {
+      "files": 589,
+      "lines": 177739,
+      "nonblank": 168018,
+      "sha256": "da199e152f971dcf847b31d87458e5531476077c98dd4852d7afbca9a9bf66c9",
+      "groups": {
+        "runtime": {
+          "files": 406,
+          "lines": 109337
+        },
+        "scripts_and_other": {
+          "files": 14,
+          "lines": 1471
+        },
+        "tests": {
+          "files": 169,
+          "lines": 66931
+        }
+      }
+    }
+  },
+  "removedThisPass": 520,
+  "removedFromOriginal": 11645,
+  "removedPercentFromOriginal": 6.148882693363747,
+  "targetLinesAt50Percent": 94692,
+  "remainingLinesTo50Percent": 83047,
+  "extraPreviousContractDataLines": 149,
+  "conservativeCurrentLines": 177888,
+  "conservativeRemovedPercentFromOriginal": 6.070206564440501
+}

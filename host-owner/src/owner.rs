@@ -121,7 +121,6 @@ pub(crate) struct State {
     pub(crate) ui: Vec<Arc<Value>>,
     pub(crate) requests: HashMap<String, String>,
     pub(crate) reply_voice: Option<ReplyVoice>,
-    prompt_receipts: HashMap<String, u64>,
     pub(crate) goal_resumes: Vec<GoalResume>,
     pub(crate) generation: u64,
     pub(crate) active_commands: usize,
@@ -257,7 +256,6 @@ struct ObservationSlot<'a> {
 enum ObservationKind {
     Event,
     PromptResult,
-    NoAgentPrompt,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Serialize)]
@@ -441,10 +439,10 @@ impl Owner {
         slot: Option<ObservationSlot<'_>>,
         packet: Packet,
         kind: ObservationKind,
-    ) -> Result<Option<u64>> {
-        let Some(slot) = slot else { return Ok(None) };
+    ) -> Result<()> {
+        let Some(slot) = slot else { return Ok(()) };
         if state.observation_failed {
-            return Ok(None);
+            return Ok(());
         }
         let sequence = state
             .queued_observations
@@ -458,35 +456,17 @@ impl Owner {
             _bytes: slot.bytes,
         });
         state.queued_observations = sequence;
-        Ok(Some(sequence))
+        Ok(())
     }
 
     pub(crate) async fn observations_flushed(&self) -> Result<()> {
         let sequence = self.state()?.queued_observations;
-        self.wait_observation(sequence).await
-    }
-
-    async fn wait_observation(&self, sequence: u64) -> Result<()> {
         let mut observed = self.observed.clone();
         observed
             .wait_for(|completed| *completed >= sequence)
             .await
             .map_err(|_| Error::Unavailable(OBSERVATION_ERROR))?;
         if self.state()?.observation_failed {
-            Err(Error::Unavailable(OBSERVATION_ERROR))
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(crate) async fn prompt_acknowledged(&self, id: &str) -> Result<()> {
-        let (sequence, failed) = {
-            let mut state = self.state()?;
-            (state.prompt_receipts.remove(id), state.observation_failed)
-        };
-        if let Some(sequence) = sequence {
-            self.wait_observation(sequence).await
-        } else if failed {
             Err(Error::Unavailable(OBSERVATION_ERROR))
         } else {
             Ok(())
@@ -520,12 +500,12 @@ impl Owner {
             if !self.state().map_or(true, |state| state.observation_failed) {
                 let publish = match event.kind {
                     ObservationKind::Event => true,
-                    ObservationKind::PromptResult | ObservationKind::NoAgentPrompt => {
+                    ObservationKind::PromptResult => {
                         if self.record(&event).await.is_err() {
                             self.observation_failure();
                             false
                         } else {
-                            matches!(event.kind, ObservationKind::PromptResult)
+                            true
                         }
                     }
                 };
@@ -544,7 +524,7 @@ impl Owner {
         }
     }
 
-    async fn native_response(&self, frame: &Value) -> Result<()> {
+    fn native_response(&self, frame: &Value) -> Result<()> {
         let Some(id) = frame["id"].as_str() else {
             return Ok(());
         };
@@ -555,25 +535,9 @@ impl Owner {
         if !prompt {
             self.state()?.requests.remove(id);
         } else if frame["success"] == true && frame["data"]["agentInvoked"] == false {
-            let original = self.state()?.requests.get(id).cloned();
-            let Some(original) = original else {
-                return Ok(());
-            };
-            let packet = Packet::new(json!({
-                "type": "prompt_result",
-                "id": original,
-                "agentInvoked": false,
-                "status": "completed",
-            }))?;
-            let slot = self.reserve_observation(&packet).await?;
             let mut state = self.state()?;
             state.requests.remove(id);
             state.retire_worker_result_prompt(id, false);
-            if let Some(sequence) =
-                Self::enqueue(&mut state, slot, packet, ObservationKind::NoAgentPrompt)?
-            {
-                state.prompt_receipts.insert(id.to_owned(), sequence);
-            }
         }
         Ok(())
     }
@@ -687,7 +651,7 @@ impl Owner {
             move |frame| {
                 let owner = Arc::clone(&responses);
                 async move {
-                    if owner.native_response(&frame).await.is_err() {
+                    if owner.native_response(&frame).is_err() {
                         owner.observation_enqueue_failure();
                     }
                     frame

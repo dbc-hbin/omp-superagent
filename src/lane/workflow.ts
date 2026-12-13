@@ -1,48 +1,27 @@
 import { SUPERKIT_WORKFLOWS, WORKFLOW_NAMES, type Inbound, type InputRecord, type WorkflowActivation, type WorkflowChoice, type WorkflowName } from "../contracts";
 
-// Public commands and leading delimiters match omp-superkit ulw.ts at c11a6e4.
+// Public commands and leading delimiters match omp-superkit v0.6.3.
 // Skill paths and persisted native keys are deliberately not public selectors.
-const legacyWorkflow = (name: WorkflowName) => name === "super" ? "ulw" : SUPERKIT_WORKFLOWS.find(([command]) => command === name)?.[1];
-type LegacyWorkflowName = NonNullable<ReturnType<typeof legacyWorkflow>>;
 const canonical = new RegExp(String.raw`^(${WORKFLOW_NAMES.filter(name => name !== "jevify").join("|")})\b(?![-_.]?[A-Za-z0-9])(?=[\s:.,!?]|$)`, "i");
-const aliases: Array<[WorkflowName, RegExp]> = [
-  ["super-research", /^(?:ulw|mass[\s-]*ulw|ulw[\s-]*mass|mulw|meth)[\s-]*research\b/i],
-  ["super-graph", /^(?:mass[\s-]*ulw|ulw[\s-]*mass|mulw|meth)\b/i],
-  ["super-plan", /^ulw[\s-]*plan\b/i],
-  ["super-loop", /^ulw[\s-]*loop\b/i],
-  ["super-run", /^ulw[\s-]*execute\b/i],
-];
 const identifierTail = /^(?:[-_][A-Za-z0-9]|\.[A-Za-z0-9]|[-_.]?[A-Za-z0-9]*[/\\])/;
 const leadingUri = /^\s*\/?[a-z][a-z0-9+.-]*:\/\//i;
 const nativeWords = /(?<![\p{L}\p{N}_./\\-])(?<!::)(?:ultrathink|orchestrate|workflowz|jevify)(?![\p{L}\p{N}_/\\-])(?!\.[\p{L}\p{N}_-])(?!\()/u;
 
 /** Parse the spelling of an invocation; only admission may choose it. */
-function invocation(text: string): { name: WorkflowName; length: number; legacy?: true } | null {
+function invocation(text: string): { name: WorkflowName; length: number } | null {
   // Unlike SUPER commands, native jevify is lowercase prose, never a slash command.
   const native = /^\s*jevify(?=$|[\s:.,!?])/.exec(text);
   if (native && !identifierTail.test(text.slice(native[0].length))) return { name: "jevify", length: native[0].length };
   const prefix = /^\s*\/?/.exec(text)![0].length;
   const leading = text.slice(prefix);
   const primary = canonical.exec(leading);
-  if (primary) return { name: primary[0].toLowerCase() as WorkflowName, length: prefix + primary[0].length };
-  for (const [name, expression] of aliases) {
-    const match = expression.exec(leading);
-    if (match && /^(?:[\s:.,!?]|$)/.test(leading.slice(match[0].length))
-      && !identifierTail.test(leading.slice(match[0].length))) return { name, length: prefix + match[0].length, legacy: true };
-  }
-  const plain = /^(?:ultrawork|ulw)\b/i.exec(leading);
-  if (!plain) return null;
-  const tail = leading.slice(plain[0].length);
-  if (/^[-_.]?[A-Za-z0-9]*[/\\]/.test(tail)) return null;
-  // Native ULW permits a suffix only for its named workflow family; unsupported
-  // identifiers and paths are data. Do not search past quotes or negations.
-  if (identifierTail.test(tail) && !/^[-_](?:loop|plan|research|execute|mass)(?![-_.]?[A-Za-z0-9])/i.test(tail)) return null;
-  return { name: "super", length: prefix + plain[0].length, legacy: true };
+  return primary && !identifierTail.test(leading.slice(primary[0].length))
+    ? { name: primary[0].toLowerCase() as WorkflowName, length: prefix + primary[0].length } : null;
 }
 
 function leadingInvocation(text: string) {
   const match = invocation(text);
-  // Upstream masks URLs before reading its SUPER/ULW selectors. Do not
+  // Upstream masks URLs before reading its selectors. Do not
   // accidentally admit one just because a real command may use a colon.
   return match && (match.name === "jevify" || !leadingUri.test(text)) ? match : null;
 }
@@ -94,14 +73,6 @@ export function ownerWorkflowRequest(input: Inbound, task: string, unverifiedSla
   };
 }
 
-/** Read old coordination identities without making aliases valid manager inputs. */
-export function storedWorkflowName(name: string): WorkflowName {
-  for (const canonical of WORKFLOW_NAMES) {
-    if (canonical === name || legacyWorkflow(canonical) === name) return canonical;
-  }
-  throw new Error("Unknown stored workflow identity");
-}
-
 export function workflowChoice(value: WorkflowChoice | undefined): WorkflowChoice | null {
   if (value === undefined) return null;
   if (!value || typeof value !== "object" || !WORKFLOW_NAMES.includes(value.name)
@@ -139,7 +110,7 @@ export function workflowContext(envelope: string): string {
 
 /** Keep user native keywords (including quoted/negative ones) byte-for-byte. */
 export function workflowPrompt(activation: WorkflowActivation, source: WorkflowSource & { text: string }, envelope: string,
-  { legacyCommand, worker = false }: { legacyCommand?: LegacyWorkflowName; worker?: boolean } = {}): string {
+  { worker = false }: { worker?: boolean } = {}): string {
   // A pending handoff can predate the current vocabulary. An ordinary task
   // heading is not a user's selector or a reason to suppress a native default.
   const leading = admittedUserWorkflow(source) === activation.name ? invocation(source.text) : null;
@@ -147,38 +118,26 @@ export function workflowPrompt(activation: WorkflowActivation, source: WorkflowS
   const invocationText = selected ? source.text.slice(0, selected.length) : "";
   const argumentsText = source.text.slice(invocationText.length);
   const explicitDelimiter = selected ? /^\S/.exec(argumentsText)?.[0] ?? "" : "";
-  const keyword = SUPERKIT_WORKFLOWS.find(([command]) => command === activation.name)?.[2];
+  const keyword = SUPERKIT_WORKFLOWS.find(([command]) => command === activation.name)?.[1];
   // Apply only the native bridge's default. A raw user mention, even quoted or
   // negated, suppresses that default and is left for OMP's native prose matcher.
   // Check before adding context, whose metadata must not change this decision.
   const nativeDefault = keyword && !explicitDelimiter && !nativeWords.test(argumentsText) ? ` ${keyword}` : "";
-  // Keep an admitted spelling that matches the live Host's vocabulary. A
-  // canonical Host no longer needs to recognize ULW aliases; an old Host
-  // still distinguishes spellings such as "ulwplan" and "ulw-plan".
-  const keepInvocation = selected && (legacyCommand ? selected.legacy : !selected.legacy);
   // A worker takes ordinary prose, not native slash-command dispatch.
   const prefix = worker ? invocationText.replace(/^(\s*)\//, "$1") : invocationText;
-  const request = keepInvocation
+  const request = selected
     ? `${prefix}${nativeDefault}${argumentsText}`
-    : `${legacyCommand ?? activation.name}${explicitDelimiter}${nativeDefault}\n\n${source.text}`;
+    : `${activation.name}${nativeDefault}\n\n${source.text}`;
   return `${request}\n\n${workflowContext(envelope)}`;
 }
 
-export function advertisedManagedCommand(value: unknown, name: string, legacyDescription: string, managed: unknown, legacy = false): boolean {
+export function advertisedManagedCommand(value: unknown, name: string, managed: unknown): boolean {
   if (!value || typeof value !== "object" || !("commands" in value) || !Array.isArray(value.commands)) return false;
-  if (managed !== undefined && (!Array.isArray(managed) || !managed.includes(name))) return false;
+  if (!Array.isArray(managed) || !managed.includes(name)) return false;
   return value.commands.some(command => command && typeof command === "object"
-    && command.name === name && command.source === "extension"
-    && (managed !== undefined && !legacy || command.description === legacyDescription));
+    && command.name === name && command.source === "extension");
 }
 
 export function advertisedWorkflow(value: unknown, name: WorkflowName, managed?: unknown): boolean {
-  return name !== "jevify" && advertisedManagedCommand(value, name,
-    name === "super" ? "Enable SUPER mode" : `Run the ${name} workflow`, managed);
-}
-
-/** Pre-rename extension registrations, not the new extension's legacy aliases. */
-export function advertisedLegacyWorkflow(value: unknown, name: WorkflowName, managed?: unknown): LegacyWorkflowName | undefined {
-  const legacy = legacyWorkflow(name);
-  return legacy && advertisedManagedCommand(value, legacy, `Run the OMP-adapted ${legacy} workflow`, managed, true) ? legacy : undefined;
+  return name !== "jevify" && advertisedManagedCommand(value, name, managed);
 }
