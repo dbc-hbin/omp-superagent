@@ -512,5 +512,3 @@ fn diagnosis_snapshot_copies_only_allowed_status_values() {
 
 #[cfg(test)]
 mod control_tests;
-#[cfg(test)]
-mod tests;

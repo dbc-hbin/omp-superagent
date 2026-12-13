@@ -15,7 +15,7 @@ fi
 if [[ ! $selection || $selection == --latest || $selection == --installed ]]; then
   tag=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
 else
-  tag=$selection # CI passes the latest release it selected once for the whole matrix.
+  tag=$selection # CI shares this exact release with the packaging job.
 fi
 if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "Expected an exact OMP release tag; got '$tag'." >&2

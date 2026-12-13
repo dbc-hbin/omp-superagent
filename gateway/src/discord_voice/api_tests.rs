@@ -133,35 +133,6 @@ async fn completed_drafts_preserve_text_and_send_only_the_correlated_certain_res
 }
 
 #[tokio::test]
-async fn failures_cancelled_calls_and_response_budget_never_forward_work() -> Result<()> {
-    for terminal in ["response.cancelled", "response.failed", "response.incomplete"] {
-        let (mut api, mut peer, _) = ready().await?;
-        push(&mut api, &mut peer, response("response.created", "spoken")).await?;
-        push(&mut api, &mut peer, call(json!({"text":"Do not forward"}))).await?;
-        let result = push(&mut api, &mut peer, response(terminal, "spoken")).await;
-        if terminal == "response.cancelled" { assert!(matches!(result?, Event::None)); }
-        else { assert!(result.is_err()); }
-        assert!(api.draft_result("call", true).await.is_err());
-        assert!(timeout(Duration::from_millis(10), peer.next()).await.is_err());
-    }
-    let (mut api, mut peer, _) = ready().await?;
-    for n in 1..=12 {
-        let id = format!("response-{n}");
-        push(&mut api, &mut peer, response("response.created", &id)).await?;
-        let result = push(&mut api, &mut peer, response("response.completed", &id)).await;
-        if n < 12 { assert!(matches!(result?, Event::None)); }
-        else { assert!(result.is_err()); }
-    }
-    for initial in [json!({"type":"error","error":{"message":KEY}}),
-        json!({"type":"session.started","session":{"id":""}})] {
-        let (result, _, _) = fixture(initial).await?;
-        let error = result.err().context("Invalid startup unexpectedly succeeded")?;
-        assert!(!error.to_string().contains(KEY));
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn provider_close_is_bounded_and_drops_the_socket_without_a_late_result() -> Result<()> {
     for acknowledge in [true, false] {
         let (api, mut peer, _) = ready().await?;

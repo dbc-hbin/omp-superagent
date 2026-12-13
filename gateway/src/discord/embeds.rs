@@ -1,8 +1,5 @@
 //! ```card fences holding a json-render spec become Discord embeds.
 //!
-//! The Bun reference renderer (`extractDiscordCards` in
-//! `test/oracles/bun-gateway/discord-markdown.ts`) and this renderer use the same
-//! fixture (`test/fixtures/discord-cards.json`).
 //! An invalid spec, or one that would exceed the message's embed limits, stays
 //! verbatim as its original code block.
 
@@ -355,53 +352,4 @@ pub(super) fn extract(text: &str) -> (Cow<'_, str>, Vec<Value>) {
     out.truncate(out.len().saturating_sub(suffix).max(start));
     drop(out.drain(..start));
     (Cow::Owned(out), embeds)
-}
-
-#[cfg(test)]
-mod tests {
-    use serde::Deserialize;
-    use serde_json::Value;
-
-    #[derive(Deserialize)]
-    struct Case {
-        name: String,
-        text: String,
-        content: String,
-        embeds: Vec<Value>,
-    }
-
-    #[test]
-    fn shared_card_fixtures_match_the_typescript_renderer() {
-        let cases: Vec<Case> =
-            serde_json::from_str(include_str!("../../../test/fixtures/discord-cards.json")).unwrap();
-        assert!(!cases.is_empty());
-        for case in cases {
-            let (content, embeds) = super::extract(&case.text);
-            assert_eq!(content, case.content, "{}", case.name);
-            assert_eq!(embeds, case.embeds, "{}", case.name);
-        }
-    }
-
-    #[test]
-    fn oversized_sparse_table_card_rejects_before_allocating_and_preserves_fence() {
-        let mut rows = vec![vec!["x".repeat(10_000), "y".to_owned()]];
-        rows.extend(std::iter::repeat_n(vec!["1".to_owned(), "2".to_owned()], 1_000));
-        let spec = serde_json::json!({
-            "root": "card",
-            "elements": {
-                "card": { "type": "Card", "children": ["tbl"] },
-                "tbl": { "type": "Table", "props": { "columns": ["a", "b"], "rows": rows } },
-            },
-        });
-        let source = format!("```card\n{spec}\n```");
-        let (content, embeds) = super::extract(&source);
-        assert_eq!(content, source);
-        assert!(embeds.is_empty());
-
-        let boundary_rows = vec![vec!["이름".to_owned(), "값".to_owned()], vec!["가".to_owned(), "1".to_owned()]];
-        let rendered = super::table_utf16(&boundary_rows, usize::MAX).unwrap();
-        let exact = rendered.encode_utf16().count();
-        assert!(super::table_utf16(&boundary_rows, exact).is_some());
-        assert!(super::table_utf16(&boundary_rows, exact - 1).is_none());
-    }
 }

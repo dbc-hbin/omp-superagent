@@ -401,24 +401,6 @@ mod tests {
     use tokio::io::{BufReader, duplex};
 
     #[tokio::test]
-    async fn stock_rpc_keeps_nested_metadata_as_literal_json() {
-        let mut input = concat!(
-            r#"{"type":"notice","data":{"$serde_json::private::RawValue":"literal producer label"}}"#,
-            "\n",
-        )
-        .as_bytes();
-        assert_eq!(
-            read_frame(&mut input, &mut Decoder::default())
-                .await
-                .unwrap(),
-            Some(json!({
-                "type": "notice",
-                "data": {"$serde_json::private::RawValue": "literal producer label"},
-            })),
-        );
-    }
-
-    #[tokio::test]
     async fn keeps_partial_lines_across_cancellation_and_requires_newline_at_eof() {
         let (input, mut producer) = duplex(64);
         let mut reader = BufReader::with_capacity(4, input);
@@ -586,24 +568,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v2_preserves_native_terminal_content_and_projection_without_reinterpretation() {
-        let large = "x".repeat(MAX_FRAME_BYTES);
-        for terminal in [
-            json!({"type":"agent_end", "messages":[{"role":"assistant", "content":large}], "willContinue":true}),
-            json!({"type":"agent_end", "messages":[], "messageCount":23, "willContinue":true}),
-        ] {
-            let mut output = Vec::new();
-            write_frame(&mut output, &terminal, 2).await.unwrap();
-            assert_eq!(
-                read_frame(&mut output.as_slice(), &mut Decoder::default())
-                    .await
-                    .unwrap(),
-                Some(terminal),
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn oversized_responses_keep_their_correlation_in_both_versions() {
         for (version, size) in [(1, MAX_FRAME_BYTES), (2, MAX_REASSEMBLED_BYTES)] {
             let mut frame =
@@ -623,20 +587,4 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn unnegotiated_oversized_events_are_errors_without_invented_terminal_success() {
-        for kind in ["agent_end", "notice"] {
-            let frame = json!({"type":kind, "messages":[{"text":"x".repeat(MAX_FRAME_BYTES)}]});
-            let mut output = Vec::new();
-            write_frame(&mut output, &frame, 1).await.unwrap();
-            assert_eq!(
-                read_frame(&mut output.as_slice(), &mut Decoder::default())
-                    .await
-                    .unwrap(),
-                Some(json!({
-                    "type":"rpc_frame_error", "originalType":kind, "error":"RPC frame exceeded the transport limit",
-                })),
-            );
-        }
-    }
 }

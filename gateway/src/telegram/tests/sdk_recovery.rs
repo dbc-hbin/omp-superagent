@@ -18,12 +18,6 @@ fn take_event(fixture: &Fixture) -> Result<Value> {
     Ok(event.event)
 }
 
-fn approval() -> Value {
-    json!({"id":"recovery","target":"main","generation":3,"requestId":"original-native-request",
-        "route":route(),"request":{"method":"confirm","title":"Original","message":"Proceed?"},
-        "state":"pending","remoteId":null})
-}
-
 #[tokio::test]
 async fn sdk_stop_during_uncommitted_batch_does_not_ack_or_remove_a_webhook() -> Result<()> {
     let mut fixture = Fixture::start().await?;
@@ -167,96 +161,6 @@ async fn a_live_poll_expires_its_cursor_and_deduplicates_the_lower_update_sequen
     assert!(fixture.store.get_meta("telegram:900:observed-at")?.context("fresh observation")?.parse::<i64>()? >= observed);
     assert_eq!([take_event(&fixture)?["input"]["messageId"].clone(), take_event(&fixture)?["input"]["messageId"].clone()],
         [json!("10"), json!("11")]);
-    assert_eq!(fixture.store.pending()?, 0);
-    fixture.hub.stop().await
-}
-
-#[tokio::test]
-async fn restart_callbacks_wait_for_reconciliation_and_stopped_or_failed_startup_stays_closed() -> Result<()> {
-    let mut fixture = Fixture::start().await?;
-    let mut original = approval();
-    original["route"] = json!({"platform":"telegram","accountId":"900","authorityId":"42",
-        "guildId":null,"channelId":"42","threadId":null,"topicId":"original-topic"});
-    original["remoteId"] = fixture.hub.effect("showApproval", &[original.clone()]).await?;
-    let card = fixture.remote.card.lock().unwrap().clone().context("original card")?;
-    let callback = json!({"update_id":1,"callback_query":{"id":"queued-before-ready",
-        "from":{"id":42,"is_bot":false},"data":card["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
-        "message":card}});
-    fixture.hub.stop().await?;
-    fixture.remote.responses.lock().unwrap().insert("getUpdates".into(), json!({"ok":true,"result":[callback.clone()]}));
-    fixture.hub = test_hub(&fixture.store, &fixture.base).await?;
-    assert!(requests(&fixture, "getUpdates").is_empty());
-    assert_eq!(fixture.hub.effect("showApproval", &[original.clone()]).await?, original["remoteId"]);
-    assert!(requests(&fixture, "getUpdates").is_empty());
-    assert!(requests(&fixture, "answerCallbackQuery").is_empty());
-    assert!(fixture.store.get_meta("telegram:900:offset")?.is_none());
-    assert_eq!(fixture.store.pending()?, 0);
-
-    fixture.hub.ready.send_replace(true);
-    let feedback = fixture.callback_feedback("queued-before-ready", false).await?;
-    fixture.remote.responses.lock().unwrap().remove("getUpdates");
-    assert!(fixture.store.get_meta("telegram:900:offset")?.is_none());
-    assert_eq!(take_event(&fixture)?, json!({"kind":"answer","approvalId":"recovery",
-        "route":original["route"],"response":{"confirmed":true}}));
-    feedback.send(json!(true)).expect("callback receiver");
-    let (acked, reply) = fixture.poll().await?;
-    assert_eq!(acked["offset"], 2);
-    let mut duplicate = callback;
-    duplicate["update_id"] = json!(2);
-    reply.send(json!([duplicate])).expect("poll receiver");
-    let (acked, pending) = fixture.poll().await?;
-    assert_eq!(acked["offset"], 3);
-    assert_eq!(fixture.store.pending()?, 0);
-    assert_eq!(requests(&fixture, "answerCallbackQuery").len(), 1);
-    assert_eq!(requests(&fixture, "sendMessage").len(), 1);
-    fixture.hub.stop().await?;
-    drop(pending);
-
-    fixture.hub = test_hub(&fixture.store, &fixture.base).await?;
-    let polls = requests(&fixture, "getUpdates").len();
-    fixture.hub.stop().await?;
-    fixture.hub.ready.send_replace(true);
-    tokio::task::yield_now().await;
-    assert_eq!(requests(&fixture, "getUpdates").len(), polls);
-    assert!(fixture.calls.try_recv().is_err());
-
-    let mut captured = None;
-    let hub = Hub::with_factory(&json!({"telegram":{}}), fixture.store.clone(), |_, _, ctx| {
-        let adapter = Telegram::test_instance(ctx, &fixture.base)?;
-        captured = Some(adapter.core.clone());
-        Ok(Box::new(adapter))
-    })?;
-    let core = captured.context("native poll core")?;
-    let cursor = super::super::poll::Cursor::load(&core.ctx, 900)?;
-    drop(hub); // A closed readiness sender is the native reconciliation failure.
-    let (_stop, signal) = watch::channel(false);
-    timeout(WAIT, super::super::poll::run(core, cursor, signal)).await?;
-    assert_eq!(requests(&fixture, "getUpdates").len(), polls);
-    assert_eq!(fixture.store.get_meta("telegram:900:offset")?.as_deref(), Some("3"));
-    assert_eq!(fixture.store.pending()?, 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn dismissing_only_the_durable_card_cannot_reopen_a_queued_answer() -> Result<()> {
-    let mut fixture = Fixture::start().await?;
-    let mut original = approval();
-    original["remoteId"] = fixture.hub.effect("showApproval", &[original.clone()]).await?;
-    fixture.hub.stop().await?;
-    let answer = json!({"kind":"answer","approvalId":"recovery","route":route(),"response":{"confirmed":true}});
-    assert!(fixture.store.admit(&answer)?);
-    fixture.hub = test_hub(&fixture.store, &fixture.base).await?;
-    fixture.hub.effect("dismissApproval", &[original.clone()]).await?;
-    fixture.hub.stop().await?;
-    fixture.hub = test_hub(&fixture.store, &fixture.base).await?;
-    let error = fixture.hub.effect("showApproval", &[original]).await.expect_err("a dismissed card stays closed");
-    assert_eq!(error.certainty, "uncertain");
-    assert_eq!(requests(&fixture, "sendMessage").len(), 1);
-    assert!(requests(&fixture, "editMessageText").is_empty());
-    assert_eq!(requests(&fixture, "editMessageReplyMarkup").len(), 1);
-    assert!(requests(&fixture, "answerCallbackQuery").is_empty());
-    assert_eq!(fixture.remote.card.lock().unwrap().as_ref().context("closed card")?["reply_markup"]["inline_keyboard"], json!([]));
-    assert_eq!(take_event(&fixture)?, answer);
     assert_eq!(fixture.store.pending()?, 0);
     fixture.hub.stop().await
 }

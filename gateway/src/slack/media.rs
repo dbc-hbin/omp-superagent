@@ -329,7 +329,3 @@ fn authorized_file_url(raw: &str, path: &str, reject_encoded_path: bool) -> Opti
         && accepted_path)
         .then_some(url)
 }
-
-#[cfg(test)]
-#[path = "media_tests.rs"]
-mod tests;

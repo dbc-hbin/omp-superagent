@@ -37,7 +37,7 @@ export function observeNativeWorkerMemoryBank(pi: ExtensionAPI, home: string): v
     if (ctx.agent.kind !== "main") return;
     const root = pi.pi.AgentRegistry.global().get(pi.pi.MAIN_AGENT_ID);
     const session = root?.session;
-    const agentDir = join(home, ".omp", "agent");
+    const agentDir = join(home, "..", "agent");
     if (root?.id !== ctx.agent.id || !(session instanceof pi.pi.AgentSession)
       || session.sessionId !== ctx.sessionManager.getSessionId()
       || session.sessionFile !== ctx.sessionManager.getSessionFile()

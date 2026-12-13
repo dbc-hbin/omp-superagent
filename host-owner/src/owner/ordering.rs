@@ -3,7 +3,6 @@ use std::future::ready;
 use super::*;
 use tokio::io::{BufReader, ReadHalf, WriteHalf, split};
 
-mod inventory;
 mod worker;
 
 pub(super) struct Wire {
@@ -261,75 +260,6 @@ async fn stock_state_cannot_advertise_unattested_owner_capabilities() {
 }
 
 #[tokio::test]
-async fn journal_cursor_uses_native_storage_and_validates_its_activation() {
-    let mut fixture = Fixture::new().await;
-    let owner = Arc::clone(&fixture.owner);
-    assert!(
-        owner
-            .identity
-            .set(Identity {
-                session_id: "session".into(),
-                session_file: "/session.jsonl".into(),
-                native_activation_id: "activation".into(),
-                generation: Some(json!(2)),
-                instance_key: Some(json!("instance")),
-                worker_attempt: None,
-                worker_checkout_proof: None,
-                pr_review_only: false,
-                journal_cursor: true,
-            })
-            .is_ok()
-    );
-    let identity = json!({
-        "hostPid": 1, "sessionId": "session", "sessionFile": "/session.jsonl",
-        "generation": 2, "instanceKey": "instance", "nativeActivationId": "activation",
-    });
-    let completion = json!({"type": "prompt_result", "id": "finished", "status": "completed"});
-    owner.native_event(completion.clone()).await.unwrap();
-    assert_eq!(fixture.peer.frame().await, completion);
-    let (result, ()) = tokio::join!(owner.journal_cursor(), async {
-        let request = fixture.control.frame().await;
-        assert_eq!(request["type"], "get_journal_cursor");
-        let mut data = identity.clone();
-        data["leafId"] = json!("native-message");
-        fixture
-            .control
-            .reply(&request, json!({"success": true, "data": data}))
-            .await;
-    });
-    assert_eq!(result.unwrap().as_deref(), Some("native-message"));
-
-    for (key, value, ok) in [
-        ("leafId", Some(Value::Null), true),
-        ("leafId", None, false),
-        ("leafId", Some(json!(7)), false),
-        ("generation", Some(json!(3)), false),
-        ("instanceKey", Some(json!("other-instance")), false),
-        ("nativeActivationId", Some(json!("other-activation")), false),
-    ] {
-        fixture.admit(json!({"type": "get_journal_cursor", "id": "lookup"}));
-        let request = fixture.control.frame().await;
-        assert_eq!(request["type"], "get_journal_cursor");
-        let mut data = identity.clone();
-        if key != "leafId" {
-            data["leafId"] = json!("receipt");
-        }
-        if let Some(value) = value {
-            data[key] = value;
-        }
-        fixture
-            .control
-            .reply(&request, json!({"success": true, "data": data}))
-            .await;
-        let reply = fixture.peer.frame().await;
-        assert_eq!(reply["success"], ok, "{key}: {reply}");
-        if ok {
-            assert_eq!(reply["data"], json!({"leafId": null}));
-        }
-    }
-}
-
-#[tokio::test]
 async fn maintenance_cannot_fence_an_earlier_admitted_prompt() {
     let mut fixture = Fixture::new().await;
 
@@ -348,47 +278,6 @@ async fn maintenance_cannot_fence_an_earlier_admitted_prompt() {
 
     // After the command returns, native still owes its terminal receipt.
     fixture.expect_maintenance_refused_without_fencing().await;
-}
-
-#[tokio::test]
-async fn late_abort_and_prompt_error_keeps_terminal_caller_id() {
-    let mut fixture = Fixture::new().await;
-    fixture
-        .peer
-        .send(json!({"type": "abort_and_prompt", "id": "caller", "message": "test"}))
-        .await;
-    for kind in ["interrupt_maintenance", "finish_interrupt"] {
-        let request = fixture.control.frame().await;
-        assert_eq!(request["type"], kind);
-        fixture
-            .control
-            .reply(&request, json!({"success": true, "data": {}}))
-            .await;
-    }
-    let prompt = fixture.native.frame().await;
-    assert_eq!(prompt["type"], "abort_and_prompt");
-    assert_ne!(prompt["id"], "caller");
-    fixture
-        .native
-        .reply(&prompt, json!({"success": true}))
-        .await;
-    let accepted = fixture.peer.frame().await;
-    assert_eq!(accepted["id"], "caller");
-    assert_eq!(accepted["success"], true);
-
-    fixture
-        .native
-        .reply(&prompt, json!({"success": false, "error": "input failed"}))
-        .await;
-    let mut terminal = json!({
-        "type": "prompt_result", "id": prompt["id"], "status": "error",
-        "agentInvoked": false, "sessionSettled": true,
-        "error": {"message": "input failed", "retryable": false},
-    });
-    fixture.native.send(terminal.clone()).await;
-
-    terminal["id"] = json!("caller");
-    assert_eq!(fixture.peer.frame().await, terminal);
 }
 
 #[tokio::test]

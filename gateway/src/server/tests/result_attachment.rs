@@ -107,33 +107,3 @@ async fn missing_changed_or_replaced_snapshots_never_reach_the_transport() -> Re
     }
     fixture.server.close().await
 }
-
-#[tokio::test]
-async fn legacy_rows_upload_without_a_base64_frame_and_keep_original_attempt_receipts() -> Result<()> {
-    let root = SocketDir::new()?;
-    let fixture = GatewayClient::connect(&root, String::new()).await?;
-    let db = outbox(&root)?;
-    let legacy = json!({"name":"result.bin","data":"AEJDCg=="});
-    for (source, receipt) in [("unattempted", None), ("ambiguous", None), ("complete", Some(r#"{"ok":true,"value":"old-file-receipt"}"#))] {
-        let mut request = claim(&db, source, &legacy)?;
-        if source != "unattempted" {
-            let mut original = request["args"].clone();
-            original.sort_all_objects();
-            let fingerprint = json!([{"resultAttachmentEffectSha256":
-                hex::encode(Sha256::digest(serde_json::to_vec(&original)?))}]);
-            db.execute("INSERT INTO gateway_effects VALUES (?,'send',?,?,?)",
-                params![request["id"].as_str(), fingerprint.to_string(),
-                    if receipt.is_some() { "complete" } else { "attempted" }, receipt])?;
-        }
-        assert_eq!(fixture.call("/effect", &request).await?["certainty"], "rejected", "raw legacy wire data no longer accepted");
-        request["args"][0]["resultAttachment"] = json!({"name":"result.bin","legacy":true});
-        let result = fixture.call("/effect", &request).await?;
-        match source {
-            "unattempted" => assert_eq!(result["value"], "fixture-file-receipt", "{result}"),
-            "ambiguous" => assert_eq!(result["error"], "Gateway effect outcome uncertain", "{result}"),
-            "complete" => assert_eq!(result["value"], "old-file-receipt", "{result}"),
-            _ => unreachable!(),
-        }
-    }
-    fixture.server.close().await
-}

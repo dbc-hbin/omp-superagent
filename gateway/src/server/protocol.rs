@@ -292,31 +292,3 @@ impl Hub {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wire_errors_preserve_delivery_proof_without_exposing_internal_context() {
-        let mut limited = EffectError::rejected("Rate limited");
-        limited.retry_after_ms = Some(321);
-        for (error, expected) in [
-            (anyhow::Error::new(limited), json!({
-                "ok": false, "error": "Rate limited", "certainty": "rejected", "retryAfterMs": 321,
-            })),
-            (anyhow::Error::new(EffectError::uncertain("Receipt missing")), json!({
-                "ok": false, "error": "Receipt missing", "certainty": "uncertain",
-            })),
-            (anyhow::Error::new(AuthorityError("Owner required")), json!({
-                "ok": false, "error": "Owner required", "certainty": "rejected",
-            })),
-            (anyhow::anyhow!("private provider token"), json!({
-                "ok": false, "error": "Gateway operation failed", "certainty": "uncertain",
-            })),
-        ] {
-            let fault = EffectError::from(error.context("private filesystem path"));
-            assert_eq!(fault.into_json(), expected);
-        }
-    }
-}

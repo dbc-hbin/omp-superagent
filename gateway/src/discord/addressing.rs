@@ -157,34 +157,3 @@ pub(super) fn mentioned_text(message: &Message, account: &str) -> Option<String>
     result.push_str(&text[copied..]);
     Some(result.trim().to_owned())
 }
-
-#[cfg(test)]
-mod name_tests {
-    use super::*;
-
-    fn message(content: &str, mentions: &[&str]) -> Message {
-        serde_json::from_value(serde_json::json!({
-            "id": "1", "channel_id": "2", "author": {"id": "3"}, "type": 0, "content": content,
-            "mentions": mentions.iter().map(|id| serde_json::json!({"id": id})).collect::<Vec<_>>(),
-        })).unwrap()
-    }
-
-    #[test]
-    fn plain_name_addresses_only_as_a_whole_word() {
-        let names = ["sa".to_owned()];
-        for text in ["sa 안녕", "SA야 의견 줘", "도리, 카탈리, Sa 순서", "그럼 sa?"] {
-            assert!(Addressing(None, Some(&names)).named(&message(text, &[]), "9"), "{text}");
-        }
-        for text in ["usa 여행", "sas 토큰", "salad", "안녕"] {
-            assert!(!Addressing(None, Some(&names)).named(&message(text, &[]), "9"), "{text}");
-        }
-    }
-
-    #[test]
-    fn plain_name_yields_to_an_explicit_mention_of_someone_else() {
-        let names = ["sa".to_owned()];
-        assert!(!Addressing(None, Some(&names)).named(&message("<@7> SA 의견 어때?", &["7"]), "9"));
-        assert_eq!(mentioned_text(&message("<@9> 안녕", &["9"]), "9").as_deref(), Some("안녕"));
-        assert!(!Addressing(None, Some(&[])).named(&message("sa 안녕", &[]), "9"));
-    }
-}

@@ -46,7 +46,7 @@ async fn downloads_preserve_original_resource_authority_credentials_cancellation
     let store = Arc::new(Store::open(&temp.0).unwrap());
     let download = Arc::new(SyncMutex::new(DownloadFixture::default()));
     let (hub, ws, _, _, server, replies, state) = discord_fixture_with_http(
-        json!({"discord":{}}), &store, DmPostReceipts::default(),
+        json!({"discord":{}}), &store,
         Router::new().fallback(download_rest).layer(Extension(download.clone())),
     ).await;
     let mut socket = start(&hub, &ws, false).await;

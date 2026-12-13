@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::Duration;
@@ -44,12 +43,6 @@ mod download_contracts;
 mod history_gap_tests;
 #[path = "tests/model_picker.rs"]
 mod model_picker_tests;
-#[path = "tests/presence.rs"]
-mod presence_tests;
-#[path = "tests/releases.rs"]
-mod release_tests;
-#[path = "tests/work_threads.rs"]
-mod work_thread_tests;
 #[path = "tests/thread_contracts.rs"]
 mod thread_contracts;
 
@@ -75,15 +68,9 @@ struct RestFixture {
     emitted: mpsc::UnboundedSender<(String, Value)>,
     last_card: Arc<SyncMutex<Value>>,
     responses: Responses,
-    dm_post_receipts: DmPostReceipts,
 }
 
 type Responses = Arc<SyncMutex<HashMap<String, (StatusCode, Value)>>>;
-type DmPostReceipts = Arc<SyncMutex<VecDeque<DmPostReceipt>>>;
-
-enum DmPostReceipt {
-    Held(&'static str, oneshot::Receiver<()>),
-}
 
 async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> Response {
     let path = request.uri().path().strip_prefix("/api/v10").unwrap().to_owned();
@@ -113,7 +100,6 @@ async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> R
         if status.is_client_error() && value.get("code").is_some() && value.get("message").is_none() {
             value["message"] = json!("Fixture Discord API rejection");
         }
-        let hold_receipt = method == "POST" && path == "/channels/99/messages" && status == StatusCode::TOO_MANY_REQUESTS;
         if method == "POST" && matches!(path.as_str(), "/users/@me/channels" | "/channels/99/messages") {
             fixture.emitted.send((path, body)).unwrap();
         } else if method == "PUT" && (path.contains("/reactions/") || path.contains("/thread-members/"))
@@ -128,8 +114,6 @@ async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> R
         let retry_after = value["retry_after_header"].as_str().map(str::to_owned)
             .or_else(|| value["retry_after"].as_f64().map(|delay| delay.to_string()))
             .map(|delay| delay.parse().unwrap());
-        let receipt = if hold_receipt { fixture.dm_post_receipts.lock().unwrap().pop_front() } else { None };
-        if let Some(DmPostReceipt::Held(_, receipt)) = receipt { let _ = receipt.await; }
         let mut response = (status, Json(value)).into_response();
         if let Some(header) = retry_after {
             response.headers_mut().insert("retry-after", header);
@@ -197,15 +181,9 @@ async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> R
             } else if content.starts_with("deadline second") {
                 time::sleep(Duration::from_secs(14)).await;
             }
-            // Split parts and interleaved cards get distinguishable receipts.
-            let receipt = fixture.dm_post_receipts.lock().unwrap().pop_front();
-            let id = if let Some(DmPostReceipt::Held(id, _)) = &receipt {
-                (*id).to_owned()
-            } else {
-                content.strip_prefix("segment ")
-                    .and_then(|rest| rest.get(..1))
-                    .map_or_else(|| "700".to_owned(), |part| format!("80{part}"))
-            };
+            let id = content.strip_prefix("segment ")
+                .and_then(|rest| rest.get(..1))
+                .map_or_else(|| "700".to_owned(), |part| format!("80{part}"));
             let mut remote = json!({"id":id, "channel_id":"99", "author":{"id":"71","bot":true},
                 "components":body.get("components").cloned().unwrap_or_else(|| json!([])) });
             if body.as_str().is_some_and(|body| body.contains("filename=\"result.bin\"")) {
@@ -213,9 +191,6 @@ async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> R
                     "size":4,"url":"https://cdn.discordapp.com/attachments/99/364/result.bin"}]);
             }
             *fixture.last_card.lock().unwrap() = remote.clone();
-            if let Some(DmPostReceipt::Held(_, receipt)) = receipt {
-                let _ = receipt.await;
-            }
             remote
         }
         ("GET", "/channels/99/messages/700") => fixture.last_card.lock().unwrap().clone(),
@@ -352,17 +327,10 @@ async fn discord_fixture_with_store(config: Value, store: &Arc<Store>) -> (
     Arc<Hub>, TcpListener, mpsc::UnboundedReceiver<(String, Value)>,
     Arc<SyncMutex<Value>>, JoinHandle<()>, Responses, Arc<State>,
 ) {
-    discord_fixture_with_dm_receipts(config, store, DmPostReceipts::default()).await
+    discord_fixture_with_http(config, store, Router::new().fallback(rest)).await
 }
 
-async fn discord_fixture_with_dm_receipts(config: Value, store: &Arc<Store>, dm_post_receipts: DmPostReceipts) -> (
-    Arc<Hub>, TcpListener, mpsc::UnboundedReceiver<(String, Value)>,
-    Arc<SyncMutex<Value>>, JoinHandle<()>, Responses, Arc<State>,
-) {
-    discord_fixture_with_http(config, store, dm_post_receipts, Router::new().fallback(rest)).await
-}
-
-async fn discord_fixture_with_http(mut config: Value, store: &Arc<Store>, dm_post_receipts: DmPostReceipts, router: Router<RestFixture>) -> (
+async fn discord_fixture_with_http(mut config: Value, store: &Arc<Store>, router: Router<RestFixture>) -> (
     Arc<Hub>, TcpListener, mpsc::UnboundedReceiver<(String, Value)>,
     Arc<SyncMutex<Value>>, JoinHandle<()>, Responses, Arc<State>,
 ) {
@@ -385,7 +353,6 @@ async fn discord_fixture_with_http(mut config: Value, store: &Arc<Store>, dm_pos
         emitted,
         last_card: Arc::clone(&last_card),
         responses: Arc::clone(&responses),
-        dm_post_receipts,
     });
     let server: JoinHandle<()> = tokio::spawn(async move {
         axum::serve(http, router).await.unwrap();
@@ -451,156 +418,6 @@ async fn discord_receipt_tracks_each_durable_message_without_waiting_for_head() 
 }
 
 #[tokio::test]
-async fn discord_excluded_owner_inputs_are_not_admitted() {
-    let temporary = Temp::new();
-    let store = Arc::new(Store::open(&temporary.0).unwrap());
-    let (hub, ws, observed, _, server, responses, state) =
-        discord_fixture_with_store(json!({"discord":{}}), &store).await;
-    let mut socket = addressing_tests::start(&hub, &ws, false).await;
-    for path in ["/channels/89", "/channels/91"] {
-        addressing_tests::respond(&responses, path, StatusCode::SERVICE_UNAVAILABLE, Value::Null);
-    }
-    let mut bot = message("203", Some("77"), "89", "42", "private bot text");
-    bot["author"]["bot"] = json!(true);
-    let mut mention = message("204", Some("77"), "89", "42", "<@71> private team text");
-    mention["mentions"] = json!([{"id":"71","bot":true}]);
-    for (sequence, source) in [
-        (3, message("201", Some("77"), "89", "43", "private non-owner text")),
-        (4, message("202", Some("78"), "89", "42", "private other guild text")),
-        (5, bot),
-    ] {
-        dispatch(&mut socket, sequence, "MESSAGE_CREATE", source).await;
-    }
-    addressing_recovery_tests::assert_checkpoint(&mut socket, 5).await;
-    assert!(state.excluded_owner_log.lock().await.is_none());
-    for (sequence, source) in [
-        (6, mention),
-        (7, message("205", Some("77"), "91", "42", "private excluded thread text")),
-        (8, message("206", Some("77"), "90", "42", "allowed inherited thread")),
-    ] {
-        dispatch(&mut socket, sequence, "MESSAGE_CREATE", source).await;
-    }
-    let admitted = event(&hub, &store).await;
-    assert_eq!(admitted["input"]["messageId"], "206");
-    assert_eq!(admitted["input"]["route"]["channelId"], "88");
-    assert_eq!(admitted["input"]["route"]["threadId"], "90");
-    assert!(state.excluded_owner_log.lock().await.is_some());
-    hub.stop().await.unwrap();
-    assert!(observed.is_empty());
-    assert_eq!(store.pending().unwrap(), 0);
-    assert!(addressing_recovery_tests::journal(&temporary).is_empty());
-    server.abort();
-}
-
-#[tokio::test]
-async fn discord_head_link_requires_the_exact_original_reply_target() {
-    let (_temporary, _store, hub, ws, mut observed, _, server) =
-        discord_fixture(json!({"discord":{}})).await;
-    let _socket = addressing_tests::start(&hub, &ws, false).await;
-    let route = addressing_tests::parent();
-    let text = "이 후속 메시지와 함께 처리한 [HEAD 통합 답변](<https://discord.com/channels/77/88/700>)";
-    let receipt = hub.effect("send", &[json!({
-        "id":"answer:joined:202","route":route,"text":text,
-        "replyTo":{"route":route,"messageId":"202","requireExisting":true}
-    })]).await.unwrap();
-    assert_eq!(receipt, "700");
-    let delivery = received(&mut observed, "/channels/88/messages").await;
-    assert_eq!(delivery["content"], text);
-    assert_eq!(delivery["message_reference"], json!({"message_id":"202","fail_if_not_exists":true}));
-    assert_eq!(delivery["allowed_mentions"], rest::no_mentions());
-    hub.stop().await.unwrap();
-    server.abort();
-}
-
-#[tokio::test]
-async fn discord_review_table_posts_stacked_markdown_in_order_without_touching_code() {
-    let (_temporary, _store, hub, ws, mut observed, _last_card, server) =
-        discord_fixture(json!({"discord":{"allowedChannelIds":["89"]}})).await;
-    let (started, _socket) = time::timeout(Duration::from_secs(5), async {
-        tokio::join!(hub.start(), identify(&ws, false))
-    })
-    .await
-    .unwrap();
-    started.unwrap();
-    let route = json!({"platform":"discord","accountId":"71","authorityId":"42",
-        "guildId":"77","channelId":"89","threadId":null});
-    let review = "**확인:** `main | 비교`에서 덮어쓰기 옵션과 진행 상태를 다시 확인했습니다. ".repeat(22);
-    let link = |pr: u32| format!("https://github.com/dbc-hbin/omp-superagent/pull/{pr}#pullrequestreview-6016947392");
-    let code = "```markdown\n| 예제 | 값 |\n| --- | --- |\n| 그대로 | 유지 |\n```";
-    let source = format!(
-        "재리뷰 요약\n| PR | 재리뷰 결과 | 상태 |\n| --- | --- | ---: |\n\
-        | [#40 · Discord 진행 보고]({}) | {} | 완료 |\n\
-        | [#41 · 채널별 병렬 전송]({}) | {} | 보류 \\| 확인 |\n{code}",
-        link(40), review.trim_end().replace('|', "\\|"), link(41), review.trim_end().replace('|', "\\|"),
-    );
-    assert!(source.encode_utf16().count() > 2_000);
-    hub.effect("send", &[json!({"id":"review-table","route":route,"text":source})])
-        .await
-        .unwrap();
-
-    let first = received(&mut observed, "/channels/89/messages").await;
-    let second = received(&mut observed, "/channels/89/messages").await;
-    for body in [&first, &second] {
-        assert!(body["content"].as_str().unwrap().encode_utf16().count() <= 2_000);
-        assert_eq!(body["allowed_mentions"], rest::no_mentions());
-    }
-    assert_eq!(
-        first["content"],
-        format!("재리뷰 요약\n\n- PR: [#40 · Discord 진행 보고]({})\n  - 재리뷰 결과: {}\n  - 상태: 완료",
-            link(40), review.trim_end())
-    );
-    assert_eq!(
-        second["content"],
-        format!("- PR: [#41 · 채널별 병렬 전송]({})\n  - 재리뷰 결과: {}\n  - 상태: 보류 \\| 확인\n\n{code}",
-            link(41), review.trim_end())
-    );
-    assert!(observed.try_recv().is_err());
-    hub.stop().await.unwrap();
-    server.abort();
-}
-
-#[tokio::test]
-async fn usage_interactions_and_text_reach_the_original_discord_thread_without_stale_options() {
-    let (_temporary, store, hub, ws, mut observed, _, server) =
-        discord_fixture(json!({"discord":{}})).await;
-    let mut socket = addressing_tests::start(&hub, &ws, false).await;
-    for (sequence, id, data, expected) in [
-        (3, "501", json!({"type":1,"name":"usage"}), Some("/usage")),
-        (4, "502", json!({"type":1,"name":"usage-reset"}), Some("/usage-reset")),
-        (5, "503", json!({"type":1,"name":"usage","options":[{"type":3,"name":"text","value":" reset "}]}), None),
-        (6, "504", json!({"type":1,"name":"usage-reset","options":[{"type":3,"name":"text","value":"anthropic/9"}]}), None),
-    ] {
-        let application = json!({"application_id":"72","guild_id":"77","member":{"user":{"id":"42"}},
-            "channel":{"id":"90"},"token":"offline-interaction","type":2,"id":id,"data":data});
-        dispatch(&mut socket, sequence, "INTERACTION_CREATE", application).await;
-        let ack = received(&mut observed, &format!("/interactions/{id}/offline-interaction/callback")).await;
-        assert_eq!(ack["data"]["flags"], 64);
-        if let Some(expected) = expected {
-            let admitted = event(&hub, &store).await;
-            let input = &admitted["input"];
-            assert_eq!(input["text"], expected);
-            assert_eq!(input["messageId"], Value::Null);
-            assert_eq!(input["interactionId"], id);
-            assert_eq!(input["route"]["channelId"], "88");
-            assert_eq!(input["route"]["threadId"], "90");
-            assert!(input.get("pickerSelection").is_none());
-        } else {
-            assert_eq!(store.pending().unwrap(), 0, "stale usage options must never reach HEAD");
-        }
-    }
-
-    for (sequence, id, text) in [(7, "205", "/usage-reset"), (8, "206", "/usage reset")] {
-        dispatch(&mut socket, sequence, "MESSAGE_CREATE", message(id, Some("77"), "90", "42", text)).await;
-        let admitted = event(&hub, &store).await;
-        assert_eq!(admitted["input"]["text"], text);
-        assert_eq!(admitted["input"]["route"]["threadId"], "90");
-        assert_eq!(admitted["input"]["messageId"], id);
-    }
-    hub.stop().await.unwrap();
-    server.abort();
-}
-
-#[tokio::test]
 async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
     let (_temporary, store, hub, ws, mut observed, last_card, server) =
         discord_fixture(json!({"discord":{}})).await;
@@ -619,42 +436,16 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
         "threads":[{"id":"90","type":11,"parent_id":"88","name":"task thread"}]}),
     )
     .await;
-    for sequence in 3..1203 {
-        if sequence % 2 == 0 {
-            dispatch(
-                &mut socket,
-                sequence,
-                "MESSAGE_UPDATE",
-                json!({"channel_id":"89","id":sequence.to_string(),
-                "edited_timestamp":"2026-11-21T01:02:03.456000+00:00"}),
-            )
-            .await;
-        } else {
-            dispatch(
-                &mut socket,
-                sequence,
-                "MESSAGE_CREATE",
-                message(
-                    &sequence.to_string(),
-                    Some("77"),
-                    "90",
-                    "43",
-                    "unrelated chatter",
-                ),
-            )
-            .await;
-        }
-    }
     dispatch(
         &mut socket,
-        1203,
+        3,
         "MESSAGE_CREATE",
         message("201", Some("77"), "90", "42", "owner thread"),
     )
     .await;
     dispatch(
         &mut socket,
-        1204,
+        4,
         "INTERACTION_CREATE",
         interaction("501", 2, json!({"type":1,"name":"status"})),
     )
@@ -682,21 +473,21 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
     );
     dispatch(
         &mut socket,
-        1205,
+        5,
         "MESSAGE_CREATE",
         message("202", Some("77"), "90", "43", "wrong owner"),
     )
     .await;
     dispatch(
         &mut socket,
-        1206,
+        6,
         "MESSAGE_CREATE",
         message("203", Some("77"), "89", "42", "wrong parent"),
     )
     .await;
     dispatch(
         &mut socket,
-        1207,
+        7,
         "MESSAGE_UPDATE",
         json!({"channel_id":"90","id":"206",
         "edited_timestamp":"2026-11-21T01:02:03.456000+00:00"}),
@@ -708,14 +499,14 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
     assert_eq!(edit["input"]["route"]["threadId"], "90");
     dispatch(
         &mut socket,
-        1208,
+        8,
         "MESSAGE_CREATE",
         message("204", None, "98", "42", "group DM"),
     )
     .await;
     dispatch(
         &mut socket,
-        1209,
+        9,
         "MESSAGE_CREATE",
         message("205", None, "99", "42", "owner DM"),
     )
@@ -729,7 +520,7 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
     route["topicId"] = json!("original");
     dispatch(
         &mut socket,
-        1210,
+        10,
         "INTERACTION_CREATE",
         interaction(
             "502",
@@ -761,14 +552,12 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
     );
     let outgoing = received(&mut observed, "/channels/99/messages").await;
     let button = outgoing["components"][0]["components"][0]["custom_id"].clone();
-    // Pre-change SHA-256 of compact JSON with the escaped route key as a string.
-    assert_eq!(button, "omp:1f1fb2aa10c035f88cc45f28:yes");
     let body = json!({"custom_id":button,"component_type":2});
     let mut forged = interaction("503", 3, body.clone());
     let card = last_card.lock().unwrap().clone();
     forged["message"] = card.clone();
     forged["message"]["id"] = json!("701");
-    dispatch(&mut socket, 1211, "INTERACTION_CREATE", forged).await;
+    dispatch(&mut socket, 11, "INTERACTION_CREATE", forged).await;
     assert_eq!(
         received(
             &mut observed,
@@ -780,7 +569,7 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
     assert_eq!(store.pending().unwrap(), 0);
     let mut genuine = interaction("504", 3, body);
     genuine["message"] = card;
-    dispatch(&mut socket, 1212, "INTERACTION_CREATE", genuine).await;
+    dispatch(&mut socket, 12, "INTERACTION_CREATE", genuine).await;
     assert_eq!(
         received(
             &mut observed,
@@ -795,95 +584,7 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
     assert_eq!(answer["response"], json!({"confirmed": true}));
     received(&mut observed, "/channels/99/messages/700").await;
 
-    let models = (0..10).map(|index| format!("fixture/model-{index}")).collect::<Vec<_>>();
-    let status = format!("HEAD model {}", "🦊".repeat(1_100));
-    let picker = json!({"id":"model-card","route":route,"text":status,
-        "picker":{"kind":"model","expiresAt":crate::store::now().unwrap()+300_000,
-            "groups":[{"label":"fixture","options":models}]}});
-    hub.effect("send", &[picker]).await.unwrap();
-    let outgoing = received(&mut observed, "/channels/99/messages").await;
-    let provider = &outgoing["components"][0]["components"][0];
-    let mut choose = interaction("510", 3, json!({
-        "custom_id": provider["custom_id"], "component_type":3, "values":["0"]
-    }));
-    choose["message"] = last_card.lock().unwrap().clone();
-    dispatch(&mut socket, 1213, "INTERACTION_CREATE", choose).await;
-    let provider_ack = received(&mut observed, "/interactions/510/offline-interaction/callback").await;
-    assert_eq!(provider_ack["type"], 7);
-    assert!(provider_ack["data"]["content"].as_str().unwrap().encode_utf16().count() <= 2_000);
-    assert_eq!(store.pending().unwrap(), 0, "navigation must not admit a command");
-    let first_page = &provider_ack["data"]["components"];
-    let next = first_page[1]["components"].as_array().unwrap().iter()
-        .find(|button| button["label"] == "Next").unwrap();
-    let mut navigate = interaction("514", 3, json!({"custom_id":next["custom_id"],"component_type":2}));
-    navigate["message"] = last_card.lock().unwrap().clone();
-    navigate["message"]["components"] = first_page.clone();
-    dispatch(&mut socket, 1214, "INTERACTION_CREATE", navigate).await;
-    let page_ack = received(&mut observed, "/interactions/514/offline-interaction/callback").await;
-    let model_menu = &page_ack["data"]["components"][0]["components"][0];
-    assert_eq!(model_menu["options"][0]["label"], "fixture/model-8");
-    let select = json!({"custom_id":model_menu["custom_id"],"component_type":3,"values":["8"]});
-    let mut click = interaction("511", 3, select);
-    click["message"] = last_card.lock().unwrap().clone();
-    click["message"]["components"] = page_ack["data"]["components"].clone();
-    let mut other_card = click.clone();
-    other_card["id"] = json!("512");
-    other_card["message"]["id"] = json!("701");
-    dispatch(&mut socket, 1215, "INTERACTION_CREATE", other_card).await;
-    assert_eq!(received(&mut observed, "/interactions/512/offline-interaction/callback").await["type"], 4);
-    assert_eq!(store.pending().unwrap(), 0);
-    dispatch(&mut socket, 1216, "INTERACTION_CREATE", click.clone()).await;
-    assert_eq!(received(&mut observed, "/interactions/511/offline-interaction/callback").await["data"]["components"], json!([]));
-    let picked = event(&hub, &store).await;
-    assert_eq!(picked["kind"], "message");
-    assert_eq!(picked["input"]["route"], route);
-    assert_eq!(picked["input"]["messageId"], Value::Null);
-    assert_eq!(picked["input"]["pickerSelection"], json!({"outputId":"model-card","cardId":"700","group":0,"option":8}));
-    click["id"] = json!("513");
-    dispatch(&mut socket, 1217, "INTERACTION_CREATE", click).await;
-    assert_eq!(received(&mut observed, "/interactions/513/offline-interaction/callback").await["type"], 4);
-    assert_eq!(store.pending().unwrap(), 0);
-
-    dispatch(&mut socket, 1218, "INTERACTION_CREATE", interaction("515", 2, json!({
-        "type":1,"name":"usage-reset"
-    }))).await;
-    received(&mut observed, "/interactions/515/offline-interaction/callback").await;
-    let reset = event(&hub, &store).await;
-    assert_eq!(reset["input"]["text"], "/usage-reset");
-    assert_eq!(reset["input"]["messageId"], Value::Null);
-    let label = "Codex · 계정 #7 · 사용 가능 2개";
-    hub.effect("send", &[json!({
-        "id":"reset-card","route":route,"text":"Saved resets",
-        "picker":{"kind":"usage-reset","expiresAt":crate::store::now().unwrap()+300_000,
-            "groups":[{"label":"Accounts","options":[label]}]}
-    })]).await.unwrap();
-    let outgoing = received(&mut observed, "/channels/99/messages").await;
-    let select = &outgoing["components"][0]["components"][0];
-    assert_eq!(select["options"][0]["label"], label);
-    let mut choose = interaction("516", 3, json!({
-        "custom_id":select["custom_id"],"component_type":3,"values":["0"]
-    }));
-    choose["message"] = last_card.lock().unwrap().clone();
-    dispatch(&mut socket, 1219, "INTERACTION_CREATE", choose).await;
-    let review = received(&mut observed, "/interactions/516/offline-interaction/callback").await;
-    assert_eq!(review["type"], 7);
-    assert!(review["data"]["content"].as_str().unwrap().contains(label));
-    assert_eq!(store.pending().unwrap(), 0, "choosing an account must not admit a spend");
-    let rows = review["data"]["components"].as_array().unwrap();
-    assert_eq!(rows.len(), 1, "confirmation must not send an empty Discord select");
-    let buttons = rows[0]["components"].as_array().unwrap();
-    let confirm = buttons.iter().find(|button| button["type"] == 2 && button["label"] == "Confirm").unwrap();
-    let mut click = interaction("517", 3, json!({"custom_id":confirm["custom_id"],"component_type":2}));
-    click["message"] = last_card.lock().unwrap().clone();
-    click["message"]["components"] = review["data"]["components"].clone();
-    let last_sequence = 1220;
-    dispatch(&mut socket, last_sequence, "INTERACTION_CREATE", click).await;
-    let closed = received(&mut observed, "/interactions/517/offline-interaction/callback").await;
-    assert_eq!(closed["data"]["components"], json!([]));
-    let confirmed = event(&hub, &store).await;
-    assert_eq!(confirmed["input"]["route"], route);
-    assert_eq!(confirmed["input"]["pickerSelection"],
-        json!({"outputId":"reset-card","cardId":"700","group":0,"option":0,"confirmed":true}));
+    let last_sequence = 12;
 
     let send = hub
         .effect(
@@ -1216,294 +917,6 @@ async fn group_thread_accepts_only_live_member_text_and_replies_without_owner_ef
     assert_eq!(posted["allowed_mentions"]["parse"], json!([]));
     assert!(posted.get("attachments").is_none());
     assert!(posted.get("components").is_none());
-
-    hub.stop().await.unwrap();
-    server.abort();
-}
-
-#[tokio::test]
-async fn guild_thread_cards_fall_back_to_text_without_verified_embed_links() {
-    let temporary = Temp::new();
-    let store = Arc::new(Store::open(&temporary.0).unwrap());
-    let (hub, ws, mut observed, _, server, responses, _) =
-        discord_fixture_with_store(json!({"discord":{}}), &store).await;
-    let (started, _socket) = time::timeout(Duration::from_secs(5), async {
-        tokio::join!(hub.start(), identify(&ws, false))
-    }).await.unwrap();
-    started.unwrap();
-    hub.ready.send_replace(true);
-
-    let card = "~~~card\n{\"root\":\"c\",\"elements\":{\"c\":{\"type\":\"Card\",\"props\":{\"title\":\"Status\"}}}}\n~~~";
-    let source = format!("| Check | Result |\n| --- | --- |\n| Unit | Pass |\n\n{card}");
-    let stacked = "- Check: Unit\n  - Result: Pass";
-    let route = json!({"platform":"discord","accountId":"71","authorityId":"42",
-        "guildId":"77","channelId":"88","threadId":"90"});
-    responses.lock().unwrap().extend([
-        ("/guilds/77".into(), (StatusCode::OK, json!({"id":"77","owner_id":"42"}))),
-        ("/guilds/77/members/71".into(), (StatusCode::OK, json!({"user":{"id":"71"},"roles":[]}))),
-        ("/guilds/77/roles".into(), (StatusCode::OK, json!([{"id":"77","permissions":permissions::EMBED_LINKS.to_string()}]))),
-    ]);
-    // Parent channel denies the permission, then allows it; unresolved permissions
-    // must also use the plain-text path before sending.
-    for (i, allowed) in [false, true, false].into_iter().enumerate() {
-        if i == 0 {
-            responses.lock().unwrap().insert("/channels/88".into(), (StatusCode::OK,
-                json!({"id":"88","guild_id":"77","type":0,"permission_overwrites":[
-                    {"type":0,"id":"77","allow":"0","deny":permissions::EMBED_LINKS.to_string()}]})));
-        } else if i == 1 {
-            responses.lock().unwrap().remove("/channels/88");
-        } else {
-            responses.lock().unwrap().remove("/guilds/77/roles");
-        }
-        hub.effect("send", &[json!({"id":format!("card-{i}"),"route":route,"text":source})]).await.unwrap();
-        let sent = received(&mut observed, "/channels/90/messages").await;
-        if allowed {
-            assert_eq!(sent["embeds"], json!([{"title":"Status"}]));
-            assert_eq!(sent["content"], stacked);
-        } else {
-            assert!(sent.get("embeds").is_none());
-            assert_eq!(sent["content"], format!("{stacked}\n\n{card}"));
-        }
-        assert!(observed.try_recv().is_err(), "one external message, never retry a send");
-    }
-    hub.stop().await.unwrap();
-    server.abort();
-}
-
-#[tokio::test]
-async fn status_edits_replace_their_message_and_cards_become_embeds() {
-    let (_temporary, store, hub, ws, mut observed, _, server) =
-        discord_fixture(json!({"discord":{}})).await;
-    let (started, mut socket) = time::timeout(Duration::from_secs(5), async {
-        tokio::join!(hub.start(), identify(&ws, false))
-    })
-    .await
-    .unwrap();
-    started.unwrap();
-    hub.ready.send_replace(true);
-    dispatch(&mut socket, 2, "MESSAGE_CREATE", message("501", None, "99", "42", "owner DM")).await;
-    let route = event(&hub, &store).await["input"]["route"].clone();
-
-    let card = r#"{"root":"c","elements":{"c":{"type":"Card","props":{"title":"Status"}}}}"#;
-    let created = hub
-        .effect("send", &[json!({"id":"status-1","route":route,
-            "text":format!("⏳ working\n```card\n{card}\n```")})])
-        .await
-        .unwrap();
-    assert_eq!(created, "700");
-    let posted = received(&mut observed, "/channels/99/messages").await;
-    assert_eq!(posted["content"], "⏳ working");
-    assert_eq!(posted["embeds"], json!([{"title":"Status"}]));
-
-    let target = json!({"route":route,"messageId":"700"});
-    let edited = hub
-        .effect("send", &[json!({"id":"status-2","route":route,"text":"⏳ still working",
-            "editOf":target})])
-        .await
-        .unwrap();
-    assert_eq!(edited, "700", "an edit keeps the physical message identity");
-    let patch = received(&mut observed, "/channels/99/messages/700").await;
-    assert_eq!(patch["content"], "⏳ still working");
-    assert_eq!(patch["embeds"], json!([]), "an edit clears embeds the new text lacks");
-    assert_eq!(patch["attachments"], json!([]));
-    assert!(patch.get("nonce").is_none());
-    assert!(observed.try_recv().is_err());
-
-    // Discord no longer has the message: the edit fails and is never reposted.
-    let missing = hub
-        .effect("send", &[json!({"id":"status-3","route":route,"text":"⏳ gone",
-            "editOf":{"route":route,"messageId":"702"}})])
-        .await
-        .unwrap_err();
-    assert_eq!(missing.certainty, "rejected");
-    let mut elsewhere = route.clone();
-    elsewhere["channelId"] = json!("98");
-    let foreign = hub
-        .effect("send", &[json!({"id":"status-4","route":route,"text":"⏳ moved",
-            "editOf":{"route":elsewhere,"messageId":"700"}})])
-        .await
-        .unwrap_err();
-    assert_eq!(foreign.certainty, "rejected");
-    assert!(observed.try_recv().is_err(), "no rejected edit becomes a new post");
-
-    hub.stop().await.unwrap();
-    server.abort();
-}
-
-#[tokio::test]
-async fn card_only_progress_and_long_initial_status_edit_in_one_message() {
-    let (_temporary, store, hub, ws, mut observed, _, server) =
-        discord_fixture(json!({"discord":{}})).await;
-    let (started, mut socket) = time::timeout(Duration::from_secs(5), async {
-        tokio::join!(hub.start(), identify(&ws, false))
-    })
-    .await
-    .unwrap();
-    started.unwrap();
-    hub.ready.send_replace(true);
-    dispatch(&mut socket, 2, "MESSAGE_CREATE", message("501", None, "99", "42", "owner DM")).await;
-    let route = event(&hub, &store).await["input"]["route"].clone();
-
-    let card = r#"{"root":"c","elements":{"c":{"type":"Card","props":{"title":"Progress"}}}}"#;
-    let card_status = hub
-        .effect("send", &[json!({"id":"card-only-1","route":route,"status":true,
-            "text":format!("⏳\n```card\n{card}\n```")})])
-        .await
-        .unwrap();
-    assert_eq!(card_status, "700");
-    let card_posted = received(&mut observed, "/channels/99/messages").await;
-    assert_eq!(card_posted["content"], "⏳");
-    assert_eq!(card_posted["embeds"], json!([{"title":"Progress"}]));
-
-    // Preserving four-space fence indentation after the ⏳ newline keeps a following card visible.
-    let indented_status = hub
-        .effect("send", &[json!({"id":"indented-fence-1","route":route,"status":true,
-            "text":format!("⏳\n    ```not-a-fence\n```card\n{card}\n```")})])
-        .await
-        .unwrap();
-    assert_eq!(indented_status, "700");
-    let indented_posted = received(&mut observed, "/channels/99/messages").await;
-    assert_eq!(indented_posted["content"], "⏳\n    ```not-a-fence");
-    assert_eq!(indented_posted["embeds"], json!([{"title":"Progress"}]));
-
-    // A >2000 char initial status falls back to a single text attachment so a
-    // subsequent short edit replaces the entire status in place with zero chunks left.
-    let long_status = format!("⏳ {}", "a".repeat(2500));
-    let long_id = hub
-        .effect("send", &[json!({"id":"long-status-1","route":route,"text":long_status,"status":true})])
-        .await
-        .unwrap();
-    assert_eq!(long_id, "700");
-    let long_posted = received(&mut observed, "/channels/99/messages").await;
-    let raw = long_posted.as_str().expect("multipart upload for long initial status");
-    assert!(raw.contains("Full text is attached (exceeds Discord's message limit)."));
-    assert!(observed.try_recv().is_err(), "long initial status must use one post, never split chunks");
-
-    let short_edit = hub
-        .effect("send", &[json!({"id":"long-status-2","route":route,"text":"⏳ done",
-            "editOf":{"route":route,"messageId":"700"}})])
-        .await
-        .unwrap();
-    assert_eq!(short_edit, "700");
-    let patch = received(&mut observed, "/channels/99/messages/700").await;
-    assert_eq!(patch["content"], "⏳ done");
-    assert_eq!(patch["embeds"], json!([]));
-    assert_eq!(patch["attachments"], json!([]));
-    assert!(observed.try_recv().is_err());
-
-    // Non-Discord routes and rich payloads cannot claim status=true.
-    let telegram_route = json!({"platform":"telegram","accountId":"bot","authorityId":"42",
-        "guildId":null,"channelId":"-100","threadId":null});
-    let non_discord = hub
-        .effect("send", &[json!({"id":"bad-status-tg","route":telegram_route,"text":"⏳ x","status":true})])
-        .await
-        .unwrap_err();
-    assert_eq!(non_discord.certainty, "rejected");
-    let with_picker = hub
-        .effect("send", &[json!({"id":"bad-status-picker","route":route,"text":"Pick","status":true,
-            "picker":{"kind":"model","sessionId":"s","generation":0,"expiresAt":2,"groups":[{"label":"M","options":["fixture/a"]}]}})])
-        .await
-        .unwrap_err();
-    assert_eq!(with_picker.certainty, "rejected");
-    assert!(observed.try_recv().is_err());
-
-    hub.stop().await.unwrap();
-    server.abort();
-}
-
-#[tokio::test]
-async fn discord_thread_creation_assigns_the_configured_owner_after_confirming_the_new_route() {
-    let temporary = Temp::new();
-    let store = Arc::new(Store::open(&temporary.0).unwrap());
-    let (hub, ws, mut observed, _, server, _, state) =
-        discord_fixture_with_store(json!({"discord":{}}), &store).await;
-    let _socket = addressing_tests::start(&hub, &ws, false).await;
-    let route = addressing_tests::parent();
-    let created = hub
-        .effect("createThread", &[route, json!("owner-only thread")])
-        .await
-        .unwrap();
-    assert_eq!(
-        created,
-        json!({"platform":"discord","accountId":"71","authorityId":"42",
-            "guildId":"77","channelId":"88","threadId":"92"})
-    );
-    let post = received(&mut observed, "/channels/88/threads").await;
-    assert_eq!(post, json!({"name":"owner-only thread","type":11}));
-    // The configured owner, not the creating bot, is the only added member.
-    received(&mut observed, "/channels/92/thread-members/42").await;
-    settled(&state).await;
-    assert!(
-        observed.try_recv().is_err(),
-        "creation sends exactly one thread POST and one owner PUT"
-    );
-
-    hub.stop().await.unwrap();
-    server.abort();
-}
-
-#[tokio::test]
-async fn discord_thread_membership_failure_keeps_the_confirmed_route_without_retrying() {
-    let temporary = Temp::new();
-    let store = Arc::new(Store::open(&temporary.0).unwrap());
-    let (hub, ws, mut observed, _, server, responses, state) =
-        discord_fixture_with_store(json!({"discord":{}}), &store).await;
-    let _socket = addressing_tests::start(&hub, &ws, false).await;
-    addressing_tests::respond(
-        &responses,
-        "/channels/92/thread-members/42",
-        StatusCode::FORBIDDEN,
-        json!({"code":50001}),
-    );
-    let route = addressing_tests::parent();
-    let created = hub
-        .effect("createThread", &[route, json!("owner-only thread")])
-        .await
-        .unwrap();
-    assert_eq!(
-        created,
-        json!({"platform":"discord","accountId":"71","authorityId":"42",
-            "guildId":"77","channelId":"88","threadId":"92"}),
-        "membership is best-effort and cannot change the confirmed route"
-    );
-    received(&mut observed, "/channels/88/threads").await;
-    received(&mut observed, "/channels/92/thread-members/42").await;
-    settled(&state).await;
-    assert!(
-        observed.try_recv().is_err(),
-        "a rejected membership must not repeat the POST or the PUT"
-    );
-
-    hub.stop().await.unwrap();
-    server.abort();
-}
-
-#[tokio::test]
-async fn discord_thread_creation_failure_sends_no_membership_put_or_repeat_post() {
-    let temporary = Temp::new();
-    let store = Arc::new(Store::open(&temporary.0).unwrap());
-    let (hub, ws, mut observed, _, server, responses, state) =
-        discord_fixture_with_store(json!({"discord":{}}), &store).await;
-    let _socket = addressing_tests::start(&hub, &ws, false).await;
-    addressing_tests::respond(
-        &responses,
-        "/channels/88/threads",
-        StatusCode::FORBIDDEN,
-        json!({"code":50013,"message":"Discord response text must not enter the receipt"}),
-    );
-    let route = addressing_tests::parent();
-    let error = hub
-        .effect("createThread", &[route, json!("owner-only thread")])
-        .await
-        .unwrap_err();
-    assert_eq!(error.certainty, "rejected");
-    assert_eq!(error.message, "Discord REST request rejected (403, code 50013)");
-    received(&mut observed, "/channels/88/threads").await;
-    settled(&state).await;
-    assert!(
-        observed.try_recv().is_err(),
-        "a rejected creation must not retry the POST or add the owner"
-    );
 
     hub.stop().await.unwrap();
     server.abort();

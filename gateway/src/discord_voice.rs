@@ -340,32 +340,6 @@ impl Voice {
     }
 }
 
-#[cfg(test)]
-impl Voice {
-    // Establish only the in-memory media state in the offline fixture. Draft
-    // publication and its remote receipt are still verified by production code.
-    pub(super) async fn fixture_draft(&self, text: &str) -> Result<()> {
-        let route = Route {
-            account: Id::parse("71").unwrap(),
-            owner: Id::parse("42").unwrap(),
-            guild: Id::parse("77").unwrap(),
-            text: self.0.config.voice.text_channel_id,
-        };
-        let mut state = self.0.state.lock().await;
-        let call = session::Call {
-            route,
-            generation: 1,
-            outbound: state.outbound.as_ref().unwrap().clone(),
-        };
-        let mut active = Active::fixture(&call);
-        let offer = active.drafts.begin(route, text)?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        let delivery = offer.publish(&self.0.rest, deadline).await;
-        anyhow::ensure!(active.drafts.finish(delivery, Some(deadline)), "Fixture draft was not verified");
-        state.call = Some(active);
-        Ok(())
-    }
-}
 
 impl State {
     fn connected_to(&self, outbound: &mpsc::Sender<Value>) -> bool {

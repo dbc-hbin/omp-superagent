@@ -2709,116 +2709,41 @@ Stored memories stay with their native backend. See
 
 ## 6. Developer verification
 
-Set up remote registration and lane control as described in [Add a remote worker](#add-a-remote-worker).
-With the OpenSSH client and server and stock OMP installed, the command below tests
-registration → remote start → disconnect/reconnect → follow-up message and reply → shutdown
-without a separate machine. It uses a temporary HOME, a dedicated key, loopback `sshd`, and an
-offline model. It does not test a real tailnet connection or messenger account.
+`bun run test` is the complete local and CI gate. It resolves the latest stable OMP
+and Superkit, checks the selected CLI checksum and version, and runs:
 
-```sh
-OMP_SUPERAGENT_WORKER_SSH_TEST=1 bun test test/native-worker-ssh.test.ts
-```
+1. TypeScript type checking.
+2. Rust Host owner and Gateway core tests, once per crate.
+3. Bun core tests, including actual native reply/reconnect/model selection, SSH worker
+   memory recovery and one setup PTY check.
 
-Run the general regression checks with `bun run check` and `bun run test`. The test script
-builds the native binaries, then runs the test files with two isolated workers. Both the
-local and CI suites build the loopback operator once through Cargo and pass its reported
-executable to those workers. A targeted `bun test` builds it on demand. To check for
-order dependencies, run the same set serially with `bun test test`. The default tests exclude
-opt-in native/PTY scenarios. Do not substitute a bare `bun test`, which also discovers tests
-in `.upstream`. `bun run test:ci` resolves the latest stable official OMP and Superkit
-releases, then runs type checks, Rust Host owner and Gateway tests, and local
-project/native/PTY and Superkit integration regressions. The locked OMP SDK must match
-the selected CLI; a newer release fails with the dependency update command instead of
-silently testing an old SDK or falling back to an older CLI. `test:baseline` is an alias
-for this same latest-release check.
+The suite covers original-source authorization, durable admission and delivery,
+uncertain-effect holds, stop/resume, model changes, minimal memory sync, workspace
+and file boundaries, and release integrity. Redundant platform permutations,
+internal implementation assertions and the retired Bun Gateway oracle are removed.
+Rust owns the transport SDK tests; Bun does not invoke those Cargo tests again.
 
-The OMP binary is downloaded to a private temporary directory and its published SHA-256
-and version are verified. The same immutable Superkit package serves load, workflow,
-composition and SOUL checks. No separate old behavior fixture is used. Neither release
-replaces the operator's installation. `bash scripts/test-omp.sh --installed` instead
-checks an already installed standalone CLI against the current latest release; this
-mode accepts explicit test-input overrides. CLI discovery skips `node_modules/.bin`
-and checks public RPC and process observation capabilities. It never uses the SDK CLI.
+The locked OMP SDK must match the selected CLI. A newer upstream release requires
+updating the SDK dependencies; the gate reports the exact update command. Temporary
+CLI and Superkit installations leave the operator's installation intact.
+`bash scripts/test-omp.sh --installed` checks the installed standalone CLI against
+the current latest release and accepts explicit test-input overrides.
 
-Python 3 is required, and launchd checks run only on macOS. Native fixtures share a
-temporary extracted-binary cache while their HOME, settings and authentication remain
-isolated. `OMP_TEST_NATIVES_DIR` may select a trusted absolute cache path that is retained
-after the run. Downloads require internet access, `gh`, curl and shasum.
+Prerequisites are Bun, Rust, CMake, Python 3, OpenSSH client/server, `gh`, curl and
+shasum. Downloads require internet access. Native fixtures isolate HOME, settings,
+authentication and loopback services. `OMP_TEST_NATIVES_DIR` can select a trusted
+absolute extracted-binary cache; otherwise the gate removes its temporary cache.
+Offline checks do not establish live messenger, paid-provider, tailnet or reboot behavior.
 
-PRs, `main`, manual dispatches and release tags run the source checks on Ubuntu 24.04
-and macOS 15 ARM64. CI resolves one OMP/Superkit pair before either runner starts.
-`bash scripts/test-omp.sh --latest` reproduces CI's selection of the latest stable
-official OMP CLI and Superkit.
-The script installs locked dependencies without lifecycle scripts and prepares the
-selected Superkit package plus both native executables. PR, `main`, tag and manual full runs also build,
-link-check and install the current package on all four platforms, including macOS
-Intel. Every job uses the Superkit tag and ZIP digest selected when CI starts, so
-a release published while the run is in progress cannot split the test matrix.
-An explicit release tag reproduces a selected CI pair and must match that checkout's SDK.
-Use a separate checkout for an intentional older-version audit; its result cannot replace
-a failed latest-release check.
+PRs, `main` and manual branch runs execute one Ubuntu source-test job. There is no
+weekly duplicate run. Release tags additionally build and smoke-test both native
+executables for all four supported platforms, then assemble the distributions and
+run one Linux npm installation check. Packaging uses the same Superkit tag and digest
+selected by the source-test job. GitHub/npm publication retains its tag checks.
 
-CI caches Rust dependencies, not the project's binaries or test results. Only a
-successful `main` push saves the cache. Source tests and package builds use separate
-targets; a tagged package build does not restore the dependency cache. All compilation,
-tests, linkage checks and package install checks still run on a cache hit.
-The Bun suite checks the native Host owner's process and wire contract and the
-Gateway's admission and recovery contract directly.
-
-**Upstream compatibility** runs as part of **CI** every Monday at 04:17 UTC, or
-manually with `source_only=true`. Both run the same source tests with the latest stable
-OMP and Superkit, without packaging or publishing. Run `bash scripts/test-omp.sh --latest`
-locally with `gh` installed and authenticated to select the latest pair. Record the
-Actions run ID, attempt and both release identities from the runner log; a new run
-can select a newer release. Missing capabilities or regressions fail
-that run without falling back. A compatibility check alone does not change product
-support or the SDK lockfile. This check does not verify live
-accounts, paid providers, herdr, or real login/reboot, and does not establish support for the
-historical same-process TUI attach behavior. See the corresponding Actions run for the
-actual result of the latest upstream check. Do not reuse the
-[previous release's verification records for stock 18.20.2 and patched 18.20.0](https://github.com/dbc-hbin/omp-superagent/blob/f0f7f9743c933ad34d7a8d5237de22633a885e27/docs/releases/0.1.0.md#verification-records)
-as evidence for later OMP versions or changes.
-
-### Targeted native and omp-superkit regression tests
-
-Native scenarios explicitly enable the existing opt-in. If `OMP_TEST_COMMAND` is unset, they
-automatically select the currently installed stock CLI from `PATH`. They use the actual CLI
-and socket, a deterministic local provider, and a Messenger that records messages. User
-settings and authentication are isolated. These commands do not verify live messenger
-login or same-process TUI/herdr attach. Automatic CLI selection does not enable native/PTY
-or external-package opt-ins.
-
-```sh
-OMP_SUPERAGENT_NATIVE_TEST=1 bun test test/native-host.test.ts test/native-runtime.test.ts test/native-model-selection.test.ts test/native-gateway.test.ts
-OMP_SUPERAGENT_NATIVE_TEST=1 bun test test/native-autonomy.test.ts
-```
-
-Only when verifying a deliberately isolated installation, set `OMP_TEST_COMMAND` to a
-nonempty JSON array of strings containing the standalone CLI argv. Direct invocations,
-fixture subprocesses, PTY runs, and `scripts/test-omp.sh --installed` respect the same override. Invalid argv,
-unsupported versions, and execution failures cause the test to fail rather than falling
-back to automatic selection. Even if the first override argument is `omp`, it is resolved
-to the installed CLI, not a dependency shim. The PTY test for fresh setup links the selected
-executable into the isolated `PATH` so the actual setup can find it. As required by the
-product contract, fresh setup saves only one executable and does not inject extra CLI
-options from the test override. Explicit options in existing settings are preserved.
-
-The omp-superkit composition regression loads the specified package directory through
-OMP's native manifest discovery without modifying or installing the external checkout.
-Direct tests skip external composition if no package is supplied. `test:ci` runs
-workflow and composition scenarios against the same checksum-verified latest release
-that the load check uses. Upstream changes must be reconciled at the actual integration
-boundary; a historical package cannot mask a current compatibility failure.
-
-```sh
-OMP_TEST_ULW_PACKAGE=/absolute/path/to/omp-superkit bun test test/skills.test.ts
-```
-
-New revisions and reactivation of existing revisions must also pass an isolated offline
-load check that uses the shipped OMP SDK's ExtensionRunner to verify each declared module.
-See the [managed integration contract](design/execution.md#managed-omp-superkit-integration)
-for the checks. A successful load does not prove that the model was called,
-an agent ran, a goal was created, or a workflow finished.
+For a focused edit, run `bun --no-env-file test test/<affected>.test.ts`.
+Direct native tests require `OMP_SUPERAGENT_NATIVE_TEST=1`; the complete gate sets
+that flag and enables the setup PTY check itself.
 
 ### Source and npm releases
 

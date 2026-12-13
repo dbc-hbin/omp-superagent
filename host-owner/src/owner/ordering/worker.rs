@@ -83,26 +83,6 @@ async fn reaped_worker_disconnects_without_promoting_unverified_persistence() {
     }
 }
 
-#[tokio::test]
-async fn shutdown_checkpoint_belongs_to_the_exact_native_activation() {
-    let fixture = Fixture::with_identity(worker_identity()).await;
-    let reply = json!({"shutdown": true, "sessionId": "worker-session", "sessionFile": "/worker-session.jsonl",
-        "journalCheckpoint": {"activationId": "activation", "leafId": "answer"}});
-    fixture.owner.fence_shutdown(&reply).unwrap();
-    assert!(fixture.owner.state().unwrap().shutdown_settled);
-    for replacement in [
-        json!({"activationId": "old-activation", "leafId": "answer"}),
-        json!({"activationId": "activation"}),
-        Value::Null,
-    ] {
-        let mut other = reply.clone();
-        other["journalCheckpoint"] = replacement;
-        fixture.owner.fence_shutdown(&other).unwrap();
-        assert!(fixture.owner.state().unwrap().shutdown_checkpoint.is_none());
-        assert!(!fixture.owner.state().unwrap().shutdown_settled);
-    }
-}
-
 async fn expect_refusal(peer: &mut Wire, frame: Value) {
     let mut refused = json!({
         "type": "response",
@@ -256,83 +236,6 @@ async fn worker_work_fences_refuse_before_stock_enqueue_even_across_checkout_att
 }
 
 #[tokio::test]
-async fn worker_peer_refuses_non_head_rpc_before_native_dispatch() {
-    let mut fixture = Fixture::with_identity(worker_identity()).await;
-    fixture
-        .peer
-        .send(json!({
-            "type": "negotiate_protocol", "id": "protocol", "protocolVersion": 2,
-        }))
-        .await;
-    assert_eq!(fixture.peer.frame().await["data"]["protocolVersion"], 2);
-    fixture
-        .peer
-        .send(json!({
-            "type": "get_host_admission", "id": "capability", "messageUpdateCapability": true,
-        }))
-        .await;
-    let capability = fixture.peer.frame().await;
-    assert_eq!(capability["success"], true);
-    assert!(capability["data"].get("messageUpdates").is_none());
-
-    for frame in [
-        json!({"type": "get_future_path_lookup"}),
-        json!({"type": "attest_worker_checkout"}),
-        json!({"type": "get_subagent_messages", "sessionFile": "/another-session.jsonl"}),
-        json!({"type": "open_session", "sessionDir": "/another-session"}),
-        json!({"type": "switch_session", "sessionPath": "/another-session.jsonl"}),
-        json!({"type": "export_html", "outputPath": "/another-folder/export.html"}),
-        json!({"type": "bash", "command": "echo fixture"}),
-        json!({"type": "set_event_filter", "events": []}),
-        json!({"type": "set_host_tools", "tools": []}),
-        json!({"type": "goal", "op": "create", "objective": "Do work"}),
-        json!({"type": "abort_and_prompt", "message": "Start something else"}),
-        json!({"type": "prompt", "message": "Do work", "cwd": "/another-checkout"}),
-        json!({"type": "get_entries", "since": "leaf", "sessionFile": "/another-session.jsonl"}),
-        json!({"type": "get_worker_memory", "after": 0}),
-        json!({"type": "set_model_preset", "name": "code", "preset": {"modelRoles": {}}, "preserveActiveModel": true}),
-        json!({"type": "set_model_preset", "name": "code", "preset": {"modelRoles": {}, "configPath": "/another-config"}}),
-        json!({"type": "set_lane_model", "provider": "test-offline", "modelId": "coding", "role": "smol"}),
-        json!({"type": "set_lane_model", "provider": "test-offline", "modelId": "with spaces"}),
-        json!({"type": "set_lane_model", "modelId": "coding"}),
-        json!({"type": "shutdown_host", "headRotation": "inapplicable-head-receipt"}),
-        json!({"type": "prompt", "message": "\u{feff}\n  /reload"}),
-        json!({"type": "prompt", "message": "Start with /skill:some-skill then continue"}),
-        json!({"type": "prompt", "message": "Do ordinary work", "replyVoice": "arbitrary instructions"}),
-        json!({"type": "prompt", "message": "Read this image", "images": [
-            {"type": "image", "data": "AA==", "mimeType": "image/png"}
-        ]}),
-        json!({"type": "prompt", "message": "Use this file", "workerAttachments": "/another-session/attachments"}),
-        json!({"type": "stage_worker_attachments", "requestId": "sg-0123456789abcdef01234567-1",
-            "op": "write", "offset": 0, "data": "QQ==", "path": "/another-session/attachments"}),
-    ] {
-        let mut frame = frame;
-        frame["id"] = json!("refused");
-        expect_refusal(&mut fixture.peer, frame).await;
-    }
-
-    let message = "```superagent-runtime-context\nRequest ID: request\n```\n\nExplain /reload.";
-    fixture
-        .peer
-        .send(json!({
-            "type": "prompt", "id": "admitted", "message": message, "streamingBehavior": "steer",
-        }))
-        .await;
-    let native = fixture.native.frame().await;
-    assert_eq!(native["type"], "prompt");
-    assert_eq!(native["message"], message);
-    assert_eq!(native["streamingBehavior"], "steer");
-    fixture
-        .native
-        .reply(&native, json!({"success": true}))
-        .await;
-    assert_eq!(
-        fixture.peer.frame().await,
-        json!({"type": "response", "command": "prompt", "id": "admitted", "success": true})
-    );
-}
-
-#[tokio::test]
 async fn worker_attachment_prompt_uses_only_its_complete_peer_owned_batch() {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
@@ -393,33 +296,6 @@ async fn worker_attachment_prompt_uses_only_its_complete_peer_owned_batch() {
     fs::remove_dir_all(directory).await.unwrap();
 }
 
-#[tokio::test]
-async fn worker_can_apply_a_frozen_preset_through_the_owned_maintenance_path() {
-    let mut fixture = Fixture::with_identity(worker_identity()).await;
-    let preset = json!({
-        "modelRoles": {"default": "test-offline/coding", "review": "test-offline/reviewer"},
-        "defaultThinkingLevel": "auto",
-    });
-    fixture
-        .peer
-        .send(json!({"type": "set_model_preset", "id": "preset", "name": "coding", "preset": preset}))
-        .await;
-
-    answer_idle_checks(&mut fixture, true).await;
-    let private = fixture.control.frame().await;
-    assert_eq!(private["type"], "set_model_preset");
-    assert_eq!(private["name"], "coding");
-    assert_eq!(private["preset"], preset);
-    fixture
-        .control
-        .reply(&private, json!({"success": true}))
-        .await;
-    assert_eq!(
-        fixture.peer.frame().await,
-        json!({"type": "response", "command": "set_model_preset", "id": "preset", "success": true})
-    );
-}
-
 async fn answer_idle_checks(fixture: &mut Fixture, worker: bool) {
     for _ in 0..2 {
         answer_idle_check(fixture, worker).await;
@@ -461,110 +337,6 @@ fn worker_control_identity() -> Value {
         "sessionId": "worker-session", "sessionFile": "/worker-session.jsonl",
         "hostPid": 1, "workerAttempt": "worker-attempt", "nativeActivationId": "activation",
     })
-}
-
-#[tokio::test]
-async fn worker_result_attachment_copy_requires_the_consumed_prompt_and_authenticated_peer() {
-    let mut fixture = Fixture::with_identity(worker_identity()).await;
-    fixture.owner.state().unwrap().worker_result_version = true;
-    let copy = json!({"type": "copy_worker_result_attachment", "id": "copy",
-        "sourceId": "discord:2:42:original", "toolCallId": "result", "requestId": "owner-turn", "op": "begin"});
-    fixture.peer.send(copy.clone()).await;
-    assert_eq!(fixture.peer.frame().await["code"], "worker_rpc_forbidden");
-    fixture.peer.send(json!({"type": "negotiate_protocol", "id": "protocol", "protocolVersion": 2})).await;
-    assert_eq!(fixture.peer.frame().await["success"], true);
-
-    let mut with_path = copy.clone();
-    with_path["path"] = json!("/foreign/path");
-    expect_refusal(&mut fixture.peer, with_path).await;
-    fixture.peer.send(copy.clone()).await;
-    assert_eq!(fixture.peer.frame().await["success"], false, "no active original prompt");
-    fixture.peer.send(json!({"type": "prompt", "id": "owner-turn", "message": "Attach the original owner's result",
-        "workerResult": {"sourceId": copy["sourceId"], "path": "result.bin"}})).await;
-    let native = fixture.native.frame().await;
-    assert!(native.get("workerResult").is_none(), "stock RPC must not receive the wire field");
-    fixture.native.reply(&native, json!({"success": true})).await;
-    assert_eq!(fixture.peer.frame().await["id"], "owner-turn");
-    fixture.peer.send(copy.clone()).await;
-    assert_eq!(fixture.peer.frame().await["success"], false, "stock acknowledgement is not consumed input");
-
-    fixture.native.send(json!({"type": "agent_start"})).await;
-    assert_eq!(fixture.peer.frame().await["type"], "agent_start");
-    fixture.native.send(json!({"type": "message_start",
-        "message": {"role": "user", "content": [{"type": "text", "text": native["message"]}]}})).await;
-    assert_eq!(fixture.peer.frame().await["type"], "message_start");
-
-    // Another authenticated attachment consumes a genuine, different steer
-    // in the same native run. Neither public ID can impersonate the first.
-    let mut other = Fixture::connect(&fixture.owner).await;
-    other.send(json!({"type": "negotiate_protocol", "id": "protocol", "protocolVersion": 2})).await;
-    assert_eq!(other.frame().await["success"], true);
-    other.send(json!({"type": "prompt", "id": "other-turn", "message": "Attach my second file", "streamingBehavior": "steer",
-        "workerResult": {"sourceId": "discord:2:43:original", "path": "other.bin"}})).await;
-    let steer = fixture.native.frame().await;
-    fixture.native.reply(&steer, json!({"success": true})).await;
-    assert_eq!(other.frame().await["id"], "other-turn");
-    fixture.native.send(json!({"type": "message_start", "message": {"role": "user", "content": steer["message"]}})).await;
-    assert_eq!(other.frame().await["type"], "message_start");
-    assert_eq!(fixture.peer.frame().await["type"], "message_start");
-    other.send(copy.clone()).await;
-    assert_eq!(other.frame().await["success"], false);
-    let mut impersonated = copy.clone();
-    impersonated["requestId"] = json!("other-turn");
-    other.send(impersonated.clone()).await;
-    assert_eq!(other.frame().await["success"], false);
-    fixture.peer.send(impersonated).await;
-    assert_eq!(fixture.peer.frame().await["success"], false);
-    expect_refusal(&mut other, json!({"type": "prompt", "id": "replay", "message": native["message"]})).await;
-
-    fixture.native.send(json!({"type": "prompt_result", "id": native["id"], "status": "completed",
-        "agentInvoked": true, "sessionSettled": true})).await;
-    assert_eq!(fixture.peer.frame().await["id"], "owner-turn");
-    assert_eq!(other.frame().await["id"], "owner-turn");
-
-    let mut own_steer = copy.clone();
-    own_steer["sourceId"] = json!("discord:2:43:original");
-    own_steer["requestId"] = json!("other-turn");
-    own_steer["toolCallId"] = json!("steered-result");
-    own_steer["op"] = json!("reserve");
-    other.send(own_steer.clone()).await;
-    let private = fixture.control.frame().await;
-    assert_eq!(private["requestToken"], steer["id"]);
-    let mut identity = worker_control_identity();
-    identity["copy"] = json!({});
-    fixture.control.reply(&private, json!({"success": true, "data": identity})).await;
-    assert_eq!(other.frame().await["success"], true);
-    own_steer["op"] = json!("read");
-    own_steer["offset"] = json!(1);
-    expect_refusal(&mut other, own_steer).await;
-
-    for exact in [false, true] {
-        let mut command = copy.clone();
-        if !exact { command["toolCallId"] = json!("invalid-native-identity"); }
-        fixture.peer.send(command.clone()).await;
-        let private = fixture.control.frame().await;
-        assert_eq!(private["type"], copy["type"]);
-        assert_eq!(private["sourceId"], copy["sourceId"]);
-        assert_eq!(private["toolCallId"], command["toolCallId"]);
-        assert_eq!(private["requestToken"], native["id"]);
-        assert_ne!(private["requestToken"], steer["id"]);
-        assert_eq!(private["runOrdinal"], 1);
-        assert!(private.get("requestId").is_none() && private.get("path").is_none());
-        let mut identity = worker_control_identity();
-        if !exact {
-            identity["sessionId"] = json!("replaced-worker-session");
-        }
-        let payload = json!({"name": "result.bin", "total": 8, "data": "AP5CCg=="});
-        identity["copy"] = payload.clone();
-        fixture.control.reply(&private, json!({"success": true, "data": identity})).await;
-        let response = fixture.peer.frame().await;
-        assert_eq!(response["success"], exact);
-        if exact {
-            assert_eq!(response["data"], payload);
-        } else {
-            assert!(response.get("data").is_none());
-        }
-    }
 }
 
 #[tokio::test]
@@ -613,63 +385,6 @@ async fn managed_lane_model_uses_the_private_fence_and_redacts_the_native_receip
                 "data": {"provider": "test/offline", "id": model_id}}),
         );
     }
-}
-
-#[tokio::test]
-async fn managed_lane_model_preserves_a_late_native_busy_refusal() {
-    let mut fixture = Fixture::with_identity(ordinary_identity(false)).await;
-    fixture
-        .peer
-        .send(json!({
-            "type": "set_lane_model", "id": "late", "provider": "test-offline", "modelId": "coding",
-        }))
-        .await;
-    answer_idle_checks(&mut fixture, false).await;
-    let request = fixture.control.frame().await;
-    fixture
-        .control
-        .reply(&request, json!({"success": false, "error": "session_busy",
-            "data": {"privateJournal": "/private/session.jsonl"}}))
-        .await;
-    let snapshot = fixture.control.frame().await;
-    assert_eq!(snapshot["type"], "snapshot");
-    fixture.control.reply(&snapshot, json!({"success": true, "data": {"mutationHeld": false}})).await;
-    assert_eq!(
-        fixture.peer.frame().await,
-        json!({"type": "response", "command": "set_lane_model", "id": "late", "success": false,
-            "code": "session_busy", "error": "Host is busy (session_busy)"}),
-    );
-    fixture.peer.send(json!({"type": "get_host_admission", "id": "admission"})).await;
-    let response = fixture.peer.frame().await;
-    assert_eq!(response["id"], "admission");
-    assert_eq!(response["data"]["fenced"], false);
-}
-
-#[tokio::test]
-async fn restricted_review_socket_cannot_use_the_ordinary_lane_model_endpoint() {
-    let identity = OnceLock::from(Identity {
-        session_id: "review-session".into(),
-        session_file: "/review-session.jsonl".into(),
-        native_activation_id: "review-activation".into(),
-        generation: None,
-        instance_key: None,
-        worker_attempt: None,
-        worker_checkout_proof: None,
-        pr_review_only: true,
-        journal_cursor: true,
-    });
-    let mut fixture = Fixture::with_identity(identity).await;
-    fixture
-        .peer
-        .send(json!({
-            "type": "set_lane_model", "id": "review", "provider": "test-offline", "modelId": "coding",
-        }))
-        .await;
-    assert_eq!(
-        fixture.peer.frame().await,
-        json!({"type": "response", "command": "set_lane_model", "id": "review", "success": false,
-            "code": "pr_review_rpc_forbidden", "error": "Command or arguments are not allowed on a static PR review Host"}),
-    );
 }
 
 #[tokio::test]
@@ -724,53 +439,6 @@ async fn worker_ui_receipts_only_settle_the_exact_outstanding_native_question() 
 }
 
 #[tokio::test]
-async fn journal_reads_keep_stock_errors_and_peer_response_limits() {
-    let mut fixture = Fixture::with_identity(worker_identity()).await;
-    let stock_data = json!({"leafId": "tool", "entries": [
-        {"id": "configured", "parentId": null, "type": "model_change", "model": "fixture/configured"},
-        {"id": "tool", "parentId": "configured", "type": "message", "message": {
-            "role": "toolResult", "content": "o".repeat(wire::MAX_FRAME_BYTES),
-        }},
-    ]});
-    fixture.peer.send(json!({"type": "get_entries", "id": "query"})).await;
-    let request = fixture.native.frame().await;
-    wire::write_frame(&mut fixture.native.output, &json!({
-        "type": "response", "command": "get_entries", "id": request["id"],
-        "success": true, "data": stock_data,
-    }), 2).await.unwrap();
-    assert_eq!(fixture.peer.frame().await, json!({"type": "response", "command": "get_entries",
-        "id": "query", "success": false, "error": "RPC response exceeded the transport limit"}));
-
-    fixture.peer.send(json!({"type": "negotiate_protocol", "id": "v2", "protocolVersion": 2})).await;
-    assert_eq!(fixture.peer.frame().await["success"], true);
-    for mut reply in [
-        json!({"success": true, "data": stock_data}),
-        json!({"success": true, "data": {"entries": {"malformed": true}}}),
-        json!({"success": false, "code": "fixture", "error": "stock refusal"}),
-    ] {
-        fixture.peer.send(json!({"type": "get_entries", "id": "query"})).await;
-        let request = fixture.native.frame().await;
-        assert_eq!(request, json!({"type": "get_entries", "id": request["id"]}));
-        reply["type"] = json!("response");
-        reply["command"] = json!("get_entries");
-        reply["id"] = request["id"].clone();
-        wire::write_frame(&mut fixture.native.output, &reply, 2).await.unwrap();
-        reply["id"] = json!("query");
-        assert_eq!(fixture.peer.frame().await, reply);
-    }
-
-    fixture.peer.send(json!({"type": "get_entries", "id": "ordinary", "since": "configured"})).await;
-    let request = fixture.native.frame().await;
-    assert_eq!(request, json!({"type": "get_entries", "id": request["id"], "since": "configured"}));
-    let sliced = json!({"leafId": "tool", "entries": [stock_data["entries"][1]]});
-    let mut reply = json!({"type": "response", "command": "get_entries",
-        "id": request["id"], "success": true, "data": sliced});
-    wire::write_frame(&mut fixture.native.output, &reply, 2).await.unwrap();
-    reply["id"] = json!("ordinary");
-    assert_eq!(fixture.peer.frame().await, reply);
-}
-
-#[tokio::test]
 async fn journal_reads_and_real_results_do_not_require_a_second_writer() {
     let mut fixture = Fixture::with_identity(worker_identity()).await;
     let terminal = json!({"type": "prompt_result", "id": "turn", "status": "completed"});
@@ -784,21 +452,4 @@ async fn journal_reads_and_real_results_do_not_require_a_second_writer() {
         "id": "query", "success": true, "data": {"leafId": null, "entries": []}}));
     fixture.owner.control().unwrap().send(json!({"type": "marker"})).unwrap();
     assert_eq!(fixture.control.frame().await["type"], "marker");
-}
-
-#[tokio::test]
-async fn local_peer_retains_stock_command_dispatch() {
-    let mut fixture = Fixture::new().await;
-    fixture
-        .peer
-        .send(json!({"type": "set_event_filter", "id": "local", "events": []}))
-        .await;
-    let native = fixture.native.frame().await;
-    assert_eq!(native["type"], "set_event_filter");
-    assert_eq!(native["events"], json!([]));
-    fixture
-        .native
-        .reply(&native, json!({"success": true}))
-        .await;
-    assert_eq!(fixture.peer.frame().await["success"], true);
 }

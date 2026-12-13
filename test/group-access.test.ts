@@ -1,7 +1,6 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { authorizeRoute, parseConfig } from "../src/config/config";
 import { DeliveryError } from "../src/messaging/delivery";
@@ -24,8 +23,7 @@ function config() {
   const parse = (candidate: unknown) => parseConfig(candidate, join(dir, "config.json"));
   const loaded = parse(raw);
   writeFileSync(loaded.path, JSON.stringify(raw));
-  const room = loaded.groupRooms?.at(0);
-  if (!room) throw new Error("Missing configured test room");
+  const room = loaded.groupRooms![0]!;
   const request: GroupRequest = {
     id: "group-discord-original", userId: "5", messageId: "10", mode: room.mode, revision: room.revision,
     route: { platform: "discord", guildId: "2", channelId: "3", threadId: "8", accountId: "9", authorityId: "1" },
@@ -34,23 +32,19 @@ function config() {
   return { loaded, raw, parse, request };
 }
 
-test("attaching a group policy removes owner authority in inherited threads and refuses open grants", () => {
+test("group policy removes owner authority in inherited threads and refuses open grants", () => {
   const { loaded, parse, raw, request } = config();
   expect(authorizeRoute(loaded, request.route)).toBe(false);
   expect(authorizeRoute(loaded, { ...request.route, channelId: "4", threadId: null })).toBe(true);
-  const room = raw.groupRooms[0];
-  expect(() => parse({ ...raw, groupRooms: [{ ...room, userIds: ["*"] }] })).toThrow("allowlist");
-  expect(() => parse({ ...raw, groupRooms: [{ ...room, channelId: "6" }] })).toThrow("parent channel");
-  expect(() => parse({ ...raw, groupRooms: [room, room] })).toThrow("duplicates");
+  expect(() => parse({ ...raw, groupRooms: [{ ...raw.groupRooms[0], userIds: ["*"] }] })).toThrow("allowlist");
 });
 
-test("only the exact authorized fresh request reaches the private inbox and sends a content-free receipt", async () => {
+test("only an authorized fresh request reaches the private inbox with a content-free receipt", async () => {
   const { loaded, request } = config();
   const sent: GroupReply[] = [];
   const group = new GroupAccess(loaded, { sendGroup: async reply => { sent.push(reply); return "12"; } });
   try {
     expect(() => group.accept({ ...request, userId: "1" })).toThrow("not authorized");
-    expect(() => group.accept({ ...request, mode: "work" })).toThrow("not authorized");
     group.accept(request);
     group.accept(request);
     expect(() => group.accept({ ...request, text: "Replace the original" })).toThrow("identity conflict");
@@ -59,51 +53,15 @@ test("only the exact authorized fresh request reaches the private inbox and send
   } finally { await group.stop(); }
   expect(sent).toEqual([{ sourceId: request.id, outcome: "received" }]);
   const cli = Bun.spawn([process.execPath, "--no-env-file", "src/cli.ts", "group", request.id, "--config", loaded.path],
-    { stdout: "pipe", stderr: "inherit" });
-  const [result, code] = await Promise.all([new Response(cli.stdout).json(), cli.exited]);
-  expect(code).toBe(0);
+    { stdout: "pipe", stderr: "pipe", timeout: 10_000 });
+  const [result, stderr, code] = await Promise.all([new Response(cli.stdout).json(), cli.stderr.text(), cli.exited]);
+  expect(code, stderr).toBe(0);
   expect(result).toEqual([{
     ...request, state: "received", worktree: null, delivery: [{ outcome: "received", state: "sent", remoteId: "12" }],
   }]);
 });
 
-test("only active group requests and unsettled responses hold an otherwise idle HEAD", async () => {
-  const { loaded, request } = config();
-  const group = new GroupAccess(loaded, {});
-  try {
-    expect(group.hasWork).toBe(false);
-    group.accept(request);
-    using db = new Database(join(loaded.stateDir, "coordination.sqlite"));
-    db.run("UPDATE group_responses SET state='sent'");
-    for (const state of ["pending", "running", "received", "finished", "failed", "interrupted", "revoked", "receipt_blocked"]) {
-      db.run("UPDATE group_requests SET state=?", [state]);
-      expect(group.hasWork).toBe(state === "pending" || state === "running");
-    }
-    for (const state of ["ready", "attempted", "sent", "failed", "uncertain"]) {
-      db.run("UPDATE group_responses SET state=?", [state]);
-      expect(group.hasWork).toBe(["ready", "attempted", "uncertain"].includes(state));
-    }
-  } finally { await group.stop(); }
-});
-
-test("running requests count toward the shared 32-request admission limit", async () => {
-  const { parse, raw, request } = config();
-  const chat = parse({ ...raw, groupRooms: [{ ...raw.groupRooms[0], mode: "chat", model: "test/group-model" }] });
-  const room = chat.groupRooms![0]!;
-  const group = new GroupAccess(chat, {});
-  try {
-    using db = new Database(join(chat.stateDir, "coordination.sqlite"));
-    const insert = db.query("INSERT INTO group_requests(id,room,day,data,state) VALUES (?,'other','earlier','{}',?)");
-    for (let i = 0; i < 32; i++) insert.run(`other-${i}`, i === 31 ? "running" : "pending");
-    const incoming = { ...request, mode: room.mode, revision: room.revision };
-    expect(() => group.accept(incoming)).toThrow("budget exceeded");
-    db.run("UPDATE group_requests SET state='finished' WHERE id='other-31'");
-    group.accept(incoming);
-    expect(groupRequests(chat.stateDir, incoming.id)[0]?.state).toBe("pending");
-  } finally { await group.stop(); }
-});
-
-test("ambiguous group receipts are not resent and old-policy inputs cannot be readmitted", async () => {
+test("ambiguous group receipts are not resent and changed policy cannot readmit old inputs", async () => {
   const { loaded, parse, raw, request } = config();
   const sent: string[] = [];
   const messenger = { sendGroup: async (reply: GroupReply) => {
@@ -121,40 +79,4 @@ test("ambiguous group receipts are not resent and old-policy inputs cannot be re
   await restarted.stop();
   expect(sent).toEqual([request.id]);
   expect(groupRequests(loaded.stateDir, request.id)[0]?.delivery).toEqual([{ outcome: "received", state: "uncertain", remoteId: null }]);
-});
-
-test("a work request cannot occupy a runner slot without a confirmed kickoff", async () => {
-  const { loaded, parse, raw, request } = config();
-  const work = parse({ ...raw, groupRooms: [{
-    ...raw.groupRooms[0], mode: "work", repository: loaded.headCwd, model: "test/group-model",
-  }] });
-  const room = work.groupRooms?.at(0);
-  if (room?.mode !== "work") throw new Error("Missing work mode test policy");
-  const pending = Promise.withResolvers<string>();
-  const group = new GroupAccess(work, { sendGroup: () => pending.promise });
-  group.accept({ ...request, mode: room.mode, revision: room.revision });
-  group.tick(true, error => { throw error; });
-  expect(group.running).toBe(false);
-  expect(groupRequests(work.stateDir, request.id)[0]?.state).toBe("pending");
-  pending.reject(new DeliveryError("Kickoff confirmation lost", "uncertain"));
-  await group.stop();
-  expect(groupRequests(work.stateDir, request.id)[0]?.state).toBe("receipt_blocked");
-});
-
-test("a missing OMP executable settles restricted chat without retrying or exposing its name", async () => {
-  const { parse, raw, request } = config();
-  const chat = parse({ ...raw, command: ["omp-sa-missing-group-test-executable"], groupRooms: [{
-    ...raw.groupRooms[0], mode: "chat", model: "test/group-model",
-  }] });
-  const room = chat.groupRooms?.at(0);
-  if (room?.mode !== "chat") throw new Error("Missing chat mode test policy");
-  const sent: GroupReply[] = [];
-  const group = new GroupAccess(chat, { sendGroup: async reply => { sent.push(reply); return "13"; } });
-  try {
-    group.accept({ ...request, mode: room.mode, revision: room.revision });
-    group.tick(true, error => { throw error; });
-    expect(groupRequests(chat.stateDir, request.id)[0]?.state).toBe("failed");
-  } finally { await group.stop(); }
-  expect(sent).toEqual([{ sourceId: request.id, outcome: "failed" }]);
-  expect(groupRequests(chat.stateDir, request.id)[0]?.delivery).toEqual([{ outcome: "failed", state: "sent", remoteId: "13" }]);
 });

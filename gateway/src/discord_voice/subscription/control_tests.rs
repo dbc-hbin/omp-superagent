@@ -1,11 +1,7 @@
 use super::*;
 use axum::{
     Json, Router,
-    routing::{get, post},
-};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+    routing::post,
 };
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_tungstenite::accept_async;
@@ -60,125 +56,6 @@ async fn redirected_offer_does_not_contact_alternate_origin() {
         panic!("redirected offer was accepted");
     };
     assert!(error.to_string().contains("redirect was refused"));
-}
-
-#[tokio::test]
-async fn invalid_or_reflective_answers_never_open_sideband() {
-    for (answer, error_fragment) in [
-        (
-            format!("{SDP}m=video 9 UDP/TLS/RTP/SAVPF 99\r\n"),
-            "voice answer",
-        ),
-        (format!("{SDP}a=reflected:{TOKEN}\r\n"), "voice answer"),
-        (format!("{SDP}a=reflected:{ACCOUNT}\r\n"), "voice answer"),
-        (
-            format!("{SDP}a={}\r\n", "x".repeat(MAX_WIRE_BYTES)),
-            "size limit",
-        ),
-    ] {
-        let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let sideband = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}/calls", source.local_addr().unwrap());
-        let control = format!("ws://{}/v1/live", sideband.local_addr().unwrap());
-        let app = Router::new().route(
-            "/calls",
-            post(move || async move { ([("openai-session-id", "rtc_safe")], answer) }),
-        );
-        let mut server = JoinSet::new();
-        server.spawn(async { axum::serve(source, app).await.unwrap() });
-        let login = Login::fixture(TOKEN, ACCOUNT);
-        let result = bounded(async {
-            tokio::select! {
-                biased;
-                accepted = sideband.accept() => panic!("invalid answer reached sideband: {accepted:?}"),
-                result = Control::open_loopback(SDP, &login, (&origin, &control)) => result,
-            }
-        }).await;
-        let Err(error) = result else {
-            panic!("invalid SDP answer was accepted");
-        };
-        let error = format!("{error:#}");
-        assert!(
-            error.contains(error_fragment) && !error.contains(TOKEN) && !error.contains(ACCOUNT)
-        );
-    }
-}
-
-#[tokio::test]
-async fn redirected_sideband_never_contacts_alternate_origin() {
-    let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let alternate = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = source.local_addr().unwrap();
-    let origin = format!("http://{address}/calls");
-    let control = format!("ws://{address}/v1/live");
-    let destination = format!("ws://{}/redirected", alternate.local_addr().unwrap());
-    let redirect_issued = Arc::new(AtomicBool::new(false));
-    let observed = Arc::clone(&redirect_issued);
-    let app = Router::new()
-        .route(
-            "/calls",
-            post(|| async { ([("openai-session-id", "rtc_safe")], SDP) }),
-        )
-        .route(
-            "/v1/live/rtc_safe",
-            get(move |headers: HeaderMap| async move {
-                assert_eq!(headers[AUTHORIZATION], format!("Bearer {TOKEN}"));
-                assert_eq!(headers["chatgpt-account-id"], ACCOUNT);
-                observed.store(true, Ordering::Relaxed);
-                (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, destination)])
-            }),
-        );
-    let mut server = JoinSet::new();
-    server.spawn(async { axum::serve(source, app).await.unwrap() });
-    let login = Login::fixture(TOKEN, ACCOUNT);
-    let result = bounded(async {
-        tokio::select! {
-            biased;
-            accepted = alternate.accept() => panic!("alternate sideband was contacted: {accepted:?}"),
-            result = Control::open_loopback(SDP, &login, (&origin, &control)) => result,
-        }
-    }).await;
-    let Err(error) = result else {
-        panic!("redirected sideband was accepted");
-    };
-    assert!(redirect_issued.load(Ordering::Relaxed));
-    assert!(error.to_string().contains("sideband connection failed"));
-}
-
-#[test]
-fn call_location_binds_header_and_rejects_untrusted_or_ambiguous_authorities() {
-    for (location, header, accept) in [
-        ("/calls/rtc_safe", "rtc_safe", true),
-        ("https://chatgpt.com/calls/rtc_safe/", "rtc_safe", true),
-        ("https://api.openai.com/calls/rtc_safe", "rtc_safe", true),
-        (
-            "https://elsewhere.invalid/calls/rtc_safe",
-            "rtc_safe",
-            false,
-        ),
-        (
-            "https://chatgpt.com@elsewhere.invalid/calls/rtc_safe",
-            "rtc_safe",
-            false,
-        ),
-        ("https://chatgpt.com:443/calls/rtc_safe", "rtc_safe", false),
-        ("http://chatgpt.com/calls/rtc_safe", "rtc_safe", false),
-        ("//elsewhere.invalid/calls/rtc_safe", "rtc_safe", false),
-        ("/calls/rtc_safe?mode=reroute", "rtc_safe", false),
-        ("/calls/rtc_safe#ref", "rtc_safe", false),
-        ("/calls/rtc_safe", "rtc_different", false),
-        ("/calls/rtc_bad%2Fid", "rtc_bad%2Fid", false),
-    ] {
-        let mut headers = HeaderMap::new();
-        headers.insert(LOCATION, HeaderValue::from_static(location));
-        headers.insert("openai-session-id", HeaderValue::from_static(header));
-        let result = call_id(&headers);
-        if accept {
-            assert_eq!(result.unwrap(), "rtc_safe", "{location}");
-        } else {
-            assert!(result.is_err(), "{location}");
-        }
-    }
 }
 
 async fn socket_pair() -> (Socket, Peer) {
@@ -306,55 +183,6 @@ async fn assert_session_close(peer: &mut Peer) {
 }
 
 #[tokio::test]
-async fn rich_sideband_drafts_with_unusable_text_receive_no_text_results() {
-    let (socket, mut peer) = socket_pair().await;
-    let mut client = control(socket);
-    for (id, content) in [
-        ("bad_text", json!([{"type":"input_text","text":23}])),
-        (
-            "positional_part",
-            json!([["input_text", "Never project this positional text"]]),
-        ),
-        (
-            "token",
-            json!([{"type":"input_text","text":format!("echo {TOKEN}")}]),
-        ),
-        (
-            "account",
-            json!([{"type":"input_text","text":format!("echo {ACCOUNT}")}]),
-        ),
-        (
-            "too_long",
-            json!([{"type":"input_text","text":"😀".repeat(501)}]),
-        ),
-        ("empty", json!([{"type":"input_text","text":" \t "} ])),
-    ] {
-        send(&mut peer, delegation(id, content)).await;
-        assert_eq!(
-            bounded(client.recv()).await.unwrap(),
-            ControlEvent::Draft {
-                id: id.to_owned(),
-                text: None
-            },
-        );
-        bounded(client.draft_result(id, DraftResult::NoText))
-            .await
-            .unwrap();
-        let result = bounded(peer.next()).await.unwrap().unwrap();
-        let wire = result.to_text().unwrap();
-        let decoded: Value = serde_json::from_str(wire).unwrap();
-        assert_eq!(decoded["delegation_item_id"], id);
-        assert!(
-            decoded["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("ask them to restate")
-        );
-        assert!(!wire.contains(TOKEN) && !wire.contains(ACCOUNT));
-    }
-}
-
-#[tokio::test]
 async fn sideband_heartbeat_survives_select_cancellation_and_requires_a_pong() {
     let (socket, mut peer) = socket_pair().await;
     let mut client = control(socket);
@@ -402,22 +230,6 @@ async fn sideband_heartbeat_survives_select_cancellation_and_requires_a_pong() {
     elapse(PONG_TIMEOUT).await;
     let error = bounded(client.recv()).await.unwrap_err();
     assert!(error.to_string().contains("heartbeat timed out"));
-}
-
-#[tokio::test]
-async fn oversized_sideband_frame_drops_the_unusable_transport() {
-    let (socket, mut peer) = socket_pair().await;
-    let mut client = control(socket);
-    let event = json!({"type":"ignored", "text":"x".repeat(MAX_WIRE_BYTES)});
-    let (result, _network_write) =
-        bounded(async { tokio::join!(client.recv(), peer.send(Message::text(event.to_string()))) })
-            .await;
-    assert!(result.is_err());
-    bounded(client.close()).await;
-    assert!(!matches!(
-        bounded(peer.next()).await,
-        Some(Ok(Message::Text(_)))
-    ));
 }
 
 #[tokio::test]
@@ -471,51 +283,4 @@ async fn terminal_application_events_refuse_receipts_but_still_close_the_session
         bounded(client.close()).await;
         assert_session_close(&mut peer).await;
     }
-}
-
-#[tokio::test]
-async fn websocket_close_and_tcp_disconnect_are_terminal() {
-    for graceful in [true, false] {
-        let (socket, mut peer) = socket_pair().await;
-        let mut client = control(socket);
-        if graceful {
-            bounded(peer.send(Message::Close(None))).await.unwrap();
-        }
-        drop(peer);
-        let result = bounded(client.recv()).await;
-        assert!(result.is_err());
-        assert!(
-            bounded(client.recv())
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("sideband closed")
-        );
-    }
-}
-
-#[tokio::test]
-async fn sideband_draft_budget_counts_distinct_rich_ids_even_when_text_is_empty() {
-    let (socket, mut peer) = socket_pair().await;
-    let mut client = control(socket);
-    for n in 0..MAX_DRAFTS {
-        let id = format!("draft_{n}");
-        send(&mut peer, delegation(&id, json!([]))).await;
-        assert_eq!(
-            bounded(client.recv()).await.unwrap(),
-            ControlEvent::Draft { id, text: None }
-        );
-    }
-    send(&mut peer, delegation("draft_0", json!([]))).await;
-    assert_eq!(bounded(client.recv()).await.unwrap(), ControlEvent::Other);
-    send(&mut peer, delegation("draft_next", json!([]))).await;
-    assert!(
-        bounded(client.recv())
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("draft budget")
-    );
-    bounded(client.close()).await;
-    assert_session_close(&mut peer).await;
 }

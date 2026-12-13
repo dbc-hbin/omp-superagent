@@ -2,6 +2,7 @@ import { constants, existsSync, lstatSync, watch, writeFileSync } from "node:fs"
 import { readdir, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fixtureOwnerIdentity } from "./host-owner-identity";
+import { nativeProcessAlive as processAlive } from "./native-subprocess";
 
 const stopFile = "stop-test-hosts";
 const prefix = "fixture-host-";
@@ -57,11 +58,6 @@ async function receipts(root: string): Promise<FixtureReceipt[]> {
   return result;
 }
 
-export async function fixtureHostLaunches(root: string): Promise<readonly string[]> {
-  const records = await receipts(root);
-  return records.map(record => record.launch).sort();
-}
-
 export async function assertResidentFixtureOwner(root: string, identity: { readonly nativePid: number; readonly ownerPid: number }): Promise<void> {
   const { nativePid, ownerPid } = identity;
   const registration = (await receipts(root)).find(record => record.nativePid === nativePid && record.ownerPid === ownerPid);
@@ -99,7 +95,6 @@ function unregisteredOwners(runDirectory: string, launches: readonly string[]) {
 }
 
 export async function stopHostFixtures(root: string, runDirectory = root): Promise<number> {
-  const { processAlive } = await import("../oracles/bun-gateway/gateway-restart");
   requirePrivateDirectory(root);
   if (runDirectory !== root && runDirectory !== join(root, "run"))
     throw new Error(`Host fixture run directory is outside ${root}`);
@@ -159,7 +154,6 @@ export async function stopHostFixtures(root: string, runDirectory = root): Promi
 }
 
 export async function waitForFixtureProcessExit(pids: readonly number[]): Promise<void> {
-  const { processAlive } = await import("../oracles/bun-gateway/gateway-restart");
   const deadline = performance.now() + 5_000;
   while (pids.some(processAlive)) {
     if (performance.now() >= deadline) throw new Error(`Fixture PIDs still running: ${pids.filter(processAlive)}`);

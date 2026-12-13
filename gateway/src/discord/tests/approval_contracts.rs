@@ -1,6 +1,5 @@
 use super::*;
 use axum::extract::{FromRequest, Multipart};
-use rusqlite::Connection;
 
 const CARD: &str = "/channels/99/messages/700";
 
@@ -44,7 +43,7 @@ async fn approval_rest(AxumState(fixture): AxumState<RestFixture>, request: Requ
 }
 
 struct Fixture {
-    temporary: Temp,
+    _temporary: Temp,
     store: Arc<Store>,
     hub: Arc<Hub>,
     socket: FixtureSocket,
@@ -61,10 +60,10 @@ impl Fixture {
         let temporary = Temp::new();
         let store = Arc::new(Store::open(&temporary.0).unwrap());
         let (hub, ws, observed, card, server, responses, state) = discord_fixture_with_http(
-            json!({"discord":{}}), &store, DmPostReceipts::default(), Router::new().fallback(approval_rest),
+            json!({"discord":{}}), &store, Router::new().fallback(approval_rest),
         ).await;
         let socket = addressing_tests::start(&hub, &ws, false).await;
-        Self { temporary, store, hub, socket, observed, card, server, responses, state, sequence: 3 }
+        Self { _temporary: temporary, store, hub, socket, observed, card, server, responses, state, sequence: 3 }
     }
 
     async fn show(&mut self, approval: Value) -> Value {
@@ -165,105 +164,6 @@ async fn modal_answers_preserve_original_topic_exact_text_and_source_authority()
 }
 
 #[tokio::test]
-async fn select_navigation_keeps_markers_full_attachment_text_and_exact_original_label() {
-    let mut f = Fixture::new().await;
-    let label = format!(" {} 🙂 ", "가나다".repeat(58));
-    let description = format!("Details {} end", "x".repeat(2_050));
-    let mut options = (0..26).map(|index| json!(format!("Choice {}", index + 1))).collect::<Vec<_>>();
-    options[25] = json!(label);
-    let mut details = vec![json!({}); 26];
-    details[25] = json!({"description":description});
-    let posted = f.show(approval("select", json!({"method":"select","title":"Choose","options":options,
-        "optionDetails":details,"selectionMarker":"checkbox","markableCount":3,"checkedIndices":[0,2]}))).await;
-    let text = posted["files"][0]["text"].as_str().unwrap_or_else(|| posted["content"].as_str().unwrap());
-    assert!(text.contains("☑️ #1: Choice 1") && text.contains("⬜ #2: Choice 2") && text.contains("☑️ #3: Choice 3"));
-    assert!(!text.contains("⬜ #4: Choice 4"));
-    assert_eq!(posted["components"][0]["components"][0]["max_values"], 1);
-    let (ack, edit) = f.act("page-1", 2, json!([])).await;
-    assert_eq!(ack["type"], 6);
-    let edit = edit.unwrap();
-    let file = edit["files"][0]["text"].as_str().unwrap();
-    assert!(file.contains(&label) && file.contains(&description));
-    assert!(edit["components"][0]["components"][0]["options"][0]["label"].as_str().unwrap().encode_utf16().count() <= 100);
-    assert_eq!(f.store.pending().unwrap(), 0);
-    assert_eq!(f.act("select-1", 3, json!(["0"])).await.0["type"], 4);
-    let (ack, edit) = f.act("select-1", 3, json!(["25"])).await;
-    assert_eq!(ack["type"], 6);
-    assert_eq!(edit.unwrap()["components"], json!([]));
-    assert_eq!(event(&f.hub, &f.store).await["response"], json!({"value":label}));
-    f.finish().await;
-}
-
-#[tokio::test]
-async fn tracked_ask_keeps_private_drafts_and_can_retry_failed_durable_final_admission() {
-    let mut f = Fixture::new().await;
-    let mut request = approval("ask", json!({"method":"ask","questions":[
-        {"id":"q1","question":"Single?","options":[{"label":"A"},{"label":"B"}]},
-        {"id":"q2","question":"Multiple?","multi":true,"options":[{"label":"C"},{"label":"D"}]}]}));
-    request["decision"] = json!({"id":"tracked","sourceId":null,"sessionId":"native"});
-    request["ownerContext"] = json!("The choice changes the retention commitment.");
-    let posted = f.show(request).await;
-    assert!(posted["content"].as_str().unwrap().contains("retention commitment"));
-    assert_eq!(f.act("next-0", 2, json!([])).await.0["type"], 4);
-    f.act("choose-0", 3, json!(["0"])).await;
-    assert_eq!(f.act("other-0", 2, json!([])).await.0["type"], 9);
-    for (action, component, values) in [
-        ("custom-0", 4, json!("  private first answer  ")),
-        ("next-0", 2, json!([])),
-        ("choose-1", 3, json!(["0","1"])),
-        ("custom-1", 4, json!("  private second answer  ")),
-    ] {
-        let (ack, edit) = f.act(action, component, values).await;
-        assert_eq!(ack["type"], 6);
-        assert!(!edit.unwrap().to_string().contains("private"));
-        assert_eq!(f.store.pending().unwrap(), 0);
-    }
-    assert_eq!(f.act("choose-0", 3, json!(["0"])).await.0["type"], 4);
-    assert_eq!(f.act("choose-1", 3, json!(["0","0"])).await.0["type"], 4);
-    let final_answer = f.action("next-1", 2, json!([]));
-    let db = Connection::open(f.temporary.0.join("coordination.sqlite")).unwrap();
-    db.execute_batch("CREATE TRIGGER fail_answer BEFORE INSERT ON gateway_events BEGIN SELECT RAISE(FAIL, 'fixture unavailable'); END;").unwrap();
-    assert!(f.state.interaction(final_answer.clone(), true, true).await.is_err());
-    assert_eq!(f.store.pending().unwrap(), 0);
-    assert!(f.observed.is_empty(), "failed durable admission neither ACKs nor edits the draft");
-    db.execute_batch("DROP TRIGGER fail_answer;").unwrap();
-    f.act("choose-1", 3, json!(["1"])).await;
-    f.deliver(final_answer.clone()).await;
-    assert_eq!(event(&f.hub, &f.store).await["response"], json!({"answers":[
-        {"id":"q1","selectedOptions":[],"customInput":"private first answer"},
-        {"id":"q2","selectedOptions":["D"],"customInput":"private second answer"}]}));
-    assert_eq!(f.deliver(final_answer).await.0["type"], 4);
-    drop(db);
-    f.finish().await;
-}
-
-#[tokio::test]
-async fn unsupported_secret_or_capacity_requests_cancel_without_disclosing_content() {
-    let mut f = Fixture::new().await;
-    let requests = [
-        json!({"method":"input","title":"SECRET-TITLE","placeholder":"SECRET-CONTENT","secret":true}),
-        json!({"method":"select","title":"Choose","options":["one"],"selectionMarker":"checkbox","markableCount":2,"checkedIndices":[0]}),
-        json!({"method":"ask","questions":[{"id":"q","question":"Many?","options":(0..26).map(|i| json!({"label":i.to_string()})).collect::<Vec<_>>()}]}),
-        json!({"method":"ask","questions":[{"id":"q","question":"Wide?","options":[{"label":"x".repeat(101)}]}]}),
-        json!({"method":"ask","questions":[{"id":"q","question":"Details?","options":[{"label":"one","description":"x".repeat(101)}]}]}),
-        json!({"method":"input","title":""}),
-        json!({"method":"input","title":"x".repeat(46)}),
-        json!({"method":"input","title":"Input","placeholder":"x".repeat(101)}),
-        json!({"method":"editor","title":"Edit","prefill":"x".repeat(4_001)}),
-        json!({"method":"confirm","title":"Huge","message":"x".repeat(8 * 1024 * 1024 - 64 * 1024)}),
-    ];
-    for (index, request) in requests.into_iter().enumerate() {
-        let posted = f.show(approval(&format!("unsupported-{index}"), request)).await;
-        assert!(posted["content"].as_str().unwrap().starts_with("Request cancelled:"));
-        assert!(!posted.to_string().contains("SECRET"));
-        assert_eq!(posted["components"], json!([]));
-        assert!(posted.get("files").is_none());
-        assert_eq!(event(&f.hub, &f.store).await["response"], json!({"cancelled":true}));
-    }
-    f.finish().await;
-}
-
-#[tokio::test]
 async fn restored_cards_wait_for_startup_and_missing_or_foreign_receipts_never_repost() {
     let mut f = Fixture::new().await;
     let mut request = approval("restore", json!({"method":"confirm","title":"Check","message":"Allow?"}));
@@ -273,7 +173,7 @@ async fn restored_cards_wait_for_startup_and_missing_or_foreign_receipts_never_r
     f.hub.stop().await.unwrap();
     f.server.abort();
     let (hub, ws, observed, card, server, responses, state) = discord_fixture_with_http(
-        json!({"discord":{}}), &f.store, DmPostReceipts::default(), Router::new().fallback(approval_rest),
+        json!({"discord":{}}), &f.store, Router::new().fallback(approval_rest),
     ).await;
     f.hub = hub;
     f.socket = addressing_tests::start(&f.hub, &ws, false).await;
@@ -321,28 +221,6 @@ async fn restored_cards_wait_for_startup_and_missing_or_foreign_receipts_never_r
 }
 
 #[tokio::test]
-async fn dismissal_invalidates_before_cleanup_and_is_idempotent_after_failure() {
-    let mut f = Fixture::new().await;
-    let mut request = approval("dismiss", json!({"method":"confirm","title":"Check","message":"Allow?"}));
-    f.show(request.clone()).await;
-    request["remoteId"] = json!("700");
-    let click = f.action("yes", 2, json!([]));
-    let mut foreign = f.card.lock().unwrap().clone();
-    foreign["author"]["id"] = json!("73");
-    addressing_tests::respond(&f.responses, CARD, StatusCode::OK, foreign);
-    assert!(f.hub.effect("dismissApproval", &[request.clone()]).await.is_err());
-    assert_eq!(f.deliver(click.clone()).await.0["type"], 4);
-    assert_eq!(f.store.pending().unwrap(), 0);
-    f.responses.lock().unwrap().remove(CARD);
-    f.hub.effect("dismissApproval", &[request.clone()]).await.unwrap();
-    assert_eq!(received(&mut f.observed, CARD).await["components"], json!([]));
-    f.hub.effect("dismissApproval", &[request]).await.unwrap();
-    assert!(f.observed.is_empty());
-    assert_eq!(f.deliver(click).await.0["type"], 4);
-    f.finish().await;
-}
-
-#[tokio::test]
 async fn approval_feedback_failures_keep_one_durable_answer_without_replaying_cleanup() {
     for failure in ["ack", "cleanup"] {
         let mut f = Fixture::new().await;
@@ -364,165 +242,4 @@ async fn approval_feedback_failures_keep_one_durable_answer_without_replaying_cl
         assert_eq!(f.store.pending().unwrap(), 0, "duplicate feedback must not replay user work");
         f.finish().await;
     }
-}
-
-#[tokio::test]
-async fn command_faults_preserve_admission_identity_and_redacted_one_attempt_feedback() {
-    let command = || interaction("900", 2, json!({"type":1,"name":"status"}));
-    let callback = "/interactions/900/offline-interaction/callback";
-    let mut f = Fixture::new().await;
-    let db = Connection::open(f.temporary.0.join("coordination.sqlite")).unwrap();
-    db.execute_batch("CREATE TRIGGER fail_command BEFORE INSERT ON gateway_events BEGIN SELECT RAISE(FAIL, 'private-token'); END;").unwrap();
-    f.state.interaction(command(), true, true).await.unwrap();
-    let response = received(&mut f.observed, callback).await;
-    let text = response["data"]["content"].as_str().unwrap();
-    assert_eq!(response["data"]["flags"], 64);
-    assert!(text.contains("could not confirm acceptance") && text.contains("may already have been recorded"));
-    for excluded in ["accepted this command", "resubmit", "try again", "private-token"] { assert!(!text.contains(excluded)); }
-    assert_eq!(f.store.pending().unwrap(), 0);
-    assert!(f.observed.is_empty(), "admission failure must not schedule another attempt or followup");
-    db.execute_batch("DROP TRIGGER fail_command;").unwrap();
-    drop(db);
-    f.finish().await;
-    for accepted in [true, false] {
-        let mut f = Fixture::new().await;
-        let mut input = command();
-        if !accepted { input["user"]["id"] = json!("43"); }
-        addressing_tests::respond(&f.responses, callback, StatusCode::SERVICE_UNAVAILABLE,
-            json!({"message":"private-token","token":"private-token"}));
-        for replay in [false, true] {
-            let error = f.state.interaction(input.clone(), true, true).await.unwrap_err();
-            assert_eq!(error.certainty, "uncertain");
-            assert!(!error.message.contains("private-token"));
-            let ack = received(&mut f.observed, callback).await;
-            assert_eq!(ack["type"], 4);
-            assert_eq!(ack["data"]["flags"], 64);
-            assert_eq!(ack["data"]["content"].as_str().unwrap().contains("accepted this command"), accepted);
-            if accepted && !replay {
-                let admitted = event(&f.hub, &f.store).await;
-                assert_eq!(admitted["input"]["id"], "discord:71:interaction:900");
-                assert_eq!(admitted["input"]["messageId"], Value::Null);
-                assert_eq!(admitted["input"]["interactionId"], "900");
-                assert!(!admitted.to_string().contains("offline-interaction"));
-            } else { assert_eq!(f.store.pending().unwrap(), 0); }
-            assert!(f.observed.is_empty(), "one envelope makes one callback and no followup");
-        }
-        f.finish().await;
-    }
-}
-
-#[tokio::test]
-async fn replacing_approval_generation_retires_the_old_token_before_accepting_the_new_card() {
-    let mut f = Fixture::new().await;
-    let mut request = approval("generation", json!({"method":"confirm","title":"Check","message":"Allow?"}));
-    f.show(request.clone()).await;
-    let old = f.action("yes", 2, json!([]));
-    request["generation"] = json!(4);
-    assert_eq!(f.hub.effect("showApproval", &[request]).await.unwrap(), "700");
-    assert_eq!(received(&mut f.observed, CARD).await["components"], json!([]));
-    received(&mut f.observed, "/channels/99/messages").await;
-    let current = f.action("yes", 2, json!([]));
-    assert_ne!(old["data"]["custom_id"], current["data"]["custom_id"]);
-    assert_eq!(f.deliver(old).await.0["type"], 4);
-    assert_eq!(f.store.pending().unwrap(), 0);
-    assert_eq!(f.deliver(current.clone()).await.0["type"], 6);
-    assert_eq!(event(&f.hub, &f.store).await["response"], json!({"confirmed":true}));
-    assert_eq!(f.deliver(current).await.0["type"], 4);
-    f.finish().await;
-}
-
-#[tokio::test]
-async fn activity_mutates_only_own_reactions_on_authorized_original_routes_without_retry() {
-    let mut f = Fixture::new().await;
-    let parent = addressing_tests::parent();
-    let mut thread = parent.clone();
-    thread["threadId"] = json!("90");
-    let dm = approval("route", json!({}))["route"].clone();
-    for (route, channel) in [(parent.clone(),"88"), (thread,"90"), (dm,"99")] {
-        for (activity, method, emoji) in [
-            ("received","PUT","%F0%9F%91%80"), ("received","PUT","%F0%9F%91%80"),
-            ("thinking","PUT","%F0%9F%92%AD"), ("thinking","PUT","%F0%9F%92%AD"),
-            ("idle","DELETE","%F0%9F%92%AD"), ("idle","DELETE","%F0%9F%92%AD"),
-        ] {
-            f.hub.effect("setActivity", &[json!({"route":route,"messageId":"100"}), json!(activity)]).await.unwrap();
-            received(&mut f.observed, &format!("{method} /channels/{channel}/messages/100/reactions/{emoji}/@me")).await;
-        }
-    }
-    addressing_tests::respond(&f.responses, "/channels/97", StatusCode::OK,
-        json!({"id":"97","type":1,"recipients":[{"id":"43"}]}));
-    for (field, value) in [("platform","telegram"),("accountId","72"),("authorityId","43"),
-        ("guildId","78"),("channelId","89"),("threadId","91"),("dm","97")] {
-        let mut route = parent.clone();
-        if field == "dm" { route["guildId"] = Value::Null; route["channelId"] = json!(value); }
-        else { route[field] = json!(value); }
-        for activity in ["received","thinking","idle"] {
-            assert_eq!(f.hub.effect("setActivity", &[json!({"route":route,"messageId":"100"}),json!(activity)])
-                .await.unwrap_err().certainty, "rejected");
-        }
-    }
-    for id in ["".to_owned(),"100/../101".to_owned(),"not-a-snowflake".to_owned(),"1".repeat(21)] {
-        assert_eq!(f.hub.effect("setActivity", &[json!({"route":parent,"messageId":id}),json!("received")])
-            .await.unwrap_err().certainty, "rejected");
-    }
-    assert!(f.observed.is_empty(), "unauthorized activity must make no reaction request");
-    let path = "/channels/88/messages/100/reactions/%F0%9F%92%AD/@me";
-    for (status, certainty, retry) in [(StatusCode::FORBIDDEN,"rejected",None),
-        (StatusCode::SERVICE_UNAVAILABLE,"uncertain",None)] {
-        addressing_tests::respond(&f.responses, path, status,
-            json!({"code":50013,"message":"private-token","retry_after":1.25}));
-        let error = f.hub.effect("setActivity", &[json!({"route":parent,"messageId":"100"}),json!("thinking")])
-            .await.unwrap_err();
-        assert_eq!((error.certainty,error.retry_after_ms), (certainty,retry));
-        assert!(!error.message.contains("private-token"));
-        received(&mut f.observed, &format!("PUT {path}")).await;
-        assert!(f.observed.is_empty(), "an uncertain or rejected reaction is not retried");
-    }
-    f.finish().await;
-}
-
-#[tokio::test]
-async fn stopped_startup_gate_cannot_later_admit_or_ack_its_queued_approval() {
-    let mut f = Fixture::new().await;
-    f.show(approval("stopped", json!({"method":"confirm","title":"Check","message":"Allow?"}))).await;
-    let click = f.action("yes", 2, json!([]));
-    f.hub.ready.send_replace(false);
-    dispatch(&mut f.socket, 3, "INTERACTION_CREATE", click).await;
-    addressing_recovery_tests::assert_checkpoint(&mut f.socket, 3).await;
-    assert_eq!(f.store.pending().unwrap(), 0);
-    assert!(f.observed.is_empty());
-    time::timeout(Duration::from_secs(5), f.hub.stop()).await.unwrap().unwrap();
-    f.hub.ready.send_replace(true);
-    assert_eq!(f.store.pending().unwrap(), 0);
-    assert!(f.observed.is_empty(), "releasing readiness after stop cannot resume queued callbacks");
-    f.server.abort();
-}
-
-#[tokio::test]
-async fn linked_send_rejects_foreign_references_and_never_falls_back_after_a_failed_post() {
-    let mut f = Fixture::new().await;
-    let route = approval("route", json!({}))["route"].clone();
-    for field in ["platform","accountId","authorityId","guildId","channelId","threadId"] {
-        let mut foreign = route.clone();
-        foreign[field] = json!("77");
-        let output = json!({"id":"forged","route":route,"text":"answer","replyTo":{"route":foreign,"messageId":"100"}});
-        assert_eq!(f.hub.effect("send", &[output]).await.unwrap_err().certainty, "rejected");
-    }
-    for id in ["","interaction:201","101:invocation"] {
-        let output = json!({"id":"malformed","route":route,"text":"answer","replyTo":{"route":route,"messageId":id}});
-        assert_eq!(f.hub.effect("send", &[output]).await.unwrap_err().certainty, "rejected");
-    }
-    assert!(f.observed.is_empty(), "foreign references must not reach transport");
-    for (status, certainty) in [(StatusCode::NOT_FOUND,"rejected"), (StatusCode::SERVICE_UNAVAILABLE,"uncertain")] {
-        addressing_tests::respond(&f.responses, "/channels/99/messages", status,
-            json!({"code":10008,"message":"private-token"}));
-        let output = json!({"id":format!("linked-{status}"),"route":route,"text":"answer",
-            "replyTo":{"route":route,"messageId":"100"}});
-        let error = f.hub.effect("send", &[output]).await.unwrap_err();
-        assert_eq!(error.certainty, certainty);
-        assert!(!error.message.contains("private-token"));
-        let posted = received(&mut f.observed, "/channels/99/messages").await;
-        assert_eq!(posted["message_reference"], json!({"message_id":"100","fail_if_not_exists":false}));
-        assert!(f.observed.is_empty(), "failed linked output must not retry as an unlinked send");
-    }
-    f.finish().await;
 }

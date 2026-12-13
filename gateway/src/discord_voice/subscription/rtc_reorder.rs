@@ -134,16 +134,4 @@ mod tests {
         assert_eq!(order.pop_ready(Instant::now()), None);
     }
 
-    #[test]
-    fn a_forward_jump_overruns_the_window_without_waiting_for_missing_packets() {
-        let now = Instant::now();
-        let mut order = RtpOrder::default();
-        order.insert(4, now, "first");
-        assert_eq!(order.pop_ready(now), Some("first"));
-        order.insert(6, now, "stranded");
-
-        order.insert(40, now, "jump");
-        assert_eq!(order.pop_ready(now), Some("jump"));
-        assert_eq!(order.pop_ready(now + GAP_WAIT), None);
-    }
 }

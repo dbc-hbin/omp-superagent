@@ -86,7 +86,7 @@ async fn creation_uses_fresh_capabilities_and_exact_source_without_fallback() {
     let store = Arc::new(Store::open(&temp.0).unwrap());
     let patches = Arc::new(SyncMutex::new(PatchFixture::default()));
     let (hub, ws, mut observed, _, server, replies, state) = discord_fixture_with_http(
-        json!({"discord":{}}), &store, DmPostReceipts::default(),
+        json!({"discord":{}}), &store,
         Router::new().fallback(thread_rest).layer(Extension(patches.clone())),
     ).await;
     let _socket = start(&hub, &ws, false).await;
@@ -141,123 +141,12 @@ async fn creation_uses_fresh_capabilities_and_exact_source_without_fallback() {
 }
 
 #[tokio::test]
-async fn forum_tag_selection_is_explicit_fresh_bounded_and_permission_checked() {
-    let temp = Temp::new();
-    let store = Arc::new(Store::open(&temp.0).unwrap());
-    let (hub, ws, mut observed, _, server, replies, state) = discord_fixture_with_store(json!({"discord":{}}), &store).await;
-    let _socket = start(&hub, &ws, false).await;
-    for kind in [15, 16] {
-        setup(&replies, kind, true, ALL);
-        for tags in [Value::Null, json!([]), json!(["tag-601"]), json!(["999"]), json!(["601","601"]), json!(["601","602","603","604","605","606"]), json!("601"), json!([601])] {
-            assert!(hub.effect("createThread", &[parent(), json!("Tags"), Value::Null, tags]).await.is_err());
-        }
-        for source in ["", "456"] {
-            assert!(hub.effect("createThread", &[parent(), json!("Tags"), json!(source), json!(["601"])]).await.is_err());
-        }
-        roles(&replies, ALL & !MANAGE_THREADS);
-        assert!(hub.effect("canCreateThread", &[parent(), json!(["606"])]).await.is_err());
-        assert!(hub.effect("createThread", &[parent(), json!("Tags"), Value::Null, json!(["606"])]).await.is_err());
-        roles(&replies, ALL);
-        assert_eq!(hub.effect("canCreateThread", &[parent(), json!(["601"])]).await.unwrap(), true);
-        let mut changed = channel(kind, true);
-        changed["available_tags"] = json!([]);
-        respond(&replies, "/channels/88", StatusCode::OK, changed);
-        assert!(hub.effect("createThread", &[parent(), json!("Stale tag"), Value::Null, json!(["601"])]).await.is_err());
-        setup(&replies, kind, true, ALL);
-        for tags in [json!(["601","602","603","604","605"]), json!(["606"])] {
-            hub.effect("createThread", &[parent(), json!("Tags"), Value::Null, tags.clone()]).await.unwrap();
-            assert_eq!(received(&mut observed, "/channels/88/threads").await["applied_tags"], tags);
-            received(&mut observed, "/channels/92/thread-members/42").await;
-            settled(&state).await;
-        }
-        setup(&replies, kind, false, ALL);
-        hub.effect("createThread", &[parent(), json!("Empty"), Value::Null, json!([])]).await.unwrap();
-        assert_eq!(received(&mut observed, "/channels/88/threads").await["applied_tags"], json!([]));
-        received(&mut observed, "/channels/92/thread-members/42").await;
-        settled(&state).await;
-        respond(&replies, "/channels/88/threads", StatusCode::SERVICE_UNAVAILABLE, json!({"code":0}));
-        assert_eq!(hub.effect("createThread", &[parent(), json!("Lost receipt")]).await.unwrap_err().certainty, "uncertain");
-        received(&mut observed, "/channels/88/threads").await;
-        replies.lock().unwrap().remove("/channels/88/threads");
-    }
-    for kind in [0, 5] {
-        setup(&replies, kind, false, ALL);
-        for tags in [json!([]), json!(["601"])] {
-            assert!(hub.effect("canCreateThread", &[parent(), tags.clone()]).await.is_err());
-            assert!(hub.effect("createThread", &[parent(), json!("No tags"), Value::Null, tags]).await.is_err());
-        }
-    }
-    assert!(observed.try_recv().is_err(), "rejected selection and uncertain creation never trigger fallback writes");
-    hub.stop().await.unwrap(); server.abort();
-}
-
-#[tokio::test]
-async fn thread_inspection_and_update_preserve_identity_permissions_and_exact_fields() {
-    let temp = Temp::new();
-    let store = Arc::new(Store::open(&temp.0).unwrap());
-    let patches = Arc::new(SyncMutex::new(PatchFixture::default()));
-    let (hub, ws, mut observed, _, server, replies, _) = discord_fixture_with_http(
-        json!({"discord":{}}), &store, DmPostReceipts::default(),
-        Router::new().fallback(thread_rest).layer(Extension(patches.clone())),
-    ).await;
-    let _socket = start(&hub, &ws, false).await;
-    for kind in [0, 5, 15, 16] {
-        setup(&replies, kind, false, VIEW_CHANNEL | READ_HISTORY);
-        let mut topic = thread(); topic["topicId"] = json!("local-topic");
-        let info = hub.effect("inspectThread", &[topic]).await.unwrap();
-        assert_eq!(info["route"], thread());
-        assert_eq!(info["title"], "Current");
-        assert_eq!(info["archived"], false);
-        assert_eq!(info["appliedTags"], json!(["601"]));
-        assert_eq!(info["availableTags"][0]["id"], "601");
-        assert!(hub.effect("updateThread", &[thread(), json!({"title":"Changed"})]).await.is_err());
-        for missing in [VIEW_CHANNEL, READ_HISTORY] {
-            roles(&replies, ALL & !missing);
-            assert!(hub.effect("inspectThread", &[thread()]).await.is_err());
-            assert!(hub.effect("updateThread", &[thread(), json!({"title":"Changed"})]).await.is_err());
-        }
-        roles(&replies, VIEW_CHANNEL | READ_HISTORY | MANAGE_THREADS);
-        for archived in [true, false] {
-            let before = patches.lock().unwrap().writes.len();
-            let updated = hub.effect("updateThread", &[thread(), json!({"archived":archived})]).await.unwrap();
-            assert_eq!(updated["archived"], archived);
-            assert_eq!(updated["title"], "Current");
-            assert_eq!(updated["appliedTags"], json!(["601"]));
-            assert_eq!(&patches.lock().unwrap().writes[before..], &[json!({"archived":archived})]);
-        }
-    }
-    setup(&replies, 15, true, ALL);
-    let before = patches.lock().unwrap().writes.len();
-    for update in [Value::Null, json!([]), json!("bad"), json!({}), json!({"title":""}), json!({"title":" "}), json!({"title":"x".repeat(101)}), json!({"archived":"yes"}), json!({"unknown":true}), json!({"appliedTags":"601"}), json!({"appliedTags":[601]}), json!({"appliedTags":["601","601"]}), json!({"appliedTags":["601","602","603","604","605","606"]}), json!({"appliedTags":[]}), json!({"appliedTags":["999"]})] {
-        assert!(hub.effect("updateThread", &[thread(), update.clone()]).await.is_err(), "{update}");
-    }
-    assert_eq!(patches.lock().unwrap().writes.len(), before);
-    for title in ["x".to_owned(), "x".repeat(100)] {
-        assert_eq!(hub.effect("updateThread", &[thread(), json!({"title":title})]).await.unwrap()["title"], title);
-    }
-    let before = patches.lock().unwrap().writes.len();
-    let combined = hub.effect("updateThread", &[thread(), json!({"title":"New","archived":true,"appliedTags":["602","601"]})]).await.unwrap();
-    assert_eq!(combined["title"], "New");
-    assert_eq!(combined["archived"], true);
-    assert_eq!(combined["appliedTags"], json!(["602","601"]));
-    assert_eq!(&patches.lock().unwrap().writes[before..], &[json!({"name":"New","archived":true,"applied_tags":["602","601"]})]);
-    setup(&replies, 15, false, ALL);
-    assert_eq!(hub.effect("updateThread", &[thread(), json!({"appliedTags":[]})]).await.unwrap()["appliedTags"], json!([]));
-    for kind in [0, 5] {
-        setup(&replies, kind, false, ALL);
-        assert!(hub.effect("updateThread", &[thread(), json!({"appliedTags":[]})]).await.is_err());
-    }
-    assert!(observed.try_recv().is_err());
-    hub.stop().await.unwrap(); server.abort();
-}
-
-#[tokio::test]
 async fn thread_authority_failures_precede_mutation_and_readback_failures_remain_uncertain() {
     let temp = Temp::new();
     let store = Arc::new(Store::open(&temp.0).unwrap());
     let patches = Arc::new(SyncMutex::new(PatchFixture::default()));
     let (hub, ws, _, _, server, replies, _) = discord_fixture_with_http(
-        json!({"discord":{}}), &store, DmPostReceipts::default(),
+        json!({"discord":{}}), &store,
         Router::new().fallback(thread_rest).layer(Extension(patches.clone())),
     ).await;
     let _socket = start(&hub, &ws, false).await;

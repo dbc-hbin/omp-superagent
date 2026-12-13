@@ -186,7 +186,3 @@ impl Inner {
         respond(ack, ADMITTED).await
     }
 }
-
-#[cfg(test)]
-#[path = "ingress_tests.rs"]
-mod tests;

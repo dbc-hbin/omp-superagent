@@ -119,10 +119,6 @@ impl ReleaseUpdates {
         self.endpoint.is_some()
     }
 
-    #[cfg(test)]
-    pub(super) async fn cache_target(&self, target: Target) {
-        *self.cache.lock().await = Some((Instant::now(), Ok(Some(target))));
-    }
 
     async fn check(&self) -> Check {
         let mut cache = self.cache.lock().await;

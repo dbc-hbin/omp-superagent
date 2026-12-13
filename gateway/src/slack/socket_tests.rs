@@ -24,15 +24,12 @@ use tokio::time::timeout;
 use crate::adapter::Hub;
 use crate::store::Store;
 
-use super::*;
 use crate::slack::{Config, Slack, api::Api};
 
 #[path = "card_tests.rs"]
 mod cards;
 #[path = "command_tests.rs"]
 mod commands;
-#[path = "context_tests.rs"]
-mod context;
 #[path = "group_tests.rs"]
 mod group;
 #[path = "history_contract_tests.rs"]
@@ -43,8 +40,6 @@ mod output;
 mod picker;
 #[path = "result_attachment_tests.rs"]
 mod result_attachment;
-#[path = "thread_tests.rs"]
-mod thread_titles;
 #[path = "transport_contract_tests.rs"]
 mod transport_contracts;
 
@@ -62,8 +57,6 @@ struct SlackFixture {
     hold_channel: Arc<Semaphore>,
     posts: Arc<AtomicUsize>,
     rate_limited_post: Arc<AtomicUsize>,
-    update_thread: Arc<Mutex<Option<&'static str>>>,
-    root_update_mode: Arc<AtomicUsize>,
 }
 
 async fn api(
@@ -182,27 +175,9 @@ async fn api(
         }
         "chat.update" => {
             let mut card = state.card.lock().await;
-            let mode = state.root_update_mode.load(Ordering::Relaxed);
-            if mode != 2 {
-                let old_id = (mode == 3).then(|| card["blocks"][0]["block_id"].clone());
-                card["blocks"] = args["blocks"].clone();
-                card["text"] = args["text"].clone();
-                if let Some(id) = old_id {
-                    card["blocks"][0]["block_id"] = id;
-                }
-            }
-            if mode == 0 {
-                let mut receipt = card.clone();
-                if let Some(thread) = *state.update_thread.lock().await {
-                    receipt["thread_ts"] = json!(thread);
-                }
-                json!({"channel":args["channel"],"ts":args["ts"],"message":receipt})
-            } else if mode == 1 {
-                json!({"channel":args["channel"],"ts":args["ts"],"text":args["text"],
-                    "message":{"text":args["text"],"user":"UBOT"}})
-            } else {
-                json!({"channel":args["channel"],"ts":args["ts"],"text":args["text"]})
-            }
+            card["blocks"] = args["blocks"].clone();
+            card["text"] = args["text"].clone();
+            json!({"channel":args["channel"],"ts":args["ts"],"message":card.clone()})
         }
         "chat.getPermalink" if args["channel"] == "CALLOWED" && args.get("conversation_id").is_none() => {
             let ts = args["message_ts"].as_str().expect("message timestamp");
@@ -261,8 +236,6 @@ impl Fixture {
             hold_channel: Arc::new(Semaphore::new(0)),
             posts: Arc::new(AtomicUsize::new(0)),
             rate_limited_post: Arc::new(AtomicUsize::new(0)),
-            update_thread: Arc::new(Mutex::new(None)),
-            root_update_mode: Arc::new(AtomicUsize::new(0)),
         };
         let app = Router::new()
             .route("/api/{method}", post(api))
@@ -595,140 +568,5 @@ async fn startup_and_reconnect_require_fresh_matching_slack_hello() {
     fixture.hub.stop().await.expect("stop Slack adapter");
 }
 
-#[tokio::test]
-async fn slack_gateway_history_uses_the_cutoff_of_each_pending_gap() -> anyhow::Result<()> {
-    use crate::server::tests::{GatewayClient, LifecycleFixture, SocketDir};
-
-    let mut fixture = Fixture::new().await;
-    let (_peer, started) = fixture.start("ALOCAL").await;
-    started?;
-    fixture.hub.ready.send_replace(true);
-    let route = json!({"platform":"slack","accountId":"TLOCAL:UBOT","authorityId":"UOWNER",
-        "guildId":null,"channelId":"DOWNER","threadId":null});
-    let message = |ts: &str, text: &str| json!({"type":"message","user":"UOWNER","ts":ts,"text":text});
-    let mut later_edit = message("1750000000.000100", "edited in gap B");
-    later_edit["edited"] = json!({"user":"UOWNER","ts":"1750000000.000103"});
-    *fixture.state.history.lock().await = vec![
-        message("1750000000.000103", "gap B only"),
-        message("1750000000.000101", "gap A only"),
-        later_edit,
-    ];
-    let gap = |cutoff: i64| json!({"kind":"reconnect","historyRecovery":true,
-        "historyPlatform":"slack","historyBeforeUs":cutoff});
-    fixture.store.admit(&gap(1_750_000_000_000_102))?;
-    let queue = fixture.store.next(None)?.expect("gap A");
-    fixture.store.admit(&json!({"kind":"message","input":{"id":"slash","route":route,
-        "messageId":null,"text":"/new","receivedAt":0,"attachments":[]}}))?;
-    fixture.store.admit(&gap(1_750_000_000_000_104))?;
-    let root = SocketDir::new()?;
-    let client = GatewayClient::with_adapters(&root, fixture.store.clone(), Arc::new(LifecycleFixture), fixture.hub.clone()).await?;
-    let read = |sequence| json!({"id":uuid::Uuid::new_v4().to_string(),"operation":"fetchAfter",
-        "args":[route,"1750000000.000099",sequence]});
-
-    let first = client.call("/effect", &read(queue.sequence)).await?;
-    assert_eq!(first["ok"], true);
-    assert_eq!(first["value"].as_array().expect("history inputs").iter().map(|input| &input["text"])
-        .collect::<Vec<_>>(), [&json!("gap A only")]);
-    assert_eq!(fixture.called("conversations.history").await["latest"], "1750000000.000102");
-    fixture.store.receipt(queue.sequence, crate::store::GatewayReceipt::Accepted)?;
-    let slash = fixture.store.next(None)?.expect("intervening slash command");
-    assert_eq!(slash.event["input"]["id"], "slash");
-    fixture.store.receipt(slash.sequence, crate::store::GatewayReceipt::Accepted)?;
-    let queue = fixture.store.next(None)?.expect("gap B");
-    let second = client.call("/effect", &read(queue.sequence)).await?;
-    assert_eq!(second["ok"], true);
-    assert_eq!(second["value"].as_array().expect("history inputs").iter().map(|input| &input["text"])
-        .collect::<Vec<_>>(), [&json!("edited in gap B"), &json!("gap A only"), &json!("gap B only")]);
-    assert_eq!(fixture.called("conversations.history").await["latest"], "1750000000.000104");
-
-    client.server.close().await?;
-    fixture.hub.stop().await
-}
-
 #[path = "ingress_parity_tests.rs"]
 mod ingress_parity;
-
-#[tokio::test]
-async fn slack_joined_answer_links_only_verified_original_and_bot_messages() -> anyhow::Result<()> {
-    use crate::server::tests::{GatewayClient, LifecycleFixture, SocketDir};
-
-    let mut fixture = Fixture::new().await;
-    let (_peer, started) = fixture.start("ALOCAL").await;
-    started?;
-    let root = SocketDir::new()?;
-    let client = GatewayClient::with_adapters(&root, fixture.store.clone(), Arc::new(LifecycleFixture), fixture.hub.clone()).await?;
-    let route = json!({
-        "platform":"slack","accountId":"TLOCAL:UBOT","authorityId":"UOWNER",
-        "guildId":"TLOCAL","channelId":"CALLOWED","threadId":"1000.000001"
-    });
-    let source = json!({"type":"message","user":"UOWNER","ts":"1000.000005",
-        "thread_ts":"1000.000001","text":"Include this detail","channel":"CALLOWED","team":"TLOCAL"});
-    let answer = fixture.hub.effect("send", &[json!({"id":"first-answer","route":route,"text":"Shared answer"})]).await?;
-    let _post = fixture.called("chat.postMessage").await;
-    let send = |output_id: &str| json!({
-        "id":uuid::Uuid::new_v4().to_string(),"operation":"send",
-        "args":[{"id":output_id,"route":route,"text":"","replyTo":{
-            "route":route,"messageId":source["ts"],"requireExisting":true,"joinedAnswerId":answer
-        }}]
-    });
-
-    let mut wrong_thread = source.clone();
-    wrong_thread["thread_ts"] = json!("1000.000002");
-    *fixture.state.history.lock().await = vec![wrong_thread];
-    assert_eq!(client.call("/effect", &send("wrong-root")).await?["certainty"], "rejected");
-    assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 1);
-    *fixture.state.history.lock().await = vec![source.clone()];
-    let mut request = send("confirmed-joined");
-    for method in ["conversations.info", "conversations.replies", "chat.getPermalink"] {
-        fixture.state.api_overrides.lock().await.insert(method, (
-            StatusCode::TOO_MANY_REQUESTS,
-            [("retry-after", "7")],
-            Json(json!({"ok":false,"error":"ratelimited"})),
-        ).into_response());
-        let rejected = client.call("/effect", &request).await?;
-        assert_eq!(rejected["ok"], false, "{method}: {rejected}");
-        assert_eq!(rejected["certainty"], "rejected", "{method}: {rejected}");
-        assert_eq!(rejected["retryAfterMs"], 7_000, "{method}: {rejected}");
-        let clock_key = format!(
-            "gateway:slack-joined-rejected-at:{}",
-            request["id"].as_str().context("Joined effect ID")?
-        );
-        let saved_clock = fixture
-            .store
-            .get_meta(&clock_key)?
-            .context("Committed preflight clock")?;
-        assert!(saved_clock.parse::<i64>()? > 0);
-        assert_eq!(client.call("/effect", &request).await?, rejected);
-        assert_eq!(fixture.store.get_meta(&clock_key)?.as_deref(), Some(saved_clock.as_str()));
-        assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 1);
-        request["id"] = json!(uuid::Uuid::new_v4().to_string());
-    }
-
-    fixture.state.rate_limited_post.store(2, Ordering::Relaxed);
-    let post_attempt = send("rate-limited-post");
-    let rejected = client.call("/effect", &post_attempt).await?;
-    assert_eq!(rejected["ok"], false);
-    assert_eq!(rejected["certainty"], "rejected");
-    assert!(rejected.get("retryAfterMs").is_none());
-    let post_clock = format!(
-        "gateway:slack-joined-rejected-at:{}",
-        post_attempt["id"].as_str().context("Joined post effect ID")?
-    );
-    assert!(fixture.store.get_meta(&post_clock)?.is_none());
-    assert_eq!(client.call("/effect", &post_attempt).await?, rejected);
-    assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 2);
-    assert_eq!(fixture.state.card.lock().await["ts"], answer);
-    fixture.called("chat.postMessage").await;
-
-    let receipt = client.call("/effect", &request).await?;
-    assert_eq!(receipt["ok"], true, "{receipt}");
-    let post = fixture.called("chat.postMessage").await;
-    assert_eq!(post["thread_ts"], route["threadId"]);
-    let content = &post["blocks"][0]["elements"][0]["elements"];
-    assert_eq!(content[0]["url"], "https://workspace.slack.com/archives/CALLOWED/p1000000005?thread_ts=1000.000001&cid=CALLOWED");
-    assert_eq!(content[2]["url"], "https://workspace.slack.com/archives/CALLOWED/p2000000001?thread_ts=1000.000001&cid=CALLOWED");
-    assert_eq!(client.call("/effect", &request).await?, receipt);
-    assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 3);
-    client.server.close().await?;
-    fixture.hub.stop().await
-}

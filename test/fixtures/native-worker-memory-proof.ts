@@ -1,22 +1,21 @@
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { hostPaths, type Config } from "../../src/config/config";
-import { routeKey, type Lane } from "../../src/contracts";
+import { routeKey, type Lane, type OutputRecord } from "../../src/contracts";
 import { toLane, type LaneRow } from "../../src/lane/lane-rows";
 import { HostConnection } from "../../src/omp/host";
 import { nativeBranch } from "../../src/omp/native-outcome";
 import { WORKER_MEMORY_NOTE_TYPE } from "../../src/omp/worker-memory-notes";
 import { lookupWorker, workerConnect, workerProbe, workerRef } from "../../src/worker/worker-wire";
-import { startGateway } from "../oracles/bun-gateway/gateway";
+import { gatewayFixture } from "./native-rust-gateway";
 import { waitForFixtureProcessExit } from "./host-fixture-processes";
 import { nativeDisabledProviders } from "./native-extension";
 import { offlineMnemopi } from "./native-memory";
 import { nativeJournalDispatches } from "./native-tool-transport";
-import { DecisionParityMessenger } from "./native-worker-decision-parity";
 import { memoryFixture as f } from "./native-worker-memory-provider";
 
 function projectBank(root: string): Promise<string> {
@@ -29,21 +28,22 @@ function projectBank(root: string): Promise<string> {
 
 /** Actual stock HEAD and SSH worker transfer scoped observations through native memory and session APIs. */
 export async function verifyNativeWorkerMemory(config: Config, options: {
-  readonly workerHome: string; readonly workerCwd: string; readonly workerId: string; readonly path: string;
+  readonly workerHome: string; readonly workerCwd: string; readonly workerId: string;
   readonly managedUlwPath: string;
-  readonly directory?: string;
-  readonly betweenGenerations?: () => void;
+  readonly directory: string;
+  readonly betweenGenerations: () => void;
 }): Promise<void> {
-  const { workerHome, workerCwd, workerId, path } = options;
+  const { workerHome, workerCwd, workerId } = options;
   const home = config.stateDir;
-  const agent = join(home, ".omp", "agent");
+  const headHome = join(home, "home");
+  const agent = join(home, "agent");
   const memoryRoot = join(agent, "memory");
-  const headMarker = join(home, f.directory);
+  const headMarker = join(headHome, f.directory);
   const workerMarker = join(workerHome, f.directory);
   const release = join(workerMarker, f.release);
   const model = `${f.model.provider}/${f.model.id}`;
   const roles = { default: model, judge: model };
-  await Promise.all([mkdir(memoryRoot, { recursive: true, mode: 0o700 }), mkdir(headMarker, { mode: 0o700 })]);
+  await Promise.all([mkdir(memoryRoot, { recursive: true, mode: 0o700 }), mkdir(headMarker, { recursive: true, mode: 0o700 })]);
   await writeFile(join(headMarker, f.embeddingMarker), "", { flag: "wx", mode: 0o600 });
   await writeFile(join(agent, "config.yml"), JSON.stringify({
     ...offlineMnemopi,
@@ -59,22 +59,21 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     modelPresets: Object.fromEntries(["high", "middle", "low"].map(name => [name, { modelRoles: roles }])),
   }), { mode: 0o600 });
 
-  const route = { platform: "discord" as const, accountId: "2", authorityId: "1", guildId: "3", channelId: "4", threadId: "51" };
-  const messenger = new DecisionParityMessenger();
-  messenger.setThread({ route, title: "SSH worker project memory", archived: false, requiresTag: false, availableTags: [], appliedTags: [] });
-  const errors: unknown[] = [];
+  const route = { platform: "discord" as const, accountId: "2", authorityId: "1", guildId: "3", channelId: "4", threadId: "50" };
+  const outputs = join(home, "adapter-output.jsonl");
+  const sent = (): OutputRecord[] => existsSync(outputs) ? readFileSync(outputs, "utf8").trim().split("\n")
+    .filter(Boolean).map(line => JSON.parse(line).output) : [];
   const wait = async (check: () => boolean, label: string) => {
     const deadline = performance.now() + 30_000;
     while (!check()) {
-      if (errors.length) throw new AggregateError(errors, label);
       if (performance.now() >= deadline) throw new Error(label);
       await Bun.sleep(25);
     }
   };
   const send = (id: string, text: string) =>
-    messenger.deliver({ id: options.directory && id === f.startId ? `discord:2:${id}:original` : id,
+    gateway.deliver({ id: id === f.startId ? `discord:2:${id}:original` : id,
       messageId: id, route, text, receivedAt: Date.now(), attachments: [] });
-  const startId = options.directory ? `discord:2:${f.startId}:original` : f.startId;
+  const startId = `discord:2:${f.startId}:original`;
   let head: HostConnection | undefined, worker: HostConnection | undefined, ledger: Database | undefined;
   const laneForRoute = (): Lane | undefined => {
     const row = ledger?.query<LaneRow, [string]>(
@@ -82,17 +81,21 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     ).get(routeKey(route));
     return row ? toLane(row) : undefined;
   };
-  const gateway = await startGateway(config, {
-    messenger, onError: error => errors.push(error), managedUlwPath: options.managedUlwPath,
-    headEnvironment: { HOME: home, USERPROFILE: home, PATH: path, LC_ALL: "C", PI_CODING_AGENT_DIR: agent, GIT_CONFIG_NOSYSTEM: "1" },
-  });
+  await writeFile(join(home, "superagent.json"), JSON.stringify({ ...config,
+    path: join(home, "superagent.json"),
+    discord: { ...config.discord, tokenEnv: "ISOLATED_GATEWAY_DISCORD_TOKEN" } }), { mode: 0o600 });
+  await writeFile(join(home, ".native-rust-gateway"), "offline-native-rust-gateway\n", { mode: 0o600, flag: "wx" });
+  await writeFile(join(home, ".native-chat-observation"), "", { mode: 0o600, flag: "wx" });
+  const gateway = gatewayFixture(home, "debug", options.managedUlwPath);
+  let started: Awaited<ReturnType<typeof gateway.start>> | undefined;
+  let succeeded = false;
   try {
-    await wait(() => gateway.status().head.ready, "The actual HEAD extension did not become ready in the isolated stock Host");
+    started = await gateway.start();
     ledger = new Database(join(home, "coordination.sqlite"), { readonly: true, strict: true });
     const done = ledger.query<{ state: string }, [string]>("SELECT state FROM inputs WHERE id = ?");
     head = await HostConnection.connect(hostPaths(config, "main").socketPath);
     const headState = await head.client.getState();
-    expect(headState).toMatchObject({ hostPid: gateway.status().head.pid, sessionFile: hostPaths(config, "main").sessionFile });
+    expect(headState).toMatchObject({ hostPid: started.head.pid, sessionFile: hostPaths(config, "main").sessionFile });
     const readyFile = join(headMarker, f.embeddingReady);
     assert(existsSync(readyFile), "The exact stock HEAD did not establish a recognized native memory capability");
     const ready = JSON.parse(await readFile(readyFile, "utf8"));
@@ -106,9 +109,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     );
     expect(imported.all()).toEqual([]);
 
-    await send(f.startId, options.directory
-      ? `/head worker-path: ${workerId} ${options.directory}\nStore the project fixture facts. ${f.start}`
-      : `/head Start an enrolled remote lane to store the project fixture facts. ${f.start}`);
+    await send(f.startId, `/head worker-path: ${workerId} ${options.directory}\nStore the project fixture facts. ${f.start}`);
     const entered = join(workerMarker, f.entered);
     await wait(() => {
       const launch = done.get(startId)?.state;
@@ -121,27 +122,22 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     const lane = laneForRoute();
     assert(lane?.remote && lane.sessionId && lane.pid, "No authenticated remote lane owns the held native turn");
     expect(lane).toMatchObject({ generation: 1, cwd: config.headCwd, remote: { workerId } });
-    if (options.directory) expect(lane.remote).toMatchObject({ directory: { requested: options.directory, cwd: workerCwd } });
+    expect(lane.remote).toMatchObject({ directory: { requested: options.directory, cwd: workerCwd } });
     const journalMode = (await stat(lane.sessionFile)).mode & 0o777;
     expect(journalMode & 0o022).toBe(0);
     const registration = await lookupWorker(home, lane.remote);
     const ref = workerRef(lane);
     const releaseGeneration = async (current: Lane) => {
       const generationRef = workerRef(current);
-      if (options.directory) {
-        // Start guarded shutdown only after the direct proof's live RPC checks.
-        // The restricted proof still exercises the controller's idle eviction.
-        worker ??= await workerConnect(registration, generationRef);
-        expect(await worker.client.getState()).toMatchObject({
-          hostPid: current.pid, sessionId: current.sessionId, sessionFile: current.sessionFile,
-        });
-        expect(await worker.request({ type: "shutdown_host" })).toMatchObject({ success: true });
-        await worker.exited;
-      }
+      worker ??= await workerConnect(registration, generationRef);
+      expect(await worker.client.getState()).toMatchObject({
+        hostPid: current.pid, sessionId: current.sessionId, sessionFile: current.sessionFile,
+      });
+      expect(await worker.request({ type: "shutdown_host" })).toMatchObject({ success: true });
+      await worker.exited;
       await worker?.close();
       worker = undefined;
-      await wait(() => laneForRoute()?.pid === null, `Worker generation ${current.generation} was not released after ${
-        options.directory ? "guarded shutdown" : "idle eviction"}`);
+      await wait(() => laneForRoute()?.pid === null, `Worker generation ${current.generation} was not released after guarded shutdown`);
       expect(laneForRoute()).toMatchObject({
         sessionId: current.sessionId, sessionFile: current.sessionFile, generation: current.generation, runtimeState: "unloaded",
       });
@@ -151,12 +147,12 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
       });
     };
     const reopen = async () => {
-      options.betweenGenerations?.();
+      options.betweenGenerations();
       await send(f.extendId, `In this same lane, learn the final project fact. ${f.extend}`);
       await wait(() => done.get(f.extendId)?.state === "done"
-        && messenger.sent.some(output => output.sourceId === f.extendId && output.text === f.laterReport),
+        && sent().some(output => output.sourceId === f.extendId && output.text === f.laterReport),
         "The bound remote lane did not deliver the follow-up");
-      expect(messenger.sent.filter(output => output.sourceId === f.extendId && output.text === f.laterReport))
+      expect(sent().filter(output => output.sourceId === f.extendId && output.text === f.laterReport))
         .toEqual([expect.objectContaining({ route })]);
       const resumed = laneForRoute();
       expect(resumed).toMatchObject({
@@ -232,6 +228,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
       .get(`worker-memory-sync:${lane.id}:${resumed.generation}`);
     expect(status && JSON.parse(status.value)).toMatchObject({ status: "synced", uncertain: 0 });
     expect(imported.all()).toHaveLength(3);
+    succeeded = true;
   } finally {
     await writeFile(release, "", { mode: 0o600 });
     try {
@@ -257,9 +254,9 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
       }
     } finally {
       ledger?.close();
-      try { await gateway.stop(); }
+      try { if (started) await gateway.stop(started); }
       finally {
-        await gateway.close();
+        await gateway.cleanup(succeeded);
         await head?.close();
       }
     }

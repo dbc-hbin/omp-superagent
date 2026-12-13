@@ -2223,92 +2223,35 @@ SSH 로그인 환경에 설정된 프로바이더 키도 레인에 전달하지 
 
 ## 6. 개발자 검증
 
-원격 등록·레인 제어는 [워커 추가 절차](#원격-워커-추가)로 설정한다.
-OpenSSH 클라이언트·서버와 stock OMP가 설치되어 있으면 아래 명령으로 별도 머신 없이
-등록 → 원격 시작 → 연결 해제/재접속 → 후속 메시지와 답변 → 종료를 시험할 수 있다.
-임시 HOME과 전용 키, 루프백 `sshd`, 오프라인 모델을 사용한다. 실제 테일넷 연결이나
-메신저 계정은 검사하지 않는다.
+`bun run test` 하나로 로컬과 CI의 필수 검사를 실행한다. 최신 안정 OMP·Superkit을
+선택하고 CLI의 체크섬·버전을 확인한 뒤 다음 순서로 검사한다.
 
-```sh
-OMP_SUPERAGENT_WORKER_SSH_TEST=1 bun test test/native-worker-ssh.test.ts
-```
+1. TypeScript 타입 검사.
+2. Rust Host owner·Gateway의 핵심 테스트를 각 한 번.
+3. 실제 native 답변·재접속·모델 변경, SSH 워커 기억 복구, setup PTY를 포함한 Bun 핵심 테스트.
 
-일반 회귀는 `bun run check`와 `bun run test`로 실행한다. 테스트 스크립트는 네이티브 바이너리를
-빌드한 뒤 격리된 워커 두 개로 테스트 파일을 실행한다. 로컬과 CI 모두 루프백 operator를 Cargo로
-한 번 빌드해 출력된 실행 파일 경로를 워커에 전달한다. 개별 `bun test`는 필요할 때 직접 빌드한다.
-순서 의존성을 확인할 때는 같은 범위를 `bun test test`로 직렬 실행할 수 있다.
-기본 테스트는 opt-in native/PTY 시나리오를 제외한다. `.upstream`까지 탐색하는 인수 없는
-`bun test`로 대체하지 않는다. OMP가 설치된 checkout의 `bun run test:ci`는
-타입 검사, Rust Host owner·Gateway 테스트, 로컬 project/native/PTY·omp-superkit 통합 회귀를 실행한다. `scripts/ci.ts`는 선택된
-패키지의 루트를 사용한다. CI와 대상별 native/PTY 실행은 공통 선택기로 PATH의 현재 설치
-standalone CLI를 찾는다. Bun이 앞에 넣은 `node_modules/.bin`은 건너뛰며 SDK CLI나 과거 binary로 대체하지 않는다.
-선택한 OMP 버전·실행 경로를 출력하고 공개 RPC·프로세스 관측 기능을 메타데이터로 확인한다.
-`test:ci` 자체는 OMP를 다운로드·빌드·업데이트하지 않는다. 명시적으로 패키지를 지정하지 않으면
-최신 안정 Superkit을 임시 디렉터리에 준비한다. Python 3이 필요하며 launchd 검증은 macOS에서만 실행한다.
-`test:ci`는 설치된 CLI가 추출한 네이티브 바이너리를 실행별 임시 캐시에 공유한다. 각 fixture의 HOME·설정·인증은 계속 격리한다.
-`OMP_TEST_NATIVES_DIR`에 신뢰하는 절대 경로를 직접 지정하면 임시 캐시 대신 사용하며, 이 경로는 실행 후 삭제하지 않는다.
+원래 요청자의 권한, 영속 접수·전송, 불확실한 실행 보류, stop/resume, 모델 변경,
+최소 기억 동기화, 작업공간·파일 경계와 배포 무결성을 검사한다. 중복 플랫폼 조합,
+구현 세부사항 검사, 퇴역한 Bun Gateway oracle은 제거했다. 전송 SDK 검사는 Rust가
+담당하며 Bun에서 같은 Cargo 테스트를 다시 실행하지 않는다.
 
-PR, `main`, 수동 실행과 `v*` 릴리즈 태그의 소스 검사는 Ubuntu 24.04와 macOS 15 ARM64에서 실행한다.
-CI는 두 러너가 시작되기 전에 OMP/Superkit 조합을 한 번 정한다.
-`bash scripts/test-omp.sh --latest`는 CI와 같은 방식으로 최신 안정 공식 OMP와 Superkit을 선택한다.
-SDK와 같은 OMP로 확인하려면 `bun run test:baseline`을 쓴다.
-의존성은 설치 스크립트 없이 lockfile대로 설치하고, 최신·고정 Superkit 패키지와 두 네이티브 실행 파일을
-준비한 뒤 임시 OMP의 SHA-256과 버전을 확인해 테스트한다. 기존 운영 설치는 교체하지 않는다.
-다운로드에는 인터넷·curl·shasum이 필요하다. PR·`main`·태그·전체 수동 실행에서는 macOS Intel을 포함한
-네 플랫폼의 패키지 빌드·링크·설치도 검증한다. 모든 잡이 CI 시작 시 결정한 Superkit 태그와
-ZIP 다이제스트를 쓰므로 실행 도중 새 릴리스가 나와도 검사 대상이 갈리지 않는다.
-특정 지원 버전을 검사하려면 `bash scripts/test-omp.sh v19.6.0`처럼 태그를 지정한다.
-OMP 18 브로커를 사용하는 버전은 현재 소스의 실행 대상에서 제외한다.
+선택한 CLI와 잠긴 OMP SDK 버전은 일치해야 한다. 업스트림이 더 최신이면 필요한
+의존성 갱신 명령과 함께 실패한다. CLI·Superkit은 임시 디렉터리에 준비하며 운영 설치는
+교체하지 않는다. `bash scripts/test-omp.sh --installed`로 설치된 standalone CLI를
+현재 최신 버전과 대조할 수 있다.
 
-CI는 Rust 의존성만 캐시하며 프로젝트 바이너리나 테스트 결과는 재사용하지 않는다. 성공한
-`main` 푸시만 캐시를 저장한다. 소스 테스트와 패키지 빌드의 캐시는 분리하고, 태그의 패키지는
-캐시를 복원하지 않고 빌드한다. 캐시가 있어도 프로젝트 컴파일·테스트·링크·설치 검증은 그대로 수행한다.
-Bun 테스트에서 네이티브 Host owner의 프로세스·프로토콜과 Gateway의 요청 접수·복구 동작을 직접 검증한다.
+Bun·Rust·CMake·Python 3·OpenSSH 클라이언트/서버·`gh`·curl·shasum과 다운로드용
+인터넷이 필요하다. native fixture는 HOME·설정·인증·루프백 서비스를 격리한다.
+오프라인 검사는 실제 메신저 계정·유료 제공자·테일넷·재부팅 동작의 증거가 아니다.
 
-**업스트림 호환성 검사**는 **CI**에서 매주 월요일 04:17 UTC 또는 `source_only=true` 수동 실행으로 시작한다.
-패키징·게시 없이 최신 안정 OMP와 Superkit으로 같은 소스 테스트를 실행한다. 로컬에서 최신 조합을 확인하려면
-인증된 `gh`로 `bash scripts/test-omp.sh --latest`를 실행한다. 새 실행은 더 최근 릴리스를 선택할 수 있으므로
-검증 결과에는 Actions 실행 ID와 시도 번호, 러너 로그의 두 릴리스 정보를 함께 기록한다.
-필요한 기능이 없거나 회귀가 있으면 다른 버전으로 대체하지 않고 해당 실행이 실패한다. 호환성 확인만으로
-제품의 지원 범위나 SDK lockfile이 바뀌지는 않는다. 이 검사는 실제 계정·유료
-제공자·herdr·실제 로그인/재부팅을 검증하지 않으며 과거의 동일 프로세스 TUI attach 지원도
-뜻하지 않는다. 최신 upstream 검사의 실제 결과는 해당 Actions 실행에서 확인한다.
-[이전 릴리즈의 stock 18.20.2와 패치된 18.20.0 검증 기록](https://github.com/dbc-hbin/omp-superagent/blob/f0f7f9743c933ad34d7a8d5237de22633a885e27/docs/releases/0.1.0.md#verification-records)은
-이후 OMP 버전이나 변경의 증거로 재사용하지 않는다.
+PR·`main`·브랜치 수동 실행은 Ubuntu 핵심 검사 한 작업만 수행한다. 별도의 주간 중복
+실행은 없다. 릴리스 태그에서만 네 플랫폼의 native 실행 파일을 빌드·기동 확인하고,
+배포 파일을 조립해 Linux npm 설치를 한 번 검사한다. 소스 검사와 패키징은 동일한
+Superkit 태그·다이제스트를 사용하며 GitHub/npm 게시 조건은 유지한다.
 
-### 대상별 native·omp-superkit 회귀
-
-native 시나리오는 기존 opt-in을 명시적으로 켜며 `OMP_TEST_COMMAND`가 없으면 PATH에서 현재
-설치 stock CLI를 자동 선택한다. 실제 CLI/소켓·결정적인 로컬 provider·기록용 Messenger를
-사용한다. 사용자 설정·인증은 분리하며 실제 메신저 로그인이나 동일 프로세스 TUI/herdr attach의
-검증 명령이 아니다. CLI 자동 선택은 native/PTY·외부 패키지 opt-in을 대신 켜지 않는다.
-
-```sh
-OMP_SUPERAGENT_NATIVE_TEST=1 bun test test/native-host.test.ts test/native-runtime.test.ts test/native-model-selection.test.ts test/native-gateway.test.ts
-OMP_SUPERAGENT_NATIVE_TEST=1 bun test test/native-autonomy.test.ts
-```
-
-의도적으로 격리한 설치를 검증할 때만 `OMP_TEST_COMMAND`에 standalone CLI argv의 비어 있지
-않은 JSON 문자열 배열을 지정한다. 직접 실행·fixture 하위 프로세스·PTY·`test:ci` 모두 같은
-override를 존중한다. 잘못된 argv·미지원 버전·실행 실패는 자동 선택으로 숨기지 않고 실패한다.
-override 첫 인수가 `omp`여도 dependency shim이 아닌 설치 CLI로 해석한다.
-PTY 새 설정 테스트는 선택된 실행 파일을 격리된 PATH에 연결해 실제 setup이 그 파일을
-발견하게 한다. 새 설정은 제품 계약대로 실행 파일 하나만 저장하며 테스트 override의 추가
-CLI 옵션을 자동 주입하지 않는다. 기존 설정의 명시된 옵션은 그대로 보존한다.
-
-omp-superkit 합성 회귀는 외부 checkout을 수정하거나 설치하지 않고 OMP의 기본 매니페스트 탐색으로
-지정된 패키지 디렉터리를 불러온다. 직접 테스트할 때 환경변수를 생략하면 외부 패키지 조합을
-건너뛴다. `test:ci`의 워크플로·프롬프트 테스트는 별도의 체크섬 검증된 릴리스를
-사용하므로, 최신 릴리스가 내부 형식을 그대로 유지할 필요는 없다.
-
-```sh
-OMP_TEST_ULW_PACKAGE=/absolute/path/to/omp-superkit bun test test/skills.test.ts
-```
-
-새 리비전과 기존 리비전 재활성화는 배포된 OMP SDK의 ExtensionRunner에서
-매니페스트에 선언된 모든 익스텐션이 로드되는지 격리된 환경에서 확인한다. 상세 검사는
-[관리형 통합 계약](design/execution.md#managed-omp-superkit-integration)을 따르며, 로드 성공은
-모델 호출·Agent 실행·goal 생성·workflow 완료를 뜻하지 않는다.
+개별 수정은 `bun --no-env-file test test/<affected>.test.ts`로 확인한다.
+native 직접 실행에는 `OMP_SUPERAGENT_NATIVE_TEST=1`이 필요하다. 전체 검사는 이 플래그와
+setup PTY 검사를 자동으로 활성화한다.
 
 ### 소스·npm 릴리즈
 

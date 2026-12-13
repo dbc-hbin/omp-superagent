@@ -13,14 +13,6 @@ import { isolatedNativeEnvironment, within } from "./native-subprocess";
 export type Head = { readonly pid: number; readonly ownerPid: number; readonly sessionId: string;
   readonly sessionFile: string; readonly dev: number; readonly ino: number };
 type Instance = { readonly head: Head; readonly gatewayPid: number };
-type ModelObservation = {
-  readonly head: Head;
-  readonly model: { readonly provider: string; readonly id: string } | null;
-  readonly configuredDefault?: string;
-  readonly configuredThinkingLevel?: string | null;
-  readonly modelSettings: unknown;
-  readonly thinkingLevel: { readonly present: boolean; readonly value?: string | null };
-};
 const packageRoot = resolve(import.meta.dir, "../..");
 
 export async function until<T>(check: () => T | undefined | Promise<T | undefined>, label: string): Promise<T> {
@@ -33,7 +25,7 @@ export async function until<T>(check: () => T | undefined | Promise<T | undefine
   }
 }
 
-export function gatewayFixture(root: string, profile: "debug" | "release" = "debug") {
+export function gatewayFixture(root: string, profile: "debug" | "release" = "debug", managedUlwPath = join(import.meta.dir, "managed-super")) {
   const runDir = join(root, "run");
   const config = join(root, "superagent.json");
   const sessionFile = join(root, "sessions", "main", "session.jsonl");
@@ -43,7 +35,7 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
     ...isolatedNativeEnvironment(root),
     OMP_TEST_HOST_FIXTURE_ROOT: root, OMP_NATIVE_GATEWAY_ROOT: root, OMP_NATIVE_GATEWAY_PRESETS: "valid",
     OMP_SUPERAGENT_ROOT: packageRoot, OMP_SUPERAGENT_BUN: process.execPath,
-    OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH: join(import.meta.dir, "managed-super"),
+    OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH: managedUlwPath,
     ...(process.env.OMP_TEST_COMMAND === undefined ? {} : { OMP_TEST_COMMAND: process.env.OMP_TEST_COMMAND }),
     ...(process.env.OMP_TEST_NATIVES_DIR ? { OMP_TEST_NATIVES_DIR: process.env.OMP_TEST_NATIVES_DIR,
       PI_NATIVES_DIR: process.env.OMP_TEST_NATIVES_DIR } : {}),
@@ -51,8 +43,8 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
   const targetDir = resolve(packageRoot, process.env.CARGO_TARGET_DIR ?? "gateway/target");
   const example = join(targetDir, profile, "examples", "gateway-lifecycle-fixture");
   const bun = [process.execPath, "--no-env-file", "--no-install"];
-  const launch = (agentDir = env.PI_CODING_AGENT_DIR, dataHome = env.XDG_DATA_HOME) => Bun.spawn([example, config], { cwd: root,
-    env: { ...env, PI_CODING_AGENT_DIR: agentDir, XDG_DATA_HOME: dataHome, ISOLATED_GATEWAY_DISCORD_TOKEN: "offline-fixture-only" },
+  const launch = () => Bun.spawn([example, config], { cwd: root,
+    env: { ...env, ISOLATED_GATEWAY_DISCORD_TOKEN: "offline-fixture-only" },
     stdin: "ignore", stdout: "ignore", stderr: "pipe" });
   let gateway: ReturnType<typeof launch> | undefined;
   let logs: Promise<string> | undefined;
@@ -78,15 +70,13 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
     (JSON.parse((await cli("status")).stdout) as { gateway: GatewayStatus | null }).gateway;
   const snapshot = async (phase: "streaming" | "settled"): Promise<Head> =>
     JSON.parse((await sdk("snapshot", phase)).stdout);
-  const observeModel = async (): Promise<ModelObservation> =>
-    JSON.parse((await sdk("snapshot", "settled", "model")).stdout);
   const releaseBusy = () => writeFile(join(root, "release-207"), "", { mode: 0o600 });
   const detached = async () => (await readdir(root)).sort().flatMap(name => {
     const match = /^gateway-fixture-(runner|successor)\.(\d+)$/.exec(name);
     return match ? [{ role: match[1], pid: Number(match[2]) }] : [];
   });
 
-  async function ready(gatewayPid: number, observe?: (status: GatewayStatus) => void): Promise<Instance> {
+  async function ready(gatewayPid: number): Promise<Instance> {
     await until(async () => {
       if (gateway?.pid === gatewayPid) assert.equal(gateway.exitCode, null, "Native daemon exited during startup");
       const socket = statSync(gatewaySocket, { throwIfNoEntry: false });
@@ -102,7 +92,6 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
         if (owner?.pid !== gatewayPid || owner.dev !== socket.dev || owner.ino !== socket.ino) return;
       } finally { db.close(); }
       const current = await status();
-      if (current.gateway.pid === gatewayPid) observe?.(current);
       if (current.gateway.pid === gatewayPid && current.head.ready && current.gateway.admissionReady) return current;
     }, "attached, preset-ready HEAD and durable intake readiness");
     const head = await snapshot("settled");
@@ -119,26 +108,15 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
     return { head, gatewayPid };
   }
 
-  function launchGateway(agentDir?: string, dataHome?: string): number {
+  function launchGateway(): number {
     assert(!gateway || gateway.exitCode !== null || gateway.signalCode !== null,
       "Cannot replace the fixture's live Gateway");
-    const child = gateway = launch(agentDir, dataHome);
+    const child = gateway = launch();
     logs = new Response(child.stderr).text();
     return child.pid;
   }
 
-  function start(observe?: (status: GatewayStatus) => void): Promise<Instance> {
-    return ready(launchGateway(), observe);
-  }
-
-  async function crashGateway(gatewayPid: number): Promise<void> {
-    const child = gateway;
-    assert(child?.pid === gatewayPid && child.exitCode === null && child.signalCode === null,
-      "Crash injection requires the live Gateway subprocess started by this fixture");
-    child.kill("SIGKILL");
-    await within(child.exited, 5_000, "Interrupted fixture Gateway did not exit");
-    assert.equal(child.signalCode, "SIGKILL");
-  }
+  const start = (): Promise<Instance> => ready(launchGateway());
 
   async function initialExit(): Promise<void> {
     const child = gateway;
@@ -195,6 +173,6 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
     } finally { await stopHostFixtures(root, runDir); }
   }
 
-  return { root, home: env.HOME, config, sessionFile, run, sdk, cli, cliStatus, status, snapshot, observeModel, releaseBusy,
-    ready, start, launchGateway, crashGateway, initialExit, headExit, stop, stageInput, deliver, detached, cleanup };
+  return { root, home: env.HOME, config, sessionFile, run, sdk, cli, cliStatus, status, snapshot, releaseBusy,
+    ready, start, initialExit, headExit, stop, deliver, detached, cleanup };
 }

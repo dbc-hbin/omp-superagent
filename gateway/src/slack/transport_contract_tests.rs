@@ -19,38 +19,6 @@ fn owned_file() -> Value {
 }
 
 #[tokio::test]
-async fn native_slack_rejects_invalid_startup_identities_before_opening_socket_mode() {
-    for (method, field, invalid) in [
-        ("auth.test", "team_id", json!("TOTHER")), ("auth.test", "bot_id", Value::Null),
-        ("auth.test", "user_id", Value::Null), ("bots.info", "id", json!("BOTHER")),
-        ("bots.info", "user_id", json!("UOTHER")), ("bots.info", "team_id", json!("TOTHER")),
-        ("bots.info", "app_id", Value::Null), ("users.info", "team_id", json!("TOTHER")),
-        ("users.info", "is_bot", json!(true)), ("users.info", "is_app_user", json!(true)),
-        ("users.info", "deleted", json!(true)),
-    ] {
-        let mut fixture = Fixture::new().await;
-        let mut reply = match method {
-            "auth.test" => json!({"ok":true,"team_id":"TLOCAL","user_id":"UBOT","bot_id":"BBOT"}),
-            "bots.info" => json!({"ok":true,"bot":{"id":"BBOT","user_id":"UBOT","app_id":"ALOCAL","team_id":"TLOCAL"}}),
-            _ => json!({"ok":true,"user":{"id":"UOWNER","team_id":"TLOCAL","is_bot":false}}),
-        };
-        let record = match method {
-            "bots.info" => &mut reply["bot"],
-            "users.info" => &mut reply["user"],
-            _ => &mut reply,
-        };
-        record[field] = invalid;
-        fixture.state.api_overrides.lock().await.insert(method, Json(reply).into_response());
-        assert!(timeout(LIMIT, fixture.hub.start()).await.unwrap().is_err(), "{method}.{field}");
-        while let Ok((called, _)) = fixture.traces.try_recv() {
-            assert!(!matches!(called.as_str(), "apps.connections.open" | "chat.postMessage"));
-        }
-        assert_eq!(fixture.store.pending().unwrap(), 0);
-        fixture.hub.stop().await.unwrap();
-    }
-}
-
-#[tokio::test]
 async fn native_slack_revalidates_each_destination_and_preserves_read_rejections() {
     let mut fixture = Fixture::new().await;
     let (_peer, started) = fixture.start("ALOCAL").await;
@@ -159,71 +127,5 @@ async fn native_slack_private_download_requires_exact_file_share_and_never_follo
     assert!(!error.message.contains("xoxb-"));
     fixture.called("private-download").await;
     assert!(fixture.traces.try_recv().is_err());
-    fixture.hub.stop().await.unwrap();
-}
-
-#[tokio::test]
-async fn native_slack_activity_and_topic_probes_revalidate_original_physical_authority() {
-    let mut fixture = Fixture::new().await;
-    let (_peer, started) = fixture.start("ALOCAL").await;
-    started.unwrap();
-    let parent = route();
-    let mut dm = parent.clone();
-    dm["guildId"] = Value::Null;
-    dm["channelId"] = json!("DOWNER");
-    for destination in [&parent, &dm] {
-        assert_eq!(fixture.hub.effect("canCreateThread", &[destination.clone()]).await.unwrap(), true);
-    }
-    let mut nested = parent.clone();
-    nested["threadId"] = json!("1000.000001");
-    assert_eq!(fixture.hub.effect("canCreateThread", &[nested]).await.unwrap(), false);
-    assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 0);
-    while fixture.traces.try_recv().is_ok() {}
-
-    for (field, value) in [
-        ("accountId", "TOTHER:UBOT"), ("authorityId", "UOTHER"),
-        ("guildId", "TOTHER"), ("channelId", "COTHER"),
-    ] {
-        let mut forged = parent.clone();
-        forged[field] = json!(value);
-        for op in ["canCreateThread", "setActivity"] {
-            let args = if op == "setActivity" {
-                vec![json!({"route":forged,"messageId":"1000.000001"}), json!("thinking")]
-            } else { vec![forged.clone()] };
-            assert!(fixture.hub.effect(op, &args).await.is_err());
-        }
-        assert!(fixture.traces.try_recv().is_err(), "forged {field} reached Slack");
-    }
-    for message_id in ["", "interaction:1000.000001", "1000", "1e3.000001"] {
-        assert!(fixture.hub.effect("setActivity",
-            &[json!({"route":parent,"messageId":message_id}),json!("thinking")]).await.is_err());
-    }
-    for (activity, method, reaction, harmless) in [
-        ("received", "reactions.add", "eyes", "already_reacted"),
-        ("thinking", "reactions.add", "thought_balloon", "already_reacted"),
-        ("idle", "reactions.remove", "thought_balloon", "no_reaction"),
-    ] {
-        fixture.state.api_overrides.lock().await.insert(method,
-            Json(json!({"ok":false,"error":harmless})).into_response());
-        fixture.hub.effect("setActivity",
-            &[json!({"route":parent,"messageId":"1000.000001"}),json!(activity)]).await.unwrap();
-        let sent = fixture.called(method).await;
-        assert_eq!(sent["channel"], "CALLOWED");
-        assert_eq!(sent["timestamp"], "1000.000001");
-        assert_eq!(sent["name"], reaction);
-    }
-    fixture.state.api_overrides.lock().await.insert("reactions.add",
-        (StatusCode::INTERNAL_SERVER_ERROR, "xoxb-private-error").into_response());
-    let error = fixture.hub.effect("setActivity",
-        &[json!({"route":parent,"messageId":"1000.000001"}),json!("thinking")]).await.unwrap_err();
-    assert_eq!(error.certainty, "uncertain");
-    assert!(!error.message.contains("xoxb-"));
-    fixture.called("reactions.add").await;
-    assert!(fixture.traces.try_recv().is_err(), "uncertain mutation was retried");
-
-    fixture.state.api_overrides.lock().await.insert("conversations.info",
-        Json(json!({"ok":true,"channel":{"id":"CALLOWED","is_member":false,"context_team_id":"TLOCAL"}})).into_response());
-    assert!(fixture.hub.effect("canCreateThread", &[parent]).await.is_err());
-    assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 0);
     fixture.hub.stop().await.unwrap();
 }

@@ -10,7 +10,7 @@ const selectedPackage = nativeTestUlwPackage();
 const selectedRoot = process.env[MANAGED_ULW_FIXTURE_ROOT_ENV];
 const install = selectedRoot === undefined ? {} : { root: selectedRoot };
 const ulw = selectedPackage === undefined ? activeManagedUlw(install) : validateManagedUlwPackage(selectedPackage);
-if (selectedPackage !== undefined && process.env.OMP_SUPERAGENT_WORKER_SSH_TEST === "1" && activeManagedUlw(install) !== ulw)
+if (selectedPackage !== undefined && activeManagedUlw(install) !== ulw)
   throw new Error("SSH worker proof and native OMP tests must use the same active Superkit installation");
 
 const explicitCache = process.env.OMP_TEST_NATIVES_DIR;
@@ -34,7 +34,7 @@ const commands = [
   ["cargo", "test", "--locked", "--manifest-path", "host-owner/Cargo.toml"],
   // Cargo's default test targets build the Gateway examples used by the Bun fixtures.
   ["cargo", "test", "--locked", "--manifest-path", "gateway/Cargo.toml"],
-  [...bun, "run", "test:suite"],
+  [...bun, "test", "--parallel=2", "test"],
 ];
 for (const command of commands) {
   const child = Bun.spawn(command, {
