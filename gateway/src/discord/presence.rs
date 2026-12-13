@@ -7,6 +7,7 @@ use tokio::{
     sync::{Mutex, watch},
     time::Instant,
 };
+use twilight_gateway::Shard;
 
 use crate::store::{
     AuthorityError,
@@ -18,7 +19,6 @@ use super::{
     Effect, EffectError, State,
     model::{Route, User, read, snowflake, utf16},
     rest::broken,
-    socket::{Socket, text},
 };
 
 // Discord allows five presence updates per 20 seconds. Use conservative
@@ -44,8 +44,7 @@ enum Connection {
 pub(super) struct Presence {
     desired: watch::Sender<Option<Intent>>,
     connection: watch::Sender<Connection>,
-    // Linearize an outgoing presence write with the durable intent update.
-    // Never enqueue a frame which could outlive the intent it implements.
+    // Serialize durable intent changes with submission to the SDK.
     order: Mutex<()>,
 }
 
@@ -75,23 +74,13 @@ impl ConnectionScope<'_> {
         self.presence.connection.send_replace(Connection::Connected { last_sent });
     }
 
-    pub(super) async fn identify(
-        &mut self,
-        socket: &mut Socket,
-        mut identify: Value,
-    ) -> Result<Option<Intent>> {
-        let _order = self.presence.order.lock().await;
-        let desired = *self.desired.borrow_and_update();
-        if let Some(intent) = desired {
-            identify["d"]["presence"] = payload(intent);
-        }
-        text(socket, identify).await?;
-        Ok(desired)
+    pub(super) fn disconnected(&self) {
+        self.presence.connection.send_replace(Connection::Disconnected);
     }
 
     pub(super) fn pending(&mut self) -> Option<Intent> {
-        let desired = *self.desired.borrow_and_update();
-        desired.filter(|intent| Some(*intent) != self.presence.last_sent())
+        let desired = self.desired.borrow_and_update().unwrap_or(Intent::Online);
+        (Some(desired) != self.presence.last_sent()).then_some(desired)
     }
 
     pub(super) async fn changed(&mut self) -> Result<()> {
@@ -100,16 +89,15 @@ impl ConnectionScope<'_> {
 
     pub(super) async fn update(
         &mut self,
-        socket: &mut Socket,
+        shard: &mut Shard,
         allowed: &mut Option<Instant>,
     ) -> Result<()> {
         let _order = self.presence.order.lock().await;
-        let latest = *self.desired.borrow_and_update();
-        if let Some(intent) = latest.filter(|intent| Some(*intent) != self.presence.last_sent()) {
-            // A failed write may have reached the remote socket.
+        let latest = self.desired.borrow_and_update().unwrap_or(Intent::Online);
+        if Some(latest) != self.presence.last_sent() {
             *allowed = Some(Instant::now() + SPACING);
-            text(socket, json!({"op":3,"d":payload(intent)})).await?;
-            self.connected(Some(intent));
+            shard.send(json!({"op":3,"d":payload(latest)}).to_string());
+            self.connected(Some(latest));
         }
         Ok(())
     }
@@ -201,7 +189,7 @@ impl State {
             "platform": "discord",
             "desired": snapshot.desired.map_or("default", Intent::status),
             "connection": connection,
-            "lastSent": last_sent,
+            "lastQueued": last_sent,
             "replayed": snapshot.replayed,
         }))
     }

@@ -154,7 +154,7 @@ impl Offer {
             biased;
             _ = &mut self.cancelled => None,
             result = tokio::time::timeout_at(deadline, async {
-                let receipt: Receipt = Rest::response(post_message(rest, self.route, &self.content)).await?;
+                let receipt: Receipt = rest.response(post_message(rest, self.route, &self.content)).await?;
                 receipt.verify(self.route, &self.content, std::mem::take(&mut self.text))
             }) => result.ok().and_then(Result::ok),
         };
@@ -185,9 +185,8 @@ impl Receipt {
     }
 }
 
-pub(super) fn post_message(rest: &Rest, route: Route, content: &str) -> reqwest::RequestBuilder {
-    rest.request(reqwest::Method::POST, &format!("channels/{}/messages", route.text))
-        .timeout(Duration::from_secs(10))
+pub(super) fn post_message(rest: &Rest, route: Route, content: &str) -> twilight_http::request::RequestBuilder {
+    rest.request(twilight_http::request::Method::Post, &format!("channels/{}/messages", route.text))
         .json(&json!({"content": content, "allowed_mentions": {"parse": [], "replied_user": false}, "flags": 4}))
 }
 

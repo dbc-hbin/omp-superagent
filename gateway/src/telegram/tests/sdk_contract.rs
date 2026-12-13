@@ -23,14 +23,11 @@ async fn transport_substitutions_preserve_api_outcome_certainty() -> anyhow::Res
     let mut cases: Vec<Case> = serde_json::from_str(include_str!(
         "../../../../test/fixtures/telegram-api-contract.json"
     ))?;
-    for (retry, certainty, milliseconds) in [
-        ("18446744073709551615", "rejected", json!(u64::MAX)),
-        ("18446744073709551616", "uncertain", Value::Null),
-    ] {
+    for retry in ["18446744073709551615", "18446744073709551616"] {
         cases.push(Case {
-            name: format!("SDK preserves native u64 retry domain: {retry}"), status: 429,
+            name: format!("SDK does not schedule an unrepresentable retry delay: {retry}"), status: 429,
             body: format!(r#"{{"ok":false,"error_code":429,"parameters":{{"retry_after":{retry}}}}}"#),
-            expected: json!({"certainty":certainty,"retryAfterMs":milliseconds}),
+            expected: json!({"certainty":"rejected","retryAfterMs":null}),
         });
     }
     let client = reqwest::Client::builder()

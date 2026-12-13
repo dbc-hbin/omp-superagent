@@ -22,8 +22,6 @@ pub(super) use ordered::intake_queue;
 pub(super) struct Ready {
     user: User,
     application: Application,
-    pub session_id: String,
-    pub resume_gateway_url: String,
 }
 
 #[derive(Deserialize)]

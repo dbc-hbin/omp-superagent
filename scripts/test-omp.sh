@@ -25,7 +25,7 @@ export OMP_TEST_EXPECTED_VERSION=${tag#v}
 sdk_mismatch=$(bun --no-env-file -p 'Object.entries(require("./package.json").dependencies).filter(([name, version]) => name.startsWith("@oh-my-pi/") && version !== process.env.OMP_TEST_EXPECTED_VERSION).map(([name, version]) => `${name}@${version}`).join(", ")')
 if [[ $sdk_mismatch ]]; then
   echo "Selected OMP $tag requires matching SDK dependencies; update $sdk_mismatch." >&2
-  echo "Update with: bun add @oh-my-pi/{pi-ai,pi-catalog,pi-coding-agent,pi-mnemopi,pi-natives,pi-utils}@$OMP_TEST_EXPECTED_VERSION" >&2
+  echo "Update with: bun add @oh-my-pi/{pi-ai,pi-catalog,pi-coding-agent,pi-natives,pi-utils}@$OMP_TEST_EXPECTED_VERSION" >&2
   exit 2
 fi
 unset GH_TOKEN
@@ -37,7 +37,6 @@ directory=$(cd -- "$directory" && pwd -P)
 # postinstall, without also installing it into the checkout.
 if [[ $selection != --installed ]]; then
   bun install --frozen-lockfile --ignore-scripts
-  bun --no-env-file scripts/prepare-worker-memory.ts
 fi
 if [[ ! ${OMP_TEST_ULW_PACKAGE+x} && ! ${OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT+x} ]]; then
   export OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT="$directory/managed"

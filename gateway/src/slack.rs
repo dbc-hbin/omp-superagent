@@ -147,7 +147,7 @@ impl Adapter for Slack {
     async fn start(&self) -> anyhow::Result<()> {
         let mut task = self.socket.lock().await;
         ensure!(task.is_none(), "Slack adapter is already started");
-        let identity = Arc::new(self.inner.authenticate().await?);
+        let identity = Arc::new(self.inner.authenticate(false).await?);
         let connection = self.inner.connect(&identity).await?;
         *self.inner.identity.write().await = Some(identity.clone());
         *task = Some(self.inner.clone().spawn_socket(connection, identity));
@@ -163,6 +163,7 @@ impl Adapter for Slack {
         *self.inner.identity.write().await = None;
         self.inner.destinations.lock().await.clear();
         self.inner.cards.clear().await;
+        self.inner.api.close().await;
         result
     }
 

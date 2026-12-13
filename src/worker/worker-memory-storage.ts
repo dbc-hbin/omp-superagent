@@ -5,12 +5,10 @@ import { Type, type Static } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { NativeProfile } from "../omp/native-sessions";
 import { privateWorkerDirectory } from "./worker-checkout";
-import { reserveWorkerFactProofs, workerFactProofs } from "./worker-memory-proofs";
 import { WorkerRefusal } from "./worker-request";
 import { workerMemoryProjectSchema, workerRevisionSchema } from "./worker-wire";
 
 export const WORKER_MEMORY_WIRE_ENV = "OMP_SUPERAGENT_WORKER_MEMORY_WIRE";
-export const WORKER_MEMORY_ENV = "OMP_SUPERAGENT_WORKER_MEMORY";
 export const WORKER_MEMORY_PROFILE_ENV = "OMP_SUPERAGENT_WORKER_MEMORY_PROFILE";
 const strict = { additionalProperties: false } as const;
 const storageKey = Type.String({ pattern: "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])" });
@@ -41,23 +39,12 @@ export type WorkerMemoryLaunch = {
   readonly previous?: WorkerMemoryBinding;
 };
 export type WorkerMemoryPlan = { readonly bank: string; readonly profile: NativeProfile };
-const identity = Type.Object({ key: storageKey, bank: bankName, file: bankFile, proof: Type.Optional(bankFile),
-  agentDir: Type.String(), cwd: Type.String(), checkout }, strict);
-type MemoryIdentity = Readonly<Static<typeof identity>>;
-
 function checkoutProject(binding: WorkerMemoryCheckout) {
   if (!("project" in binding)) return undefined;
   const { project, repoId, subdir } = binding;
   if (project.repoId !== repoId || project.subdir !== subdir)
     throw new WorkerRefusal("Worker memory checkout does not match its project binding");
   return project;
-}
-
-export function readWorkerMemoryIdentity(encoded: string): MemoryIdentity {
-  const value: unknown = JSON.parse(encoded);
-  if (!Value.Check(identity, value)) throw new WorkerRefusal("Worker memory launch identity is invalid");
-  checkoutProject(value.checkout);
-  return value;
 }
 
 type MemoryLocation = {
@@ -75,7 +62,7 @@ export function workerMemoryPaths({ key, bank, sessionFile }: MemoryLocation) {
   const banks = join(dir, "banks");
   const bankDir = join(banks, bank);
   return { sessionDir, dir, base, banks, bankDir, bank, dbPath: join(bankDir, "mnemopi.db"),
-    blobs: join(dir, "blobs"), proofsPath: join(dir, "fact-proofs.sqlite") };
+    blobs: join(dir, "blobs") };
 }
 
 function ownedMemoryFile(file: string) {
@@ -115,7 +102,7 @@ export function prepareWorkerMemory(request: WorkerMemoryLaunch, launch: {
     throw new WorkerRefusal("Worker memory native profile or bank changed");
   const paths = workerMemoryPaths({ key: request.key, bank, sessionFile: launch.sessionFile });
   let file = request.previous?.file;
-  let proof = request.previous?.proof;
+  const proof = request.previous?.proof;
   if (file === undefined) {
     // The random lane-owned directory must be new. Never adopt an existing store.
     for (const directory of [paths.dir, paths.banks, paths.bankDir, paths.blobs]) mkdirSync(directory, { mode: 0o700 });
@@ -124,22 +111,12 @@ export function prepareWorkerMemory(request: WorkerMemoryLaunch, launch: {
       const stat = fstatSync(fd, { bigint: true });
       file = `${stat.dev}:${stat.ino}`;
     } finally { closeSync(fd); }
-    proof = reserveWorkerFactProofs(paths.proofsPath);
   }
   checkWorkerMemoryFiles(paths, file);
-  if (request.previous && proof) {
-    try { workerFactProofs(paths.proofsPath, proof).recover(); }
-    catch (error) {
-      // Damaged optional evidence cannot keep the original private bank or
-      // its native workload from opening. Live evidence checks will refuse.
-      if (!(error instanceof Error)) throw error;
-    }
-  }
   return {
     binding: { key: request.key, bank, profile, file, ...(proof && { proof }), ...(project && { project }) },
     config: { mnemopi: { dbPath: paths.base } },
     env: {
-      [WORKER_MEMORY_ENV]: JSON.stringify({ key: request.key, bank, file, proof, agentDir, cwd: launch.cwd, checkout: request.checkout }),
       MNEMOPI_DATA_DIR: paths.dir,
       MNEMOPI_BLOB_DIR: paths.blobs,
     },

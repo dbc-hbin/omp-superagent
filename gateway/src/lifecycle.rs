@@ -23,7 +23,6 @@ pub use config::LifecycleConfig;
 pub use handoff::{launch, record_runner_failure, restart_runner};
 pub use process::exec_detached;
 pub(crate) use config::launcher_path;
-pub(crate) use stock_ops::capture_bounded;
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;

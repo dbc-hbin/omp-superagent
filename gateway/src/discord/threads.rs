@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use reqwest::Method;
+use twilight_http::request::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -9,7 +9,7 @@ use super::permissions::{
     CREATE_PUBLIC_THREADS, MANAGE_THREADS, READ_HISTORY, SEND_IN_THREADS, SEND_MESSAGES,
     VIEW_CHANNEL, has,
 };
-use super::rest::{Rest, broken, no_mentions};
+use super::rest::{broken, no_mentions};
 use super::{Effect, EffectError, State, ThreadScope};
 
 #[derive(Deserialize)]
@@ -289,9 +289,9 @@ impl State {
                 }
                 format!("channels/{}/messages/{source}/threads", parent.id)
             } else if parent.kind == 5 {
-                let starter: RemoteMessage = Rest::response(
+                let starter: RemoteMessage = self.rest.response(
                     self.rest
-                        .request(Method::POST, &format!("channels/{}/messages", parent.id))
+                        .request(Method::Post, &format!("channels/{}/messages", parent.id))
                         .json(&json!({ "content": title, "allowed_mentions": no_mentions() })),
                 )
                 .await?;
@@ -307,8 +307,8 @@ impl State {
                 path
             }
         };
-        let returned = Rest::thread_creation_response::<Channel>(
-            self.rest.request(Method::POST, &endpoint).json(&body),
+        let returned = self.rest.response::<Channel>(
+            self.rest.request(Method::Post, &endpoint).json(&body),
         )
         .await;
         let created = returned.map_err(|error| if sent_starter {
@@ -337,14 +337,15 @@ impl State {
         // owner keeps the new route usable without delaying the confirmed
         // creation: the write is bounded by the REST timeout and never retried.
         let request = self.rest.request(
-            Method::PUT,
+            Method::Put,
             &format!(
                 "channels/{thread_id}/thread-members/{}",
                 self.config.owner_id
             ),
         );
+        let rest = self.rest.clone();
         self.rest.detach(async move {
-            if Rest::empty(request).await.is_err() {
+            if rest.empty(request).await.is_err() {
                 eprintln!("Discord thread owner membership could not be confirmed");
             }
         });
@@ -445,9 +446,9 @@ impl State {
                 context.permissions,
             )?;
         }
-        Rest::empty(
+        self.rest.empty(
             self.rest
-                .request(Method::PATCH, &format!("channels/{}", context.channel.id))
+                .request(Method::Patch, &format!("channels/{}", context.channel.id))
                 .json(&body),
         )
         .await?;

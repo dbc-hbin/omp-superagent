@@ -516,9 +516,9 @@ ptyTest("actual traced setup wrapper prepares all messengers privately; explicit
   const marker = path.join(context.root, "must-not-execute");
   const secrets = {
     DISCORD_BOT_TOKEN: `pty-discord-$(touch ${marker})-$HOME-\\literal=;`,
-    TELEGRAM_BOT_TOKEN: `pty-telegram-\`touch ${marker}\`-#literal`,
+    TELEGRAM_BOT_TOKEN: "900:AA" + "fixture_".repeat(4) + "x",
     SLACK_BOT_TOKEN: "pty-slack-'single'-\"double\"-$HOME",
-    SLACK_APP_TOKEN: "pty-slack-app-\\backslash-$(printf inert)=;",
+    SLACK_APP_TOKEN: `pty-slack-app-\\backslash-$(printf inert)=;\`touch ${marker}\`-#literal`,
   };
   try {
     const terminal = context.terminal();

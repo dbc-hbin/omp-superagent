@@ -397,7 +397,7 @@ impl Service {
         let rest = self.rest.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            if Rest::empty(draft::post_message(&rest, route, content))
+            if rest.empty(draft::post_message(&rest, route, content))
                 .await
                 .is_err()
             {

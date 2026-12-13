@@ -3,9 +3,13 @@ use super::*;
 pub(super) async fn upload(
     State(state): State<SlackFixture>,
     headers: HeaderMap,
-    body: Bytes,
+    mut multipart: axum::extract::Multipart,
 ) -> StatusCode {
     assert!(!headers.contains_key("authorization"), "signed upload URL must not receive the bot token");
+    let field = multipart.next_field().await.unwrap().expect("SDK upload file");
+    assert_eq!(field.name(), Some("body"));
+    let body = field.bytes().await.unwrap();
+    assert!(multipart.next_field().await.unwrap().is_none());
     assert_eq!(body.as_ref(), b"\0BC\n");
     state.traces.send(("upload".to_owned(), Value::Null)).expect("upload trace");
     StatusCode::OK

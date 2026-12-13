@@ -1,10 +1,10 @@
-//! A messenger transport for a private, ordinary stock OMP session.
+//! Messenger authority and process custody for a private OMP SDK repair session.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nix::{
     errno::Errno,
     sys::signal::{Signal, killpg},
-    unistd::{AccessFlags, Pid, access, getuid},
+    unistd::{Pid, getuid},
 };
 use serde_json::{Value, json};
 use std::{
@@ -43,7 +43,7 @@ const MAX_INPUT: usize = 16 * 1024;
 const MAX_PROJECT_CONFIG: u64 = 1024 * 1024;
 const UNAVAILABLE: &str = "Could not start a fresh stock OMP repair session.";
 const DISCONNECTED: &str = "The native repair connection ended; no input was replayed.";
-const UNSAFE_COMMAND: &str = "Repair requires a stock OMP executable, owner model and settings selectors, and no weakening of approvals.";
+const UNSAFE_COMMAND: &str = "Repair accepts owner model and settings selectors without weakening approvals.";
 const INSPECTION_GUARD: &str = include_str!("../../../src/omp/repair-inspection.ts");
 const REPAIR_TOOLS: &str = "repair_read,repair_apply";
 const ISOLATION_FLAGS: &[&str] = &[
@@ -71,7 +71,7 @@ pub(crate) struct RepairSession {
     reader: JoinHandle<()>,
     frames: mpsc::Receiver<Result<Frame>>,
     buffered: VecDeque<Frame>,
-    turn: Option<Turn>,
+    turn: Option<String>,
     pending: HashMap<String, Dialog>,
     secrets: Vec<String>,
     target: Value,
@@ -82,7 +82,7 @@ pub(crate) struct RepairSession {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum RepairPhase { Diagnosing, Reported, Recovering, Declined, Requested, Settled, Closed }
+enum RepairPhase { Diagnosing, Reported, Recovering, Declined, Settled, Closed }
 
 // Failed startup is not proof that the spawned process has exited. Carry its
 // owned handle back to the Gateway so that it can hold off replacements.
@@ -146,12 +146,6 @@ struct Frame {
     received: Instant,
 }
 
-struct Turn {
-    id: String,
-    final_text: Option<String>,
-    completed: Option<bool>,
-}
-
 struct Dialog {
     id: String,
     expires: Instant,
@@ -159,9 +153,8 @@ struct Dialog {
 }
 
 pub(crate) async fn open(config: &LifecycleConfig, root: Option<&RepairRoot>) -> Result<RepairSession> {
-    let (program, args) = config.command.split_first().context(UNSAFE_COMMAND)?;
+    let (_, args) = config.command.split_first().context(UNSAFE_COMMAND)?;
     let args = selectors(args, config.model.as_deref())?;
-    let program = executable(program)?;
     let cwd = config.cwd.canonicalize().map_err(|_| anyhow!(UNAVAILABLE))?;
     ensure!(cwd.is_dir() && cwd.to_str().is_some(), UNAVAILABLE);
     let root = root.context(UNAVAILABLE)?;
@@ -175,8 +168,10 @@ pub(crate) async fn open(config: &LifecycleConfig, root: Option<&RepairRoot>) ->
     let profile = PrivateRepairProfile::create(&config.bun, &config.root).map_err(|_| UnsafeOwnerProfileConfig)?;
     let private = profile.root().to_owned();
     let launch = setup_owner_profile(&config.bun, &config.root, &private, &cwd, &args, &environment).await?;
-    let mut command = Command::new(program);
-    command.args(args.iter().filter(|arg| !arg.starts_with("--config=")))
+    let mut command = Command::new(&config.bun);
+    command.args(["--no-env-file", "--no-install", "--config=./yaml-parser.toml"])
+        .arg(config.root.join("src/omp/repair-session.ts"))
+        .args(args.iter().filter(|arg| !arg.starts_with("--config=")))
         .env_clear().envs(environment).envs(launch.environment);
     for overlay in launch.overlays {
         command.arg("--config").arg(overlay);
@@ -493,38 +488,6 @@ fn selectors(args: &[String], default_model: Option<&str>) -> Result<Vec<String>
     Ok(arguments)
 }
 
-fn executable(path: &str) -> Result<PathBuf> {
-    let path = Path::new(path);
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        ensure!(path.file_name() == Some(path.as_os_str()), UNSAFE_COMMAND);
-        let search = std::env::var_os("PATH").context(UNSAFE_COMMAND)?;
-        std::env::split_paths(&search)
-            .filter(|directory| directory.is_absolute() && !in_node_modules(directory))
-            .map(|directory| directory.join(path))
-            .find(|candidate| candidate.is_file() && access(candidate, AccessFlags::X_OK).is_ok())
-            .context(UNSAFE_COMMAND)?
-    };
-    let path = path.canonicalize().map_err(|_| anyhow!(UNSAFE_COMMAND))?;
-    ensure!(!in_node_modules(&path) && access(&path, AccessFlags::X_OK).is_ok(), UNSAFE_COMMAND);
-    let mut file = OpenOptions::new().read(true).custom_flags(nix::libc::O_NONBLOCK)
-        .open(&path).map_err(|_| anyhow!(UNSAFE_COMMAND))?;
-    ensure!(file.metadata().is_ok_and(|info| info.is_file()), UNSAFE_COMMAND);
-    let mut magic = [0; 4];
-    file.read_exact(&mut magic).map_err(|_| anyhow!(UNSAFE_COMMAND))?;
-    // Do not treat an SDK shim, shell script, or interpreter wrapper as stock OMP.
-    #[cfg(target_os = "macos")]
-    ensure!(matches!(magic, [0xcf, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe] | [0xca, 0xfe, 0xba, 0xbf]), UNSAFE_COMMAND);
-    #[cfg(target_os = "linux")]
-    ensure!(magic == *b"\x7fELF", UNSAFE_COMMAND);
-    Ok(path)
-}
-
-fn in_node_modules(path: &Path) -> bool {
-    path.components().any(|part| part.as_os_str() == "node_modules")
-}
-
 impl RepairSession {
     #[cfg(test)]
     pub(crate) fn process_id(&self) -> Option<u32> {
@@ -596,7 +559,7 @@ impl RepairSession {
         private_profile: Option<PrivateRepairProfile>) -> Result<(Self, Value)> {
         // An explicit empty, private session directory bypasses stock auto-resume.
         // Never pass a supplied session ID or --session/--resume path.
-        command.args(["--mode", "rpc-ui", "--session-dir"]).arg(directory)
+        command.args(["--mode", "acp", "--session-dir"]).arg(directory)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
             .process_group(0).kill_on_drop(true);
         let mut child = OwnedChild { child: command.spawn().map_err(|_| anyhow!(UNAVAILABLE))?, signalled: false };
@@ -643,9 +606,7 @@ impl RepairSession {
             }
             // Startup is open-only. If an extension tries to begin an interaction
             // before the session is ready, never satisfy it or leave it parked.
-            if frame["type"] == "extension_ui_request" && !passive_ui(&frame)
-                || frame["type"] == "agent_start"
-            {
+            if frame["type"] == "extension_ui_request" && !passive_ui(&frame) || frame["type"] == "repair_error" {
                 bail!(UNAVAILABLE);
             }
         }
@@ -661,7 +622,7 @@ impl RepairSession {
             "Send a text request, not a native command or shell shortcut.");
         let id = Uuid::new_v4().to_string();
         self.send(json!({"type":"prompt", "id":id, "message":text})).await?;
-        self.turn = Some(Turn { id, final_text: None, completed: None });
+        self.turn = Some(id);
         Ok(())
     }
 
@@ -732,41 +693,11 @@ impl RepairSession {
                 Some("extension_ui_request") => {
                     if let Some(event) = self.dialog(&frame, received) { return Ok(event); }
                 }
-                Some("rpc_frame_error") if frame["originalType"] == "extension_ui_request" => {
+                Some("repair_error") => {
                     return Ok(self.refuse_ui());
                 }
-                Some("agent_start") => {
-                    if let Some(turn) = self.turn.as_mut() { turn.final_text = None; }
-                }
-                Some("message_end") if frame["message"]["role"] == "assistant" => {
-                    if let Some(turn) = self.turn.as_mut() {
-                        turn.final_text = assistant_text(&frame["message"], &self.secrets);
-                    }
-                }
-                Some("tool_execution_end") if self.phase == RepairPhase::Recovering && self.turn.is_some() => {
-                    // This frame comes from the native tool wrapper after its
-                    // approval gate, not from assistant text or arguments.
-                    if frame["toolName"] == "repair_apply" && frame["isError"] != true
-                        && frame.get("rpcFrameElidedKeys").is_none()
-                        && self.action.as_ref().is_some_and(|action|
-                            frame["result"]["details"]["repairActionId"] == action.id()) {
-                        self.phase = RepairPhase::Requested;
-                    }
-                }
-                Some("response") if self.is_current(&frame) => {
-                    if frame["command"] == "prompt" && (frame["success"] != true || frame["data"]["agentInvoked"] == false) {
-                        return Ok(self.finish(false));
-                    }
-                }
-                Some("prompt_result") if self.is_current(&frame) => {
-                    let completed = frame["status"] == "completed" && frame["agentInvoked"] == true;
-                    if frame["sessionSettled"] == true { return Ok(self.finish(completed)); }
-                    self.turn.as_mut().unwrap().completed = Some(completed);
-                }
-                Some("session_settled") => {
-                    if let Some(completed) = self.turn.as_ref().and_then(|turn| turn.completed) {
-                        return Ok(self.finish(completed));
-                    }
+                Some("repair_result") if self.turn.as_ref().is_some_and(|id| frame["id"] == *id) => {
+                    return Ok(self.finish(&frame));
                 }
                 _ => (),
             }
@@ -848,16 +779,15 @@ impl RepairSession {
         bail!(DISCONNECTED)
     }
 
-    fn is_current(&self, frame: &Value) -> bool {
-        self.turn.as_ref().is_some_and(|turn| frame["id"] == turn.id)
-    }
-
-    fn finish(&mut self, completed: bool) -> RepairEvent {
-        let turn = self.turn.take();
+    fn finish(&mut self, frame: &Value) -> RepairEvent {
+        self.turn.take();
         let answered = self.pending.is_empty();
         self.pending.clear();
-        if completed && answered && let Some(text) = turn.and_then(|turn| turn.final_text) {
-            if self.phase == RepairPhase::Requested { self.phase = RepairPhase::Settled; }
+        if frame["completed"] == true && answered && let Some(text) = assistant_text(&frame["message"], &self.secrets) {
+            // The SDK returns an action only after the native tool approval, run
+            // settlement, and journal flush. Prose cannot authorize a correction.
+            if self.phase == RepairPhase::Recovering && self.action.as_ref().is_some_and(|action|
+                frame["repairActionId"] == action.id()) { self.phase = RepairPhase::Settled; }
             return RepairEvent::Completed(text);
         }
         RepairEvent::Failed(INCOMPLETE)
@@ -939,8 +869,7 @@ async fn read_frames(stdout: impl AsyncRead + Unpin, sender: &mpsc::Sender<Resul
     while !output.fill_buf().await?.is_empty() {
         let value = rpc_wire::frame(&mut output).await?;
         let kind = value["type"].as_str().context(DISCONNECTED)?;
-        if (matches!(kind, "response" | "prompt_result" | "agent_start" | "message_end" | "session_settled"
-            | "extension_ui_request" | "rpc_frame_error") || kind == "tool_execution_end" && value["toolName"] == "repair_apply")
+        if matches!(kind, "response" | "repair_result" | "repair_error" | "extension_ui_request")
             && sender.send(Ok(Frame { value, received: Instant::now() })).await.is_err()
         {
             return Ok(());
@@ -1059,20 +988,14 @@ mod tests {
             IFS= read -r frame || exit 2
             printf '%s\n' "$frame" >> "$log"
             id=${frame#*'"id":"'}; id=${id%%'"'*}
-            printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
-            printf '%s\n' '{"type":"agent_start"}' \
-              '{"type":"tool_execution_end","result":"private tool output"}' \
-              '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"interim"}]}}' \
+            printf '%s\n' \
               '{"type":"extension_ui_request","method":"select","id":"native-one","title":"Allow tool: repair_read\nPath: \"/fixture/guide.md\"","options":["Approve","Approve repair_read for this session","Deny"]}'
             IFS= read -r frame || exit 3
             printf '%s\n' "$frame" >> "$log"
             printf '%s\n' '{"type":"extension_ui_request","method":"select","id":"native-two","title":"Allow tool: repair_read\nPath: \"/fixture/guide.md\"","options":["Approve","Deny"]}'
             IFS= read -r frame || exit 4
             printf '%s\n' "$frame" >> "$log"
-            printf '{"type":"prompt_result","id":"%s","status":"completed","agentInvoked":true,"sessionSettled":false}\n' "$id"
-            printf '%s\n' '{"type":"agent_start"}' \
-              '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"not forwarded"},{"type":"text","text":"Final owner reply"}]}}' \
-              '{"type":"session_settled"}'
+            printf '{"type":"repair_result","id":"%s","completed":true,"message":{"role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"not forwarded"},{"type":"text","text":"Final owner reply"}]}}\n' "$id"
             cat >> "$log"
         "#);
         let command = shell(&script, &directory, &capture);
@@ -1187,18 +1110,17 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_and_truncated_native_turns_cannot_return_a_diagnosis() -> Result<()> {
-        for (stop_reason, status) in [("stop", "aborted"), ("length", "completed")] {
+        for (stop_reason, completed) in [("stop", "false"), ("length", "true")] {
             let root = tempfile::tempdir()?;
             let directory = fresh_directory(root.path())?;
             let script = format!("{READY}{}", r#"
               IFS= read -r frame || exit 1
               id=${frame#*'"id":"'}; id=${id%%'"'*}
-              printf '{"type":"message_end","message":{"role":"assistant","stopReason":"%s","content":[{"type":"text","text":"REPAIR\\nNever dispatch this"}]}}\n' "$3"
-              printf '{"type":"prompt_result","id":"%s","status":"%s","agentInvoked":true,"sessionSettled":true}\n' "$id" "$4"
+              printf '{"type":"repair_result","id":"%s","completed":%s,"message":{"role":"assistant","stopReason":"%s","content":[{"type":"text","text":"REPAIR\\nNever dispatch this"}]}}\n' "$id" "$4" "$3"
               cat >> "$log"
             "#);
             let mut command = shell(&script, &directory, &root.path().join("wire"));
-            command.args([stop_reason, status]);
+            command.args([stop_reason, completed]);
             let (mut session, _) = RepairSession::start(command, &directory, Vec::new(), Value::Null).await?;
             session.prompt("Diagnose this fixture").await?;
             assert_eq!(event(&mut session).await?, RepairEvent::Failed(INCOMPLETE));
@@ -1609,9 +1531,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires OMP_SUPERAGENT_REPAIR_TEST_OMP, OMP_SUPERAGENT_REPAIR_TEST_BUN, and an outbound-denied sandbox"]
+    #[ignore = "requires OMP_SUPERAGENT_REPAIR_TEST_BUN and an outbound-denied sandbox"]
     async fn stock_omp_opens_fresh_project_and_home_sessions_without_ambient_resources() -> Result<()> {
-        let program = executable(&std::env::var("OMP_SUPERAGENT_REPAIR_TEST_OMP")?)?;
         let bun = PathBuf::from(std::env::var_os("OMP_SUPERAGENT_REPAIR_TEST_BUN").context("missing test Bun")?);
         let installation = Path::new(env!("CARGO_MANIFEST_DIR")).parent().context("missing fixture installation")?;
         let temporary = tempfile::tempdir_in("/tmp")?;
@@ -1680,7 +1601,9 @@ mod tests {
             fs::write(&origin_config, "invalid: [fixture-private-value")?;
             // No live credentials or provider requests: the fake value only
             // lets stock choose the explicitly selected catalog model.
-            let mut command = Command::new(&program);
+            let mut command = Command::new(&bun);
+            command.args(["--no-env-file", "--no-install", "--config=./yaml-parser.toml"])
+                .arg(installation.join("src/omp/repair-session.ts"));
             command.env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &home).env("TMPDIR", &root)
                 .env("OMP_DAEMON_DIR", root.join("daemon"))
                 .env("XDG_CONFIG_HOME", root.join("config")).env("XDG_DATA_HOME", root.join("data"))
@@ -1690,24 +1613,13 @@ mod tests {
             command.args(&args).envs(launch.environment);
             isolate_launch(&mut command, &directory, &cwd)?;
             let (mut session, state) = RepairSession::start_owned(command, &directory, Vec::new(), Value::Null, Some(profile_dir)).await?;
-            session.send(json!({"type":"get_available_models", "id":"repair-models"})).await?;
-            let available = timeout(IO_TIMEOUT, async {
-                while let Some(frame) = session.frames.recv().await {
-                    let response = frame?.value;
-                    if response["id"] == "repair-models" {
-                        ensure!(response["success"] == true, "native model readback failed");
-                        return Ok::<_, anyhow::Error>(response["data"]["models"].clone());
-                    }
-                }
-                bail!("native process closed before model readback")
-            }).await??;
             session.close().await?;
             assert!(!snapshot.exists(), "closed repair retained its settings snapshot");
             assert!(!cwd.exists(), "closed repair retained its private daemon runtime");
             assert!(inspection_armed(&directory.join(".inspection"), &cwd, &state), "native cwd or tool surface differed from the Gateway's binding: {cwd:?}");
             assert_eq!(state["model"]["id"], "gpt-5.4");
             assert_eq!(state["configuredThinkingLevel"], thinking);
-            let available = available.as_array().context("missing stock model list")?;
+            let available = state["availableModels"].as_array().context("missing stock model list")?;
             assert!(available.iter().any(|model| model["provider"] == "openai"));
             assert!(!available.iter().any(|model| model["provider"] == "anthropic"), "repair re-enabled a disabled model provider");
             assert_eq!(state["messageCount"], 0);

@@ -187,6 +187,7 @@ test("native ownership snapshots resample registration and attachment without tr
     isDisposed = false;
     queuedMessageCount = 0;
     runStartedAt?: number;
+    get isRunActive() { return this.runStartedAt !== undefined; }
     wakeSources = undefined;
     constructor(id: string) {
       this.instanceKey = id;

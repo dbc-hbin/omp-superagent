@@ -5,7 +5,7 @@ use rusqlite::Connection;
 const CARD: &str = "/channels/99/messages/700";
 
 async fn approval_rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> Response {
-    let path = request.uri().path().to_owned();
+    let path = request.uri().path().strip_prefix("/api/v10").unwrap().to_owned();
     let method = request.method().as_str().to_owned();
     if path.contains("/reactions/") {
         assert_eq!(request.headers()["authorization"], "Bot offline-token");
@@ -21,7 +21,6 @@ async fn approval_rest(AxumState(fixture): AxumState<RestFixture>, request: Requ
         return failure.map_or(response, |(status, body)| (status, Json(body)).into_response());
     }
     assert_eq!(request.headers()["authorization"], "Bot offline-token");
-    let path = request.uri().path().to_owned();
     assert!(matches!(path.as_str(), "/channels/99/messages" | CARD));
     let mut parts = Multipart::from_request(request, &fixture).await.unwrap();
     let mut payload = Value::Null;
@@ -468,7 +467,7 @@ async fn activity_mutates_only_own_reactions_on_authorized_original_routes_witho
     assert!(f.observed.is_empty(), "unauthorized activity must make no reaction request");
     let path = "/channels/88/messages/100/reactions/%F0%9F%92%AD/@me";
     for (status, certainty, retry) in [(StatusCode::FORBIDDEN,"rejected",None),
-        (StatusCode::SERVICE_UNAVAILABLE,"uncertain",None),(StatusCode::TOO_MANY_REQUESTS,"rejected",Some(1_250))] {
+        (StatusCode::SERVICE_UNAVAILABLE,"uncertain",None)] {
         addressing_tests::respond(&f.responses, path, status,
             json!({"code":50013,"message":"private-token","retry_after":1.25}));
         let error = f.hub.effect("setActivity", &[json!({"route":parent,"messageId":"100"}),json!("thinking")])

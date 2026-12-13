@@ -87,9 +87,8 @@ HEAD pauses the lane; it does not retry against a different checkout. Later
 commits from the admitted task do not invalidate its original placement.
 Result copies use the admitted directory identity, not a fresh lookup of the
 pathname. A new commit or a replaced checkout is not interchangeable with the
-original on a subsequent launch. No files, Git history or
-credentials move during placement, and this selection cannot authorize a
-cross-workspace project-memory pull.
+original on a subsequent launch. No files, Git history, credentials or native
+memories move during placement.
 
 Enrollment defaults to one resident worker Host. A larger operator-selected
 capacity is bounded by the number of independent enrolled repositories.
@@ -141,8 +140,7 @@ owned canonical directory's device and inode before launch, on attach and reopen
 and at the first native prompt or goal resume. Git directories keep their
 metadata lease and must retain their effective worktree layout. The same worker
 ledger excludes physically overlapping directory work, including Linux mount
-aliases. Startup stays isolated by default. Directory placement alone does not
-authorize project memory sync.
+aliases. Startup stays isolated by default.
 
 The same owner directive accepts `--empty` instead of a path for a new lane.
 HEAD names the durable lane ID on the selected, verified direct enrollment; it
@@ -153,9 +151,8 @@ folders and receipts. The same request can return an exact existing receipt;
 an unreceipted, missing, or replaced directory cannot be adopted or recreated.
 No allocation starts a Host or replays a prompt. Follow-ups use the ordinary
 directory lifecycle and the same pin. Other lanes cannot claim that directory
-through either the managed ID or ordinary direct path placement. A managed
-empty workspace does not authorize project memory sync. Its files remain on
-the worker after the lane stops; this operation does not clean them up.
+through either the managed ID or ordinary direct path placement. Its files
+remain on the worker after the lane stops; this operation does not clean them up.
 The stored selector is spelled as a home-relative path inside the worker's
 protected storage so older HEAD readers can still enumerate lanes. The actual
 `cwd` is separate, and an older worker cannot launch against that selector.
@@ -176,149 +173,41 @@ and `.env`. Treat those extensions as ordinary code running on the worker accoun
 The project dotenv cannot redirect the managed bootstrap, profile roots, or auth
 broker. Project-specific provider keys follow stock OMP's usual credential
 precedence; provider keys from the SSH login are not inherited. Only stock OMP
-starts in the physically pinned working directory; SDK and Rust lifecycle
+starts in the physically pinned working directory; the lifecycle
 helpers start privately. The stock session must confirm its effective memory
 backend before admission. Checkout verification and lifecycle rules still apply.
 
-### Idle remote memory pull
+### Native memory on remote workers
 
-`remoteMemorySync` is an opt-in HEAD config setting, not a lane tool. The privacy
-boundary is a newly negotiated, paired worker lane in the **same project as
-HEAD**. Exact checkout placement retains its revision check. Explicit direct
-directory placement allows different revisions, but both ends must prove the
-same unambiguous network Git origin and tracked relative path in ordinary
-checkouts. Non-Git directories and linked worktrees still run normally without
-this pairing. Both ends must use Mnemopi's `per-project` mode, not
-`per-project-tagged` or `global`. A participating worker lane starts with a private native
-bank and no previously shared project memories. Older sessions keep their
-original native store; neither it nor its contents are moved or removed.
-The controller never searches the worker's normal profile for historical records.
+OMP owns ordinary `retain`, `learn` and `recall` on HEAD and each worker through
+their effective native memory backend and profile. The installed OMP 19.6 SDK's
+worker-backed Mnemopi bank does not expose the append-only import/export
+operations needed for cross-worker project memory transfer. Superagent therefore
+does not negotiate a new memory pairing, export worker facts or schedule imports.
+The custom transfer engine and its separately prepared memory SDK bundle have
+been removed.
 
-| Native backend | As worker source | As HEAD destination |
-| --- | --- | --- |
-| Mnemopi | Explicit project `retain`/`learn` facts in the isolated lane's native project bank. Exclude global writes, automatic transcripts, synthesized episodes, scratchpads, context/metadata and skills. | The live HEAD's matching project write bank only. Import text, not vectors, using the local bank's indexing policy. |
-| Local | No session-bound record iterator for the shared rollout summary / `learned.md`. | No independent non-overwriting, searchable record import; the summary is developer-instruction input. |
-| Hindsight | Remote bank listing and project tags are not a lane-owned export. | A queued remote retain is neither a local import nor a confirmed index. |
-| Sharpshooter | Shared project files, not a lane-owned native record stream. | No supported isolated record import with replay confirmation. |
-| Off, unavailable, unknown or older peer | No pull. | No import. |
+For a remote lane with an existing `remoteMemorySync: true` configuration,
+`lane_inspect` reports:
 
-Both ends must qualify; a mixed pair is not converted in either direction.
-An unsupported pair keeps its ordinary lane lifecycle, including the existing
-managed-memory launch preflight. Sync does not enable memory, change auth,
-silently create a vector provider or upgrade the peer.
-Stock OMP's worker-backed Mnemopi bank, introduced in 19.4.8, does not
-expose the in-process transaction used by this pairing. Native memory still
-works locally on each side, but Superagent neither exports nor imports project
-facts for a pair using that bank.
+```json
+{
+  "memorySync": {
+    "status": "unavailable",
+    "reason": "The installed OMP SDK does not support cross-worker memory import."
+  }
+}
+```
 
-**Why not an OMP export or an SSH file copy?** In
-[OMP 19.2.1 at `b55cd1b`](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/coding-agent/src/memory-backend/types.ts),
-the generic extension API exposes `status`, `search` and `save`. Search is ranked,
-clipped and scoped for recall; it is not iteration. Mnemopi opens its project
-store [with the bank as the BEAM session ID](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/coding-agent/src/mnemopi/state.ts);
-that ID alone does not identify the OMP lane. Its
-[snapshot and import](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/mnemopi/src/core/beam/store.ts)
-operate on a bank, not an authenticated lane; a snapshot includes scratchpad
-and consolidation data. Superagent neither calls a full export nor accepts a
-database, filesystem path, table selector, provider option or command over SSH.
+This status describes cross-worker transfer. Native memory remains available
+under the configured backend. Historical checked or imported pages are not
+reported as a current transfer capability.
 
-Children can share the parent's native bank and edit a row without replacing its
-creation metadata. The worker therefore also requires a content digest witnessed
-at a successful **root, built-in** `retain` or `learn` call. It correlates
-the root execution start, effective tool result and terminal execution event.
-If stock presents `retain` or `learn` as a Bash command, only a single literal
-foreground invocation with a successful typed native dispatch receipt counts;
-command output, file- or stdin-backed arguments, help, compound commands and
-background jobs do not. A root, built-in `eval` cell can also call them through
-the stock tool bridge, which emits the extension `tool_call` and `tool_result`
-events with the cell's `parentToolCallId`. Such a nested write counts only when
-both events name a cell this root execution started, carry the same input and a
-successful native result, and the root tool returns a completed foreground cell.
-Background admission is not completion; this witness does not follow background
-jobs. Writes from a failed or child-agent cell, writes that finish after their
-cell has ended, and Bash commands run through the bridge do not count.
-Only matching project text is sealed in the form of a digest, never a second
-copy of the text. Other indirect calls, partial successes, oversized
-batches, skill writes, replaced text and facts predating enrollment remain local.
-The worker caps the witness at 65,536 entries per private bank; after that it
-still retains ordinary native memories but does not attest additional facts.
-
-After an admitted run has settled, the existing controller pump can pull one
-bounded page per minute while the native lane remains resident. It gives
-queued work priority, uses a single in-flight pull, rechecks enrollment and
-native identity, and discards a page if its authority or destination changed
-before import. The live Git root, repository-relative path and revision must
-still match after native idle confirmation. Preparing a private bank makes
-that worker eligible for a later readiness check, not for a read: its native
-backend may initialize after attachment. Idle eviction permits one bounded final attempt; release does
-not wait indefinitely for indexing, retry a missing acknowledgement or wake a
-Host just to copy memory. Capacity eviction bypasses maintenance for a queued
-lane. Stop or expiry cancels the pull's SSH probe without disconnecting the
-lane's normal control channel. A short residency can leave records on the worker
-until a later eligible run. Memory is never removed on either side by sync.
-
-The durable cursor is bound to the native session, worker enrollment and
-placement, and the HEAD destination. A bounded, cyclic scan can rediscover an
-edited row or a reused SQLite row ID. Each page examines at most 64 working
-rows plus one lookahead and returns at most 16 facts, 2 KiB each, in a 24 KiB
-page. After a complete scan with one stable bank-change stamp the worker can
-answer without reading or transmitting the same facts. A new Host attempt
-invalidates that stamp, not the destination's record IDs. Native import IDs bind the
-logical destination, origin and fact text, not the source row number or ID: two
-rows with the same witnessed text in the same lane represent one imported fact.
-Replay cannot overwrite existing records
-or schedule another embedding for unchanged text. HEAD keeps a destination-scoped
-digest receipt, not the fact text: forgetting an imported fact locally does not
-make replay recreate it. A crash after reserving the digest but before native
-commit leaves that uncertain fact on the worker rather than replaying it.
-This is an append-only
-transfer of observed facts, **not** a replica of updates or deletions. Neither
-the cursor nor an SSH acknowledgement proves a vector exists. `lane_inspect`
-reports page-level counts; only readback of a matching local model/vector
-counts as indexed. `pending` counts a running native embedding task; `deferred`
-means the text is present but no current task or vector was confirmed;
-`disabled` means the configured policy is text-only. Imported records
-are marked `IMPORTED` and receive lexical indexing. The HEAD adapter calls the
-live BEAM `importFromDict({ working_memory: … }, false)`, never the worker's
-export or a vector insert. Only new records are submitted for native
-[embedding](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/mnemopi/src/core/beam/store.ts).
-An active-model vector is checked locally
-after the native task settles; a missing vector is not proof of provider
-failure or an instruction to send the text again. The adapter uses the
-pinned SDK's document embedding and conditional live-vector insert for just
-the new rows. It never rewrites fact text or starts a whole-bank reindex.
-The package's normal postinstall prepares `.upstream/worker-memory-sdk.mjs`
-from the locked dependencies for stock CLIs that cannot import those helpers
-directly. This does not build or replace OMP; a missing supported capability
-does not switch the lane to a shared memory store.
-Coordination receipts, text inserts and delayed vector writes all defer on
-lock contention rather than blocking HEAD's event loop.
-HEAD must have a persistent profile that remains safe on a normal bank reopen:
-`mnemopi.noEmbeddings: true` for lexical-only use, or `models.offline: true`.
-Immediate vector indexing requires an embedding provider already scoped and
-authorized on the live HEAD bank. A local model name or cached weights alone
-are not such a handle: text is searchable and the vector is reported as
-deferred. The importer does not initialize an unscoped model, download one or
-launch another CLI. A temporary offline or text-only override alone is not sufficient.
-
-An online HEAD with embeddings enabled is **not** a destination, even if its
-model name is local. The pinned stock [reopen repair](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/mnemopi/src/core/beam/store.ts)
-embeds missing vectors and, on any stale model stamp, the whole bank. Other
-native sessions can write stamps into the same project bank. The [embedding
-resolver](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/mnemopi/src/core/embeddings.ts)
-can use a process-wide provider before the named local model. Sync cannot bind
-a future stock reopen to a provider per imported row. An enabled HTTP profile
-is also ineligible; stock does not authorize redirect targets individually.
-Changing the operator's durable policy later can change how native OMP uses
-facts already stored.
-
-No transferred text is submitted as a prompt, published to a messenger or
-included in a sync diagnostic. Once stored, the destination's normal OMP
-recall and compaction policies still apply to it as memory data. Anyone with
-access to that native repository/profile can potentially recall those facts.
-Only enable transfer for a trusted workspace. Secret-pattern checks reject
-recognizable credentials; they cannot determine whether an arbitrary
-natural-language fact is confidential.
+Existing private-bank and startup-profile bindings remain authoritative when
+a stopped worker Host reopens. The worker preserves those banks and their
+identity checks; it does not move, erase or copy their memories to HEAD.
+New lanes follow ordinary native profile and managed-memory launch checks.
+Retention, recall and indexing remain OMP responsibilities.
 
 ### Management tools
 

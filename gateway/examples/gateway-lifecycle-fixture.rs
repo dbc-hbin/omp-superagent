@@ -235,7 +235,7 @@ impl Adapter for OfflineMessenger {
         // No remote connection or UI acknowledgement exists in this example.
         Ok(json!({
             "platform": "discord", "desired": observations.desired_presence,
-            "connection": "disconnected", "lastSent": null, "replayed": false
+            "connection": "disconnected", "lastQueued": null, "replayed": false
         }))
     }
 

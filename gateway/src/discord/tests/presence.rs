@@ -15,7 +15,7 @@ async fn discord_presence_restart_retains_stop_and_fences_old_starts() {
         discord_fixture_with_store(json!({"discord":{}}), &store).await;
     let (mut socket, identify) = start(&hub, &listener, "71").await;
     let mut client = Controller::attach(&root, &store, &hub).await;
-    assert!(identify["d"].get("presence").is_none());
+    assert_eq!(identify["d"]["presence"]["status"], "invisible");
     let mut go = client.original(&mut socket, 2, "start presence").await;
     go.source["route"]["topicId"] = json!("logical-dm-topic");
     client.admit(&owner, &go).await;
@@ -24,9 +24,9 @@ async fn discord_presence_restart_retains_stop_and_fences_old_starts() {
     let stop = client.original(&mut socket, 4, "stop presence").await;
     client.admit(&owner, &stop).await;
     let status_call = effect("status", &go);
-    assert_eq!(call(&client, &status_call).await, snapshot("default", "connected", None, false));
+    assert_eq!(call(&client, &status_call).await, snapshot("default", "connected", Some("online"), false));
     let start_call = effect("start", &go);
-    assert_eq!(call(&client, &start_call).await, snapshot("online", "connected", None, false));
+    assert_eq!(call(&client, &start_call).await, snapshot("online", "connected", Some("online"), false));
     presence_packet(&mut socket, "online").await;
     assert_eq!(call(&client, &status_call).await, snapshot("online", "connected", Some("online"), true));
     let stop_call = effect("stop", &stop);
@@ -45,9 +45,7 @@ async fn discord_presence_restart_retains_stop_and_fences_old_starts() {
         discord_fixture_with_store(json!({"discord":{}}), &store).await;
     let (mut socket, identify) = start(&hub, &listener, "71").await;
     let mut client = Controller::attach(&root, &store, &hub).await;
-    assert_eq!(identify["d"]["presence"], json!({
-        "status":"invisible","since":null,"activities":[],"afk":false,
-    }));
+    assert_eq!(identify["d"]["presence"]["status"], "invisible");
     let invisible = snapshot("invisible", "connected", Some("invisible"), true);
     assert_eq!(call(&client, &status_call).await, invisible);
     assert_eq!(call(&client, &start_call).await, invisible);
@@ -74,11 +72,12 @@ async fn discord_presence_restart_retains_stop_and_fences_old_starts() {
     addressing_tests::respond(&responses, "/users/@me", StatusCode::OK, json!({"id":"73","bot":true}));
     let (mut socket, identify) = start(&other, &listener, "73").await;
     let mut client = Controller::attach(&root, &store, &other).await;
-    assert!(identify["d"].get("presence").is_none(), "a saved stop belongs to one bot");
+    assert_eq!(identify["d"]["presence"]["status"], "invisible");
+    presence_packet(&mut socket, "online").await;
     let input = client.original(&mut socket, 7, "other bot status").await;
     client.admit(&owner, &input).await;
     assert_eq!(call(&client, &effect("status", &input)).await,
-        snapshot("default", "connected", None, false));
+        snapshot("default", "connected", Some("online"), false));
     client.close().await;
     other.stop().await.unwrap();
     rest.abort();
@@ -104,6 +103,7 @@ async fn discord_presence_resume_coalesces_intents_and_keeps_inbound_routing() {
     assert_eq!(call(&client, &effect("start", &start)).await["ok"], true);
     presence_packet(&mut socket, "online").await;
     wire(&mut socket, json!({"op":7,"d":null})).await;
+    drop(socket);
     let (mut resumed, resume) = time::timeout(Duration::from_secs(5), login(&listener)).await.unwrap();
     assert_eq!(resume["op"], 6);
     assert_eq!(resume["d"]["seq"], 5);
@@ -189,7 +189,7 @@ async fn discord_presence_requires_original_owner_route_and_strict_arguments() {
             "Messenger presence requires an original Discord message or application command");
     }
     assert_eq!(call(&client, &effect("status", &input)).await,
-        snapshot("default", "connected", None, false));
+        snapshot("default", "connected", Some("online"), false));
     client.close().await;
     hub.stop().await.unwrap();
     rest.abort();
@@ -208,6 +208,7 @@ async fn discord_presence_orders_original_snowflakes_across_routes_after_history
     let (hub, listener, mut rest_calls, _, rest, responses, _) =
         discord_fixture_with_store(json!({"discord":{}}), &store).await;
     let (mut socket, _) = start(&hub, &listener, "71").await;
+    presence_packet(&mut socket, "online").await;
     let mut client = Controller::attach(&root, &store, &hub).await;
 
     dispatch(&mut socket, 2, "INTERACTION_CREATE", interaction(STOP, 2,
@@ -220,7 +221,7 @@ async fn discord_presence_orders_original_snowflakes_across_routes_after_history
     client.admit(&owner, &stop).await;
     received(&mut rest_calls, &format!("/interactions/{STOP}/offline-interaction/callback")).await;
     assert_eq!(call(&client, &effect("stop", &stop)).await,
-        snapshot("invisible", "connected", None, false));
+        snapshot("invisible", "connected", Some("online"), false));
     presence_packet(&mut socket, "invisible").await;
 
     addressing_tests::respond(&responses, "/channels/88/messages?after=199&limit=100",

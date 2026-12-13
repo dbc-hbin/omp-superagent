@@ -94,8 +94,6 @@ pub(super) struct ReleaseUpdates {
     endpoint: Option<&'static str>,
     cache: Mutex<Option<(Instant, Check)>>,
     publications: Publications,
-    dm_open: Arc<Mutex<i64>>,
-    card_post: Arc<Mutex<i64>>,
     pub(super) posts: TaskTracker,
 }
 
@@ -113,8 +111,6 @@ impl ReleaseUpdates {
             endpoint: (!cfg!(test)).then_some(GITHUB_API),
             cache: Mutex::new(None),
             publications: Publications::default(),
-            dm_open: Arc::new(Mutex::new(0)),
-            card_post: Arc::new(Mutex::new(0)),
             posts: TaskTracker::new(),
         })
     }
@@ -157,21 +153,19 @@ impl State {
             return;
         }
         loop {
-            let delay = match self.releases.check().await {
+            match self.releases.check().await {
                 Ok(Some(release)) => match self.notify_release(release).await {
-                    Ok(delay) => delay,
-                    Err(error) => {
+                    Ok(()) => (),
+                    Err(_) => {
                         eprintln!("Discord release notification could not be confirmed");
-                        error.retry_after_ms.map(Duration::from_millis)
                     }
                 },
-                Ok(None) => None,
+                Ok(None) => (),
                 Err(()) => {
                     eprintln!("Official Superagent release check could not be verified");
-                    None
                 }
             };
-            time::sleep(delay.unwrap_or(POLL_INTERVAL).clamp(Duration::from_secs(1), POLL_INTERVAL)).await;
+            time::sleep(POLL_INTERVAL).await;
         }
     }
 
@@ -193,11 +187,8 @@ impl State {
             Ok(Some(release)) if self.config.release_updates => {
                 let attempt = format!("discord:release:manual:{}", interaction.id);
                 let version = release.version.clone();
-                let rate_limited = || "Discord rate-limited the update card; nothing was posted. Wait before trying /update again, or use the local update runbook.".to_owned();
                 match self.send_release_notice(release, route, attempt).await {
                     Ok(NoticeDelivery::Posted) => format!("Superagent v{version} is available. Use the new update card in this DM; nothing was installed."),
-                    Ok(NoticeDelivery::Deferred(_)) => rate_limited(),
-                    Err(error) if error.retry_after_ms.is_some() => rate_limited(),
                     _ => "Delivery of the update card could not be confirmed. No card will be automatically resent. Use the local update runbook if the card is unavailable.".to_owned(),
                 }
             }

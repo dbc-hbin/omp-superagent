@@ -14,7 +14,9 @@ use serde_json::{Map, Value, json};
 
 use unicode_width::UnicodeWidthStr;
 
-use super::markdown::{closes, indent_columns, list_margin, opens, relative_line};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
+
+use super::markdown::{closes, opens};
 use super::model::utf16;
 
 // Discord's documented embed limits, counted in UTF-16 units like message text.
@@ -293,62 +295,28 @@ fn card(source: &str) -> Card<Embed> {
 /// The exact source range (including the closing line's newline) and JSON
 /// body of each closed top-level card fence, independent of the renderer.
 pub(crate) fn card_fences(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
-    struct OpenFence {
-        marker: u8,
-        length: usize,
-        margin: usize,
-        card: Option<(usize, usize)>,
-    }
-    let mut lines = text.split_inclusive('\n');
-    let mut offset = 0;
-    let mut fenced: Option<OpenFence> = None;
-    let mut margins = Vec::new();
-    std::iter::from_fn(move || {
-        for raw in lines.by_ref() {
-            let start = offset;
-            offset += raw.len();
-            let line = raw.strip_suffix('\n').unwrap_or(raw);
-            let columns = indent_columns(line);
-            if fenced.as_ref().is_some_and(|fence| columns < fence.margin)
-                && !line.trim().is_empty()
-            {
-                fenced = None;
-            }
-            if let Some(fence) = &fenced {
-                if (fence.margin..fence.margin + 4).contains(&columns)
-                    && closes(line.trim_start_matches([' ', '\t']), fence.marker, fence.length)
-                {
-                    let card = fence.card;
-                    fenced = None;
-                    if let Some((opening, body)) = card {
-                        return Some((opening..offset, &text[body..start]));
-                    }
+    let mut depth = 0;
+    Parser::new(text).into_offset_iter().filter_map(move |(event, range)| {
+        match event {
+            Event::Start(tag) => {
+                let root = depth == 0;
+                depth += 1;
+                if !root || !matches!(tag, Tag::CodeBlock(CodeBlockKind::Fenced(ref info)) if info.trim() == "card") {
+                    return None;
                 }
-                continue;
+                let block = &text[range.clone()];
+                let first = block.find('\n')?;
+                let (marker, length, _) = opens(&block[..first])?;
+                let last = block.strip_suffix('\n').unwrap_or(block);
+                let closing = last.rfind('\n')? + 1;
+                if closing <= first || !closes(&last[closing..], marker, length) { return None; }
+                let line_start = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
+                let end = range.end + usize::from(text[range.end..].starts_with('\n'));
+                Some((line_start..end, &text[range.start + first + 1..range.start + closing]))
             }
-            if !line.trim().is_empty() {
-                while margins
-                    .last()
-                    .is_some_and(|&margin| relative_line(line, margin).is_none())
-                {
-                    margins.pop();
-                }
-            }
-            let margin = margins.last().copied().unwrap_or(0);
-            let scoped = relative_line(line, margin).unwrap_or(line);
-            if let Some((marker, length, info)) = opens(scoped) {
-                let card = (margin == 0 && info.trim_matches([' ', '\t', '\r']) == "card")
-                    .then_some((start, offset));
-                fenced = Some(OpenFence { marker, length, margin, card });
-            } else if let Some(indent) = list_margin(scoped) {
-                let item_margin = margin + indent;
-                margins.push(item_margin);
-                if let Some((marker, length, _)) = scoped.get(indent..).and_then(opens) {
-                    fenced = Some(OpenFence { marker, length, margin: item_margin, card: None });
-                }
-            }
+            Event::End(_) => { depth -= 1; None }
+            _ => None,
         }
-        None
     })
 }
 

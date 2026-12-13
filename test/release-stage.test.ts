@@ -77,7 +77,6 @@ interface FixtureOptions {
   mode?: number;
   escapedPath?: string;
   cli?: string;
-  bundleScript?: string;
   extraEntries?: Buffer[];
 }
 
@@ -86,12 +85,6 @@ function fixtureFiles(options: FixtureOptions) {
     ["package.json", JSON.stringify({ name: "omp-superagent", version: options.version ?? version,
       engines: { bun: ">=1.4.4" }, ...options.manifest }), 0o644],
     ["src/cli.ts", options.cli ?? "export {};\n", 0o644],
-    ["scripts/prepare-worker-memory.ts", options.bundleScript ?? `
-      import { mkdir, writeFile } from "node:fs/promises";
-      const out = new URL("../.upstream/", import.meta.url);
-      await mkdir(out);
-      await writeFile(new URL("worker-memory-sdk.mjs", out), "export {};\\n");
-    `, 0o644],
     [gateway, nativeHeader(true), options.mode ?? 0o755],
     [owner, nativeHeader(true), 0o755],
     [headCore, nativeHeader(false), 0o644],
@@ -181,21 +174,12 @@ test("stages only the exact asset, atomically publishes it, and reuses without d
   expect(urls).toEqual([officialUrl, assetUrl]);
   expect((await lstat(root)).mode & 0o777).toBe(0o500);
   expect((await lstat(join(root, gateway))).mode & 0o777).toBe(0o500);
-  expect(await readFile(join(root, ".upstream/worker-memory-sdk.mjs"), "utf8")).toBe("export {};\n");
   expect(await readdir(join(state, "releases"))).toEqual([`${version}-${target.sha256}`]);
   fetchMock.mockClear();
   expect(await stageRelease(state, target)).toBe(root);
   expect(await installedReleaseRoot(join(alias, "instance"), target)).toBe(await realpath(root));
   await expect(installedReleaseRoot(state, { ...target, version: "9.8.8" })).rejects.toThrow("not staged");
   expect(fetchMock).not.toHaveBeenCalled();
-});
-
-test("refuses a release when the fixed worker-memory bundle cannot be prepared", async () => {
-  const state = await privateState();
-  const { archive, target } = fixture({ bundleScript: "process.exit(1);" });
-  mockFetch(async () => new Response(archive));
-  await expect(stageRelease(state, target)).rejects.toThrow("worker-memory bundle preparation failed");
-  expect(await readdir(join(state, "releases"))).toEqual([]);
 });
 
 test("stages actual Bun pack output with Korean and long filenames intact", async () => {

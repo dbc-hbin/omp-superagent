@@ -1,24 +1,19 @@
 use anyhow::{Context as _, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
-    tungstenite::{
-        Message, client::IntoClientRequest, http::header::AUTHORIZATION, protocol::WebSocketConfig,
-    },
-};
+use tokio::sync::mpsc;
 
 use super::super::policy::Settings;
 use super::{Event, FRAME, MAX_INPUT, delegation::Responses, pcm};
+use crate::sdk::Client;
 
 const LIVE: &str = "wss://api.openai.com/v1/live/sessions";
 const MAX_EVENT: usize = 256 * 1024;
-const MAX_SOCKET: usize = 128 * 1024;
 
 pub(super) struct Api {
-    socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    client: Client,
+    events: mpsc::Receiver<Value>,
     input: VecDeque<u8>,
     responses: Responses,
 }
@@ -29,37 +24,22 @@ impl Api {
     }
 
     async fn connect(config: &Settings, key: &str, endpoint: &str) -> Result<Self> {
-        let mut request = endpoint.into_client_request().context("Invalid Live URL")?;
-        request.headers_mut().insert(
-            AUTHORIZATION,
-            format!("Bearer {key}")
-                .parse()
-                .map_err(|_| anyhow::anyhow!("Invalid API voice authentication format"))?,
-        );
-        let wire = WebSocketConfig::default()
-            .max_message_size(Some(MAX_EVENT))
-            .max_frame_size(Some(MAX_EVENT))
-            .write_buffer_size(0)
-            .max_write_buffer_size(MAX_SOCKET);
-        let (socket, _) = connect_async_with_config(request, Some(wire), true)
-            .await
-            .map_err(|_| anyhow::anyhow!("OpenAI Live connection failed"))?;
+        let test_root = if endpoint == LIVE { None } else {
+            ensure!(cfg!(test), "Live endpoint is fixed");
+            Some(endpoint.strip_suffix("/v1/live/sessions").context("Invalid Live fixture")?
+                .replacen("ws://", "http://", 1))
+        };
+        let client = Client::start("live", json!({"key":key,"testRoot":test_root})).await?;
+        let events = client.events().await?;
         let mut api = Self {
-            socket,
-            input: VecDeque::with_capacity(MAX_INPUT),
-            responses: Responses::default(),
+            client, events, input: VecDeque::with_capacity(MAX_INPUT), responses: Responses::default(),
         };
         api.send(start(config)).await?;
         loop {
             let event = api.read().await?;
             match event["type"].as_str() {
                 Some("session.started") => {
-                    ensure!(
-                        event["session"]["id"]
-                            .as_str()
-                            .is_some_and(|id| !id.is_empty()),
-                        "Missing Live session ID"
-                    );
+                    ensure!(event["session"]["id"].as_str().is_some_and(|id| !id.is_empty()), "Missing Live session ID");
                     return Ok(api);
                 }
                 Some("error" | "session.closed") => bail!("OpenAI Live rejected the session"),
@@ -135,37 +115,21 @@ impl Api {
     pub(super) async fn close(&mut self) {
         if self.send(json!({"type":"session.close"})).await.is_ok() {
             while let Ok(event) = self.read().await {
-                if event["type"] == "session.closed" || event["type"] == "error" {
-                    break;
-                }
+                if event["type"] == "session.closed" || event["type"] == "error" { break; }
             }
         }
+        self.client.close().await;
     }
 
     async fn read(&mut self) -> Result<Value> {
-        loop {
-            let frame = self
-                .socket
-                .next()
-                .await
-                .context("OpenAI Live connection ended")?
-                .map_err(|_| anyhow::anyhow!("OpenAI Live connection failed"))?;
-            match frame {
-                Message::Text(text) => {
-                    return serde_json::from_str(text.as_str())
-                        .map_err(|_| anyhow::anyhow!("Invalid OpenAI Live frame"));
-                }
-                Message::Ping(_) | Message::Pong(_) => {}
-                _ => bail!("OpenAI Live connection closed or returned an invalid frame"),
-            }
-        }
+        let event = self.events.recv().await.context("OpenAI Live connection ended")?;
+        ensure!(event["event"] == "live", "Invalid OpenAI Live SDK event");
+        Ok(event["value"].clone())
     }
 
     async fn send(&mut self, event: Value) -> Result<()> {
-        self.socket
-            .send(Message::Text(event.to_string().into()))
-            .await
-            .map_err(|_| anyhow::anyhow!("OpenAI Live connection unavailable or congested"))
+        self.client.call("send", event).await
+            .map(|_| ()).map_err(|_| anyhow::anyhow!("OpenAI Live connection unavailable or congested"))
     }
 }
 

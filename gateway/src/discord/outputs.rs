@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use reqwest::{Method, RequestBuilder, Response, Url, multipart};
+use reqwest::{Response, Url};
+use twilight_http::request::{Form, Method, RequestBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
@@ -9,7 +10,7 @@ use crate::picker::Picker;
 use crate::result_attachment::VerifiedResultAttachment;
 
 use super::picker::components as picker_components;
-use super::rest::{FILE_LIMIT, Rest, broken, no_mentions};
+use super::rest::{FILE_LIMIT, broken, no_mentions};
 use super::{
     Effect, EffectError, State, embeds, markdown,
     model::{RemoteAttachment, RemoteMessage, Route, hash, snowflake, utf16},
@@ -169,13 +170,9 @@ impl Payload {
     pub fn apply(self, request: RequestBuilder) -> RequestBuilder {
         match self.file {
             None => request.json(&self.body),
-            Some((name, bytes)) => request.multipart(
-                multipart::Form::new()
-                    .text("payload_json", self.body.to_string())
-                    .part(
-                        "files[0]",
-                        multipart::Part::bytes(bytes).file_name(name),
-                    ),
+            Some((name, bytes)) => request.form(
+                Form::new().json_part(b"payload_json", self.body.to_string().as_bytes())
+                    .file_part(b"files[0]", name.as_bytes(), &bytes),
             ),
         }
     }
@@ -237,12 +234,12 @@ impl State {
                 json!({"message_id": reply.message_id, "fail_if_not_exists": false});
         }
         let request = payload.apply(self.rest.request(
-            Method::POST, &format!("channels/{}/messages", channel.id),
+            Method::Post, &format!("channels/{}/messages", channel.id),
         ));
         if Instant::now() >= deadline {
             return Err(not_started());
         }
-        let sent: Receipt = Rest::response_before(request, deadline).await?;
+        let sent: Receipt = self.rest.response_before(request, deadline).await?;
         if !sent.message.belongs(&output.route) || !snowflake(&sent.message.id)
             || !matches!(sent.attachments.as_slice(), [item] if snowflake(&item.id)
                 && item.filename == file.name && usize::try_from(item.size) == Ok(size)) {
@@ -299,7 +296,7 @@ impl State {
             }
             let request = payload.apply(
                 self.rest
-                    .request(Method::POST, &format!("channels/{}/messages", channel.id)),
+                    .request(Method::Post, &format!("channels/{}/messages", channel.id)),
             );
             if Instant::now() >= deadline {
                 return Err(if !sent_ids.is_empty() {
@@ -308,7 +305,7 @@ impl State {
                     not_started()
                 });
             }
-            let sent = match Rest::response_before::<RemoteMessage>(request, deadline).await {
+            let sent = match self.rest.response_before::<RemoteMessage>(request, deadline).await {
                 Ok(sent)
                     if sent.belongs(&output.route)
                         && snowflake(&sent.id)
@@ -385,13 +382,13 @@ impl State {
         ).await?.remove(0);
         payload.edit();
         let request = payload.apply(self.rest.request(
-            Method::PATCH,
+            Method::Patch,
             &format!("channels/{}/messages/{}", channel.id, target.message_id),
         ));
         if Instant::now() >= deadline {
             return Err(not_started());
         }
-        let edited: RemoteMessage = Rest::response_before(request, deadline).await?;
+        let edited: RemoteMessage = self.rest.response_before(request, deadline).await?;
         if !edited.belongs(&output.route) || edited.id != target.message_id {
             return Err(broken("Discord status edit receipt could not be verified"));
         }
@@ -410,11 +407,11 @@ impl State {
         }
         let channel = self.destination(&source.route).await?;
         let (method, emoji) = match activity {
-            Activity::Received => (Method::PUT, "%F0%9F%91%80"),
-            Activity::Thinking => (Method::PUT, "%F0%9F%92%AD"),
-            Activity::Idle => (Method::DELETE, "%F0%9F%92%AD"),
+            Activity::Received => (Method::Put, "%F0%9F%91%80"),
+            Activity::Thinking => (Method::Put, "%F0%9F%92%AD"),
+            Activity::Idle => (Method::Delete, "%F0%9F%92%AD"),
         };
-        Rest::empty(self.rest.request(
+        self.rest.empty(self.rest.request(
             method,
             &format!(
                 "channels/{}/messages/{}/reactions/{emoji}/@me",

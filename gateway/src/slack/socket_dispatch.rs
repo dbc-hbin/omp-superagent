@@ -24,6 +24,7 @@ impl Dispatchers {
         inner: Arc<Inner>,
         identity: Arc<Identity>,
         reconnect: bool,
+        client: crate::sdk::Client,
     ) -> anyhow::Result<Self> {
         let gap = reconnect.then(|| history_gap("slack")).transpose()?;
         let cancelled = CancellationToken::new();
@@ -35,7 +36,7 @@ impl Dispatchers {
             identity,
             cancelled: cancelled.clone(),
         };
-        workers.spawn(scope.clone().intake(messages, gap));
+        workers.spawn(scope.clone().intake(messages, gap, client));
         workers.spawn(scope.cards(callbacks));
         Ok(Self {
             cancelled,
@@ -110,9 +111,17 @@ impl Worker {
         self,
         mut queue: mpsc::Receiver<Envelope>,
         gap: Option<Value>,
+        client: crate::sdk::Client,
     ) -> anyhow::Result<()> {
         if !self.ready().await? {
             return Ok(());
+        }
+        tokio::select! {
+            biased;
+            () = self.cancelled.cancelled() => return Ok(()),
+            ready = client.call("ready", Value::Null) => {
+                ready.map_err(|_| anyhow!("Slack SDK could not confirm native readiness"))?;
+            }
         }
         if let Some(gap) = gap {
             self.inner.admit(gap).await?;

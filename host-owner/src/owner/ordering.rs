@@ -222,7 +222,6 @@ async fn stock_state_cannot_advertise_unattested_owner_capabilities() {
                 worker_checkout_proof: None,
                 pr_review_only: false,
                 journal_cursor: false,
-                worker_memory: false,
             })
             .is_ok()
     );
@@ -278,7 +277,6 @@ async fn journal_cursor_uses_native_storage_and_validates_its_activation() {
                 worker_checkout_proof: None,
                 pr_review_only: false,
                 journal_cursor: true,
-                worker_memory: false,
             })
             .is_ok()
     );

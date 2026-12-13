@@ -21,6 +21,7 @@ pub(super) async fn assert_checkpoint(socket: &mut FixtureSocket, sequence: u64)
         loop {
             let frame = socket.next().await.expect("socket ended").unwrap();
             let packet: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if packet["op"] == 3 { continue; }
             assert_eq!(packet["op"], 1);
             wire(socket, json!({"op":11,"d":null})).await;
             if packet["d"] == sequence {

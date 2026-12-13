@@ -66,7 +66,7 @@ async fn slack_model_picker_selects_an_exact_bound_lane() {
         "action_id":target["action_id"],"selected_option":target["options"][1],
     }));
     send(&mut peer, choice).await;
-    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"target"}));
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"target","payload":{}}));
     card["blocks"] = fixture.called("chat.update").await["blocks"].clone();
     // Use the options dropdown rather than the still-visible target dropdown.
     let menu_choice = |envelope: &str, card: &Value, value: usize| {
@@ -78,11 +78,11 @@ async fn slack_model_picker_selects_an_exact_bound_lane() {
         }))
     };
     send(&mut peer, menu_choice("provider", &card, 0)).await;
-    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"provider"}));
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"provider","payload":{}}));
     card["blocks"] = fixture.called("chat.update").await["blocks"].clone();
     assert_eq!(fixture.store.pending().unwrap(), 0);
     send(&mut peer, menu_choice("model", &card, 1)).await;
-    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"model"}));
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"model","payload":{}}));
     let admitted = fixture.store.next(None).unwrap().expect("admitted model selection");
     assert_eq!(admitted.event["input"]["route"], route);
     assert_eq!(admitted.event["input"]["pickerSelection"], json!({
@@ -124,7 +124,7 @@ async fn slack_picker_admits_only_the_linked_owner_selection_before_ack() {
     assert_eq!(posted["thread_ts"], route["threadId"]);
     let mut card = fixture.state.card.lock().await.clone();
     send(&mut peer, selection("provider", &card, 0)).await;
-    assert_eq!(ack(&mut peer).await, json!({"envelope_id": "provider"}));
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"provider","payload":{}}));
     let refreshed = fixture.called("chat.update").await;
     assert_eq!(refreshed["ts"], remote);
     assert_eq!(refreshed["channel"], route["channelId"]);
@@ -165,7 +165,7 @@ async fn slack_picker_admits_only_the_linked_owner_selection_before_ack() {
             *forged.pointer_mut(field).expect("callback field") = json!(replacement);
         }
         send(&mut peer, forged).await;
-        assert_eq!(ack(&mut peer).await, json!({"envelope_id": id}));
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":id,"payload":{}}));
         assert_eq!(
             fixture.store.pending().expect("read native ingress"),
             0,
@@ -187,7 +187,7 @@ async fn slack_picker_admits_only_the_linked_owner_selection_before_ack() {
         "Slack acknowledged selection before durable admission"
     );
     transaction.rollback().expect("allow durable admission");
-    assert_eq!(ack(&mut peer).await, json!({"envelope_id": "selected"}));
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"selected","payload":{}}));
     let row = fixture.store.next(None).unwrap().expect("admitted picker input");
     assert_eq!(row.event["kind"], "message");
     assert_eq!(row.event["input"]["route"], route);
@@ -259,7 +259,7 @@ async fn confirm_on_linked_owner_card(kind: &str, options: &[&str], option: usiz
     fixture.called("chat.postMessage").await;
     let mut card = fixture.state.card.lock().await.clone();
     send(&mut peer, selection("choose-option", &card, option)).await;
-    assert_eq!(ack(&mut peer).await, json!({"envelope_id": "choose-option"}));
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"choose-option","payload":{}}));
     let review = fixture.called("chat.update").await;
     assert_eq!(review["ts"], remote);
     assert_eq!(fixture.store.pending().unwrap(), 0);
@@ -293,12 +293,12 @@ async fn confirm_on_linked_owner_card(kind: &str, options: &[&str], option: usiz
             *forged.pointer_mut(field).expect("callback field") = json!(wrong);
         }
         send(&mut peer, forged).await;
-        assert_eq!(ack(&mut peer).await, json!({"envelope_id": envelope}));
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":envelope,"payload":{}}));
         assert_eq!(fixture.store.pending().unwrap(), 0, "{envelope}");
     }
 
     send(&mut peer, click.clone()).await;
-    assert_eq!(ack(&mut peer).await, json!({"envelope_id": "confirmed"}));
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"confirmed","payload":{}}));
     let row = fixture.store.next(None).unwrap().expect("durable confirmed input");
     assert_eq!(row.event["input"]["route"], route);
     assert_eq!(

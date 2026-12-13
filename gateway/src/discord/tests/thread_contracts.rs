@@ -18,7 +18,7 @@ async fn thread_rest(
     Extension(patches): Extension<Arc<SyncMutex<PatchFixture>>>,
     request: Request,
 ) -> Response {
-    let path = request.uri().path().to_owned();
+    let path = request.uri().path().strip_prefix("/api/v10").unwrap().to_owned();
     if request.method() == "GET" {
         patches.lock().unwrap().reads.push(path.clone());
     }

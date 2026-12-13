@@ -194,12 +194,12 @@ async fn actual_rest_create_receipt_publishes_one_card_and_ignores_late_acks() {
         .build()
         .unwrap();
     let mut rest = Rest::new(http, "offline-only".into()).unwrap();
-    rest.api = format!("http://{}", socket.local_addr().unwrap());
+    rest.set_api(format!("http://{}", socket.local_addr().unwrap()));
     let server = tokio::spawn(async move {
         axum::serve(
             socket,
             Router::new()
-                .route("/channels/44/messages", post(discord))
+                .route("/api/v10/channels/44/messages", post(discord))
                 .with_state(deliver),
         )
         .await

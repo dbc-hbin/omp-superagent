@@ -311,10 +311,7 @@ impl Service {
         loop {
             tokio::select! {
                 biased;
-                transfer = link.poll() => {
-                    link.handle(transfer?).await?;
-                    ensure!(link.encrypted(), "Owner-only Discord media verification was lost");
-                }
+                pcm = link.recv() => { pcm?; }
                 result = &mut provider => return result,
             }
         }

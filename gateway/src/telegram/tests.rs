@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -74,6 +74,7 @@ struct Remote {
     group_reply: Arc<Mutex<Option<Value>>>,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
     responses: Arc<Mutex<HashMap<String, Value>>>,
+    auth_failure: Arc<AtomicBool>,
     chat_open: watch::Sender<bool>,
     downloads: Arc<AtomicUsize>,
     download_status: Arc<Mutex<StatusCode>>,
@@ -93,6 +94,9 @@ async fn telegram_http(
     Json(body): Json<Value>,
 ) -> Response {
     remote.requests.lock().unwrap().push((method.clone(), body.clone()));
+    if method == "getMe" && remote.auth_failure.swap(false, Ordering::Relaxed) {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"error_code":503}))).into_response();
+    }
     if method == "getChat" {
         remote.chat_open.subscribe().wait_for(|open| *open).await.expect("chat gate");
     }
@@ -198,7 +202,7 @@ impl Fixture {
             card_writes: Arc::default(),
             card_fault: Arc::default(),
             group_reply: Arc::default(),
-            requests: Arc::default(), responses: Arc::default(),
+            requests: Arc::default(), responses: Arc::default(), auth_failure: Arc::default(),
             chat_open: watch::channel(true).0,
             downloads: Arc::default(),
             download_status: Arc::new(Mutex::new(StatusCode::OK)),

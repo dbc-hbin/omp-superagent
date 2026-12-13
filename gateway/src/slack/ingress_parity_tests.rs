@@ -12,7 +12,7 @@ mod workspace;
 async fn deliver(peer: &mut Peer, frame: Value) {
     let envelope = frame["envelope_id"].clone();
     send(peer, frame).await;
-    assert_eq!(ack(peer).await, json!({"envelope_id": envelope}));
+    assert_eq!(ack(peer).await, json!({"envelope_id":envelope,"payload":{}}));
 }
 
 #[tokio::test]

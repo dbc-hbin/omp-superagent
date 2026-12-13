@@ -159,9 +159,13 @@ async fn slack_wire_effect_cannot_forge_a_repair_exemption_during_hibernation() 
 pub(super) async fn upload(
     State(state): State<SlackFixture>,
     headers: HeaderMap,
-    body: Bytes,
+    mut multipart: axum::extract::Multipart,
 ) -> StatusCode {
     assert!(!headers.contains_key("authorization"));
+    let field = multipart.next_field().await.unwrap().expect("SDK upload file");
+    assert_eq!(field.name(), Some("body"));
+    let body = field.bytes().await.unwrap();
+    assert!(multipart.next_field().await.unwrap().is_none());
     let text = std::str::from_utf8(&body).expect("complete UTF-8 output file");
     state.traces.send(("upload-output".to_owned(), json!(text))).expect("upload trace");
     StatusCode::OK

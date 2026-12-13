@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Routes } from "discord-api-types/v10";
-import { homepage, version } from "../package.json";
 import { main } from "../src/cli";
 import type { Config } from "../src/config/config";
 import { registerDiscordCommands } from "../src/messaging/discord-command-registration";
@@ -48,10 +47,6 @@ interface Step {
   headers?: Record<string, string>;
 }
 
-function exhaustedBucket(bucket: string): Record<string, string> {
-  return { "x-ratelimit-bucket": bucket, "x-ratelimit-remaining": "0", "x-ratelimit-reset-after": "120.5" };
-}
-
 function inspection(global: unknown = [], guilds: { id: string; commands: unknown }[] = []): Step[] {
   return [
     { method: "get", path: Routes.user("@me"), value: { id: applicationId, bot: true } },
@@ -74,7 +69,6 @@ function transport(steps: Step[]) {
     calls.push({ method, path, ...(body === undefined ? {} : { body }) });
     const authorization = request.headers.get("authorization");
     expect(authorization).toStartWith("Bot ");
-    expect(request.headers.get("user-agent")).toBe(`DiscordBot (${homepage}, ${version})`);
     credential = authorization?.slice("Bot ".length);
     const step = pending.shift();
     if (!step) throw new Error("Unexpected transport call");
@@ -84,8 +78,8 @@ function transport(steps: Step[]) {
     }
     if (step.error === 307) return Response.redirect(new URL("/api/v10/must-not-follow", request.url).href, 307);
     if (step.error !== undefined) {
-      return Response.json({ message: `401 https://discord.com/api/webhooks/123/${token} Authorization: Bot ${token}` },
-        { status: step.error, headers: { "retry-after": "1" } });
+      return Response.json({ code: step.error, message: `401 https://discord.com/api/webhooks/123/${token} Authorization: Bot ${token}` },
+        { status: step.error, headers: { "retry-after": "0.05", "x-ratelimit-scope": "shared", "x-ratelimit-bucket": "fixture", ...step.headers } });
     }
     return Response.json(step.value, { headers: step.headers });
   });
@@ -213,61 +207,20 @@ describe("explicit Discord global command registration", () => {
     expect(rest.calls.filter(call => call.path === guildPath)).toHaveLength(1);
   });
 
-  test.each([globalPath, guildPath])("a JSON-shaped text/plain inspection receipt from %s cannot authorize PUT", async path => {
-    const config = fixture([guildId]);
-    const steps = inspection([], [{ id: guildId, commands: [] }]);
-    const position = steps.findIndex(step => step.path === path);
-    const rest = transport(steps.slice(0, position + 1).map(step => step.path === path
-      ? { ...step, headers: { "content-type": "text/plain" } } : step));
-    await expect(registerDiscordCommands(config, { ...rest, apply: true })).rejects.toThrow("No mutation was attempted");
-    expect(rest.calls.at(-1)).toEqual({ method: "get", path });
-    expect(rest.pending).toHaveLength(0);
-  });
-
-  test("exhaustion advertised on one allowed guild GET stops the next GET in that bucket and prevents PUT", async () => {
-    const config = fixture([guildId, "200000000000000009"]);
-    const rest = transport(inspection([], [{ id: guildId, commands: [] }]).map(step =>
-      step.path === guildPath ? { ...step, headers: exhaustedBucket("guild-commands") } : step));
-    await expect(registerDiscordCommands(config, { ...rest, apply: true })).rejects.toThrow("No mutation was attempted");
-    expect(rest.calls.at(-1)).toEqual({ method: "get", path: guildPath });
-    expect(rest.calls.filter(call => call.path.includes("/guilds/"))).toHaveLength(1);
-    expect(rest.pending).toHaveLength(0);
-  });
-
-  test("known global GET exhaustion allows a read-only report but not an overwrite without available readback", async () => {
-    const config = fixture();
-    for (const apply of [false, true]) {
-      const rest = transport(inspection().map(step => step.path === globalPath
-        ? { ...step, headers: exhaustedBucket("global-commands") } : step));
-      const result = registerDiscordCommands(config, { ...rest, apply });
-      if (apply) await expect(result).rejects.toThrow("No mutation was attempted");
-      else expect((await result).status).toBe("dry-run");
-      expect(rest.calls.at(-1)).toEqual({ method: "get", path: globalPath });
-      expect(rest.pending).toHaveLength(0);
-    }
-  });
-
-  test("guild bucket exhaustion does not block unrelated global PUT or readback", async () => {
+  test("SDK retries an explicitly rejected overwrite and verifies the resulting definitions", async () => {
     const config = fixture([guildId]);
     const rest = transport([
-      ...inspection([], [{ id: guildId, commands: [] }]).map(step =>
-        step.path === guildPath ? { ...step, headers: exhaustedBucket("guild-commands") } : step),
-      { method: "put", path: globalPath, value: [] },
+      ...inspection([], [{ id: guildId, commands: [] }]),
+      { method: "put", path: globalPath, error: 429 },
+      { method: "put", path: globalPath, value: authoritativeCommands() },
       { method: "get", path: globalPath, value: authoritativeCommands() },
     ]);
-    expect((await registerDiscordCommands(config, { ...rest, apply: true })).status).toBe("applied");
-    expect(rest.pending).toHaveLength(0);
-  });
-
-  test("successful PUT that exhausts its shared GET bucket is unresolved, without readback transmission", async () => {
-    const config = fixture();
-    const rest = transport([
-      ...inspection().map(step => step.path === globalPath
-        ? { ...step, headers: { "x-ratelimit-bucket": "shared-global", "x-ratelimit-remaining": "1" } } : step),
-      { method: "put", path: globalPath, value: [], headers: exhaustedBucket("shared-global") },
-    ]);
-    await expect(registerDiscordCommands(config, { ...rest, apply: true })).rejects.toThrow("unresolved: authoritative GET");
-    expect(rest.calls.at(-1)?.method).toBe("put");
+    const result = await registerDiscordCommands(config, { ...rest, apply: true });
+    expect(result.status).toBe("applied");
+    const writes = rest.calls.filter(call => call.method === "put");
+    expect(writes).toHaveLength(2);
+    expect(writes[0]).toEqual(writes[1]);
+    expect(rest.calls.at(-1)).toEqual({ method: "get", path: globalPath });
     expect(rest.pending).toHaveLength(0);
   });
 
@@ -361,13 +314,12 @@ describe("explicit Discord global command registration", () => {
 
   test("API errors never expose credentials or URLs and are not retried", async () => {
     const config = fixture();
-    for (const error of [401, 429, 500]) {
+    for (const error of [401, 500]) {
       const rest = transport([{ method: "get", path: Routes.user("@me"), error }]);
       let message = "";
       try { await registerDiscordCommands(config, { ...rest, apply: true }); }
       catch (error) { message = error instanceof Error ? error.message : String(error); }
       expect(message).toContain("No mutation was attempted");
-      expect(message).toContain("No automatic retry");
       expect(message).not.toContain(token);
       expect(message).not.toContain("https://");
       expect(rest.calls).toHaveLength(1);
@@ -383,7 +335,7 @@ describe("explicit Discord global command registration", () => {
 
   test("failed/ambiguous PUT is unresolved, redacted, and never automatically retried or read back", async () => {
     const config = fixture();
-    for (const failure of ["incomplete", 429, 500, 401] as const) {
+    for (const failure of ["incomplete", 500, 401] as const) {
       const rest = transport([
         ...inspection(),
         { method: "put", path: globalPath, error: failure },
@@ -392,7 +344,6 @@ describe("explicit Discord global command registration", () => {
       try { await registerDiscordCommands(config, { ...rest, apply: true }); }
       catch (error) { message = error instanceof Error ? error.message : String(error); }
       expect(message).toContain("overwrite is unresolved");
-      expect(message).toContain("No automatic retry");
       expect(message).not.toContain(token);
       expect(message).not.toContain("https://");
       expect(rest.calls.filter(call => call.method === "put")).toHaveLength(1);
@@ -410,17 +361,6 @@ describe("explicit Discord global command registration", () => {
     await expect(registerDiscordCommands(config, { ...rest, apply: true })).rejects.toThrow("unresolved: authoritative GET");
     expect(rest.calls.filter(call => call.method === "put")).toHaveLength(1);
     expect(rest.calls).toHaveLength(5);
-    expect(rest.pending).toHaveLength(0);
-  });
-
-  test("JSON-shaped non-JSON readback after PUT is unresolved", async () => {
-    const config = fixture();
-    const rest = transport([
-      ...inspection(), { method: "put", path: globalPath, value: [] },
-      { method: "get", path: globalPath, value: authoritativeCommands(), headers: { "content-type": "text/plain" } },
-    ]);
-    await expect(registerDiscordCommands(config, { ...rest, apply: true })).rejects.toThrow("unresolved: authoritative GET");
-    expect(rest.calls.filter(call => call.method === "put")).toHaveLength(1);
     expect(rest.pending).toHaveLength(0);
   });
 

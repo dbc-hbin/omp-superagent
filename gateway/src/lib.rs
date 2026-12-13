@@ -13,6 +13,7 @@ pub mod result_attachment;
 #[path = "../../host-owner/src/rpc_chunk.rs"]
 mod rpc_chunk;
 pub mod server;
+mod sdk;
 mod slack;
 pub mod store;
 mod telegram;

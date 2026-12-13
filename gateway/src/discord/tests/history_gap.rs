@@ -7,8 +7,9 @@ use super::{
 const STAGED: &str = "gateway:discord-history-staged";
 const REFERENCE: &str = "/channels/88/messages/111";
 
-async fn replace_session(socket: &mut FixtureSocket, listener: &TcpListener) -> FixtureSocket {
-    wire(socket, json!({"op":9,"d":false})).await;
+async fn replace_session(mut socket: FixtureSocket, listener: &TcpListener) -> FixtureSocket {
+    wire(&mut socket, json!({"op":9,"d":false})).await;
+    drop(socket);
     let (mut replacement, identify) = time::timeout(Duration::from_secs(8), gateway_login(listener))
         .await.expect("Discord did not re-identify after invalidating its old session");
     assert_eq!(identify["op"], 2);
@@ -18,8 +19,9 @@ async fn replace_session(socket: &mut FixtureSocket, listener: &TcpListener) -> 
     replacement
 }
 
-async fn resume_replacement(socket: &mut FixtureSocket, listener: &TcpListener) -> FixtureSocket {
-    wire(socket, json!({"op":7})).await;
+async fn resume_replacement(mut socket: FixtureSocket, listener: &TcpListener) -> FixtureSocket {
+    wire(&mut socket, json!({"op":7})).await;
+    drop(socket);
     let (resumed, resume) = time::timeout(Duration::from_secs(5), gateway_login(listener))
         .await.expect("Discord did not resume the replacement session");
     assert_eq!(resume["op"], 6);
@@ -49,11 +51,11 @@ async fn discord_history_gap_survives_full_intake_then_resumed() {
     }
     assert_checkpoint(&mut socket, 1027).await;
 
-    let mut replacement = replace_session(&mut socket, &ws).await;
+    let mut replacement = replace_session(socket, &ws).await;
     assert_checkpoint(&mut replacement, 1).await;
     assert_eq!(store.get_meta(STAGED).unwrap().as_deref(), Some("1"));
     assert_eq!(store.pending().unwrap(), 0, "the gap must follow older owner intake");
-    let mut resumed = resume_replacement(&mut replacement, &ws).await;
+    let mut resumed = resume_replacement(replacement, &ws).await;
     respond(&responses, REFERENCE, StatusCode::OK, bot_message());
     time::timeout(Duration::from_secs(12), hub.changed.notified())
         .await.expect("unblocked owner intake did not drain");
@@ -87,14 +89,14 @@ async fn discord_history_gap_survives_interrupted_supervisor_and_waits_for_initi
     let config = json!({"discord":{}});
     let store = Arc::new(Store::open(&temporary.0).unwrap());
     let (hub, ws, _, _, server, _, _) = discord_fixture_with_store(config.clone(), &store).await;
-    let (started, mut socket) = time::timeout(Duration::from_secs(5), async {
+    let (started, socket) = time::timeout(Duration::from_secs(5), async {
         tokio::join!(hub.start(), identify(&ws, false))
     }).await.unwrap();
     started.unwrap();
     // The approval barrier is intentionally unopened even though the adapter
     // authenticated. READY and RESUMED must still complete on their sockets.
-    let mut replacement = replace_session(&mut socket, &ws).await;
-    let mut resumed = resume_replacement(&mut replacement, &ws).await;
+    let replacement = replace_session(socket, &ws).await;
+    let mut resumed = resume_replacement(replacement, &ws).await;
     dispatch(&mut resumed, 2, "RESUMED", json!({})).await;
     assert_checkpoint(&mut resumed, 2).await;
     assert_eq!(store.pending().unwrap(), 0);

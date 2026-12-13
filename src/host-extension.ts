@@ -19,6 +19,7 @@ import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/se
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SESSION_ACTIVATION_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { isSessionSettled } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import { readCompletionProof } from "./omp/head-completion-index";
 import { HostChannel, LANE_MODEL_PROMOTION_RECEIPT, PR_REVIEW_GITHUB_ENV, PR_REVIEW_SYSTEM_PROMPT, indexServiceCompletions, serviceGenerationKey, terminalService, type FastModeState, type Frame, type ServiceUnit } from "./omp/host-protocol";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -38,12 +39,9 @@ import { installReplyVoice } from "./omp/host-reply-voice";
 import { matchesPreparedLaunch } from "./omp/stock-head-launch";
 import { NATIVE_PROFILE_ENV, bindNativeProfile, matchesNativeProfile, type HostReadyEvent,
   type NativeProfileBinding, type NativeProfilePaths } from "./omp/native-sessions";
-import { isWorkerMemoryCursor, isWorkerMemoryStamp } from "./worker/worker-memory-page";
-import { canBeginWorkerFact, isWorkerFactRoot, type WorkerFactCarrier } from "./worker/worker-memory-proofs";
-import { bindWorkerMemorySource } from "./worker/worker-memory-source";
-import { WORKER_MEMORY_ENV, WORKER_MEMORY_PROFILE_ENV } from "./worker/worker-memory-storage";
+import { WORKER_MEMORY_PROFILE_ENV } from "./worker/worker-memory-storage";
 import { WorkerResultAttachments } from "./worker/worker-result-attachments";
-import { attestWorkerCheckout, matchesWorkerCheckoutDirectory, workerCheckoutPinSchema,
+import { attestWorkerCheckout, workerCheckoutPinSchema,
   type WorkerCheckoutPin, type WorkerCheckoutProof } from "./worker/worker-checkout";
 
 const serviceGeneration = ({ owner, id, generation, startedAt, restartCount }: ServiceUnit) =>
@@ -68,13 +66,6 @@ const reviewSettingValues = {
 } as const;
 class ReviewIsolationError extends Error {}
 class DescendantOwnershipChanged extends Error {}
-
-/** Match the running CLI's own RPC settlement predicate (old and new SDK surface). */
-function pendingNativeWake(session: { readonly wakeSources?: unknown; readonly hasPendingAsyncWork?: () => boolean }): boolean {
-  if ("wakeSources" in session) return session.wakeSources !== undefined;
-  if (typeof session.hasPendingAsyncWork === "function") return session.hasPendingAsyncWork();
-  throw new Error("Installed OMP cannot observe pending native async work");
-}
 
 // Root and subagent extension factories in one native process share this pipe owner.
 let ownerChannel: HostChannel | undefined;
@@ -105,12 +96,9 @@ export default function hostExtension(pi: ExtensionAPI): void {
   let workerCheckout: { readonly pin: WorkerCheckoutPin; readonly proof: WorkerCheckoutProof } | undefined;
   let workerResults = workerAttempt && process.env.OMP_SUPERAGENT_ROLE === "lane" &&
     workerWorkspace && /^\d+:\d+$/.test(workerWorkspace) ? new WorkerResultAttachments(workerWorkspace) : undefined;
-  const memoryLaunch = workerAttempt && process.env.OMP_SUPERAGENT_ROLE === "lane" ? process.env[WORKER_MEMORY_ENV] : undefined;
-  const workerMemoryProfileBinding: NativeProfileBinding | null = memoryLaunch
+  const workerMemoryProfileBinding: NativeProfileBinding | null = workerAttempt && process.env.OMP_SUPERAGENT_ROLE === "lane"
     ? JSON.parse(process.env[WORKER_MEMORY_PROFILE_ENV] ?? "null") : null;
-  let workerMemoryProfile: { readonly root: ReturnType<typeof exact>; readonly paths: NativeProfilePaths } | undefined;
   let workerMemoryProfileAttempted = false;
-  let workerMemory: ReturnType<typeof bindWorkerMemorySource> | undefined;
   const reviewCwd = process.env.OMP_SUPERAGENT_PR_REVIEW_CWD;
   let replyVoice: ReturnType<typeof installReplyVoice>;
   if (reviewCwd && PR_REVIEW_GITHUB_ENV.some(name => process.env[name]))
@@ -195,20 +183,6 @@ export default function hostExtension(pi: ExtensionAPI): void {
       || session.sessionManager.getSessionId() !== context.sessionManager.getSessionId()
       || session.sessionManager.getSessionFile() !== context.sessionManager.getSessionFile())
       throw new Error("Exact native session ownership is unavailable");
-    if (typeof session.hasAdmittedSubmission !== "boolean" || typeof session.hasPostPromptWork !== "boolean"
-      || typeof session.isBusyForSnapshot !== "boolean" || typeof session.isStreaming !== "boolean"
-      || typeof session.isCompacting !== "boolean" || typeof session.isDisposed !== "boolean"
-      || !Number.isSafeInteger(session.queuedMessageCount) || session.queuedMessageCount < 0
-      || typeof session.instanceKey !== "string" || !session.instanceKey
-      || typeof session.getAsyncJobTree !== "function"
-      || typeof session.getAsyncJobSnapshot !== "function" || typeof session.beginDispose !== "function"
-      || typeof session.abortCompaction !== "function" || typeof session.goalRuntime.pauseGoal !== "function"
-      || typeof session.waitForIdle !== "function" || typeof session.yieldQueue?.has !== "function"
-      || typeof session.sessionManager.ensureOnDisk !== "function" || typeof session.sessionManager.flushSync !== "function"
-      || typeof session.sessionManager.getLeafId !== "function"
-      || typeof session.settings.reloadFromDisk !== "function" || typeof session.settings.mirrorState !== "function"
-      || typeof session.settings.getModelRoles !== "function")
-      throw new Error("Installed OMP lacks required public native lifecycle capabilities");
     if (instanceKey !== undefined && session.instanceKey !== instanceKey)
       throw new Error("Native session instance changed within this managed Host");
     instanceKey ??= session.instanceKey;
@@ -243,30 +217,6 @@ export default function hostExtension(pi: ExtensionAPI): void {
       // An unavailable filesystem cannot prove a profile for shutdown or wake.
       if (!(error instanceof Error)) throw error;
     }
-  };
-  const workerMemoryProfileCurrent = ({ session, ref, id, file }: ReturnType<typeof exact>): boolean => {
-    if (!workerMemoryProfileBinding || !workerMemoryProfile || !file) return false;
-    const { root, paths } = workerMemoryProfile;
-    if (root.session !== session || root.ref !== ref || root.id !== id || root.file !== file) return false;
-    const { profile, discoveryEntry } = workerMemoryProfileBinding;
-    return matchesNativeProfile(paths, profile) && realpathSync(dirname(discoveryEntry)) === dirname(discoveryEntry)
-      && realpathSync(discoveryEntry) === file;
-  };
-  const currentWorkerMemory = (identity: ReturnType<typeof exact>) => {
-    const { session, file } = identity;
-    if (!memoryLaunch || !workerAttempt || !file || !workerMemoryProfileCurrent(identity)) return;
-    // Background native initialization must not delay Host startup or tools.
-    // Keep the attested root/profile even if there is not yet a live source.
-    if (!workerMemory && session.getMnemopiSessionState?.()) {
-      workerMemory = bindWorkerMemorySource(session, { encoded: memoryLaunch, file, attempt: workerAttempt,
-        directoryCurrent: () => {
-          const attested = workerCheckout;
-          return !!attested && "directory" in attested.pin
-            && matchesWorkerCheckoutDirectory(session.sessionManager.getCwd(), attested.pin, workerAttempt);
-        },
-      });
-    }
-    return workerMemory;
   };
   const snapshot = () => {
     const { session } = exact();
@@ -454,7 +404,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
       && !(ref.session instanceof pi.pi.AgentSession));
     const descendantsBusy = () => refs.some(ref => agents.has(ref.id) && ref.id !== pi.pi.MAIN_AGENT_ID
       && (registry.isRunning(ref) || ref.session instanceof pi.pi.AgentSession
-        && (pendingNativeWake(ref.session) || ref.session.hasAdmittedSubmission || ref.session.hasPostPromptWork
+        && (!isSessionSettled(ref.session) || ref.session.hasPostPromptWork
           || ref.session.isBusyForSnapshot || ref.session.yieldQueue.has() || deliveriesPending(ref.session))));
     const serviceOwners = new Set<string>();
     const liveGenerations = new Set<string>();
@@ -558,9 +508,8 @@ export default function hostExtension(pi: ExtensionAPI): void {
   };
   const localIdle = () => {
     const { session } = exact();
-    return !mutationHeld && !session.isDisposed && !session.isBusyForSnapshot && !session.isStreaming
-      && !session.isCompacting && !session.hasAdmittedSubmission && !session.hasPostPromptWork
-      && session.queuedMessageCount === 0 && !pendingNativeWake(session)
+    return !mutationHeld && !session.isDisposed && isSessionSettled(session)
+      && !session.isBusyForSnapshot && !session.hasPostPromptWork
       && !session.yieldQueue.has()
       && !session.getGoalModeState()?.enabled;
   };
@@ -667,7 +616,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
         interruptMode: session.interruptMode, sessionFile: session.sessionFile,
         sessionId: session.sessionId, sessionName: session.sessionName,
         autoCompactionEnabled: session.autoCompactionEnabled,
-        queuedMessageCount: session.queuedMessageCount, hasPendingAsyncWork: pendingNativeWake(session),
+        queuedMessageCount: session.queuedMessageCount, hasPendingAsyncWork: session.wakeSources !== undefined,
         isSettled: false,
         queuedMessages: { steering: [...queued.steering], followUp: [...queued.followUp], liveSteered: queued.liveSteered },
         todoPhases: session.getTodoPhases(), fastModeEnabled: session.isFastModeEnabled(),
@@ -769,56 +718,20 @@ export default function hostExtension(pi: ExtensionAPI): void {
         throw new Error("Worker result attachment is unavailable");
       return { ...ownerIdentity(identity), copy };
     }
-    if (command.type === "get_worker_memory") {
-      const { after, unchanged } = command;
-      if (!workerMemoryProfile || !isWorkerMemoryCursor(after) || (unchanged !== undefined && (after !== 0 || !isWorkerMemoryStamp(unchanged))))
-        throw new Error("Worker memory is unavailable");
-      const identity = exact();
-      const { session } = identity;
-      const run = runOrdinal;
-      const assertIdle = () => {
-        assertSameRoot(identity);
-        if (runOrdinal !== run || !localIdle() || session.isSessionTransitioning !== false
-          || session.isRunActive !== false || session.getPlanModeState()?.enabled || session.getPrewalkState?.())
-          throw new Error("session_busy");
-        if (!workerMemoryProfileCurrent(identity)) throw new Error("Worker memory profile changed");
-      };
-      assertIdle();
-      const source = currentWorkerMemory(identity);
-      if (!source) throw new Error("Worker memory is unavailable");
-      await source.verifyCheckout();
-      assertIdle();
-      const observed = source.page({ after, ...(unchanged !== undefined && { unchanged }) }, run > 0);
-      // The earlier worker probe alone cannot cover later Git changes while
-      // attached. Check again before releasing any native contents.
-      await source.verifyCheckout();
-      assertIdle();
-      observed.assertCurrent();
-      return { ...ownerIdentity(identity), page: observed.page };
-    }
     if (command.type === "snapshot") {
       const ownership = await owned();
       // The owner requires this first snapshot before opening its public socket.
       const prReviewPolicy = reviewCwd ? reviewPolicy(ownership.identity.session, reviewCwd) : undefined;
       if (!reviewCwd) loadedSuperkitPath ??= await verifyHostSuperkit(ownership.identity.session, selectedSuperkit);
       const { session, ref } = ownership.identity;
-      let workerMemoryControlVersion: 1 | undefined;
-      if (memoryLaunch && workerAttempt && workerMemoryProfileBinding && ownership.identity.file) {
+      if (workerMemoryProfileBinding && ownership.identity.file && !workerMemoryProfileAttempted) {
         try {
-          if (!workerMemoryProfileAttempted) {
-            workerMemoryProfileAttempted = true;
-            const { id, file } = ownership.identity;
-            const paths = await bindNativeProfile(pi.pi, {
-              agentDir: session.settings.getAgentDir(), id, file,
-            }, workerMemoryProfileBinding);
-            assertSameRoot(ownership.identity);
-            workerMemoryProfile = { root: ownership.identity, paths };
-          } else assertSameRoot(ownership.identity);
-          const source = currentWorkerMemory(ownership.identity);
-          if (source) {
-            source.validate();
-            workerMemoryControlVersion = 1;
-          }
+          workerMemoryProfileAttempted = true;
+          const { id, file } = ownership.identity;
+          await bindNativeProfile(pi.pi, {
+            agentDir: session.settings.getAgentDir(), id, file,
+          }, workerMemoryProfileBinding);
+          assertSameRoot(ownership.identity);
         } catch (error) {
           // An unavailable bank does not make ordinary observations unavailable.
           if (!(error instanceof Error)) throw error;
@@ -849,7 +762,6 @@ export default function hostExtension(pi: ExtensionAPI): void {
             ? session.effectiveServiceTier(session.model) ?? "none" : undefined,
         } : {}),
         journalCursorControlVersion: 1,
-        ...(workerMemoryControlVersion && { workerMemoryControlVersion }),
         ...(workerResults && { workerResultControlVersion: 1 }),
         ...(replyVoice?.available() ? { replyVoiceControlVersion: 2 } : {}),
         ...(running ? { headJobs: { running: running.map(job => job.id), awaitingOnly } } : {}),
@@ -1027,47 +939,20 @@ export default function hostExtension(pi: ExtensionAPI): void {
     const text = typeof content === "string" ? content : content.find(part => part.type === "text")?.text;
     if (text) workerResults.observeOwnerInput(text);
   });
-  const observeWorkerFact = (tool: string, ctx: ExtensionContext, observe: (source: NonNullable<typeof workerMemory>,
-    name: WorkerFactCarrier) => void, input?: unknown) => {
-    if (!workerMemoryProfile || (tool !== "retain" && tool !== "learn" && tool !== "bash" && tool !== "eval")
-      || ctx.agent.kind !== "main" || ctx.agent.id !== pi.pi.MAIN_AGENT_ID
-      || (!workerMemory && !canBeginWorkerFact(tool, input))) return;
-    try {
-      const identity = exact();
-      if (!isWorkerFactRoot(ctx, pi.pi.MAIN_AGENT_ID, identity.session.sessionManager)
-        || !identity.session.getAllToolInfos().some(info =>
-          info.name === tool && info.sourceInfo.source === "builtin" && info.sourceInfo.path === `<builtin:${tool}>`)) return;
-      const source = currentWorkerMemory(identity);
-      if (source) observe(source, tool);
-    } catch (error) {
-      // Attestation is optional and cannot change the native tool's outcome.
-      if (!(error instanceof Error)) throw error;
-      workerMemory?.clearFactStarts();
-    }
-  };
   pi.on("tool_execution_start", (event, ctx) => {
     if (ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID && ctx.sessionManager === context?.sessionManager)
       workerResults?.observe({ ...event });
-    observeWorkerFact(event.toolName, ctx, (source, tool) => source.startFact(tool, event.toolCallId, event.args), event.args);
   });
   pi.on("tool_execution_end", (event, ctx) => {
     if (ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID && ctx.sessionManager === context?.sessionManager)
       workerResults?.observe({ ...event });
-    observeWorkerFact(event.toolName, ctx, (source, tool) => source.finishFact(tool, event.toolCallId, !event.isError, event.result));
   });
   pi.on("agent_end", (_event, ctx) => {
-    if (ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID) workerMemory?.clearFactStarts();
     if (ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID && ctx.sessionManager === context?.sessionManager)
       workerResults?.finishRun();
   });
   pi.on("tool_call", async (event, ctx) => {
     if (reviewCwd) return { block: true, reason: "Static PR review does not execute tools" };
-    // Stock emits this only for dispatches the agent loop never saw, such as the Eval tool bridge.
-    const parent = event.parentToolCallId;
-    if (parent !== undefined && (event.toolName === "retain" || event.toolName === "learn"))
-      observeWorkerFact(event.toolName, ctx, (source, tool) => {
-        if (tool === "retain" || tool === "learn") source.startBridgedFact(tool, event.toolCallId, parent, event.input);
-      }, event.input);
     const input = event.input as Frame;
     if (event.toolName !== "bash") return;
     const name = serviceName(input.name);
@@ -1123,8 +1008,6 @@ export default function hostExtension(pi: ExtensionAPI): void {
       notDispatched ? "not_dispatched" : undefined);
   });
   pi.on("tool_result", async (event, ctx) => {
-    if (!event.isError)
-      observeWorkerFact(event.toolName, ctx, (source, toolName) => source.returnFact({ ...event, toolName }), event.input);
     const owner = serviceOwner(ctx);
     const key = JSON.stringify([owner, event.toolCallId]);
     const start = serviceStarts.get(key);
@@ -1159,7 +1042,6 @@ export default function hostExtension(pi: ExtensionAPI): void {
     if (server) return;
     context = ctx;
     const identity = exact();
-    pendingNativeWake(identity.session);
     // Check the actual stock session before materializing or appending to its journal.
     if (profileBinding) {
       if (!identity.file) throw new Error("Native Host did not open its prepared journal");
@@ -1227,7 +1109,6 @@ export default function hostExtension(pi: ExtensionAPI): void {
   });
   pi.on("session_shutdown", async () => {
     if (!context || context.agent.kind !== "main") return;
-    workerMemory?.close();
     server?.close();
     await fs.unlink(socketPath).catch(error => { if (error.code !== "ENOENT") throw error; });
   });

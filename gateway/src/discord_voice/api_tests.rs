@@ -1,5 +1,7 @@
 use super::*;
 use super::super::{Backend, Provider};
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::{WebSocketStream, tungstenite::{Message, http::header::AUTHORIZATION}};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, timeout};
@@ -172,7 +174,7 @@ async fn provider_close_is_bounded_and_drops_the_socket_without_a_late_result() 
         }
         timeout(Duration::from_secs(3), close).await??;
         if !acknowledge { assert!(started.elapsed() >= Duration::from_secs(2)); }
-        assert!(matches!(timeout(Duration::from_secs(1), peer.next()).await?, None | Some(Err(_))));
+        assert!(matches!(timeout(Duration::from_secs(1), peer.next()).await?, None | Some(Err(_)) | Some(Ok(Message::Close(_)))));
     }
     Ok(())
 }

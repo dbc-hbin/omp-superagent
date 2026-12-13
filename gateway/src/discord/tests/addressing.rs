@@ -195,10 +195,8 @@ async fn retryable_reply_lookup_prevents_catchup_from_exposing_later_messages() 
         mention("203", "<@71> later work"), reply("202", "reply without embedded material"), deleted,
     ]));
     let args = [parent(), json!("199")];
-    for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::SERVICE_UNAVAILABLE] {
-        respond(&responses, "/channels/88/messages/111", status, json!({"retry_after":0.1}));
-        assert!(hub.effect("fetchAfter", &args).await.is_err());
-    }
+    respond(&responses, "/channels/88/messages/111", StatusCode::SERVICE_UNAVAILABLE, Value::Null);
+    assert!(hub.effect("fetchAfter", &args).await.is_err());
     let mut crossed_source = bot_message();
     crossed_source["guild_id"] = json!("78");
     respond(&responses, "/channels/88/messages/111", StatusCode::OK, crossed_source);

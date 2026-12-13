@@ -41,7 +41,7 @@ async fn slack_repair_claims_only_original_text_and_authorized_slash() {
         }
     }).await.unwrap();
     fixture.hub.ready.send_replace(true);
-    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"before-ready"}));
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"before-ready","payload":{}}));
     assert!(fixture.store.claim_repair().unwrap().is_none());
 
     let mut replay = command("replay", 1, "!repair close");
@@ -77,7 +77,7 @@ async fn slack_repair_claims_only_original_text_and_authorized_slash() {
     mirror["envelope_id"] = json!("mirror");
     mirror["payload"]["event"]["subtype"] = json!("thread_broadcast");
     send(&mut peer, mirror).await;
-    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"mirror"}));
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"mirror","payload":{}}));
     let lookup = fixture.called("conversations.replies").await;
     assert_eq!(lookup["ts"], root);
     assert_eq!(lookup["oldest"], text["payload"]["event"]["ts"]);
@@ -132,7 +132,7 @@ async fn native_and_thread_commands_preserve_arguments_and_distinct_sources() {
     event["payload"]["event"]["ts"] = json!("1000.000002");
     event["payload"]["event"]["thread_ts"] = json!("1000.000001");
     send(&mut peer, event).await;
-    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"thread"}));
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"thread","payload":{}}));
     let thread_row = fixture
         .store
         .next(Some(native_row.sequence + 1))

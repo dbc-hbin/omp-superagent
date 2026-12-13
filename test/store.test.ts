@@ -2353,24 +2353,19 @@ describe("durable coordination store", () => {
     expect(store.approvals().map(approval => approval.id)).toEqual(["permission", "ordinary-question"]);
   });
 
-  test("pending approvals retain admission order and only hold the affected workers", () => {
+  test("pending approvals retain admission order and keep HEAD awake", () => {
     const { store } = fixture();
     admitLane(store);
     store.settle("source-lane", "done");
     const first = approval("z-first", "lane"), second = approval("a-second", "main");
     store.putApproval(first);
     expect(store.hasHeadSleepWork()).toBe(true);
-    expect(store.hasWorkerMemoryHold("lane")).toBe(true);
-    expect(store.hasWorkerMemoryHold("another-lane")).toBe(false);
     store.putApproval(second);
     expect(store.approvals().map(row => row.id)).toEqual([first.id, second.id]);
     expect(store.approvals("main").map(row => row.id)).toEqual([second.id]);
-    expect(store.hasWorkerMemoryHold("another-lane")).toBe(true);
     expect(store.resolveApproval(second.id, 0, "answered")).toBe(true);
-    expect(store.hasWorkerMemoryHold("another-lane")).toBe(false);
     expect(store.resolveApproval(first.id, 0, "cancelled")).toBe(true);
     expect(store.hasHeadSleepWork()).toBe(false);
-    expect(store.hasWorkerMemoryHold("lane")).toBe(false);
   });
 
   test("approval identity survives restart and duplicate answer/cancellation resolves exactly once", async () => {

@@ -50,8 +50,9 @@ class ContextHost implements RuntimeHost {
   private readonly listeners = new Set<(frame: Record<string, unknown>) => void>();
   readonly state: RuntimeState;
   constructor(sessionFile: string) {
+    const model = { provider: "fixture", id: "capable" };
     this.state = { sessionId: `native:${sessionFile}`, sessionFile, settingsScope: "session", hostPid: process.pid,
-      model: { provider: "fixture", id: "capable" }, isSettled: true, isStreaming: false,
+      model, laneModelAvailable: model, journalCursorVersion: 1, isSettled: true, isStreaming: false,
       pendingUiRequests: [], hasOwnedRunningWork: false, hasPendingAsyncWork: false, goal: null };
   }
   readonly client = {
@@ -63,6 +64,7 @@ class ContextHost implements RuntimeHost {
   async request(command: Record<string, unknown>, _id?: string): Promise<unknown> {
     switch (command.type) {
       case "get_entries": return { success: true, data: { entries: [], leafId: null } };
+      case "get_journal_cursor": return { success: true, data: { leafId: null } };
       case "get_available_models": return { success: true, data: { models: [{ provider: "fixture", id: "capable" }] } };
       case "prompt":
         this.prompts.push(command);

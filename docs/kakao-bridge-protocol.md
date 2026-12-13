@@ -4,12 +4,19 @@
 [Operations guide (English)](OPERATIONS.en.md#24-kakaotalk-local-bridge-owner-one-to-one-only) ·
 [Reference bridge](../scripts/kakao-reference-bridge.ts) · [Adapter](../gateway/src/kakao.rs)
 
-KakaoTalk has no bot API. The Gateway's `kakao` adapter therefore never signs in to
-Kakao, stores no Kakao credentials and never contacts Kakao servers. It talks to a
+The Gateway's `kakao` adapter never signs in to Kakao, stores no Kakao credentials
+and never contacts Kakao servers. It talks to a
 **bridge** that the operator runs on the same machine. The bridge owns whatever Kakao
 session or client automation the operator chooses. Superagent does not ship one: the
 repository contains only a [reference bridge](../scripts/kakao-reference-bridge.ts)
 with an in-memory inbox for tests and local demos.
+
+Kakao now documents a separate [Bot API](https://developers.kakao.com/docs/ko/bot/common)
+with bot credentials, bot conversation identifiers and partner enrollment. Its
+[gateway](https://developers.kakao.com/docs/ko/bot/gateway) is a different protocol;
+it cannot consume this adapter's existing personal-chat bridge credentials or
+delivery receipts. The local bridge contract is therefore retained. CommonMark
+parsing for outgoing text is delegated to `pulldown-cmark`.
 
 > **Terms of service risk.** Automating a personal KakaoTalk account is not an
 > official Kakao integration. It can violate Kakao's terms of service and may lead to

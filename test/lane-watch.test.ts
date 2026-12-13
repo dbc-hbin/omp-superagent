@@ -280,7 +280,7 @@ test("head stop and untrack suppress pending delivery; fresh registration does n
 
 function runtimeFixture({ store, config }: Pick<ReturnType<typeof fixture>, "store" | "config">, assertRoute?: Messenger["assertRoute"]) {
   const state: RuntimeState = { sessionFile: hostPaths(config, "main").sessionFile, sessionId: "native-head",
-    isSettled: true, isStreaming: false, hasOwnedRunningWork: false, pendingUiRequests: [], goal: null };
+    journalCursorVersion: 1, isSettled: true, isStreaming: false, hasOwnedRunningWork: false, pendingUiRequests: [], goal: null };
   const prompts: Record<string, unknown>[] = [];
   const sent: OutputRecord[] = [];
   const errors: unknown[] = [];
@@ -294,6 +294,7 @@ function runtimeFixture({ store, config }: Pick<ReturnType<typeof fixture>, "sto
     exited: new Promise(() => {}),
     async request(command, id) {
       if (command.type === "get_entries") return { success: true, data: { entries: [], leafId: null } };
+      if (command.type === "get_journal_cursor") return { success: true, data: { leafId: null } };
       if (command.type !== "prompt" || !id) throw new Error(`Unexpected native request: ${String(command.type)}`);
       requestId = id;
       prompts.push(command);

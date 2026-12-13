@@ -21,8 +21,9 @@ class ApprovalHost implements RuntimeHost {
   readonly state: RuntimeState;
 
   constructor(sessionFile: string, sessionId: string, pending: Record<string, unknown>[] = []) {
+    const model = { provider: "fixture", id: "chat" };
     this.state = {
-      sessionFile, sessionId, hostPid: process.pid, model: { provider: "fixture", id: "chat" },
+      sessionFile, sessionId, hostPid: process.pid, model, laneModelAvailable: model, journalCursorVersion: 1,
       settingsScope: "session", isSettled: pending.length === 0, isStreaming: false,
       hasOwnedRunningWork: false, pendingUiRequests: pending,
     };
@@ -36,6 +37,7 @@ class ApprovalHost implements RuntimeHost {
   };
 
   async request(command: Record<string, unknown>): Promise<unknown> {
+    if (command.type === "get_journal_cursor") return { success: true, data: { leafId: null } };
     if (command.type === "get_available_models")
       return { success: true, data: { models: [{ ...this.state.model, kind: "chat" }] } };
     throw new Error(`Unexpected recovery command: ${command.type}`);

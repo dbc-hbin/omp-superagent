@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::{
     Json, Router,
-    body::{Body, to_bytes},
+    body::to_bytes,
     extract::{Request, State as AxumState},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -83,12 +83,11 @@ type DmPostReceipts = Arc<SyncMutex<VecDeque<DmPostReceipt>>>;
 
 enum DmPostReceipt {
     Held(&'static str, oneshot::Receiver<()>),
-    Streaming429 { started: oneshot::Sender<()>, finish: oneshot::Receiver<()> },
 }
 
 async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> Response {
-    let path = request.uri().path().to_owned();
-    let target = request.uri().to_string();
+    let path = request.uri().path().strip_prefix("/api/v10").unwrap().to_owned();
+    let target = request.uri().to_string().strip_prefix("/api/v10").unwrap().to_owned();
     let method = request.method().as_str().to_owned();
     let authorized = request
         .headers()
@@ -110,7 +109,10 @@ async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> R
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let override_response = fixture.responses.lock().unwrap().get(&target).cloned();
-    if let Some((status, value)) = override_response {
+    if let Some((status, mut value)) = override_response {
+        if status.is_client_error() && value.get("code").is_some() && value.get("message").is_none() {
+            value["message"] = json!("Fixture Discord API rejection");
+        }
         let hold_receipt = method == "POST" && path == "/channels/99/messages" && status == StatusCode::TOO_MANY_REQUESTS;
         if method == "POST" && matches!(path.as_str(), "/users/@me/channels" | "/channels/99/messages") {
             fixture.emitted.send((path, body)).unwrap();
@@ -123,29 +125,16 @@ async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> R
         {
             drop(fixture.emitted.send((path, Value::Null)));
         }
-        let retry_after = value["retry_after_header"].as_str().map(|delay| delay.parse().unwrap());
+        let retry_after = value["retry_after_header"].as_str().map(str::to_owned)
+            .or_else(|| value["retry_after"].as_f64().map(|delay| delay.to_string()))
+            .map(|delay| delay.parse().unwrap());
         let receipt = if hold_receipt { fixture.dm_post_receipts.lock().unwrap().pop_front() } else { None };
-        let mut response = match receipt {
-            Some(DmPostReceipt::Streaming429 { started, finish }) => {
-                let mut first = value.to_string();
-                let tail = first.split_off(1);
-                let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(first)])
-                    .chain(futures_util::stream::once(async move {
-                        let _ = started.send(());
-                        let _ = finish.await;
-                        Ok(tail)
-                    }));
-                (status, Body::from_stream(stream)).into_response()
-            }
-            held => {
-                if let Some(DmPostReceipt::Held(_, receipt)) = held {
-                    let _ = receipt.await;
-                }
-                (status, Json(value)).into_response()
-            }
-        };
+        if let Some(DmPostReceipt::Held(_, receipt)) = receipt { let _ = receipt.await; }
+        let mut response = (status, Json(value)).into_response();
         if let Some(header) = retry_after {
             response.headers_mut().insert("retry-after", header);
+            response.headers_mut().insert("x-ratelimit-scope", "shared".parse().unwrap());
+            response.headers_mut().insert("x-ratelimit-bucket", "fixture-bucket".parse().unwrap());
         }
         return response;
     }
@@ -201,7 +190,7 @@ async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> R
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             if content.starts_with("reject") {
-                return (StatusCode::BAD_REQUEST, Json(json!({"code":50035}))).into_response();
+                return (StatusCode::BAD_REQUEST, Json(json!({"code":50035,"message":"Invalid request"}))).into_response();
             }
             if content.starts_with("deadline first") {
                 time::sleep(Duration::from_secs(12)).await;
@@ -245,7 +234,7 @@ async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> R
             fixture.emitted.send((path.to_owned(), body)).unwrap();
             return StatusCode::NO_CONTENT.into_response();
         }
-        _ => return (StatusCode::NOT_FOUND, Json(json!({"code":10003}))).into_response(),
+        _ => return (StatusCode::NOT_FOUND, Json(json!({"code":10003,"message":"Unknown Channel"}))).into_response(),
     };
     Json(result).into_response()
 }
@@ -266,9 +255,13 @@ async fn gateway_login(listener: &TcpListener) -> (FixtureSocket, Value) {
     let (stream, _) = listener.accept().await.unwrap();
     let mut ws = accept_async(stream).await.unwrap();
     wire(&mut ws, json!({"op":10,"d":{"heartbeat_interval":60_000}})).await;
-    let packet =
-        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-    (ws, packet)
+    loop {
+        let packet: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        if packet["op"] != 1 { return (ws, packet); }
+        // SDK heartbeats continue while its IDENTIFY queue waits for a slot.
+        wire(&mut ws, json!({"op":11,"d":null})).await;
+    }
 }
 
 async fn identify(listener: &TcpListener, voice: bool) -> FixtureSocket {
@@ -402,7 +395,7 @@ async fn discord_fixture_with_http(mut config: Value, store: &Arc<Store>, dm_pos
         let mut config = config.clone();
         config["tokenEnv"] = json!("DISCORD_TOKEN");
         let mut rest = Rest::new(ctx.http.clone(), "offline-token".to_owned())?;
-        rest.api.clone_from(&api);
+        rest.set_api(api.clone());
         let rest = Arc::new(rest);
         let voice = config.get("voice")
             .map(|_| Voice::new(&config, ctx.clone(), Arc::clone(&rest)))
@@ -538,7 +531,7 @@ async fn discord_review_table_posts_stacked_markdown_in_order_without_touching_c
         "재리뷰 요약\n| PR | 재리뷰 결과 | 상태 |\n| --- | --- | ---: |\n\
         | [#40 · Discord 진행 보고]({}) | {} | 완료 |\n\
         | [#41 · 채널별 병렬 전송]({}) | {} | 보류 \\| 확인 |\n{code}",
-        link(40), review.trim_end(), link(41), review.trim_end(),
+        link(40), review.trim_end().replace('|', "\\|"), link(41), review.trim_end().replace('|', "\\|"),
     );
     assert!(source.encode_utf16().count() > 2_000);
     hub.effect("send", &[json!({"id":"review-table","route":route,"text":source})])
@@ -1113,6 +1106,7 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
     assert!(observed.try_recv().is_err());
 
     wire(&mut socket, json!({"op":7})).await;
+    drop(socket);
     let (mut resumed, resume) = time::timeout(Duration::from_secs(5), gateway_login(&ws)).await.unwrap();
     assert_eq!(resume["op"], 6);
     assert_eq!(resume["d"]["session_id"], "test-session");
@@ -1135,6 +1129,7 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
     assert_eq!(event(&hub, &store).await["input"]["messageId"], "207");
     assert_eq!(event(&hub, &store).await, json!({"kind":"reconnect"}));
     wire(&mut resumed, json!({"op":9,"d":false})).await;
+    drop(resumed);
     let _identified = time::timeout(Duration::from_secs(12), identify(&ws, false)).await.unwrap();
     let gap = event(&hub, &store).await;
     assert_eq!(gap["historyRecovery"], true);

@@ -1,0 +1,3637 @@
+{
+  "generated_at_utc": "2026-12-13T15:56:04.125611+00:00",
+  "worktree": "/Users/hanbinnoh/Documents/omp-superagent-debloat",
+  "branch": "debloat/moonshot-20261213",
+  "methodology": {
+    "extensions": [
+      ".mjs",
+      ".py",
+      ".rs",
+      ".sh",
+      ".sql",
+      ".ts"
+    ],
+    "dependency_and_lockfile_lines_excluded": true,
+    "inline_tests_included_in_source_totals": true,
+    "outside_test_directory_is_not_pure_production": true,
+    "coverage": "Every counted authored source file has a responsibility family. This is an inventory and mechanism-ownership audit, not a formal proof of every statement."
+  },
+  "snapshots": [
+    {
+      "label": "original",
+      "ref": "9b831e82b1d773530657f7dc40eecb1fc2b2e719",
+      "files": 607,
+      "lines": 189384,
+      "source_sha256": "da85551d57d831ac201df704d71c05fc2ea4cd09a9d6f28b7d17afcaf1531d0e",
+      "test_directory_lines": 78228,
+      "identified_verification_file_lines": 89956,
+      "outside_test_directory_lines": 111156
+    },
+    {
+      "label": "before_sdk_surface",
+      "ref": "dc331d3",
+      "files": 589,
+      "lines": 175782,
+      "source_sha256": "f379bd89cdb71a48b96e37f3c261a54a96e09316592d2f5d86c461222f2601cc",
+      "test_directory_lines": 65963,
+      "identified_verification_file_lines": 81206,
+      "outside_test_directory_lines": 109819
+    },
+    {
+      "label": "working",
+      "ref": null,
+      "files": 579,
+      "lines": 170003,
+      "source_sha256": "6716e5f3b7f1125ddd9cd8d9098094cfeef17727fc2a4803c7e97640aa0f7b2e",
+      "test_directory_lines": 64792,
+      "identified_verification_file_lines": 79858,
+      "outside_test_directory_lines": 105211
+    }
+  ],
+  "change": {
+    "this_pass_removed_lines": 5779,
+    "cumulative_removed_lines": 19381,
+    "cumulative_reduction_percent": 10.233705064841804,
+    "target_reduction_percent": 50,
+    "target_reached": false
+  },
+  "families": {
+    "cli_config": {
+      "files": 4,
+      "lines": 1143
+    },
+    "coordination_store": {
+      "files": 23,
+      "lines": 6225
+    },
+    "cron": {
+      "files": 3,
+      "lines": 1008
+    },
+    "discord_transport": {
+      "files": 32,
+      "lines": 8653
+    },
+    "discord_voice": {
+      "files": 20,
+      "lines": 5284
+    },
+    "gateway_coordination": {
+      "files": 36,
+      "lines": 7705
+    },
+    "gateway_custody": {
+      "files": 21,
+      "lines": 8022
+    },
+    "gateway_operator": {
+      "files": 6,
+      "lines": 1139
+    },
+    "github_pr": {
+      "files": 14,
+      "lines": 2817
+    },
+    "group_policy": {
+      "files": 4,
+      "lines": 834
+    },
+    "kakao_bridge": {
+      "files": 2,
+      "lines": 1619
+    },
+    "lane_policy": {
+      "files": 9,
+      "lines": 1131
+    },
+    "messaging": {
+      "files": 10,
+      "lines": 811
+    },
+    "native_coordination": {
+      "files": 17,
+      "lines": 13092
+    },
+    "native_custody": {
+      "files": 20,
+      "lines": 7418
+    },
+    "native_memory": {
+      "files": 2,
+      "lines": 160
+    },
+    "native_session": {
+      "files": 30,
+      "lines": 5728
+    },
+    "operator": {
+      "files": 7,
+      "lines": 809
+    },
+    "packaging": {
+      "files": 11,
+      "lines": 1275
+    },
+    "routing": {
+      "files": 3,
+      "lines": 807
+    },
+    "sdk_bridge": {
+      "files": 5,
+      "lines": 573
+    },
+    "slack_transport": {
+      "files": 21,
+      "lines": 5256
+    },
+    "telegram_transport": {
+      "files": 18,
+      "lines": 3975
+    },
+    "verification": {
+      "files": 234,
+      "lines": 79858
+    },
+    "worker_custody": {
+      "files": 27,
+      "lines": 4661
+    }
+  },
+  "unassigned": [],
+  "files": [
+    {
+      "path": "gateway/build.rs",
+      "lines": 41,
+      "family": "packaging",
+      "sha256": "af42f4b2064c1caf96fa12f3cabaf734a735b265a491731379c44debbbb121ce"
+    },
+    {
+      "path": "gateway/examples/discord-format.rs",
+      "lines": 37,
+      "family": "verification",
+      "sha256": "cad0cf2126f3756d1ebc413f610a5107140cb2f1d3e4c2ca9d169db293e686c7"
+    },
+    {
+      "path": "gateway/examples/gateway-differential.rs",
+      "lines": 254,
+      "family": "verification",
+      "sha256": "743c70f9593a7ff213ff3c590ee0803eb6debc2835b5c35018fedbe04f39cb09"
+    },
+    {
+      "path": "gateway/examples/gateway-lifecycle-fixture.rs",
+      "lines": 421,
+      "family": "verification",
+      "sha256": "109a447d431cd6c84029abf36134539c6b6044eeef82193857ba1b51829e9d8e"
+    },
+    {
+      "path": "gateway/examples/messenger-contract.rs",
+      "lines": 33,
+      "family": "verification",
+      "sha256": "1ff1d42e0c1623106eb13ede71f49d910765b65b70568996c53fd4120641e6d2"
+    },
+    {
+      "path": "gateway/examples/operator-loopback.rs",
+      "lines": 10,
+      "family": "verification",
+      "sha256": "f18ac13f6055d614f0101794a421b48c78ac18423fc39bd37ac3c96e11b7e4b4"
+    },
+    {
+      "path": "gateway/src/adapter.rs",
+      "lines": 631,
+      "family": "gateway_coordination",
+      "sha256": "3d69d0427ba4e5e8411fe94c2664983c907f27b77eea463a2c2d01778489e92b"
+    },
+    {
+      "path": "gateway/src/commands.rs",
+      "lines": 72,
+      "family": "gateway_coordination",
+      "sha256": "1578fb05a48ac07517cc5700689a374aa0320148badf1bbdc508b3d3714950c4"
+    },
+    {
+      "path": "gateway/src/daemon.rs",
+      "lines": 104,
+      "family": "gateway_coordination",
+      "sha256": "9336499a534ff50d5fa6878f153bbcea70dad0c8cc0b50916ae2def78223b40f"
+    },
+    {
+      "path": "gateway/src/discord.rs",
+      "lines": 407,
+      "family": "discord_transport",
+      "sha256": "66feea7040aeccd1a647f8120e04c1175b63bf33783e80490c7feef156075105"
+    },
+    {
+      "path": "gateway/src/discord/addressing.rs",
+      "lines": 190,
+      "family": "discord_transport",
+      "sha256": "49e4e6a9ff5e91503cbdfe39c6a08abbb4ed0a668842da169ba676239d123c5c"
+    },
+    {
+      "path": "gateway/src/discord/approvals.rs",
+      "lines": 330,
+      "family": "discord_transport",
+      "sha256": "1f3eced42ea456e1420034a11e43650878628cfac762ee0a8133f9b0c263c514"
+    },
+    {
+      "path": "gateway/src/discord/cards.rs",
+      "lines": 298,
+      "family": "discord_transport",
+      "sha256": "ff3c99bebb0a521f352f16ded3d65a66c179798f4892e5517beef82f85203d05"
+    },
+    {
+      "path": "gateway/src/discord/collaboration.rs",
+      "lines": 146,
+      "family": "discord_transport",
+      "sha256": "aa3b7eec4873aeb6a0f9889f7117fa9f7b934aae24f635a8c0e31b92eb1c273e"
+    },
+    {
+      "path": "gateway/src/discord/commands.rs",
+      "lines": 135,
+      "family": "discord_transport",
+      "sha256": "7c0153637e0aee3dc1975b01e43ff93574c56ed49352d6a08d7c2f3a69968896"
+    },
+    {
+      "path": "gateway/src/discord/dialogs.rs",
+      "lines": 67,
+      "family": "discord_transport",
+      "sha256": "a31061c983887e53620a6dd80bc5dcd657d4637fa3a67e9556475d9aaca6345c"
+    },
+    {
+      "path": "gateway/src/discord/dispatch.rs",
+      "lines": 255,
+      "family": "discord_transport",
+      "sha256": "2ada90861818bff9f406a422ecb8803d8196281d6c80997c36d53f2930de7afe"
+    },
+    {
+      "path": "gateway/src/discord/dispatch/ordered.rs",
+      "lines": 163,
+      "family": "discord_transport",
+      "sha256": "e0bceaa6c32590efd2d61aec022ca46651ee34f7a5695fd5d0f85650e4a5a231"
+    },
+    {
+      "path": "gateway/src/discord/embeds.rs",
+      "lines": 407,
+      "family": "discord_transport",
+      "sha256": "62d047448f209fbbe9191adc25b0b46dd26e9688fbdfbe72952a698996974a3f"
+    },
+    {
+      "path": "gateway/src/discord/ingress.rs",
+      "lines": 485,
+      "family": "discord_transport",
+      "sha256": "22a0f37454acad8290079d931a0d31eb7689a2469c625ab4be150e8978e4e62b"
+    },
+    {
+      "path": "gateway/src/discord/ingress/history.rs",
+      "lines": 111,
+      "family": "discord_transport",
+      "sha256": "6d7110d1063d99fb063807a2ec73acac76ba755e212e9b71a8b54f61c5205761"
+    },
+    {
+      "path": "gateway/src/discord/login.rs",
+      "lines": 33,
+      "family": "discord_transport",
+      "sha256": "8ac4f77e9d7b7941c1f8bf3e25105d1ec4b6ff82ffc6a83dd398ba2934ce275e"
+    },
+    {
+      "path": "gateway/src/discord/markdown.rs",
+      "lines": 322,
+      "family": "discord_transport",
+      "sha256": "ae4766e654850a2c039d97f282429c98352cc192dbc3c4517db9edef5c395d5d"
+    },
+    {
+      "path": "gateway/src/discord/markdown_tests.rs",
+      "lines": 249,
+      "family": "verification",
+      "sha256": "d65482f5d9a2417765a0c9b523d7c64170bdee134cd08cdbfb148fea5a7f0c27"
+    },
+    {
+      "path": "gateway/src/discord/message_source.rs",
+      "lines": 182,
+      "family": "discord_transport",
+      "sha256": "dd10d19f1875ea272c25c9b570ce66cefe4e41407e49f69efbe6141526e6df04"
+    },
+    {
+      "path": "gateway/src/discord/model.rs",
+      "lines": 317,
+      "family": "discord_transport",
+      "sha256": "679c0e07ebada41076dd44965600c3daec8a0c540ef48c562d28a68dfc442b3b"
+    },
+    {
+      "path": "gateway/src/discord/outputs.rs",
+      "lines": 464,
+      "family": "discord_transport",
+      "sha256": "beab8b0ac9a1d191043404f531a3e1866e6961b3db9192ac74d75b3fc36df184"
+    },
+    {
+      "path": "gateway/src/discord/pending.rs",
+      "lines": 269,
+      "family": "discord_transport",
+      "sha256": "844c8a3f499511d24af1c6de03906859b31348aede888aefcdc7f42cb887c532"
+    },
+    {
+      "path": "gateway/src/discord/pending/drain.rs",
+      "lines": 107,
+      "family": "discord_transport",
+      "sha256": "f97a3498f7d1eaa8b4840de76a510bff10635f2fb659cc0ab851cf4f03300d0b"
+    },
+    {
+      "path": "gateway/src/discord/permissions.rs",
+      "lines": 91,
+      "family": "discord_transport",
+      "sha256": "93d34c2be94619aa15537a8f3dfdc3b7a758f7d029fac4c1cb8e21c520148ed3"
+    },
+    {
+      "path": "gateway/src/discord/picker.rs",
+      "lines": 117,
+      "family": "discord_transport",
+      "sha256": "16c5023f0642d4e6d9868eeaea9ef5f9c597a7267f94c9ae213bcd638f8a0bbe"
+    },
+    {
+      "path": "gateway/src/discord/presence.rs",
+      "lines": 196,
+      "family": "discord_transport",
+      "sha256": "7f091e55de80a24f91f9220fd54fbc239f0f0c06b52e9f1dee3cab1f253da545"
+    },
+    {
+      "path": "gateway/src/discord/purposes.rs",
+      "lines": 255,
+      "family": "discord_transport",
+      "sha256": "801051ad2354330f69e0e34bdb0b159224376f05c4262d02bc3b1ffde1e01979"
+    },
+    {
+      "path": "gateway/src/discord/releases.rs",
+      "lines": 276,
+      "family": "discord_transport",
+      "sha256": "15f07ac903d596ffdf3075054a9fa1bc86e3c608d351709670b2cec1d71d5ec4"
+    },
+    {
+      "path": "gateway/src/discord/releases/publication.rs",
+      "lines": 165,
+      "family": "discord_transport",
+      "sha256": "0d46b1122e7f57cc112816c7f9ee481694fa0d534737d95bf12172a8274edf7a"
+    },
+    {
+      "path": "gateway/src/discord/releases/selection.rs",
+      "lines": 103,
+      "family": "discord_transport",
+      "sha256": "eeee9bf1ce4bf96eeecfbc88a7bf5cca6f25afaecfa155ef3829a8be0a542a97"
+    },
+    {
+      "path": "gateway/src/discord/responses.rs",
+      "lines": 374,
+      "family": "discord_transport",
+      "sha256": "6c3f681a4b8b949461dc187818444d90396ce6300cb03331299fc0480fd650ce"
+    },
+    {
+      "path": "gateway/src/discord/rest.rs",
+      "lines": 177,
+      "family": "discord_transport",
+      "sha256": "b827f61923f33d8a327bfc5e7c96cbd60f4a6bdca60ee2d1fd058777acd1d5fd"
+    },
+    {
+      "path": "gateway/src/discord/socket.rs",
+      "lines": 103,
+      "family": "discord_transport",
+      "sha256": "77e81efd9e07dee658a6b22cb0a5df9e5d04e1cd264ab668ba576fb78649edeb"
+    },
+    {
+      "path": "gateway/src/discord/supervisor.rs",
+      "lines": 111,
+      "family": "discord_transport",
+      "sha256": "2d754083b5714999587de6c417bb7f8973066f4d80d2dec615c17206d27a766b"
+    },
+    {
+      "path": "gateway/src/discord/tests.rs",
+      "lines": 1510,
+      "family": "discord_transport",
+      "sha256": "71e53b77f7e47230e975f9eaff0730e919c1c1d30dd9b73fe133d7c897fa1134"
+    },
+    {
+      "path": "gateway/src/discord/tests/addressing.rs",
+      "lines": 596,
+      "family": "verification",
+      "sha256": "8c8c3a019abea8bc4847f574ae550b89056b0497255407f09f221577a3648e96"
+    },
+    {
+      "path": "gateway/src/discord/tests/addressing_authority.rs",
+      "lines": 184,
+      "family": "verification",
+      "sha256": "27d0e25e3eec00e6b031befe627ce0ae2265d31250e0ae66ed8e727b6195d0cf"
+    },
+    {
+      "path": "gateway/src/discord/tests/addressing_recovery.rs",
+      "lines": 251,
+      "family": "verification",
+      "sha256": "16f606b8ba174e2a5abf28a768353781577220603d82e5889055b625da8ab601"
+    },
+    {
+      "path": "gateway/src/discord/tests/approval_contracts.rs",
+      "lines": 528,
+      "family": "verification",
+      "sha256": "bf499d5c66925279ad1a0bab47851020d73ad9cff93ff27b60474655fd762d12"
+    },
+    {
+      "path": "gateway/src/discord/tests/collaboration.rs",
+      "lines": 273,
+      "family": "verification",
+      "sha256": "f7c0a3b98456568685f4a7dc909b176d41b795ba8efef5acb3d194c497d34a93"
+    },
+    {
+      "path": "gateway/src/discord/tests/commands.rs",
+      "lines": 214,
+      "family": "verification",
+      "sha256": "996b2190109d65647773e985ee10ab681dbb56ead1c72aa37a2e2d00b76e4802"
+    },
+    {
+      "path": "gateway/src/discord/tests/download_contracts.rs",
+      "lines": 133,
+      "family": "verification",
+      "sha256": "bf9e340dd9a8b1667c41fe9a67e11c204ec18d48b9d6434956271f7a704ddd6f"
+    },
+    {
+      "path": "gateway/src/discord/tests/history_gap.rs",
+      "lines": 150,
+      "family": "verification",
+      "sha256": "dd72dee23da309e9c6eadb08c855095d8b8cdc2930b4a9cb65cd1335892fa84c"
+    },
+    {
+      "path": "gateway/src/discord/tests/model_picker.rs",
+      "lines": 381,
+      "family": "verification",
+      "sha256": "697c242404419ce5eed5a0aecd06f35612e59929e8f7d792b2599c9c260f90b8"
+    },
+    {
+      "path": "gateway/src/discord/tests/presence.rs",
+      "lines": 252,
+      "family": "verification",
+      "sha256": "0a30683512080546f478ec17e48ec8aaceef1c657d10a752ffd0297ec81f497f"
+    },
+    {
+      "path": "gateway/src/discord/tests/presence_harness.rs",
+      "lines": 157,
+      "family": "verification",
+      "sha256": "0d0979f04ff042369a7ea974db14c8c368d2b050b01de406389733100d78dce5"
+    },
+    {
+      "path": "gateway/src/discord/tests/releases.rs",
+      "lines": 409,
+      "family": "verification",
+      "sha256": "d3c8771990f963dc7de34131c44271f68f98b041eb773d06c4a836979ded5874"
+    },
+    {
+      "path": "gateway/src/discord/tests/thread_contracts.rs",
+      "lines": 333,
+      "family": "verification",
+      "sha256": "197b7fb3382c07cf3ff04ff22c28f03eaab5e79c24942edd773ede7c95320fd9"
+    },
+    {
+      "path": "gateway/src/discord/tests/work_threads.rs",
+      "lines": 188,
+      "family": "verification",
+      "sha256": "737a271cec51451e27e9506b580002b7ece17d9251068521a2210b4e2545b830"
+    },
+    {
+      "path": "gateway/src/discord/threads.rs",
+      "lines": 487,
+      "family": "discord_transport",
+      "sha256": "c6b77a600fb389bacba17c85281049fe2d912d677d777b33875db01f63d00327"
+    },
+    {
+      "path": "gateway/src/discord_voice.rs",
+      "lines": 443,
+      "family": "discord_voice",
+      "sha256": "f2143d970ff9aa3feefccf700c2f526b97f4cf3929ca08d95b0976e8e24e07b3"
+    },
+    {
+      "path": "gateway/src/discord_voice/api.rs",
+      "lines": 172,
+      "family": "discord_voice",
+      "sha256": "21afcf0b389a5518b188bb0490b075830873b0f8a85e12c93678d8fb51984c81"
+    },
+    {
+      "path": "gateway/src/discord_voice/api_tests.rs",
+      "lines": 180,
+      "family": "verification",
+      "sha256": "d1f9c9eef464382f7b38ebef60c430d65dc892347452fe4a926ba209502ff660"
+    },
+    {
+      "path": "gateway/src/discord_voice/delegation.rs",
+      "lines": 266,
+      "family": "discord_voice",
+      "sha256": "ff42f7d56c9e8b94f1319ba6d9a97cbf1612c7d03616eb063478be2c3f72e665"
+    },
+    {
+      "path": "gateway/src/discord_voice/draft.rs",
+      "lines": 230,
+      "family": "discord_voice",
+      "sha256": "9fa864a60dbf9daa56af9d92bd0f95655e3e4a2e173896623895ad6f7f845613"
+    },
+    {
+      "path": "gateway/src/discord_voice/draft_tests.rs",
+      "lines": 283,
+      "family": "verification",
+      "sha256": "96b7adf7b5e3af4a56a1377214486a0605486918d17174ea48780558b3167c6a"
+    },
+    {
+      "path": "gateway/src/discord_voice/link.rs",
+      "lines": 202,
+      "family": "discord_voice",
+      "sha256": "a9fe3a8dcd750fe38523a098901538efbc5e28d22c21a6053facbe5d22638129"
+    },
+    {
+      "path": "gateway/src/discord_voice/media.rs",
+      "lines": 97,
+      "family": "discord_voice",
+      "sha256": "8c91440a6ccbf034c0c877f74a82e29d3c39ab35c1ed1d01a4571640c9032765"
+    },
+    {
+      "path": "gateway/src/discord_voice/policy.rs",
+      "lines": 326,
+      "family": "discord_voice",
+      "sha256": "7b5c3dd69f38ab367c864eb97829ac855d200e79f2e5c60804a60ed989f8e987"
+    },
+    {
+      "path": "gateway/src/discord_voice/policy_tests.rs",
+      "lines": 86,
+      "family": "verification",
+      "sha256": "53f7c6b1e8504aa510e0620112c04e3f1505755e66491282ee77599552955179"
+    },
+    {
+      "path": "gateway/src/discord_voice/provider.rs",
+      "lines": 134,
+      "family": "discord_voice",
+      "sha256": "4211d32311dafc8a5ed6caf9c333903067ee99ced1c29b0980a909c81fda6693"
+    },
+    {
+      "path": "gateway/src/discord_voice/session.rs",
+      "lines": 428,
+      "family": "discord_voice",
+      "sha256": "36b8a86c3f5bddb4b7357325158b6f67b4ddb61f066b4d85d2933bc93b291eb7"
+    },
+    {
+      "path": "gateway/src/discord_voice/session_contract_tests.rs",
+      "lines": 349,
+      "family": "verification",
+      "sha256": "56c434f844eafd4f13a935424b552d47885246ce620da0bb3d93f114f990b6bc"
+    },
+    {
+      "path": "gateway/src/discord_voice/subscription.rs",
+      "lines": 172,
+      "family": "discord_voice",
+      "sha256": "bb9b3e7732f6246e4c938a1e3d231a069131410eb2708ef06831eb69b180f1a1"
+    },
+    {
+      "path": "gateway/src/discord_voice/subscription/auth.rs",
+      "lines": 314,
+      "family": "discord_voice",
+      "sha256": "72b79b6010904c1d22bde2ff30e239fe1fd08643058d9274c430d165b3ff29cb"
+    },
+    {
+      "path": "gateway/src/discord_voice/subscription/auth/account.rs",
+      "lines": 235,
+      "family": "discord_voice",
+      "sha256": "ec61b01560c18db9311868417c7ea6e103a5732b8844834070166296303aaffe"
+    },
+    {
+      "path": "gateway/src/discord_voice/subscription/auth/rpc.rs",
+      "lines": 160,
+      "family": "discord_voice",
+      "sha256": "b2272d7398dd305eb44fb43dd0fa8f2c2baafc5d72366c97232d38be8eda75d4"
+    },
+    {
+      "path": "gateway/src/discord_voice/subscription/auth/tests.rs",
+      "lines": 347,
+      "family": "discord_voice",
+      "sha256": "b9ee321b7e03498c05dfd0f3b4b39cc1a52e38d7b04d4290f28d3d0fa0130d4f"
+    },
+    {
+      "path": "gateway/src/discord_voice/subscription/control.rs",
+      "lines": 644,
+      "family": "discord_voice",
+      "sha256": "15615a1561231d07e25e81c91d8834658aa39e1a7e8a620b56fdc10dbb9ca147"
+    },
+    {
+      "path": "gateway/src/discord_voice/subscription/control_tests.rs",
+      "lines": 521,
+      "family": "verification",
+      "sha256": "d3417c0ff05d403e74175850de5d1d5191478a28346d9e8e85482b6e8a24f05f"
+    },
+    {
+      "path": "gateway/src/discord_voice/subscription/rtc.rs",
+      "lines": 286,
+      "family": "discord_voice",
+      "sha256": "7a029e700b9c6bfaae7ba85b413c90174be4474c1de51832088af593ae4b5f50"
+    },
+    {
+      "path": "gateway/src/discord_voice/subscription/rtc_audio.rs",
+      "lines": 272,
+      "family": "discord_voice",
+      "sha256": "80710e38b716cb0eb7ee588603e5d0d830c2e77a88cde644b7db9d19f5b38473"
+    },
+    {
+      "path": "gateway/src/discord_voice/subscription/rtc_reorder.rs",
+      "lines": 149,
+      "family": "discord_voice",
+      "sha256": "d1160657d44383cf0017d32f710f86279bbe30cf80478613c38b099639636909"
+    },
+    {
+      "path": "gateway/src/discord_voice/subscription/rtc_tests.rs",
+      "lines": 306,
+      "family": "verification",
+      "sha256": "a524c8c4c7a6b095dfbe3afb4f6316d94a992c3c0daceca40bc9b045649b69e4"
+    },
+    {
+      "path": "gateway/src/discord_voice/subscription/rtc_transport.rs",
+      "lines": 201,
+      "family": "discord_voice",
+      "sha256": "e98bc6e0a421b017617c9148f25f9f63f636b86edf130306ced1ccd3c2307a4e"
+    },
+    {
+      "path": "gateway/src/discord_voice/subscription/tests.rs",
+      "lines": 206,
+      "family": "discord_voice",
+      "sha256": "5456cbc94b840847c16addb85d6f7301d3655e6245af7010b9deba35e5388213"
+    },
+    {
+      "path": "gateway/src/group.rs",
+      "lines": 265,
+      "family": "gateway_coordination",
+      "sha256": "f49f29a1385f43ff41a32cf0cdaabfc6df076e52680c9f9d6815960f9b847f33"
+    },
+    {
+      "path": "gateway/src/kakao.rs",
+      "lines": 857,
+      "family": "kakao_bridge",
+      "sha256": "da0ce64407e9f8b9ac780c0dd3e23feab17378d729fe48db936a9430414c6f7f"
+    },
+    {
+      "path": "gateway/src/kakao/tests.rs",
+      "lines": 762,
+      "family": "kakao_bridge",
+      "sha256": "b7ba5372f6b8090ffd529f2b1a8d3fea1a4ff07bd588996d349a3cd94a1084fb"
+    },
+    {
+      "path": "gateway/src/lib.rs",
+      "lines": 19,
+      "family": "gateway_coordination",
+      "sha256": "3c66fdbd7ad1021e3e71c17de1e9cc80e6c31224be9dd57f611754b83cf20e33"
+    },
+    {
+      "path": "gateway/src/lifecycle.rs",
+      "lines": 405,
+      "family": "gateway_custody",
+      "sha256": "8f202a3f179eb4d802c60fcb8dd2dfeb613bdfca0910b19fc1351a804760995d"
+    },
+    {
+      "path": "gateway/src/lifecycle/config.rs",
+      "lines": 402,
+      "family": "gateway_custody",
+      "sha256": "fd14386ea8006911a6b72c776c1de18a470faf7716834ea41a159c7b464b6a9c"
+    },
+    {
+      "path": "gateway/src/lifecycle/fs.rs",
+      "lines": 166,
+      "family": "gateway_custody",
+      "sha256": "2234fa4523924d7db3db5699689dd7bd44fc05adc0215c1da5eb79463fdd59de"
+    },
+    {
+      "path": "gateway/src/lifecycle/handoff.rs",
+      "lines": 438,
+      "family": "gateway_custody",
+      "sha256": "cf82ac40025fef8d6a07f41da8e9f08844fa32a51480cb9f1d7957a32be67629"
+    },
+    {
+      "path": "gateway/src/lifecycle/hibernation.rs",
+      "lines": 200,
+      "family": "gateway_custody",
+      "sha256": "085f7255161bec56c125c9c2308a4a537ba5117fee4e697a963f83e57ead708a"
+    },
+    {
+      "path": "gateway/src/lifecycle/host_launch.rs",
+      "lines": 892,
+      "family": "gateway_custody",
+      "sha256": "d38da8a09cecc9c630cc0fa1d34e89fecdff73da61c6b85dd348a8bebd76e22f"
+    },
+    {
+      "path": "gateway/src/lifecycle/host_rpc.rs",
+      "lines": 381,
+      "family": "gateway_custody",
+      "sha256": "ad17a35911aedfe909db1e88be8bfdc95a0e4dbb83404eb529dec78162b8b57e"
+    },
+    {
+      "path": "gateway/src/lifecycle/launch_files.rs",
+      "lines": 184,
+      "family": "gateway_custody",
+      "sha256": "c2adb9d0f9b862f732ffebff693dc331b54e072534986f4389b1221229f5b2bb"
+    },
+    {
+      "path": "gateway/src/lifecycle/maintenance.rs",
+      "lines": 80,
+      "family": "gateway_custody",
+      "sha256": "eb4f874266da33660565835095b8f1f5f28cd4776bdb80009b00d6eea083d463"
+    },
+    {
+      "path": "gateway/src/lifecycle/managed_super.rs",
+      "lines": 318,
+      "family": "gateway_custody",
+      "sha256": "ec6fd22428c1468576600ded232dc50e63f0a62cefc49e35259488025ab4cbfe"
+    },
+    {
+      "path": "gateway/src/lifecycle/process.rs",
+      "lines": 90,
+      "family": "gateway_custody",
+      "sha256": "ccce179cae1ca9de3805fd5054b5e1d283037093322424bcd06cb19be5646dbe"
+    },
+    {
+      "path": "gateway/src/lifecycle/repair_action.rs",
+      "lines": 299,
+      "family": "gateway_custody",
+      "sha256": "dfb03dcf5c622dff2b14e401b989316192f000ef59e7400fe9b8170a2cec452c"
+    },
+    {
+      "path": "gateway/src/lifecycle/repair_session.rs",
+      "lines": 1643,
+      "family": "gateway_custody",
+      "sha256": "6d4d2473eddb97ffc0a8612f5fe749b66d29bbc01a2913779afc26221aeca23f"
+    },
+    {
+      "path": "gateway/src/lifecycle/restart_record.rs",
+      "lines": 239,
+      "family": "gateway_custody",
+      "sha256": "563ab96c2dd0bb44abf66b7b337449567d40b275e582d2b8d5ccab741b4b0cbb"
+    },
+    {
+      "path": "gateway/src/lifecycle/restart_service.rs",
+      "lines": 446,
+      "family": "gateway_custody",
+      "sha256": "01921b75e2884af5cfe88465f3fe3bad7ccb2909d3faa85b4f70c25fe5e15570"
+    },
+    {
+      "path": "gateway/src/lifecycle/rotation.rs",
+      "lines": 255,
+      "family": "gateway_custody",
+      "sha256": "ebd27337a818ba032982019cf0ce8b1f88c6a009591666be14a6059f3817d01b"
+    },
+    {
+      "path": "gateway/src/lifecycle/rotation_plan.rs",
+      "lines": 300,
+      "family": "gateway_custody",
+      "sha256": "934f0b00959d80b26895b6098ea0c9e006c08898e134e423dfc0d5be06724ed6"
+    },
+    {
+      "path": "gateway/src/lifecycle/rpc_wire.rs",
+      "lines": 77,
+      "family": "gateway_custody",
+      "sha256": "80b0d3ab21bae3260a7cd371e381c2551b689286c4481accb72f8d9ddcfbb309"
+    },
+    {
+      "path": "gateway/src/lifecycle/stock_ops.rs",
+      "lines": 314,
+      "family": "gateway_custody",
+      "sha256": "0c52d638d9bde6d4260c210d1d82b7f265ae0856a252ed27360c829b562ace16"
+    },
+    {
+      "path": "gateway/src/lifecycle/supervision.rs",
+      "lines": 566,
+      "family": "gateway_custody",
+      "sha256": "0c48a236fd51d1498e27146fef6118be80f6c3ca0646f49c5226bf435a542258"
+    },
+    {
+      "path": "gateway/src/lifecycle/wake_retry.rs",
+      "lines": 327,
+      "family": "gateway_custody",
+      "sha256": "aa257391993ed8d14cda4de6225389d9420298a5b8cc6b553b642e4db346f55c"
+    },
+    {
+      "path": "gateway/src/main.rs",
+      "lines": 182,
+      "family": "gateway_coordination",
+      "sha256": "36dffad828820c4c0f77c82f24362198954be79716db3771c0fcfbd74e2b678d"
+    },
+    {
+      "path": "gateway/src/native_dialog.rs",
+      "lines": 206,
+      "family": "gateway_coordination",
+      "sha256": "d771583df97446fd2621b5d6b109b35db8c008904df5430207538c903f55d21e"
+    },
+    {
+      "path": "gateway/src/operator/discord.rs",
+      "lines": 285,
+      "family": "gateway_operator",
+      "sha256": "2bf0bf36ef7f9ee51bbbaf4f6b131da61fb1eb405b655320537a1715e3bcf71c"
+    },
+    {
+      "path": "gateway/src/operator/mod.rs",
+      "lines": 138,
+      "family": "gateway_operator",
+      "sha256": "d59a8075c11d5b542dbcf5ca1c7350cdeec76ebb6dad7037368846ac3c330ea9"
+    },
+    {
+      "path": "gateway/src/operator/slack.rs",
+      "lines": 185,
+      "family": "gateway_operator",
+      "sha256": "4bac24ecf493e2350f2a2c304a2d96a032c96b49d7c9af2fe691b8f6770ad4e5"
+    },
+    {
+      "path": "gateway/src/operator/slack/api.rs",
+      "lines": 67,
+      "family": "gateway_operator",
+      "sha256": "726ef8c9f18788beb12ec63c8901aaaf8a83c01dcce15d2273fe83a661114896"
+    },
+    {
+      "path": "gateway/src/operator/slack/manifest.rs",
+      "lines": 217,
+      "family": "gateway_operator",
+      "sha256": "e5beb1e52f0ced843106698d34acea4b31a5e512a2b829343ab2bbc1dac98f3c"
+    },
+    {
+      "path": "gateway/src/operator/telegram.rs",
+      "lines": 247,
+      "family": "gateway_operator",
+      "sha256": "e78761fb5d9619011d43302056deae092d68a9953675d10e38de1bfe33b87e95"
+    },
+    {
+      "path": "gateway/src/picker.rs",
+      "lines": 496,
+      "family": "gateway_coordination",
+      "sha256": "9607286eef2e052ab467f5b310b47bb7e4e918f6d30a3d38ac69cb9fc62c16ce"
+    },
+    {
+      "path": "gateway/src/picker/tests.rs",
+      "lines": 237,
+      "family": "gateway_coordination",
+      "sha256": "551794dfd756741b9af2986d71a93c7236cf898e1c6b116cb24774b5ca0a1724"
+    },
+    {
+      "path": "gateway/src/picker/view.rs",
+      "lines": 168,
+      "family": "gateway_coordination",
+      "sha256": "56a47fcf08e3131f92e5603d45e232a4d48dc8f3b293330e6083b8bce24e9884"
+    },
+    {
+      "path": "gateway/src/release.rs",
+      "lines": 41,
+      "family": "gateway_coordination",
+      "sha256": "e1f45d0b65bf9b533d98f9fbd442aebd526d5d83a6fc06b58f48e0cb0180fc40"
+    },
+    {
+      "path": "gateway/src/result_attachment.rs",
+      "lines": 168,
+      "family": "gateway_coordination",
+      "sha256": "8fff9048ca95b6e9ab126c934e0e1df813d3a4f0ff39dcac6b26eb4670d1780a"
+    },
+    {
+      "path": "gateway/src/result_attachment/stage.rs",
+      "lines": 320,
+      "family": "gateway_coordination",
+      "sha256": "d8fa38e5e8921abe6f103e09a9e644aa80b8e53c7bc6a1c1e39091a2154d9ea7"
+    },
+    {
+      "path": "gateway/src/result_attachment/stage/source.rs",
+      "lines": 115,
+      "family": "gateway_coordination",
+      "sha256": "47c9456c7487de365698d8274e6cd282014870d2251ac53e7f63a5a0cb844e53"
+    },
+    {
+      "path": "gateway/src/sdk.rs",
+      "lines": 145,
+      "family": "sdk_bridge",
+      "sha256": "c6342ae9c1c10ca6da47749246ca7d6be88620fd1b77f5c8f880118428c6ac7a"
+    },
+    {
+      "path": "gateway/src/server.rs",
+      "lines": 248,
+      "family": "gateway_coordination",
+      "sha256": "abdc6dcddcc57bd100bfcaed13079c2886197025fadb2429b62d180d1827c969"
+    },
+    {
+      "path": "gateway/src/server/attachments.rs",
+      "lines": 224,
+      "family": "gateway_coordination",
+      "sha256": "1ec7479e4be6c9d68b0bd048d5d4ec621835c56b4fbe1590f2737d5c5d8ca8ba"
+    },
+    {
+      "path": "gateway/src/server/attachments/spool.rs",
+      "lines": 222,
+      "family": "gateway_coordination",
+      "sha256": "6e23ad5b93c16541829db92b275e247163df67bb2d43451dee286f43f1ccc308"
+    },
+    {
+      "path": "gateway/src/server/attachments/spool/recovery.rs",
+      "lines": 144,
+      "family": "gateway_coordination",
+      "sha256": "2954cc3c043202278d6573fb6482774f5cbed6b1f9696f730e9975a6fe47f179"
+    },
+    {
+      "path": "gateway/src/server/effects.rs",
+      "lines": 381,
+      "family": "gateway_coordination",
+      "sha256": "7156d301b5edfece5b83267d1eb704652c39a201f7191febf982bf0cd0a26f00"
+    },
+    {
+      "path": "gateway/src/server/events.rs",
+      "lines": 316,
+      "family": "gateway_coordination",
+      "sha256": "fc98ee0630f6344356e8e53c9fd7592a25d5cf48a6847aedaf76b1a42bcc68fb"
+    },
+    {
+      "path": "gateway/src/server/protocol.rs",
+      "lines": 322,
+      "family": "gateway_coordination",
+      "sha256": "d455ae9844f5dde92b80058e871326bf7d53081e71c6c897c4e94b677ac9ffc4"
+    },
+    {
+      "path": "gateway/src/server/repair.rs",
+      "lines": 516,
+      "family": "gateway_coordination",
+      "sha256": "89068923334a90fa30726a247645aba8252beb86f40a8e073fd95ab5d462f9f4"
+    },
+    {
+      "path": "gateway/src/server/repair/control_tests.rs",
+      "lines": 183,
+      "family": "verification",
+      "sha256": "3cd4e99bde42f269a35156d870bf0833a0ccfe002244c1ff7746a5832a66ba6d"
+    },
+    {
+      "path": "gateway/src/server/repair/tests.rs",
+      "lines": 490,
+      "family": "gateway_coordination",
+      "sha256": "ee3aa3e760983720694adafbcdfda5e65cf707e46d0f115dd2f503dd296ff618"
+    },
+    {
+      "path": "gateway/src/server/restart.rs",
+      "lines": 202,
+      "family": "gateway_coordination",
+      "sha256": "b99e90d40e159d0015c672baa385053716c629e4384f2bb6fa9f4decd9004177"
+    },
+    {
+      "path": "gateway/src/server/slack_context.rs",
+      "lines": 25,
+      "family": "gateway_coordination",
+      "sha256": "e9db1f72c50b9ff7508009e92ebf8700740e21318b5aaa1870e10ae30d52ec3e"
+    },
+    {
+      "path": "gateway/src/server/tests.rs",
+      "lines": 188,
+      "family": "gateway_coordination",
+      "sha256": "e8c4de0329116abc67d67cac2461a2365533359a2ffa943293e963f7676980ef"
+    },
+    {
+      "path": "gateway/src/server/tests/attachment_recovery.rs",
+      "lines": 81,
+      "family": "verification",
+      "sha256": "73572b057b6e02bd2b107c286347b0feb49aa28e3693b97a603e47e7ce97c5d4"
+    },
+    {
+      "path": "gateway/src/server/tests/attachments.rs",
+      "lines": 327,
+      "family": "verification",
+      "sha256": "3912f66ca2a9ab50395a2ba602102ae0fda5bc38642051c501c05d2e111922e9"
+    },
+    {
+      "path": "gateway/src/server/tests/group.rs",
+      "lines": 211,
+      "family": "verification",
+      "sha256": "6178fbdf65d5aacdfc532f14cb38f49a4be63e852b7f21b73e106ff13999e47e"
+    },
+    {
+      "path": "gateway/src/server/tests/restart.rs",
+      "lines": 147,
+      "family": "verification",
+      "sha256": "ad851e2be6e20b1fa58125e5102d10c3d59703dbda8b336ce80f04d22bce0914"
+    },
+    {
+      "path": "gateway/src/server/tests/result_attachment.rs",
+      "lines": 139,
+      "family": "verification",
+      "sha256": "c1cc7e95a5db9b109ffcd0b71b3a3b41ec50c72f62a8ffb034a0c946717c7605"
+    },
+    {
+      "path": "gateway/src/server/tests/slack_receipts.rs",
+      "lines": 86,
+      "family": "verification",
+      "sha256": "73cca6b95170f22068f8c2ffc401564cae3f84b22f0a68324007ed2b8e9f7958"
+    },
+    {
+      "path": "gateway/src/server/transport.rs",
+      "lines": 277,
+      "family": "gateway_coordination",
+      "sha256": "34355e2fea462c3cd07b6a8b3915063dc3537e442e112e39251dbf4acb2aeaa8"
+    },
+    {
+      "path": "gateway/src/server/transport/private_paths.rs",
+      "lines": 63,
+      "family": "gateway_coordination",
+      "sha256": "5108cc6857dfb1bbacada64c827dcb7f54b68b80bea4dc6735a66793e07c9927"
+    },
+    {
+      "path": "gateway/src/server/transport/socket_tests.rs",
+      "lines": 55,
+      "family": "verification",
+      "sha256": "c3cdff0acd55f8dc0f7e7560dc35f07733c4559a2888947833c228fa27a178ea"
+    },
+    {
+      "path": "gateway/src/slack.rs",
+      "lines": 254,
+      "family": "slack_transport",
+      "sha256": "246f108c5de67da00e24d6bd15bd50ba924b0e0ab376e5c4093f8f891a674708"
+    },
+    {
+      "path": "gateway/src/slack/api.rs",
+      "lines": 400,
+      "family": "slack_transport",
+      "sha256": "379bfc4c2dc138bc180222f4bcb069eaa89e4bd86daf4014cfbed62a9b09f611"
+    },
+    {
+      "path": "gateway/src/slack/card_tests.rs",
+      "lines": 744,
+      "family": "verification",
+      "sha256": "2d755d8297ccb667de00912b5ff50cf05db830678b2a70c57acfc5045426d2e0"
+    },
+    {
+      "path": "gateway/src/slack/cards.rs",
+      "lines": 344,
+      "family": "slack_transport",
+      "sha256": "63128e2fc028be77460855176c5c7ba36a95dd9f314ead039b2ff4ec12ecd719"
+    },
+    {
+      "path": "gateway/src/slack/cards/dialog.rs",
+      "lines": 197,
+      "family": "slack_transport",
+      "sha256": "2067d1ae468afb9961f203531bf18ff0a73b50e31fb593f6b5e9b275c79e4fc8"
+    },
+    {
+      "path": "gateway/src/slack/cards/interaction.rs",
+      "lines": 370,
+      "family": "slack_transport",
+      "sha256": "52d1ec47e458d9ca31db9cf5a6ae59a88714419f7021780b54c952de785b2a18"
+    },
+    {
+      "path": "gateway/src/slack/cards/presentation.rs",
+      "lines": 242,
+      "family": "slack_transport",
+      "sha256": "0794f4e5208d313869c6623e5d86782dba2f344351062fbb145445de15ccd4b6"
+    },
+    {
+      "path": "gateway/src/slack/cards/remote.rs",
+      "lines": 210,
+      "family": "slack_transport",
+      "sha256": "0b712ce583a51e1739f3eb3007e73acfd89eaec7339e2245be1c0a48af168fdc"
+    },
+    {
+      "path": "gateway/src/slack/command_tests.rs",
+      "lines": 181,
+      "family": "verification",
+      "sha256": "aeab0cce5eeec48a24877f71281b69c04bf2426504f888c8f56173e38b10a49b"
+    },
+    {
+      "path": "gateway/src/slack/commands.rs",
+      "lines": 192,
+      "family": "slack_transport",
+      "sha256": "7d1d878e485f6e3bfff967e8d568cf377d4e19d24e2e6b17dbff180a3f0f9f15"
+    },
+    {
+      "path": "gateway/src/slack/context.rs",
+      "lines": 25,
+      "family": "slack_transport",
+      "sha256": "2980a0dccc5626144037a32b420bc95ec1b2ca0d45c79115feaf7cef371446b4"
+    },
+    {
+      "path": "gateway/src/slack/context_tests.rs",
+      "lines": 137,
+      "family": "verification",
+      "sha256": "74d15be94a55b21d91f145a457e20e877ec3704eb70abbd3539486a6fe44185a"
+    },
+    {
+      "path": "gateway/src/slack/group_tests.rs",
+      "lines": 99,
+      "family": "verification",
+      "sha256": "05074f8511623b31e934e9a266036b084d1c036ccf3645ae673f96a19dd41254"
+    },
+    {
+      "path": "gateway/src/slack/history.rs",
+      "lines": 292,
+      "family": "slack_transport",
+      "sha256": "fce51cc1d43dd02c7a15858ba724f2c3cd46c425488087af6de7ef8dd51c5b6b"
+    },
+    {
+      "path": "gateway/src/slack/history_contract_tests.rs",
+      "lines": 114,
+      "family": "verification",
+      "sha256": "43f3700e221b4ff3f4c80d66f63c581dad7471c6a243910aabd61270fc60df9d"
+    },
+    {
+      "path": "gateway/src/slack/ingress.rs",
+      "lines": 417,
+      "family": "slack_transport",
+      "sha256": "91e2ffa5ea73a217c61ff4380a87081b0875b84663d11758bd5cc48a2bfee083"
+    },
+    {
+      "path": "gateway/src/slack/ingress_addressing.rs",
+      "lines": 387,
+      "family": "slack_transport",
+      "sha256": "8885cd6d685622feabe0390542eda08c80bb8350146d5c18e95f25978f9eefb8"
+    },
+    {
+      "path": "gateway/src/slack/ingress_parity_tests.rs",
+      "lines": 558,
+      "family": "verification",
+      "sha256": "13c58c7f117c7538e9d8c34a1f25dc1f96b58bc4d6556cfe77085de0ed21835b"
+    },
+    {
+      "path": "gateway/src/slack/ingress_tests.rs",
+      "lines": 90,
+      "family": "verification",
+      "sha256": "aa9af62717091541ad41b0db254b8c26064cf3c4bedc6764baefb34fe62ed85a"
+    },
+    {
+      "path": "gateway/src/slack/ingress_workspace_tests.rs",
+      "lines": 509,
+      "family": "verification",
+      "sha256": "1f68273f86e2124a8fc04ba77b2645d01ca92fdd4f453b068df3e060c85c0a43"
+    },
+    {
+      "path": "gateway/src/slack/media.rs",
+      "lines": 335,
+      "family": "slack_transport",
+      "sha256": "9728ae59bddf90685d54079ac6f15015d046827e196e1cb08bfe72bb26bab1b1"
+    },
+    {
+      "path": "gateway/src/slack/media_tests.rs",
+      "lines": 39,
+      "family": "verification",
+      "sha256": "e57512a0c2e896cc59e3f82ed830b624e390e6d85acc9bfb6ec918b2e946bcc1"
+    },
+    {
+      "path": "gateway/src/slack/output.rs",
+      "lines": 354,
+      "family": "slack_transport",
+      "sha256": "3f312191a966fbcc7b761ed6ea516052a6731a2230b857def368af6ddc9436f5"
+    },
+    {
+      "path": "gateway/src/slack/output_blocks.rs",
+      "lines": 158,
+      "family": "slack_transport",
+      "sha256": "9a9ecec68fed71692fe955b30687eb405779c119d43dd8e6755a7f0604833e29"
+    },
+    {
+      "path": "gateway/src/slack/output_cards.rs",
+      "lines": 230,
+      "family": "slack_transport",
+      "sha256": "b3682116c59723fca81611c854e46d6d61c58c41c15ee9290d2bfce246134a0c"
+    },
+    {
+      "path": "gateway/src/slack/output_tests.rs",
+      "lines": 412,
+      "family": "verification",
+      "sha256": "c0e88a6cc642a6784115961b1ee46ce02313172690fdde90f4dd43d628b2c5fa"
+    },
+    {
+      "path": "gateway/src/slack/picker.rs",
+      "lines": 194,
+      "family": "slack_transport",
+      "sha256": "fef9cc24cb00e019e5e63933af14dd4d209592f7b3f54136dace0d681af47a73"
+    },
+    {
+      "path": "gateway/src/slack/picker_tests.rs",
+      "lines": 319,
+      "family": "verification",
+      "sha256": "66161f03e1c24c945f8a6e5652c9b5c659aae59714ebe404357917d1257a9a19"
+    },
+    {
+      "path": "gateway/src/slack/result_attachment_tests.rs",
+      "lines": 42,
+      "family": "verification",
+      "sha256": "1f8dd61a7061d91a5265f745514c230ed19e7778e3adaea3e3ab5675eda87305"
+    },
+    {
+      "path": "gateway/src/slack/socket.rs",
+      "lines": 179,
+      "family": "slack_transport",
+      "sha256": "f879acc308be30b66d0db8f10235c354c73d94f2cb8a7e56c0b47cc7b42481bb"
+    },
+    {
+      "path": "gateway/src/slack/socket_dispatch.rs",
+      "lines": 187,
+      "family": "slack_transport",
+      "sha256": "c89733b7fea69b5a0c5415cc331bcccf8c382933f125c99c6fdac71b2d3ce6cb"
+    },
+    {
+      "path": "gateway/src/slack/socket_tests.rs",
+      "lines": 734,
+      "family": "verification",
+      "sha256": "e4438fd223af4a4ab7d561bbba418e050cbe1c32a2399880126dc29c031a154a"
+    },
+    {
+      "path": "gateway/src/slack/thread.rs",
+      "lines": 111,
+      "family": "slack_transport",
+      "sha256": "8eaac3cc64217d1ca0666d2eabeb7234d99138c423db398eac543fd7452b752a"
+    },
+    {
+      "path": "gateway/src/slack/thread_tests.rs",
+      "lines": 154,
+      "family": "verification",
+      "sha256": "08aea744e0c3d2189425193aa90217e45c9cda3fa381638807f23f78c16a67c7"
+    },
+    {
+      "path": "gateway/src/slack/transport_contract_tests.rs",
+      "lines": 218,
+      "family": "verification",
+      "sha256": "9caf45a99d8d1f7e5edd5989527348471ab30d7e478691329e8603abb194f14c"
+    },
+    {
+      "path": "gateway/src/slack/wire.rs",
+      "lines": 178,
+      "family": "slack_transport",
+      "sha256": "5b9028c0c90b4caf355b1c4e29f5fa5211b50bd76cb22c03f53bdde7c4cf2037"
+    },
+    {
+      "path": "gateway/src/store.rs",
+      "lines": 389,
+      "family": "coordination_store",
+      "sha256": "4918cf2fb9476a44e0886a08e1ca02d590bafa2f7099f2575a26f30247ef7a01"
+    },
+    {
+      "path": "gateway/src/store/discord_intake.rs",
+      "lines": 119,
+      "family": "coordination_store",
+      "sha256": "313ed34c99431a456b5602f5ed57ea89f392d08c359622d0ff791b63dc6747c2"
+    },
+    {
+      "path": "gateway/src/store/discord_peers.rs",
+      "lines": 147,
+      "family": "coordination_store",
+      "sha256": "6356b71901ce679f5c1793e90cb96f2a4c500c74f821441337650e8b63c30801"
+    },
+    {
+      "path": "gateway/src/store/discord_presence.rs",
+      "lines": 267,
+      "family": "coordination_store",
+      "sha256": "8662f853d3c25e80b7a875634cd882ebe66c718b2a2fbc7aed21e9239e858efc"
+    },
+    {
+      "path": "gateway/src/store/hibernation.rs",
+      "lines": 166,
+      "family": "coordination_store",
+      "sha256": "1adde0cfcaf0cf74af292730c3c33b218f6d89d41865fdc35bc3a7e59135f1c8"
+    },
+    {
+      "path": "gateway/src/store/ingress.rs",
+      "lines": 731,
+      "family": "coordination_store",
+      "sha256": "79f9dd597306f900e1c92d0e05f3bf5888615f3eb7b17649fec2afe8ba673ff3"
+    },
+    {
+      "path": "gateway/src/store/ingress/add_attempted_at.sql",
+      "lines": 4,
+      "family": "coordination_store",
+      "sha256": "57799f124379d7b86de09493a8da5b89ca31dfc40327a8adfa4627a241b9ccb9"
+    },
+    {
+      "path": "gateway/src/store/ingress/discord_release.rs",
+      "lines": 96,
+      "family": "coordination_store",
+      "sha256": "3913549da3f209d3c1a480765861d7518cb6465b82d30935ca5997a7196461ef"
+    },
+    {
+      "path": "gateway/src/store/ingress/history.rs",
+      "lines": 108,
+      "family": "coordination_store",
+      "sha256": "2828ef61628bdc13fd01cbff18b326c954865962d5452e860f0c942037a4aed6"
+    },
+    {
+      "path": "gateway/src/store/ingress/recovery.rs",
+      "lines": 38,
+      "family": "coordination_store",
+      "sha256": "3d905c2d953c379e52c0a54e698afeda03a776be7622f35bba10ea51b3afc55e"
+    },
+    {
+      "path": "gateway/src/store/ingress/recovery_next.sql",
+      "lines": 10,
+      "family": "coordination_store",
+      "sha256": "b4601a27229e4618bf45b8ea3edbf86d95f8341681ec7b7086753e8b5732d5d9"
+    },
+    {
+      "path": "gateway/src/store/ingress/recovery_rank.sql",
+      "lines": 28,
+      "family": "coordination_store",
+      "sha256": "b6ab74613ce963af6a91ddff6d052c4bba05f2b92f7973a15d4a31b36bbd37cf"
+    },
+    {
+      "path": "gateway/src/store/ingress/recovery_upgrade.sql",
+      "lines": 7,
+      "family": "coordination_store",
+      "sha256": "443bcaee9b291c48ad295784e0082107788e36db13847894133548e01085a8ab"
+    },
+    {
+      "path": "gateway/src/store/ingress/recovery_whitespace.sql",
+      "lines": 1,
+      "family": "coordination_store",
+      "sha256": "bac33757171fd574c75ea431617c7d4423997cacb48ebb239dbdb18db5715770"
+    },
+    {
+      "path": "gateway/src/store/ingress/repair_claim_tests.rs",
+      "lines": 71,
+      "family": "verification",
+      "sha256": "af9746f9cff481ee9e6f29182e555ebd45eafe2b127ddd390769d33cb9d9a574"
+    },
+    {
+      "path": "gateway/src/store/ingress/slack.rs",
+      "lines": 149,
+      "family": "coordination_store",
+      "sha256": "1ede41b0b8f9dd7113b9bf1f675a2dc33f5d10691fd6fbfc97055281d4db6506"
+    },
+    {
+      "path": "gateway/src/store/purpose_request.rs",
+      "lines": 76,
+      "family": "coordination_store",
+      "sha256": "86416f5456bc637ef79ed42493a7e8c3dd4724b8bc11a02b004d8ff0e246734b"
+    },
+    {
+      "path": "gateway/src/store/restart.rs",
+      "lines": 283,
+      "family": "coordination_store",
+      "sha256": "55bd90b2e357728efe5bf2c51e204bb00b32d770331ed975a81bfe8471379391"
+    },
+    {
+      "path": "gateway/src/store/rotation.rs",
+      "lines": 98,
+      "family": "coordination_store",
+      "sha256": "06dcc8ab74e6497ed452c905b0892cae6c424beeec26c8ecc808e6259a5e2dde"
+    },
+    {
+      "path": "gateway/src/store/schema.sql",
+      "lines": 12,
+      "family": "coordination_store",
+      "sha256": "d05c379985b7a5127110f4d0ba58f4be062932f2d64f4ebc1747f00e3a4d4fbf"
+    },
+    {
+      "path": "gateway/src/store/slack_context.rs",
+      "lines": 115,
+      "family": "coordination_store",
+      "sha256": "6dfdadce37d2cb3cd5a7744f35f09d429d7e093e77ec1a7ec59586b0eb974d46"
+    },
+    {
+      "path": "gateway/src/store/tests.rs",
+      "lines": 677,
+      "family": "coordination_store",
+      "sha256": "5e279775165ff10c2a55e2d3924d22ca20eccca4eee5099cb378c60a84208237"
+    },
+    {
+      "path": "gateway/src/store/tests/recovery.rs",
+      "lines": 273,
+      "family": "verification",
+      "sha256": "9985a1f5548825b58e7987e8a8d35eadf082cd280e618cf4f03e3992cc668d98"
+    },
+    {
+      "path": "gateway/src/telegram.rs",
+      "lines": 213,
+      "family": "telegram_transport",
+      "sha256": "863d83bd91d7015b01147fba338fa1e09292fc31aa5b319aa9c610b8f953176e"
+    },
+    {
+      "path": "gateway/src/telegram/answer_commit.rs",
+      "lines": 160,
+      "family": "telegram_transport",
+      "sha256": "fbb808b5137e6ad3f41fa454d243a0f1a0a7dbe98780c501be3df70b2cba6a72"
+    },
+    {
+      "path": "gateway/src/telegram/answers.rs",
+      "lines": 337,
+      "family": "telegram_transport",
+      "sha256": "688c6e615506f1a9186b371be2c0ffc550fb0df8ef3feaafa9425f31352ee145"
+    },
+    {
+      "path": "gateway/src/telegram/api.rs",
+      "lines": 218,
+      "family": "telegram_transport",
+      "sha256": "9b2a130d2ade3ae98bb2090e52d3d78556713c38ae5958ac568aac04810b3c61"
+    },
+    {
+      "path": "gateway/src/telegram/approval.rs",
+      "lines": 284,
+      "family": "telegram_transport",
+      "sha256": "5d11f2743d532ffb3ab79ca181cad9a600437edc8920f0e44e2ba54526a7be41"
+    },
+    {
+      "path": "gateway/src/telegram/cards.rs",
+      "lines": 292,
+      "family": "telegram_transport",
+      "sha256": "f0f0938689cf4dd4692f2b91fea990debf28077f87ddf8bec9ca9b1695265d57"
+    },
+    {
+      "path": "gateway/src/telegram/dialog.rs",
+      "lines": 40,
+      "family": "telegram_transport",
+      "sha256": "ac427cdf8356d9b289eb08577ea2613d9b95183baec89caced4832cd018ba1ba"
+    },
+    {
+      "path": "gateway/src/telegram/effects.rs",
+      "lines": 297,
+      "family": "telegram_transport",
+      "sha256": "3cbfb5e1d5e2cc6d76dac586db18779c3861607639ab05c1ae9be5a88546d29c"
+    },
+    {
+      "path": "gateway/src/telegram/effects/output.rs",
+      "lines": 106,
+      "family": "telegram_transport",
+      "sha256": "10fdabfbdf8c6fbdfdddf8238d3fe4bd94e291f84e84d025fc688b306a7849e5"
+    },
+    {
+      "path": "gateway/src/telegram/entities.rs",
+      "lines": 249,
+      "family": "telegram_transport",
+      "sha256": "110a4ed744a1facd414231e52e78127f4006b74b9a2db77910697df14c58153f"
+    },
+    {
+      "path": "gateway/src/telegram/files.rs",
+      "lines": 214,
+      "family": "telegram_transport",
+      "sha256": "3ea1edb468151919a5322d322ceead95d9397bd1adf2fdf24086198265aac194"
+    },
+    {
+      "path": "gateway/src/telegram/ingress.rs",
+      "lines": 412,
+      "family": "telegram_transport",
+      "sha256": "a132bb12de7a52c3fb77d3974ff7c4a24c535b587fc1c42ddd7c8d9ffc132e7a"
+    },
+    {
+      "path": "gateway/src/telegram/model.rs",
+      "lines": 236,
+      "family": "telegram_transport",
+      "sha256": "c950baef3089d6e06f686eb3a9dce3c5b9faa9c75ede46d87479a4687c41c903"
+    },
+    {
+      "path": "gateway/src/telegram/picker.rs",
+      "lines": 92,
+      "family": "telegram_transport",
+      "sha256": "8cc1a87335702b0a4b3661871346c7a5799f24303bc09b7529db49aed2f3b007"
+    },
+    {
+      "path": "gateway/src/telegram/poll.rs",
+      "lines": 206,
+      "family": "telegram_transport",
+      "sha256": "099ed282e092e598e11448d4360b3b96e3065c1e456cb5def88bc8ac58b97ee6"
+    },
+    {
+      "path": "gateway/src/telegram/tests.rs",
+      "lines": 318,
+      "family": "telegram_transport",
+      "sha256": "53cdec06eb017637e743042aa7d5f620d2a1d0df64aae2c119142f02dc83c8ba"
+    },
+    {
+      "path": "gateway/src/telegram/tests/commands.rs",
+      "lines": 225,
+      "family": "verification",
+      "sha256": "83abcdb065d06d46d58bb04681b7e5fe406533f08411343ba89f8c96a51b8c53"
+    },
+    {
+      "path": "gateway/src/telegram/tests/contract.rs",
+      "lines": 436,
+      "family": "verification",
+      "sha256": "6aefc3c4698a1f37df30f2e8d68fcf91e96c9747eace4e1c49429926cde91d7c"
+    },
+    {
+      "path": "gateway/src/telegram/tests/faults.rs",
+      "lines": 168,
+      "family": "verification",
+      "sha256": "53377b030c38c3a01d147385ef08a26fb9e72162a956e1c0d10ba8a1765c228b"
+    },
+    {
+      "path": "gateway/src/telegram/tests/group.rs",
+      "lines": 106,
+      "family": "verification",
+      "sha256": "6c07846e1ed3422c347dd6519efe192b15d659f6e2ebdda0772f6938d2cd1308"
+    },
+    {
+      "path": "gateway/src/telegram/tests/picker.rs",
+      "lines": 199,
+      "family": "verification",
+      "sha256": "d7b443319288227d23a9234d9a2595134530c5f971f3861a14f3c00e994485a6"
+    },
+    {
+      "path": "gateway/src/telegram/tests/result_attachment.rs",
+      "lines": 50,
+      "family": "verification",
+      "sha256": "13cb81c158c97d37a5db2b8590a5e4318007e90a077ba27263c66b042d868808"
+    },
+    {
+      "path": "gateway/src/telegram/tests/sdk_approvals.rs",
+      "lines": 319,
+      "family": "verification",
+      "sha256": "3092581958329a3dd585bb9bea52253aeda7454c204ee69b98e77ccb79a99ecd"
+    },
+    {
+      "path": "gateway/src/telegram/tests/sdk_behavior.rs",
+      "lines": 245,
+      "family": "verification",
+      "sha256": "09015df861212b524f91182a84e24466e90b3d10159f30c65f52ee273225a24b"
+    },
+    {
+      "path": "gateway/src/telegram/tests/sdk_contract.rs",
+      "lines": 70,
+      "family": "verification",
+      "sha256": "4a6a65e038da6896de2a77815e82cfe3558f93e0335b398f1cca6b0f61b645f5"
+    },
+    {
+      "path": "gateway/src/telegram/tests/sdk_recovery.rs",
+      "lines": 262,
+      "family": "verification",
+      "sha256": "97f5f0de291011e03486eed073a5964b9b4430433079f5fbdbef9035d3b6b2fa"
+    },
+    {
+      "path": "gateway/src/telegram/view.rs",
+      "lines": 243,
+      "family": "telegram_transport",
+      "sha256": "2750df46e32d9d83148db31c597807a6e76d024a909fbd5f0076e4569b34c54a"
+    },
+    {
+      "path": "gateway/src/telegram/view/wire.rs",
+      "lines": 58,
+      "family": "telegram_transport",
+      "sha256": "d8c8dbb622bc8aa27aed2209074507f6037b7bcf6300b2da9fd3ac230970beb8"
+    },
+    {
+      "path": "host-owner/examples/native-journal.rs",
+      "lines": 86,
+      "family": "verification",
+      "sha256": "43db1f4dc957d4e6de38e92d3bea680237afb9770049eb0cdf122d0d87066a4d"
+    },
+    {
+      "path": "host-owner/src/commands.rs",
+      "lines": 933,
+      "family": "native_custody",
+      "sha256": "a79d42dc838b029cab8244abc4f780b43347815462f25ddad795e35d4f1fad29"
+    },
+    {
+      "path": "host-owner/src/dm_timeline.rs",
+      "lines": 538,
+      "family": "native_custody",
+      "sha256": "c6e583923b5ba1a872b51157dc18650c9dfa85868753c68c0e4683401a70d794"
+    },
+    {
+      "path": "host-owner/src/exit_receipt.rs",
+      "lines": 137,
+      "family": "native_custody",
+      "sha256": "56c5b4236665a081a73252d5bfc632d1ab4c0f6eaf37ec7e5e09e9307103f87e"
+    },
+    {
+      "path": "host-owner/src/head_core.rs",
+      "lines": 4,
+      "family": "native_custody",
+      "sha256": "57d8d7f233d4c8fd3477d9c09b0a6156541202e781aa4ae94afbb187e9d35eaa"
+    },
+    {
+      "path": "host-owner/src/main.rs",
+      "lines": 123,
+      "family": "native_custody",
+      "sha256": "7717029d0f580dd71c027cfbfbb46fb5fa519c0eef1eb46b2dbb6351238da5d6"
+    },
+    {
+      "path": "host-owner/src/mount_candidates.rs",
+      "lines": 74,
+      "family": "native_custody",
+      "sha256": "c3fcf6fd4180c50365af3ff7d214bf0e1df4777765a9ce01b474ac3ccd6878d1"
+    },
+    {
+      "path": "host-owner/src/owner.rs",
+      "lines": 1561,
+      "family": "native_custody",
+      "sha256": "efb13e9d92116275f5d2c601fc9454c34ef90f52ef36b9e287122c243744e758"
+    },
+    {
+      "path": "host-owner/src/owner/native_exec.rs",
+      "lines": 191,
+      "family": "native_custody",
+      "sha256": "47d65f15490646f608e452f691d484f65bed82f214738ee8528a867ad6ad30ef"
+    },
+    {
+      "path": "host-owner/src/owner/ordering.rs",
+      "lines": 430,
+      "family": "native_custody",
+      "sha256": "c3d6131c487fbd5e392c93c748891ab13f7a981815ef3de4477545e4c705bb0f"
+    },
+    {
+      "path": "host-owner/src/owner/ordering/inventory.rs",
+      "lines": 70,
+      "family": "native_custody",
+      "sha256": "4cf1d7456eca6319afce814439c172aaef511da3cb27ed9aaf82766255663c00"
+    },
+    {
+      "path": "host-owner/src/owner/ordering/worker.rs",
+      "lines": 804,
+      "family": "native_custody",
+      "sha256": "4399d1859958730cf361d0d77ede8611812bd570aba7c9263fe83290475d2633"
+    },
+    {
+      "path": "host-owner/src/rpc_chunk.rs",
+      "lines": 32,
+      "family": "native_custody",
+      "sha256": "94df7a52d6627fde53d50a58487fada0927d21fa85afff1ff36e204d7c2b20fe"
+    },
+    {
+      "path": "host-owner/src/transport.rs",
+      "lines": 581,
+      "family": "native_custody",
+      "sha256": "8812970f377bc5c0a196c3c0e3d2e7249618a6afd4110f3ea9b000f800d0439a"
+    },
+    {
+      "path": "host-owner/src/wire.rs",
+      "lines": 642,
+      "family": "native_custody",
+      "sha256": "3b4df256b6378ed7cd59e50f4352d236a3bf15300ee1aa5d06804647fdf9bb9e"
+    },
+    {
+      "path": "host-owner/src/worker_attach.rs",
+      "lines": 193,
+      "family": "native_custody",
+      "sha256": "035770dc2105c54781979bf4d51839014694fac987c2892a6a0417f38f1c7391"
+    },
+    {
+      "path": "host-owner/src/worker_attachments.rs",
+      "lines": 260,
+      "family": "native_custody",
+      "sha256": "96985c5bab727032d7648ef8edde1b5a227a984aad3127318c8a535ac76e8b32"
+    },
+    {
+      "path": "host-owner/src/worker_checkout.rs",
+      "lines": 296,
+      "family": "native_custody",
+      "sha256": "f8283b7f068f59bb41189b4b2cc2138ea2599780ba57748275b2eaf028bac883"
+    },
+    {
+      "path": "host-owner/src/worker_reaped.rs",
+      "lines": 60,
+      "family": "native_custody",
+      "sha256": "07452d5d32be5a54f75d75e467632443e965786d5d63041cc49b1c2799a5d925"
+    },
+    {
+      "path": "host-owner/src/worker_rpc.rs",
+      "lines": 294,
+      "family": "native_custody",
+      "sha256": "7f93edc59c7f5610c8a97c2e2240bcd4698619c2e02a3ed6b34a6b0880db54ec"
+    },
+    {
+      "path": "host-owner/src/worker_serve.rs",
+      "lines": 195,
+      "family": "native_custody",
+      "sha256": "e483affe55141ffb9b1362953c8861b75d2fda0d4f87b1a5aa5b85cb66f54107"
+    },
+    {
+      "path": "scripts/build-host-owner.ts",
+      "lines": 303,
+      "family": "packaging",
+      "sha256": "17efe95f1943c4157520076099c216d13a1e56144dccafbe40545aa900c5d370"
+    },
+    {
+      "path": "scripts/ci.ts",
+      "lines": 47,
+      "family": "packaging",
+      "sha256": "13069954e047e6c4f01a0911d1f72e598d8a7e9de73c34ca8182770842600a7a"
+    },
+    {
+      "path": "scripts/experiments/completion-bench.ts",
+      "lines": 34,
+      "family": "verification",
+      "sha256": "cb45d5cfcf4213d55b3c8d06cdbc1bc16fe804ea23fad43e169be7de4f8bd51a"
+    },
+    {
+      "path": "scripts/experiments/ffi-bench.ts",
+      "lines": 87,
+      "family": "verification",
+      "sha256": "5f6f2996e2e538f494ffa347dbf0f9e4fb047df3db4e6304e892eefa4c987ab5"
+    },
+    {
+      "path": "scripts/head-core-artifact.ts",
+      "lines": 53,
+      "family": "packaging",
+      "sha256": "29287f44d10ec31d82f335baf92ffc8b6c8659495a5699a98d1efe7cf51c5b10"
+    },
+    {
+      "path": "scripts/kakao-reference-bridge.ts",
+      "lines": 209,
+      "family": "packaging",
+      "sha256": "9e49ebb9e268b578aa9575ad1fc0438e4cd1adca5b722742abcb9167c18ae64f"
+    },
+    {
+      "path": "scripts/prepare-super.ts",
+      "lines": 24,
+      "family": "packaging",
+      "sha256": "c5f8efe4fcf0bb0381153888af34eb1e181e7979fafd352621e97cc40d87f2e5"
+    },
+    {
+      "path": "scripts/release.ts",
+      "lines": 119,
+      "family": "packaging",
+      "sha256": "9e6a9f630aa395fbbddceb357c69850a9cc47522acf5beb1cd2aec0e26f36586"
+    },
+    {
+      "path": "scripts/setup.sh",
+      "lines": 25,
+      "family": "packaging",
+      "sha256": "c0624899fcb250d99db3eed59949b0d7d5d57751b2760f884bb7c8942b18e31a"
+    },
+    {
+      "path": "scripts/test-omp.sh",
+      "lines": 78,
+      "family": "verification",
+      "sha256": "d4c916cdc943a02b02a86d5409aa3e3ba1badce3f7fd9eeeaa190ed45e307c88"
+    },
+    {
+      "path": "scripts/upgrade-evidence-files.mjs",
+      "lines": 100,
+      "family": "packaging",
+      "sha256": "480965f3bf7b523c7c1b53bba5d0b72fae78db40a1a2d751847b137e55185a2b"
+    },
+    {
+      "path": "scripts/upgrade-evidence.mjs",
+      "lines": 192,
+      "family": "packaging",
+      "sha256": "efba0ef6719e046b1cf8e0e20c62a6b940d66d2a0d5ad1f66fc1f6563f43a6c0"
+    },
+    {
+      "path": "scripts/upgrade-host-wire.mjs",
+      "lines": 162,
+      "family": "packaging",
+      "sha256": "dcbb00820867e060062b2c886011fdb637a8d57d4ab5b0b925d0035344f1be19"
+    },
+    {
+      "path": "src/cli.ts",
+      "lines": 513,
+      "family": "cli_config",
+      "sha256": "7caba997a82263535d79a157c026b483a9fbde716459f98c1f05d418a9d4c062"
+    },
+    {
+      "path": "src/config/config.ts",
+      "lines": 422,
+      "family": "cli_config",
+      "sha256": "7ffde9efa64f43f56a1ee8fd97e1c48c4313454aa639ee498449204177c34e91"
+    },
+    {
+      "path": "src/config/credentials.ts",
+      "lines": 172,
+      "family": "cli_config",
+      "sha256": "3c03c31242c97974e6615f4f8b17b3c7d47940543f30db052630f6e9974ffc4f"
+    },
+    {
+      "path": "src/config/wake-config.ts",
+      "lines": 36,
+      "family": "cli_config",
+      "sha256": "bfe3d017a113df92d90f7436cea44cb3a84e868083b4df884be0519a9ef84bd2"
+    },
+    {
+      "path": "src/contracts.ts",
+      "lines": 714,
+      "family": "native_coordination",
+      "sha256": "5e33fd0549d517ba17347d68b067123efd930e4cd497e433ed936b283a7f8948"
+    },
+    {
+      "path": "src/cron/cron-jobs.ts",
+      "lines": 689,
+      "family": "cron",
+      "sha256": "d8e7e2212aedef7f0d377e8f4eab67f43b1e4a67a0fe9e29e4723c72e97cbb37"
+    },
+    {
+      "path": "src/cron/cron-pr-intake.ts",
+      "lines": 263,
+      "family": "cron",
+      "sha256": "a305db3b69915f7357beaa0ac29c6b1c0b310078eb00105a50aa58c7df353037"
+    },
+    {
+      "path": "src/cron/cron-schedule.ts",
+      "lines": 56,
+      "family": "cron",
+      "sha256": "eb405b129e784f6fd980d107d884122afba353183ff02b2b6e1ce715163743ce"
+    },
+    {
+      "path": "src/extension.ts",
+      "lines": 586,
+      "family": "native_coordination",
+      "sha256": "3ee83ee1057c91caa726f7f9f766d793bbf90de86194bcfaab197fb8a67a52f5"
+    },
+    {
+      "path": "src/gateway-config.ts",
+      "lines": 7,
+      "family": "gateway_coordination",
+      "sha256": "9aebde898ab9b70182614b21e3238657c6bb45def4dfbb0312b6b04c68fc6dad"
+    },
+    {
+      "path": "src/gateway-restart-env.ts",
+      "lines": 47,
+      "family": "gateway_coordination",
+      "sha256": "d17fd4664cf38426e96300e207426f42847da9183c5c54154168b0910b148486"
+    },
+    {
+      "path": "src/gateway/gateway-client.ts",
+      "lines": 326,
+      "family": "gateway_coordination",
+      "sha256": "374bc21faf955ee8502355a91f7e4dd4701226a224300a81f8be065f93ed3d45"
+    },
+    {
+      "path": "src/gateway/gateway-native.ts",
+      "lines": 51,
+      "family": "gateway_coordination",
+      "sha256": "e7fcb8cf6059b7abea1a4979036f903fdb1313603cecee34ba1262ea747cc5da"
+    },
+    {
+      "path": "src/gateway/gateway-protocol.ts",
+      "lines": 173,
+      "family": "gateway_coordination",
+      "sha256": "ac363e1072c6e3faffdfa5df3826408e1dd91cac6fcbe7c42742e7f8937a82bb"
+    },
+    {
+      "path": "src/gateway/gateway-wire.ts",
+      "lines": 59,
+      "family": "gateway_coordination",
+      "sha256": "e07723270337a7ad0bb5916f770db0efdec8c85cadaf5bf65a7eb88e88d8339d"
+    },
+    {
+      "path": "src/gateway/live-sdk.ts",
+      "lines": 35,
+      "family": "sdk_bridge",
+      "sha256": "ee35656500d7d09cae9c21a49bb581f25db6d67705fb8709b86b5e5ab1ca76d3"
+    },
+    {
+      "path": "src/gateway/release-runtime.ts",
+      "lines": 75,
+      "family": "gateway_coordination",
+      "sha256": "a62dfe1f5c7d1b7667bbd343cad32eb350d2d342451c51898fc2901308020e3f"
+    },
+    {
+      "path": "src/gateway/release-stage.ts",
+      "lines": 325,
+      "family": "gateway_coordination",
+      "sha256": "82bc485ed49ba6836d97c9d00dc6000082727e1f72653a56007e1dd022edb6cb"
+    },
+    {
+      "path": "src/gateway/sdk-worker.ts",
+      "lines": 111,
+      "family": "sdk_bridge",
+      "sha256": "2bae2743a8c6a66f306dab400bb115e9ad16667a466dce32f82fdaf3f341a967"
+    },
+    {
+      "path": "src/gateway/slack-sdk.ts",
+      "lines": 161,
+      "family": "sdk_bridge",
+      "sha256": "926fd468d3113b47bf5c18dd9b0904c13d3ae660412f9145ed0a81aa72daf6e0"
+    },
+    {
+      "path": "src/gateway/telegram-sdk.ts",
+      "lines": 121,
+      "family": "sdk_bridge",
+      "sha256": "eef38bd8d37fb4d70217ed3bd13dfefa35fa058b4557933799fa19596391e505"
+    },
+    {
+      "path": "src/group-runner-extension.ts",
+      "lines": 157,
+      "family": "group_policy",
+      "sha256": "33dcf4df3d7cc2a24578e2ea01f90089da64d1c26a8eb58a0f41a8b12043d94a"
+    },
+    {
+      "path": "src/group/group-access.ts",
+      "lines": 234,
+      "family": "group_policy",
+      "sha256": "03de6953573e7ff2cb41a23fa5a41640ee5315d3fd606bf86028fbcf9a14bd48"
+    },
+    {
+      "path": "src/group/group-policy.ts",
+      "lines": 117,
+      "family": "group_policy",
+      "sha256": "7ead7f37c494e5defcfbbb738bd9d84fb050560aad054b3f1b0ac470f50d81a1"
+    },
+    {
+      "path": "src/group/group-runner.ts",
+      "lines": 326,
+      "family": "group_policy",
+      "sha256": "7cca1d7a5d69dacebbceb215918610ab3589960d4691c2e79471e763b15ab217"
+    },
+    {
+      "path": "src/host-extension.ts",
+      "lines": 1115,
+      "family": "native_session",
+      "sha256": "8baf12dd710ec0eb7581a770ba10faca7f1915832a80adeec008e83585bbd25a"
+    },
+    {
+      "path": "src/host-sdk-helper.ts",
+      "lines": 245,
+      "family": "native_session",
+      "sha256": "9ab0408341f44c5b513a7b764da790efc3c1c20885d48808ecc554a36b6f737a"
+    },
+    {
+      "path": "src/lane-extension.ts",
+      "lines": 217,
+      "family": "lane_policy",
+      "sha256": "12ad6b08929b90bd5014d7e465094586cf0d28a0b955f6ee2b8253bcf91da251"
+    },
+    {
+      "path": "src/lane/decision-tool.ts",
+      "lines": 66,
+      "family": "lane_policy",
+      "sha256": "c8dbc8dbfaa4d81cc178ed164995c95f465517c2fc61869460f8bbf1b9816dc9"
+    },
+    {
+      "path": "src/lane/decisions.ts",
+      "lines": 138,
+      "family": "lane_policy",
+      "sha256": "406221bf4afd727f728c2f927a850ca861fdb2df330ff1902885186a6da67a46"
+    },
+    {
+      "path": "src/lane/lane-id.ts",
+      "lines": 5,
+      "family": "lane_policy",
+      "sha256": "c0ebfdafcd3838f3704b275ed06bec50b2ed1295746f5852681032a9198c2b93"
+    },
+    {
+      "path": "src/lane/lane-models.ts",
+      "lines": 83,
+      "family": "lane_policy",
+      "sha256": "dca188815f426caeb3a224acf63a93dcd03ca82c5d8fd5c43885d057e04e47ef"
+    },
+    {
+      "path": "src/lane/lane-report.ts",
+      "lines": 70,
+      "family": "lane_policy",
+      "sha256": "5abe4ba924b6728912ddf8725c07da5178ace7b5c7c7fe7c2c7ff351a26c301b"
+    },
+    {
+      "path": "src/lane/lane-rows.ts",
+      "lines": 66,
+      "family": "lane_policy",
+      "sha256": "94d6882920419d86dd0f1ec8809b479e8bf8fef1a9b7abc3c3957d5365ecbe31"
+    },
+    {
+      "path": "src/lane/lane-watch.ts",
+      "lines": 343,
+      "family": "lane_policy",
+      "sha256": "8e9e4577b48939412eb509309c469ff379debded6ad555b184b7c0f5de5b7d28"
+    },
+    {
+      "path": "src/lane/workflow.ts",
+      "lines": 143,
+      "family": "lane_policy",
+      "sha256": "ae8d71dea9fcacb21473196caff1519a23428c76547d086dff2999b40330d539"
+    },
+    {
+      "path": "src/managed-memory-helper.ts",
+      "lines": 25,
+      "family": "native_memory",
+      "sha256": "fff8c45c78bdffe27f6aaa4a0a666abef89d592f5e1d9eb1277d8cff32d33998"
+    },
+    {
+      "path": "src/managed-super-probe.ts",
+      "lines": 46,
+      "family": "native_session",
+      "sha256": "1a784c93d167809c512ca098d90efdb37e0ebae487041097b77e886c3276c8f6"
+    },
+    {
+      "path": "src/messaging/delivery.ts",
+      "lines": 17,
+      "family": "messaging",
+      "sha256": "aa03e11eeecd167b3e9f994b77f7ff6f2aa8718818f1a068fe4eef64dca12327"
+    },
+    {
+      "path": "src/messaging/dialog.ts",
+      "lines": 73,
+      "family": "messaging",
+      "sha256": "b267d84ce4c0488ac9d854d22404030d8010a13b0f65935f40a993a4dc45a135"
+    },
+    {
+      "path": "src/messaging/discord-command-registration.ts",
+      "lines": 50,
+      "family": "messaging",
+      "sha256": "cc7b84425497d9a7a2b5649636375e1e10e266ba1e9dcd73b99a1a8bfabc3144"
+    },
+    {
+      "path": "src/messaging/discord-context.ts",
+      "lines": 120,
+      "family": "messaging",
+      "sha256": "3ac238343b017202b33858f9a12577ba8bc6a12ec1aedd04a0272e030ef7bfcb"
+    },
+    {
+      "path": "src/messaging/discord-work-thread.ts",
+      "lines": 36,
+      "family": "messaging",
+      "sha256": "ce1f2e953e1fde96444b174b198f2b0b82f43e407acd13030a5be95d0c0e28dc"
+    },
+    {
+      "path": "src/messaging/messenger-commands.ts",
+      "lines": 66,
+      "family": "messaging",
+      "sha256": "68b459841ee1454f99c7243fa8583fd9ec32cc1efd0c2b664962f28e6c9598e9"
+    },
+    {
+      "path": "src/messaging/result-attachment.ts",
+      "lines": 250,
+      "family": "messaging",
+      "sha256": "611b0c4e32d504263dc040f496205d188774669611b20ea794ca84393fa0848b"
+    },
+    {
+      "path": "src/messaging/slack-command-registration.ts",
+      "lines": 68,
+      "family": "messaging",
+      "sha256": "c1f214c0e08aaa3374e49aaf53f59be2b7f166baa8b9d3ca9b594cd7aa4d4a70"
+    },
+    {
+      "path": "src/messaging/telegram-command-registration.ts",
+      "lines": 53,
+      "family": "messaging",
+      "sha256": "be0071a015ad9d222840ea599861c501058ffd5ccd0d326dbd3cb91ab3cc4191"
+    },
+    {
+      "path": "src/messaging/written-directives.ts",
+      "lines": 78,
+      "family": "messaging",
+      "sha256": "ba716bc0e570cf5a03bb02e962a8b9fdf4ac41666ea2566961b4ab70af51faa9"
+    },
+    {
+      "path": "src/omp/exit-record.ts",
+      "lines": 27,
+      "family": "native_session",
+      "sha256": "ef4a394f5aa418482d9b9740cd39212cb04b54be55ea07a07aa29e592406b6e5"
+    },
+    {
+      "path": "src/omp/head-completion-index.ts",
+      "lines": 9,
+      "family": "native_session",
+      "sha256": "6dba342ed2b72c3f846fd8153208c71ef1fcb8088b5c8b87db08ace047896133"
+    },
+    {
+      "path": "src/omp/head-core.ts",
+      "lines": 21,
+      "family": "native_session",
+      "sha256": "fa0501748431c5f9be8f3bfbd2ee137febb2adbbb3d435323e56dea95c603502"
+    },
+    {
+      "path": "src/omp/head-resume.ts",
+      "lines": 123,
+      "family": "native_session",
+      "sha256": "b3c94b72c548e6a175c9bb5d7fadeb8adb8413e9993bc02eacaf3fd26e248545"
+    },
+    {
+      "path": "src/omp/host-owner-path.ts",
+      "lines": 15,
+      "family": "native_session",
+      "sha256": "5a5834a93d4cfcb0f45b4732b9069d4d393c9aded213f29e1fa819f89873948d"
+    },
+    {
+      "path": "src/omp/host-protocol.ts",
+      "lines": 225,
+      "family": "native_session",
+      "sha256": "51ffb3612ae1d15f3426a2c7b72c84ac31e913a7c06da8e9d9f164d270ccf27d"
+    },
+    {
+      "path": "src/omp/host-reply-voice.ts",
+      "lines": 184,
+      "family": "native_session",
+      "sha256": "ef90a804188ff8dadf4446ce9edaedb40e09cd6a18545530f5888e0c44bb21a0"
+    },
+    {
+      "path": "src/omp/host-services.ts",
+      "lines": 17,
+      "family": "native_session",
+      "sha256": "1300d17f7f4f06f4a9a02e8165341d3840a8556e13e1e691ab982b4a5d8fff37"
+    },
+    {
+      "path": "src/omp/host-superkit.ts",
+      "lines": 67,
+      "family": "native_session",
+      "sha256": "f01fbf956e8d62fe139eeb4dd4e9a8f5470e9940440aea3bce4b45355a947456"
+    },
+    {
+      "path": "src/omp/host.ts",
+      "lines": 593,
+      "family": "native_session",
+      "sha256": "be3a01d08c4e71367341d5dbe05a6f302c4c491eb60438275251b5e8b7596f27"
+    },
+    {
+      "path": "src/omp/installed-omp.ts",
+      "lines": 68,
+      "family": "native_session",
+      "sha256": "4afeb1f84c84b3550021e9a1e7a706aeebbc0c460a855eb40b3497c980a6c4b9"
+    },
+    {
+      "path": "src/omp/managed-memory.ts",
+      "lines": 135,
+      "family": "native_memory",
+      "sha256": "bf3e749def6d65833f67cedcdd68f7df97330e922a8c2256e27bf7f4b79ecd35"
+    },
+    {
+      "path": "src/omp/managed-super.ts",
+      "lines": 785,
+      "family": "native_session",
+      "sha256": "0c9adf7e644b950230d4eae5360861892515d72dd828b67972adf3a39b9d07cc"
+    },
+    {
+      "path": "src/omp/native-exit.ts",
+      "lines": 25,
+      "family": "native_session",
+      "sha256": "03d765b02e1671b0f73b4428477d5a0aaf61329a37ba2e5188328b81fb4c1831"
+    },
+    {
+      "path": "src/omp/native-journal.ts",
+      "lines": 100,
+      "family": "native_session",
+      "sha256": "8fd047c8459afdfc4b2f40d14a88f301d6f26811cc7eba022181885c65f14a31"
+    },
+    {
+      "path": "src/omp/native-launch-profile.ts",
+      "lines": 22,
+      "family": "native_session",
+      "sha256": "658e8253f20c5cd051aba27fec81b560fc706278d3ef2c94f1e19ba4813bace7"
+    },
+    {
+      "path": "src/omp/native-outcome.ts",
+      "lines": 111,
+      "family": "native_session",
+      "sha256": "bfa057d79e25aa57a253914de1b8db186ffc96c23410db13b11eb50e3a3013d8"
+    },
+    {
+      "path": "src/omp/native-presets.ts",
+      "lines": 393,
+      "family": "native_session",
+      "sha256": "17c9490d27997a5ffddacca5dc3ce76239620bd5c1151ce9ea72afe349bcaf56"
+    },
+    {
+      "path": "src/omp/native-sessions.ts",
+      "lines": 136,
+      "family": "native_session",
+      "sha256": "b526d6f8f049a75707555d52aeb6367f0a77e613a98eded3fd6aa70e8609d18b"
+    },
+    {
+      "path": "src/omp/native-settings.ts",
+      "lines": 150,
+      "family": "native_session",
+      "sha256": "b09e1f487dce42b9101fd40455cdb39edd13f43fb2735cddda94ef2a274e1ab8"
+    },
+    {
+      "path": "src/omp/omp-usage.ts",
+      "lines": 309,
+      "family": "native_session",
+      "sha256": "4d0cf5c46608b2e3193bbd44df1e183e3b602a69d9e0288ace83a0c45a6a2cee"
+    },
+    {
+      "path": "src/omp/repair-daemon-close.ts",
+      "lines": 107,
+      "family": "native_session",
+      "sha256": "da9dffa5fdf8f52eef6de4089981aab0adbeb8e8a34d356fde9bd432484701b8"
+    },
+    {
+      "path": "src/omp/repair-inspection.ts",
+      "lines": 97,
+      "family": "native_session",
+      "sha256": "bd46dbc0155b37b3a1516b2cf4187bc3741a3618599a7fdc22cabf6caff35049"
+    },
+    {
+      "path": "src/omp/repair-profile-preflight.ts",
+      "lines": 355,
+      "family": "native_session",
+      "sha256": "501883a949d5a7e5f3580a518e2b0be9c0412e3071545a0df63c9367001103fe"
+    },
+    {
+      "path": "src/omp/repair-session.ts",
+      "lines": 111,
+      "family": "native_session",
+      "sha256": "215900c477d1f3ec5eb2b5299883a0538593f4b0faf4f686a1a1999a2102d8c0"
+    },
+    {
+      "path": "src/omp/soul.ts",
+      "lines": 214,
+      "family": "native_session",
+      "sha256": "b3b05c5ae4311106b8236005d57f742ccf1196d9b93aed185b6f11cc6a045192"
+    },
+    {
+      "path": "src/omp/stock-head-launch.ts",
+      "lines": 31,
+      "family": "native_session",
+      "sha256": "2e7e17727db1fe4c5fd091d2da6a86be816b88dfda2269fab5b2beafa4a9cdd0"
+    },
+    {
+      "path": "src/omp/superkit-skills.ts",
+      "lines": 27,
+      "family": "native_session",
+      "sha256": "9759347747a9c84a617f80c9454bf2534008de33ee1d01835ef5707455c15e09"
+    },
+    {
+      "path": "src/operator/autostart.ts",
+      "lines": 319,
+      "family": "operator",
+      "sha256": "85e39127caca16562e739591c362e1e05cb5b1c30aa2e688127fa1417513d931"
+    },
+    {
+      "path": "src/operator/operator.ts",
+      "lines": 79,
+      "family": "operator",
+      "sha256": "1619323a5b8f2432503b65b54987b4a004e3dbf82b7eaecb5d1be6eb29c2a278"
+    },
+    {
+      "path": "src/operator/repository.ts",
+      "lines": 12,
+      "family": "operator",
+      "sha256": "23c311521ed0640fcb98bb84bd04bea24ef3a209afd0f72da4b22d951693b57f"
+    },
+    {
+      "path": "src/operator/setup-judge.ts",
+      "lines": 34,
+      "family": "operator",
+      "sha256": "2dbcf5788fc9584bccb9b5ce5031ec2071a3f9f7a67c5e872d8ece2fcf8f5961"
+    },
+    {
+      "path": "src/operator/setup-profiles.ts",
+      "lines": 47,
+      "family": "operator",
+      "sha256": "7310a8241f7d3aa2832c51d0d1248239dd175987264e129437b717e991a39e4b"
+    },
+    {
+      "path": "src/operator/setup.ts",
+      "lines": 293,
+      "family": "operator",
+      "sha256": "d417269524526c9216ea36fa0505edc76a1a440abb1e0db36406ac34ee02d98b"
+    },
+    {
+      "path": "src/operator/stop-lane.ts",
+      "lines": 25,
+      "family": "operator",
+      "sha256": "c1373904ced9e3e3946bf5bd75f76537889001fc54138c5da45bbc2b18222c3b"
+    },
+    {
+      "path": "src/pr/pr-github-schema.ts",
+      "lines": 125,
+      "family": "github_pr",
+      "sha256": "0209c5d6c8248946dc32f6a335a9d25157b6d58fa35b114c1832f4d76c8ca020"
+    },
+    {
+      "path": "src/pr/pr-github.ts",
+      "lines": 249,
+      "family": "github_pr",
+      "sha256": "c5e63308740486a3919a7f18d10d4f425586c33a624844af40bd2cd176979527"
+    },
+    {
+      "path": "src/pr/pr-intake-automation.ts",
+      "lines": 318,
+      "family": "github_pr",
+      "sha256": "55bb75d51f03f43bff2352b570251371a7d3c66b9d31f2af55dfa278f7a5ee1c"
+    },
+    {
+      "path": "src/pr/pr-intake-comment.ts",
+      "lines": 225,
+      "family": "github_pr",
+      "sha256": "eb19ab3fc9f2a4b11b9da2badf08f27021d94406b8be7db2eeaafe47bccf4eee"
+    },
+    {
+      "path": "src/pr/pr-intake-fix.ts",
+      "lines": 229,
+      "family": "github_pr",
+      "sha256": "1fe63a39649aa65bf2fa94968bac695e689981baeb59469683b4535ba2c6b3e4"
+    },
+    {
+      "path": "src/pr/pr-intake-github.ts",
+      "lines": 479,
+      "family": "github_pr",
+      "sha256": "b167c6eb35c1521db8f33b5b62dfdfcb8223dc2a72b6b4ee354b8537856fe102"
+    },
+    {
+      "path": "src/pr/pr-intake-material.ts",
+      "lines": 251,
+      "family": "github_pr",
+      "sha256": "cc1eeab796f4812763f15b781a288151368e4d21b77b5a5e9b9dcc9b9510a6de"
+    },
+    {
+      "path": "src/pr/pr-intake-mode.ts",
+      "lines": 59,
+      "family": "github_pr",
+      "sha256": "5acba96a4b9fab2eedd60cb23fc22c5cc811d82e242352107ecd4737c1766cf1"
+    },
+    {
+      "path": "src/pr/pr-intake-order.ts",
+      "lines": 62,
+      "family": "github_pr",
+      "sha256": "418bd949e734fe888e3c51ac23218e7a38df9f0908dc7a4df1fd1d27a5d3a878"
+    },
+    {
+      "path": "src/pr/pr-intake-review.ts",
+      "lines": 415,
+      "family": "github_pr",
+      "sha256": "5cb171a4fcbf6097b2e23eb9f1bfd6c9a6776e4341c1266b30db2535de89833f"
+    },
+    {
+      "path": "src/pr/pr-intake-tree.ts",
+      "lines": 78,
+      "family": "github_pr",
+      "sha256": "bc9448850b34346965e7b1e4543df218972560f1630d5c7af449cb2b8cde0d78"
+    },
+    {
+      "path": "src/pr/pr-intake-work.ts",
+      "lines": 30,
+      "family": "github_pr",
+      "sha256": "e1ef5efaec0b631abdd77f687ec8bbc5f54a03655da04f3730d59f8f19ed8d0f"
+    },
+    {
+      "path": "src/pr/pr-review-models.ts",
+      "lines": 28,
+      "family": "github_pr",
+      "sha256": "f64ffb40a6b3a8311c5e8d264b90e6b6c3d2a7e61e24a3ef16302372ba9a8181"
+    },
+    {
+      "path": "src/pr/pr-watch.ts",
+      "lines": 269,
+      "family": "github_pr",
+      "sha256": "23d7f5d79c3ffdeb37dd5252a0ee9c0a3d677a6d9b1670da61de3a07ccd48852"
+    },
+    {
+      "path": "src/routing/message-order.ts",
+      "lines": 48,
+      "family": "routing",
+      "sha256": "fb49e55c28c5fabfc7345281238eccfc2e6f592a2a79fc5580ee6bb65d806d4f"
+    },
+    {
+      "path": "src/routing/topic-history.ts",
+      "lines": 625,
+      "family": "routing",
+      "sha256": "b0d2e1371d901c0b7f392389f89ffaebde39b5afc795a9b5ec120f2f91111980"
+    },
+    {
+      "path": "src/routing/topic-request.ts",
+      "lines": 134,
+      "family": "routing",
+      "sha256": "8d19f9789ec089f41a6f5b6f9c1497e1f5fcc281018208d4a0074fd76f41c493"
+    },
+    {
+      "path": "src/runtime/controller.ts",
+      "lines": 10083,
+      "family": "native_coordination",
+      "sha256": "e38fa8493c80c0cfc2a6485304aa016ebe17ae86c68f6c01fbc3552d53f1a0a0"
+    },
+    {
+      "path": "src/runtime/deferred-routing.ts",
+      "lines": 114,
+      "family": "native_coordination",
+      "sha256": "21a9466f1206278813867b7b04d1f9fea8073005356acfeb6bce58be7b6cf18f"
+    },
+    {
+      "path": "src/runtime/dm-timeline.ts",
+      "lines": 370,
+      "family": "native_coordination",
+      "sha256": "0f95db2eb11f2ab964497f74e61fb38a3632325da50d80f3a61c4f9fe399e91a"
+    },
+    {
+      "path": "src/runtime/head-quota.ts",
+      "lines": 80,
+      "family": "native_coordination",
+      "sha256": "78083eb2c745852d4ca515fb966217309fe1379f1ecb67c221ba0f42b37cce1d"
+    },
+    {
+      "path": "src/runtime/head-recovery.ts",
+      "lines": 100,
+      "family": "native_coordination",
+      "sha256": "93f95f402d87938b3b85ab91cad843c0e82430b5f97ccf68365f3a2ead228612"
+    },
+    {
+      "path": "src/runtime/head-rotation.ts",
+      "lines": 115,
+      "family": "native_coordination",
+      "sha256": "a0747517b1a44b5c144fd15141cdcd8312fb6796b04755d697065d45492493ff"
+    },
+    {
+      "path": "src/runtime/head-superstack.ts",
+      "lines": 81,
+      "family": "native_coordination",
+      "sha256": "2888b2f65ebce180a509b1af09f2102fcf09856cb8b91d317be1867e81622b60"
+    },
+    {
+      "path": "src/runtime/inbound-attachments.ts",
+      "lines": 70,
+      "family": "native_coordination",
+      "sha256": "e39e92da66b89d5ab7ddf21bcf3266aa967580c11e06b31e8d3852b3dc7f6f70"
+    },
+    {
+      "path": "src/runtime/local-host-fence.ts",
+      "lines": 85,
+      "family": "native_coordination",
+      "sha256": "2cb5ce0f52e37efa223b2c0ebac10f4d9184881a0d93457c0f60889c687cf8d3"
+    },
+    {
+      "path": "src/runtime/model-journal.ts",
+      "lines": 71,
+      "family": "native_coordination",
+      "sha256": "80136a045a226685dfc8cb66fa7f755928d9ae6f21aafc9d9fb77f99412e6a41"
+    },
+    {
+      "path": "src/runtime/native-frames.ts",
+      "lines": 149,
+      "family": "native_coordination",
+      "sha256": "9ea024530ef081cf2298aad1065624ebc9b474676618ca81de01e85cd406204d"
+    },
+    {
+      "path": "src/runtime/observation-request.ts",
+      "lines": 23,
+      "family": "native_coordination",
+      "sha256": "a8367bb4f885972253d664a401eda9f21d014c5e469bc2533bd14908e8714b51"
+    },
+    {
+      "path": "src/runtime/preset-sync.ts",
+      "lines": 142,
+      "family": "native_coordination",
+      "sha256": "583bda43d574788bbd8423cfbdfa89447cb33c6322bf8f908ffdfb7952907bc4"
+    },
+    {
+      "path": "src/runtime/result-attachments.ts",
+      "lines": 273,
+      "family": "native_coordination",
+      "sha256": "7ccb86b0718e224a866f3e508c4ae5f32482b625d95f192a293dd085fb5f6f68"
+    },
+    {
+      "path": "src/runtime/worker-result-download.ts",
+      "lines": 36,
+      "family": "native_coordination",
+      "sha256": "2b95a87acb8e41dc57aefd139976df138ebe5b9b00166c4598811375b2fafadb"
+    },
+    {
+      "path": "src/storage/deferred-routing.ts",
+      "lines": 165,
+      "family": "coordination_store",
+      "sha256": "d9e0a1f81376ff100da3ec8f325f16b31182cf843da44c49497322b365bcbb42"
+    },
+    {
+      "path": "src/storage/store.ts",
+      "lines": 2539,
+      "family": "coordination_store",
+      "sha256": "6e7bd8142ee770cd94d41714ef457bb9e12a3b40d1423b78c749eb2b2b281e44"
+    },
+    {
+      "path": "src/worker-serve-prepare.ts",
+      "lines": 25,
+      "family": "worker_custody",
+      "sha256": "a03051a40825d63817591a713e0e7a9402af5c34fa720b4c9066727dd18a97fa"
+    },
+    {
+      "path": "src/worker/worker-bridge.ts",
+      "lines": 21,
+      "family": "worker_custody",
+      "sha256": "e6c899111854aa223cfc9ef9a64d4c328452a1cda0b25bce902f92738b903601"
+    },
+    {
+      "path": "src/worker/worker-checkout.ts",
+      "lines": 295,
+      "family": "worker_custody",
+      "sha256": "af482a513122211954298c6bcf3d2c90133989410ab482b9f87d4fe220067b5a"
+    },
+    {
+      "path": "src/worker/worker-destination.ts",
+      "lines": 40,
+      "family": "worker_custody",
+      "sha256": "e278bf050df4ffe0a140f506cd2722ca9c0e8f3f5dc678e0ec7ce9021ae7b849"
+    },
+    {
+      "path": "src/worker/worker-direct.ts",
+      "lines": 78,
+      "family": "worker_custody",
+      "sha256": "3ad192b6d0dc0c41af2757e71adcac3e83f4d5dc35719863cd0e34de08be224e"
+    },
+    {
+      "path": "src/worker/worker-directory.ts",
+      "lines": 80,
+      "family": "worker_custody",
+      "sha256": "8c3a192db87ac3c2317d2ea9590d60bdef9e2b2731e1137e8c79b5fb83d431f8"
+    },
+    {
+      "path": "src/worker/worker-doctor.ts",
+      "lines": 86,
+      "family": "worker_custody",
+      "sha256": "910983044934435746eba77e4e9fc4fb508d2e3bb6e7071eea6a53457a629748"
+    },
+    {
+      "path": "src/worker/worker-enrollment.ts",
+      "lines": 203,
+      "family": "worker_custody",
+      "sha256": "3a8fcdee01ff46e4de1626c824f93f1a793a0914483f9c1756b5eb34622e13a8"
+    },
+    {
+      "path": "src/worker/worker-git-startup.ts",
+      "lines": 227,
+      "family": "worker_custody",
+      "sha256": "6de9b6587294ab8875b1786c193c00f67a19b8ea6049c3d7cf4cf248b06e07c4"
+    },
+    {
+      "path": "src/worker/worker-host.ts",
+      "lines": 249,
+      "family": "worker_custody",
+      "sha256": "1c3fca5d0c32b0504eb4658012f9f351519e32e7506288e162f19449643c9bb8"
+    },
+    {
+      "path": "src/worker/worker-ledger.ts",
+      "lines": 323,
+      "family": "worker_custody",
+      "sha256": "085e7ff7fe726a173f3c3f6495caac0129aed4b49fff6dfbdf5fe6130c5357d6"
+    },
+    {
+      "path": "src/worker/worker-memory-storage.ts",
+      "lines": 124,
+      "family": "worker_custody",
+      "sha256": "c6f5d3d77b78200a5b22391e7a803679b6a03f8ef5abd16371b0a58a2692999b"
+    },
+    {
+      "path": "src/worker/worker-mount-boundary.ts",
+      "lines": 154,
+      "family": "worker_custody",
+      "sha256": "75c8f98faf74454324274d3ef619ca1788672a1c4bd8009cce9de98461f83bc5"
+    },
+    {
+      "path": "src/worker/worker-placement-intent.ts",
+      "lines": 17,
+      "family": "worker_custody",
+      "sha256": "e7e9c0bcd11d0ae867a6ea2a6adf6540e7456f6c7fd649df87e715afb614c5be"
+    },
+    {
+      "path": "src/worker/worker-placement.ts",
+      "lines": 314,
+      "family": "worker_custody",
+      "sha256": "c40122f6c3082f155975253c40d54e9ae1f8638911fe2265a86608fb5da15c47"
+    },
+    {
+      "path": "src/worker/worker-profile.ts",
+      "lines": 244,
+      "family": "worker_custody",
+      "sha256": "25fcf6eb9584d845d755a1be1cc9d1954b758c8314c635c2fce6b03cd1759bad"
+    },
+    {
+      "path": "src/worker/worker-project-startup.ts",
+      "lines": 129,
+      "family": "worker_custody",
+      "sha256": "25252974cc31d3840452344536a0c33a42b74a1db4b5474d4814bec31e4b0315"
+    },
+    {
+      "path": "src/worker/worker-registration.ts",
+      "lines": 411,
+      "family": "worker_custody",
+      "sha256": "eae7c424ca71bdb68911becd0da92fcff8434d367e0a2526aca818905f1fd717"
+    },
+    {
+      "path": "src/worker/worker-repository.ts",
+      "lines": 427,
+      "family": "worker_custody",
+      "sha256": "cd15ec74cb8f11df8582e21a4afa9bdedb84c279332442d3d94efc51586cc7ca"
+    },
+    {
+      "path": "src/worker/worker-request.ts",
+      "lines": 104,
+      "family": "worker_custody",
+      "sha256": "ff2a6d8ec516c61a692a7431447dab9aa35978041a6d52cecdb7665ea990a213"
+    },
+    {
+      "path": "src/worker/worker-result-attachments.ts",
+      "lines": 185,
+      "family": "worker_custody",
+      "sha256": "df16a5d6b54a7815d458ef9d107bb4d355630ea3d0ba8dc75c40b811fd674250"
+    },
+    {
+      "path": "src/worker/worker-result-wire.ts",
+      "lines": 12,
+      "family": "worker_custody",
+      "sha256": "06ef2dccff5ec6e3289c24d0d65af910313229928337ff78ea6119185fe0ceef"
+    },
+    {
+      "path": "src/worker/worker-scratch-path.ts",
+      "lines": 13,
+      "family": "worker_custody",
+      "sha256": "8f82182a2a624b3e6ef4cf7fbbbec26b69e120fef9f1d8886327c8ba7a9db569"
+    },
+    {
+      "path": "src/worker/worker-scratch.ts",
+      "lines": 73,
+      "family": "worker_custody",
+      "sha256": "a569521779362ee977c4aa3ebc72c369d9f60563874abdbc334d766b523d9ecf"
+    },
+    {
+      "path": "src/worker/worker-service.ts",
+      "lines": 443,
+      "family": "worker_custody",
+      "sha256": "dcdf159bb892f63f2ba028a27692512cce27b92390fb08029e09e74efc53be28"
+    },
+    {
+      "path": "src/worker/worker-trust.ts",
+      "lines": 52,
+      "family": "worker_custody",
+      "sha256": "995c68bd8fc4e92cadf6fe6179b834bdb43a51af01917220125cc59898ff9174"
+    },
+    {
+      "path": "src/worker/worker-wire.ts",
+      "lines": 332,
+      "family": "worker_custody",
+      "sha256": "0d0ce4217fd3f3d9ee4d73e706213b6ed2ce94d2c0f18f43676f18fbeb41e686"
+    },
+    {
+      "path": "test/architecture-boundary.test.ts",
+      "lines": 118,
+      "family": "verification",
+      "sha256": "280a75125e3fa885318bffccf8da447e949c492355b02480cf317341cfd8649e"
+    },
+    {
+      "path": "test/autostart.test.ts",
+      "lines": 478,
+      "family": "verification",
+      "sha256": "ae3e814a87a1005c491e25009f40b53b7873bef65db37688c912762e887d13a2"
+    },
+    {
+      "path": "test/codex-live.test.ts",
+      "lines": 10,
+      "family": "verification",
+      "sha256": "0dfb800dd4ad471859b7dc90b2970d984ad99849157b835f61448891146c32b3"
+    },
+    {
+      "path": "test/config.test.ts",
+      "lines": 591,
+      "family": "verification",
+      "sha256": "697ecd1affdf248c21164a51d873bb18922d2654830a5e16de76518a0105ff5f"
+    },
+    {
+      "path": "test/cron-jobs.test.ts",
+      "lines": 54,
+      "family": "verification",
+      "sha256": "a92e93d5db9bc161b59a75abba58c7982ab023a05d8bf71500b75775d1c02c7a"
+    },
+    {
+      "path": "test/cron-pr-intake.test.ts",
+      "lines": 944,
+      "family": "verification",
+      "sha256": "7556a9a0b1ed703af5375c9a0bea9733bb29d482e9d4dec652225354eb4c5008"
+    },
+    {
+      "path": "test/default-steering.test.ts",
+      "lines": 1250,
+      "family": "verification",
+      "sha256": "b5f159460f8bcb6c46f9c4808d0faacb4b39ab047729b96774befed5f75ae908"
+    },
+    {
+      "path": "test/dialog.test.ts",
+      "lines": 39,
+      "family": "verification",
+      "sha256": "8a2d41d9ad3c5bb729e7525405e5eb2b83332a8a7ef2104f27ae6d891a3af38b"
+    },
+    {
+      "path": "test/discord-command-registration.test.ts",
+      "lines": 407,
+      "family": "verification",
+      "sha256": "47a9b42776d6e5642b4a493092a1f2abee1f2724a41abc2fc200632b0bb7c1e4"
+    },
+    {
+      "path": "test/discord-commands.test.ts",
+      "lines": 67,
+      "family": "verification",
+      "sha256": "a493d20594aea1e269e822fb15b68cfcf03b2df7194635e651507f9334ea4733"
+    },
+    {
+      "path": "test/discord-context.test.ts",
+      "lines": 218,
+      "family": "verification",
+      "sha256": "b829f9dd73532e91acaa0ca230c57a15ec25cc7edbd0576cb679de255ebfd52f"
+    },
+    {
+      "path": "test/discord-markdown.test.ts",
+      "lines": 276,
+      "family": "verification",
+      "sha256": "5eb01ec8cb823ba7644790b1e7fe2a4c19d4fc5c98a94236ed78bec784f09eea"
+    },
+    {
+      "path": "test/dm-timeline.test.ts",
+      "lines": 367,
+      "family": "verification",
+      "sha256": "1d3461e63da5b25284bde7e5ddbc4db5dd3110d4cb9806a7a894fd5085fee369"
+    },
+    {
+      "path": "test/fixtures/autonomy-native-extension.ts",
+      "lines": 207,
+      "family": "verification",
+      "sha256": "bc5cd92aa316f377af230101976954afe3c296c2329f84ccc81bb7b47d2bb699"
+    },
+    {
+      "path": "test/fixtures/autonomy-native-runtime.ts",
+      "lines": 490,
+      "family": "verification",
+      "sha256": "2e8539d0483d7bc3580a9c4fbc94809635e0b0e44f72486fe24dd730da9b6626"
+    },
+    {
+      "path": "test/fixtures/autostart-native-proof.ts",
+      "lines": 320,
+      "family": "verification",
+      "sha256": "b0f9d99fd96e8a7040c1edbed7b479059f086d01f9fdc5d500002caaf59a0a3f"
+    },
+    {
+      "path": "test/fixtures/discord-format.ts",
+      "lines": 19,
+      "family": "verification",
+      "sha256": "eca66ca72ed42a32d51fd57214efcc143f95f12b89aac330e4f1fb0501be8afa"
+    },
+    {
+      "path": "test/fixtures/gateway-host.ts",
+      "lines": 60,
+      "family": "verification",
+      "sha256": "4258572ee58d6085cd200b69454ee6ed7c3e2f73af6a40e2c37d0271cb7a62fe"
+    },
+    {
+      "path": "test/fixtures/gateway-lifecycle-process.ts",
+      "lines": 99,
+      "family": "verification",
+      "sha256": "f1cd1d8278e21178a448a8110e7a81c712a1ba3bc5a656ba05a34b71863fb83a"
+    },
+    {
+      "path": "test/fixtures/gateway-lifecycle.ts",
+      "lines": 183,
+      "family": "verification",
+      "sha256": "327b0bee95afa7eb90b6feceb7914a173a8346efa8db526489d744ad9e897e26"
+    },
+    {
+      "path": "test/fixtures/gateway-provider-extension.ts",
+      "lines": 300,
+      "family": "verification",
+      "sha256": "13163c1621e9400b7096ce8e85702d6412becc5335690ceda7083ae90ab1a0f3"
+    },
+    {
+      "path": "test/fixtures/host-fixture-processes.ts",
+      "lines": 168,
+      "family": "verification",
+      "sha256": "58ebb1c384e5c418ad3f4b719be8c668a1ba6104cbc5da34e32f5ba1e4c44fd3"
+    },
+    {
+      "path": "test/fixtures/host-owner-identity.ts",
+      "lines": 77,
+      "family": "verification",
+      "sha256": "abb792b3c5f7d2c4b6c575b3a7acfde29f3fc3766438e957ac9be135b2bcf4de"
+    },
+    {
+      "path": "test/fixtures/inbound-attachments.ts",
+      "lines": 83,
+      "family": "verification",
+      "sha256": "f0ff93cb1d0252a01caf604a0e2dbc2fa198ddfa9aca4adb86a77c72fe512d62"
+    },
+    {
+      "path": "test/fixtures/managed-super/index.ts",
+      "lines": 3,
+      "family": "verification",
+      "sha256": "3bd6eebca10ac7ae1f8a767eaaec3ea403724ffbedcc3dabcda257f71a7a6892"
+    },
+    {
+      "path": "test/fixtures/messenger-contract.ts",
+      "lines": 24,
+      "family": "verification",
+      "sha256": "13742418e99afca9cda75e65791cef2143ab54df8a12cd36769c7243fe731978"
+    },
+    {
+      "path": "test/fixtures/model-native-runtime.ts",
+      "lines": 1202,
+      "family": "verification",
+      "sha256": "20dbb6d75f0a538bd5a4692fdd6d98573f920aa214311722a960f8fd64f2d9d2"
+    },
+    {
+      "path": "test/fixtures/model-selection-extension.ts",
+      "lines": 139,
+      "family": "verification",
+      "sha256": "482c2fb47ef0201954122b0c8e65f5d3044f58e726516fd73cd59f7d0b7be14d"
+    },
+    {
+      "path": "test/fixtures/native-chat-observation-gh.ts",
+      "lines": 34,
+      "family": "verification",
+      "sha256": "eb9ed6cd74c6c1024e8759caec94ee6cbc03287eb60550f17230ea0d91a1152c"
+    },
+    {
+      "path": "test/fixtures/native-chat-observation-model.ts",
+      "lines": 205,
+      "family": "verification",
+      "sha256": "b9a4dd0817cdb243146cc4db9e4fc32683151f3f55e6904022d5e6435cb57105"
+    },
+    {
+      "path": "test/fixtures/native-chat-observation.ts",
+      "lines": 279,
+      "family": "verification",
+      "sha256": "2c4afe700da111a761e5cd2520bfb9662d5760824b22a56b191a6c51b33bfd42"
+    },
+    {
+      "path": "test/fixtures/native-command.ts",
+      "lines": 35,
+      "family": "verification",
+      "sha256": "64dba734137c857af347f1d2fd883215255f9d592154a393c4a2b9cfc0e1e20b"
+    },
+    {
+      "path": "test/fixtures/native-example.ts",
+      "lines": 53,
+      "family": "verification",
+      "sha256": "4e57e2dbe222b37cee6879e473c5c566e99d5c7e36d3c6059ca895327a957a51"
+    },
+    {
+      "path": "test/fixtures/native-extension.ts",
+      "lines": 227,
+      "family": "verification",
+      "sha256": "6a563929c24867ded374abe4edcb47e67968cb819b8b87f1f00714a9ad00b69d"
+    },
+    {
+      "path": "test/fixtures/native-gateway-contract.ts",
+      "lines": 200,
+      "family": "verification",
+      "sha256": "d6ec7de44cc1ef74ceb5ddcd936605a6fd4c70731faf3f1ee37df451bc83c33b"
+    },
+    {
+      "path": "test/fixtures/native-gateway-subprocess.ts",
+      "lines": 61,
+      "family": "verification",
+      "sha256": "3ca791d6778bbf436db2a1ec7b4d9baf317bd24150f28684f749ec01a2a49357"
+    },
+    {
+      "path": "test/fixtures/native-gateway.ts",
+      "lines": 796,
+      "family": "verification",
+      "sha256": "575c47caecac214859b8e9e145da3ef6dd0f358ba4dff20ebc70aab168e3f9f0"
+    },
+    {
+      "path": "test/fixtures/native-head-completion.ts",
+      "lines": 18,
+      "family": "verification",
+      "sha256": "dc1e2f1210635bacc240fe2d2d7e39bd06e0ed6ada8c46f310ea664be9ae8ebd"
+    },
+    {
+      "path": "test/fixtures/native-head-hibernation.ts",
+      "lines": 59,
+      "family": "verification",
+      "sha256": "bd016782eeebbeff964708b95a0ca73dbb955b1f61154bb0bc4322a17fc2661e"
+    },
+    {
+      "path": "test/fixtures/native-memory.ts",
+      "lines": 5,
+      "family": "verification",
+      "sha256": "8f8da3cf0edfc954a934ff1fcbbd03d8114d9a0a7b1324b8b267fb89658f08b2"
+    },
+    {
+      "path": "test/fixtures/native-owner-contract-peer.ts",
+      "lines": 54,
+      "family": "verification",
+      "sha256": "18334b0ec465055a321ccfa4884bea5c2b9693bc90aac45e4b886416673f1433"
+    },
+    {
+      "path": "test/fixtures/native-recovery-proof.ts",
+      "lines": 145,
+      "family": "verification",
+      "sha256": "f337f3f603ba54b5ac2eb00f361fe08270e7e79a02bca76c791639665dfd98f2"
+    },
+    {
+      "path": "test/fixtures/native-request-envelope.ts",
+      "lines": 29,
+      "family": "verification",
+      "sha256": "bb5c7b2741372630b7f290c95b21e5b72f6bc6a9bbb2dac2efc67cf845cc5df3"
+    },
+    {
+      "path": "test/fixtures/native-rust-gateway-assertions.ts",
+      "lines": 93,
+      "family": "verification",
+      "sha256": "c394a4933a88b07328f90c8f9687b112aa6d1ea6ec030c041a46850a754badf9"
+    },
+    {
+      "path": "test/fixtures/native-rust-gateway-sdk.ts",
+      "lines": 97,
+      "family": "verification",
+      "sha256": "22ff397900ad5b98478b6077a26ee2ee558894949c925623791eb5d3416319b9"
+    },
+    {
+      "path": "test/fixtures/native-rust-gateway.ts",
+      "lines": 200,
+      "family": "verification",
+      "sha256": "02cc06c2270245dad4ed145e45abca86dfbefb7aeb017af1ebbcac1b6dab1aa5"
+    },
+    {
+      "path": "test/fixtures/native-session-discovery.ts",
+      "lines": 62,
+      "family": "verification",
+      "sha256": "bd548f80f18e77731e2cee8bb3e520a49cbddbff918ac6eb9c01e8b2134376aa"
+    },
+    {
+      "path": "test/fixtures/native-soul-cases.ts",
+      "lines": 108,
+      "family": "verification",
+      "sha256": "e39d0002ef06b7ce105c0d4dcdc06262b68e8f924d4d8d66922680fbdfacc73b"
+    },
+    {
+      "path": "test/fixtures/native-soul-proof.ts",
+      "lines": 306,
+      "family": "verification",
+      "sha256": "f04e29765116eebb11198d67b31c3ebf7591a6632f282fad8aab94d421b88e1d"
+    },
+    {
+      "path": "test/fixtures/native-soul-provider.ts",
+      "lines": 181,
+      "family": "verification",
+      "sha256": "5ad221ee111dfff06d1a2760975afcb667eb6ef5daf444bb7e85b5c9b5d97b7f"
+    },
+    {
+      "path": "test/fixtures/native-subprocess.ts",
+      "lines": 73,
+      "family": "verification",
+      "sha256": "336c5e6e15671829f33c16875eb9a61969ae8b768a12e338b18e76e235232d3e"
+    },
+    {
+      "path": "test/fixtures/native-super-proof.ts",
+      "lines": 295,
+      "family": "verification",
+      "sha256": "fbc69ed89e3eabb3e5a8ab6d425ac58d06ce2448dd43ac849e449c3439118fa3"
+    },
+    {
+      "path": "test/fixtures/native-super-provider-extension.ts",
+      "lines": 155,
+      "family": "verification",
+      "sha256": "6392d817ae1beb10e7d622978c6104099ef9904a83c3d35c0b3620f74b07f159"
+    },
+    {
+      "path": "test/fixtures/native-superkit-prompt.ts",
+      "lines": 48,
+      "family": "verification",
+      "sha256": "87d57fa6a3581f5bee7ccb7783eb5d3c891f99ac4c83c6b00d903df15b66ae65"
+    },
+    {
+      "path": "test/fixtures/native-tool-transport.ts",
+      "lines": 126,
+      "family": "verification",
+      "sha256": "d1e0f0bbfba69f3e197d37ce3adc02c47a5c0bdbde30c890056caa487eaeeb9c"
+    },
+    {
+      "path": "test/fixtures/native-usage-reset.ts",
+      "lines": 56,
+      "family": "verification",
+      "sha256": "e092962ee80b5f07f05dcb22dca1864745fadfa2ee2ea863bfb1b97f78737f3b"
+    },
+    {
+      "path": "test/fixtures/native-worker-decision-parity.ts",
+      "lines": 116,
+      "family": "verification",
+      "sha256": "07bb512c7dcc844a744dfdc72f7e0c6d930c56749de892614513b3ad8e828895"
+    },
+    {
+      "path": "test/fixtures/native-worker-memory-proof.ts",
+      "lines": 242,
+      "family": "verification",
+      "sha256": "9281f865c9b0d567cafd0f97c3df297cdf98a479c7307d6820e5d776d71e7a98"
+    },
+    {
+      "path": "test/fixtures/native-worker-memory-provider.ts",
+      "lines": 148,
+      "family": "verification",
+      "sha256": "ae3116504fc13dd5e60508e22c59552fda85e746a9b2aa582688f54c908e2728"
+    },
+    {
+      "path": "test/fixtures/operator.ts",
+      "lines": 31,
+      "family": "verification",
+      "sha256": "9e329b13fba6c98533b4042f7d151aa3c87bf6bfc678d95aa61fb8043a7fc156"
+    },
+    {
+      "path": "test/fixtures/pr-intake-diff.ts",
+      "lines": 63,
+      "family": "verification",
+      "sha256": "d675198b84ce3f99aa4cb23e88f9ce6e26a445bedeaa6ab488383c84565a7260"
+    },
+    {
+      "path": "test/fixtures/pr-native-data.ts",
+      "lines": 41,
+      "family": "verification",
+      "sha256": "c25b01aa80d04a9e1c7271307c09c6e00e24247680474060c186774437a173b0"
+    },
+    {
+      "path": "test/fixtures/recording-messenger.ts",
+      "lines": 28,
+      "family": "verification",
+      "sha256": "889d8dd5055c59da7259c63ae8bcca7320e67045ab714ddc8dc01f20bb95c538"
+    },
+    {
+      "path": "test/fixtures/recovery-provider-extension.ts",
+      "lines": 97,
+      "family": "verification",
+      "sha256": "8bfbddd88bb1baf4fb0451e2fc58db1fa2d6e188afbd5f95f2ff736ec07b399e"
+    },
+    {
+      "path": "test/fixtures/restart-native-process.ts",
+      "lines": 207,
+      "family": "verification",
+      "sha256": "36cef9291308c475af899bead31312440bdac32edc0d3af885cdccb1477e7fb6"
+    },
+    {
+      "path": "test/fixtures/restart-native-proof.ts",
+      "lines": 949,
+      "family": "verification",
+      "sha256": "8873207f6576ec28f9cb2d3bf614a141704af84d3e5e9e6df4714e4f385d9d17"
+    },
+    {
+      "path": "test/fixtures/restart-native-provider.ts",
+      "lines": 346,
+      "family": "verification",
+      "sha256": "83f1fbbf58d5e3de7cf3aba2538a5a0461d606de0a756d5e643dddbe2209e384"
+    },
+    {
+      "path": "test/fixtures/setup-paths.ts",
+      "lines": 60,
+      "family": "verification",
+      "sha256": "4aa6ef19e41e955a765547e54d5cb9163e6d9f5dd98d1257c6e61f9dc8084891"
+    },
+    {
+      "path": "test/fixtures/setup-pty.py",
+      "lines": 165,
+      "family": "verification",
+      "sha256": "7d964157c349a608b1b8ab39da358dc16c2bfc0b4994468b5073e2e0b5743f7c"
+    },
+    {
+      "path": "test/fixtures/skills.ts",
+      "lines": 664,
+      "family": "verification",
+      "sha256": "7e3847ecc3ae3e0b9cb3b1c6f92c4fac5a38506682d5f2d7506eb254c780de6d"
+    },
+    {
+      "path": "test/fixtures/steering-native-extension.ts",
+      "lines": 119,
+      "family": "verification",
+      "sha256": "4b7ec6b8c6199d75e7b670885bb11070ad8a944f72f8291c986e7c0b0481ea78"
+    },
+    {
+      "path": "test/fixtures/steering-native-runtime.ts",
+      "lines": 598,
+      "family": "verification",
+      "sha256": "a8c4f8be861e8e734fa61ac6e66594510e1e9ca6cf9cf0faab69ba8bdcc5d118"
+    },
+    {
+      "path": "test/fixtures/stock-host.ts",
+      "lines": 105,
+      "family": "verification",
+      "sha256": "4e08946c0ff913e096755bf0fd46186aeafc1137d20e1546aaaa3ce2144c9d41"
+    },
+    {
+      "path": "test/fixtures/test-resources.ts",
+      "lines": 30,
+      "family": "verification",
+      "sha256": "14788646e5fe568a929d8bb6399211cdb5dc36dd75061baabce504cc63c0f461"
+    },
+    {
+      "path": "test/fixtures/topic-isolation-native.ts",
+      "lines": 136,
+      "family": "verification",
+      "sha256": "3b31974229294237060f04802bcd758f4d1c2f599d18c489386ea30418123066"
+    },
+    {
+      "path": "test/fixtures/topic-isolation-provider.ts",
+      "lines": 103,
+      "family": "verification",
+      "sha256": "e57b626afb0d9666f33dea26034baada11c2545a726f59b1fa0059e6edf96f2f"
+    },
+    {
+      "path": "test/fixtures/worker-retirement-peer.ts",
+      "lines": 23,
+      "family": "verification",
+      "sha256": "03b230fcd5e318c3a2aff71a1b7aa6fb8964d35e612b674eaf4cc5776fde639a"
+    },
+    {
+      "path": "test/gateway-approval-recovery.test.ts",
+      "lines": 179,
+      "family": "verification",
+      "sha256": "4a56cf2518cd19be02a212b7f4fe61e039c8c09e3b64f1d5cf6ad3485e2388ee"
+    },
+    {
+      "path": "test/gateway-contract.test.ts",
+      "lines": 182,
+      "family": "verification",
+      "sha256": "23f54e58966fc277841752a51ebe78dc6e8623b896892fa9032606df7b2f9c48"
+    },
+    {
+      "path": "test/gateway-lifecycle.test.ts",
+      "lines": 433,
+      "family": "verification",
+      "sha256": "04c8affebd5fd842c80bb82c9bfbbe38c16d6fdbfdaba0c0cfd7e8a29af087ed"
+    },
+    {
+      "path": "test/gateway-socket-handoff.test.ts",
+      "lines": 236,
+      "family": "verification",
+      "sha256": "9826f67d42bb1e34dd1f6348c8942b877944f007a054566ccb79a9618c32c72a"
+    },
+    {
+      "path": "test/gateway-store.test.ts",
+      "lines": 13,
+      "family": "verification",
+      "sha256": "21802b55f7918fb1d10d03f924a78c3a24129260fca8d642737e3b60f04147fa"
+    },
+    {
+      "path": "test/gateway.test.ts",
+      "lines": 1232,
+      "family": "verification",
+      "sha256": "870bda11da2b422c81baac45fdbfefb25b96cf520cab56addf2454c5d840a5f9"
+    },
+    {
+      "path": "test/group-access.test.ts",
+      "lines": 160,
+      "family": "verification",
+      "sha256": "75438f47f188948c258be43b5fb8e6ba7ca487ae6e7be6123fe5f692956a4463"
+    },
+    {
+      "path": "test/group-runner.test.ts",
+      "lines": 261,
+      "family": "verification",
+      "sha256": "e4d4361ff3e494bc871b781437026afe9156ac5a0db0a720000ce3d933adc8db"
+    },
+    {
+      "path": "test/head-completion-index.test.ts",
+      "lines": 57,
+      "family": "verification",
+      "sha256": "b4371e25f42ee6dec178e65286fbbb77047cc3c9ab08767ee78c8fb86688a209"
+    },
+    {
+      "path": "test/head-quota.test.ts",
+      "lines": 65,
+      "family": "verification",
+      "sha256": "0f28f4b7f0bbcd56c48abcc35efaaa4f8e4bed85e1615eaf99ec696312f3ebb6"
+    },
+    {
+      "path": "test/host-sdk-head-resume.test.ts",
+      "lines": 178,
+      "family": "verification",
+      "sha256": "09ea38e0101020313f367ba2d27c806970fd096506cbef2f250367884b5302de"
+    },
+    {
+      "path": "test/host-services.test.ts",
+      "lines": 90,
+      "family": "verification",
+      "sha256": "689c0b83ec5e8fea102a9d49ee5a4ded32395037a9653c3291662ddb24dcc766"
+    },
+    {
+      "path": "test/host.test.ts",
+      "lines": 955,
+      "family": "verification",
+      "sha256": "242e23109b795ebdc8cb3d75f43e072601e87a7b80c62a2fdd668b1dc6086cb6"
+    },
+    {
+      "path": "test/kakao-bridge.test.ts",
+      "lines": 123,
+      "family": "verification",
+      "sha256": "a56d428938783bf5d219a7b1ef3d7d1fc3d019ccd900eaeb83196898590defaf"
+    },
+    {
+      "path": "test/lane-models.test.ts",
+      "lines": 39,
+      "family": "verification",
+      "sha256": "bdf5c6d86903f7c5c7f59d7c175525e147e19a7006f6b154d062f144e1e4f253"
+    },
+    {
+      "path": "test/lane-quota.test.ts",
+      "lines": 400,
+      "family": "verification",
+      "sha256": "eb23856342f4db6d7a2953ea16a4fa578bfedbd382741c0af576ea8eb2af80f0"
+    },
+    {
+      "path": "test/lane-report.test.ts",
+      "lines": 425,
+      "family": "verification",
+      "sha256": "d219222949193bdde3fffe0aa1f2b2efe6d6f0bf6fdb880ecb01966edbbb8725"
+    },
+    {
+      "path": "test/lane-watch.test.ts",
+      "lines": 431,
+      "family": "verification",
+      "sha256": "29263e9aeea5d1686087077d42d947eee2c3a6c106181ca269ab3f078ffdedeb"
+    },
+    {
+      "path": "test/legacy-exit-owner.test.ts",
+      "lines": 39,
+      "family": "verification",
+      "sha256": "27721d6bfd2edc10d1b31dfc4bbe4829d3cc800cd4b53356bde3e817e6b01520"
+    },
+    {
+      "path": "test/managed-super.test.ts",
+      "lines": 944,
+      "family": "verification",
+      "sha256": "b55bb6b3da86d27a5a69cd3b9147e2bb48a8e00b793ed51e2820b48c1168ab3a"
+    },
+    {
+      "path": "test/messengers.test.ts",
+      "lines": 113,
+      "family": "verification",
+      "sha256": "40334499055d62f2375390d04316556a0538e72b51fd7f70b48d4853f02fcf5b"
+    },
+    {
+      "path": "test/native-autonomy.test.ts",
+      "lines": 7,
+      "family": "verification",
+      "sha256": "60069f47b80800e7becfed05c0a29daf5baec9f1044bdf3d43b3d73bcbc376f7"
+    },
+    {
+      "path": "test/native-autostart.test.ts",
+      "lines": 45,
+      "family": "verification",
+      "sha256": "b4e9574aea6ccfb5d57e87f9f35e2ff13dd7ea82a741ce51572daca18919a3b7"
+    },
+    {
+      "path": "test/native-command.test.ts",
+      "lines": 117,
+      "family": "verification",
+      "sha256": "8f1df997b0046fa335baa9e70388b4dd71a18a892062951cb305ff384a69cb5f"
+    },
+    {
+      "path": "test/native-gateway.test.ts",
+      "lines": 25,
+      "family": "verification",
+      "sha256": "1e09d6c794f174b7b7b2fbcde1e6e7cfbea10b83f89b0296afdca6bc38b3f797"
+    },
+    {
+      "path": "test/native-host.test.ts",
+      "lines": 762,
+      "family": "verification",
+      "sha256": "1e1c01afd3020fc53a1c348d4ced6d72e409cccdb88b077728d7371ce263538d"
+    },
+    {
+      "path": "test/native-journal.test.ts",
+      "lines": 249,
+      "family": "verification",
+      "sha256": "b7a763d7fff36a77aa482029e7c5d0b37396c5d80c13d161e670edc0fada3eb7"
+    },
+    {
+      "path": "test/native-messenger-contracts.test.ts",
+      "lines": 9,
+      "family": "verification",
+      "sha256": "6b37bc1d8a02dea5b2fa0ff7e02853b0197ef47383629377b8e06b0222617a0a"
+    },
+    {
+      "path": "test/native-model-selection.test.ts",
+      "lines": 7,
+      "family": "verification",
+      "sha256": "dd2f95d6d909c6af59a98184489e620bd1885dfc2b24012d7ad3cf7839470858"
+    },
+    {
+      "path": "test/native-presets.test.ts",
+      "lines": 741,
+      "family": "verification",
+      "sha256": "a52745c7acfd705b3c1594307fa5f64e046379c449b3a78a8a52aff154201b65"
+    },
+    {
+      "path": "test/native-restart.test.ts",
+      "lines": 41,
+      "family": "verification",
+      "sha256": "f9106cfd8e612f19bd0d187f397359167bb6b548944891d5d4d641d09daa7867"
+    },
+    {
+      "path": "test/native-runtime.test.ts",
+      "lines": 7,
+      "family": "verification",
+      "sha256": "ed828c807a47db90ba702038a5c31252c4c79fbcf73a7ce110422003b2559a7b"
+    },
+    {
+      "path": "test/native-rust-gateway-hibernation-interrupt.test.ts",
+      "lines": 320,
+      "family": "verification",
+      "sha256": "c9cbe4d6045d401bbb04e994ffb86a04528709eb07750c84473c99264d5b8490"
+    },
+    {
+      "path": "test/native-rust-gateway-hibernation.test.ts",
+      "lines": 254,
+      "family": "verification",
+      "sha256": "43ed578355ecb7b6a36a14359e0889049d8c2ad8b123941f00465228553ef65b"
+    },
+    {
+      "path": "test/native-rust-gateway-profile.test.ts",
+      "lines": 126,
+      "family": "verification",
+      "sha256": "f6e6a1c0c37dff5b51a4286aac3fd0eab598d005f91d14ee32cd13d39cdd1b4c"
+    },
+    {
+      "path": "test/native-rust-gateway.test.ts",
+      "lines": 231,
+      "family": "verification",
+      "sha256": "8346c3d34e4553a128df9f351c9ebd0fba8a020ddb04eefdfd19c0d0e1267914"
+    },
+    {
+      "path": "test/native-session-access.test.ts",
+      "lines": 109,
+      "family": "verification",
+      "sha256": "da244bec8f455cae5a8fd9b68a821861e0c4204cbc4f11f708adfd5529146bab"
+    },
+    {
+      "path": "test/native-sessions.test.ts",
+      "lines": 21,
+      "family": "verification",
+      "sha256": "d41bf5ece4d6e483a66a00d60c448342e33a5309759cd1709d75786eb230feb6"
+    },
+    {
+      "path": "test/native-soul.test.ts",
+      "lines": 17,
+      "family": "verification",
+      "sha256": "62c2ca9ad783373a892c0c10b6791cd0c472484b4baa2d983b3287c14bb3b1d1"
+    },
+    {
+      "path": "test/native-steering.test.ts",
+      "lines": 7,
+      "family": "verification",
+      "sha256": "94e752d2ae49b6180034ec94bff82a6d1038fb6f00399999a2f48624950ff42c"
+    },
+    {
+      "path": "test/native-super.test.ts",
+      "lines": 19,
+      "family": "verification",
+      "sha256": "9080f3da0337101c4e24e3ce6eb0b0224a05e8ef21ea943f345268eae0f66357"
+    },
+    {
+      "path": "test/native-tool-transport.test.ts",
+      "lines": 24,
+      "family": "verification",
+      "sha256": "19d1dfe3b1c114215cecd8d9b7b2724ecaba943049d8b7b86b16c9a725bd231d"
+    },
+    {
+      "path": "test/native-topic-isolation.test.ts",
+      "lines": 397,
+      "family": "verification",
+      "sha256": "b200505e9582c458277a506cae7f84882f007c1c6ac84c5e2376f196c19c0a69"
+    },
+    {
+      "path": "test/native-usage-reset.test.ts",
+      "lines": 122,
+      "family": "verification",
+      "sha256": "d82fce1191a86bbe4d58a867b466221095157689c4f7f1c89e98e8b197e97274"
+    },
+    {
+      "path": "test/native-worker-ssh.test.ts",
+      "lines": 1370,
+      "family": "verification",
+      "sha256": "2ecf79c70487efe70ddb3d222efe416d4d7e9764acb265b88415c78b491ee665"
+    },
+    {
+      "path": "test/observation-request.test.ts",
+      "lines": 14,
+      "family": "verification",
+      "sha256": "18c54558a1d43ca8dfce0d2342804bcd6e924703253735656d8b02e80b4d9c67"
+    },
+    {
+      "path": "test/operator-receipt.test.ts",
+      "lines": 95,
+      "family": "verification",
+      "sha256": "4238d95bfab6777bd266b38005aee56b549ac6f88fb4f1d35f474cb6a50317af"
+    },
+    {
+      "path": "test/oracles/bun-gateway/gateway-restart.ts",
+      "lines": 170,
+      "family": "verification",
+      "sha256": "86f6b6351556b9113f5e8298b6db1fa3f0df39077792b48baaa2686260b31137"
+    },
+    {
+      "path": "test/oracles/bun-gateway/gateway-server.ts",
+      "lines": 464,
+      "family": "verification",
+      "sha256": "fcf78299c22d80632b2ceb6226b22a5ece5bd2bc4b1b9085cb97fc477ae5cce8"
+    },
+    {
+      "path": "test/oracles/bun-gateway/gateway-store.ts",
+      "lines": 314,
+      "family": "verification",
+      "sha256": "cc62bd0a6ace8dc40019aca9ae9a1c9de66b102dbb6bb63eb81273e2c5207074"
+    },
+    {
+      "path": "test/oracles/bun-gateway/gateway.ts",
+      "lines": 678,
+      "family": "verification",
+      "sha256": "fdb94b27fd785d0a215a5c5506fc48bbb87d5fe5ed8e4f2e70af4d195ebbc74f"
+    },
+    {
+      "path": "test/oracles/bun-gateway/messengers.ts",
+      "lines": 121,
+      "family": "verification",
+      "sha256": "5027a6d4a2a51f8f0539137306af863e338f6c675be08aab839cbba364a6ae51"
+    },
+    {
+      "path": "test/owner-contract.test.ts",
+      "lines": 161,
+      "family": "verification",
+      "sha256": "b96505e431204757300ec2a53d2c140bdec3e373d2ecaebdce5daa1c98ebae8c"
+    },
+    {
+      "path": "test/pr-github.test.ts",
+      "lines": 322,
+      "family": "verification",
+      "sha256": "1b632473ef6fe21b1f8db061a8ae06732ee1b4a355c6341bf6ad4851beeaa8c5"
+    },
+    {
+      "path": "test/pr-intake-automation.test.ts",
+      "lines": 288,
+      "family": "verification",
+      "sha256": "291fc2eb7fa2ca39a5c0f649311954624bc99d35a5deb2f7c38e11e5a34f4d08"
+    },
+    {
+      "path": "test/pr-intake-comment.test.ts",
+      "lines": 237,
+      "family": "verification",
+      "sha256": "eb57aedc16fe46792673764ddd23e41d4720459aa9df82a1b32b297042c8a872"
+    },
+    {
+      "path": "test/pr-intake-github.test.ts",
+      "lines": 457,
+      "family": "verification",
+      "sha256": "449c9975e807a4624737a3d47ac4275d862732f2a64fef0f14ceba11c207e826"
+    },
+    {
+      "path": "test/pr-intake-host.test.ts",
+      "lines": 187,
+      "family": "verification",
+      "sha256": "80dab413f25efb897866800a370832f3d5072aa33c0dfbca9a3639d9a1c94c28"
+    },
+    {
+      "path": "test/pr-intake-material.test.ts",
+      "lines": 259,
+      "family": "verification",
+      "sha256": "c59b3c42982ec03f9f800621244f8513dd575f8dc4e1de5b3f7088dfbf1afab8"
+    },
+    {
+      "path": "test/pr-intake-patch.test.ts",
+      "lines": 175,
+      "family": "verification",
+      "sha256": "84cbb69c5d0028666861c5043c46bf639a6393684e8e8c43e82016480a96608d"
+    },
+    {
+      "path": "test/pr-watch.test.ts",
+      "lines": 341,
+      "family": "verification",
+      "sha256": "fd551d4ea26480c92d3cbbd93ba0bd912187ff073c411e445afdb1cc72ab4a64"
+    },
+    {
+      "path": "test/release-stage.test.ts",
+      "lines": 486,
+      "family": "verification",
+      "sha256": "b52a9f7c3650bc1c5498d945f6da81a862eddaf8713a0ce6ce3d34d1ec1952ff"
+    },
+    {
+      "path": "test/repository.test.ts",
+      "lines": 33,
+      "family": "verification",
+      "sha256": "b00dca3f41f9bfdb8640e3e4a1b1648166fd15ccfd85e2d01cfd1b37ffe7eba9"
+    },
+    {
+      "path": "test/runtime.test.ts",
+      "lines": 20604,
+      "family": "verification",
+      "sha256": "f67262ebb75b3e2f4a06e5b7546bce41476af37c54206baaa66d5cd31195e1be"
+    },
+    {
+      "path": "test/setup-profiles.test.ts",
+      "lines": 139,
+      "family": "verification",
+      "sha256": "1102559c15a806b4386fe6440d3e86ab363ced39681e42f1921df9b99c8d1bbd"
+    },
+    {
+      "path": "test/setup-pty.test.ts",
+      "lines": 1313,
+      "family": "verification",
+      "sha256": "c5776c591551e8fad75128cc22d45a2f58dba0a938c6ee5cf0152e1183f9fec4"
+    },
+    {
+      "path": "test/setup.test.ts",
+      "lines": 746,
+      "family": "verification",
+      "sha256": "1bc4ff483c6efa2e261d156a2b0784e48031a5386690db4bcd0d1b6c8cb2461a"
+    },
+    {
+      "path": "test/skills.test.ts",
+      "lines": 53,
+      "family": "verification",
+      "sha256": "8ef45200dbf6957d03fa579484deabdb241c5ad4ab237143aeeeae33136de988"
+    },
+    {
+      "path": "test/slack-command-registration.test.ts",
+      "lines": 487,
+      "family": "verification",
+      "sha256": "593e60f0347bcadc385a37fe4c9fc05f0f455d5c98d2fabeb3a3fb13b67ce710"
+    },
+    {
+      "path": "test/slack-config.test.ts",
+      "lines": 19,
+      "family": "verification",
+      "sha256": "0f4a285f3eed21c786a41ed1ecfbe4901f53cf76faa503d9fe805ad8029eb91d"
+    },
+    {
+      "path": "test/store-scope-upgrade.test.ts",
+      "lines": 440,
+      "family": "verification",
+      "sha256": "5814daba7e88fc0722986a498239da706acad5e977ec5bf3b5d1d27c895ba40e"
+    },
+    {
+      "path": "test/store.test.ts",
+      "lines": 2750,
+      "family": "verification",
+      "sha256": "8ec309ad54c44068818e18a5ee660863a4af087cf46119eb1f588a9220f221d0"
+    },
+    {
+      "path": "test/telegram-command-registration.test.ts",
+      "lines": 306,
+      "family": "verification",
+      "sha256": "2b8b3781f47bacc8a6b5e121ad8b374a8371d6b9bacc5b854b9186c7622c0e11"
+    },
+    {
+      "path": "test/topic-capability-bridge.test.ts",
+      "lines": 206,
+      "family": "verification",
+      "sha256": "9a8d4cde78bdbd2b1c494de3c1ec49d4392dcc4e9afc7be0dd82df9163ae00c8"
+    },
+    {
+      "path": "test/topic-history.test.ts",
+      "lines": 839,
+      "family": "verification",
+      "sha256": "45d807fecdf14934196b7ddee6263067aa576905c79cc85334a9b50edf057f06"
+    },
+    {
+      "path": "test/topic-request.test.ts",
+      "lines": 59,
+      "family": "verification",
+      "sha256": "cda9010212b5b349b19da3e33de4c15955294c575aac42f1b30e7bd6802e056e"
+    },
+    {
+      "path": "test/upgrade-evidence.test.ts",
+      "lines": 274,
+      "family": "verification",
+      "sha256": "d36f0aefbf2e42e40888f099d5d27115266bf902b796af638b25d23b3860db52"
+    },
+    {
+      "path": "test/worker-direct.test.ts",
+      "lines": 199,
+      "family": "verification",
+      "sha256": "7e755fb9383b0492c93cce4d1c34bd739eeb1cd4f5e0454f4712939e3e0d051c"
+    },
+    {
+      "path": "test/worker-directory.test.ts",
+      "lines": 80,
+      "family": "verification",
+      "sha256": "12523532e5b01f8c18e3db002c93d1c89e491a7793ca58af553b08f5015785e5"
+    },
+    {
+      "path": "test/worker-doctor.test.ts",
+      "lines": 222,
+      "family": "verification",
+      "sha256": "9866124ec5cff326a0e63a72de177c4794b1e3c97919174a941b49f6ac863e8b"
+    },
+    {
+      "path": "test/worker-ledger.test.ts",
+      "lines": 139,
+      "family": "verification",
+      "sha256": "944c9e23c2056802102fbd9a58b8be49617af10ccd580120619f074f7a9a3247"
+    },
+    {
+      "path": "test/worker-memory-import.test.ts",
+      "lines": 48,
+      "family": "verification",
+      "sha256": "af1b5c0b93b095f301a49f5dd47e94198fe0d405ccc0e7ca3bce89e18bf23cbf"
+    },
+    {
+      "path": "test/worker-memory-source.test.ts",
+      "lines": 200,
+      "family": "verification",
+      "sha256": "adf88dc661881b8043077a56700de2966ee2ba1918a508d4a5466ed249c8a34a"
+    },
+    {
+      "path": "test/worker-mount-boundary.test.ts",
+      "lines": 73,
+      "family": "verification",
+      "sha256": "3ac3ad7a263f6f4eb40be0f92e478cfb6291ea40e7b49cce5718baa31f6bf3e1"
+    },
+    {
+      "path": "test/worker-placement.test.ts",
+      "lines": 677,
+      "family": "verification",
+      "sha256": "25404f355d24abb29932210cb517e1b69a85773fceb6b46721549a51bae9e27f"
+    },
+    {
+      "path": "test/worker-profile-auth.test.ts",
+      "lines": 145,
+      "family": "verification",
+      "sha256": "cb9f2fced0edd967ca4c2dff78fdfdb851594087471f71394a0a8d5d41a998d4"
+    },
+    {
+      "path": "test/worker-project-startup.test.ts",
+      "lines": 165,
+      "family": "verification",
+      "sha256": "f594ad49b9cb85160b5cda64eaa7cee4978ab314ff5c31c252a68e714bd41813"
+    },
+    {
+      "path": "test/worker-registration-recovery.test.ts",
+      "lines": 171,
+      "family": "verification",
+      "sha256": "02223924af38ce1c04d8a64550c3cde8ee9509122d96fad0491c9471319b3b84"
+    },
+    {
+      "path": "test/worker-registration.test.ts",
+      "lines": 395,
+      "family": "verification",
+      "sha256": "00d10b73898bfbb7dc38a579368f25bdd419043b02a1ef3f19a89fa03e703984"
+    },
+    {
+      "path": "test/worker-result-attachments.test.ts",
+      "lines": 154,
+      "family": "verification",
+      "sha256": "ec7c56431781545490ca2420f8e07822ca199326f4f919d21277417dfb0787f0"
+    },
+    {
+      "path": "test/worker-service.test.ts",
+      "lines": 893,
+      "family": "verification",
+      "sha256": "b5016155c81155b0290e22d38770c80199537dbf79797f5669699a726fd58e04"
+    },
+    {
+      "path": "test/workflow.test.ts",
+      "lines": 148,
+      "family": "verification",
+      "sha256": "c772f78de3ff7dc1de07fbcbbf008edf536fdb7f60fffd165feadaffd3461d4b"
+    }
+  ]
+}

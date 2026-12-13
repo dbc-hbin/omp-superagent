@@ -105,7 +105,6 @@ struct Identity {
     worker_checkout_proof: Option<CheckoutProof>,
     pr_review_only: bool,
     journal_cursor: bool,
-    worker_memory: bool,
 }
 
 #[derive(Default)]
@@ -125,7 +124,6 @@ pub(crate) struct State {
     pub(crate) dispatch: Option<Barrier>,
     pub(crate) interrupts: Option<Barrier>,
     pub(crate) maintenance_active: bool,
-    pub(crate) memory_read: Option<bool>,
     worker_checkout_admitted: bool,
     pub(crate) worker_result_copy: bool,
     pub(crate) worker_result_version: bool,
@@ -156,12 +154,6 @@ impl State {
             || self.unresolved_effect
             || self.child_exited
             || self.native_failed
-    }
-
-    pub(crate) fn invalidate_memory_read(&mut self) {
-        if let Some(invalidated) = &mut self.memory_read {
-            *invalidated = true;
-        }
     }
 
     pub(crate) fn begin_worker_result_prompt(&mut self, id: &str, original: &str, peer: String, source: String, carrier: String) {
@@ -408,9 +400,6 @@ impl Owner {
     }
 
     async fn native_event(&self, mut frame: Value) -> Result<()> {
-        if self.worker_memory_supported() {
-            self.state()?.invalidate_memory_read();
-        }
         if frame["type"] == "extension_ui_request" && frame["method"] == "form" {
             // Managed Hosts have no safe HTML renderer. Answer stock RPC
             // before translating IDs or queuing anything for a socket peer.
@@ -588,24 +577,6 @@ impl Owner {
         }
     }
 
-    pub(crate) fn worker_memory_supported(&self) -> bool {
-        self.identity.get().is_some_and(|identity| identity.worker_memory)
-    }
-
-    pub(crate) async fn worker_memory_page(&self, request: Value) -> Result<Value> {
-        if !self.worker_memory_supported() {
-            return Err(Error::Unavailable("Worker memory is unavailable"));
-        }
-        let after = request["after"].as_u64().ok_or(Error::Unavailable("Worker memory is unavailable"))?;
-        let mut owned = data(self.control()?.request(request).await?)?;
-        self.validate_control_identity(&owned)?;
-        let page = owned["page"].take();
-        if !crate::worker_rpc::memory_page(&page, after) {
-            return Err(Error::Unavailable("Worker memory is unavailable"));
-        }
-        Ok(page)
-    }
-
     pub(crate) async fn copy_worker_result_attachment(&self, request: Value) -> Result<Value> {
         let control_only = matches!(request["op"].as_str(), Some("reserve" | "discard"));
         let offset = request["offset"].as_u64().and_then(|value| usize::try_from(value).ok()).unwrap_or(0);
@@ -670,9 +641,6 @@ impl Owner {
         let owned_voice = owned
             .remove("replyVoiceControlVersion")
             .and_then(|value| value.as_u64());
-        let owned_worker_memory = owned
-            .remove("workerMemoryControlVersion")
-            .is_some_and(|value| value.as_u64() == Some(1));
         native.remove("prReviewPolicy");
         // Command ownership is attested by private lifecycle control, never stock RPC.
         native.remove("managedSuperkitCommands");
@@ -708,9 +676,6 @@ impl Owner {
         native.insert("adapterProtocol".to_owned(), json!("owned-stock-stdio-v1"));
         if identity.journal_cursor {
             native.insert("journalCursorVersion".to_owned(), json!(1));
-        }
-        if identity.worker_memory && owned_worker_memory {
-            native.insert("memorySyncVersion".to_owned(), json!(1));
         }
         let pending_ui = self
             .state()?
@@ -1305,7 +1270,6 @@ async fn initialize(owner: &Arc<Owner>, manifest: &Manifest) -> anyhow::Result<(
         identity["workerAttempt"].as_str() == worker_attempt.as_deref(),
         "Native worker launch attempt identity mismatch"
     );
-    let worker_memory = worker_attempt.is_some() && env::var_os("OMP_SUPERAGENT_WORKER_MEMORY").is_some();
     owner
         .identity
         .set(Identity {
@@ -1323,7 +1287,6 @@ async fn initialize(owner: &Arc<Owner>, manifest: &Manifest) -> anyhow::Result<(
             worker_checkout_proof: manifest.options.worker_checkout_pin.as_ref().map(CheckoutPin::proof),
             pr_review_only: manifest.options.pr_review_only,
             journal_cursor: identity["journalCursorControlVersion"].as_u64() == Some(1),
-            worker_memory,
         })
         .map_err(|_| anyhow::anyhow!("Duplicate native launch identity"))?;
     owner.state()?.reply_voice_control = identity["replyVoiceControlVersion"]

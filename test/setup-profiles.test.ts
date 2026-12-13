@@ -38,7 +38,7 @@ function profiles(options: {
         discord.push({ method, credential, body: await request.json() });
         options.onDiscordPatch?.();
         if (options.discord === "write")
-          return Response.json({ message: credentials.DISCORD_PROFILE }, { status: 429, headers: { "retry-after": "1" } });
+          return Response.json({ message: credentials.DISCORD_PROFILE }, { status: 500 });
         return Response.json({ id: "900", bot: true, avatar: "new-avatar" });
       }
       throw new Error("Forbidden Discord profile method");

@@ -107,7 +107,7 @@ pub(super) struct Channel {
     #[serde(default)]
     pub recipients: Vec<User>,
     #[serde(default)]
-    pub permission_overwrites: Vec<Overwrite>,
+    pub permission_overwrites: Vec<twilight_model::channel::permission_overwrite::PermissionOverwrite>,
     #[serde(default)]
     pub available_tags: Vec<ForumTag>,
     #[serde(default)]
@@ -140,15 +140,6 @@ pub(super) struct ForumTag {
     pub id: String,
     pub name: String,
     pub moderated: bool,
-}
-
-#[derive(Clone, Deserialize)]
-pub(super) struct Overwrite {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub kind: u8,
-    pub allow: String,
-    pub deny: String,
 }
 
 impl Channel {

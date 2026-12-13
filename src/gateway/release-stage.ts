@@ -12,7 +12,6 @@ const assetHosts = new Set(["release-assets.githubusercontent.com", "objects.git
 const maxArchiveBytes = 96 * 1024 * 1024;
 const maxUnpackedBytes = 384 * 1024 * 1024;
 const registry = "https://registry.npmjs.org/";
-const workerMemoryBundle = ".upstream/worker-memory-sdk.mjs";
 // Bun.semver.satisfies ignores unrecognized tokens; validate npm range syntax
 // first so an invalid constraint cannot be mistaken for an unconstrained one.
 const versionPart = String.raw`(?:0|[1-9][0-9]{0,9}|[xX*])`;
@@ -205,24 +204,6 @@ function isolatedEnvironment(directory: string) {
     TMPDIR: directory, PATH: directory, npm_config_userconfig: "/dev/null", npm_config_globalconfig: "/dev/null" };
 }
 
-async function prepareWorkerMemory(root: string, stage: string, signal: AbortSignal): Promise<void> {
-  // Run only Superagent's fixed bundle generator from the already verified
-  // archive. Package-manager lifecycle scripts (including Superkit install)
-  // remain disabled, and the generator receives no service credentials.
-  const { path } = await regularFile(root, "scripts/prepare-worker-memory.ts");
-  const home = await mkdtemp(join(stage, ".bundle-"));
-  try {
-    const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", path], {
-      cwd: home, env: isolatedEnvironment(home), stdin: "ignore", stdout: "ignore", stderr: "ignore",
-      timeout: 10_000, signal, killSignal: "SIGKILL",
-    });
-    if (await child.exited !== 0) throw new Error("Isolated worker-memory bundle preparation failed");
-    await regularFile(root, workerMemoryBundle);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
-}
-
 async function checkDependencies(modules: string, runtime: RuntimeDependencies): Promise<void> {
   for (const [name, spec] of Object.entries(runtime.dependencies)) {
     const file = await regularFile(modules, `${name}/package.json`);
@@ -295,7 +276,6 @@ async function verifyPublished(published: string, target: ReleaseTarget): Promis
   await requirePrivate(root, true);
   const runtime = await readPackage(root, target);
   await verifyPayload(root);
-  await regularFile(root, workerMemoryBundle);
   await checkDependencies(modules, runtime);
   return true;
 }
@@ -330,7 +310,6 @@ export async function stageRelease(stateDir: string, input: ReleaseTarget): Prom
     await verifyPayload(root);
     await installDependencies(stage, runtime, signal);
     await checkDependencies(modules, runtime);
-    await prepareWorkerMemory(root, stage, signal);
     await writeFile(join(stage, receiptName), `${JSON.stringify(target)}\n`, { mode: 0o600, flag: "wx" });
     await immutableTree(stage, signal);
     signal.throwIfAborted();

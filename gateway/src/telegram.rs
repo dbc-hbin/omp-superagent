@@ -186,6 +186,7 @@ impl Adapter for Telegram {
         *self.core.identity.write().await = None;
         self.core.cards.lock().await.clear();
         self.core.destinations.lock().await.clear();
+        self.core.api.close().await;
         result.context("Telegram poll task failed during shutdown")?;
         Ok(())
     }

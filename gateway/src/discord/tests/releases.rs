@@ -80,7 +80,7 @@ async fn discord_release_does_not_retry_an_uncertain_notice_or_infer_an_offer() 
     let control = &notice["components"][0]["components"][0];
     let possible_delivery = json!({"id":"700","channel_id":"99","author":{"id":"71","bot":true},"components":notice["components"]});
     state.interaction(selection(&fresh_id(1), control, &possible_delivery), true, true).await.unwrap();
-    assert_eq!(state.notify_release(target()).await.unwrap(), None);
+    state.notify_release(target()).await.unwrap();
     assert!(observed.try_recv().is_err());
     assert_eq!(store.pending().unwrap(), 0);
     hub.stop().await.unwrap();
@@ -90,7 +90,7 @@ async fn discord_release_does_not_retry_an_uncertain_notice_or_infer_an_offer() 
     let store = Arc::new(Store::open(&temporary.0).unwrap());
     let (hub, ws, mut observed, _, server, _, state) = discord_fixture_with_store(policy, &store).await;
     let _socket = start(&hub, &ws, false).await;
-    assert_eq!(state.notify_release(target()).await.unwrap(), None);
+    state.notify_release(target()).await.unwrap();
     state.interaction(selection(&fresh_id(2), control, &possible_delivery), true, true).await.unwrap();
     assert!(observed.try_recv().is_err(), "an uncertain POST never permits replay or selection after a restart");
     assert_eq!(store.pending().unwrap(), 0);
@@ -99,198 +99,48 @@ async fn discord_release_does_not_retry_an_uncertain_notice_or_infer_an_offer() 
 }
 
 #[tokio::test]
-async fn discord_release_429_waits_and_retries_only_the_rejected_notice_after_restart() {
-    const CARD_POST: &str = "discord:release:cooldown:card-post";
+async fn discord_release_sdk_retries_only_rejected_posts_and_publishes_one_verified_offer() {
     let temporary = Temp::new();
     let store = Arc::new(Store::open(&temporary.0).unwrap());
     let policy = json!({"discord":{"releaseUpdates":true}});
     let (release_429, gate) = oneshot::channel();
     let receipts = Arc::new(SyncMutex::new(VecDeque::from([DmPostReceipt::Held("700", gate)])));
-    let (hub, ws, mut observed, _, server, responses, state) = discord_fixture_with_dm_receipts(policy.clone(), &store, receipts).await;
-    let mut socket = start(&hub, &ws, false).await;
+    let (hub, ws, mut observed, card, server, responses, state) =
+        discord_fixture_with_dm_receipts(policy.clone(), &store, receipts).await;
+    let _socket = start(&hub, &ws, false).await;
     responses.lock().unwrap().insert("/channels/99/messages".into(), (
-        StatusCode::TOO_MANY_REQUESTS, json!({"retry_after_header":"60.0005","retry_after":-1}),
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({"retry_after_header":"0.05","retry_after":0.05,"global":false,"message":"Rate limited"}),
     ));
-    let before = crate::store::now().unwrap();
-    let automatic = tokio::spawn({ let state = state.clone(); async move { state.notify_release(target()).await } });
+    let sending = tokio::spawn({
+        let state = state.clone();
+        async move { state.notify_release(target()).await }
+    });
     received(&mut observed, "/users/@me/channels").await;
     let rejected = received(&mut observed, "/channels/99/messages").await;
-    state.releases.cache_target(target()).await;
-    let manual = fresh_id(8);
-    dispatch(&mut socket, 3, "INTERACTION_CREATE", interaction(&manual, 2, json!({"type":1,"name":"update"}))).await;
-    assert_eq!(received(&mut observed, &format!("/interactions/{manual}/offline-interaction/callback")).await["type"], 5);
-    time::sleep(Duration::from_millis(25)).await;
-    assert!(observed.try_recv().is_err(), "a competing manual effect must await the same endpoint's outcome");
-    release_429.send(()).unwrap();
-    let error = automatic.await.unwrap().unwrap_err();
-    assert_eq!((error.certainty, error.retry_after_ms), ("rejected", Some(60_001)));
-    let manual_outcome = received(&mut observed, "/webhooks/72/offline-interaction/messages/@original").await;
-    assert!(manual_outcome["content"].as_str().unwrap().contains("nothing was posted"));
-    let key = format!("discord:release:notice:{}", target().version);
-    let retry_at = store.discord_release_notice_retry_at(&key).unwrap().unwrap();
-    assert!(retry_at >= before + 60_001);
-    assert_eq!(store.discord_release_cooldown_until(CARD_POST).unwrap(), retry_at);
-    assert!(state.notify_release(target()).await.unwrap().is_some());
-    let mut newer = target();
-    newer.version = "4294967295.1.3".to_owned();
-    assert!(state.notify_release(newer.clone()).await.unwrap().is_some());
-    assert!(observed.try_recv().is_err(), "changing version or invocation cannot reset the message cooldown");
-    hub.stop().await.unwrap();
-    server.abort();
-    drop((state, hub, store));
-
-    let store = Arc::new(Store::open(&temporary.0).unwrap());
-    let (hub, ws, mut observed, card, server, _, state) = discord_fixture_with_store(policy, &store).await;
-    let _socket = start(&hub, &ws, false).await;
-    assert_eq!(store.discord_release_notice_retry_at(&key).unwrap(), Some(retry_at));
-    assert_eq!(store.discord_release_cooldown_until(CARD_POST).unwrap(), retry_at);
-    assert!(state.notify_release(newer).await.unwrap().is_some());
-    assert!(state.notify_release(target()).await.unwrap().is_some());
-    assert!(observed.try_recv().is_err(), "restart did not bypass the provider delay");
-
-    // Give the same persisted attempt a due clock value; do not wait 60s in
-    // the suite or clear the attempt marker to simulate a restart.
-    let due = crate::store::now().unwrap() - 1;
-    store.set_meta(&key, &format!("retry:{due}")).unwrap();
-    store.set_meta(CARD_POST, &due.to_string()).unwrap();
-    let (first, second) = tokio::join!(state.notify_release(target()), state.notify_release(target()));
-    assert_eq!((first.unwrap(), second.unwrap()), (None, None));
-    let mut posts = Vec::new();
-    while let Ok((path, body)) = observed.try_recv() {
-        match path.as_str() {
-            "/channels/99/messages" => posts.push(body),
-            "/users/@me/channels" => assert_eq!(body["recipient_id"], "42"),
-            _ => panic!("Unexpected Discord REST operation: {path}"),
-        }
-    }
-    let [accepted] = posts.as_slice() else { panic!("Exactly one retry must post a card") };
-    assert_ne!(control(accepted)["custom_id"], control(&rejected)["custom_id"]);
-    let source = card.lock().unwrap().clone();
-    let mut rejected_source = source.clone();
-    rejected_source["components"] = rejected["components"].clone();
-    state.interaction(selection(&fresh_id(3), control(&rejected), &rejected_source), true, true).await.unwrap();
     assert_eq!(store.pending().unwrap(), 0);
+    responses.lock().unwrap().remove("/channels/99/messages");
+    release_429.send(()).unwrap();
+    time::timeout(Duration::from_secs(2), sending).await.unwrap().unwrap().unwrap();
+    let accepted = received(&mut observed, "/channels/99/messages").await;
+    assert_eq!(accepted, rejected, "the SDK retries the same rejected request");
+    let source = card.lock().unwrap().clone();
     let id = fresh_id(4);
-    state.interaction(selection(&id, control(accepted), &source), true, true).await.unwrap();
+    state.interaction(selection(&id, control(&accepted), &source), true, true).await.unwrap();
     received(&mut observed, &format!("/interactions/{id}/offline-interaction/callback")).await;
     assert_eq!(event(&hub, &store).await["input"]["interactionId"], id);
-    assert_eq!(state.notify_release(target()).await.unwrap(), None);
-    assert!(observed.try_recv().is_err(), "the successful retry is terminal");
-    hub.stop().await.unwrap();
-    server.abort();
-}
-
-#[tokio::test]
-async fn discord_release_stop_drains_a_streaming_429_before_reopening() {
-    const CARD_POST: &str = "discord:release:cooldown:card-post";
-    let temporary = Temp::new();
-    let store = Arc::new(Store::open(&temporary.0).unwrap());
-    let policy = json!({"discord":{"releaseUpdates":true}});
-    let (stream_started, headers) = oneshot::channel();
-    let (finish_body, finish) = oneshot::channel();
-    let receipts = Arc::new(SyncMutex::new(VecDeque::from([DmPostReceipt::Streaming429 { started: stream_started, finish }])));
-    let (hub, ws, mut observed, _, server, responses, state) = discord_fixture_with_dm_receipts(policy.clone(), &store, receipts).await;
-    let mut socket = start(&hub, &ws, false).await;
-    responses.lock().unwrap().insert("/channels/99/messages".into(), (
-        StatusCode::TOO_MANY_REQUESTS, json!({"retry_after_header":"60","retry_after":120}),
-    ));
-    state.releases.cache_target(target()).await;
-    let manual = fresh_id(7);
-    dispatch(&mut socket, 3, "INTERACTION_CREATE", interaction(&manual, 2, json!({"type":1,"name":"update"}))).await;
-    received(&mut observed, &format!("/interactions/{manual}/offline-interaction/callback")).await;
-    received(&mut observed, "/channels/99/messages").await;
-    time::timeout(Duration::from_secs(1), headers).await.unwrap().unwrap();
-    // The streaming fixture has yielded the first body byte and is withholding
-    // the rest. Let the pending transport flush before cancelling the caller.
-    assert_checkpoint(&mut socket, 3).await;
-    let claimed = format!("discord:release:manual:{manual}");
-    assert_eq!(store.discord_release_notice_retry_at(&claimed).unwrap(), None);
-    let before_stop = crate::store::now().unwrap();
-    let mut stopped = tokio::spawn({ let hub = hub.clone(); async move { hub.stop().await } });
-    assert!(time::timeout(Duration::from_millis(100), &mut stopped).await.is_err(), "stop dropped the pending release POST receipt");
-    finish_body.send(()).unwrap();
-    time::timeout(Duration::from_secs(2), stopped).await.unwrap().unwrap().unwrap();
-    assert!(observed.try_recv().is_err(), "shutdown must not start more Discord effects");
-    server.abort();
-    drop((state, hub, store));
-
-    let store = Arc::new(Store::open(&temporary.0).unwrap());
-    let retry_at = store.discord_release_notice_retry_at(&claimed).unwrap().unwrap();
-    assert!(retry_at >= before_stop + 120_000, "the receipt's bounded body supplied the longer delay");
-    assert_eq!(store.discord_release_cooldown_until(CARD_POST).unwrap(), retry_at);
-    let (hub, ws, mut observed, _, server, _, state) = discord_fixture_with_store(policy, &store).await;
-    let _socket = start(&hub, &ws, false).await;
-    assert!(state.notify_release(target()).await.unwrap().is_some(), "a different notice must still respect the persisted cooldown");
-    assert!(observed.try_recv().is_err());
-    hub.stop().await.unwrap();
-    server.abort();
-}
-
-#[tokio::test]
-async fn discord_release_bare_429_uses_the_existing_poll_interval() {
-    let temporary = Temp::new();
-    let store = Arc::new(Store::open(&temporary.0).unwrap());
-    let policy = json!({"discord":{"releaseUpdates":true}});
-    let (hub, ws, mut observed, _, server, responses, state) = discord_fixture_with_store(policy, &store).await;
-    let _socket = start(&hub, &ws, false).await;
-    responses.lock().unwrap().insert("/channels/99/messages".into(), (StatusCode::TOO_MANY_REQUESTS, Value::Null));
-    let before = crate::store::now().unwrap();
-    let error = state.notify_release(target()).await.unwrap_err();
-    assert_eq!((error.certainty, error.retry_after_ms), ("rejected", Some(900_000)));
-    let key = format!("discord:release:notice:{}", target().version);
-    let retry_at = store.discord_release_notice_retry_at(&key).unwrap().unwrap();
-    assert!(retry_at >= before + 900_000);
-    assert_eq!(store.discord_release_cooldown_until("discord:release:cooldown:card-post").unwrap(), retry_at);
-    received(&mut observed, "/users/@me/channels").await;
-    received(&mut observed, "/channels/99/messages").await;
-    hub.stop().await.unwrap();
-    server.abort();
-}
-
-#[tokio::test]
-async fn discord_release_dm_open_cooldown_outlasts_poll_interval_and_restart() {
-    const DM_OPEN: &str = "discord:release:cooldown:dm-open";
-    let temporary = Temp::new();
-    let store = Arc::new(Store::open(&temporary.0).unwrap());
-    let policy = json!({"discord":{"releaseUpdates":true}});
-    let (hub, ws, mut observed, _, server, responses, state) = discord_fixture_with_store(policy.clone(), &store).await;
-    let _socket = start(&hub, &ws, false).await;
-    responses.lock().unwrap().insert("/users/@me/channels".into(), (StatusCode::TOO_MANY_REQUESTS, json!({"retry_after_header":"1800"})));
-    let before = crate::store::now().unwrap();
-    let error = state.notify_release(target()).await.unwrap_err();
-    assert_eq!((error.certainty, error.retry_after_ms), ("rejected", Some(1_800_000)));
-    let retry_at = store.discord_release_cooldown_until(DM_OPEN).unwrap();
-    assert!(retry_at >= before + 1_800_000);
-    let notice = format!("discord:release:notice:{}", target().version);
-    assert_eq!(store.discord_release_notice_retry_at(&notice).unwrap(), Some(0), "no card was claimed");
-    received(&mut observed, "/users/@me/channels").await;
-    assert!(state.notify_release(target()).await.unwrap().unwrap() > Duration::from_secs(15 * 60));
-    assert!(observed.try_recv().is_err());
+    state.notify_release(target()).await.unwrap();
+    assert!(observed.try_recv().is_err(), "the verified notice is terminal");
     hub.stop().await.unwrap();
     server.abort();
     drop((state, hub, store));
 
     let store = Arc::new(Store::open(&temporary.0).unwrap());
-    let (hub, ws, mut observed, _, server, _, state) = discord_fixture_with_store(policy, &store).await;
-    let mut socket = start(&hub, &ws, false).await;
-    assert_eq!(store.discord_release_cooldown_until(DM_OPEN).unwrap(), retry_at);
-    assert!(state.notify_release(target()).await.unwrap().unwrap() > Duration::from_secs(15 * 60));
-    assert!(observed.try_recv().is_err(), "reopening Gateway does not reopen the DM endpoint early");
-
-    state.releases.cache_target(target()).await;
-    let manual = fresh_id(9);
-    dispatch(&mut socket, 3, "INTERACTION_CREATE", interaction(&manual, 2, json!({"type":1,"name":"update"}))).await;
-    received(&mut observed, &format!("/interactions/{manual}/offline-interaction/callback")).await;
-    let manual_card = received(&mut observed, "/channels/99/messages").await;
-    received(&mut observed, "/webhooks/72/offline-interaction/messages/@original").await;
-    assert_eq!(control(&manual_card)["type"], 3, "the already-authenticated manual route does not need DM-open");
-
-    store.set_meta(DM_OPEN, &(crate::store::now().unwrap() - 1).to_string()).unwrap();
-    assert_eq!(state.notify_release(target()).await.unwrap(), None);
-    received(&mut observed, "/users/@me/channels").await;
-    let automatic_card = received(&mut observed, "/channels/99/messages").await;
-    assert_eq!(control(&automatic_card)["type"], 3);
-    assert!(observed.try_recv().is_err());
+    let (hub, ws, mut observed, _, server, _, state) =
+        discord_fixture_with_store(policy, &store).await;
+    let _socket = start(&hub, &ws, false).await;
+    state.notify_release(target()).await.unwrap();
+    assert!(observed.try_recv().is_err(), "restart preserves the per-version attempt");
     hub.stop().await.unwrap();
     server.abort();
 }

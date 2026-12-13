@@ -96,11 +96,11 @@ Installing the managed omp-superkit or loading general profiles does not select 
 workflow or create a goal. Direct work, a native task, or an ordinary lane may be enough.
 A workflow is selected only when the user explicitly chooses it or the head determines
 it is appropriate within the authorized goal. In a messenger, start the work request
-with `super`, `super-plan`, `super-run`, `super-loop`, `super-research`, or `super-graph`.
+with `super`, `super-plan`, `super-run`, `super-research`, or `super-graph`.
 Commands such as `/super` are OMP extension commands, not separate registered messenger
-commands. Pass `jevify` or one of the six names above and a nonempty reason in the actual
-`workflow: {name, reason}` argument to `lane_start` or `lane_message`. Legacy ULW invocations
-are supported only in the original user request, not as new structured selections.
+commands. Pass `jevify` or one of the five names above and a nonempty reason in the actual
+`workflow: {name, reason}` argument to `lane_start` or `lane_message`. Retired ULW and
+`super-loop` names are not workflow selectors, including in an original user request.
 
 Send `/head /superstack <task>` as message text to enable Superstack for the
 shared HEAD's current branch and route the task using the managed skill.
@@ -2585,36 +2585,24 @@ application variables, including project-specific provider keys. Stock OMP uses
 its normal credential precedence; project dotenv cannot redirect the managed
 bootstrap, profile roots, or auth broker. Bun startup config in the project is
 refused. The SSH login's exported provider keys are not passed to the lane.
-Only stock OMP starts in the pinned directory; SDK preparation and the Rust
-relay continue to start privately.
+Only stock OMP starts in the pinned directory; lifecycle helpers continue to
+start privately.
 
-**Optional project memory pull.** Before starting a **new** remote lane, set
-`"remoteMemorySync": true` in HEAD's private config if explicit facts retained
-on that worker may be stored in HEAD's native project bank. The default is
-off. Explicit facts are those the lane's own agent stores with `retain` or
-`learn`: as a direct tool call, a single Bash command, or through a successfully
-completed foreground Eval cell. Background Eval writes, subagent writes and
-automatic memories stay on the worker. Use Mnemopi in `per-project` mode on both
-ends. Exact placement still requires the same revision. A direct
-`/head worker-path:` lane can use a different revision when its ordinary Git
-checkout proves the same network origin and tracked relative path as HEAD's
-workspace. An originless or unrelated directory does not share memory. The new worker lane starts with a private
-bank, without pre-existing shared facts. Existing sessions and other backends are not migrated.
-For text-only search, keep `mnemopi.noEmbeddings: true` in the persistent HEAD
-profile. For vector indexing, HEAD must already use persistent `models.offline: true`
-and authorize an in-process embedding provider on its live bank. A local model
-name or cached weights alone leave indexing deferred. A temporary
-override is not enough. Online HEADs with embeddings enabled are ineligible,
-even when a local model is named: on reopen, stock OMP can send stored facts
-to a process-wide provider. Sync never changes your chat or embedding settings.
-This setting takes effect with the normal authorized config activation; do not
-restart a live service just to inspect it. Check the lane's `memorySync` field
-with `lane_inspect`. A checked page is not necessarily a vector-indexed page.
-`pending` means embedding is in flight; `deferred` means no vector or active
-task is confirmed. Text search can already work in either case.
-No transfers run while a lane is unloaded. Setting the option to `false` stops
-future pulls after config activation; it does not erase facts already stored.
-See the [backend matrix, indexing and privacy limits](design/execution.md#idle-remote-memory-pull).
+**Native memory on remote workers.** HEAD and each worker continue to use OMP's
+ordinary `retain`, `learn` and `recall` with their configured memory backend.
+Cross-worker project memory import is unavailable with the current OMP 19.6 SDK.
+The custom import/export path and separate memory SDK bundle have been removed.
+
+If an existing configuration has `remoteMemorySync: true`, the remote lane's
+`lane_inspect` result reports `memorySync.status: "unavailable"` with the reason
+`"The installed OMP SDK does not support cross-worker memory import."`
+That setting does not enable a transfer. The status applies to cross-worker
+import; ordinary native memory remains available.
+
+Existing private memory banks and startup-profile bindings are preserved when a
+worker Host reopens, including the checks that bind the bank to its original lane.
+Stored memories stay with their native backend. See
+[Native memory on remote workers](design/execution.md#native-memory-on-remote-workers).
 
 ## 5. Operational scope and recovery constraints
 

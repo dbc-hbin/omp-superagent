@@ -145,8 +145,8 @@ export interface DiscordPresenceStatus {
   readonly platform: "discord";
   readonly desired: "default" | "online" | "invisible";
   readonly connection: "connected" | "disconnected";
-  /** Last presence written on this authenticated socket, not a Discord UI acknowledgement. */
-  readonly lastSent: "online" | "invisible" | null;
+  /** Last presence submitted to the Discord SDK, not a Discord UI acknowledgement. */
+  readonly lastQueued: "online" | "invisible" | null;
   readonly replayed: boolean;
 }
 
@@ -501,10 +501,6 @@ export interface StorePort {
   /** A successful lane run still has an unresolved final report or delivery. */
   hasPendingLaneResult(target: string): boolean;
   hasPendingLanePlacement(target: string): boolean;
-  /** Check both transfer endpoints without reading their queued messages or private dialog contents. */
-  hasWorkerMemoryHold(target: string): boolean;
-  /** Optional maintenance must never wait for a competing Gateway writer. */
-  tryWorkerMemoryMeta(keys: string | readonly string[], value: string): boolean;
   /** An uncertain HEAD input with a nonempty original native-owner record. */
   hasHeadRecoveryInput(): boolean;
   /** No automatic head replacement while an original HEAD delivery is unresolved. */

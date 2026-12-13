@@ -25,6 +25,75 @@ fn approval() -> Value {
 }
 
 #[tokio::test]
+async fn sdk_stop_during_uncommitted_batch_does_not_ack_or_remove_a_webhook() -> Result<()> {
+    let mut fixture = Fixture::start().await?;
+    let sdk = crate::sdk::Client::start("telegram",
+        json!({"token":"900:LOCAL_TEST_ONLY","testRoot":fixture.base})).await?;
+    let mut events = sdk.events().await?;
+    sdk.call("start", Value::Null).await.map_err(|_| anyhow::anyhow!("SDK did not start"))?;
+    let cursor = timeout(WAIT, events.recv()).await?.context("SDK cursor request")?;
+    assert_eq!(cursor["method"], "cursor");
+    sdk.reply(&cursor["id"], Ok(json!({"offset":8,"timeout":30,"limit":100}))).await
+        .map_err(|_| anyhow::anyhow!("SDK cursor reply"))?;
+    let (poll, answer) = fixture.poll().await?;
+    assert_eq!(poll["offset"], 8);
+    answer.send(json!([update(8, 10)])).expect("SDK poll receiver");
+    let batch = timeout(WAIT, events.recv()).await?.context("SDK admission request")?;
+    assert_eq!(batch["method"], "batch");
+    assert_eq!(batch["body"]["updates"][0]["update_id"], 8);
+    // Leave admission unresolved, as after an aborted native transaction.
+    timeout(WAIT, sdk.call("stop", Value::Null)).await?
+        .map_err(|_| anyhow::anyhow!("SDK stop did not cancel pending admission"))?;
+    assert_eq!(requests(&fixture, "getUpdates").len(), 1);
+    assert!(requests(&fixture, "deleteWebhook").is_empty());
+    assert!(fixture.store.get_meta("telegram:900:offset")?.is_none());
+    assert_eq!(fixture.store.pending()?, 0);
+    sdk.close().await;
+    fixture.hub.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sdk_child_exit_resumes_the_committed_cursor_and_admits_new_input_once() -> Result<()> {
+    let mut fixture = Fixture::start().await?;
+    fixture.hub.stop().await?;
+    let mut captured = None;
+    let hub = Hub::with_factory(&json!({"telegram":{}}), fixture.store.clone(), |_, _, context| {
+        let adapter = Telegram::test_instance(context, &fixture.base)?;
+        captured = Some(adapter.core.clone());
+        Ok(Box::new(adapter))
+    })?;
+    hub.start().await?;
+    fixture.hub = hub;
+    let core = captured.context("fixture Telegram core")?;
+    let original = core.api.sdk().await.map_err(|_| anyhow::anyhow!("original SDK"))?;
+    fixture.hub.ready.send_replace(true);
+    let (_, answer) = fixture.poll().await?;
+    answer.send(json!([update(8, 10)])).expect("first SDK poll");
+    let (committed, pending) = fixture.poll().await?;
+    assert_eq!(committed["offset"], 9);
+    assert_eq!(take_event(&fixture)?["input"]["messageId"], "10");
+    let authentications = requests(&fixture, "getMe").len();
+    fixture.remote.auth_failure.store(true, Ordering::Relaxed);
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(original.pid() as i32), nix::sys::signal::Signal::SIGKILL)?;
+    drop(pending);
+    let (resumed, answer) = fixture.poll().await?;
+    assert_eq!(requests(&fixture, "getMe").len(), authentications + 2, "native Bot.init retries the temporary authentication outage");
+    assert!(!fixture.remote.auth_failure.load(Ordering::Relaxed));
+    assert_eq!(resumed["offset"], 9);
+    assert_ne!(core.api.sdk().await.map_err(|_| anyhow::anyhow!("replacement SDK"))?.pid(), original.pid());
+    answer.send(json!([update(9, 11), update(10, 11)])).expect("replacement SDK poll");
+    let (acknowledged, _pending) = fixture.poll().await?;
+    assert_eq!(acknowledged["offset"], 11);
+    assert_eq!(take_event(&fixture)?, json!({"kind":"reconnect"}));
+    assert_eq!(take_event(&fixture)?["input"]["messageId"], "11");
+    assert_eq!(fixture.store.pending()?, 0);
+    assert_eq!(fixture.remote.card_writes.load(Ordering::Relaxed), 0);
+    fixture.hub.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn poll_and_admission_failures_replay_the_same_cursor_once_after_restart() -> Result<()> {
     let mut fixture = Fixture::start().await?;
     fixture.hub.stop().await?;

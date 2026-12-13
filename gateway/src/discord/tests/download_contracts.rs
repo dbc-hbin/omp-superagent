@@ -29,7 +29,7 @@ async fn download_rest(
         }
         return (status, if status.is_success() { vec![0, b'a', b'b'] } else { b"private fixture failure".to_vec() }).into_response();
     }
-    if request.method() == "GET" && request.uri().path().starts_with("/channels/") {
+    if request.method() == "GET" && request.uri().path().starts_with("/api/v10/channels/") {
         download.lock().unwrap().channel_reads += 1;
     }
     rest(AxumState(fixture), request).await

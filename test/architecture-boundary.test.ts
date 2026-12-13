@@ -8,14 +8,19 @@ const root = join(import.meta.dir, "..");
 const oracleRoot = join(root, "test", "oracles");
 const tokenOwningSdks = [
   "discord.js", "@discordjs/rest", "@discordjs/ws", "@discordjs/voice",
-  "@slack/web-api", "@slack/socket-mode", "grammy",
+  "@slack/web-api", "@slack/socket-mode", "grammy", "openai",
 ] as const;
+const nativeSdkEntries: Record<string, readonly string[]> = {
+  "src/gateway/telegram-sdk.ts": ["grammy/web"],
+  "src/gateway/slack-sdk.ts": ["@slack/web-api", "@slack/socket-mode"],
+  "src/gateway/live-sdk.ts": ["openai", "openai/resources/live/ws"],
+};
 const ts = new Bun.Transpiler({ loader: "ts" });
 const tsx = new Bun.Transpiler({ loader: "tsx" });
 
 function crossedBoundary(importer: string, specifier: string, kind: string) {
-  if (importer === join(root, "src/gateway/telegram-sdk.ts") && specifier === "grammy/web" && kind === "import-statement")
-    return; // The native Gateway owns this bounded, single-request SDK child.
+  if (kind === "import-statement" && nativeSdkEntries[relative(root, importer).split(sep).join("/")]?.includes(specifier))
+    return; // The native Gateway owns these supervised SDK children.
   const packagePath = specifier.replace(/[?#].*$/, "");
   if (tokenOwningSdks.some(sdk => packagePath === sdk || packagePath.startsWith(`${sdk}/`))) {
     return "messenger SDK: use the native Gateway";
@@ -76,6 +81,10 @@ test.each([
     [{ path: "grammy", kind: "require-call", boundary: "messenger SDK: use the native Gateway" }]],
   ["Telegram Web SDK outside its native transport child", 'import { Api } from "grammy/web";',
     [{ path: "grammy/web", kind: "import-statement", boundary: "messenger SDK: use the native Gateway" }]],
+  ["Slack public SDK outside its native transport child", 'import { WebClient } from "@slack/web-api";',
+    [{ path: "@slack/web-api", kind: "import-statement", boundary: "messenger SDK: use the native Gateway" }]],
+  ["Live WebSocket SDK outside its native transport child", 'import { LiveWS } from "openai/resources/live/ws";',
+    [{ path: "openai/resources/live/ws", kind: "import-statement", boundary: "messenger SDK: use the native Gateway" }]],
   ["oracle behind a normalized re-export path", 'export { SlackMessenger } from "../test/./oracles/bun-gateway/slack";',
     [{ path: "../test/./oracles/bun-gateway/slack", kind: "import-statement", boundary: "test oracle: use the native Gateway" }]],
   ["physical OMP install path", 'await import("../node_modules/@oh-my-pi/pi-coding-agent/src/config/settings.ts");',
@@ -94,13 +103,16 @@ test.each([
   expect(crossings(join(root, "src", "architecture-example.ts"), source)).toEqual([...expected]);
 });
 
-test("the native Telegram child only imports its approved public SDK entry", () => {
-  expect(crossings(join(root, "src/gateway/telegram-sdk.ts"), `
-    import { Api } from "grammy/web";
-    import { Client } from "discord.js";
-    await import("grammy/web");
-  `)).toEqual([
-    { path: "discord.js", kind: "import-statement", boundary: "messenger SDK: use the native Gateway" },
-    { path: "grammy/web", kind: "dynamic-import", boundary: "messenger SDK: use the native Gateway" },
+test.each([
+  ["src/gateway/telegram-sdk.ts", "grammy"],
+  ["src/gateway/slack-sdk.ts", "@slack/web-api/dist/index"],
+  ["src/gateway/live-sdk.ts", "openai/resources/chat/completions"],
+])("%s only imports its approved public SDK entries", (file, forbidden) => {
+  const entries = nativeSdkEntries[file]!;
+  const source = entries.map(entry => `import ${JSON.stringify(entry)}; await import(${JSON.stringify(entry)});`).join("\n")
+    + `\nimport "discord.js"; import ${JSON.stringify(forbidden)};`;
+  expect(crossings(join(root, file), source)).toEqual([
+    ...entries.map(path => ({ path, kind: "dynamic-import" as const, boundary: "messenger SDK: use the native Gateway" })),
+    ...["discord.js", forbidden].map(path => ({ path, kind: "import-statement" as const, boundary: "messenger SDK: use the native Gateway" })),
   ]);
 });

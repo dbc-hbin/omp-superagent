@@ -1,105 +1,9 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::ops::Range;
 
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
 use super::model::utf16;
-
-fn finish_cell<'a>(decoded: &mut String, tail: &'a str) -> Cow<'a, str> {
-    if decoded.is_empty() {
-        Cow::Borrowed(tail.trim())
-    } else {
-        decoded.push_str(tail);
-        Cow::Owned(std::mem::take(decoded).trim().to_owned())
-    }
-}
-
-fn split_row(line: &str) -> Option<Vec<Cow<'_, str>>> {
-    let line = unindent(line)?;
-    if !line.contains('|') {
-        return None;
-    }
-    // A run without a same-length closer is literal prose, not a code span.
-    // Index the last raw run of each length so checking closers stays linear.
-    let mut last_ticks = HashMap::new();
-    if line.contains('`') {
-        let mut bytes = line.bytes().enumerate().peekable();
-        while let Some((at, _)) = bytes.find(|&(_, byte)| byte == b'`') {
-            let mut run = 1;
-            while bytes.next_if(|&(_, byte)| byte == b'`').is_some() {
-                run += 1;
-            }
-            last_ticks.insert(run, at);
-        }
-    }
-    let mut cells = Vec::new();
-    let mut start = 0;
-    let mut decoded = String::new();
-    let mut input = line.char_indices().peekable();
-    let mut ticks = 0;
-    while let Some((at, ch)) = input.next() {
-        match ch {
-            '\\' if ticks == 0 => {
-                // Skip structural meaning, not the original Markdown bytes.
-                input.next_if(|&(_, next)| matches!(next, '\\' | '|' | '`'));
-            }
-            '\\' if input.next_if(|&(_, next)| next == '|').is_some() => {
-                // The table escape is not part of the inline code value.
-                decoded.push_str(&line[start..at]);
-                decoded.push('|');
-                start = at + 2;
-            }
-            '`' => {
-                let mut run = 1;
-                while input.next_if(|&(_, next)| next == '`').is_some() {
-                    run += 1;
-                }
-                if ticks == run {
-                    ticks = 0;
-                } else if ticks == 0 {
-                    if last_ticks.get(&run).is_some_and(|&last| last > at) {
-                        ticks = run;
-                    } else {
-                        // A literal run must not pair with another cell's run
-                        // once the label and value are on the same line.
-                        decoded.push_str(&line[start..at]);
-                        for _ in 0..run {
-                            decoded.push_str("\\`");
-                        }
-                        start = at + run;
-                    }
-                }
-            }
-            '|' if ticks == 0 => {
-                cells.push(finish_cell(&mut decoded, &line[start..at]));
-                start = at + 1;
-            }
-            _ => {}
-        }
-    }
-    if cells.is_empty() {
-        return None;
-    }
-    if cells.first().is_some_and(|cell| cell.is_empty()) {
-        cells.remove(0);
-    }
-    let cell = finish_cell(&mut decoded, &line[start..]);
-    if !cell.is_empty() {
-        cells.push(cell);
-    }
-    (!cells.is_empty()).then_some(cells)
-}
-
-fn delimiter_columns(line: &str) -> Option<usize> {
-    let cells = split_row(line)?;
-    cells
-        .iter()
-        .all(|cell| {
-            let middle = cell.strip_prefix(':').unwrap_or(cell.as_ref());
-            let middle = middle.strip_suffix(':').unwrap_or(middle);
-            !middle.is_empty() && middle.bytes().all(|b| b == b'-')
-        })
-        .then_some(cells.len())
-}
 
 fn unindent(line: &str) -> Option<&str> {
     let trimmed = line.trim_start_matches(' ');
@@ -126,63 +30,6 @@ pub(super) fn closes(line: &str, ch: u8, length: usize) -> bool {
     fence(line).is_some_and(|(kind, count, rest)| {
         kind == ch && count >= length && rest.trim_matches([' ', '\t', '\r']).is_empty()
     })
-}
-
-fn list_marker(line: &str) -> Option<usize> {
-    let marker = match *line.as_bytes().first()? {
-        b'-' | b'+' | b'*' => 1,
-        b'0'..=b'9' => {
-            let length = line.bytes().take_while(u8::is_ascii_digit).count();
-            if length > 9 || !matches!(line.as_bytes().get(length), Some(b'.' | b')')) {
-                return None;
-            }
-            length + 1
-        }
-        _ => return None,
-    };
-    matches!(line.as_bytes().get(marker), None | Some(b' ' | b'\t')).then_some(marker)
-}
-
-fn block_start(line: &str) -> bool {
-    let Some(line) = unindent(line) else {
-        return false;
-    };
-    let hashes = line.bytes().take_while(|b| *b == b'#').count();
-    line.starts_with('>')
-        || ((1..=6).contains(&hashes)
-            && matches!(line.as_bytes().get(hashes), None | Some(b' ' | b'\t')))
-        || list_marker(line).is_some()
-}
-
-pub(super) fn relative_line(line: &str, margin: usize) -> Option<&str> {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    (indent >= margin).then(|| &line[margin..])
-}
-
-pub(super) fn indent_columns(line: &str) -> usize {
-    line.bytes()
-        .take_while(|byte| matches!(byte, b' ' | b'\t'))
-        .fold(0, |column, byte| {
-            if byte == b'\t' {
-                column + (4 - column % 4)
-            } else {
-                column + 1
-            }
-        })
-}
-
-pub(super) fn list_margin(line: &str) -> Option<usize> {
-    let item = unindent(line)?;
-    if let Some(&marker @ (b'-' | b'*')) = item.as_bytes().first()
-        && item.bytes().filter(|&byte| byte == marker).count() >= 3
-        && item.bytes().all(|byte| byte == marker || matches!(byte, b' ' | b'\t' | b'\r'))
-    {
-        return None; // A thematic break does not open a list.
-    }
-    let content = &item[list_marker(item)?..];
-    let spaces = content.bytes().take_while(|b| *b == b' ').count();
-    let padding = if (1..=4).contains(&spaces) { spaces } else { 1 };
-    Some(line.len() - content.len() + padding)
 }
 
 fn table(
@@ -257,115 +104,91 @@ impl<'a> Rendered<'a> {
     }
 }
 
+fn cell<'a>(
+    text: &'a str,
+    range: Range<usize>,
+    events: &mut impl Iterator<Item = (Event<'a>, Range<usize>)>,
+) -> Cow<'a, str> {
+    let mut value = String::new();
+    let mut copied = range.start;
+    for (event, span) in events {
+        let replacement = match event {
+            Event::End(TagEnd::TableCell) => break,
+            Event::Code(_) => Some(text[span.clone()].replace("\\|", "|")),
+            Event::Text(_) if text[span.clone()].contains('`') => {
+                let mut escaped = text[..span.start].bytes().rev().take_while(|&byte| byte == b'\\').count() % 2 != 0;
+                let mut literal = String::new();
+                for ch in text[span.clone()].chars() {
+                    if ch == '`' && !escaped { literal.push('\\'); }
+                    literal.push(ch);
+                    escaped = ch == '\\' && !escaped;
+                }
+                Some(literal)
+            }
+            _ => None,
+        };
+        if let Some(replacement) = replacement {
+            value.push_str(&text[copied..span.start]);
+            value.push_str(&replacement);
+            copied = span.end;
+        }
+    }
+    value.push_str(&text[copied..range.end]);
+    Cow::Owned(value.trim().to_owned())
+}
+
 pub(super) fn render(text: &str, budget: usize) -> Rendered<'_> {
-    if !text.contains('|') || text.len() > budget {
-        return Rendered::plain(text);
-    }
-    let mut lines = text.split('\n').peekable();
-    let mut pieces = Vec::new();
+    if !text.contains('|') || text.len() > budget { return Rendered::plain(text); }
+    let mut events = Parser::new_ext(text, Options::ENABLE_TABLES).into_offset_iter().peekable();
+    let mut out = String::new();
     let mut tables = Vec::new();
-    let mut bytes = 0;
-    let mut fenced = None;
-    let mut margins = Vec::new();
-    while let Some(line) = lines.next() {
-        let offset = bytes + usize::from(!pieces.is_empty());
-        if fenced.is_some_and(|(_, _, margin)| indent_columns(line) < margin)
-            && !line.trim().is_empty()
-        {
-            fenced = None; // The containing list item ended.
-        }
-        if let Some((ch, length, margin)) = fenced {
-            let columns = indent_columns(line);
-            if (margin..margin + 4).contains(&columns)
-                && closes(line.trim_start_matches([' ', '\t']), ch, length)
-            {
-                fenced = None;
-            }
-        } else {
-            if !line.trim().is_empty() {
-                while margins
-                    .last()
-                    .is_some_and(|&margin| relative_line(line, margin).is_none())
-                {
-                    margins.pop();
+    let mut copied = 0;
+    while let Some((event, range)) = events.next() {
+        if !matches!(event, Event::Start(Tag::Table(_))) { continue; }
+        let line_start = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
+        let indent = &text[line_start..range.start];
+        if !indent.chars().all(char::is_whitespace) { continue; }
+        let mut header = Vec::new();
+        let mut rows = Vec::new();
+        let mut row = Vec::new();
+        let mut cell_end = range.start;
+        let mut complete = true;
+        while let Some((event, span)) = events.next() {
+            match event {
+                Event::Start(Tag::TableCell) => {
+                    cell_end = span.end;
+                    row.push(cell(text, span, &mut events));
                 }
-            }
-            // Four spaces may be a list's content margin rather than code.
-            let margin = margins.last().copied().unwrap_or(0);
-            let scoped = relative_line(line, margin).unwrap_or(line);
-            if let Some((ch, length, _)) = opens(scoped) {
-                fenced = Some((ch, length, margin));
-            } else if let Some(indent) = list_margin(scoped) {
-                let item_margin = margin + indent;
-                margins.push(item_margin);
-                if let Some((ch, length, _)) = scoped.get(indent..).and_then(opens) {
-                    fenced = Some((ch, length, item_margin));
+                Event::End(TagEnd::TableHead) => header = std::mem::take(&mut row),
+                Event::End(TagEnd::TableRow) => {
+                    // GFM omits excess cells. Keep that original table verbatim
+                    // so a malformed row cannot silently lose user content.
+                    complete &= text[cell_end..span.end].trim_matches(['|', ' ', '\t', '\r', '\n']).is_empty();
+                    rows.push(std::mem::take(&mut row));
                 }
-            } else if scoped.contains('|')
-                && !block_start(scoped)
-                && let Some(delimiter) = lines
-                    .peek()
-                    .copied()
-                    .and_then(|line| relative_line(line, margin))
-                && let Some(columns) = delimiter_columns(delimiter)
-                && let Some(header) = split_row(scoped)
-                && columns == header.len()
-            {
-                lines.next();
-                let mut rows = Vec::new();
-                while let Some(next) = lines
-                    .peek()
-                    .copied()
-                    .and_then(|line| relative_line(line, margin))
-                {
-                    if block_start(next) || opens(next).is_some() {
-                        break;
-                    }
-                    let Some(row) = split_row(next) else {
-                        break;
-                    };
-                    lines.next();
-                    rows.push(row);
-                }
-                let boundaries = (
-                    pieces
-                        .last()
-                        .is_some_and(|line: &Cow<'_, str>| !line.trim().is_empty()),
-                    lines.peek().is_some_and(|line| !line.trim().is_empty()),
-                );
-                let Some(remaining) = budget.checked_sub(offset) else {
-                    return Rendered::plain(text);
-                };
-                let indent = &line[..line.len() - scoped.len()];
-                let before_indented_code = lines
-                    .clone()
-                    .find(|line| !line.trim().is_empty())
-                    .is_some_and(|line| indent_columns(line) >= margin + 4);
-                let Some(rendered) =
-                    table(&header, &rows, boundaries, indent, before_indented_code, remaining)
-                else {
-                    return Rendered::plain(text);
-                };
-                bytes = offset + rendered.len();
-                tables.push(offset..bytes);
-                pieces.push(Cow::Owned(rendered));
-                continue;
+                Event::End(TagEnd::Table) => break,
+                _ => {}
             }
         }
-        bytes = offset + line.len();
-        if bytes > budget {
-            return Rendered::plain(text);
-        }
-        pieces.push(Cow::Borrowed(line));
+        if !complete { continue; }
+        let end = range.end - usize::from(text[..range.end].ends_with('\n'));
+        let before = text[..line_start].strip_suffix('\n')
+            .is_some_and(|prefix| prefix.rsplit('\n').next().is_some_and(|line| !line.trim().is_empty()));
+        let after = text[end..].strip_prefix('\n')
+            .is_some_and(|suffix| suffix.lines().next().is_some_and(|line| !line.trim().is_empty()));
+        let before_code = matches!(events.peek(), Some((Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)), _)));
+        out.push_str(&text[copied..line_start]);
+        let offset = out.len();
+        let Some(remaining) = budget.checked_sub(offset) else { return Rendered::plain(text); };
+        let Some(rendered) = table(&header, &rows, (before, after), indent, before_code, remaining)
+            else { return Rendered::plain(text); };
+        out.push_str(&rendered);
+        tables.push(offset..out.len());
+        copied = end;
     }
-    if tables.is_empty() {
-        Rendered::plain(text)
-    } else {
-        Rendered {
-            text: Cow::Owned(pieces.join("\n")),
-            tables,
-        }
-    }
+    out.push_str(&text[copied..]);
+    if tables.is_empty() || out.len() > budget { Rendered::plain(text) }
+    else { Rendered { text: Cow::Owned(out), tables } }
 }
 
 /// An open code fence: marker byte, marker length and the original opening line.

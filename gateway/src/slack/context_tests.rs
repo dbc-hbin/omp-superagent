@@ -1,4 +1,4 @@
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use rusqlite::params;
 use uuid::Uuid;
 
@@ -34,7 +34,7 @@ async fn owner_thread(fixture: &mut Fixture, peer: &mut Peer, db: &Connection, s
     event["payload"]["event"]["ts"] = json!(timestamp);
     event["payload"]["event"]["thread_ts"] = json!("1000.000001");
     send(peer, event).await;
-    assert_eq!(ack(peer).await, json!({"envelope_id":envelope}));
+    assert_eq!(ack(peer).await, json!({"envelope_id":envelope,"payload":{}}));
     // Intake's independent receipt reaction is not a context effect.
     assert_eq!(fixture.called("reactions.add").await["timestamp"], timestamp);
     let row = fixture.store.next(None)?.context("Expected authenticated Slack intake")?;

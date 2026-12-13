@@ -4,11 +4,7 @@ use rusqlite::{Connection, params};
 use uuid::Uuid;
 
 pub(super) async fn login(listener: &TcpListener) -> (FixtureSocket, Value) {
-    let (stream, _) = listener.accept().await.unwrap();
-    let mut socket = accept_async(stream).await.unwrap();
-    wire(&mut socket, json!({"op":10,"d":{"heartbeat_interval":60_000}})).await;
-    let packet = packet(&mut socket).await;
-    (socket, packet)
+    gateway_login(listener).await
 }
 
 pub(super) async fn packet(socket: &mut FixtureSocket) -> Value {
@@ -28,9 +24,9 @@ pub(super) async fn start(hub: &Hub, listener: &TcpListener, account: &str) -> (
         (socket, identify)
     };
     let (result, socket) = time::timeout(Duration::from_secs(5), async {
-        tokio::join!(hub.start(), server)
-    }).await.unwrap();
-    result.unwrap();
+        tokio::try_join!(hub.start(), async { Ok::<_, anyhow::Error>(server.await) })
+    }).await.unwrap().unwrap();
+    let () = result;
     socket
 }
 
@@ -156,6 +152,6 @@ pub(super) async fn call(controller: &Controller, effect: &Value) -> Value {
 pub(super) fn snapshot(desired: &str, connection: &str, last_sent: Option<&str>, replayed: bool) -> Value {
     json!({"ok":true,"value":{
         "platform":"discord","desired":desired,"connection":connection,
-        "lastSent":last_sent,"replayed":replayed,
+        "lastQueued":last_sent,"replayed":replayed,
     }})
 }

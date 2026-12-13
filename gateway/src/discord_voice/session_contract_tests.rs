@@ -79,10 +79,10 @@ impl Fixture {
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut rest =
             crate::discord::rest::Rest::new(ctx.http.clone(), "offline-only".into()).unwrap();
-        rest.api = format!("http://{}", socket.local_addr().unwrap());
+        rest.set_api(format!("http://{}", socket.local_addr().unwrap()));
         let posts = Arc::new(Mutex::new(Vec::new()));
         let router = Router::new()
-            .route("/channels/44/messages", post(discord))
+            .route("/api/v10/channels/44/messages", post(discord))
             .with_state(posts.clone());
         let server = tokio::spawn(async move {
             axum::serve(socket, router).await.unwrap();

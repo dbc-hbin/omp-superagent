@@ -6,7 +6,7 @@ import { getBundledProviders } from "@oh-my-pi/pi-catalog/models";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { registerDecisionAsk } from "../../src/lane/decision-tool";
 import { recordHostFixture } from "./host-fixture-processes";
-import { installNativeWorkerMemoryEmbeddings, memoryFixture, nativeWorkerMemoryTurn } from "./native-worker-memory-provider";
+import { observeNativeWorkerMemoryBank, memoryFixture, nativeWorkerMemoryTurn } from "./native-worker-memory-provider";
 
 const RECORD_TYPE = "omp-superagent-native-test";
 
@@ -54,7 +54,7 @@ export default function nativeFixture(pi: ExtensionAPI): void {
   let serviceRequested = false;
   const headHome = process.env.OMP_SUPERAGENT_ROLE === "head" ? process.env.HOME : undefined;
   const memoryHead = headHome !== undefined && existsSync(join(headHome, memoryFixture.directory));
-  if (headHome && memoryHead) installNativeWorkerMemoryEmbeddings(pi, headHome);
+  if (headHome && memoryHead) observeNativeWorkerMemoryBank(pi, headHome);
   const mock = createMockModel({ provider: "socket-host-smoke", id: "local",
     // The production HEAD policy itself is large; don't accidentally test context compaction.
     ...(memoryHead && { contextWindow: 65_536 }),

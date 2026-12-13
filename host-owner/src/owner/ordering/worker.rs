@@ -16,7 +16,6 @@ fn ordinary_identity(worker: bool) -> OnceLock<Identity> {
         worker_checkout_proof: None,
         pr_review_only: false,
         journal_cursor: true,
-        worker_memory: false,
     })
 }
 
@@ -443,7 +442,7 @@ async fn answer_idle_check(fixture: &mut Fixture, worker: bool) {
         .await;
     let snapshot = fixture.control.frame().await;
     assert_eq!(snapshot["type"], "snapshot");
-    let mut data = memory_control_identity();
+    let mut data = worker_control_identity();
     data["hasOwnedRunningWork"] = json!(false);
     data["admitted"] = json!(false);
     data["postPromptWork"] = json!(false);
@@ -457,50 +456,11 @@ async fn answer_idle_check(fixture: &mut Fixture, worker: bool) {
         .await;
 }
 
-fn memory_control_identity() -> Value {
+fn worker_control_identity() -> Value {
     json!({
         "sessionId": "worker-session", "sessionFile": "/worker-session.jsonl",
         "hostPid": 1, "workerAttempt": "worker-attempt", "nativeActivationId": "activation",
     })
-}
-
-#[tokio::test]
-async fn worker_memory_is_exact_and_loses_to_ordinary_input() {
-    let mut identity = worker_identity();
-    identity.get_mut().unwrap().worker_memory = true;
-    let mut fixture = Fixture::with_identity(identity).await;
-    for request in [
-        json!({"type": "get_worker_memory", "id": "refused", "after": 1, "unchanged": "a".repeat(64)}),
-        json!({"type": "get_worker_memory", "id": "refused", "after": 0, "sessionFile": "/foreign"}),
-        json!({"type": "get_worker_memory", "id": "refused", "after": 1.25}),
-        json!({"type": "get_worker_memory", "id": "refused", "after": 9007199254740992_u64}),
-    ] {
-        expect_refusal(&mut fixture.peer, request).await;
-    }
-    fixture.peer.send(json!({"type": "get_worker_memory", "id": "exact", "after": 64})).await;
-    answer_idle_check(&mut fixture, true).await;
-    let exact = fixture.control.frame().await;
-    assert_eq!(exact["type"], "get_worker_memory");
-    assert_eq!(exact["after"], 64);
-    let page = json!({"after": 64, "next": 0, "records": [], "stamp": "a".repeat(64)});
-    let mut reply = memory_control_identity();
-    reply["page"] = page.clone();
-    reply["nativeDiagnostics"] = json!("never forwarded");
-    fixture.control.reply(&exact, json!({"success": true, "data": reply})).await;
-    assert_eq!(fixture.peer.frame().await["data"], page);
-
-    fixture.peer.send(json!({"type": "get_worker_memory", "id": "race", "after": 64})).await;
-    answer_idle_check(&mut fixture, true).await;
-    let race = fixture.control.frame().await;
-    fixture.peer.send(json!({"type": "prompt", "id": "ordinary", "message": "Do ordinary work"})).await;
-    let native = fixture.native.frame().await;
-    assert_eq!(native["type"], "prompt");
-    fixture.control.reply(&race, json!({"success": true, "data": reply})).await;
-    let discarded = fixture.peer.frame().await;
-    assert_eq!(discarded["id"], "race");
-    assert_eq!(discarded["code"], "session_busy");
-    fixture.native.reply(&native, json!({"success": true})).await;
-    assert_eq!(fixture.peer.frame().await["id"], "ordinary");
 }
 
 #[tokio::test]
@@ -570,7 +530,7 @@ async fn worker_result_attachment_copy_requires_the_consumed_prompt_and_authenti
     other.send(own_steer.clone()).await;
     let private = fixture.control.frame().await;
     assert_eq!(private["requestToken"], steer["id"]);
-    let mut identity = memory_control_identity();
+    let mut identity = worker_control_identity();
     identity["copy"] = json!({});
     fixture.control.reply(&private, json!({"success": true, "data": identity})).await;
     assert_eq!(other.frame().await["success"], true);
@@ -590,7 +550,7 @@ async fn worker_result_attachment_copy_requires_the_consumed_prompt_and_authenti
         assert_ne!(private["requestToken"], steer["id"]);
         assert_eq!(private["runOrdinal"], 1);
         assert!(private.get("requestId").is_none() && private.get("path").is_none());
-        let mut identity = memory_control_identity();
+        let mut identity = worker_control_identity();
         if !exact {
             identity["sessionId"] = json!("replaced-worker-session");
         }
@@ -697,7 +657,6 @@ async fn restricted_review_socket_cannot_use_the_ordinary_lane_model_endpoint() 
         worker_checkout_proof: None,
         pr_review_only: true,
         journal_cursor: true,
-        worker_memory: false,
     });
     let mut fixture = Fixture::with_identity(identity).await;
     fixture

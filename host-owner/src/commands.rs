@@ -139,7 +139,7 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel, peer_id: &
     let worker = owner.is_worker();
     let worker_work = command.worker_work(worker);
     if (worker && !worker_rpc::allows(&command.name, &command.frame))
-        || (command.name == "get_worker_memory" && (!worker || !owner.worker_memory_supported()))
+        || command.name == "get_worker_memory"
         || (command.name == "copy_worker_result_attachment"
             && (!worker || peer.max_response_bytes()? < crate::wire::MAX_REASSEMBLED_BYTES))
         || (!worker && (command.name == worker_attachments::COMMAND || command.frame.get("workerAttachments").is_some()
@@ -222,7 +222,6 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel, peer_id: &
                 if worker && !worker_rpc::allows_answer(&command.frame, &state.ui[index]) {
                     return command.worker_refusal(peer, worker);
                 }
-                state.invalidate_memory_read();
                 owner.native.send(command.frame)?;
                 state.ui.remove(index);
             }
@@ -325,29 +324,7 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel, peer_id: &
         });
         return Ok(());
     }
-    if command.name == "get_worker_memory" {
-        if state.memory_read.is_some() || state.active_commands != 0 || !state.requests.is_empty() {
-            return command.respond(peer, busy("Host is busy (session_busy)"));
-        }
-        state.memory_read = Some(false);
-        drop(state);
-        let owner = Arc::clone(owner);
-        let peer = peer.clone();
-        tokio::spawn(async move {
-            let result = worker_memory(&owner, &mut command, &peer).await;
-            if let Ok(mut state) = owner.state() {
-                state.memory_read = None;
-            }
-            if result.is_err() {
-                peer.close();
-            }
-        });
-        return Ok(());
-    }
     let capacity = peer.admit_command()?;
-    if !command.read_only() {
-        state.invalidate_memory_read();
-    }
     if command.interrupt() || command.goal_stop() {
         state.generation = state.generation.checked_add(1).ok_or(Error::Unavailable(
             "Host admission generation is unavailable",
@@ -579,23 +556,6 @@ async fn idle(owner: &Owner) -> Result<()> {
         Ok(())
     } else {
         Err(Error::Unavailable("Host is busy (session_busy)"))
-    }
-}
-
-async fn worker_memory(owner: &Owner, command: &mut Command, peer: &Channel) -> Result<()> {
-    if idle(owner).await.is_err() || owner.state()?.memory_read != Some(false) {
-        return command.respond(peer, busy("Host is busy (session_busy)"));
-    }
-    let page = owner.worker_memory_page(std::mem::take(&mut command.frame)).await;
-    let state = owner.state()?;
-    if state.memory_read != Some(false) || state.fenced() || state.active_commands != 0
-        || !state.requests.is_empty() || !state.ui.is_empty() || !owner.native_available(&state)
-    {
-        return command.respond(peer, busy("Host is busy (session_busy)"));
-    }
-    match page {
-        Ok(page) => command.respond(peer, json!({"success": true, "data": page})),
-        Err(_) => command.respond(peer, json!({"success": false, "error": "Worker memory is unavailable"})),
     }
 }
 

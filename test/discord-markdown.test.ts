@@ -11,6 +11,7 @@ describe("Discord markdown table rendering", () => {
       "| --- | ---: |",
       "| a | 12 |",
       "| longer | 3 |",
+      "",
       "After text.",
     ].join("\n"), Infinity)).toBe([
       "Before text.",
@@ -31,9 +32,9 @@ describe("Discord markdown table rendering", () => {
       "   :--- | :----: | ----:",
       "   a | b | c",
     ].join("\n"), Infinity)).toBe([
-      "- left: a",
-      "  - center: b",
-      "  - right: c",
+      "   - left: a",
+      "     - center: b",
+      "     - right: c",
     ].join("\n"));
   });
 
@@ -45,22 +46,14 @@ describe("Discord markdown table rendering", () => {
     ].join("\n"), Infinity)).toBe("- 이름: [한글](https://example.invalid/korean)\n  - 설명: **중요**한 *설명*");
   });
 
-  test("uses positional labels and empty values for ragged rows", () => {
-    expect(renderDiscordMarkdown([
+  test("preserves every cell of extra-column rows as literal text", () => {
+    const source = [
       "| Name |   | Status |",
       "| --- | --- | --- |",
       "| One | | Ready | extra |",
       "| Two | note |",
-    ].join("\n"), Infinity)).toBe([
-      "- Name: One",
-      "  - Column 2:",
-      "  - Status: Ready",
-      "  - Column 4: extra",
-      "",
-      "- Name: Two",
-      "  - Column 2: note",
-      "  - Status:",
-    ].join("\n"));
+    ].join("\n");
+    expect(renderDiscordMarkdown(source, Infinity)).toBe(source);
   });
 
   test("leaves a pipe table without a delimiter row untouched", () => {
@@ -103,14 +96,14 @@ describe("Discord markdown table rendering", () => {
       "| a \\| b | `x \\| y` |",
       "| \\`literal | backslash \\\\|",
       "| `x\\` | tail |",
-      "| ``a `b | c` `` | end |",
+      "| ``a `b \\| c` `` | end |",
       "| `` 미완료 `ok` 로그 | 정상 |",
     ].join("\n"), Infinity)).toBe([
       "- expr: a \\| b",
       "  - note: `x | y`",
       "",
       "- expr: \\`literal",
-      "  - note: backslash \\\\",
+      "  - note: backslash \\\\|",
       "",
       "- expr: `x\\`",
       "  - note: tail",
@@ -154,7 +147,7 @@ describe("Discord markdown table rendering", () => {
     const table = "| a | b |\n|---|---|\n| 1 | 2 |";
     const code = `${indent}| code | sample |\n${indent}|---|---|`;
     const invalid = `| c | d |\n${indent}|---|---|`;
-    expect(renderDiscordMarkdown(`${table}\n${code}\n\n${invalid}`, Infinity)).toBe(`- a: 1\n  - b: 2\n\n---\n\n${code}\n\n${invalid}`);
+    expect(renderDiscordMarkdown(`${table}\n\n${code}\n\n${invalid}`, Infinity)).toBe(`- a: 1\n  - b: 2\n\n---\n\n${code}\n\n${invalid}`);
   });
 
   test("renders list-relative tables without changing nearby code blocks", () => {
@@ -180,7 +173,7 @@ describe("Discord markdown table rendering", () => {
 
   test("keeps inline backticks in a row and stops at an actual fence opener", () => {
     const code = "```js | file\n| c | d |\n|---|---|\n```";
-    const source = `| a | b |\n|---|---|\n\`\`\`x | y\`\`\` | z\n${code}\n| e | f |\n|---|---|\n| 3 | 4 |`;
+    const source = `| a | b |\n|---|---|\n\`\`\`x \\| y\`\`\` | z\n${code}\n| e | f |\n|---|---|\n| 3 | 4 |`;
     expect(renderDiscordMarkdown(source, Infinity)).toBe(`- a: \`\`\`x | y\`\`\`\n  - b: z\n\n${code}\n\n- e: 3\n  - f: 4`);
   });
 
@@ -189,16 +182,19 @@ describe("Discord markdown table rendering", () => {
     expect(renderDiscordMarkdown(source, Infinity)).toBe(source);
   });
 
-  test("requires whitespace after a closing tilde fence and resumes after a valid close", () => {
+  test("uses SDK fence recognition and preserves unrecognized closing lines", () => {
     const code = ["~~~markdown", "~~~~text", "| a | b |", "|---|---|", "| 1 | 2 |", "   ~~~~ \t"].join("\n");
     const table = "| c | d |\n|---|---|\n| 3 | 4 |";
-    expect(renderDiscordMarkdown(`${code}\n${table}`, Infinity)).toBe(`${code}\n\n- c: 3\n  - d: 4`);
+    const unmatched = `${code}\n${table}`;
+    expect(renderDiscordMarkdown(unmatched, Infinity)).toBe(unmatched);
+    const closed = code.trimEnd();
+    expect(renderDiscordMarkdown(`${closed}\n${table}`, Infinity)).toBe(`${closed}\n\n- c: 3\n  - d: 4`);
   });
 
   test("counts UTF-8 bytes, surrounding prose, and table boundaries against one budget", () => {
     const table = "| 이름 | 상세 설명 |\n|---|---|\n| 한글 | 1 |\n| 두 번째 | 2 |";
     const list = "- 이름: 한글\n  - 상세 설명: 1\n\n- 이름: 두 번째\n  - 상세 설명: 2";
-    const source = `앞 문장\n${table}\n\n${table}\n뒤 문장`;
+    const source = `앞 문장\n${table}\n\n${table}\n\n뒤 문장`;
     const rendered = `앞 문장\n\n${list}\n\n${list}\n\n뒤 문장`;
     const bytes = Buffer.byteLength(rendered, "utf8");
     expect(renderDiscordMarkdown(source, bytes)).toBe(rendered);
@@ -216,7 +212,7 @@ describe("Discord markdown table rendering", () => {
       "| 이름 | 값 | 비고 |",
       "| --- | --- | --- |",
       "| 가 |",
-      "| 긴항목이름 | 22 | 메모 | 끝 |",
+      "| 긴항목이름 | 22 | 메모 |",
     ].join("\n");
     const rendered = renderDiscordMarkdown(source, Infinity);
     expect(rendered).not.toBe(source);

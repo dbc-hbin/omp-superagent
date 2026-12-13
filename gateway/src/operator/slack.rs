@@ -62,10 +62,7 @@ pub(super) async fn run(op: &str, req: &Value, api: &Api) -> Result<Value, &'sta
         .as_deref()
         .filter(|token| !token.is_empty() && !token.contains(['\r', '\n']) && *token != api.bot.as_str())
         .ok_or("A distinct explicit Slack app configuration credential is required")?;
-    let slack = Slack {
-        api,
-        configuration_token,
-    };
+    let slack = Slack::new(api, configuration_token).await.map_err(|()| INSPECTION)?;
 
     let identity = slack
         .call(Method::Auth { team })

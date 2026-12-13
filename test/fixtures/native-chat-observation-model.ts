@@ -134,7 +134,7 @@ export default function chatObservationModel(pi: ExtensionAPI): void {
       if (!result("messenger_presence")) return invoke("messenger_presence", { sourceId, action, ...(action === "start" ? { platform: "discord" } : {}) });
       const state = read("messenger_presence");
       assert.equal(field(state, "platform"), "discord");
-      assert.equal(field(state, "lastSent"), null, "The offline adapter has no Discord connection");
+      assert.equal(field(state, "lastQueued"), null, "The offline adapter has no Discord connection");
       return answer(`디스코드 봇의 설정: ${field(state, "desired")} (${field(state, "connection")}).`);
     }
     const ref = /\bfixture-owner\/fixture-repo#7\b/.exec(text)?.[0];

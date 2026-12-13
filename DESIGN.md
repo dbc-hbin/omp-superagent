@@ -31,7 +31,7 @@ entry points by path.
 | Component | Responsibility | Entry points |
 | --- | --- | --- |
 | CLI and setup | Configuration, credentials, doctor, start/status/stop and one-shot macOS registration. | [CLI](src/cli.ts), [config](src/config/config.ts), [setup](src/operator/setup.ts), [credentials](src/config/credentials.ts), [autostart](src/operator/autostart.ts) |
-| Gateway | One Rust process authenticates the configured adapters, admits intake durably, proxies scoped messenger effects and supervises exactly one head. It never connects to lane RPC or decides work. | [Gateway](gateway/src/main.rs), [server](gateway/src/server.rs), [ingress ledger](gateway/src/store.rs), [client](src/gateway/gateway-client.ts), [adapter hub](gateway/src/adapter.rs) |
+| Gateway | One Rust process authenticates configured adapters through their SDKs, admits intake durably, proxies scoped messenger effects and supervises exactly one head. Private SDK children carry Slack, Telegram and API voice traffic; they own no durable work or delivery ledger. | [Gateway](gateway/src/main.rs), [server](gateway/src/server.rs), [ingress ledger](gateway/src/store.rs), [client](src/gateway/gateway-client.ts), [adapter hub](gateway/src/adapter.rs), [SDK bridge](gateway/src/sdk.rs) |
 | Head | Its controller owns intake, placement, approval routing and delivery. The shared model handles ordinary unbound requests, explicit `/head` work and manager coordination. It does not review direct bound-topic scope revisions. | [Head extension](src/extension.ts), [runtime](src/runtime/controller.ts), [coordination store](src/storage/store.ts) |
 | Lane | Runs work in its own native session with its own cwd, model and context. Topic answers go through the controller outbox without a shared-model synthesis turn; manager handoffs report to the head. Neither sends directly to a messenger. | [Lane extension](src/lane-extension.ts), [lane reporting](src/lane/lane-report.ts), [role instructions](skills/lane/SKILL.md) |
 | Host | One installed OMP process owns each managed root session. A detached Rust process owns its stdin/stdout and private reconnectable socket; it does not run inference, tools, or supervision policy. | [Host client](src/omp/host.ts), [stdio owner](host-owner/src/main.rs), [SDK helper](src/host-sdk-helper.ts), [native lifecycle extension](src/host-extension.ts) |
@@ -43,13 +43,22 @@ is not another transcript. Their Unix sockets under the canonical `stateDir`
 are instance-owned, not a general RPC proxy. [Management tools](docs/design/execution.md#management-tools)
 belong to their managed roots, never native children or ordinary OMP sessions.
 
-The Bun CLI is not a second resident Gateway. Command registration and
-confirmed avatar setup use a one-shot Rust REST client with only the required
+Command registration and confirmed avatar setup use the platform SDK through a
+one-shot native operator with only the required
 credentials; loss of the CLI's private pipe stops further requests, not a
 write already sent. An unreceipted write stays uncertain. Neither operation
 starts a daemon or bot. The packaged native launcher constructs only configured
 transports. Its short-lived config reader reuses the CLI parser without OMP
 or messenger SDKs; session recovery and preset validation use public OMP APIs.
+
+Twilight owns Discord Gateway, REST rate limits and permission calculation;
+Songbird owns Discord voice transport and encryption. Slack's official SDK and
+grammY own their platform connections and APIs. OpenAI's official Live SDK owns
+API voice connection and events. Bun SDK children run the packaged source with
+the matching locked dependencies and a private parent pipe. Unexpected child
+exit never retries an uncertain outbound call. Native route identity, admission
+transactions and confirmed delivery remain application data because the SDKs
+do not share that ledger. See the [feature ownership audit](docs/debloat-sdk-surface-2026-12-13.md).
 
 ## Startup, readiness, and shutdown
 

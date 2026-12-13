@@ -84,11 +84,11 @@ HEAD에 GitHub PR URL이나 `owner/repo#번호`를 알려 추적을 요청한다
 관리형 omp-superkit 설치·일반 프로필 로드만으로 SUPER 워크플로를 선택하거나 goal을 만들지 않는다.
 일반 작업은 직접 처리·native task·일반 레인으로 충분할 수 있다. 사용자의 명시적 선택 또는
 허가 목표 안에서의 헤드 판단으로만 workflow를 선택한다. 메신저에서는 작업 요청을 `super`,
-`super-plan`, `super-run`, `super-loop`, `super-research`, `super-graph` 중 하나로 시작한다.
+`super-plan`, `super-run`, `super-research`, `super-graph` 중 하나로 시작한다.
 `/super` 등은 OMP 확장 명령이며 메신저에 등록하는 별도 명령이 아니다.
-`lane_start`/`lane_message`의 실제 `workflow: {name, reason}`에는 `jevify` 또는 위 여섯 이름
-중 하나와 비어 있지 않은 이유를 전달한다. 기존 ULW 호출은 원본 사용자 요청에서만 호환되며,
-새 구조화 선택에는 쓰지 않는다.
+`lane_start`/`lane_message`의 실제 `workflow: {name, reason}`에는 `jevify` 또는 위 다섯 이름
+중 하나와 비어 있지 않은 이유를 전달한다. 폐기된 ULW와 `super-loop` 이름은 원본 사용자
+요청에서도 워크플로 선택값으로 인식하지 않는다.
 
 메신저에서 `/head /superstack <작업>`을 보내면 공유 HEAD의 현재 브랜치에서 모드를 켜고
 관리형 Superkit 스킬로 작업의 처리 방식을 고른다. `/head /superstack`과
@@ -2123,34 +2123,23 @@ exact checkout 레인과 제한 워커에는 적용되지 않습니다. Stock OM
 전용 프로바이더 키를 넣을 수 있으며, stock OMP의 기본 자격 증명 우선순위가 적용됩니다.
 관리형 부트스트랩·프로필 경로·인증 브로커 변경과 Bun 시작 설정은 허용하지 않습니다.
 SSH 로그인 환경에 설정된 프로바이더 키도 레인에 전달하지 않습니다. 검증된
-작업 디렉터리에서 시작하는 것은 stock OMP뿐이며 SDK 준비와 Rust 릴레이는 계속 비공개
-디렉터리에서 시작합니다.
+작업 디렉터리에서 시작하는 것은 stock OMP뿐이며 실행·복구 보조 프로세스는 계속
+비공개 디렉터리에서 시작합니다.
 
-**원격 레인의 프로젝트 메모리 가져오기(선택).** 워커에 명시적으로 저장한 사실을
-HEAD의 프로젝트 메모리에도 남겨도 되는 경우에만, **새 레인**을 열기 전에 HEAD
-설정에 `"remoteMemorySync": true`를 지정하세요. 기본은 꺼짐입니다. 명시적으로 저장한 사실이란
-레인 본체가 `retain`이나 `learn`으로 저장한 것입니다. 도구를 직접 부르거나, Bash 명령 한 줄로
-부르거나, 성공적으로 끝난 포그라운드 Eval 셀에서 호출한 경우가 해당합니다. 백그라운드 Eval과
-하위 에이전트의 저장, 자동 메모리는 워커에만 남습니다. 양쪽 모두
-Mnemopi의 `per-project` 모드를 사용해야 합니다. exact 배치는 기존 리비전 일치 검사를 유지합니다.
-direct `/head worker-path:` 레인은 양쪽의 일반 Git 체크아웃에서 같은 네트워크 origin과 Git이
-추적하는 같은 상대 경로를 확인하면 리비전이 달라도 동기화할 수 있습니다. 일치 증명이 없으면
-메모리를 공유하지 않습니다. 새 워커 레인은 별도 메모리 저장소로 시작하며 기존 공유 메모리를 읽거나 옮기지
-않습니다. 텍스트 검색만 쓰려면 HEAD의 영구 프로필에 `mnemopi.noEmbeddings: true`가
-설정되어 있어야 합니다. 즉시 벡터 색인은 이미 `models.offline: true`로 운영하는 HEAD에서
-해당 메모리 저장소에 지정·허용된 인프로세스 임베딩 제공자가 있을 때 지원합니다.
-로컬 모델 이름이나 캐시된 가중치만 있으면 텍스트를 저장하고 벡터 색인은 보류합니다.
-일시적인 설정 변경만으로는 허용되지 않습니다. 온라인 HEAD에서 임베딩이 켜져 있으면
-모델 이름이 로컬이어도 가져오지 않습니다. OMP가 저장소를 다시 열 때 기존 사실을
-프로세스 공용 제공자에게 보낼 수 있기 때문입니다. 동기화가 채팅·임베딩 설정을 바꾸지는 않습니다.
-기존 세션이나 다른 백엔드의 데이터는 옮기지 않습니다. 설정은 평소처럼
-승인된 기동 시 반영되며, 상태 확인만을 위해 재시작할 필요는 없습니다.
-`lane_inspect`의 `memorySync`에서 마지막 페이지의 상태를 확인하세요. 조회 성공과
-벡터 색인 확인은 다릅니다. `pending`은 임베딩 진행 중, `deferred`는 저장된 벡터도
-실행 중인 임베딩도 확인되지 않은 상태입니다. 둘 다 텍스트 검색은 가능합니다. 유휴 Host가 이미
-내려갔다면 복사를 위해 깨우지 않습니다.
-다시 `false`로 설정하면 다음 설정 반영부터 가져오기가 중단되며, 이미 양쪽에 저장한
-사실은 삭제되지 않습니다. [백엔드별 지원 범위와 개인정보·색인 제약](design/execution.md#idle-remote-memory-pull)을 참고하세요.
+**원격 워커의 OMP 메모리.** HEAD와 각 워커는 설정된 메모리 백엔드에서 OMP의
+일반 `retain`, `learn`, `recall`을 계속 사용합니다. 현재 OMP 19.6 SDK에서는
+워커의 프로젝트 메모리를 HEAD로 가져오는 기능을 제공하지 않습니다. 별도로 구현했던
+가져오기·내보내기 경로와 메모리 SDK 번들은 제거했습니다.
+
+기존 설정에 `remoteMemorySync: true`가 있으면 원격 레인의 `lane_inspect` 결과에
+`memorySync.status: "unavailable"`과
+`"The installed OMP SDK does not support cross-worker memory import."`라는 이유가
+표시됩니다. 이 설정으로 메모리 전송을 활성화할 수는 없습니다. 이 상태는 워커 간 가져오기에
+해당하며, 일반 OMP 메모리는 계속 사용할 수 있습니다.
+
+종료된 워커 Host를 다시 열 때는 기존 레인에 연결된 비공개 메모리 저장소와 시작 프로필,
+저장소의 동일성을 확인하는 검사를 보존합니다. 저장된 기억은 해당 native 백엔드에 남습니다.
+[원격 워커의 native 메모리](design/execution.md#native-memory-on-remote-workers)를 참고하세요.
 
 ## 5. 운영 범위와 복구 제약
 

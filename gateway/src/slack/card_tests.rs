@@ -45,7 +45,7 @@ async fn slack_modal_and_rehydrated_card_keep_their_original_route_and_generatio
         },
     });
     send(&mut peer, open).await;
-    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"open"}));
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"open","payload":{}}));
     let opened = fixture.called("views.open").await;
     let view = &opened["view"];
     assert_eq!(
@@ -65,7 +65,7 @@ async fn slack_modal_and_rehydrated_card_keep_their_original_route_and_generatio
         })
     };
     send(&mut peer, make_submit("forged", json!("forged-metadata"))).await;
-    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"forged"}));
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"forged","payload":{}}));
     assert!(
         fixture
             .store
@@ -78,7 +78,7 @@ async fn slack_modal_and_rehydrated_card_keep_their_original_route_and_generatio
         make_submit("submitted", view["private_metadata"].clone()),
     )
     .await;
-    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"submitted"}));
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"submitted","payload":{}}));
     let row = fixture
         .store
         .next(None)
@@ -118,7 +118,7 @@ async fn slack_modal_and_rehydrated_card_keep_their_original_route_and_generatio
     .await;
     assert_eq!(
         ack(&mut replacement).await,
-        json!({"envelope_id":"retried"})
+        json!({"envelope_id":"retried","payload":{}})
     );
     assert_eq!(
         fixture.store.pending().expect("exact pending answer count"),
@@ -175,7 +175,7 @@ async fn native_slack_serializes_distinct_choices_and_deduplicates_original_acti
     let remote = fixture.state.card.clone();
     let held = remote.lock().await;
     send(&mut peer, first).await;
-    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"first"}));
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"first","payload":{}}));
     fixture.called("conversations.replies").await;
     for event in [latest, retry, submit] {
         send(&mut peer, event).await;
@@ -184,7 +184,7 @@ async fn native_slack_serializes_distinct_choices_and_deduplicates_original_acti
     assert_eq!(fixture.store.pending().unwrap(), 0);
     drop(held);
     for envelope in ["latest", "retry", "submit"] {
-        assert_eq!(ack(&mut peer).await, json!({"envelope_id":envelope}));
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":envelope,"payload":{}}));
     }
     let event = fixture.store.next(None).unwrap().unwrap().event;
     assert_eq!(event, json!({"kind":"answer","approvalId":approval["id"],"route":approval["route"],
@@ -225,7 +225,7 @@ async fn native_slack_keeps_multi_question_modal_drafts_private_until_exact_dura
             action["selected_option"] = json!({"value":"0"});
         }
         send(&mut peer, selection).await;
-        assert_eq!(ack(&mut peer).await, json!({"envelope_id":choose}));
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":choose,"payload":{}}));
         fixture.called("chat.update").await;
 
         fixture.state.api_overrides.lock().await.insert("views.open",
@@ -235,7 +235,7 @@ async fn native_slack_keeps_multi_question_modal_drafts_private_until_exact_dura
         let mut open = decision_action(&card, &other, &other);
         open["payload"]["trigger_id"] = json!("original-private-trigger");
         send(&mut peer, open).await;
-        assert_eq!(ack(&mut peer).await, json!({"envelope_id":other}));
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":other,"payload":{}}));
         let opened = fixture.called("views.open").await;
         let view = &opened["view"];
         let submit = modal_submission(view, view_id, "draft", text);
@@ -246,15 +246,15 @@ async fn native_slack_keeps_multi_question_modal_drafts_private_until_exact_dura
             let mut forged = submit.clone();
             *forged.pointer_mut(pointer).unwrap() = json!(value);
             send(&mut peer, forged).await;
-            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"draft"}));
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"draft","payload":{}}));
             assert_eq!(fixture.store.pending().unwrap(), 0);
         }
         send(&mut peer, submit.clone()).await;
-        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"draft"}));
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"draft","payload":{}}));
         let updated = fixture.called("chat.update").await;
         assert!(!updated.to_string().contains("private-"));
         send(&mut peer, submit).await;
-        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"draft"}));
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"draft","payload":{}}));
         assert_eq!(fixture.store.pending().unwrap(), 0);
 
         let card = fixture.state.card.lock().await.clone();
@@ -262,7 +262,7 @@ async fn native_slack_keeps_multi_question_modal_drafts_private_until_exact_dura
         let event = decision_action(&card, &next, &next);
         if index == 0 {
             send(&mut peer, event).await;
-            assert_eq!(ack(&mut peer).await, json!({"envelope_id":next}));
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":next,"payload":{}}));
             fixture.called("chat.update").await;
         } else {
             let mut writer = Connection::open(fixture.root.join("coordination.sqlite")).unwrap();
@@ -273,12 +273,12 @@ async fn native_slack_keeps_multi_question_modal_drafts_private_until_exact_dura
             assert!(fixture.state.card.lock().await["blocks"].as_array().unwrap()
                 .iter().any(|block| block["type"] == "actions"));
             transaction.rollback().unwrap();
-            assert_eq!(ack(&mut peer).await, json!({"envelope_id":next}));
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":next,"payload":{}}));
             let closed = fixture.called("chat.update").await;
             assert!(!closed.to_string().contains("private-"));
             assert!(closed["blocks"].as_array().unwrap().iter().all(|block| block["type"] != "actions"));
             send(&mut peer, event).await;
-            assert_eq!(ack(&mut peer).await, json!({"envelope_id":next}));
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":next,"payload":{}}));
         }
     }
     assert_eq!(fixture.store.next(None).unwrap().unwrap().event,
@@ -317,7 +317,7 @@ async fn native_slack_exact_select_and_cancellation_never_disclose_unsupported_v
             let mut event = decision_action(&card, "select", "select");
             event["payload"]["actions"][0]["selected_option"] = json!({"value":selected});
             send(&mut peer, event).await;
-            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"select"}));
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"select","payload":{}}));
         } else {
             assert!(posted["blocks"].as_array().unwrap().iter().all(|block| block["type"] != "actions"));
         }
@@ -346,7 +346,7 @@ async fn native_slack_cancel_invalidates_open_modal_without_publishing_private_d
         let mut open = decision_action(&card, control, "open");
         open["payload"]["trigger_id"] = json!("private-trigger");
         send(&mut peer, open.clone()).await;
-        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"open"}));
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"open","payload":{}}));
         let first = fixture.called("views.open").await;
         if ask {
             let remote = fixture.state.card.clone();
@@ -354,13 +354,13 @@ async fn native_slack_cancel_invalidates_open_modal_without_publishing_private_d
             let mut selection = decision_action(&card, "choose-0", "choose");
             selection["payload"]["actions"][0]["selected_option"] = json!({"value":"0"});
             send(&mut peer, selection).await;
-            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"choose"}));
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"choose","payload":{}}));
             fixture.called("conversations.replies").await;
             send(&mut peer, modal_submission(&first["view"], "VMODAL", "draft", "private-cancel-draft")).await;
             assert!(timeout(Duration::from_millis(100), peer.next()).await.is_err(),
                 "modal submission must wait behind the earlier selection refresh");
             drop(held);
-            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"draft"}));
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"draft","payload":{}}));
             for _ in 0..2 {
                 assert!(!fixture.called("chat.update").await.to_string().contains("private-cancel-draft"));
             }
@@ -368,7 +368,7 @@ async fn native_slack_cancel_invalidates_open_modal_without_publishing_private_d
             let mut closed = modal_submission(&first["view"], "VMODAL", "closed", "");
             closed["payload"]["type"] = json!("view_closed");
             send(&mut peer, closed).await;
-            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"closed"}));
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"closed","payload":{}}));
         }
         assert_eq!(fixture.store.pending().unwrap(), 0);
         fixture.state.api_overrides.lock().await.insert("views.open",
@@ -376,21 +376,21 @@ async fn native_slack_cancel_invalidates_open_modal_without_publishing_private_d
         open["envelope_id"] = json!("reopen");
         open["payload"]["actions"][0]["action_ts"] = json!("2001.000002");
         send(&mut peer, open).await;
-        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"reopen"}));
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"reopen","payload":{}}));
         let second = fixture.called("views.open").await;
         if ask {
             assert_eq!(second["view"]["blocks"][0]["element"]["initial_value"], "private-cancel-draft");
         }
         let card = fixture.state.card.lock().await.clone();
         send(&mut peer, decision_action(&card, "cancel", "cancel")).await;
-        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"cancel"}));
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"cancel","payload":{}}));
         let closed = fixture.called("chat.update").await;
         assert!(closed["blocks"].as_array().unwrap().iter().all(|block| block["type"] != "actions"));
         assert!(!closed.to_string().contains("private-cancel-draft"));
         if ask { assert!(closed["text"].as_str().unwrap().contains("Request cancelled.")); }
         for (view, id) in [(&first["view"], "VMODAL"), (&second["view"], "VSECOND")] {
             send(&mut peer, modal_submission(view, id, "late", "private-late-answer")).await;
-            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"late"}));
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"late","payload":{}}));
         }
         approval["state"] = json!("answered");
         fixture.hub.effect("dismissApproval", &[approval.clone()]).await.unwrap();
@@ -425,7 +425,7 @@ async fn native_slack_answer_failures_never_readmit_or_repeat_the_remote_mutatio
         let mut selection = decision_action(&card, "choose-0", "choice");
         selection["payload"]["actions"][0]["selected_option"] = json!({"value":"0"});
         send(&mut peer, selection).await;
-        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"choice"}));
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"choice","payload":{}}));
         fixture.called("chat.update").await;
         // Showing the same pending card waits for the earlier refresh to finish.
         assert_eq!(fixture.hub.effect("showApproval", &[approval.clone()]).await.unwrap(), receipt);
@@ -452,7 +452,7 @@ async fn native_slack_answer_failures_never_readmit_or_repeat_the_remote_mutatio
             }, 0, "reset the actual Slack receipt connection");
             drop(peer);
             drop(held);
-            peer = timeout(LIMIT, fixture.accept("ALOCAL")).await.expect("fresh Socket Mode connection");
+            peer = timeout(Duration::from_secs(10), fixture.accept("ALOCAL")).await.expect("fresh Socket Mode connection");
         }
         let attempted_close = fixture.called("chat.update").await;
         assert_eq!(attempted_close["channel"], approval["route"]["channelId"]);
@@ -490,12 +490,12 @@ async fn native_slack_answer_failures_never_readmit_or_repeat_the_remote_mutatio
         if failure == "admission" {
             assert!(timeout(Duration::from_millis(100), peer.next()).await.is_err());
         } else {
-            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"retried"}));
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"retried","payload":{}}));
         }
         final_action["envelope_id"] = json!("late");
         final_action["payload"]["actions"][0]["action_ts"] = json!("2001.000002");
         send(&mut peer, final_action).await;
-        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"late"}));
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"late","payload":{}}));
         assert_eq!(answers(), expected, "{failure} replay after recovery");
         assert_eq!(db.query_row("SELECT COUNT(*) FROM gateway_events
             WHERE delivered_at IS NULL AND json_extract(data,'$.kind')='answer'",
@@ -659,7 +659,7 @@ async fn slack_decision_cards_submit_both_original_id_formats_on_the_original_ro
             assert_eq!(*fixture.state.card.lock().await, card);
             let choose = format!("choose-{index}");
             send(&mut peer, decision_action(&card, &choose, &choose)).await;
-            assert_eq!(ack(&mut peer).await, json!({"envelope_id":choose}));
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":choose,"payload":{}}));
             fixture.called("chat.update").await;
 
             let card = fixture.state.card.lock().await.clone();
@@ -668,11 +668,11 @@ async fn slack_decision_cards_submit_both_original_id_formats_on_the_original_ro
                 let mut forged = decision_action(&card, &next, "wrong-thread");
                 forged["payload"]["message"]["thread_ts"] = json!("1000.000002");
                 send(&mut peer, forged).await;
-                assert_eq!(ack(&mut peer).await, json!({"envelope_id":"wrong-thread"}));
+                assert_eq!(ack(&mut peer).await, json!({"envelope_id":"wrong-thread","payload":{}}));
                 assert_eq!(fixture.store.pending().expect("pending answer count"), 0);
             }
             send(&mut peer, decision_action(&card, &next, &next)).await;
-            assert_eq!(ack(&mut peer).await, json!({"envelope_id":next}));
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":next,"payload":{}}));
             let updated = fixture.called("chat.update").await;
             assert_eq!(updated["channel"], route["channelId"]);
             assert_eq!(updated["ts"], receipt);

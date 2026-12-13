@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::Context as _;
 use serde_json::{Value, json};
-use tokio::{sync::watch, time::sleep};
+use tokio::sync::watch;
 
 use crate::adapter::{Context, EffectError};
 
@@ -104,61 +104,82 @@ pub(super) async fn run(core: Arc<Core>, mut cursor: Cursor, mut stop: watch::Re
         _ = stop.changed() => return,
         ready = core.ctx.ready() => ready,
     };
-    if ready.is_err() {
-        eprintln!("Telegram startup reconciliation failed; intake remains stopped");
-        return;
-    }
+    if ready.is_err() { return; }
     let mut recovering = false;
-    let mut group_since = u64::MAX;
-    while !*stop.borrow() {
-        let delay = match cursor.request(&core) {
-            Ok(body) => {
-                if group_since == u64::MAX || recovering {
-                    group_since = wall_time().map_or(u64::MAX, |now| now / 1000);
-                }
-                let response: Result<Vec<Value>, ApiError> = tokio::select! {
-                    biased;
-                    _ = stop.changed() => return,
-                    response = core.api.call("getUpdates", &body) => response,
-                };
-                match response {
-                    Ok(updates) => {
-                        let result =
-                            process_batch(&core, &mut cursor, updates, recovering, group_since, &stop).await;
-                        if result.is_ok() {
-                            recovering = false;
-                            continue;
-                        }
-                        eprintln!(
-                            "Telegram update admission did not complete; offset retained for replay"
-                        );
-                        1000
-                    }
-                    Err(error) => {
-                        if matches!(error.code(), Some(401 | 403 | 409)) {
-                            eprintln!(
-                                "Telegram polling ownership or authorization was lost; intake stopped"
-                            );
-                            return;
-                        }
-                        eprintln!(
-                            "Telegram update poll failed; retrying without acknowledging new updates"
-                        );
-                        let safe: EffectError = error.into();
-                        safe.retry_after_ms.unwrap_or(0).max(1000)
-                    }
-                }
-            }
-            Err(_) => {
-                eprintln!("Telegram update cursor could not be read; polling paused");
-                1000
-            }
+    loop {
+        let start = async {
+            let sdk = core.api.sdk().await.map_err(ApiError::into_anyhow)?;
+            let events = sdk.events().await?;
+            sdk.call("start", json!({"recovering":recovering})).await
+                .map_err(|error| if error["kind"] == "identity" {
+                    anyhow::anyhow!("Telegram SDK refused the configured webhook or identity")
+                } else { ApiError::from_sdk(error).into() })?;
+            Ok::<_, anyhow::Error>((sdk, events))
         };
-        recovering = true;
-        tokio::select! {
+        let started = tokio::select! {
             biased;
             _ = stop.changed() => return,
-            _ = sleep(Duration::from_millis(delay)) => {}
+            result = start => result,
+        };
+        match started {
+            Ok((sdk, mut events)) => {
+                loop {
+                    let frame = tokio::select! {
+                        biased;
+                        _ = stop.changed() => { let _ = sdk.call("stop", Value::Null).await; return; },
+                        frame = events.recv() => match frame { Some(frame) => frame, None => break },
+                    };
+                    if frame["event"] == "stopped" {
+                        eprintln!("Telegram SDK stopped polling; intake stopped");
+                        return;
+                    }
+                    if frame["event"] != "request" { continue; }
+                    let result = match frame["method"].as_str() {
+                        Some("cursor") => cursor.request(&core),
+                        Some("batch") => {
+                            let body = &frame["body"];
+                            match serde_json::from_value::<Vec<Value>>(body["updates"].clone()) {
+                                Ok(updates) => process_batch(&core, &mut cursor, updates,
+                                    body["recovering"] == true, body["groupSince"].as_u64().unwrap_or(u64::MAX), &stop)
+                                    .await.map(|()| Value::Null),
+                                Err(_) => Err(EffectError::rejected("Telegram SDK supplied an invalid update batch")),
+                            }
+                        }
+                        _ => Err(EffectError::rejected("Unknown Telegram SDK admission request")),
+                    };
+                    if sdk.reply(&frame["id"], result.map_err(|_| ())).await.is_err() { break; }
+                }
+            }
+            Err(error) if error.downcast_ref::<ApiError>().is_some_and(ApiError::is_transient) => {}
+            Err(_) => { eprintln!("Telegram SDK initialization failed; intake stopped"); return; }
+        }
+        eprintln!("Telegram SDK process ended; restoring durable intake without replaying sends");
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            let replace = async {
+                core.api.replace_sdk().await.map_err(ApiError::into_anyhow)?;
+                let me = core.api.restore_user().await?;
+                anyhow::ensure!(me.is_bot && core.identity().await?.id == me.id, "Telegram SDK bot identity changed");
+                let cursor = Cursor::load(&core.ctx, me.id)?;
+                *core.identity.write().await = Some(me);
+                Ok::<_, anyhow::Error>(cursor)
+            };
+            let replaced = tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                result = replace => result,
+            };
+            match replaced {
+                Ok(next) => { cursor = next; recovering = true; break; }
+                Err(error) if error.downcast_ref::<ApiError>().is_some_and(ApiError::is_transient) => {
+                    eprintln!("Telegram SDK restoration is temporarily unavailable; retrying intake");
+                }
+                Err(_) => { eprintln!("Telegram SDK identity or restoration failed; intake stopped"); return; }
+            }
         }
     }
 }

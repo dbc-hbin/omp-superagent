@@ -3,7 +3,6 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { loadLegacyPiModule } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { Type, type Static, type TSchema } from "@sinclair/typebox";
 import { configuredPlatforms, hostPaths, loadConfigSnapshot } from "./config/config";
 import { loadWakeConfig } from "./config/wake-config";
@@ -31,37 +30,6 @@ import { managedSuperkitSkillPaths } from "./omp/superkit-skills";
 // from this package so a same-name workspace skill cannot change the procedure.
 const headInstructions = readFileSync(new URL("../skills/head/SKILL.md", import.meta.url), "utf8");
 const headReferenceDirectory = fileURLToPath(new URL("../skills/head/references", import.meta.url));
-
-type WorkerMemoryModule = typeof import("./omp/worker-memory-import");
-type WorkerMemorySdk = typeof import("./omp/worker-memory-sdk");
-
-function workerMemoryModule(value: unknown): value is WorkerMemoryModule {
-  return !!value && typeof value === "object" && "prepareWorkerMemoryImport" in value
-    && typeof value.prepareWorkerMemoryImport === "function";
-}
-
-function workerMemorySdk(value: unknown): value is WorkerMemorySdk {
-  const functions: ReadonlyArray<keyof WorkerMemorySdk> = ["computeMnemopiBankScope", "fastembedModelName",
-    "withMnemopiRuntimeOptions", "getMnemopiRuntimeOptions", "embed", "insertLiveEmbeddings"];
-  return !!value && typeof value === "object"
-    && functions.every(key => typeof Reflect.get(value, key) === "function");
-}
-
-async function loadWorkerMemoryDestination() {
-  const options = { reload: false };
-  try {
-    const [sdk, memory] = await Promise.all([
-      loadLegacyPiModule(fileURLToPath(new URL("../.upstream/worker-memory-sdk.mjs", import.meta.url)), options),
-      loadLegacyPiModule(fileURLToPath(new URL("./omp/worker-memory-import.ts", import.meta.url)), options),
-    ]);
-    if (workerMemorySdk(sdk) && workerMemoryModule(memory))
-      return (session: Parameters<WorkerMemoryModule["prepareWorkerMemoryImport"]>[0], cwd: string) =>
-        memory.prepareWorkerMemoryImport(session, cwd, sdk);
-  } catch (error) {
-    if (!(error instanceof Error)) throw error;
-    // Optional capability: don't activate a remote-memory lane without it.
-  }
-}
 
 const result = (value: unknown) => ({
   content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }],
@@ -142,7 +110,7 @@ export default function superagentExtension(pi: ExtensionAPI): void {
   });
   registerManagerTool({
     name: "messenger_presence", label: "Inspect or change this bot's presence", approval: "exec",
-    description: "Use for an explicit owner request to keep this bot online, inspect its presence, or turn its online indicator off. Use the current original owner sourceId. Scope is this messenger account, not a person, PR or lane. Pass platform if the owner named one. start/stop change Discord presence only; stop requests invisible without stopping message intake. Report desired vs lastSent on the authenticated connection, never a confirmed visible dot or HEAD readiness. Slack/Telegram return a capability limitation.",
+    description: "Use for an explicit owner request to keep this bot online, inspect its presence, or turn its online indicator off. Use the current original owner sourceId. Scope is this messenger account, not a person, PR or lane. Pass platform if the owner named one. start/stop change Discord presence only; stop requests invisible without stopping message intake. Report desired vs lastQueued to the Discord SDK, never a confirmed visible dot or HEAD readiness. Slack/Telegram return a capability limitation.",
     parameters: Type.Object({
       action: Type.Union([Type.Literal("start"), Type.Literal("status"), Type.Literal("stop")]),
       sourceId: Type.String({ minLength: 1 }),
@@ -539,7 +507,6 @@ export default function superagentExtension(pi: ExtensionAPI): void {
           throw new Error("Gateway configuration changed before replacement HEAD initialization");
         const { config } = snapshot;
         delete process.env.OMP_SUPERAGENT_RESTART_CONFIG_SHA256;
-        const workerMemory = config.remoteMemorySync ? await loadWorkerMemoryDestination() : undefined;
         const store = new Store(join(config.stateDir, "coordination.sqlite"));
         let messenger: ReturnType<typeof createGatewayMessenger>;
         try {
@@ -558,13 +525,6 @@ export default function superagentExtension(pi: ExtensionAPI): void {
           pi.logger.error(`Superagent: ${error instanceof Error ? error.message : String(error)}`);
         }, {
           topicMemory: ctx.memory,
-          workerMemoryDestination: (id, file, cwd) => {
-            const root = pi.pi.AgentRegistry.global().get(pi.pi.MAIN_AGENT_ID);
-            const session = root?.session;
-            return root?.id === ctx.agent.id && session instanceof pi.pi.AgentSession
-              && session.sessionId === id && session.sessionFile === file && cwd === ctx.cwd
-              ? workerMemory?.(session, cwd) : undefined;
-          },
           readHeadQuota: (failure, sessionId, signal) => {
             const session = pi.pi.AgentRegistry.global().get(pi.pi.MAIN_AGENT_ID)?.session;
             return session instanceof pi.pi.AgentSession && session.sessionId === sessionId

@@ -6,29 +6,33 @@ license = "MIT"
 publish = false
 
 [dependencies]
-aes-gcm = "0.10"
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["json", "tower-log", "tracing"] }
 base64 = "0.22"
-chacha20poly1305 = "0.10"
-davey = "0.2.0"
 futures-util = "0.3"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 nix = { version = "0.30", features = ["signal", "process", "user", "fs", "dir"] }
 opus2 = { version = "0.4", features = ["bundled"] }
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "multipart"] }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 sha2 = "0.10"
+songbird = { version = "=0.6.1", default-features = false, features = ["driver", "gateway", "receive", "rustls", "tungstenite"] }
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 time = { version = "0.3", features = ["parsing"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+twilight-gateway = { version = "=0.18.0", default-features = false, features = ["rustls-native-roots"] }
+twilight-gateway-queue = "=0.18.0"
+twilight-http = "=0.18.0"
+twilight-model = "=0.18.0"
+twilight-util = { version = "=0.18.0", default-features = false, features = ["permission-calculator"] }
 url = "2"
 unicase = "2"
 unicode-width = { version = "0.2", default-features = false }
@@ -50,9 +54,6 @@ serde_json = "1"
 [dev-dependencies]
 hex = "0.4"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "multipart"] }
-openmls = "0.8.1"
-openmls_basic_credential = "0.5"
-openmls_rust_crypto = "0.5.1"
 tokio = { version = "1", features = ["fs", "io-std", "rt-multi-thread", "test-util"] }
 
 [profile.release]

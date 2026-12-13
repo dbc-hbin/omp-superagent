@@ -1,74 +1,40 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
-import { resolveRoutedModelSelector } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { resolveExactModelIdentity } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { SessionEntryIndex } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { ModelChangeEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { LaneModel } from "../contracts";
 import { LANE_MODEL_PROMOTION_RECEIPT } from "../omp/host-protocol";
 import { isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
 import { record, successful, type RuntimeHost } from "./native-frames";
 
-type JournaledModelChange = {
-  readonly id: string;
-  readonly model: string;
-  readonly role?: string;
-  readonly resolvedModelIsFallback?: boolean;
-};
-
 type ModelJournal = {
   readonly leaf: string | null;
-  readonly changes: JournaledModelChange[];
+  readonly saved?: ModelChangeEntry;
   readonly promotionReceipt?: unknown;
 };
 
 /** Prefer exact catalog IDs over optional native selector suffixes, never a prefix match. */
 function recordedModel(selector: string, catalog: unknown[]): LaneModel | undefined {
-  const models = catalog.filter(isLaneModel);
-  const literal = models.find(model => laneModelArgument(model) === selector);
-  if (literal) return literal;
-  return resolveRoutedModelSelector({
-    find: (provider, id) => models.find(model => model.provider === provider && model.id === id) as Model<Api> | undefined,
-  }, selector)?.model;
-}
-
-function modelChange(id: string, { model, role, resolvedModelIsFallback }: Record<string, unknown>): JournaledModelChange | null {
-  if (typeof model !== "string" || !model || (role !== undefined && typeof role !== "string")
-    || (resolvedModelIsFallback !== undefined && typeof resolvedModelIsFallback !== "boolean")) return null;
-  return { id, model, role, resolvedModelIsFallback };
+  return resolveExactModelIdentity(selector, { getAvailable: () => catalog.filter(isLaneModel) as Model<Api>[] });
 }
 
 /** Interpret the exact stock response on its active branch. */
 function modelJournal({ entries, leafId }: Record<string, unknown>): ModelJournal | null {
   if (!Array.isArray(entries)) return null;
-  if (leafId === null && entries.length === 0) return { leaf: null, changes: [] };
+  if (leafId === null && entries.length === 0) return { leaf: null };
   if (typeof leafId !== "string" || !leafId) return null;
-  const byId = new Map<string, Record<string, unknown>>();
-  for (const value of entries) {
-    const entry = record(value);
-    if (typeof entry.id !== "string" || !entry.id || byId.has(entry.id)) return null;
-    byId.set(entry.id, entry);
-  }
-  const changes: JournaledModelChange[] = [];
-  const branch: Record<string, unknown>[] = [];
-  const seen = new Set<string>();
-  let cursor: string | null = leafId;
-  while (cursor !== null) {
-    const entry = byId.get(cursor);
-    if (!entry || seen.has(cursor) || (entry.parentId !== null && (typeof entry.parentId !== "string" || !entry.parentId))) return null;
-    seen.add(cursor);
-    branch.push(entry);
-    if (entry.type === "model_change") {
-      const change = modelChange(cursor, entry);
-      if (!change) return null;
-      changes.push(change);
-    }
-    cursor = entry.parentId;
-  }
+  const index = new SessionEntryIndex();
+  index.rebuild(entries as SessionEntry[]);
+  if (!index.has(leafId)) return null;
+  const branch = index.pathTo(leafId);
   let promotionReceipt: unknown;
-  const saved = changes.find(change => (change.role ?? "default") === "default");
+  const saved = branch.findLast((entry): entry is ModelChangeEntry => entry.type === "model_change" && (entry.role ?? "default") === "default");
   if (saved) {
     const index = branch.findIndex(entry => entry.id === saved.id);
-    promotionReceipt = branch.slice(0, index).find(entry => entry.type === "custom"
+    promotionReceipt = branch.slice(index + 1).findLast((entry): entry is Extract<SessionEntry, { type: "custom" }> => entry.type === "custom"
       && entry.customType === LANE_MODEL_PROMOTION_RECEIPT && record(entry.data).entryId === saved.id)?.data;
   }
-  return { leaf: leafId, changes, promotionReceipt };
+  return { leaf: leafId, saved, promotionReceipt };
 }
 
 export async function readModelJournal(connection: Pick<RuntimeHost, "request">, operation: string): Promise<ModelJournal | null> {
@@ -79,9 +45,8 @@ export async function readModelJournal(connection: Pick<RuntimeHost, "request">,
 export async function nativeDefaultModelEvidence(journal: ModelJournal | null, readCatalog: () => Promise<unknown[]>, laneId: string):
   Promise<{ readonly leaf: string | null; readonly selected?: LaneModel }> {
   if (!journal) throw new Error(`Lane ${laneId} native default model journal is unavailable`);
-  const { leaf, changes, promotionReceipt } = journal;
+  const { leaf, saved, promotionReceipt } = journal;
   if (leaf === null) return { leaf };
-  const saved = changes.find(change => (change.role ?? "default") === "default");
   if (saved?.resolvedModelIsFallback === true) throw new Error(`Lane ${laneId} native default journal contains an ambiguous fallback entry`);
   let selected: LaneModel | undefined;
   if (saved) {

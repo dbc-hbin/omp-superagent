@@ -244,7 +244,6 @@ impl Channel {
     where
         W: AsyncWrite + Unpin,
     {
-        let mut encoder = wire::Encoder::default();
         while let Some(item) = queue.recv().await {
             match item {
                 Outgoing::Frame {
@@ -257,7 +256,7 @@ impl Channel {
                         Link::Stdio => {
                             wire::write_command(&mut output, &packet.frame, jsonl_bytes).await?
                         }
-                        Link::Control => {
+                        Link::Control | Link::Peer => {
                             wire::write_untracked_frame(
                                 &mut output,
                                 &packet.frame,
@@ -265,11 +264,6 @@ impl Channel {
                                 jsonl_bytes,
                             )
                             .await?
-                        }
-                        Link::Peer => {
-                            encoder
-                                .write_frame(&mut output, &packet.frame, version, jsonl_bytes)
-                                .await?
                         }
                     }
                 }
@@ -380,7 +374,9 @@ impl Channel {
         match result {
             Some(Ok(())) => Ok(()),
             // Native stdin can close before stdout finishes delivering exit evidence.
-            Some(Err(mpsc::error::TrySendError::Closed(_))) if matches!(self.0.link, Link::Stdio) => {
+            Some(Err(mpsc::error::TrySendError::Closed(_)))
+                if matches!(self.0.link, Link::Stdio) =>
+            {
                 Err(Error::Disconnected)
             }
             _ => {
@@ -521,7 +517,10 @@ mod tests {
                 complete
             );
             if complete {
-                assert_eq!(observed.try_recv().unwrap(), json!({"type":"prompt_result"}));
+                assert_eq!(
+                    observed.try_recv().unwrap(),
+                    json!({"type":"prompt_result"})
+                );
             } else {
                 assert!(observed.try_recv().is_err());
             }
@@ -547,29 +546,30 @@ mod tests {
             channel.write(pump.outgoing, &mut measured).await.unwrap();
 
             let mut unmeasured = Vec::new();
-            let mut encoder = wire::Encoder::default();
             for frame in [&before, &terminal] {
-                encoder
-                    .write_frame(&mut unmeasured, frame, version, None)
+                wire::write_untracked_frame(&mut unmeasured, frame, version, None)
                     .await
                     .unwrap();
             }
             if (version, extra) == (2, 1) {
-                // Chunk IDs are fresh per write. Compare the reassembled terminal,
-                // including the delivered-prefix compaction and logical count.
-                let expected = json!({
-                    "type":"agent_end", "messages":[terminal["messages"][1]], "messageCount":2,
-                });
+                // Chunk IDs are fresh per write; the logical SDK terminal is unchanged.
+                let expected = &terminal;
                 for output in [&measured, &unmeasured] {
                     let mut input = output.as_slice();
                     let mut decoder = wire::Decoder::default();
                     assert_eq!(
-                        wire::read_frame(&mut input, &mut decoder).await.unwrap().as_ref(),
+                        wire::read_frame(&mut input, &mut decoder)
+                            .await
+                            .unwrap()
+                            .as_ref(),
                         Some(&before),
                     );
                     assert_eq!(
-                        wire::read_frame(&mut input, &mut decoder).await.unwrap().as_ref(),
-                        Some(&expected),
+                        wire::read_frame(&mut input, &mut decoder)
+                            .await
+                            .unwrap()
+                            .as_ref(),
+                        Some(expected),
                     );
                     assert!(input.is_empty());
                 }

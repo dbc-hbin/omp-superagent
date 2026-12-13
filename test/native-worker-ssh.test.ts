@@ -448,7 +448,7 @@ async function verifyCurrentWorker(config: Config, reg: WorkerRegistration, loca
 // Needs a locally executable sshd, not an enabled system SSH service. No real
 // authorized_keys, provider account, messenger, or existing ssh-agent is used.
 const sshTest = process.env.OMP_SUPERAGENT_WORKER_SSH_TEST === "1" ? test : test.skip;
-sshTest("enroll stock OMP over SSH, reconnect, and sync explicit remote project facts into native HEAD", async () => {
+sshTest("enroll stock OMP over SSH, reconnect, and preserve native worker memory", async () => {
   const { root: managedRoot, packagePath: installedSuperkit } = workerTestSuperkit();
   const root = await mkdtemp(join(await realpath("/tmp"), "ow-"));
   const target = join(root, "w"), head = join(root, "h"), bin = join(root, "bin");
@@ -654,7 +654,7 @@ exec nc 127.0.0.1 "$3"
     }
 
     // Use the same isolated sshd/worker enrollment and its ordinary umask, but
-    // a clean HEAD home for the live in-process native memory binding.
+    // a clean HEAD home for the live native memory binding.
     const memoryHome = join(head, "m");
     const memoryConfigPath = join(memoryHome, "config.json");
     await mkdir(join(memoryHome, "workers"), { recursive: true, mode: 0o700 });
@@ -1311,9 +1311,8 @@ sshTest("explicit direct path SSH loads stock project dotenv and extensions on t
   });
 }, 120_000);
 
-sshTest("direct directory SSH syncs explicit project facts across different Git revisions and native reopen", async () => {
+sshTest("direct directory SSH preserves native memory across different Git revisions and native reopen", async () => {
   let workerHome = "", workerCwd = "", headCwd = "", advanceWorker = () => {};
-  let changeOrigin: (changed: boolean) => void;
   const networkOrigin = "https://example.invalid/worker/project-facts.git";
   const initProject = async (cwd: string, git: (cwd: string, ...args: string[]) => void, tag: string) => {
     await mkdir(join(cwd, "docs"), { mode: 0o700, recursive: true });
@@ -1343,8 +1342,6 @@ sshTest("direct directory SSH syncs explicit project facts across different Git 
         disabledProviders: nativeDisabledProviders, modelRoles: models }), { mode: 0o600 });
       advanceWorker = () => git(workerRoot, "-c", "user.name=Memory fixture", "-c", "user.email=fixture@example.invalid",
         "commit", "--allow-empty", "-qm", "Another revision before reopen");
-      changeOrigin = changed => git(workerRoot, "remote", "set-url", "origin",
-        changed ? "https://example.invalid/worker/different-project.git" : networkOrigin);
       return [];
     },
     async verify({ config, workerId, managedUlwPath }) {
@@ -1367,7 +1364,7 @@ sshTest("direct directory SSH syncs explicit project facts across different Git 
         .rejects.toThrow("does not match the nominated memory project");
       expect((await workerProbe(reg, ref)).sessionFile).toBe(false);
       await verifyNativeWorkerMemory(config, { workerHome, workerCwd, workerId, path: process.env.PATH!,
-        managedUlwPath, directory: wanted, betweenGenerations: advanceWorker, changeOrigin });
+        managedUlwPath, directory: wanted, betweenGenerations: advanceWorker });
     },
   });
 }, 150_000);

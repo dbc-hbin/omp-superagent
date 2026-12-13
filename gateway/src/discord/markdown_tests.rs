@@ -183,19 +183,21 @@ fn split_can_break_between_table_fields_but_not_inside_a_markdown_link() {
 }
 
 #[test]
-fn render_keeps_indented_examples_and_labels_ragged_rows() {
+fn render_keeps_indented_examples_and_missing_cells_without_losing_excess_cells() {
     let code = "    | Key | Value |\n    | --- | --- |\n\t| 1 | 2 |";
     let source = format!(
         "{code}\n\n| 키 | | 값 |\n| --- | --- | --- |\n\
-         | 한글 | `x \\| y` |\n| 둘째 | 값 | 셋째 | 넷째 |"
+         | 한글 | `x \\| y` |\n| 둘째 | 값 | 셋째 |"
     );
     assert_eq!(
         render(&source, 8_000).text,
         format!(
             "{code}\n\n- 키: 한글\n  - Column 2: `x | y`\n  - 값:\n\n\
-             - 키: 둘째\n  - Column 2: 값\n  - 값: 셋째\n  - Column 4: 넷째"
+             - 키: 둘째\n  - Column 2: 값\n  - 값: 셋째"
         )
     );
+    let excess = "| A | B |\n| - | - |\n| one | two | keep this extra value |";
+    assert_eq!(render(excess, 8_000).text, excess);
 }
 
 #[test]

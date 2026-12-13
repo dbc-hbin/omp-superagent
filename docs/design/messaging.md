@@ -5,7 +5,7 @@
 ## Transport and identity
 
 The [native Gateway](../../gateway/src/main.rs) owns credentials, the
-[adapter hub](../../gateway/src/adapter.rs), remote connections and authenticated
+[adapter hub](../../gateway/src/adapter.rs), SDK connection lifetimes and authenticated
 messenger effects. At least one adapter is required; all configured adapters run
 together. The [head runtime](../../src/runtime/controller.ts) owns conversation routing and
 approval handling. It uses the Gateway's typed local Messenger interface, not
@@ -76,8 +76,10 @@ bound to that original app, DM and message. Only the exact selected version
 and archive digest can enter the ordinary durable inbox as a release intent.
 If the click arrives before its card's POST receipt, it waits only for that
 card within Discord's callback window. The selection and inbox event commit
-together. Only a confirmed Discord 429 makes a rejected card eligible for
-retry; the endpoint cooldown also applies to other cards and survives restart.
+together. Twilight owns REST buckets and retries an explicitly rejected 429
+within the bounded request. The per-version publication claim remains durable;
+an interrupted or uncertain request is never reposted after restart. There is
+no separate persisted release cooldown or retry scheduler.
 Typed `/restart` carries no release authority. A successful interaction
 response or delivered acknowledgement is not update completion.
 
@@ -92,11 +94,19 @@ when a Telegram external reply, Discord forward, or Slack shared attachment
 has no usable in-route snapshot. This marker does not change routing or message
 identity and does not import external reply content.
 
-The Gateway records pending owner-message candidates before advancing the
-Discord WebSocket sequence. Until it verifies the sender and route, it keeps
+Twilight owns Discord discovery, session-start limits, heartbeat, sequence,
+identify/resume and reconnect. The Gateway records each pending owner-message
+candidate before processing the next inbound frame. Until it verifies the sender and route, it keeps
 only lookup coordinates and revision evidence, not message or attachment
 content. A reply lookup can be retried; it must not substitute a newer edit
 or replay a voice command.
+
+The same Twilight HTTP client handles message, interaction, thread, attachment
+upload and release API requests; operator command registration and profile
+changes also use Twilight. Transport errors and server failures do not replay
+mutations. The application retains exact source and destination checks, bounded
+effect deadlines and durable delivery uncertainty. Public permission calculation
+uses fresh guild/member/role data rather than a separate overwrite algorithm.
 
 Waking HEAD on the same connected Gateway drains the durable inbox in order;
 it does not start a baseline history sweep. On a fresh Gateway, HEAD pins
@@ -123,11 +133,14 @@ does not acknowledge an unverified broadcast as consumed.
 ### Account presence
 
 `messenger_presence` controls only the authenticated bot on the original owner's
-messenger. On Discord the existing supervised socket writes the requested status
+messenger. On Discord the SDK queues the requested status
 with no activity payload or privileged member presence subscription. Explicit
-stop sets invisible; it does not close the socket or stop intake. With no request,
-the Gateway does not override the platform default. The desired setting survives
-reconnect/restart; a current socket write is not a remote readback of the dot.
+stop sets invisible; it does not close the socket or stop intake. IDENTIFY starts
+invisible; after authenticated READY/RESUMED the Gateway queues the durable
+desired setting, or online by default. This prevents reconnect from reasserting
+an obsolete online intent. `lastQueued` reports submission to the SDK, not a
+remote readback of the dot. Intent ordering and presence-specific spacing remain
+application responsibilities.
 Presence is not HEAD readiness, message delivery or lane progress. The Slack
 Events API bot indicator is configured in app settings; Telegram's Bot API does
 not offer this operation. No personal credentials or second client are used.
@@ -249,7 +262,13 @@ previous `intake:deferred-routing` array in order and removes it in the same
 transaction. Do not downgrade a migrated instance with deferred inputs pending.
 
 Telegram persists its per-bot offset after admission and acknowledges it with the
-next `getUpdates`. There is no Bot API history fetch; recovery cannot exceed its
+next `getUpdates`. grammY owns the Bot API client, long-poll lifecycle and read
+retry timing in a private SDK child. Its public API transformer waits for native
+batch admission and obtains every offset from the persisted cursor; its internal
+last-tried update never authorizes acknowledgement. Stopping cancels an unfinished
+admission wait and skips the SDK's final acknowledgement poll. Startup checks
+webhook configuration without calling `deleteWebhook`.
+There is no Bot API history fetch; recovery cannot exceed its
 24-hour update retention. Omit the previous offset after 24 hours of inactivity,
 missing/invalid observation time or clock rollback. Stable message and
 callback-query identities, not a presumed globally monotonic update ID, deduplicate
@@ -260,6 +279,36 @@ advance; a changed payload under the same identity remains a conflict.
 Telegram code, preformatted text and blockquotes can contain command examples:
 a slash verb inside one is literal text, not an owner control. Formatting only
 the arguments does not disable an otherwise valid command.
+
+Slack's official `SocketModeClient` owns connection establishment, heartbeat,
+reconnection, envelope parsing and socket-bound acknowledgement callbacks. Work
+acceptance waits for native durable admission. Ignored, rejected and intermediate
+UI events can receive a transport ACK without admitting work; an empty SDK ACK
+is valid wire output, not an application response. `WebClient` owns Web API
+serialization, scope metadata, platform errors and the external file-upload
+sequence. Mutation clients disable both general retries and automatic rate-limit
+retries. Confirmed delays outside JavaScript's safe integer range remain a
+rejection without a schedulable retry time. No child request is persisted or
+replayed by the private process bridge.
+
+If a local Slack or Telegram SDK process ends unexpectedly, the intake task
+finishes its existing dispatchers, closes and reaps that exact child, then
+replaces its cached client and verifies the same bot identity. It resumes
+admission from durable cursors and source receipts. Outstanding SDK calls fail
+without replay; an uncertain post is not resubmitted by the new child. Ordinary
+API callers never replace a failed client independently. A stop interrupts the
+restart delay and initialization; an explicit authentication or identity refusal
+stops intake. Restoration authentication uses grammY `Bot.init` and a separate
+Slack read client with native retries. Temporary transport, server and rate-limit
+failures keep restoration pending, including after an SDK retry budget ends;
+mutation clients never inherit those read retries. Remote connection retry and
+polling remain SDK responsibilities.
+
+Telegram menu/profile operations use grammY and Slack command registration uses
+`WebClient`. The operator's parent lease, exact bot/workspace checks and
+authoritative readback remain required. Slack manifest export retains original
+JSON bytes through the SDK's public fetch hook so updating supported commands
+cannot round unrelated numeric values or rewrite unknown configuration.
 
 ### HEAD replies while jobs are running
 
@@ -752,9 +801,8 @@ the marker. A follow-up replaces the check with `⏳` again.
 When startup recovery allows writes, the head reconciles managed work threads
 from stored run and delivery receipts without launching unloaded lanes. It changes only the
 prefix through the authorized thread API. Edits are best effort, require
-Manage Threads, and skip archived threads. A confirmed Discord rate limit
-defers reconciliation and rechecks current state before the next write;
-an ambiguous write is not retried.
+Manage Threads, and skip archived threads. Twilight handles confirmed Discord
+rate limits within the request deadline; an ambiguous write is not retried.
 
 Slack `thread_inspect` verifies the exact root against the authenticated
 account. A bot-created work starter has an editable label: explicit title
@@ -941,13 +989,14 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
 - Pending outbox delivery runs concurrently across distinct physical routes
   (platform, account, authority, guild, channel, thread) while preserving
   strict sequence order within each physical route and never automatically
-  retrying uncertain sends. A confirmed `Retry-After` holds later output on
+  retrying uncertain sends. Discord's SDK handles explicit 429 retries inside
+  the original bounded effect. A returned confirmed `Retry-After` holds later output on
   that route only; the pending work stays visible to lifecycle guards. Slack
   joined links honor the original preflight rejection time even if HEAD loses
   the response or restarts before recording the delay. The exact completed
   Gateway receipt settles success or definitive rejection for a joined link,
   workspace question, kickoff, or restart acknowledgement, even if its IPC
-  reply is lost. Definitively rejected plain posts are not retried. A delay
+  reply is lost. The controller does not replay definitively rejected plain posts. A delay
   the scheduler cannot represent is not retried and does not make the
   rejection uncertain. An unfinished or ambiguous send never authorizes a retry.
   Routes wake as soon as outputs become pending
@@ -988,6 +1037,11 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
   [shared rendering corpus](../../test/discord-markdown.test.ts) through the
   [native test driver](../../test/fixtures/discord-format.ts), using one
   [fixture](../../test/fixtures/discord-cards.json).
+  Pulldown-cmark owns GFM table and code-fence recognition. Tables use standard
+  escaped pipes, including inside inline code, and a blank line before following
+  prose or indented code. Extra-column rows stay verbatim so GFM's discarded
+  cells cannot lose user content. The application retains stacked-row rendering,
+  output budgets and the card's domain-specific component whitelist.
 
 ## Discord voice
 
@@ -1000,10 +1054,22 @@ controls do not require a bot mention when `discord.requireAddressing` is
 enabled; confirmation still requires the exact active draft reply. Edits,
 catch-up and restart cannot open or resume a call.
 
+Songbird owns the Discord voice connection, reconnect, UDP/RTP, jitter buffer,
+Opus conversion, transport encryption and DAVE negotiation/transitions. The
+Gateway keeps the authenticated configured-room membership policy, owner SSRC
+filter, third-participant cancellation and bounded PCM buffers. It does not
+maintain a parallel DAVE membership/transition attestation or assert that every
+negotiation state has end-to-end encryption. These are the public SDK's semantics;
+the retired custom wire policy is not an additional guarantee. No live account
+voice call or wire-level DAVE exchange is claimed by the offline consumer tests.
+
 In subscription mode the [Rust Gateway](../../gateway/src/discord_voice/subscription.rs)
 uses the installed Codex CLI to verify the active subscriber, then sends audio via
 WebRTC and receives draft requests over the same call's sideband connection.
-No Python worker or provider API key is required. API mode uses the separately billed OpenAI Live API.
+No Python worker or provider API key is required. API mode uses the separately billed OpenAI Live API
+through the official `LiveWS` client in a private SDK child. That client owns the
+WebSocket framing, connection and event stream; the Gateway retains bounded PCM
+queues, model and voice settings, original-route draft approval and call lifetime.
 Subscription rejection or connection loss never falls back to API billing or
 retries automatically. Live answers ordinary conversation. For explicit work
 requests it produces a text draft of the owner's speech, not a second task

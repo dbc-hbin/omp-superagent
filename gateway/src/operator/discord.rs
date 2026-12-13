@@ -1,13 +1,8 @@
-use std::{
-    collections::{HashMap, HashSet},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashSet, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use reqwest::{
-    Method, RequestBuilder, Response,
-    header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT},
-};
+use nix::unistd::getppid;
+use twilight_http::{Client, request::{Method, RequestBuilder}};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -15,18 +10,11 @@ use super::{Api, redact};
 use crate::commands::discord_catalog as catalog;
 
 const CURRENT_USER: &str = "/users/%40me";
-const AGENT: &str = concat!(
-    "DiscordBot (",
-    env!("OMP_SUPERAGENT_HOMEPAGE"),
-    ", ",
-    env!("OMP_SUPERAGENT_VERSION"),
-    ")"
-);
-const INSPECTION: &str = "Discord command inspection failed: identity, permissions, or response could not be verified. No mutation was attempted; raw SDK details suppressed. No automatic retry was attempted.";
-const WRITE: &str = "Discord global command overwrite is unresolved: the request failed and may have reached Discord. No automatic retry was attempted; raw SDK details suppressed. Inspect with discord-commands (without --apply) before deciding any further mutation.";
-const READBACK: &str = "Discord global command overwrite is unresolved: authoritative GET did not verify the exact supported definitions. No automatic retry was attempted; raw SDK details suppressed. Inspect with discord-commands (without --apply) before deciding any further mutation.";
+const INSPECTION: &str = "Discord command inspection failed: identity, permissions, or response could not be verified. No mutation was attempted; raw SDK details suppressed.";
+const WRITE: &str = "Discord global command overwrite is unresolved: the request failed and may have reached Discord. No uncertain mutation was replayed; raw SDK details suppressed. Inspect with discord-commands (without --apply) before deciding any further mutation.";
+const READBACK: &str = "Discord global command overwrite is unresolved: authoritative GET did not verify the exact supported definitions. No uncertain mutation was replayed; raw SDK details suppressed. Inspect with discord-commands (without --apply) before deciding any further mutation.";
 const PROFILE_INSPECTION: &str = "Profile inspection failed; no Discord profile update was attempted. Credential/API details suppressed.";
-const PROFILE_UNRESOLVED: &str = "Profile update is unresolved; it may have reached Discord. No automatic retry was attempted; API details suppressed.";
+const PROFILE_UNRESOLVED: &str = "Profile update is unresolved; it may have reached Discord. No uncertain mutation was replayed; API details suppressed.";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,111 +148,37 @@ fn exact_definitions(rows: &[Registration]) -> bool {
         })
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum Route {
-    CurrentUser,
-    CurrentApplication,
-    GlobalCommands,
-    // /applications/.../guilds/.../commands has no top-level guild parameter.
-    GuildCommands,
-}
-
-type RouteKey = (Method, Route);
-
-#[derive(Eq, Hash, PartialEq)]
-enum Bucket {
-    Route(RouteKey),
-    Shared(HeaderValue),
-}
-
 struct Discord<'a> {
     api: &'a Api,
-    aliases: HashMap<RouteKey, HeaderValue>,
-    // An exhausted bucket with no usable reset remains blocked for this invocation.
-    exhausted: HashMap<Bucket, Option<Instant>>,
+    client: Client,
 }
 
 impl<'a> Discord<'a> {
     fn new(api: &'a Api) -> Self {
-        Self { api, aliases: HashMap::new(), exhausted: HashMap::new() }
-    }
-
-    fn bucket(&self, key: &RouteKey) -> Bucket {
-        self.aliases.get(key).map_or_else(
-            || Bucket::Route(key.clone()),
-            |bucket| Bucket::Shared(bucket.clone()),
-        )
-    }
-
-    fn limited(&self, method: Method, route: Route) -> bool {
-        self.exhausted.get(&self.bucket(&(method, route))).is_some_and(|reset| {
-            reset.is_none_or(|reset| reset > Instant::now())
-        })
-    }
-
-    fn observe_limits(&mut self, key: RouteKey, headers: &HeaderMap) {
-        if let Some(bucket) = headers.get("x-ratelimit-bucket").filter(|value| !value.is_empty()) {
-            self.exhausted.remove(&Bucket::Route(key.clone()));
-            self.aliases.insert(key.clone(), bucket.clone());
+        let mut builder = Client::builder().token(api.bot.clone()).timeout(Duration::from_secs(45));
+        if let Some(proxy) = api.discord.strip_prefix("http://") {
+            builder = builder.proxy(proxy.trim_end_matches("/api/v10").to_owned(), true);
         }
-        let Some(remaining) = headers.get("x-ratelimit-remaining")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-        else {
-            return;
-        };
-        let bucket = self.bucket(&key);
-        if remaining == 0 {
-            let reset_after = header_seconds(headers, "x-ratelimit-reset-after").or_else(|| {
-                let reset = header_seconds(headers, "x-ratelimit-reset")?;
-                let epoch_now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-                Some(reset.saturating_sub(epoch_now))
-            });
-            let reset = reset_after.and_then(|duration| Instant::now().checked_add(duration));
-            self.exhausted.insert(bucket, reset);
-        } else {
-            self.exhausted.remove(&bucket);
-        }
+        Self { api, client: builder.build() }
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        self.api.client.request(method, format!("{}{path}", self.api.discord))
-            .header(AUTHORIZATION, format!("Bot {}", self.api.bot))
-            .header(USER_AGENT, AGENT)
+        RequestBuilder::raw(method, path.trim_start_matches('/').to_owned())
     }
 
-    async fn send(&mut self, key: RouteKey, request: RequestBuilder) -> Option<Response> {
-        if self.limited(key.0.clone(), key.1) {
-            return None;
-        }
-        let response = self.api.send(request).await?;
-        self.observe_limits(key, response.headers());
-        response.status().is_success().then_some(response)
+    async fn response(&self, request: RequestBuilder) -> Option<Value> {
+        let parent = self.api.parent;
+        if getppid() != parent { return None; }
+        let mut response = self.client.request::<Value>(request.build().ok()?);
+        response.set_pre_flight(move || getppid() == parent);
+        tokio::time::timeout(Duration::from_secs(45), async {
+            response.await.ok()?.model().await.ok()
+        }).await.ok()?
     }
 
-    async fn get(&mut self, route: Route, path: &str) -> Option<Value> {
-        let request = self.request(Method::GET, path);
-        json_response(self.send((Method::GET, route), request).await?).await
+    async fn get(&self, path: &str) -> Option<Value> {
+        self.response(self.request(Method::Get, path)).await
     }
-}
-
-fn header_seconds(headers: &HeaderMap, key: &str) -> Option<Duration> {
-    let seconds = headers.get(key)?.to_str().ok()?.parse().ok()?;
-    Duration::try_from_secs_f64(seconds).ok()
-}
-
-fn has_json(response: &Response) -> bool {
-    response.headers().get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-}
-
-async fn json_response(response: Response) -> Option<Value> {
-    if !has_json(&response) {
-        return None;
-    }
-    response.json().await.ok()
 }
 
 fn bot_id(value: &Value) -> Option<&str> {
@@ -279,24 +193,24 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
     if request.allowed_guild_ids.iter().any(|id| !snowflake(id)) {
         return Err(INSPECTION);
     }
-    let mut discord = Discord::new(api);
-    let bot = discord.get(Route::CurrentUser, CURRENT_USER).await.ok_or(INSPECTION)?;
+    let discord = Discord::new(api);
+    let bot = discord.get(CURRENT_USER).await.ok_or(INSPECTION)?;
     let id = bot_id(&bot).ok_or(INSPECTION)?;
-    let application = discord.get(Route::CurrentApplication, "/oauth2/applications/@me").await.ok_or(INSPECTION)?;
+    let application = discord.get("/oauth2/applications/@me").await.ok_or(INSPECTION)?;
     if application["id"].as_str() != Some(id)
         || application.get("bot").is_some_and(|bot| bot["id"].as_str() != Some(id))
     {
         return Err(INSPECTION);
     }
     let global_path = format!("/applications/{id}/commands");
-    let current = discord.get(Route::GlobalCommands, &global_path).await
+    let current = discord.get(&global_path).await
         .and_then(|value| parse_registrations(value, id, None))
         .ok_or(INSPECTION)?;
     let mut guilds = Vec::with_capacity(request.allowed_guild_ids.len());
     let mut shadowed = false;
     for guild in request.allowed_guild_ids {
         let path = format!("/applications/{id}/guilds/{guild}/commands");
-        let rows = discord.get(Route::GuildCommands, &path).await
+        let rows = discord.get(&path).await
             .and_then(|value| parse_registrations(value, id, Some(guild)))
             .ok_or(INSPECTION)?;
         let shadowing: Vec<_> = rows.iter().filter(|row| supported(row)).map(|row| summary(row, &api.bot)).collect();
@@ -320,19 +234,9 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
     } else if shadowed {
         ("blocked", "Apply refused: allowed-guild registrations shadow supported global commands. No mutation was attempted; all guild registrations are preserved. Resolve guild conflicts explicitly before applying.")
     } else {
-        // Do not mutate if the mandatory readback is already known to be unavailable.
-        if discord.limited(Method::GET, Route::GlobalCommands) {
-            return Err(INSPECTION);
-        }
-        let request = discord.request(Method::PUT, &global_path).json(&planned);
-        let response = discord.send((Method::PUT, Route::GlobalCommands), request).await.ok_or(WRITE)?;
-        let json_receipt = has_json(&response);
-        // Check that the receipt arrived intact; only the GET verifies definitions.
-        let receipt = response.bytes().await.map_err(|_| WRITE)?;
-        if json_receipt {
-            serde_json::from_slice::<Value>(&receipt).map_err(|_| WRITE)?;
-        }
-        let readback = discord.get(Route::GlobalCommands, &global_path).await
+        let request = discord.request(Method::Put, &global_path).json(&planned);
+        discord.response(request).await.ok_or(WRITE)?;
+        let readback = discord.get(&global_path).await
             .and_then(|value| parse_registrations(value, id, None))
             .ok_or(READBACK)?;
         if !exact_definitions(&readback) {
@@ -351,22 +255,18 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
 
 async fn avatar(req: &Value, api: &Api) -> Result<Value, &'static str> {
     let owner = req["ownerId"].as_str().ok_or(PROFILE_INSPECTION)?;
-    let mut discord = Discord::new(api);
-    let bot = discord.get(Route::CurrentUser, CURRENT_USER).await.ok_or(PROFILE_INSPECTION)?;
+    let discord = Discord::new(api);
+    let bot = discord.get(CURRENT_USER).await.ok_or(PROFILE_INSPECTION)?;
     let id = bot_id(&bot).filter(|id| *id != owner).ok_or(PROFILE_INSPECTION)?;
-    if discord.limited(Method::GET, Route::CurrentUser) {
-        return Err(PROFILE_INSPECTION);
-    }
     let jpeg = STANDARD.encode(include_bytes!("../../../assets/superagent-avatar.jpg"));
-    let request = discord.request(Method::PATCH, CURRENT_USER)
+    let request = discord.request(Method::Patch, CURRENT_USER)
         .json(&json!({ "avatar": format!("data:image/jpeg;base64,{jpeg}") }));
-    let response = discord.send((Method::PATCH, Route::CurrentUser), request).await.ok_or(PROFILE_UNRESOLVED)?;
-    let updated = json_response(response).await.ok_or(PROFILE_UNRESOLVED)?;
+    let updated = discord.response(request).await.ok_or(PROFILE_UNRESOLVED)?;
     let receipt = updated["avatar"].as_str().filter(|hash| !hash.is_empty()).ok_or(PROFILE_UNRESOLVED)?;
     if updated["id"].as_str() != Some(id) {
         return Err(PROFILE_UNRESOLVED);
     }
-    let current = discord.get(Route::CurrentUser, CURRENT_USER).await.ok_or(PROFILE_UNRESOLVED)?;
+    let current = discord.get(CURRENT_USER).await.ok_or(PROFILE_UNRESOLVED)?;
     if bot_id(&current) != Some(id) || current["avatar"].as_str() != Some(receipt) {
         return Err(PROFILE_UNRESOLVED);
     }

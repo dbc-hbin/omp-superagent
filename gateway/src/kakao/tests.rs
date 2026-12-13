@@ -555,6 +555,8 @@ fn markdown_becomes_kakao_plain_text() {
     assert_eq!(plain_text(input), expected);
     assert_eq!(plain_text("   "), "");
     assert_eq!(plain_text("하루 3~4잔, ~~취소~~"), "하루 3∼4잔, 취소");
+    assert_eq!(plain_text(r"계산 2*3; \*문자\*; `x*y`"), "계산 2*3; *문자*; x*y");
+    assert_eq!(plain_text("[참조](https://example.org/a_(b))"), "참조 https://example.org/a_(b)");
 }
 
 #[tokio::test]

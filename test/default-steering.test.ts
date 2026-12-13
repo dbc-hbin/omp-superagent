@@ -31,7 +31,8 @@ class TrackedHost implements RuntimeHost {
   emitStart = true;
   local = false;
   constructor(sessionFile: string, sessionId: string) {
-    this.state = { sessionFile, sessionId, model, hostPid: process.pid, settingsScope: "session", isSettled: true, isStreaming: false,
+    this.state = { sessionFile, sessionId, model, laneModelAvailable: model, journalCursorVersion: 1,
+      hostPid: process.pid, settingsScope: "session", isSettled: true, isStreaming: false,
       isCompacting: false, queuedMessageCount: 0, hasPendingAsyncWork: false, hasOwnedRunningWork: false,
       pendingUiRequests: [], goal: null };
   }
@@ -51,6 +52,7 @@ class TrackedHost implements RuntimeHost {
     if (command.type === "get_available_models") return { success: true, data: { models: [model] } };
     if (command.type === "get_available_commands") return { success: true, data: { commands: [] } };
     if (command.type === "get_entries") return { success: true, data: { entries: [], leafId: null } };
+    if (command.type === "get_journal_cursor") return { success: true, data: { leafId: null } };
     if (command.type === "goal") {
       this.goalOperations.push(command.op);
       const goal = this.state.goal?.goal;

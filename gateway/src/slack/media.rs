@@ -1,4 +1,5 @@
 use std::time::Duration;
+use base64::{Engine, prelude::BASE64_STANDARD};
 
 use reqwest::{Response, Url};
 use serde::Deserialize;
@@ -58,13 +59,12 @@ impl Posted {
 }
 
 #[derive(Deserialize)]
-struct UploadTicket {
-    file_id: String,
-    upload_url: String,
+struct UploadComplete {
+    files: Vec<CompletedFiles>,
 }
 
 #[derive(Deserialize)]
-struct UploadComplete {
+struct CompletedFiles {
     files: Vec<FileRef>,
 }
 
@@ -182,58 +182,32 @@ impl Inner {
     async fn upload(
         &self, route: &Route, filename: String, bytes: Vec<u8>, proof: ReceiptProof,
     ) -> Result<String, EffectError> {
-        let ticket: UploadTicket = self
-            .api
-            .call(
-                "files.getUploadURLExternal",
-                json!({ "filename": filename, "length": bytes.len() }),
-            )
-            .await?;
-        if !file_id(&ticket.file_id) {
-            return Err(EffectError::rejected(
-                "Slack returned an invalid upload ticket",
-            ));
-        }
-        let url = authorized_file_url(&ticket.upload_url, "/upload/v1/", false)
-            .ok_or_else(|| EffectError::rejected("Slack returned an unauthorized upload URL"))?;
-        let response = self
-            .api
-            .file_upload(url)
-            .timeout(Duration::from_secs(60))
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(bytes)
-            .send()
-            .await
-            .map_err(|_| {
-                EffectError::rejected("Slack file upload failed before publication was attempted")
-            })?;
-        if !response.status().is_success() {
-            return Err(EffectError::rejected(
-                "Slack file bytes were not accepted; publication was not attempted",
-            ));
-        }
-        drop(response);
         let mut args = json!({
-            "files": [{ "id": ticket.file_id, "title": filename }], "channel_id": route.channel_id,
+            "file":BASE64_STANDARD.encode(bytes), "filename":filename, "title":filename, "channel_id":route.channel_id,
         });
         if let Some(root) = &route.thread_id {
             args["thread_ts"] = json!(root);
         }
-        let receipt: UploadComplete = self.api.call("files.completeUploadExternal", args).await?;
-        if !receipt.files.iter().any(|file| file.id == ticket.file_id) {
-            return Err(EffectError::uncertain(
-                "Slack file publication has no authoritative receipt",
-            ));
-        }
+        let value = self.api.sdk().await?.call("upload", args).await.map_err(|error| {
+            if error["kind"] == "unpublished" {
+                EffectError::rejected("Slack file upload failed before publication was attempted")
+            } else { super::api::ApiError::from_sdk(error).into() }
+        })?;
+        let receipt: UploadComplete = serde_json::from_value(value)
+            .map_err(|_| EffectError::uncertain("Slack SDK upload has no authoritative receipt"))?;
+        let files: Vec<_> = receipt.files.into_iter().flat_map(|part| part.files).collect();
+        let [file] = files.as_slice() else { return Err(EffectError::uncertain("Slack SDK upload did not confirm one file")); };
+        if !file_id(&file.id) { return Err(EffectError::uncertain("Slack SDK upload returned an invalid file ID")); }
+        let uploaded = &file.id;
         if let (ReceiptProof::ExactThread, Some(root)) = (proof, &route.thread_id) {
             // Completion only acknowledges the file ID, not where it was
             // shared. Read back the matching bot-owned share, never reupload.
             let unconfirmed = || EffectError::uncertain("Slack repair file was not confirmed in its exact thread");
-            let readback: Value = self.api.call("files.info", json!({"file":ticket.file_id}))
+            let readback: Value = self.api.call("files.info", json!({"file":uploaded}))
                 .await.map_err(|_| unconfirmed())?;
             let file = &readback["file"];
             let identity = self.identity().await.map_err(|_| unconfirmed())?;
-            if file["id"] != ticket.file_id || file["user"] != identity.bot_user
+            if file["id"] != *uploaded || file["user"] != identity.bot_user
                 || file["mode"] != "hosted" || file["is_external"] != false
                 || file["file_access"] == "check_file_info" || !same_optional(file, "team_id", &self.team)
                 || !file_shares(file, &route.channel_id).any(|share| {
@@ -244,7 +218,7 @@ impl Inner {
                 return Err(unconfirmed());
             }
         }
-        Ok(format!("file:{}", ticket.file_id))
+        Ok(format!("file:{uploaded}"))
     }
 
     pub(super) async fn activity(

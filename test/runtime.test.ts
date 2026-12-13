@@ -31,7 +31,7 @@ import { Store } from "../src/storage/store";
 import type { LaneReport } from "../src/lane/lane-report";
 import { HEAD_ROTATION_KEY, type HeadRotation, type RotationNative } from "../src/runtime/head-rotation";
 import { decisionId } from "../src/lane/decisions";
-import { isLaneModel } from "../src/lane/lane-models";
+import { codingModels, isLaneModel } from "../src/lane/lane-models";
 import { CronJobs } from "../src/cron/cron-jobs";
 import { CronPrIntake } from "../src/cron/cron-pr-intake";
 import { prReviewApis } from "../src/pr/pr-intake-review";
@@ -77,10 +77,8 @@ class HostTransport implements RuntimeHost {
   children: Array<{ id: string }> = [];
   abortFails = false;
   models: unknown[] = [executionModel, { ...otherModel, kind: "chat" }, { provider: "fixture", id: "judge", kind: "judge" }];
-  nativeModelAvailability = false;
   catalogSuccess = true;
   beforeCatalog?: () => Promise<void> | void;
-  beforeLevels?: () => Promise<void> | void;
   beforeSetModel?: () => Promise<void> | void;
   beforeSetEffort?: () => Promise<void> | void;
   beforeCompact?: () => Promise<void> | void;
@@ -99,8 +97,6 @@ class HostTransport implements RuntimeHost {
   abortCount = 0;
   modelSetResult: "success" | "throw-before" | "throw-after" | "mismatch" | "rejected" | "busy" = "success";
   effortSetResult: "success" | "throw-after" | "model-mismatch" | "missing-effort" | "missing-selector" | "wrong-selector" | "rejected" = "success";
-  levels: unknown[] = ["off", "minimal", "high"];
-  levelsSuccess = true;
   entries: unknown[] = [];
   journalLeaf = false;
   effortClamp?: string;
@@ -109,7 +105,10 @@ class HostTransport implements RuntimeHost {
   state: RuntimeState;
 
   constructor(sessionFile: string, sessionId: string, model: LaneModel | null = executionModel) {
+    if (model && !this.models.some(candidate => isLaneModel(candidate)
+      && candidate.provider === model.provider && candidate.id === model.id)) this.models.push({ ...model, kind: "chat" });
     this.state = { sessionFile, sessionId, instanceKey: crypto.randomUUID(), journalCursorVersion: 1, model, thinkingLevel: "high", isCompacting: false, queuedMessageCount: 0, settingsScope: "session",
+      thinkingLevels: ["off", "minimal", "high"], configuredThinkingLevel: "high",
       modelSettings: { modelRoles: { default: "fixture/capable", smol: "fixture/efficient" }, defaultThinkingLevel: Effort.High },
       contextUsage: { tokens: 321, contextWindow: 200_000, percent: 0.1605 },
       hostPid: process.pid, isSettled: true, isStreaming: false, hasPendingAsyncWork: false, hasOwnedRunningWork: false, pendingUiRequests: [], goal: null,
@@ -119,15 +118,13 @@ class HostTransport implements RuntimeHost {
     this.exit = () => deferred.resolve();
   }
   client = {
-    getState: async () => {
+    getState: async (): Promise<RuntimeState> => {
       if (this.beforeState) await this.beforeState();
       const state = structuredClone(this.state);
-      const available = this.nativeModelAvailability ? this.models.find(candidate => isLaneModel(candidate)
-        && candidate.provider === state.model?.provider && candidate.id === state.model?.id) : undefined;
+      const available = codingModels(this.models).find(candidate =>
+        candidate.provider === state.model?.provider && candidate.id === state.model?.id);
       if (this.afterState) await this.afterState();
-      return this.nativeModelAvailability
-        ? { ...state, laneModelAvailable: isLaneModel(available) ? { provider: available.provider, id: available.id } : null }
-        : state;
+      return { ...state, laneModelAvailable: isLaneModel(available) ? { provider: available.provider, id: available.id } : null };
     },
     abortAndRestoreQueue: async () => {
       this.abortCount++;
@@ -153,10 +150,6 @@ class HostTransport implements RuntimeHost {
     if (command.type === "get_available_models") {
       await this.beforeCatalog?.();
       return { success: this.catalogSuccess, data: { models: structuredClone(this.models) } };
-    }
-    if (command.type === "get_available_thinking_levels") {
-      await this.beforeLevels?.();
-      return { success: this.levelsSuccess, data: { levels: structuredClone(this.levels) } };
     }
     if (command.type === "get_journal_cursor") {
       await this.beforeCursor?.();
@@ -219,8 +212,8 @@ class HostTransport implements RuntimeHost {
       }
       if (this.modelSetResult === "rejected") return { success: false, error: "secret endpoint/token native error" };
       if (this.state.settingsScope !== "session") return { success: false, error: "Session-isolated settings required" };
-      if (this.nativeModelAvailability && command.type === "set_lane_model" && !this.models.some(model =>
-        isLaneModel(model) && model.provider === command.provider && model.id === command.modelId))
+      if (command.type === "set_lane_model" && !codingModels(this.models).some(model =>
+        model.provider === command.provider && model.id === command.modelId))
         return { success: false, error: "Native owner rejected unavailable model" };
       if (this.modelSetResult !== "mismatch") {
         if (command.type === "set_model_preset") {
@@ -230,6 +223,7 @@ class HostTransport implements RuntimeHost {
           this.state.model = { ...model };
           this.state.modelSettings = { modelRoles: { ...preset.modelRoles }, defaultThinkingLevel: preset.defaultThinkingLevel ?? this.state.modelSettings?.defaultThinkingLevel };
           this.state.thinkingLevel = this.state.modelSettings.defaultThinkingLevel;
+          this.state.configuredThinkingLevel = this.state.thinkingLevel;
         } else {
           const prior = this.state.model;
           this.state.model = { provider: String(command.provider), id: String(command.modelId) };
@@ -1220,7 +1214,6 @@ describe("remote lane ownership", () => {
         const host = new HostTransport(remoteLanePaths(worker.description, ref.laneId).sessionFile,
           resident?.host.state.sessionId ?? "worker-native-session", selected);
         if (options.nativeModels) {
-          host.nativeModelAvailability = true;
           host.models = [...options.nativeModels];
         }
         host.state = { ...host.state, workerResultVersion: 1 };
@@ -1314,6 +1307,28 @@ describe("remote lane ownership", () => {
     await runtime.kick();
     return lane;
   }
+
+  test("unsupported cross-worker memory import remains explicit without blocking native lane replies", async () => {
+    const f = remoteFixture({ stream: true });
+    Object.assign(f.config, { remoteMemorySync: true });
+    await f.runtime.start();
+    const source = headMessage("memory-sdk-current", route("memory-sdk-current"));
+    const lane = await startRemoteLane(f, source, { title: "Native memory", kickoff: "Continue normal work.", model: executionModel });
+    f.store.setMeta(`worker-memory:status:${lane.id}`, JSON.stringify({ status: "checked", imported: 3 }));
+    expect(await f.runtime.inspect(lane.id)).toMatchObject({ memorySync: {
+      status: "unavailable", reason: "The installed OMP SDK does not support cross-worker memory import.",
+    } });
+    const host = f.workerHost();
+    host.complete("Native lane work completed.");
+    f.main.complete("");
+    await f.runtime.kick();
+    expect(f.store.input(`handoff:${source.id}:lane`)?.state).toBe("done");
+    await f.main.whenPrompts(2);
+    f.main.complete("Native lane work completed.");
+    await f.messenger.whenSent(2);
+    expect(f.messenger.sent.some(output => output.text === "Native lane work completed.")).toBe(true);
+    expect(host.commands.some(command => command.type === "get_worker_memory")).toBe(false);
+  });
 
   async function whileWorkerUploadHeld<T>(work: Promise<T>): Promise<T> {
     const timeout = AbortSignal.timeout(1_000);
@@ -4162,14 +4177,14 @@ test("bot presence accepts only the active owner and the account where the reque
   const requests: Array<Parameters<NonNullable<Messenger["messengerPresence"]>>[0]> = [];
   messenger.messengerPresence = async request => {
     requests.push(request);
-    return { platform: "discord", desired: "online", connection: "disconnected", lastSent: null, replayed: false };
+    return { platform: "discord", desired: "online", connection: "disconnected", lastQueued: null, replayed: false };
   };
   await runtime.start();
   const input = message("246", route("44"), "Keep the bot online");
   await expect(runtime.messengerPresence(input.id, "start")).rejects.toThrow("current HEAD turn");
   await admit(runtime, input);
   await expect(runtime.messengerPresence(input.id, "start", "slack")).rejects.toThrow("target messenger account");
-  expect(await runtime.messengerPresence(input.id, "start")).toMatchObject({ desired: "online", connection: "disconnected", lastSent: null });
+  expect(await runtime.messengerPresence(input.id, "start")).toMatchObject({ desired: "online", connection: "disconnected", lastQueued: null });
   expect(requests).toEqual([{ action: "start", sourceId: input.id, route: input.route }]);
   main.complete("Online requested; currently disconnected.");
   await messenger.whenSent(1);
@@ -7655,12 +7670,10 @@ describe("original-message processing reactions", () => {
 
 describe("HEAD native journal ownership", () => {
   test.each([
-    ["empty", null, true],
-    ["resumed", "previous-native-leaf", true],
-    ["older owner", "legacy-native-leaf", false],
-  ] as const)("records the %s cursor before prompt admission", async (kind, leafId, supportsCursor) => {
+    ["empty", null],
+    ["resumed", "previous-native-leaf"],
+  ] as const)("records the %s cursor before prompt admission", async (kind, leafId) => {
     const { runtime, main, store } = fixture();
-    if (!supportsCursor) main.state = { ...main.state, journalCursorVersion: undefined };
     main.journalLeaf = true;
     if (leafId !== null) main.entries.push({ id: leafId, type: "custom" });
     await runtime.start();
@@ -7672,7 +7685,14 @@ describe("HEAD native journal ownership", () => {
     expect(JSON.parse(store.getMeta(`head-native-owner:${original.id}`)!)).toMatchObject({
       cursor: leafId, requestId: main.prompts[0]?.id, sessionId: main.state.sessionId, sessionFile: main.state.sessionFile,
     });
-    expect(main.commands.filter(command => command.type === "get_entries")).toHaveLength(supportsCursor ? 0 : 1);
+    expect(main.commands.filter(command => command.type === "get_entries")).toHaveLength(0);
+  });
+
+  test("requires a current owner before admitting a native request", async () => {
+    const { runtime, main } = fixture();
+    main.state = { ...main.state, journalCursorVersion: undefined };
+    await expect(runtime.start()).rejects.toThrow("required native journal cursor capability");
+    expect(main.prompts).toEqual([]);
   });
 
   test.each([
@@ -7750,7 +7770,7 @@ describe("thread kickoff before execution", () => {
   });
 
   test("a kickoff added while native dispatch is preparing fences that final submission too", async () => {
-    const { runtime, messenger, directory, hosts, main } = await startedFixture();
+    const { runtime, messenger, directory, hosts } = await startedFixture();
     const first = headMessage("kickoff-race-first");
     await admit(runtime, first);
     const lane = await runtime.startLane({ ...selection, sourceId: first.id, title: "Work", cwd: directory,
@@ -7763,9 +7783,9 @@ describe("thread kickoff before execution", () => {
     const preparing = Promise.withResolvers<void>();
     const checked = Promise.withResolvers<void>();
     const releasePreparation = Promise.withResolvers<void>();
-    let catalogReads = 0;
-    main.beforeCatalog = async () => {
-      if (++catalogReads === 1) {
+    let stateReads = 0;
+    worker.beforeState = async () => {
+      if (++stateReads === 1) {
         preparing.resolve();
         await releasePreparation.promise;
         checked.resolve();
@@ -9527,7 +9547,7 @@ describe("messenger head session controls", () => {
     expect(messenger.sent).toHaveLength(2);
     expect(messenger.sent[0]).toMatchObject({ route: lane.route });
     expect(messenger.sent[0]!.text).toContain("HEAD session only (not lanes or global defaults)");
-    expect(messenger.sent[0]!.text).toContain("effort: minimal");
+    expect(messenger.sent[0]!.text).toContain("effort: high (effective: minimal)");
     expect(messenger.sent[1]!.text).toContain("effort: off");
     expect(messenger.sent[1]!.text).toContain("differs from the requested level");
     expect(store.input("head-model-change")?.state).toBe("done");
@@ -9554,7 +9574,6 @@ describe("messenger head session controls", () => {
     const { runtime, main, store, messenger } = fixture();
     main.state.thinkingLevels = ["off", "auto", "minimal", "high"];
     main.state.configuredThinkingLevel = "high";
-    main.levelsSuccess = false;
     const destination = route(null, { guildId: null });
     await runtime.start();
     await admit(runtime, message("1001", destination, "/new"));
@@ -9777,7 +9796,6 @@ describe("messenger head session controls", () => {
     main.state.thinkingLevels = ["off", "auto", "minimal", "high"];
     main.state.configuredThinkingLevel = "high";
     main.autoEffectiveLevel = effective;
-    main.levelsSuccess = false;
     await runtime.start();
     const selection = message("head-text-auto", route(), "/effort auto");
     await admit(runtime, selection);
@@ -9854,14 +9872,14 @@ describe("messenger head session controls", () => {
     expect(store.input("head-default-effort-model")?.state).toBe("done");
     expect(main.state.model).toEqual(otherModel);
     expect(main.state.thinkingLevel).toBeUndefined();
-    expect(messenger.sent[0]!.text).toContain("effort: model default");
-    expect(messenger.sent[1]!.text).toContain("effort: model default");
+    expect(messenger.sent[0]!.text).toContain("effort: high (effective: model default)");
+    expect(messenger.sent[1]!.text).toContain("effort: high (effective: model default)");
     expect(main.prompts).toEqual([]);
   });
 
   test("only native advertised effort levels and exact chat model identities are accepted", async () => {
     const { runtime, main, store, messenger } = fixture();
-    main.levels = ["off", "balanced-2"];
+    main.state.thinkingLevels = ["off", "balanced-2"];
     await runtime.start();
     await admit(runtime, message("head-custom-effort", route(), "/effort balanced-2"));
     expect(main.state.thinkingLevel).toBe("balanced-2");
@@ -9884,10 +9902,9 @@ describe("messenger head session controls", () => {
     const status = messenger.sent.find(output => output.sourceId === "head-model-status-without-catalogue");
     expect(status?.text).toContain("fixture/capable");
     expect(status?.picker).toBeUndefined();
-    main.levelsSuccess = false;
+    main.state.thinkingLevels = undefined;
     await admit(runtime, message("head-failed-levels", route(), "/effort"));
-    main.levelsSuccess = true;
-    main.levels = [{ token: "secret-native-payload" }];
+    Object.assign(main.state, { thinkingLevels: [{ token: "secret-native-payload" }] });
     await admit(runtime, message("head-malformed-levels", route(), "/effort off"));
     for (const id of ["head-failed-catalog", "head-failed-levels", "head-malformed-levels"]) expect(store.input(id)?.state).toBe("cancelled");
     expect(main.prompts).toEqual([]);
@@ -10012,23 +10029,17 @@ describe("messenger head session controls", () => {
     }
   });
 
-  test.each(["legacy", "stock"] as const)("effort mutation refuses a model change after %s capability discovery", async discovery => {
+  test("effort mutation refuses a model change after native capability discovery", async () => {
     const { runtime, main, store } = fixture();
-    if (discovery === "stock") {
-      main.state.thinkingLevels = ["off", "auto", "minimal", "high"];
-      main.state.configuredThinkingLevel = "high";
-    }
+    main.state.thinkingLevels = ["off", "auto", "minimal", "high"];
     await runtime.start();
-    if (discovery === "legacy") main.beforeLevels = () => { main.state.model = { ...otherModel }; };
-    else {
-      const getState = main.client.getState;
-      main.client.getState = async () => {
-        const observed = await getState();
-        main.state.model = { ...otherModel };
-        return observed;
-      };
-    }
-    await admit(runtime, message("head-effort-model-race", route(), discovery === "legacy" ? "/effort minimal" : "/effort auto"));
+    const getState = main.client.getState;
+    main.client.getState = async () => {
+      const observed = await getState();
+      main.state.model = { ...otherModel };
+      return observed;
+    };
+    await admit(runtime, message("head-effort-model-race", route(), "/effort auto"));
     expect(store.input("head-effort-model-race")?.state).toBe("cancelled");
     expect(main.commands.filter(command => command.type === "set_thinking_level")).toEqual([]);
     expect(main.prompts).toEqual([]);
@@ -11866,6 +11877,7 @@ describe("explicit lane-local model changes", () => {
       const selector = `${chosen.provider}/${chosen.id}`;
       if (collision) main.models.push(chosen, { provider: "fixture", id: "path/efficient" });
       const host = new HostTransport(lane.sessionFile, `session-${lane.id}`, chosen);
+      if (collision) host.models.push({ provider: "fixture", id: "path/efficient" });
       recordedModelChanges(host, [
         { model: "fixture/capable" },
         ...(evidence === "off-branch default" ? [{ model: selector }] : []),
@@ -11932,6 +11944,7 @@ describe("explicit lane-local model changes", () => {
     const { lane, host } = residentLane("switch-picker-order", route("40"));
     const alternate = { provider: "fixture", id: "alternate" };
     main.models.push(alternate);
+    host.models.push(alternate);
     await runtime.start();
     const open = applicationCommand("11025", lane.route, "/model");
     await admit(runtime, open);
@@ -11945,9 +11958,9 @@ describe("explicit lane-local model changes", () => {
     // Once A returns from its own readback, B must not alter that response.
     const read = Promise.withResolvers<void>();
     const releaseRead = Promise.withResolvers<void>();
-    main.beforeCatalog = () => {
+    host.beforeState = () => {
       if (store.lane(lane.id)?.model?.id !== otherModel.id) return;
-      main.beforeCatalog = undefined;
+      host.beforeState = undefined;
       read.resolve();
       return releaseRead.promise;
     };
@@ -11957,7 +11970,7 @@ describe("explicit lane-local model changes", () => {
     const releaseOwner = Promise.withResolvers<void>();
     const second = (async () => {
       await Promise.race([first.then(() => {}), read.promise]);
-      main.beforeCatalog = undefined;
+      host.beforeState = undefined;
       if (later === "pending") host.beforeSetModel = () => {
         ownerEffect.resolve();
         return releaseOwner.promise;
@@ -11977,7 +11990,7 @@ describe("explicit lane-local model changes", () => {
       expect(store.lane(lane.id)).toMatchObject({ model: alternate, runtimeState: "idle" });
       expect(host.state.model).toEqual(alternate);
     } finally {
-      main.beforeCatalog = undefined;
+      host.beforeState = undefined;
       releaseRead.resolve();
       releaseOwner.resolve();
       await Promise.allSettled([first, second]);
@@ -12038,6 +12051,7 @@ describe("explicit lane-local model changes", () => {
     const host = new HostTransport(lane.sessionFile, "session-operator-refusal");
     const alternate = { provider: "fixture", id: "alternate" };
     main.models.push(alternate);
+    host.models.push(alternate);
     hosts.set(lane.socketPath, host);
     await runtime.start();
     host.modelSetResult = refusal;
@@ -12110,6 +12124,7 @@ describe("explicit lane-local model changes", () => {
       const collision = { provider: "fixture", id: "path/target" };
       const selector = "fixture/path/target";
       main.models.push(collision, selected);
+      worker.models.push(collision, selected);
       await runtime.start();
 
       if (retry === "typed selector") {
@@ -12525,13 +12540,17 @@ describe("explicit lane-local model changes", () => {
     expect(host.prompts).toEqual([]);
   });
 
-  test("unknown sources and unavailable selections never create switch intents or native effects", async () => {
+  test("unknown sources cannot request a model change and the native owner rejects unavailable selections", async () => {
     const { runtime, store, lane, host } = await residentFixture("switch-invalid", route("52"));
     await expect(runtime.changeModel({ id: lane.id, sourceId: "not-received", model: otherModel, modelReason: "Cannot invent source authority." })).rejects.toThrow("received authorized request");
-    const sourceId = modelChangeSource(store, "change-invalid");
-    await expect(runtime.changeModel({ id: lane.id, sourceId, model: { provider: "fixture", id: "judge" }, modelReason: "No non-chat execution model." })).rejects.toThrow("not an available native chat model");
     expect(store.getMeta(`lane-model:${lane.id}:pending`)).toBeNull();
     expect(host.commands.some(command => command.type === "set_lane_model")).toBe(false);
+    const sourceId = modelChangeSource(store, "change-invalid");
+    await expect(runtime.changeModel({ id: lane.id, sourceId, model: { provider: "fixture", id: "judge" }, modelReason: "No non-chat execution model." })).rejects.toThrow("rejected the model selection without changing the prior choice");
+    expect(store.getMeta(`lane-model:${lane.id}:pending`)).toBe("");
+    expect(host.commands.filter(command => command.type === "set_lane_model")).toHaveLength(1);
+    expect(host.state.model).toEqual(executionModel);
+    expect(store.lane(lane.id)).toMatchObject({ model: executionModel, runtimeState: "idle" });
   });
 
   test("model changes serialize per lane and fence pending dispatch during native effects", async () => {
@@ -12557,17 +12576,17 @@ describe("explicit lane-local model changes", () => {
     expect(host.commands.filter(command => command.type === "set_lane_model").map(command => command.modelId)).toEqual([otherModel.id, executionModel.id]);
   });
 
-  test.each(["catalog", "captured lane state"] as const)("an inspection delayed at %s cannot quarantine a newly committed same-generation switch", async where => {
-    const { runtime, store, main, lane, host } = await residentFixture("switch-inspect-race", route("55"));
+  test.each(["before lane state", "captured lane state"] as const)("an inspection delayed at %s cannot quarantine a newly committed same-generation switch", async where => {
+    const { runtime, store, lane, host } = await residentFixture("switch-inspect-race", route("55"));
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const pause = () => {
-      main.beforeCatalog = undefined;
+      host.beforeState = undefined;
       host.afterState = undefined;
       entered.resolve();
       return release.promise;
     };
-    if (where === "catalog") main.beforeCatalog = pause;
+    if (where === "before lane state") host.beforeState = pause;
     else host.afterState = pause;
     const inspecting = runtime.inspect(lane.id);
     try {
@@ -12712,7 +12731,6 @@ describe("authoritative per-lane model selection", () => {
   test("native model changes serve followups while revoked native availability still holds them", async () => {
     const { runtime, store, config, hosts, main, lane } = laneFixture("live-drift", route("26"), process.pid);
     const host = new HostTransport(lane.sessionFile, "session-live-drift");
-    host.nativeModelAvailability = true;
     hosts.set(lane.socketPath, host);
     await runtime.start();
     host.state.model = otherModel;
@@ -12909,10 +12927,10 @@ describe("authoritative per-lane model selection", () => {
   });
 
   test("generation races fence live legacy adoption and prevent prompt dispatch", async () => {
-    const { runtime, store, config, main, hosts } = fixture();
+    const { runtime, store, config, hosts } = fixture();
     const lane = legacyLane(store, config, "legacy-race", route("34"), process.pid);
     const host = installLaneHost(hosts, lane, { model: otherModel });
-    main.beforeCatalog = () => { main.beforeCatalog = undefined; store.nextGeneration(lane.id); };
+    host.afterState = () => { host.afterState = undefined; store.nextGeneration(lane.id); };
     await runtime.start();
     await delegate(runtime, message("2130", lane.route));
     expect(store.lane(lane.id)).toMatchObject({ generation: 1, model: null, modelReason: null });
@@ -15627,13 +15645,13 @@ describe("real Store runtime coordination", () => {
   });
 
   test("a later pause supersedes a resume waiting for native model readiness", async () => {
-    const { runtime, store, main, lane, host } = await pausedGoalFixture("resume-readiness-race", "original-readiness-race");
+    const { runtime, store, lane, host } = await pausedGoalFixture("resume-readiness-race", "original-readiness-race");
     const source = message("resume-readiness-race", lane.route);
     store.receive(source, "main");
     store.settle(source.id, "done");
     const checking = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    main.beforeCatalog = async () => { checking.resolve(); await release.promise; };
+    host.beforeState = async () => { host.beforeState = undefined; checking.resolve(); await release.promise; };
     const resumed = runtime.resume(lane.id, source.id).then(() => null, (error: unknown) => error);
     await checking.promise;
     await runtime.pause(lane.id);
@@ -15985,6 +16003,7 @@ describe("real Store runtime coordination", () => {
     });
     const inventory = Promise.withResolvers<RuntimeState>();
     const intakeStarted = Promise.withResolvers<void>();
+    const nativeInventory = main.client.getState;
     main.client.getState = async () => inventory.promise;
     let queued: Promise<void> | undefined;
     messenger.onStart = handlers => {
@@ -15997,7 +16016,7 @@ describe("real Store runtime coordination", () => {
     expect(messenger.shown.size).toBe(0);
     expect(host.responses).toEqual([]);
     expect(store.approval(id)?.state).toBe("pending");
-    inventory.resolve(structuredClone(main.state));
+    inventory.resolve(await nativeInventory());
     await starting;
     await queued;
     expect(messenger.shown.get(id)?.remoteId).toBe("original-card");
@@ -16035,6 +16054,7 @@ describe("real Store runtime coordination", () => {
     const { runtime, main, messenger } = fixture();
     const inventory = Promise.withResolvers<RuntimeState>();
     const intakeStarted = Promise.withResolvers<void>();
+    const nativeInventory = main.client.getState;
     main.client.getState = async () => inventory.promise;
     let captured: Handlers | undefined;
     let queued: Promise<void> | undefined;
@@ -16050,7 +16070,7 @@ describe("real Store runtime coordination", () => {
     await runtime.stop();
     await expect(queued!).rejects.toThrow("stopped before intake readiness");
     await expect(captured!.ready!).rejects.toThrow("stopped before intake readiness");
-    inventory.resolve(structuredClone(main.state));
+    inventory.resolve(await nativeInventory());
     await expect(starting).rejects.toThrow("stopped");
   });
 

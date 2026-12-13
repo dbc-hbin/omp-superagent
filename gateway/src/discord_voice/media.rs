@@ -1,4 +1,4 @@
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
 use std::time::Duration;
 use tokio::{
     task::JoinSet,
@@ -34,13 +34,8 @@ impl Service {
         let mut publications = JoinSet::<Published>::new();
         loop {
             tokio::select! {
-                transfer = link.poll() => {
-                    let pcm = link.handle(transfer?).await?;
-                    ensure!(link.encrypted(), "Owner-only Discord media verification was lost");
-                    if let Some(pcm) = pcm { provider.input(&pcm)?; }
-                }
+                pcm = link.recv() => { provider.input(&pcm?)?; }
                 _ = frame_clock.tick() => {
-                    link.tick().await?;
                     provider.tick().await?;
                 }
                 event = provider.recv() => match event? {

@@ -66,8 +66,6 @@ import { HEAD_ROTATION_KEY, HEAD_SESSION_FILE_KEY, MIN_HEAD_IDLE_MS, activeHeadS
   type HeadLifecycleMode, type HeadRotation, type RotationAttestation, type RotationNative, type RotationResident } from "./head-rotation";
 import { selectWorkerPlacement, workerPlacementReady, type WorkerAssignment } from "../worker/worker-placement";
 import { DeferredRoutingDrain, type RecoveryControl } from "./deferred-routing";
-import { pullWorkerMemory, recordWorkerMemoryRequest, verifyMemoryCheckout, workerMemoryRequested, workerMemoryStatus,
-  type MemoryDestination } from "./worker-memory";
 import { lookupWorker, remoteLanePaths, workerConnect, workerLaunchModelSchema, workerOpen, workerProbe, workerRef } from "../worker/worker-wire";
 import type { RemotePlacement, WorkerProbe, WorkerRegistration, WorkerSelector } from "../worker/worker-wire";
 import type { WorkerResultSource } from "../worker/worker-result-wire";
@@ -234,7 +232,6 @@ interface CapacityHold {
 
 export interface RuntimeAdapters extends PresetRoleSyncAdapters {
   topicMemory?: Pick<MemoryRuntimeContext, "status" | "search">;
-  workerMemoryDestination?: MemoryDestination;
   connect(path: string): Promise<RuntimeHost>;
   startHost(options: HostOptions): Promise<{ pid: number; localIdentity?: LocalHostIdentity }>;
   selectWorkerPlacement: typeof selectWorkerPlacement;
@@ -274,8 +271,6 @@ interface Live {
   id: string;
   generation: number;
   sessionId: string;
-  readonly journalCursorVersion?: 1;
-  readonly nativeModelAvailability: boolean;
   observedModel?: LaneModel;
   connection: RuntimeHost;
   input?: InputRecord;
@@ -314,9 +309,6 @@ interface Live {
   releasing?: boolean;
   lostDuringRelease?: boolean;
   nextReleaseProbe?: number;
-  memoryWorker?: WorkerRegistration;
-  nextMemoryPull?: number;
-  finalMemoryVersion?: number;
   workerAttachmentReceipt?: { readonly inputId: string; readonly attachments: InputRecord["attachments"]; readonly data: AttachmentData };
   recovery?: RotationResident;
   goalId?: string;
@@ -574,7 +566,6 @@ export class Superagent {
   private readonly remoteReconnect = new Map<string, RemoteRetry>();
   private readonly remoteAttaching = new Map<string, Promise<Live>>();
   private readonly workerInbound = new Map<string, WorkerInboundPreparation>();
-  private memoryPull?: { readonly live: Live; readonly deadline: number; readonly done: Promise<void>; readonly cancel: AbortController };
   private readonly routingDrain: DeferredRoutingDrain;
 
   constructor(
@@ -1420,6 +1411,8 @@ export class Superagent {
     if (!Array.isArray(state.pendingUiRequests) || typeof state.hasOwnedRunningWork !== "boolean") {
       throw new Error(`Host ${live.id} lacks required native UI/service ownership reconciliation`);
     }
+    if (live.id !== "main" && state.laneModelAvailable === undefined)
+      throw new Error(`Host ${live.id} did not report its native model availability`);
   }
 
   private async state(live: Live): Promise<RuntimeState> {
@@ -1427,21 +1420,14 @@ export class Superagent {
     const state = await live.connection.client.getState();
     if (!this.current(live)) throw new Error(`Obsolete host connection: ${live.id}`);
     this.verify(live, state);
-    if (live.nativeModelAvailability && state.laneModelAvailable === undefined)
-      throw new Error(`Lane ${live.id} did not report its native model availability`);
     if (version === live.nativeVersion)
       live.observedModel = isLaneModel(state.model) ? { provider: state.model.provider, id: state.model.id } : undefined;
     return state;
   }
 
   private async readJournalCursor(live: Live, operation: string): Promise<string | null> {
-    // Owners already running before this capability was added still use stock
-    // get_entries. A failed or malformed cursor on a new owner is not a fallback.
-    const legacy = live.journalCursorVersion === undefined;
-    const { leafId, entries } = successful(await live.connection.request({
-      type: legacy ? "get_entries" : "get_journal_cursor",
-    }), operation);
-    if ((legacy && !Array.isArray(entries)) || (leafId !== null && (typeof leafId !== "string" || !leafId))) {
+    const { leafId } = successful(await live.connection.request({ type: "get_journal_cursor" }), operation);
+    if (leafId !== null && (typeof leafId !== "string" || !leafId)) {
       throw new Error(`${operation}: native journal cursor is unavailable`);
     }
     return leafId;
@@ -1616,7 +1602,7 @@ export class Superagent {
 
   private nativeSelectionMatches(state: RuntimeState, intent: Pick<ModelChangeIntent, "model" | "preset" | "snapshot">): boolean {
     return state.settingsScope === "session" && sameLaneModel(state.model, intent.model)
-      && (state.laneModelAvailable === undefined || sameLaneModel(state.laneModelAvailable, intent.model))
+      && sameLaneModel(state.laneModelAvailable, intent.model)
       && (intent.preset === null || !!intent.snapshot && this.samePresetSettings(intent.snapshot, state.modelSettings));
   }
 
@@ -1843,7 +1829,7 @@ export class Superagent {
     }
     // An attached managed Host validates the target pair in its own setter;
     // a no-op still needs exact readback of the active available pair.
-    const legacyCatalog = !reviewOnly && (live ? !live.nativeModelAvailability : !lane.remote)
+    const stagedCatalog = !reviewOnly && !live && !lane.remote
       ? await this.requireAvailableModel(requested) : undefined;
     const nativeVersion = live?.nativeVersion;
     if (scoped && operatorSource) {
@@ -1856,7 +1842,7 @@ export class Superagent {
     // the currently serving model, is on the active native journal branch.
     const persistedDefault = live && intent?.native && this.requiresNativeDefault(live, intent)
       ? await this.nativeDefaultProof(live, () => {
-        const catalog = reviewCatalog ?? legacyCatalog;
+        const catalog = reviewCatalog ?? stagedCatalog;
         return catalog ? Promise.resolve(catalog) : this.nativeModelCatalog(lane.remote ? undefined : live);
       }, intent.model) : null;
     // HEAD identity is independent of target idleness. Read the target last:
@@ -1965,11 +1951,9 @@ export class Superagent {
     try {
       assertCurrentSelection();
       let lane = this.requireLane(live.id);
-      const catalogOwner = live.nativeModelAvailability && !lane.remote ? live : undefined;
+      const catalogOwner = !lane.remote ? live : undefined;
       let catalog: Promise<unknown[]> | undefined;
       const readCatalog = () => catalog ??= this.nativeModelCatalog(catalogOwner);
-      const available = live.nativeModelAvailability ? undefined : codingModels(await readCatalog());
-      assertCurrentSelection();
       let state = await this.state(live);
       assertCurrentSelection();
       if (this.restartFence()) return state;
@@ -1978,7 +1962,6 @@ export class Superagent {
       const intent = this.modelIntent(live.id);
       if (intent) {
         this.assertPassiveModelReconciliation(live.id, intent);
-        if (available && !available.some(candidate => sameLaneModel(candidate, intent.model))) throw new Error(`Lane ${live.id} intended model is no longer available; model change remains held`);
         if (this.requiresNativeDefault(live, intent)) {
           const proof = await this.nativeDefaultProof(live, readCatalog, intent.model);
           if (!proof)
@@ -2000,7 +1983,6 @@ export class Superagent {
       if (!intent && deferred) {
         if (!sameLaneModel(lane.model, deferred.model) || lane.modelPreset !== deferred.preset
           || !isDeepStrictEqual(lane.modelPresetSnapshot, deferred.snapshot)) throw new Error(`Lane ${live.id} deferred model change no longer matches its committed choice`);
-        if (available && !available.some(candidate => sameLaneModel(candidate, deferred.model))) throw new Error(`Lane ${live.id} deferred model is no longer available`);
         this.assertModelChangeIdle(lane, live, state);
         const { quotaHold: _releasedQuota, ...prior } = deferred;
         const applying: ModelChangeIntent = {
@@ -2021,7 +2003,7 @@ export class Superagent {
       }
       if (!isLaneModel(state.model)) throw new Error(`Lane ${live.id} has no authoritative native model; inspect its native session before resuming`);
       const actual = { provider: state.model.provider, id: state.model.id };
-      if (available ? !available.some(candidate => sameLaneModel(candidate, actual)) : !sameLaneModel(state.laneModelAvailable, actual)) {
+      if (!sameLaneModel(state.laneModelAvailable, actual)) {
         throw new Error(`Selected lane model ${laneModelArgument(actual)} is not an available native chat model; restore its availability before resuming`);
       }
       if (!this.current(live)) throw new Error(`Lane ${live.id} generation changed during model validation`);
@@ -2173,11 +2155,6 @@ export class Superagent {
       const { registration, probe } = inspected ?? await this.inspectRemote(lane);
       if (!probe.socket) throw new Error(`Lane ${lane.id} has no verified remote socket for generation ${lane.generation}`);
       const live = await this.attach(lane.id, lane.generation, () => this.adapters.workerConnect(registration, workerRef(lane)), probe);
-      // Backend initialization can outlive attachment. This records eligibility
-      // to probe; a fresh positive attestation is still required for every page.
-      if (this.config.remoteMemorySync && (probe.memorySyncVersion === 1 || probe.memoryPreparedVersion === 1)
-        && workerMemoryRequested(this.store, lane))
-        live.memoryWorker = registration;
       return live;
     })();
     this.remoteAttaching.set(lane.id, operation);
@@ -2216,11 +2193,10 @@ export class Superagent {
       }
       if (owner && (state.hostPid !== owner.pid || state.sessionId !== owner.sessionId))
         throw new Error(`Refusing a remote Host ${id} that differs from its verified worker owner`);
-      if (state.journalCursorVersion !== undefined && state.journalCursorVersion !== 1)
-        throw new Error(`Host ${id} reported an unsupported native journal cursor version`);
+      if (state.journalCursorVersion !== 1)
+        throw new Error(`Host ${id} lacks the required native journal cursor capability; restart its owner`);
       live = {
-        id, generation, sessionId: state.sessionId, journalCursorVersion: state.journalCursorVersion,
-        nativeModelAvailability: state.laneModelAvailable !== undefined,
+        id, generation, sessionId: state.sessionId,
         observedModel: isLaneModel(state.model) ? { provider: state.model.provider, id: state.model.id } : undefined,
         connection, busy: !state.isSettled,
         lastActivity: Date.now(), text: "", ownedRuns: 0, nativeVersion: 0, modelIdleVersion: 0, modelSelectionVersion: 0,
@@ -5236,9 +5212,10 @@ export class Superagent {
       ...lane, state: state ? { ...state, model: actual } : null, stateError,
       queueHolds: this.laneQueueHolds(id),
       observationState: this.observationState(lane, state),
-      ...(lane.remote && this.config.remoteMemorySync && (!("directory" in lane.remote) || workerMemoryRequested(this.store, lane))
-        && { memorySync: workerMemoryStatus(this.store, id)
-        ?? { status: this.live.get(id)?.memoryWorker ? "waiting-for-idle" : "not-negotiated" } }),
+      ...(lane.remote && this.config.remoteMemorySync && { memorySync: {
+        status: "unavailable",
+        reason: "The installed OMP SDK does not support cross-worker memory import.",
+      } }),
       modelCheck: { expected: lane.model, actual, error: this.modelHolds.get(id) ?? null },
       modelChange: this.modelIntent(id),
       modelApply: this.modelIntent(id, "apply"),
@@ -5397,13 +5374,6 @@ export class Superagent {
       if (restoring) this.store.setMeta(restoreModelKey(lane.id), JSON.stringify({ generation: lane.generation }));
       preflight = false;
       if (!remote) await mkdir(dirname(lane.sessionFile), { recursive: true, mode: 0o700 });
-      const directory = lane.remote && "directory" in lane.remote;
-      const memoryCheckout = remote && !restoring && remote.probe.memoryLaunchVersion === 1
-        && this.config.remoteMemorySync && lane.cwd === this.config.headCwd
-        && (directory ? remote.registration.transport === "direct" && remote.registration.description.pathPlacement
-          && remote.probe.memoryProject : !pinnedWorkerWorkspace(lane.remote))
-        && this.memoryDestination(lane)
-        ? await verifyMemoryCheckout(lane, directory ? remote.probe.memoryProject : undefined) : undefined;
       const beforeLaunch = this.requireLane(lane.id);
       if (this.stopped || this.restartFence() || beforeLaunch.generation !== lane.generation
         || (beforeLaunch.workState !== "open" && !modelReadback && !restoringResumed(beforeLaunch.workState))) return null;
@@ -5418,11 +5388,9 @@ export class Superagent {
           : !pendingModelChange && !restoring && lane.model ? { model: laneModelArgument(lane.model) } : {}),
         subagentConcurrency: Math.floor(this.config.maxSubagents / this.config.maxHosts),
       };
-      const memory = memoryCheckout && this.memoryDestination(beforeLaunch)
-        ? recordWorkerMemoryRequest(this.store, lane.id, memoryCheckout) : undefined;
       if (remote) this.store.setMeta(this.remoteOpenKey(lane), "pending");
       const started: { pid: number; localIdentity?: LocalHostIdentity } = remote
-        ? await this.adapters.workerOpen(remote.registration, workerRef(lane), { ...launch, ...memory })
+        ? await this.adapters.workerOpen(remote.registration, workerRef(lane), launch)
         : await this.adapters.startHost({
           ...launch, command: this.config.command, cwd: lane.cwd, sessionFile: lane.sessionFile,
           ...(isPrReviewLane(this.store, lane.id) ? { prReviewOnly: true } : {}),
@@ -5477,74 +5445,6 @@ export class Superagent {
     return true;
   }
 
-  private memoryDestination(lane: Lane) {
-    const head = this.live.get("main");
-    if (!head || !this.current(head)) return;
-    try { return this.adapters.workerMemoryDestination?.(head.sessionId, this.headSessionFile(), lane.cwd); }
-    catch { return undefined; } // Optional memory capability never blocks worker admission.
-  }
-
-  /** Try one page in the existing pump, after user work gets its dispatch opportunity. */
-  private maintainWorkerMemory(live: Live, evicting: boolean, closing = false): void {
-    const registration = live.memoryWorker;
-    if (!this.config.remoteMemorySync || !registration || this.memoryPull || live.input || live.busy) return;
-    const now = Date.now();
-    if (evicting ? live.finalMemoryVersion === live.nativeVersion : now < (live.nextMemoryPull ?? 0)) return;
-    const lane = this.requireLane(live.id);
-    const remote = lane.remote;
-    const head = this.live.get("main");
-    if (!head || !remote || lane.cwd !== this.config.headCwd) return;
-    const version = live.nativeVersion, idleVersion = live.modelIdleVersion, headVersion = head.nativeVersion;
-    const pause = this.pauseRevisions.get(lane.id);
-    const stop = this.store.getMeta("head:stop-boundary"), operatorStop = this.store.getMeta("gateway:operator-stop");
-    const budgetMs = 4000;
-    const deadline = performance.now() + budgetMs;
-    const cancel = new AbortController();
-    const signal = AbortSignal.any([cancel.signal, this.stopSignal.signal, AbortSignal.timeout(budgetMs)]);
-    const headClear = () => this.current(head) && head.nativeVersion === headVersion && this.ready
-      && !head.input && !head.busy && !head.preparing && !head.finishing && !head.admitted.size
-      && !this.headStopping && !this.headCompaction && !this.restartFence() && !this.restartActive
-      && !this.bootstrapActive && !this.initializationHoldsHead() && !this.headRotationHeld()
-      && !this.operations.size && !this.modelChanges.size && !this.controls.size
-      && this.store.getMeta("head:stop-boundary") === stop && this.store.getMeta("gateway:operator-stop") === operatorStop;
-    const current = () => !signal.aborted && performance.now() < deadline && this.current(live)
-      && live.nativeVersion === version && live.modelIdleVersion === idleVersion && headClear()
-      && this.pauseRevisions.get(lane.id) === pause && !live.input && !live.admitted.size && !live.preparing
-      && !live.finishing && !live.busy && !live.running && !live.releasing
-      && this.laneMutations === (closing ? 1 : 0) && !this.blocked.has(lane.id) && !this.modelHolds.has(lane.id)
-      && !this.modelIntent(lane.id) && !this.modelIntent(lane.id, "apply") && !this.remoteShutdownPending(lane)
-      && this.store.lane(lane.id)?.workState === (closing ? "completed" : "open")
-      && !this.store.getMeta(`lane-quota-hold:${lane.id}`) && !this.store.hasWorkerMemoryHold(lane.id);
-    if (!current()) return;
-    const last = this.store.latestLaneRun(lane.id);
-    if (!last?.requestId || last.generation !== live.generation || last.state !== "done") return;
-    live.nextMemoryPull = now + 60_000;
-    if (evicting) live.finalMemoryVersion = version;
-    const confirmIdleHead = async () => {
-      const state = await this.state(head);
-      return !state.mutationHeld && this.recoveryIdle(state);
-    };
-    const ownsStatus = () => this.current(head) && this.store.lane(lane.id)?.generation === live.generation;
-    const done = untilAborted(signal, async () => {
-      // Missing native ownership facts are not negative observations. The worker
-      // independently fences its own snapshot against its current journal and work.
-      if (!await confirmIdleHead() || !current()) return;
-      await pullWorkerMemory(this.store, lane, {
-        connection: live.connection, registration, lookup: () => this.adapters.lookupWorker(this.config.stateDir, remote),
-        probe: reg => this.adapters.workerProbe(reg, workerRef(lane), false, signal),
-        destination: () => this.memoryDestination(lane), current, confirmIdleHead,
-        ownsStatus, canIndex: () => ownsStatus() && headClear()
-          && (!this.laneMutations || closing && this.laneMutations === 1 && this.memoryPull?.cancel === cancel)
-          && this.pauseRevisions.get(lane.id) === pause && !this.store.hasWorkerMemoryHold(lane.id),
-      });
-    }).catch(() => {
-      if (current()) this.store.tryWorkerMemoryMeta(`worker-memory:status:${lane.id}`,
-        JSON.stringify({ generation: lane.generation, at: Date.now(), status: "unavailable" }));
-    }).finally(() => { this.memoryPull = undefined; });
-    this.memoryPull = { live, deadline, done, cancel };
-    this.background(done);
-  }
-
   childEnvironment(id: string): Record<string, string> {
     const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
     for (const name of credentialEnvNames(this.config)) delete env[name];
@@ -5591,16 +5491,6 @@ export class Superagent {
       || this.store.inputs(live.id).some(input => input.state !== "pending")) return false;
     const lane = this.requireLane(live.id);
     if (!explicit && this.remoteShutdownPending(lane)) return false;
-    if (reason === "capacity" && this.memoryPull?.live === live) this.memoryPull.cancel.abort();
-    if (reason !== "capacity" && live.memoryWorker && (lane.workState === "open" || explicit && lane.workState === "completed")) {
-      this.maintainWorkerMemory(live, true, explicit && lane.workState === "completed");
-      const pull = this.memoryPull;
-      if (pull?.live === live && performance.now() < pull.deadline) {
-        if (!explicit) return false; // Other lanes still get a chance at the slot.
-        await Promise.race([pull.done, Bun.sleep(Math.ceil(pull.deadline - performance.now()))]);
-      }
-      if (!this.current(live) || live.releasing || live.preparing || live.input || this.restartFence()) return false;
-    }
     const state = await this.state(live);
     if (!state.isSettled || state.hasPendingAsyncWork || state.hasOwnedRunningWork || state.pendingUiRequests?.length || state.goal?.enabled) return false;
     if (!this.current(live) || this.restartFence() || live.releasing || live.preparing || live.input) return false;
@@ -6450,19 +6340,6 @@ export class Superagent {
     return [...new Set(levels)];
   }
 
-  private async effortState(live: Live, state: RuntimeState): Promise<{ state: RuntimeState; levels: string[] }> {
-    if (state.thinkingLevels !== undefined) {
-      return { state, levels: this.selectableEfforts(state.thinkingLevels) };
-    }
-    // Older stock RPC has a separate discovery command, which does not list Auto.
-    const data = successful(await live.connection.request({ type: "get_available_thinking_levels" }), "get_available_thinking_levels");
-    const actual = await this.state(live);
-    if (isLaneModel(state.model) && !sameLaneModel(state.model, actual.model)) {
-      throw new Error("Native model changed while reading effort capabilities");
-    }
-    return { state: actual, levels: this.selectableEfforts(actual.thinkingLevels === undefined ? data.levels : actual.thinkingLevels) };
-  }
-
   private stopTarget(input: Inbound, command: HeadCommand, bound?: Lane | null): string | null {
     const admitted = this.store.getMeta(`head:stop-target:${input.id}`);
     if (admitted !== null) return JSON.parse(admitted) as string | null;
@@ -7122,12 +6999,12 @@ export class Superagent {
           await this.state(live);
           reply(models.length ? `Available chat models:\n${models.map(model => JSON.stringify(laneModelArgument(model))).join("\n")}` : "No available native chat models.");
         } else if (command.name === "effort") {
-          const { state: observed, levels } = await this.effortState(live, state);
-          const { model, configuredThinkingLevel, thinkingLevel } = observed;
+          const levels = this.selectableEfforts(state.thinkingLevels);
+          const { model, configuredThinkingLevel, thinkingLevel } = state;
           const current = configuredThinkingLevel === undefined ? thinkingLevel : configuredThinkingLevel;
-          reply(`${this.headStatus(observed)}. Selectable effort levels: ${levels.join(", ") || "none"}.`, "done",
+          reply(`${this.headStatus(state)}. Selectable effort levels: ${levels.join(", ") || "none"}.`, "done",
             levels.length && isLaneModel(model) ? {
-              kind: "effort", forModel: { provider: model.provider, id: model.id }, sessionId: observed.sessionId,
+              kind: "effort", forModel: { provider: model.provider, id: model.id }, sessionId: state.sessionId,
               generation: live.generation, expiresAt: Date.now() + headPickerLifetimeMs,
               ...(this.isEffortLevel(current) && levels.includes(current) ? { current } : {}),
               groups: [{ label: "Effort", options: levels }],
@@ -7210,7 +7087,6 @@ export class Superagent {
       const capabilityModel = isLaneModel(state.model) ? { provider: state.model.provider, id: state.model.id } : null;
       let model: LaneModel | undefined;
       let preset: ResolvedLanePreset | undefined;
-      let legacyEfforts: string[] | undefined;
       if (presetCommand) {
         const name = presetCommand.name;
         if (!name || !this.adapters.resolvePreset) { reply("Use /model preset list or /model preset <exact-name> [--global] for an existing native preset.", "cancelled"); return; }
@@ -7230,9 +7106,6 @@ export class Superagent {
           model = available.find(candidate => candidate.provider === group?.label && laneModelArgument(candidate) === identity);
         } else model = available.find(candidate => laneModelArgument(candidate) === command.argument);
         if (!model) { reply("Unknown model. Use /model list, then /model <exact provider/id> with one advertised chat identity.", "cancelled"); return; }
-      } else if (command.name === "effort" && state.thinkingLevels === undefined) {
-        const observed = await this.effortState(live, state);
-        if (observed.state.thinkingLevels === undefined) legacyEfforts = observed.levels;
       }
       // Capability reads can yield to autonomous native work or an operator.
       // Recheck identity, ownership and isolation on this same connection before
@@ -7256,7 +7129,7 @@ export class Superagent {
         if (!sameLaneModel(capabilityModel, beforeModel)) {
           reply("Native model changed while reading selectable effort levels; no change was made. Query /effort again.", "cancelled"); return;
         }
-        const levels = state.thinkingLevels === undefined ? legacyEfforts ?? [] : this.selectableEfforts(state.thinkingLevels);
+        const levels = this.selectableEfforts(state.thinkingLevels);
         if (!levels.includes(command.argument)) {
           reply(`Unsupported effort. Selectable effort levels: ${levels.join(", ") || "none"}. Use /effort <level> exactly.`, "cancelled");
           return;
@@ -7337,25 +7210,18 @@ export class Superagent {
         this.store.setMeta(settingsKey, JSON.stringify({ settings: actual.modelSettings, clearedRoles }));
       }
       if (command.name === "effort") {
-        if (state.thinkingLevels !== undefined && actual.thinkingLevels === undefined) {
-          throw new Error("Native effort capability disappeared during confirmation");
-        }
-        const { state: confirmed, levels } = await this.effortState(live, actual);
-        const effective = confirmed.thinkingLevel;
-        const configured = confirmed.configuredThinkingLevel;
-        if (confirmed.settingsScope !== "session" || !sameLaneModel(confirmed.model, actual.model)
-          || effective !== actual.thinkingLevel || configured !== actual.configuredThinkingLevel) {
-          throw new Error("Native effort readback changed during confirmation");
-        }
+        const levels = this.selectableEfforts(actual.thinkingLevels);
+        const effective = actual.thinkingLevel;
+        const configured = actual.configuredThinkingLevel;
         const automatic = command.argument === "auto";
         const advertisedEffective = this.isEffortLevel(effective) && effective !== "auto" && levels.includes(effective);
         if (automatic
           ? configured !== "auto" || !levels.includes("auto") || effective !== undefined && !advertisedEffective
-          : !advertisedEffective || (confirmed.thinkingLevels !== undefined || configured !== undefined) && configured !== effective) {
+          : !advertisedEffective || configured !== effective) {
           throw new Error("Native effort readback did not verify the requested selector");
         }
         const difference = !automatic && effective !== command.argument ? " (native effective effort differs from the requested level)" : "";
-        reply(`Changed effort; ${this.headStatus(confirmed)}${difference}.`);
+        reply(`Changed effort; ${this.headStatus(actual)}${difference}.`);
         return;
       }
       if (preset) {
@@ -8316,9 +8182,7 @@ export class Superagent {
         this.capacityHolds = capacityHolds;
         for (const live of [...this.live.values()]) {
           if (live.id === "main" || live.busy || live.input || this.workerInbound.has(live.id)) continue;
-          const evicting = Date.now() - live.lastActivity >= this.config.idleMs;
-          this.maintainWorkerMemory(live, evicting);
-          if (evicting && !(this.memoryPull?.live === live && performance.now() < this.memoryPull.deadline)) {
+          if (Date.now() - live.lastActivity >= this.config.idleMs) {
             try { await this.release(live); } catch (error) { this.report(error); }
           }
         }
