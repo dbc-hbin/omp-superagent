@@ -31,7 +31,6 @@ use tokio::{
 use crate::{
     commands,
     exit_receipt::{ExitProof, ExitVerification, ExitingHost},
-    projection::EventFanout,
     transport::{Channel, Error, Link, Packet, Pump, REQUEST_TIMEOUT, Result, new_id},
     wire, worker_attachments,
     worker_checkout::{CheckoutPin, CheckoutProof},
@@ -281,6 +280,7 @@ pub(crate) struct Helper {
 pub(crate) enum Operation {
     Inventory,
     Fit,
+    Exit,
 }
 
 impl Helper {
@@ -288,6 +288,7 @@ impl Helper {
         let (name, message) = match operation {
             Operation::Inventory => ("inventory", "Native service ownership is unavailable"),
             Operation::Fit => ("fit", "Native restored queue response is unavailable"),
+            Operation::Exit => ("verify-exit", "Native exit journal is unavailable"),
         };
         let unavailable = Error::Unavailable(message);
         let bytes = serde_json::to_vec(input).map_err(|_| unavailable)?;
@@ -297,7 +298,9 @@ impl Helper {
                 .arg(&self.script)
                 .arg(name)
                 .arg(&self.manifest)
-                .current_dir(&self.cwd)
+                .current_dir(if matches!(operation, Operation::Exit) {
+                    self.script.parent().ok_or(unavailable)?
+                } else { &self.cwd })
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -325,7 +328,7 @@ impl Helper {
         match operation {
             // inventory_request already bounds the whole operation, including
             // queueing, SDK startup and the daemon query.
-            Operation::Inventory => invoke.await,
+            Operation::Inventory | Operation::Exit => invoke.await,
             Operation::Fit => timeout(REQUEST_TIMEOUT, invoke)
                 .await
                 .map_err(|_| unavailable)?,
@@ -530,9 +533,8 @@ impl Owner {
                     && let Ok(state) = self.state()
                     && !state.observation_failed
                 {
-                    let fanout = EventFanout::new(&event.packet);
                     for peer in state.peers.values() {
-                        if fanout.send(peer).is_err() {
+                        if peer.send_packet(event.packet.clone()).is_err() {
                             peer.close();
                         }
                     }
@@ -1602,7 +1604,9 @@ async fn exit(
         run_ordinal,
         observation_failure,
     };
-    let (failure, timed_out) = match verification.verify_and_publish(socket_path).await {
+    let (failure, timed_out) = match verification.verify_and_publish(socket_path, |input| async move {
+        owner.helper.call(Operation::Exit, &input).await.map_err(Into::into)
+    }).await {
         Ok(ExitProof::Verified) => (None, false),
         Ok(ExitProof::Unconfirmed(reason)) => (Some(reason.into()), false),
         Ok(ExitProof::TimedOut(reason)) => (Some(reason.into()), true),

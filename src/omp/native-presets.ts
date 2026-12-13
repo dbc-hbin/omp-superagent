@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { getProjectAgentDir, MAIN_CONFIG_FILENAMES, normalizePathForComparison } from "@oh-my-pi/pi-utils/dirs";
 import { IsStandardObject as isRecord } from "@sinclair/typebox/value";
-import { acquireModelRoleMutation, getModelPreset, getModelPresetNames, isValidModelPresetName } from "@oh-my-pi/pi-coding-agent/config/model-presets";
+import { acquireModelRoleMutation, getModelPreset, getModelPresetNames, isValidModelPresetName, saveModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { pickDefaultAvailableModel, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { Settings, SettingsMirrorState } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -100,11 +100,7 @@ export class NativePresetManager {
   }
 
   private capture(): LanePresetSnapshot {
-    return {
-      modelRoles: Object.fromEntries(Object.entries(this.settings.getModelRoles())
-        .filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0)),
-      defaultThinkingLevel: cfgDefaultThinkingLevel.get(this.settings),
-    };
+    return saveModelPreset(this.settings.overlay(), "snapshot");
   }
 
   private freeze(

@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { lstatSync, realpathSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
+import { resolveProfileEnv } from "@oh-my-pi/pi-utils/dirs";
 import { readWorkerFile } from "./worker-registration";
 import { assertNativeWorkerProjectEnvironment, assertWorkerWorkspaceStartup, workerDotenvFiles } from "./worker-project-startup";
 import { WorkerRefusal } from "./worker-request";
@@ -158,11 +159,9 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
   trustedWorkerPath(workerInstallRoot, repos, "directory");
   trustedWorkerPath(realpathSync(process.execPath), repos, "file");
 
-  const named = (source.OMP_PROFILE ?? source.PI_PROFILE)?.trim();
-  const profileName = named && named !== "default" ? named : undefined;
-  if (profileName && (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(profileName) || profileName.endsWith(".") ||
-      /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|$)/i.test(profileName)))
-    throw new WorkerRefusal("Invalid target OMP profile name");
+  let profileName: string | undefined;
+  try { profileName = resolveProfileEnv(source.OMP_PROFILE, source.PI_PROFILE); }
+  catch { throw new WorkerRefusal("Invalid target OMP profile name"); }
   const base = join(home, ".omp");
   const root = trustedWorkerPath(profileName ? join(base, "profiles", profileName) : base, repos, "profile");
   const defaultAgent = join(root, "agent");

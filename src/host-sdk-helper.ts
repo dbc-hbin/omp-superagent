@@ -215,6 +215,17 @@ async function launch() {
 const [, , operation, path] = process.argv;
 try {
   if (operation === "launch") await launch();
+  else if (operation === "journal") {
+    const { readNativeSessionId, visitNativeJournal } = await import("./omp/native-journal");
+    const input: { path: string; sessionId?: string | null } = await Bun.stdin.json();
+    const result = input.sessionId == null ? await readNativeSessionId(input.path) ?? null
+      : await visitNativeJournal(input.path, input.sessionId);
+    process.stdout.write(JSON.stringify(result));
+  }
+  else if (operation === "verify-exit") {
+    const { verifyNativeExit } = await import("./omp/native-exit");
+    process.stdout.write(JSON.stringify(await verifyNativeExit(await Bun.stdin.json())));
+  }
   else if (operation === "head-resume-command") {
     const { headResumeCommand } = await import("./omp/head-resume");
     const result = await headResumeCommand(await Bun.stdin.json());

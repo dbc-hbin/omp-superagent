@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
-import type { Readable, Writable } from "node:stream";
-import { StringDecoder } from "node:string_decoder";
+import { Readable, type Writable } from "node:stream";
 import { MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, RpcFrameEncoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
+import { readRpcInputFrames } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
 import type { RpcResponse, RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import type { ServiceTierByFamily } from "@oh-my-pi/pi-ai";
@@ -74,9 +74,6 @@ export type HostResponse = RpcResponse | {
 } | {
   type: "response"; id?: string; command: "set_lane_model"; success: true;
   data: { readonly provider: string; readonly id: string };
-} | {
-  type: "response"; id?: string; command: "set_host_message_updates"; success: true;
-  data: { readonly messageUpdates: "full" | "activity-v1" };
 } | {
   type: "response"; id?: string; command: "get_journal_cursor"; success: true;
   data: { readonly leafId: string | null };
@@ -152,43 +149,6 @@ export class HostChannel extends EventEmitter {
     const closed = Promise.withResolvers<void>();
     this.exited = closed.promise;
     const decoder = new RpcFrameDecoder();
-    const text = new StringDecoder("utf8");
-    let buffer = "";
-    let partialLine = true;
-    input.on("data", (chunk: string | Buffer) => {
-      try {
-        const part = typeof chunk === "string" ? chunk : text.write(chunk);
-        const previousLength = buffer.length;
-        buffer += part;
-        // UTF-8 uses at most three bytes per UTF-16 code unit, including unpaired surrogates.
-        if (buffer.length * 3 > MAX_RPC_REASSEMBLED_BYTES && Buffer.byteLength(buffer) > MAX_RPC_REASSEMBLED_BYTES)
-          throw new Error("Host frame backlog exceeded its bound");
-        let end = partialLine ? part.indexOf("\n") : buffer.indexOf("\n");
-        if (end < 0) return;
-        if (partialLine) end += previousLength;
-        // A synchronous frame listener can feed another chunk before this one finishes.
-        partialLine = false;
-        do {
-          const line = buffer.slice(0, end);
-          buffer = buffer.slice(end + 1);
-          if (!line) continue;
-          const decoded = decoder.push(JSON.parse(line));
-          if (!decoded) continue;
-          const frame = decoded as Frame;
-          if (frame.type === "ready") this.ready.resolve();
-          if (frame.type === "response" && typeof frame.id === "string") {
-            const request = this.pending.get(frame.id);
-            if (request) {
-              this.pending.delete(frame.id);
-              clearTimeout(request.timer);
-              request.resolve(frame as Response);
-            }
-          }
-          this.emit("frame", frame);
-        } while ((end = buffer.indexOf("\n")) >= 0);
-        partialLine = true;
-      } catch (error) { this.destroy(error instanceof Error ? error : new Error(String(error))); }
-    });
     const finish = () => {
       if (this.#closed) return;
       this.#closed = true;
@@ -199,10 +159,35 @@ export class HostChannel extends EventEmitter {
       closed.resolve();
     };
     void this.ready.promise.catch(() => {});
-    input.on("error", finish);
-    input.on("end", finish);
-    input.on("close", finish);
     output.on("error", finish);
+    // Stock accepts an EOF-terminated command; a detached Host must not turn a
+    // truncated response into a receipt. Everything before that boundary is SDK-owned.
+    let terminated = true;
+    const records = (Readable.toWeb(input) as unknown as ReadableStream<Uint8Array>).pipeThrough(new TransformStream({
+      transform(chunk: Uint8Array, controller) {
+        if (chunk.byteLength) terminated = chunk.at(-1) === 10;
+        controller.enqueue(chunk);
+      },
+      flush() { if (!terminated) throw new Error("Host disconnected before a complete RPC record"); },
+    }));
+    void readRpcInputFrames(records, value => {
+      const decoded = decoder.push(value);
+      if (!decoded) return;
+      const frame = decoded as Frame;
+      if (frame.type === "ready") this.ready.resolve();
+      if (frame.type === "response" && typeof frame.id === "string") {
+        const request = this.pending.get(frame.id);
+        if (request) {
+          this.pending.delete(frame.id);
+          clearTimeout(request.timer);
+          request.resolve(frame as Response);
+        }
+      }
+      this.emit("frame", frame);
+    }, message => { throw new Error(message); }).then(finish, error => {
+      this.destroy(error instanceof Error ? error : new Error(String(error)));
+      finish();
+    });
   }
   send(frame: Frame): void {
     if (this.#closed || this.output.destroyed) throw new Error("Host is disconnected");

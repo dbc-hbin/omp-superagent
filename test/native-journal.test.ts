@@ -27,7 +27,8 @@ afterAll(async () => { await rm(isolated, { recursive: true, force: true }); });
 async function rust(args: string[], input?: unknown) {
   const child = Bun.spawn([executable, ...args], {
     cwd: isolated,
-    env: { PATH: "", HOME: isolated },
+    env: { PATH: "", HOME: isolated, OMP_TEST_BUN: process.execPath,
+      OMP_TEST_JOURNAL_HELPER: resolve(import.meta.dir, "../src/host-sdk-helper.ts") },
     stdin: input === undefined ? "ignore" : Buffer.from(JSON.stringify(input)),
     stdout: "pipe", stderr: "pipe", timeout: 5_000,
   });
@@ -59,7 +60,7 @@ test.each([
   { format: "unversioned v1", bytes: JSON.stringify({ ...header, version: undefined }, null, 2), id: sessionId },
   { format: "unchanged header envelope with newer metadata", bytes: line({ ...header, version: 4 }), id: sessionId },
   { format: "absent path", bytes: null, id: null },
-])("Gateway's native reader reads $format identity without Bun or an installed SDK", async ({ bytes, id }) => {
+])("Gateway's SDK bridge reads $format identity", async ({ bytes, id }) => {
   const dir = await mkdtemp(join(isolated, "id-"));
   const file = join(dir, "session.jsonl");
   if (bytes !== null) await writeFile(file, bytes);
@@ -208,10 +209,10 @@ test.each([0, 32 * 1024])("body UTF-8 damage after %i padding bytes affects exit
   expect(receipt).toMatchObject({ persisted: false, observationsFlushed: false });
 });
 
-test("exit proof accepts a complete multi-chunk multiline JSON record terminated by LF", async () => {
+test("exit proof accepts multiline records after a title with native surrounding whitespace", async () => {
   const { result, receipt } = await exitFixture(({ start, receipt }) => {
     const entry = { type: "message", note: Array.from({ length: 2048 }, () => '"}한{') };
-    return [header, start, receipt].map(line).join("") + JSON.stringify(entry, null, 2) + "\n";
+    return " \uFEFF\u00a0" + titleSlot + [header, start, receipt].map(line).join("") + JSON.stringify(entry, null, 2) + "\n";
   });
   expect(result.code).toBe(0);
   expect(receipt).toMatchObject({ persisted: true, observationsFlushed: true });
@@ -271,8 +272,10 @@ const negativeCases: readonly {
   { case: "two records on the same physical line", persisted: false, entries: ({ start, receipt }) => [start, receipt],
     tail: '{"type":"message"} {"type":"message"}\n' },
   { case: "complete JSON without the closing newline", persisted: false, entries: ({ start, receipt }) => [start, receipt], tail: '{"type":"message"}' },
+  { case: "non-JSON blank whitespace", persisted: false, entries: ({ start, receipt }) => [start, receipt], tail: "\u00a0\uFEFF\n" },
   { case: "a later matching header after a different header", persisted: false,
     first: { ...header, id: "other" }, entries: ({ start, receipt }) => [start, receipt, header] },
+  { case: "a repeated matching header", persisted: false, entries: ({ start, receipt }) => [start, receipt, header] },
   { case: "a different header even when the run and receipt match", persisted: false,
     first: { ...header, id: "other" }, entries: ({ start, receipt }) => [start, receipt] },
   { case: "a missing run start", persisted: true, entries: ({ receipt }) => [receipt] },

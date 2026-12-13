@@ -185,12 +185,6 @@ export class HostConnection {
   readonly exited: Promise<void>;
   readonly #listeners = new Set<(frame: HostFrame) => void>();
   readonly #channel: HostChannel;
-  #recoveryJournalCursor?: true;
-  get recoveryJournalCursor() { return this.#recoveryJournalCursor; }
-  #recoveryJournalVersion?: 1;
-  get recoveryJournalVersion() { return this.#recoveryJournalVersion; }
-  #modelJournalVersion?: 1;
-  get modelJournalVersion() { return this.#modelJournalVersion; }
   #localIdentity?: LocalHostIdentity;
   get localIdentity() { return this.#localIdentity; }
   #close: Promise<void> | undefined;
@@ -206,13 +200,13 @@ export class HostConnection {
     return (await HostConnection.open(socketPath, timeoutMs)).connection;
   }
 
-  /** Internal runtime only: incremental deltas become activity ticks, not stock session events. */
-  static async connectForActivity(socketPath: string, timeoutMs = CONNECT_TIMEOUT_MS): Promise<HostConnection> {
-    return (await HostConnection.#open(socketPath, timeoutMs, "activity-v1")).connection;
+  /** Managed sessions require their verified extension before runtime admission. */
+  static async connectManaged(socketPath: string, timeoutMs = CONNECT_TIMEOUT_MS): Promise<HostConnection> {
+    return (await HostConnection.#open(socketPath, timeoutMs, true)).connection;
   }
 
   static async open(socketPath: string, timeoutMs = CONNECT_TIMEOUT_MS) {
-    return await HostConnection.#open(socketPath, timeoutMs, "full");
+    return await HostConnection.#open(socketPath, timeoutMs, false);
   }
 
   /** The enrolled worker verifies the Unix endpoint on its host. Check its attestation
@@ -227,7 +221,7 @@ export class HostConnection {
           state.sessionFile !== expected.sessionFile) {
         throw new Error("Remote Host identity differs from its worker registration");
       }
-      await connection.#enableActivityUpdates(state);
+      connection.#assertManaged(state);
       return connection;
     } catch (error) {
       disconnect();
@@ -252,7 +246,7 @@ export class HostConnection {
   }
 
   /** Identity is captured once per fresh handshake, never reused across probes. */
-  static async #open(socketPath: string, timeoutMs: number, messageUpdates: "full" | "activity-v1") {
+  static async #open(socketPath: string, timeoutMs: number, managed: boolean) {
     const before = await socketIdentity(socketPath);
     const socket = net.createConnection(socketPath);
     const transport = new SocketProcess(socket, socket, error => socket.destroy(error));
@@ -265,7 +259,7 @@ export class HostConnection {
       if (before.dev !== after.dev || before.ino !== after.ino || before.ctimeMs !== after.ctimeMs) {
         throw new Error("RPC socket identity changed while connecting");
       }
-      if (messageUpdates === "activity-v1") await connection.#enableActivityUpdates(state);
+      if (managed) connection.#assertManaged(state);
       const identity = { pid: state.hostPid, ownerPid: state.adapterOwnerPid,
         sessionId: state.sessionId, sessionFile: state.sessionFile, dev: after.dev, ino: after.ino };
       connection.#localIdentity = { ...identity, ctimeMs: after.ctimeMs };
@@ -278,28 +272,10 @@ export class HostConnection {
     }
   }
 
-  async #enableActivityUpdates(state: HostState): Promise<void> {
+  #assertManaged(state: HostState): void {
     if (state.prReviewPolicy?.version !== 1 &&
         (typeof state.loadedSuperkitPath !== "string" || !path.isAbsolute(state.loadedSuperkitPath)))
       throw new Error("Native Host has not verified its omp-superkit extension; stop and start the Host");
-    const capability = await this.request({ type: "get_host_admission", messageUpdateCapability: true });
-    if (!capability.success || capability.command !== "get_host_admission") {
-      throw new Error("Owned Host could not report its message update capability");
-    }
-    // An existing owner can be reattached without changing its native filter.
-    const messageUpdates = "activity-v1";
-    if (capability.data?.messageUpdates !== messageUpdates) return;
-    if (state.journalCursorVersion === 1) {
-      if (capability.data?.modelJournalVersion === 1) this.#modelJournalVersion = 1;
-      if (capability.data?.recoveryJournalVersion === 1) {
-        this.#recoveryJournalVersion = 1;
-        if (capability.data.recoveryJournalCursor === true) this.#recoveryJournalCursor = true;
-      }
-    }
-    const response = await this.request({ type: "set_host_message_updates", messageUpdates });
-    if (!response.success || response.command !== "set_host_message_updates" || response.data?.messageUpdates !== messageUpdates) {
-      throw new Error("Owned Host did not acknowledge its advertised activity projection");
-    }
   }
 
   /** Call on the exact local connection before admitting each review round. */

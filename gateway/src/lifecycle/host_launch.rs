@@ -12,7 +12,6 @@ use std::{
     fs::File,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
 use tokio::{
@@ -22,6 +21,8 @@ use tokio::{
     time::{Instant, sleep, timeout, timeout_at},
 };
 use uuid::Uuid;
+#[cfg(test)]
+use std::process::Stdio;
 
 use super::{
     LifecycleConfig, config::RESTART_CONFIG_ENV, fs as owned,
@@ -253,7 +254,7 @@ pub(super) async fn check_head_lifecycle_command(config: &LifecycleConfig, plan:
     resume_command(config, &config.command, plan, mode).await?;
     // Scan only at the shutdown boundary, after the stock argument proof.
     ensure!(
-        verify_session_journal(&plan.original.session_file, &plan.original.session_id).await?,
+        verify_session_journal(config, &plan.original.session_file, &plan.original.session_id).await?,
         "HEAD journal cannot pass the native exit verifier"
     );
     Ok(())
@@ -321,7 +322,7 @@ impl<'a> PreparedHost<'a> {
             );
         }
         let restoring = journal.is_some();
-        let mut expected_id = if restoring { session_id(&session_file).await? } else { None };
+        let mut expected_id = if restoring { session_id(config, &session_file).await? } else { None };
         if let Some(expected) = store
             .get_meta("main:sessionId")?
             .filter(|id| !id.is_empty())
@@ -419,7 +420,7 @@ impl<'a> PreparedHost<'a> {
         ensure!(binding["profile"] == discovered_profile, "Native HEAD profile changed during journal preparation");
         manifest["nativeProfileBinding"] = binding;
         if let Some(plan) = rotation {
-            expected_id = session_id(&session_file).await?;
+            expected_id = session_id(config, &session_file).await?;
             ensure!(expected_id.as_ref().is_some_and(|id| plan.matches_replacement_session(id)),
                 "Prepared native HEAD journal does not match the lifecycle plan");
         }

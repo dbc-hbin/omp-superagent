@@ -627,7 +627,7 @@ async function workerExitFixture(options: {
     options: { command, cwd: workspace, socketPath, sessionFile, managedUlwPath: root,
       ...(checkoutPin && { workerCheckoutPin: checkoutPin }) },
     args: [], configPath: join(root, "config.json"), nativeSocket: join(root, "native.sock"),
-    helperPath: join(root, "unused-helper.ts"), toolsExplicitlySelected: false, noTools: false,
+    helperPath: resolve(import.meta.dir, "../src/host-sdk-helper.ts"), toolsExplicitlySelected: false, noTools: false,
   }), { mode: 0o600 });
   const owner = Bun.spawn([await requireHostOwner(), manifest], {
     cwd: root, env: { PATH: "/usr/bin:/bin", HOME: root, OMP_SUPERAGENT_BUN: process.execPath,

@@ -3,12 +3,6 @@ mod commands;
 pub mod daemon;
 mod discord;
 mod group;
-#[path = "../../native-journal/format.rs"]
-mod journal_format;
-#[path = "../../native-journal/header.rs"]
-mod journal_header;
-#[path = "../../native-journal/scan.rs"]
-mod journal_scan;
 mod kakao;
 pub mod lifecycle;
 mod native_dialog;

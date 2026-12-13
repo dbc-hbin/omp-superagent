@@ -189,8 +189,7 @@ function passiveAssistantOutput({ content, providerPayload, usage }: Record<stri
 
 export type RecoveryJournalOwner = Pick<HeadRecoveryAttempt, "sessionId" | "sessionFile" | "requestId" | "cursor">;
 
-/** Only journal identities and native outcome fields leave this evidence reader.
- * Keep its inputs in sync with the structural slice in host-owner/src/recovery_journal.rs. */
+/** Only journal identities and native outcome fields leave this evidence reader. */
 export function headRecoveryEvidence(entries: unknown[], owner: RecoveryJournalOwner, boundary?: string) {
   const journal = entries.map(object);
   const start = owner.cursor === null ? -1 : journal.findIndex(entry => entry.id === owner.cursor);

@@ -37,8 +37,8 @@ function modelChange(id: string, { model, role, resolvedModelIsFallback }: Recor
   return { id, model, role, resolvedModelIsFallback };
 }
 
-/** Compatibility with already-running owners; the current owner validates the branch in Rust. */
-function legacyModelJournal({ entries, leafId }: Record<string, unknown>, query: ModelJournalQuery): ModelJournal | null {
+/** Interpret the exact stock response on its active branch. */
+function modelJournal({ entries, leafId }: Record<string, unknown>, query: ModelJournalQuery): ModelJournal | null {
   if (!Array.isArray(entries)) return null;
   if (leafId === null && entries.length === 0) return { leaf: null, changes: [] };
   if (typeof leafId !== "string" || !leafId) return null;
@@ -83,21 +83,9 @@ function legacyModelJournal({ entries, leafId }: Record<string, unknown>, query:
   return { leaf: leafId, changes, promotionReceipt };
 }
 
-export async function readModelJournal(connection: Pick<RuntimeHost, "request">, projected: boolean, query: ModelJournalQuery,
+export async function readModelJournal(connection: Pick<RuntimeHost, "request">, query: ModelJournalQuery,
   operation: string): Promise<ModelJournal | null> {
-  const data = successful(await connection.request({ type: "get_entries", ...(projected && { modelJournal: query }) }), operation);
-  if (!projected) return legacyModelJournal(data, query);
-  const { leaf, changes, promotionReceipt } = record(data.modelJournal);
-  if (!Array.isArray(changes) || (leaf !== null && (typeof leaf !== "string" || !leaf))
-    || (leaf === null && (changes.length !== 0 || promotionReceipt !== undefined))) return null;
-  const decoded: JournaledModelChange[] = [];
-  for (const value of changes) {
-    const entry = record(value);
-    const change = typeof entry.id === "string" && entry.id ? modelChange(entry.id, entry) : null;
-    if (!change) return null;
-    decoded.push(change);
-  }
-  return { leaf, changes: decoded, promotionReceipt };
+  return modelJournal(successful(await connection.request({ type: "get_entries" }), operation), query);
 }
 
 /** Read the configured default; the caller still fences against a moving native leaf. */

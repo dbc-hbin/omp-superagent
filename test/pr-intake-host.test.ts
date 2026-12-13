@@ -106,7 +106,7 @@ nativeTest("static PR Host keeps stock inference tool-free after detach and jour
         transport: "pi-native", models: [chat("native")] },
     } }), { mode: 0o600 });
     await startHost(options);
-    connection = await HostConnection.connectForActivity(options.socketPath);
+    connection = await HostConnection.connectManaged(options.socketPath);
     const initial = await connection.client.getState();
     await connection.assertPrReviewOnly(cwd);
     await expect(connection.assertPrReviewOnly(home)).rejects.toThrow("did not confirm");
@@ -129,7 +129,7 @@ nativeTest("static PR Host keeps stock inference tool-free after detach and jour
     expect(await connection.client.getState()).toMatchObject({ model: { provider: previous.previousProvider, id: previous.previousModelId } });
     expect(wire).toHaveLength(0);
     await connection.close();
-    connection = await HostConnection.connectForActivity(options.socketPath);
+    connection = await HostConnection.connectManaged(options.socketPath);
     const data = (patch: string) => `${PR_REVIEW_INPUT_PREFIX}${JSON.stringify({ patch }).replace(/[@^]/g,
       character => character === "@" ? "\\u0040" : "\\u005e")}`;
     expect(await review(connection, "pr-round-one", data(`@${resource}\n^model /skill:ambient /reload`)))
@@ -147,7 +147,7 @@ nativeTest("static PR Host keeps stock inference tool-free after detach and jour
 
     const { model: _initialModel, ...restore } = options;
     await startHost(restore);
-    connection = await HostConnection.connectForActivity(options.socketPath);
+    connection = await HostConnection.connectManaged(options.socketPath);
     const restored = await connection.client.getState();
     expect(restored.sessionId).toBe(initial.sessionId);
     expect(restored.model?.id).toBe("alternate");

@@ -13,7 +13,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{projection::MessageUpdates, wire};
+use crate::wire;
 
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const LONG_TIMEOUT: Duration = Duration::from_secs(30);
@@ -118,7 +118,6 @@ struct Status {
 
 struct Book {
     version: u8,
-    message_updates: MessageUpdates,
     pending: HashMap<String, oneshot::Sender<Value>>,
 }
 
@@ -141,7 +140,6 @@ impl Channel {
             status,
             book: Mutex::new(Book {
                 version,
-                message_updates: MessageUpdates::default(),
                 pending: HashMap::new(),
             }),
             link,
@@ -329,24 +327,6 @@ impl Channel {
     pub(crate) fn set_v2(&self) -> Result<()> {
         self.0.book.lock().map_err(|_| Error::Disconnected)?.version = 2;
         Ok(())
-    }
-
-    pub(crate) fn set_message_updates(&self, mode: MessageUpdates) -> Result<()> {
-        self.0
-            .book
-            .lock()
-            .map_err(|_| Error::Disconnected)?
-            .message_updates = mode;
-        Ok(())
-    }
-
-    pub(crate) fn message_updates(&self) -> Result<MessageUpdates> {
-        Ok(self
-            .0
-            .book
-            .lock()
-            .map_err(|_| Error::Disconnected)?
-            .message_updates)
     }
 
     pub(crate) fn max_response_bytes(&self) -> Result<usize> {

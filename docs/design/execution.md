@@ -492,30 +492,35 @@ root after native child registration and attachment invalidate successive
 reads. After at most two resamples, another change leaves ownership
 unverified. Root mismatches, other failures and maintenance drains do not retry.
 
-The resident Rust owner speaks the stock JSONL/v2 protocol. Bun and the published SDK still
-prepare and publish the native session under its exact profile. One short-lived
-[SDK helper](../../src/host-sdk-helper.ts) per launch first reports the managed launch
-composition from native discovery without creating or publishing a session; only after the launcher answers with
-the manifest built from that composition does the same process prepare the session. A worker
-persists its launch fence immediately before the manifest is sent, so a refusal or timeout
-before then still releases the slot. Discovery and preparation have separate deadlines.
-A descendant holding output open cannot extend those deadlines. The owner invokes short-lived
-SDK helpers for operations that depend on stock semantics, including fitting a withdrawn
-queue. The Gateway reads the [session header](../../native-journal/header.rs) itself.
-After its child exits, the [Rust owner](../../host-owner/src/exit_receipt.rs) verifies
-the journal and publishes the exit receipt without starting Bun or loading an SDK.
-The [resident worker](../../src/omp/native-journal.ts) reads a bounded header in
-process using the stock SDK's `sessionHeaderFromPrefix`. It verifies the open
-file's identity, requires a nonempty session ID and checks the exact header
-prefix with strict UTF-8 decoding. The Gateway and Host owner retain their
-shared Rust journal scanner for their own lifecycle and exit proofs.
-Only the first physical line, with
-surrounding whitespace trimmed, may be a title slot. Before the session header
-only JSON whitespace is skipped, not a UTF-8 BOM. Identity lookup stops at the
-header; it does not attest to the body. Exit verification checks the entire
-journal and the owner's expected observations. A BOM before a JSON record is
-invalid regardless of read boundaries; a U+FEFF inside a JSON string is data.
-An incomplete or malformed journal is not proof of a settled exit.
+The resident Rust owner owns the reconnectable socket and stock child. Bun and
+the published SDK prepare and publish the native session under its exact
+profile. One short-lived [SDK helper](../../src/host-sdk-helper.ts) per launch
+reports native discovery before the launcher supplies its manifest. Only then
+does the helper prepare the session. A worker records its launch fence before
+sending the manifest. Discovery and preparation have separate deadlines, which
+inherited output pipes cannot extend.
+
+The Gateway and Host owner also use that SDK helper for journal interpretation.
+[Header identity](../../src/omp/native-journal.ts) uses stock
+`sessionHeaderFromPrefix` with an exact, bounded UTF-8 prefix. Full exit proof
+uses stock `visitEntriesFromFileStream` through the retained descriptor's
+`/dev/fd` alias. Positional validation first checks UTF-8, record-prefix BOMs
+and the closing newline; SDK parsing owns title slots, JSON framing and
+malformed-record detection. The reader holds the descriptor across both passes
+and checks device, inode, size and nanosecond modification/change timestamps.
+Memory scales with the largest record, not the complete transcript.
+A missing descriptor-filesystem alias cannot supply persistence proof.
+
+Only the first physical line may be a title slot with surrounding JavaScript
+whitespace. A BOM before a JSON record is invalid; U+FEFF inside a string is
+ordinary data. Identity lookup stops at the header. Exit verification checks
+all original inline entries, including observations outside the active branch,
+without resolving blobs or spill links. The SDK helper matches the owner's
+expected instance, starts and terminal observations; the
+[Rust publisher](../../host-owner/src/exit_receipt.rs) retains authoritative
+exit identity, the shared verification deadline and atomic private receipt
+publication. Malformed or changed journals remain unconfirmed.
+
 On the private v2 interrupt channel,
 queue restoration uses the SDK's reassembled-frame byte limit: this is the value of
 [`maxResponseBytes` in OMP 19.0](https://github.com/can1357/oh-my-pi/blob/v19.0.0/packages/coding-agent/src/modes/rpc/rpc-frame.ts#L341-L347)
@@ -527,13 +532,14 @@ stays just to forward bytes. SSH EOF detaches only that connection.
 Gateway supervision reads the exact session, process and socket identity from a fresh handshake
 instead of fetching the same full state again on the new connection.
 
-The stock CLI emits its ordinary full stream by default. The public `set_event_filter` still has
-the scope of the installed CLI. Superagent does not change it implicitly. On its own connection the
-managed controller negotiates `activity-v1`: each incremental text, thinking or tool-call update becomes
-one ordered activity frame instead of repeating the accumulated payload. The reduction is on that socket,
-not the native pipe or the owner's observation queue. Terminal messages, prompt results, approvals and
-lifecycle events retain their contents. The [native owner contract test](../../test/owner-contract.test.ts)
-checks the owner boundary in CI alongside the stock CLI lifecycle tests.
+The stock CLI's ordinary event stream reaches clients unchanged. The managed
+controller uses the public SDK's `readRpcInputFrames` and frame codec; it keeps
+persistent caller-ID correlation and requires a final newline before accepting
+a response. The installed CLI owns `set_event_filter`; Superagent does not
+change it implicitly. Model and recovery reads use ordinary stock `get_entries`
+after pending observation persistence, without private projection modes.
+The [native owner contract test](../../test/owner-contract.test.ts) checks
+reconnection, independent request IDs and exit evidence at this boundary.
 
 The [Host extension](../../src/host-extension.ts) uses the exact registered
 `AgentSession` and native persistence/lifecycle guards. Use native `wakeSources`
@@ -647,21 +653,25 @@ starts. Invalid, tombstoned, shadowed or operator-edited entries are not
 overwritten. Managed presets follow the native `slow`, `default`, and `smol`
 roles respectively when their available selections change. Refresh only the
 entries still under management; do not switch existing sessions. Preset role
-synchronization watches the configured native preset/role files, parent
-directories (so replaced directories with new inodes rebind cleanly), and
-every symlink hop (`fs.watch`, debounced), watches surviving ancestors for
-uncreated directories, and reconciles once after installing watchers. On macOS
-the maintenance tick also checks file metadata to recover changes missed during
-FSEvents registration. Unchanged files do not trigger a preset reload. Errors
-and explicit `"deferred"` outcomes get bounded backoff retries. Deferred work
-continues at a slow interval after those retries so late model availability
-can apply without another config edit. Slow periodic polling also stays
-active whenever any source is uncovered or a watcher errors. These labels
-are preset names, not custom roles or tested performance/cost tiers.
+synchronization uses stock OMP's `pollFile` primitive at its 500 ms cadence,
+with 150 ms debounce. OMP owns file replacement, missing paths and symlink
+change detection. Startup reconciles once after registering the pollers.
+A slow reconciliation every 120 seconds also observes permission-only changes
+and recovered availability that need not change native polling metadata.
+Errors and explicit `"deferred"` outcomes retain bounded retries; later
+availability continues to be checked. Stop disposes the pollers and keeps the
+existing write gate. These labels are preset names, not custom roles or
+measured performance/cost tiers.
 
 Each lane records a resolved model, any selection note, and the complete native
 role/thinking preset snapshot if a preset was selected. A later preset/global
-change does not change that snapshot. Resume and reconnect check native
+change does not change that snapshot. The public SDK owns preset validation,
+role replacement, model/auth selection and effort precedence through a
+nonpersistent Settings overlay. Snapshot capture uses `saveModelPreset` on an
+overlay; application uses `applyModelPresetOverrides` and `applyModelPreset`.
+The thin setter retains temporary-model journal semantics and the implicit
+startup preserve-active-model path. Only the private launch config is persisted.
+Resume and reconnect check native
 readback; unavailability or drift holds dispatch without silently selecting a
 different model. A running lane may accept OMP's selected retry fallback
 without changing its durable configured model. The current model must match

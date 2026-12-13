@@ -13,7 +13,7 @@ import { offlineMnemopi } from "./fixtures/native-memory";
 import { renderReplyVoice, replyVoiceProfile } from "../src/omp/soul";
 import { Store } from "../src/storage/store";
 import type { RecoveryJournalOwner } from "../src/runtime/head-recovery";
-import { record, recoveryEvidenceFromReply, requestRecoveryJournal, restartPromptReceipt, successful } from "../src/runtime/native-frames";
+import { record, recoveryEvidenceFromReply, restartPromptReceipt, successful } from "../src/runtime/native-frames";
 import { nativeDefaultModelEvidence, readModelJournal } from "../src/runtime/model-journal";
 
 const nativeTest = process.env.OMP_SUPERAGENT_NATIVE_TEST === "1" ? test : test.skip;
@@ -174,71 +174,31 @@ async function nativeHostOptions(entries: readonly ManagedEntry[], failing?: Man
   return { root, options };
 }
 
-nativeTest("stock recovery journal projection matches the full caller and removes large tool output", async () => {
+nativeTest("stock journal reads retain recovery proof across large tool output and unrelated history", async () => {
   const { root, options } = await nativeHostOptions(["primary"]);
   let connection: HostConnection | undefined;
   try {
     const child = await startHost({ ...options, env: { ...options.env, OMP_TEST_RECOVERY_JOURNAL_FIXTURE: "1" } });
-    const host = connection = await HostConnection.connectForActivity(options.socketPath);
+    const host = connection = await HostConnection.connectManaged(options.socketPath);
     const state = await host.client.getState();
     expect(state.journalCursorVersion).toBe(1);
-    expect(host.recoveryJournalVersion).toBe(1);
-    expect(state).not.toHaveProperty("recoveryJournalVersion");
-    expect(host.recoveryJournalCursor).toBe(true);
-    expect(state).not.toHaveProperty("recoveryJournalCursor");
     const cursor = async () => {
       const { leafId } = successful(await host.request({ type: "get_journal_cursor" }), "read fixture cursor");
       if (leafId !== null && typeof leafId !== "string") throw new Error("Invalid fixture cursor");
       return leafId;
     };
     const prove = async (label: string, owner: RecoveryJournalOwner, requestId: string) => {
-      const timings = [[], []] as [number[], number[]];
-      const bytes = [0, 0];
-      let restartInputs: unknown;
-      const read = async (project: boolean) => {
-        const path = Number(project);
-        const started = performance.now();
-        const response = await requestRecoveryJournal({ request: host.request.bind(host),
-          ...(project && { recoveryJournalVersion: host.recoveryJournalVersion }) }, state.journalCursorVersion);
-        const evidence = recoveryEvidenceFromReply(response, owner, "read fixture evidence");
-        timings[path]!.push(performance.now() - started);
-        if (!bytes[path]) {
-          const data = successful(response, "read restart evidence");
-          if (!Array.isArray(data.entries)) throw new Error("Missing fixture entries");
-          bytes[path] = Buffer.byteLength(JSON.stringify(data));
-          const journal = data.entries.map(record);
-          // The restart consumer counts these starts relative to the cursor and observes
-          // whole assistant messages, including text, provider outcomes and tool blocks.
-          const inputs = { ids: journal.map(e => e.id),
-            starts: journal.filter(e => e.type === "custom" && e.customType === "rpc_agent_start").map(e => e.data),
-            assistants: journal.filter(e => e.type === "message" && record(e.message).role === "assistant").map(e => e.message),
-            receipt: restartPromptReceipt(data.entries, state, requestId) };
-          expect(inputs.receipt?.status).toBe("completed");
-          if (project) expect(restartInputs).toEqual(inputs);
-          else restartInputs = inputs;
-        }
-        return evidence;
-      };
-      const raw = await read(false);
-      const projected = await read(true);
-      expect(projected).toEqual(raw);
-      expect(JSON.stringify(projected)).toBe(JSON.stringify(raw));
-      if (owner.requestId === requestId) expect(projected).toMatchObject({ outcome: "done" });
-      else expect(projected).toBeNull();
+      const response = await host.request({ type: "get_entries" });
+      const data = successful(response, "read restart evidence");
+      if (!Array.isArray(data.entries)) throw new Error("Missing fixture entries");
+      expect(restartPromptReceipt(data.entries, state, requestId)?.status).toBe("completed");
+      const evidence = recoveryEvidenceFromReply(response, owner, "read fixture evidence");
+      if (owner.requestId === requestId) expect(evidence).toMatchObject({ outcome: "done" });
+      else expect(evidence).toBeNull();
       if (label === "large-tool") {
-        expect(bytes[0]).toBeGreaterThan(5 * 1024 * 1024);
-        expect(bytes[1]).toBeLessThan(64 * 1024);
+        expect(Buffer.byteLength(JSON.stringify(data))).toBeGreaterThan(5 * 1024 * 1024);
       }
-      if (process.env.OMP_TEST_RECOVERY_JOURNAL_TIMINGS === "1") {
-        for (let i = 0; i < 11; i++) {
-          const first = i % 2 === 0;
-          expect(await read(first)).toEqual(raw);
-          expect(await read(!first)).toEqual(raw);
-        }
-        const medians = timings.map(samples => samples.slice(1).sort((a, b) => a - b)[5]!.toFixed(3));
-        console.log(`Recovery ${label} (raw/projected): ${bytes.join("/")} data bytes; median ${medians.join("/")} ms`);
-      }
-      return projected;
+      return evidence;
     };
     const binding = { sessionId: state.sessionId, sessionFile: options.sessionFile };
     const first = { ...binding, cursor: await cursor(), requestId: "recovery-control" };
@@ -270,17 +230,11 @@ nativeTest("stock recovery journal projection matches the full caller and remove
     const scoped = { ...binding, cursor: await cursor(), requestId: "after-history" };
     expect(typeof scoped.cursor).toBe("string");
     await checkpoint(host, "after-history", scoped.requestId);
-    const all = await requestRecoveryJournal(host, state.journalCursorVersion);
-    const from = await requestRecoveryJournal(host, state.journalCursorVersion, scoped.cursor);
-    const absent = await requestRecoveryJournal(host, state.journalCursorVersion, "missing-fixture-cursor");
+    const all = await host.request({ type: "get_entries" });
     const original = recoveryEvidenceFromReply(all, scoped, "read all evidence");
     expect(original).toMatchObject({ outcome: "done" });
-    expect(recoveryEvidenceFromReply(from, scoped, "read scoped evidence")).toEqual(original);
-    expect(recoveryEvidenceFromReply(absent, { ...scoped, cursor: "missing-fixture-cursor" }, "read missing evidence")).toBeNull();
-    const sizes = [all, from].map(r => Buffer.byteLength(JSON.stringify(successful(r, "measure evidence"))));
-    expect(sizes[0]).toBeGreaterThan(1024 * 1024);
-    expect(sizes[1]).toBeLessThan(4096);
-    if (process.env.OMP_TEST_RECOVERY_JOURNAL_TIMINGS === "1") console.log("Recovery prefix bytes (all/from):", sizes);
+    expect(recoveryEvidenceFromReply(all, { ...scoped, cursor: "missing-fixture-cursor" }, "read missing evidence")).toBeNull();
+    expect(Buffer.byteLength(JSON.stringify(successful(all, "measure evidence")))).toBeGreaterThan(1024 * 1024);
     expect(await host.request({ type: "shutdown_host" })).toMatchObject({ success: true });
     await host.exited;
     await waitForFixtureProcessExit([child.pid, state.adapterOwnerPid]);
@@ -415,18 +369,13 @@ for (const role of ["lane", "head"] as const) {
         if (!selected || selected.type !== "model_change") throw new Error("Missing native default selection");
         expect(persisted.findLast(entry => entry.type === "custom" && entry.customType === LANE_MODEL_PROMOTION_RECEIPT))
           .toMatchObject({ data: { entryId: selected.id, selector: selected.model, model: chosen } });
-        expect(initial).not.toHaveProperty("modelJournalVersion");
         expect(initial.journalCursorVersion).toBe(1);
-        const runtimePeer = await HostConnection.connectForActivity(options.socketPath);
+        const runtimePeer = await HostConnection.connectManaged(options.socketPath);
         try {
-          expect(runtimePeer.modelJournalVersion).toBe(1);
-          expect(await runtimePeer.client.getState()).not.toHaveProperty("modelJournalVersion");
           const readCatalog = async (): Promise<never> => { throw new Error("The model promotion receipt must own selection"); };
-          const proof = async (projected: boolean) => nativeDefaultModelEvidence(
-            await readModelJournal(runtimePeer, projected, { kind: "default" }, "read selected model"), readCatalog, "fixture");
-          const ordinary = await proof(false);
+          const ordinary = await nativeDefaultModelEvidence(
+            await readModelJournal(runtimePeer, { kind: "default" }, "read selected model"), readCatalog, "fixture");
           expect(ordinary.selected).toEqual(chosen);
-          expect(await proof(true)).toEqual(ordinary);
           expect(await runtimePeer.request({ type: "get_journal_cursor" })).toMatchObject({ success: true, data: { leafId: ordinary.leaf } });
         } finally { await runtimePeer.close(); }
       }

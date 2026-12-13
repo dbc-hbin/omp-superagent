@@ -11,8 +11,9 @@ import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/setti
 import { cfgContinueShortcuts } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
-import { formatModelStringWithRouting, pickDefaultAvailableModel, resolveModelRoleValue,
-  resolveSessionModelSelector } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { formatModelStringWithRouting, resolveSessionModelSelector } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { applyModelPreset, applyModelPresetOverrides, getModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
+import { writeFileAtomically } from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
 import { serviceTierSettingToTier } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -951,44 +952,47 @@ export default function hostExtension(pi: ExtensionAPI): void {
       const ownership = await owned(true);
       if (ownership.unknown || ownership.busy || !localIdle()) throw new Error("Native owned work is not authoritatively drained");
       const preset = command.preset as LanePresetSnapshot;
-      if (!preset || typeof preset.modelRoles !== "object"
-        || Object.values(preset.modelRoles).some(value => typeof value !== "string"))
+      if (getModelPreset(Settings.isolated({ modelPresets: { selection: preset } }), "selection").kind !== "found")
         throw new Error("A complete frozen model preset is required");
       mutationHeld = true;
-      const settings = ownership.identity.session.settings;
+      const { session } = ownership.identity;
+      const settings = session.settings;
       await settings.reloadFromDisk();
       const config = JSON.parse(await fs.readFile(configPath, "utf8"));
-      const previous = settings.getModelRoles();
-      const omitted = new Set([...Object.keys(previous), ...Object.keys(config.modelRoles ?? {})]);
-      config.modelRoles = { ...Object.fromEntries([...omitted].map(role => [role, null])), ...preset.modelRoles };
+      // The SDK owns whole-role replacement and preset selection. Its writes
+      // stay in this overlay; only our private launch config is persisted.
+      const selection = readOnly(settings).overlay({ modelRoleStorage: "global",
+        modelRoles: { ...config.modelRoles, ...settings.getModelRoles() },
+        modelPresets: { selection: preset } });
+      if (applyModelPresetOverrides(selection, "selection").kind !== "applied")
+        throw new Error("A complete frozen model preset is required");
+      config.modelRoles = { ...config.modelRoles, ...(selection.mirrorState().overrides.modelRoles as object) };
       if (preset.defaultThinkingLevel !== undefined) config.defaultThinkingLevel = preset.defaultThinkingLevel;
-      const temporary = `${configPath}.${crypto.randomUUID()}`;
-      await fs.writeFile(temporary, JSON.stringify(config), { mode: 0o600, flag: "wx" });
-      await fs.rename(temporary, configPath);
+      await writeFileAtomically(configPath, JSON.stringify(config));
       await settings.reloadFromDisk();
       if (exact().ref !== ownership.identity.ref || !isDeepStrictEqual(snapshot(), preset))
         throw new Error("Native settings readback differs; mutation remains held");
-      const candidates = ownership.identity.session.getAvailableModels();
-      const selected = preset.modelRoles.default
-        ? resolveModelRoleValue(preset.modelRoles.default, candidates, { settings: readOnly(settings) })
-        : { model: pickDefaultAvailableModel(candidates.filter(model => context!.modelRegistry.hasConfiguredAuth(model)),
-          provider => context!.modelRegistry.hasConcreteAuth(provider)) };
-      const model = selected.model;
-      if (!model) throw new Error("Native model resolution failed; mutation remains held");
-      const expectedLevel = "thinkingLevel" in selected && selected.thinkingLevel !== undefined
-        ? selected.thinkingLevel : preset.defaultThinkingLevel;
+      const applied = await applyModelPreset(selection, {
+        getAvailableModels: lookup => session.getAvailableModels(lookup),
+        scopedModels: session.scopedModels, scopedModelsFromSettings: session.scopedModelsFromSettings,
+        refreshScopedModels: () => session.refreshScopedModels(), modelRegistry: session.modelRegistry,
+        setModel: async model => {
+          if (!command.preserveActiveModel) await session.setModelTemporary(model);
+          return { switched: !command.preserveActiveModel };
+        },
+        setThinkingLevel: level => { if (!command.preserveActiveModel) session.setThinkingLevel(level); },
+      }, "selection");
+      if (applied.kind !== "switched") throw new Error("Native model resolution failed; mutation remains held");
+      const { model, thinkingLevel: expectedLevel } = applied;
       const effectiveLevel = expectedLevel === "auto" || expectedLevel === "off" ? expectedLevel
         : expectedLevel === "inherit" ? undefined : clampThinkingLevelForModel(model, expectedLevel);
-      if (!command.preserveActiveModel) {
-        await ownership.identity.session.setModelTemporary(model, expectedLevel);
-      }
       if (exact().ref !== ownership.identity.ref || !isDeepStrictEqual(snapshot(), preset)
-        || !command.preserveActiveModel && (ownership.identity.session.model?.provider !== model.provider
-          || ownership.identity.session.model?.id !== model.id
-          || expectedLevel !== undefined && ownership.identity.session.configuredThinkingLevel() !== effectiveLevel))
+        || !command.preserveActiveModel && (session.model?.provider !== model.provider
+          || session.model?.id !== model.id
+          || expectedLevel !== undefined && session.configuredThinkingLevel() !== effectiveLevel))
         throw new Error("Native model/effort readback differs; mutation remains held");
       mutationHeld = false;
-      return { name: command.name, settingsScope: "session", preset: snapshot(), model: ownership.identity.session.model };
+      return { name: command.name, settingsScope: "session", preset: snapshot(), model: session.model };
     }
     if (command.type === "shutdown_host") {
       const { mode, headRotation } = command;

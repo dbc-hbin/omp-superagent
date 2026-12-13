@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { Value } from "@sinclair/typebox/value";
 import { readSessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { untilAborted } from "@oh-my-pi/pi-utils";
+import { Serial, untilAborted } from "@oh-my-pi/pi-utils";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend";
 import type { Approval, ApprovalResolution, DialogResponse, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, GatewayRestartNotice, GatewayRestartRecord, GatewayRestartRequest, HistoryPlatform, Inbound, InboundAttachmentReceipt, InputRecord, Lane, LaneModel, LaneModelChoice, LanePresetSnapshot, LocalHostIdentity, ResolvedLanePreset, ModelPreset, Messenger, OutputRecord, Route, SlackContext, SlackPurposeNote, StorePort, ThreadInfo, ThreadUpdate, WorkflowChoice } from "../contracts";
 import { authorizeDiscordPurpose, discordPurposeRequest } from "../messaging/discord-context";
@@ -21,7 +21,7 @@ import { presentSlackResultAttachment, ResultAttachmentError, type ResultAttachm
 import { ResultAttachments } from "./result-attachments";
 import { readAttachmentBytes, stageWorkerAttachments } from "./inbound-attachments";
 import { assistantProgress, assistantText, headJobResults, nativePromptResult, record, recoveryEvidenceFromReply,
-  requestRecoveryJournal, restartPromptReceipt, successful,
+  restartPromptReceipt, successful,
   type NativePromptResult, type RuntimeHost, type RuntimeState } from "./native-frames";
 import { HostConnection, type HostOptions, PR_REVIEW_INPUT_PREFIX, startHost } from "../omp/host";
 import { inspectLocalOrphan, quarantinedSlotFree } from "./local-host-fence";
@@ -274,7 +274,6 @@ interface Live {
   generation: number;
   sessionId: string;
   readonly journalCursorVersion?: 1;
-  readonly modelJournalProjection: boolean;
   readonly nativeModelAvailability: boolean;
   connection: RuntimeHost;
   input?: InputRecord;
@@ -525,7 +524,8 @@ export class Superagent {
   // Retain manager restrictions across stop/transport loss until native settlement.
   private activeLaneReviewId?: string;
   private laneMutations = 0;
-  private headStopTail: Promise<void> = Promise.resolve();
+  private readonly headStops = new Serial();
+  private headStopCompletion: Promise<void> = Promise.resolve();
   private restartActive?: string;
   private restartAckWaiting?: string;
   private headActivityAt = performance.now();
@@ -597,7 +597,7 @@ export class Superagent {
       report,
       background: task => this.background(task),
     });
-    this.adapters = { connect: HostConnection.connectForActivity, startHost, readOmpUsage,
+    this.adapters = { connect: HostConnection.connectManaged, startHost, readOmpUsage,
       selectWorkerPlacement, workerPlacementReady, lookupWorker, workerProbe, workerOpen, workerConnect, ...adapters };
     this.presetRoles = new PresetRoleSync(this.adapters, {
       canWrite: () => this.ready && !this.stopped && !this.restartFence() && !this.headRotationHeld()
@@ -1306,7 +1306,7 @@ export class Superagent {
         const latest = await this.state(head);
         // Some no-agent receipts are persisted without a lifecycle broadcast.
         // The native activity counter alone cannot witness an unchanged journal.
-        const latestEvidence = recoveryEvidenceFromReply(await requestRecoveryJournal(head.connection, head.journalCursorVersion, owner.cursor),
+        const latestEvidence = recoveryEvidenceFromReply(await head.connection.request({ type: "get_entries" }),
           owner, "recheck HEAD quota recovery evidence");
         const held = this.store.input(input.id);
         if (signal.aborted || !this.current(head) || head.nativeVersion !== version || head.preparing || this.headUsageResetActive
@@ -1494,7 +1494,7 @@ export class Superagent {
       if (owner.requestId !== input.requestId || owner.generation !== input.generation
         || owner.sessionId !== state.sessionId || owner.sessionFile !== state.sessionFile
         || owner.cursor !== null && typeof owner.cursor !== "string") return null;
-      return recoveryEvidenceFromReply(await requestRecoveryJournal(live.connection, live.journalCursorVersion, owner.cursor),
+      return recoveryEvidenceFromReply(await live.connection.request({ type: "get_entries" }),
         owner, "read native failure evidence");
     } catch (error) {
       // An unreadable journal proves nothing; the failure stays on hold.
@@ -1760,7 +1760,7 @@ export class Superagent {
   }
 
   private async nativeDefaultProof(live: Live, readCatalog: () => Promise<unknown[]>, model: LaneModel): Promise<string | null> {
-    const result = await readModelJournal(live.connection, live.modelJournalProjection, { kind: "default" }, "read native default model journal");
+    const result = await readModelJournal(live.connection, { kind: "default" }, "read native default model journal");
     const { leaf, selected } = await nativeDefaultModelEvidence(result, readCatalog, live.id);
     if (await this.readJournalCursor(live, "confirm native default model journal") !== leaf)
       throw new Error(`Lane ${live.id} native model journal changed during selection readback`);
@@ -2086,7 +2086,7 @@ export class Superagent {
     const selectionVersion = live.modelSelectionVersion;
     // The Rust worker relay allows this query on the attached owner only.
     // A remote lane's journal path must never be opened on the controller.
-    const evidence = await readModelJournal(live.connection, live.modelJournalProjection, { kind: "fallback", after }, "read native lane model evidence");
+    const evidence = await readModelJournal(live.connection, { kind: "fallback", after }, "read native lane model evidence");
     const fallback = await recordedFallbackEvidence(evidence, { configured: lane.model, actual, readCatalog });
     if (!fallback) return null;
     const { leaf, entryId } = fallback;
@@ -2413,7 +2413,6 @@ export class Superagent {
         throw new Error(`Host ${id} reported an unsupported native journal cursor version`);
       live = {
         id, generation, sessionId: state.sessionId, journalCursorVersion: state.journalCursorVersion,
-        modelJournalProjection: connection.modelJournalVersion === 1 && state.journalCursorVersion === 1,
         nativeModelAvailability: state.laneModelAvailable !== undefined,
         connection, busy: !state.isSettled,
         lastActivity: Date.now(), text: "", ownedRuns: 0, nativeVersion: 0, modelIdleVersion: 0, modelSelectionVersion: 0,
@@ -3613,12 +3612,12 @@ export class Superagent {
         const admitted = this.store.input(input.id);
         if (admitted?.state === "pending" && !this.restartFence()) {
           this.controls.add(input.id);
-          const operation = this.headStopTail.catch(this.report).then(() => this.stopScopedHead(admitted, stop.sourceId, stop.exact)).finally(() => {
+          const operation = this.headStops.run(() => this.stopScopedHead(admitted, stop.sourceId, stop.exact).finally(() => {
             this.controls.delete(input.id);
             this.wakeOutputs(input.route);
             this.background(this.kick());
-          });
-          this.headStopTail = operation;
+          }));
+          this.headStopCompletion = operation;
           this.background(operation);
           return true;
         }
@@ -6044,7 +6043,7 @@ export class Superagent {
     }
     head.admitted.clear();
     this.clearRun(head);
-    await Promise.all([...this.operations.values(), ...this.modelChanges.values(), this.headStopTail]);
+    await Promise.all([...this.operations.values(), ...this.modelChanges.values(), this.headStopCompletion]);
     await this.awaitInflightOutputs();
     this.assertRestartCurrent(restart);
     const actual = await this.state(head);
@@ -6235,7 +6234,7 @@ export class Superagent {
       try {
         state = await this.state(live);
         if (saved.id !== "main" && state.hostPid !== saved.pid) throw new Error("Native recovery owner changed after attachment");
-        const result = successful(await requestRecoveryJournal(live.connection, live.journalCursorVersion), "read native recovery receipts");
+        const result = successful(await live.connection.request({ type: "get_entries" }), "read native recovery receipts");
         if (!Array.isArray(result.entries)) throw new Error("Native restart recovery entries are unavailable");
         entries = result.entries;
       } catch (error) { await this.holdLostRemote(live, error); continue; }
@@ -6856,7 +6855,7 @@ export class Superagent {
     }
     // Pending controls recovered from disk have not passed receive's priority admission.
     if (this.store.input(input.id)?.state === "pending") this.admitStop(input, target);
-    const operation = this.headStopTail.catch(() => {}).then(async () => {
+    const operation = this.headStops.run(async () => {
       const failures: unknown[] = [];
       try {
         const live = this.live.get("main");
@@ -6901,7 +6900,7 @@ export class Superagent {
         this.observePresetRoles();
       }
     });
-    this.headStopTail = operation;
+    this.headStopCompletion = operation;
     await operation;
   }
 
@@ -7946,7 +7945,7 @@ export class Superagent {
     if (!this.ready || this.stopped || this.headRotationHeld()) return;
     await this.reconcileRestart();
     await this.priorityTail.catch(this.report);
-    await this.headStopTail.catch(this.report);
+    await this.headStopCompletion.catch(this.report);
     if (!this.ready || this.stopped || this.headRotationHeld()) return;
     if (this.reconcileSavedThreadTitles && !this.restartFence()) {
       this.reconcileSavedThreadTitles = false;
@@ -9378,7 +9377,6 @@ export class Superagent {
       || frame.command === "stage_worker_attachments")) return;
     if (live.id === "main" && frame.type !== "response" && frame.type !== "ready")
       this.headActivityAt = performance.now();
-    // Managed host_message_update_activity ticks contribute only this heartbeat.
     live.lastActivity = Date.now();
     if (frame.type === "agent_start" || frame.type === "agent_end" || frame.type === "message_end"
       || frame.type === "prompt_result" || frame.type === "session_settled") {
@@ -9604,7 +9602,7 @@ export class Superagent {
       // Reconcile every recovered settlement, even with an earlier completed
       // receipt. Reads can overlap a continuation's terminal events; only a
       // stable lifecycle version and its journal establish the final owned run.
-      const entries = successful(await requestRecoveryJournal(live.connection, live.journalCursorVersion), "recover native lane result").entries;
+      const entries = successful(await live.connection.request({ type: "get_entries" }), "recover native lane result").entries;
       if (!Array.isArray(entries)) throw new Error("Native lane recovery receipts are unavailable");
       if (!this.current(live) || live.preparing || live.input !== input || admissions.length !== live.admitted.size
         || live.nativeVersion !== nativeVersion) return;

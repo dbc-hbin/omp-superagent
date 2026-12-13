@@ -40,31 +40,50 @@ test("adapter correlation times out without replay and still observes a late ori
   } finally { channel.destroy(); }
 });
 
-test("adapter preserves pending lines when a frame listener feeds another fragment synchronously", () => {
+test("SDK input preserves frame order when a listener feeds another fragment", async () => {
   const input = new PassThrough();
   const channel = new HostChannel(input, new PassThrough());
   const ids: string[] = [];
+  const finished = Promise.withResolvers<void>();
   channel.on("frame", ({ id }) => {
     ids.push(id);
-    if (id === "first") input.emit("data", "four");
+    if (id === "first") {
+      input.write("four");
+      input.write('th🙂"}\n');
+    }
+    if (id === "fourth🙂") finished.resolve();
   });
   try {
-    input.emit("data", '{"id":"fir');
-    input.emit("data", 'st"}\n\n{"id":"second"}\n{"id":"');
-    input.emit("data", 'th🙂"}\n');
+    input.write('{"id":"fir');
+    input.write('st"}\n\n{"id":"second"}\n{"id":"');
+    await finished.promise;
     expect(ids).toEqual(["first", "second", "fourth🙂"]);
   } finally { channel.destroy(); }
 });
 
-test("adapter checks the whole UTF-8 backlog before emitting its first complete line", async () => {
+test("SDK input closes on an oversized UTF-8 record after delivering earlier complete frames", async () => {
   const input = new PassThrough();
   const channel = new HostChannel(input, new PassThrough());
   const frames: unknown[] = [];
   channel.on("frame", value => frames.push(value));
-  const failed = once(input, "error");
-  input.emit("data", '{"id":"pending"}\n' + "한".repeat(Math.ceil(MAX_RPC_REASSEMBLED_BYTES / 3)));
-  expect((await failed)[0].message).toBe("Host frame backlog exceeded its bound");
-  expect(frames).toEqual([]);
+  input.write('{"id":"complete"}\n' + "한".repeat(Math.ceil(MAX_RPC_REASSEMBLED_BYTES / 3)));
+  await channel.exited;
+  expect(input.destroyed).toBe(true);
+  expect(frames).toEqual([{ id: "complete" }]);
+});
+
+test("a truncated final response cannot settle a request at EOF", async () => {
+  for (const newline of [true, false]) {
+    const input = new PassThrough();
+    const channel = new HostChannel(input, new PassThrough());
+    const pending = channel.request({ type: "get_state" }, "final-response");
+    const result = { type: "response", id: "final-response", success: true };
+    input.end(JSON.stringify(result) + (newline ? "\n" : ""));
+    if (newline) expect(await pending).toEqual(result);
+    else await expect(pending).rejects.toThrow("Host disconnected");
+    await channel.exited;
+    channel.destroy();
+  }
 });
 
 test("adapter emits and reassembles intact public protocol-v2 chunks", async () => {
@@ -381,19 +400,19 @@ test.each([true, false])("CLI sends shutdown only on the connection matching the
   expect(host.connections).toBe(1);
 });
 
-test("managed attachment to a verified owner without activity projection preserves its native event filter", async () => {
+test("managed attachment to a verified owner preserves its native event filter", async () => {
   const host = await fixture(undefined, path.resolve(import.meta.dir, "fixtures/managed-super"));
-  const connection = await HostConnection.connectForActivity(host.socketPath);
+  const connection = await HostConnection.connectManaged(host.socketPath);
   cleanups.push(() => connection.close());
   expect((await connection.client.getState()).sessionFile).toBe(host.sessionFile);
   expect(host.received.map(frame => frame.type)).toEqual([
-    "negotiate_protocol", "get_state", "get_host_admission", "get_state",
+    "negotiate_protocol", "get_state", "get_state",
   ]);
 });
 
 test("an owner without a superkit load receipt remains inspectable but cannot accept managed work", async () => {
   const host = await fixture();
-  await expect(HostConnection.connectForActivity(host.socketPath)).rejects.toThrow("has not verified its omp-superkit extension");
+  await expect(HostConnection.connectManaged(host.socketPath)).rejects.toThrow("has not verified its omp-superkit extension");
   const connection = await HostConnection.connect(host.socketPath);
   cleanups.push(() => connection.close());
   expect((await connection.client.getState()).sessionFile).toBe(host.sessionFile);
@@ -545,7 +564,7 @@ function options(root: string): HostOptions {
   };
 }
 
-test("managed activity projection does not withhold snapshots from a later plain RpcClient subscriber", async () => {
+test("managed and plain RpcClient subscribers receive the same stock snapshots and event filter", async () => {
   const root = await directory(true);
   const launch = options(root);
   const messageId = "msg-1";
@@ -590,7 +609,7 @@ await stockHostFixture({
 });
 `);
   await startFixtureHost(launch);
-  const managed = await HostConnection.connectForActivity(launch.socketPath);
+  const managed = await HostConnection.connectManaged(launch.socketPath);
   cleanups.push(() => managed.close());
   const plain = await HostConnection.connect(launch.socketPath);
   cleanups.push(() => plain.close());
@@ -613,26 +632,23 @@ await stockHostFixture({
       .then(() => seen).finally(off);
   };
   const emit = async (id: string) => {
-    const [compact, full, receipt] = await Promise.all([
+    const [managedFrames, plainFrames, receipt] = await Promise.all([
       watch(managed),
       watch(plain),
       managed.request({ type: "get_projection_fixture" }, id),
     ]);
     expect(receipt).toMatchObject({ id, success: true, data: { emitted: true } });
-    return { compact, full };
+    return { managedFrames, plainFrames };
   };
-  const managedFrames = [started, { type: "host_message_update_activity", messageId },
-    notice, done, ended, terminal, settled];
-  expect(await emit("projection-default")).toEqual({ compact: managedFrames, full: nativeFrames });
+  expect(await emit("stock-default")).toEqual({ managedFrames: nativeFrames, plainFrames: nativeFrames });
 
-  // Explicit stock filters still belong to the native publisher. The reset
-  // acknowledges native state and does not reset the private peer projection.
+  // Explicit filters and their reset belong to the native publisher.
   expect(await plain.client.setEventFilter(["message_end"])).toEqual(["message_end"]);
   expect(sdkUpdates).toEqual([update, done]);
   const filtered = [notice, ended, settled];
-  expect(await emit("projection-stock-filtered")).toEqual({ compact: filtered, full: filtered });
+  expect(await emit("stock-filtered")).toEqual({ managedFrames: filtered, plainFrames: filtered });
   expect(await plain.client.setEventFilter(null)).toBeNull();
-  expect(await emit("projection-stock-reset")).toEqual({ compact: managedFrames, full: nativeFrames });
+  expect(await emit("stock-reset")).toEqual({ managedFrames: nativeFrames, plainFrames: nativeFrames });
 }, 60_000);
 
 test("buildHostArgs keeps explicit persistence, native RPC UI, cwd, extension, and scoped configuration", async () => {

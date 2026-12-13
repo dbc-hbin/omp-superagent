@@ -39,12 +39,15 @@ function authDb(dir: string): Database {
 }
 
 test.each([
-  ["default", ".omp/agent", false, false, false],
-  ["explicit agent override despite XDG", "custom/agent", false, true, true],
-  ["default XDG", "xdg/omp", false, true, false],
-  ["named profile in XDG", "xdg/omp/profiles/fixture", true, true, false],
-  ["named profile without XDG profile directory", ".omp/profiles/fixture/agent", true, true, false],
-] as const)("worker refuses command-backed auth in the effective %s database", (_location, folder, named, xdg, override) => {
+  ["default", ".omp/agent", {}, false, false],
+  ["explicit agent override despite XDG", "custom/agent", {}, true, true],
+  ["default XDG", "xdg/omp", {}, true, false],
+  ["named profile in XDG", "xdg/omp/profiles/fixture", { OMP_PROFILE: "fixture" }, true, false],
+  ["named profile without XDG profile directory", ".omp/profiles/fixture/agent", { OMP_PROFILE: "fixture" }, true, false],
+  ["legacy named profile", ".omp/profiles/fixture/agent", { PI_PROFILE: " fixture " }, false, false],
+  ["explicit default before legacy profile", ".omp/agent", { OMP_PROFILE: "", PI_PROFILE: "fixture" }, false, false],
+  ["canonical profile before legacy profile", ".omp/profiles/fixture/agent", { OMP_PROFILE: "fixture", PI_PROFILE: "other" }, false, false],
+] as const)("worker refuses command-backed auth in the effective %s database", (_location, folder, profileEnv, xdg, override) => {
   const { home, key, launch, marker } = fixture();
   if (xdg) mkdirSync(join(home, "xdg", "omp"), { recursive: true });
   using db = authDb(join(home, folder));
@@ -52,7 +55,7 @@ test.each([
     ["fixture-provider", "api_key", JSON.stringify({ key, source: "login" })]);
 
   expect(() => launch({
-    ...(named ? { OMP_PROFILE: "fixture" } : {}),
+    ...profileEnv,
     ...(xdg ? { XDG_DATA_HOME: join(home, "xdg") } : {}),
     ...(override ? { PI_CODING_AGENT_DIR: join(home, folder) } : {}),
   })).toThrow(/^Worker profile does not allow command-backed auth credentials$/);

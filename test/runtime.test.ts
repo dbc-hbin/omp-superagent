@@ -1666,7 +1666,13 @@ describe("remote lane ownership", () => {
           throw error;
         }
       };
-      const deliver = (frame: Record<string, unknown>) => { incoming.write(`${JSON.stringify(frame)}\n`); };
+      const deliver = async (frame: Record<string, unknown>) => {
+        const serialized = JSON.stringify(frame);
+        const observed = Promise.withResolvers<Record<string, unknown>>();
+        channel.once("frame", observed.resolve);
+        incoming.write(`${serialized}\n`);
+        expect(await whileWorkerUploadHeld(observed.promise)).toEqual(JSON.parse(serialized));
+      };
       try {
         if (goal) await expect(f.runtime.resume(f.lane.id, input.id)).rejects.toBeInstanceOf(HostRequestTimeout);
         else {
@@ -1679,20 +1685,20 @@ describe("remote lane ownership", () => {
         expect(f.store.input(inputId)?.state).toBe("uncertain");
         const refused = workerRefusal(commandType, id, goal ? "worker_checkout_unverified" : "worker_admission_fenced");
         f.main.emit(refused);
-        deliver({ ...refused, id: `${id}-other` });
-        deliver({ ...refused, command: goal ? "prompt" : "goal" });
-        deliver({ ...refused, workerDispatch: undefined });
-        if (goal) deliver({ type: "prompt_result", id, status: "aborted", agentInvoked: true, sessionSettled: true });
+        await deliver({ ...refused, id: `${id}-other` });
+        await deliver({ ...refused, command: goal ? "prompt" : "goal" });
+        await deliver({ ...refused, workerDispatch: undefined });
+        if (goal) await deliver({ type: "prompt_result", id, status: "aborted", agentInvoked: true, sessionSettled: true });
         expect(f.store.input(inputId)?.state).toBe("uncertain");
         const generation = f.store.input(inputId)?.generation;
         if (generation == null) throw new Error("Expected the admitted worker generation");
         expect(f.store.updateLane(f.lane.id, generation, { sessionId: "another-session" })).toBe(true);
-        deliver(refused);
+        await deliver(refused);
         expect(f.store.input(inputId)?.state).toBe("uncertain");
         expect(f.store.updateLane(f.lane.id, generation, { sessionId: f.host.state.sessionId })).toBe(true);
         f.host.request = request;
-        deliver(refused);
-        deliver(refused);
+        await deliver(refused);
+        await deliver(refused);
         expect(f.store.input(inputId)?.state).toBe("cancelled");
         expect(wire).toMatchObject([{ id, type: commandType }]);
         expect(f.host.prompts).toHaveLength(1);
@@ -5291,7 +5297,8 @@ describe("same-HEAD evidence recovery", () => {
     const progressAt = startedAt + HEAD_STALL_MS - 60_000;
     const clock = spyOn(performance, "now").mockReturnValue(progressAt);
     try {
-      main.emit({ type: "host_message_update_activity" });
+      main.emit({ type: "message_update", messageId: "active-reply",
+        assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "progress" } });
       main.state.isStreaming = false;
       main.state.isSettled = true;
       clock.mockReturnValue(startedAt + HEAD_STALL_MS + 60_000);
@@ -20683,14 +20690,12 @@ describe("HEAD hibernation attestation", () => {
 });
 
 describe("preset role watcher and HEAD rotation threshold", () => {
-  test("syncPresetRoles uses debounced fs.watch without polling when healthy", async () => {
+  test("native file polling debounces source edits without reloading unchanged files", async () => {
     const watchDir = realpathSync(mkdtempSync("/tmp/sa-preset-watch-"));
     const configFile = join(watchDir, "config.yml");
     writeFileSync(configFile, "modelRoles: {}\n");
     let calls = 0;
     const synced = Promise.withResolvers<void>();
-    const now = Date.now();
-    const clock = spyOn(Date, "now").mockReturnValue(now);
     const { runtime } = fixture(3, undefined, {
       presetRolePaths: () => [configFile],
       syncPresetRoles: async () => {
@@ -20702,9 +20707,8 @@ describe("preset role watcher and HEAD rotation threshold", () => {
       await runtime.start();
       // 1 initial sync in initializeHead + 1 post-watcher reconcile.
       expect(calls).toBe(2);
-      // Advancing past 30s and 120s must not trigger periodic polling while fs.watch is active.
-      clock.mockReturnValue(now + 130_000);
-      await Bun.sleep(30);
+      // Native stat polls do not reload an unchanged configuration.
+      await Bun.sleep(1_100);
       expect(calls).toBe(2);
 
       // Burst writes on the watched file coalesce into a single debounced sync.
@@ -20717,18 +20721,16 @@ describe("preset role watcher and HEAD rotation threshold", () => {
       await Bun.sleep(200);
       expect(calls).toBe(3);
     } finally {
-      clock.mockRestore();
       await runtime.stop();
       rmSync(watchDir, { recursive: true, force: true });
     }
   }, 10_000);
 
-  test("falls back to slow poll when fs.watch is unavailable and guards watch sync during restartFence", async () => {
+  test("slow reconciliation remains available without source paths and respects restartFence", async () => {
     let calls = 0;
     const now = Date.now();
     const clock = spyOn(Date, "now").mockReturnValue(now);
     const { runtime, config, store, main } = fixture(3, undefined, {
-      presetRolePaths: () => ["/tmp/sa-nonexistent-preset-dir-999999/config.yml"],
       syncPresetRoles: async () => { calls++; },
     });
     try {
@@ -20759,7 +20761,7 @@ describe("preset role watcher and HEAD rotation threshold", () => {
     }
   });
 
-  test("retains fallback and wakes when a missing project .omp directory is created alongside an existing global dir", async () => {
+  test("native file polling observes a missing project directory and its later edits", async () => {
     const root = realpathSync(mkdtempSync("/tmp/sa-preset-mixed-"));
     const globalDir = join(root, "global");
     mkdirSync(globalDir);
@@ -20770,8 +20772,6 @@ describe("preset role watcher and HEAD rotation threshold", () => {
     writeFileSync(globalConfig, "modelRoles: {}\n");
     let calls = 0;
     const synced = Promise.withResolvers<void>();
-    const now = Date.now();
-    const clock = spyOn(Date, "now").mockReturnValue(now);
     const { runtime } = fixture(3, undefined, {
       presetRolePaths: () => [globalConfig, projectConfig],
       syncPresetRoles: async () => {
@@ -20782,24 +20782,15 @@ describe("preset role watcher and HEAD rotation threshold", () => {
     try {
       await runtime.start();
       expect(calls).toBe(2);
-      // Mixed coverage (global exists, project .omp missing) retains fallback polling.
-      clock.mockReturnValue(now + 120_000);
-      (runtime as unknown as { observePresetRoles(): void }).observePresetRoles();
-      await Bun.sleep(20);
-      expect(calls).toBe(3);
-
-      // Creating .omp and .omp/config.yml later wakes the ancestor watcher and arms .omp directly.
+      // The stock poll follows the path even before its parent exists.
       mkdirSync(projectOmp);
       writeFileSync(projectConfig, "modelRoles:\n  slow: a\n");
       await synced.promise;
       await Bun.sleep(200);
       const countAfterCreate = calls;
-      expect(countAfterCreate).toBeGreaterThanOrEqual(4);
+      expect(countAfterCreate).toBe(3);
 
-      // Once .omp exists and is watched, fallback polling turns off while subsequent edits still trigger.
-      clock.mockReturnValue(now + 300_000);
-      (runtime as unknown as { observePresetRoles(): void }).observePresetRoles();
-      await Bun.sleep(20);
+      await Bun.sleep(600);
       expect(calls).toBe(countAfterCreate);
 
       const edited = Promise.withResolvers<void>();
@@ -20809,13 +20800,12 @@ describe("preset role watcher and HEAD rotation threshold", () => {
       expect(calls).toBeGreaterThan(prevCalls);
       edited.resolve();
     } finally {
-      clock.mockRestore();
       await runtime.stop();
       rmSync(root, { recursive: true, force: true });
     }
   }, 10_000);
 
-  test("watches every hop in a cross-directory symlink chain and rebinds after a retarget", async () => {
+  test("native file polling follows cross-directory symlink chains and retargets", async () => {
     const root = realpathSync(mkdtempSync("/tmp/sa-preset-symlink-"));
     const linkDir = join(root, "agent");
     const bridgeDir = join(root, "bridge");
@@ -20907,18 +20897,8 @@ describe("preset role watcher and HEAD rotation threshold", () => {
         throw new Error("persistent failure");
       },
     });
-    // Freeze the stat timestamps across a real same-size in-place write. This
-    // reproduces the ambiguous FSEvents boundary on any filesystem.
-    const originalStat = fs.statSync;
-    const { mtimeNs, ctimeNs } = originalStat(configFile, { bigint: true });
-    const stat = spyOn(fs, "statSync").mockImplementation(new Proxy(originalStat, {
-      apply(target, _receiver, [path, options]: Parameters<typeof originalStat>) {
-        const info = target(path, options);
-        if (path === configFile && info && "mtimeNs" in info) Object.assign(info, { mtimeNs, ctimeNs });
-        return info;
-      },
-    }));
-    const watch = spyOn(fs, "watch");
+    const initialStat = fs.statSync(configFile);
+    const watch = spyOn(fs, "watchFile");
     const nextTurn = setImmediate;
     const advance = async (ms: number) => {
       jest.advanceTimersByTime(ms);
@@ -20930,10 +20910,10 @@ describe("preset role watcher and HEAD rotation threshold", () => {
       expect(seen).toEqual(["v1", "v1"]); // Initial sync and post-watch reconciliation.
       for (const delay of [100, 200, 400]) await advance(delay);
       expect(seen).toEqual(Array(5).fill("v1"));
-      const notify = watch.mock.calls.find(([path]) => path === watchDir)?.at(-1);
+      const notify = watch.mock.calls.find(([path]) => path === configFile)?.at(-1);
       if (typeof notify !== "function") throw new Error("Missing preset configuration watch callback");
-      // A watch event can name the current file even when no configuration changed.
-      notify("rename", basename(configFile));
+      // An unchanged native stat poll cannot renew the retry budget.
+      notify(initialStat, initialStat);
       await advance(150);
       expect(seen).toEqual(Array(5).fill("v1"));
       await advance(650);
@@ -20943,25 +20923,27 @@ describe("preset role watcher and HEAD rotation threshold", () => {
       expect(errors).toHaveLength(7);
 
       writeFileSync(configFile, "v2");
-      notify("change", basename(configFile));
+      notify(fs.statSync(configFile), initialStat);
       await advance(150);
       expect(seen).toEqual([...Array(7).fill("v1"), "v2"]);
       await advance(100);
       expect(seen).toEqual([...Array(7).fill("v1"), "v2", "v2"]); // Fresh retry budget.
       expect(errors).toHaveLength(9);
 
-      // Permission changes can affect reconciliation even when the source is
-      // still readable. Wake it before the next retry without editing bytes.
+      // Mode-only changes are outside native pollFile's mtime/size/inode
+      // contract. The slow reconciliation still observes them.
       fs.chmodSync(configFile, 0o400);
-      notify("change", basename(configFile));
-      await advance(150);
+      const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 120_000);
+      try {
+        (runtime as unknown as { observePresetRoles(): void }).observePresetRoles();
+        await advance(0);
+      } finally { clock.mockRestore(); }
       expect(seen).toEqual([...Array(7).fill("v1"), "v2", "v2", "v2"]);
     } finally {
       try { await runtime.stop(); }
       finally {
         jest.useRealTimers();
         watch.mockRestore();
-        stat.mockRestore();
         rmSync(watchDir, { recursive: true, force: true });
       }
     }
@@ -20979,20 +20961,23 @@ describe("preset role watcher and HEAD rotation threshold", () => {
         return "deferred";
       },
     }, { canWrite: () => true, report: () => {} });
-    const watch = spyOn(fs, "watch");
+    const initialStat = fs.statSync(configFile);
+    const watch = spyOn(fs, "watchFile");
+    const unwatch = spyOn(fs, "unwatchFile");
     jest.useFakeTimers();
     try {
       const idleTimers = jest.getTimerCount();
       await sync.start();
       expect(seen).toBe("v1");
-      const notify = watch.mock.calls.find(([path]) => path === watchDir)?.at(-1);
+      const notify = watch.mock.calls.find(([path]) => path === configFile)?.at(-1);
       if (typeof notify !== "function") throw new Error("Missing preset configuration watch callback");
       writeFileSync(configFile, "v2");
-      notify("change", basename(configFile));
+      notify(fs.statSync(configFile), initialStat);
       expect(sync.pendingWork).toBe(true);
       expect(jest.getTimerCount()).not.toBe(idleTimers);
 
       sync.stop();
+      expect(unwatch).toHaveBeenCalledWith(configFile, notify);
       expect(jest.getTimerCount()).toBe(idleTimers);
       jest.advanceTimersByTime(1_600);
       await sync.pending;
@@ -21006,6 +20991,7 @@ describe("preset role watcher and HEAD rotation threshold", () => {
       sync.stop();
       jest.useRealTimers();
       watch.mockRestore();
+      unwatch.mockRestore();
       rmSync(watchDir, { recursive: true, force: true });
     }
   });
@@ -21071,7 +21057,7 @@ describe("preset role watcher and HEAD rotation threshold", () => {
 
       clock.mockReturnValue(now + 360_000);
       observe();
-      expect(attempts).toBe(8);
+      expect(attempts).toBe(9); // Slow reconciliation continues after availability recovers.
     } finally {
       clock.mockRestore();
       await runtime.stop();
@@ -21079,7 +21065,7 @@ describe("preset role watcher and HEAD rotation threshold", () => {
     }
   }, 10_000);
 
-  test("rebinds watchers when a watched .omp directory or intermediate symlink is replaced", async () => {
+  test("native file polling follows replacement directories and intermediate symlinks", async () => {
     const root = realpathSync(mkdtempSync("/tmp/sa-preset-replace-"));
     const ompDir = join(root, ".omp");
     const ompOld = join(root, ".omp.old");

@@ -1,20 +1,29 @@
-//! Test executable for the same source compiled into Gateway and Host owner.
+//! Test the SDK journal bridge and the owner's actual receipt publisher.
 //! This is a Cargo example, not a packaged command.
 #[path = "../src/exit_receipt.rs"]
 mod exit_receipt;
-#[path = "../../native-journal/format.rs"]
-mod journal_format;
-#[path = "../../native-journal/header.rs"]
-mod journal_header;
-#[path = "../../native-journal/scan.rs"]
-mod journal_scan;
 
-use std::{env, io, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{env, io, path::PathBuf, process::{ExitCode, Stdio}, sync::Arc};
 
 use anyhow::{Context as _, bail};
 use exit_receipt::{ExitProof, ExitVerification, ExitingHost};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::{io::AsyncWriteExt, process::Command};
+
+async fn sdk(operation: &str, input: &impl Serialize) -> anyhow::Result<Value> {
+    let mut child = Command::new(env::var_os("OMP_TEST_BUN").context("Missing fixture Bun")?)
+        .arg("--no-env-file").arg("--no-install")
+        .arg(env::var_os("OMP_TEST_JOURNAL_HELPER").context("Missing fixture SDK helper")?).arg(operation)
+        .current_dir("/").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .kill_on_drop(true).spawn()?;
+    let mut stdin = child.stdin.take().context("Missing fixture stdin")?;
+    stdin.write_all(&serde_json::to_vec(input)?).await?;
+    drop(stdin);
+    let output = child.wait_with_output().await?;
+    anyhow::ensure!(output.status.success(), "SDK journal operation failed");
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,7 +46,7 @@ async fn run() -> anyhow::Result<bool> {
     let session_file = args.next().context("Missing fixture journal path")?;
     match operation.as_str() {
         "session-id" => {
-            let id = journal_header::read_session_id(session_file.as_ref())?;
+            let id = sdk("journal", &serde_json::json!({ "path": session_file })).await?;
             println!("{}", serde_json::to_string(&id)?);
             Ok(true)
         }
@@ -60,7 +69,9 @@ async fn run() -> anyhow::Result<bool> {
                 expected_observations: input.expected_observations.into_iter()
                     .map(|(id, frame)| (id, Arc::new(frame))).collect(),
             };
-            Ok(exit.verify_and_publish(&socket_path).await? == ExitProof::Verified)
+            Ok(exit.verify_and_publish(&socket_path, |input| async move {
+                sdk("verify-exit", &input).await
+            }).await? == ExitProof::Verified)
         }
         _ => bail!("Unknown fixture operation"),
     }

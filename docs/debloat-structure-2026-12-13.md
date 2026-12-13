@@ -1,5 +1,10 @@
 # Structural consolidation of SDK helpers and delivery outcomes
 
+Historical snapshot through `e9b3cc8`. The subsequent
+[SDK history audit and migration](debloat-sdk-history-2026-12-13.md) replaces
+the preset and simple FIFO decisions below with verified public-SDK adapters
+and records the current cumulative counts.
+
 Base: `5db5ce9fb08e129c96f6a4547a51d6d8ce523aed`.
 Worktree: `/Users/hanbinnoh/Documents/omp-superagent-debloat`.
 Branch: `debloat/moonshot-20261213`. Date: 2026-12-13.

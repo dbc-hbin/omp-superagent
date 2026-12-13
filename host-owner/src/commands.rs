@@ -1,16 +1,13 @@
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::{Deserialize as _, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, watch};
 
 use crate::{
-    model_journal,
     owner::{Barrier, GoalResume, Operation, Owner, ReplyVoice, data},
-    projection::MessageUpdates,
-    recovery_journal,
-    transport::{Channel, Error, LONG_TIMEOUT, Packet, Result, new_id},
+    transport::{Channel, Error, LONG_TIMEOUT, Result, new_id},
     worker_attachments, worker_rpc,
 };
 
@@ -19,12 +16,6 @@ struct Command {
     id: String,
     name: String,
     reply_voice: Option<Value>,
-    journal_projection: Option<JournalProjection>,
-}
-
-enum JournalProjection {
-    Model(Value),
-    Recovery(recovery_journal::Scope),
 }
 
 enum WorkerDispatchRefusal {
@@ -125,30 +116,6 @@ impl Command {
         response.insert("type".to_owned(), json!("response"));
         response.insert("command".to_owned(), json!(self.name));
         response.insert("id".to_owned(), json!(self.id));
-        if let Some(projection) = self.journal_projection.as_ref()
-            && response.get("success").and_then(Value::as_bool) == Some(true)
-        {
-            // Honor the limit on the original, re-correlated response before
-            // making it smaller. Keep overflow handling in the codec.
-            let packet = Packet::new(Value::Object(response))?;
-            if packet.bytes() - 1 > peer.max_response_bytes()? {
-                return peer.send_packet(packet);
-            }
-            let mut frame = Arc::unwrap_or_clone(packet.frame);
-            match projection {
-                JournalProjection::Model(query) => {
-                    if let Some(query) = model_journal::Query::parse(query) {
-                        frame["data"] = model_journal::project(&frame["data"], query);
-                    }
-                }
-                JournalProjection::Recovery(scope) => {
-                    if let Some(data) = frame.get_mut("data") {
-                        recovery_journal::project(data, scope);
-                    }
-                }
-            }
-            return peer.send(frame);
-        }
         peer.send(Value::Object(response))
     }
 
@@ -168,7 +135,6 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel, peer_id: &
         id,
         name,
         reply_voice: None,
-        journal_projection: None,
     };
     let worker = owner.is_worker();
     let worker_work = command.worker_work(worker);
@@ -275,21 +241,6 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel, peer_id: &
                 json!({"success": true, "data": {"protocolVersion": 2}}),
             );
         }
-        "set_host_message_updates" => {
-            let Ok(mode) = MessageUpdates::deserialize(&command.frame["messageUpdates"]) else {
-                return command.respond(
-                    peer,
-                    json!({"success": false, "error": "Unsupported owned Host message update mode"}),
-                );
-            };
-            // The state lock also guards fanout: the new projection cannot
-            // enter this peer's write queue ahead of its acknowledgement.
-            command.respond(
-                peer,
-                json!({"success": true, "data": {"messageUpdates": mode}}),
-            )?;
-            return peer.set_message_updates(mode);
-        }
         "get_host_admission" => {
             let pending: Vec<_> = state
                 .goal_resumes
@@ -302,15 +253,9 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel, peer_id: &
                     })
                 })
                 .collect();
-            let mut data = json!({
+            let data = json!({
                 "fenced": state.fenced(), "generation": state.generation, "pendingGoalResumes": pending,
             });
-            if command.frame["messageUpdateCapability"] == true {
-                data["messageUpdates"] = json!(MessageUpdates::Activity);
-                data["modelJournalVersion"] = json!(1);
-                data["recoveryJournalVersion"] = json!(1);
-                data["recoveryJournalCursor"] = json!(true);
-            }
             return command.respond(peer, json!({"success": true, "data": data}));
         }
         _ => {}
@@ -555,7 +500,6 @@ fn allows_pr_review(command: &Command) -> bool {
                 && selectors.iter().all(|key| worker_rpc::model_id(&command.frame[*key]))
         }),
         "negotiate_protocol"
-        | "set_host_message_updates"
         | "get_host_admission"
         | "get_state"
         | "get_journal_cursor"
@@ -776,21 +720,6 @@ async fn execute(
                 .observations_flushed()
                 .await
                 .map_err(|_| Error::Unavailable("Durable native observations are unavailable"))?;
-            if let Some(fields) = command.frame.as_object_mut() {
-                if let Some(query) = fields.remove(model_journal::FIELD) {
-                    if fields.keys().any(|key| !matches!(key.as_str(), "type" | "id"))
-                        || model_journal::Query::parse(&query).is_none()
-                    {
-                        return Err(Error::Unavailable("Invalid native model journal projection"));
-                    }
-                    command.journal_projection = Some(JournalProjection::Model(query));
-                } else if let Some(query) = fields.remove(recovery_journal::FIELD) {
-                    let scope = recovery_journal::Scope::parse(&query)
-                        .filter(|_| fields.keys().all(|key| matches!(key.as_str(), "type" | "id")))
-                        .ok_or(Error::Unavailable("Invalid native recovery journal projection"))?;
-                    command.journal_projection = Some(JournalProjection::Recovery(scope));
-                }
-            }
         }
         _ => {}
     }

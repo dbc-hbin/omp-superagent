@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { getAgentDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, Serial } from "@oh-my-pi/pi-utils";
 import { getAgentDbPath } from "@oh-my-pi/pi-utils/dirs";
 import { authorizeRoute, type Config } from "../config/config";
 import { routeKey, type InputRecord, type Route, type StorePort } from "../contracts";
@@ -45,7 +45,7 @@ type AttachmentAdmission = {
   readonly canPublish: () => boolean;
 };
 
-type TransferQueue = { readonly ownerRequestId: InputRecord["requestId"] | undefined; tail: Promise<void>; pending: number;
+type TransferQueue = { readonly ownerRequestId: InputRecord["requestId"] | undefined; readonly serial: Serial; pending: number;
   readonly attempted: Set<string> };
 
 export class ResultAttachments {
@@ -158,7 +158,7 @@ export class ResultAttachments {
     const ownerRequestId = run.input?.requestId;
     const existing = this.workerQueues.get(run);
     const queue = existing && existing.ownerRequestId === ownerRequestId ? existing
-      : { ownerRequestId, tail: Promise.resolve(), pending: 0, attempted: new Set<string>() };
+      : { ownerRequestId, serial: new Serial(), pending: 0, attempted: new Set<string>() };
     if (queue !== existing) this.workerQueues.set(run, queue);
     if (queue.attempted.has(id) || queue.attempted.size >= WORKER_RESULT_LIMIT) return;
     queue.attempted.add(id);
@@ -209,9 +209,7 @@ export class ResultAttachments {
         }
       }
     };
-    const done = queue.tail.then(transfer).catch((error: unknown) => this.delivery.report(error)).finally(() => queue.pending--);
-    queue.tail = done;
-    return done;
+    return queue.serial.run(() => transfer().catch((error: unknown) => this.delivery.report(error)).finally(() => queue.pending--));
   }
 
   clearStarts(run: AttachmentRun): void { this.starts.delete(run); }
