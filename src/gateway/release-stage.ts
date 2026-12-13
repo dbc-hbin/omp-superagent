@@ -160,21 +160,17 @@ async function verifyPayload(root: string): Promise<void> {
     throw new Error("Unsupported release platform");
   await regularFile(root, "src/cli.ts");
   const platform = `${os}-${arch}`;
-  for (const [relative, executable] of [
-    [`gateway/bin/omp-gateway-${platform}`, true],
-    [`host-owner/bin/omp-host-owner-${platform}`, true],
-    [`host-owner/bin/omp-head-core-${platform}.${os === "darwin" ? "dylib" : "so"}`, false],
-  ] as const) {
+  for (const relative of [`gateway/bin/omp-gateway-${platform}`, `host-owner/bin/omp-host-owner-${platform}`]) {
     const { path } = await regularFile(root, relative);
-    if (executable) await access(path, constants.X_OK);
+    await access(path, constants.X_OK);
     const header = Buffer.alloc(20);
     await using file = await open(path, "r");
     const { bytesRead } = await file.read(header, 0, header.length, 0);
     const kind = os === "darwin" ? header.readUInt32LE(12) : header.readUInt16LE(16);
     const valid = os === "darwin"
-      ? header.readUInt32LE(0) === 0xfeedfacf && header.readUInt32LE(4) === (arch === "arm64" ? 0x0100000c : 0x01000007) && kind === (executable ? 2 : 6)
+      ? header.readUInt32LE(0) === 0xfeedfacf && header.readUInt32LE(4) === (arch === "arm64" ? 0x0100000c : 0x01000007) && kind === 2
       : header.readUInt32LE(0) === 0x464c457f && header[4] === 2 && header[5] === 1 &&
-        header.readUInt16LE(18) === (arch === "arm64" ? 183 : 62) && (kind === 3 || (executable && kind === 2));
+        header.readUInt16LE(18) === (arch === "arm64" ? 183 : 62) && (kind === 3 || kind === 2);
     if (bytesRead !== header.length || !valid) throw new Error(`Invalid native release payload for ${platform}: ${relative}`);
   }
 }

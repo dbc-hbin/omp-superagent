@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use futures_util::FutureExt;
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -351,27 +350,8 @@ impl Inner {
 
     pub(super) async fn destination(&self, route: &Route) -> Result<Channel, EffectError> {
         self.assert_route(route).await?;
-        let key = route.physical();
-        let flight = {
-            let mut flights = self.destinations.lock().await;
-            flights.retain(|_, flight| flight.peek().is_none());
-            flights
-                .entry(key)
-                .or_insert_with(|| {
-                    let api = self.api.clone();
-                    let channel_id = route.channel_id.clone();
-                    async move {
-                        let ChannelResult { channel } = api
-                            .call("conversations.info", json!({ "channel": channel_id }))
-                            .await?;
-                        Ok(channel)
-                    }
-                    .boxed()
-                    .shared()
-                })
-                .clone()
-        };
-        let channel = flight.await?;
+        let ChannelResult { channel } = self.api
+            .call("conversations.info", json!({"channel":route.channel_id})).await?;
         if channel.id != route.channel_id
             || channel.is_mpim == Some(true)
             || channel.is_archived == Some(true)

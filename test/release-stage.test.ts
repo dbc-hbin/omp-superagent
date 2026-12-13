@@ -14,7 +14,6 @@ const assetUrl = "https://release-assets.githubusercontent.com/github-production
 const platform = `${process.platform}-${process.arch}`;
 const gateway = `gateway/bin/omp-gateway-${platform}`;
 const owner = `host-owner/bin/omp-host-owner-${platform}`;
-const headCore = `host-owner/bin/omp-head-core-${platform}.${process.platform === "darwin" ? "dylib" : "so"}`;
 const temporary: string[] = [];
 const source = new URL("../src/", import.meta.url);
 
@@ -42,17 +41,17 @@ function mockFetch(implementation: (...args: Parameters<typeof fetch>) => Promis
   return spyOn(globalThis, "fetch").mockImplementation(Object.assign(implementation, { preconnect: fetch.preconnect }));
 }
 
-function nativeHeader(executable: boolean) {
+function nativeHeader() {
   const data = Buffer.alloc(32);
   if (process.platform === "darwin") {
     data.writeUInt32LE(0xfeedfacf, 0);
     data.writeUInt32LE(process.arch === "arm64" ? 0x0100000c : 0x01000007, 4);
-    data.writeUInt32LE(executable ? 2 : 6, 12);
+    data.writeUInt32LE(2, 12);
   } else {
     data.writeUInt32LE(0x464c457f, 0);
     data[4] = 2;
     data[5] = 1;
-    data.writeUInt16LE(executable ? 2 : 3, 16);
+    data.writeUInt16LE(2, 16);
     data.writeUInt16LE(process.arch === "arm64" ? 183 : 62, 18);
   }
   return data;
@@ -85,9 +84,8 @@ function fixtureFiles(options: FixtureOptions) {
     ["package.json", JSON.stringify({ name: "omp-superagent", version: options.version ?? version,
       engines: { bun: ">=1.4.4" }, ...options.manifest }), 0o644],
     ["src/cli.ts", options.cli ?? "export {};\n", 0o644],
-    [gateway, nativeHeader(true), options.mode ?? 0o755],
-    [owner, nativeHeader(true), 0o755],
-    [headCore, nativeHeader(false), 0o644],
+    [gateway, nativeHeader(), options.mode ?? 0o755],
+    [owner, nativeHeader(), 0o755],
   ] as const;
 }
 

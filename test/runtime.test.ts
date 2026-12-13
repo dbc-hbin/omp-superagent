@@ -1136,6 +1136,7 @@ describe("remote lane ownership", () => {
   function remoteFixture(options: {
     loseOpenAcknowledgement?: boolean; delayFirstOpen?: boolean; busy?: boolean; stream?: boolean; verifyExit?: boolean;
     currentDefault?: boolean; maxHosts?: number; nativeModels?: readonly LaneModel[];
+    syncWorkerMemory?: RuntimeAdapters["syncWorkerMemory"];
   } = {}) {
     let placement: RemotePlacement | undefined;
     let resident: { ref: WorkerLaneRef; host: HostTransport } | undefined;
@@ -1157,6 +1158,7 @@ describe("remote lane ownership", () => {
             : { repos: [{ id: remote.repoId, cwd: "/worker/repo" }] }) } };
     };
     const worker = {
+      syncWorkerMemory: options.syncWorkerMemory,
       selectWorkerPlacement: async ({ stateDir }, _cwd, selector, admission) => {
         if (selector?.target === "local") return null;
         if (!availableForPlacement) throw new Error("Paired worker no longer accepts new placements");
@@ -1308,7 +1310,7 @@ describe("remote lane ownership", () => {
     return lane;
   }
 
-  test("unsupported cross-worker memory import remains explicit without blocking native lane replies", async () => {
+  test("an absent memory adapter remains explicit without blocking native lane replies", async () => {
     const f = remoteFixture({ stream: true });
     Object.assign(f.config, { remoteMemorySync: true });
     await f.runtime.start();
@@ -1316,7 +1318,7 @@ describe("remote lane ownership", () => {
     const lane = await startRemoteLane(f, source, { title: "Native memory", kickoff: "Continue normal work.", model: executionModel });
     f.store.setMeta(`worker-memory:status:${lane.id}`, JSON.stringify({ status: "checked", imported: 3 }));
     expect(await f.runtime.inspect(lane.id)).toMatchObject({ memorySync: {
-      status: "unavailable", reason: "The installed OMP SDK does not support cross-worker memory import.",
+      status: "unavailable", reason: "The native memory synchronization adapter is not active.",
     } });
     const host = f.workerHost();
     host.complete("Native lane work completed.");
@@ -1328,6 +1330,191 @@ describe("remote lane ownership", () => {
     await f.messenger.whenSent(2);
     expect(f.messenger.sent.some(output => output.text === "Native lane work completed.")).toBe(true);
     expect(host.commands.some(command => command.type === "get_worker_memory")).toBe(false);
+  });
+
+  const workerMemoryNote = { type: "custom", id: "native-memory-note", parentId: null,
+    customType: "superagent_worker_memory_notes_v1", timestamp: new Date(0).toISOString(),
+    data: { tool: "retain", toolCallId: "retain-1", facts: ["This project uses the native SDK."] } };
+
+  test("worker memory notes do not delay a second remote reply or controller stop", async () => {
+    const entered = Promise.withResolvers<void>();
+    const acknowledge = Promise.withResolvers<void>();
+    const checked = Promise.withResolvers<void>();
+    let transfers = 0;
+    let currentAfterStop: boolean | undefined;
+    const f = remoteFixture({ stream: true, syncWorkerMemory: async (lane, entries, current) => {
+      if (!entries.some(entry => record(entry).id === workerMemoryNote.id))
+        return { status: "synced", imported: 0, skipped: 0, uncertain: 0 };
+      expect(lane.remote?.workerId).toBe("lab");
+      expect(current()).toBe(true);
+      expect(entries).toContainEqual(workerMemoryNote);
+      transfers++;
+      entered.resolve();
+      await acknowledge.promise;
+      currentAfterStop = current();
+      checked.resolve();
+      return { status: "synced", imported: 1, skipped: 0, uncertain: 0 };
+    } });
+    Object.assign(f.config, { remoteMemorySync: true });
+    await f.runtime.start();
+    const source = headMessage("memory-minimal", route("memory-minimal"));
+    const lane = await startRemoteLane(f, source, { title: "Native notes", kickoff: "Complete the task.", model: executionModel });
+    const host = f.workerHost();
+    host.entries = [workerMemoryNote];
+    f.main.complete("");
+    host.complete("Native lane work completed.");
+    try {
+      await Promise.race([(async () => {
+        await entered.promise;
+        expect(f.store.input(`handoff:${source.id}:lane`)?.state).toBe("done");
+        await f.main.whenPrompts(2);
+        f.main.complete("Reply delivered while memory persistence is pending.");
+        await f.messenger.whenSent(2);
+        expect(f.messenger.sent.some(output => output.text === "Reply delivered while memory persistence is pending.")).toBe(true);
+        const followup = message("memory-followup", lane.route, "Continue with the next task.");
+        await admit(f.runtime, followup);
+        await host.whenPrompts(2);
+        host.complete("Second worker reply delivered while memory persistence is pending.");
+        const answerId = `handoff:${followup.id}:${lane.id}:answer`;
+        await waitForOutput(f.messenger, answerId);
+        expect(f.store.output(answerId)).toMatchObject({ state: "sent", route: lane.route,
+          text: "Second worker reply delivered while memory persistence is pending." });
+        expect(f.store.input(`handoff:${followup.id}:${lane.id}`)?.state).toBe("done");
+        expect(transfers).toBe(1);
+        await f.runtime.stop();
+        expect(host.listeners.size).toBe(0);
+      })(), Bun.sleep(2000).then(() => { throw new Error("Pending worker memory delayed a reply or controller stop"); })]);
+    } finally { acknowledge.resolve(); }
+    await checked.promise;
+    expect(currentAfterStop).toBe(false);
+    expect(f.errors).toEqual([]);
+  });
+
+  test("worker memory notes on an idle reattached lane synchronize without replaying its work", async () => {
+    const imported = Promise.withResolvers<void>();
+    let transfers = 0;
+    const f = remoteFixture({ stream: true, syncWorkerMemory: async (lane, entries, current) => {
+      expect(lane.remote?.workerId).toBe("lab");
+      expect(current()).toBe(true);
+      expect(entries).toContainEqual(workerMemoryNote);
+      transfers++;
+      imported.resolve();
+      return { status: "synced", imported: 1, skipped: 0, uncertain: 0 };
+    } });
+    await f.runtime.start();
+    const source = headMessage("memory-reattach", route("memory-reattach"));
+    const lane = await startRemoteLane(f, source, { title: "Native notes", kickoff: "Complete the task.", model: executionModel });
+    const host = f.workerHost();
+    host.entries = [workerMemoryNote];
+    f.main.complete("");
+    host.complete("Work finished before memory synchronization.");
+    await f.main.whenPrompts(2);
+    f.main.complete("Work finished before memory synchronization.");
+    await f.messenger.whenSent(2);
+    expect(f.store.input(`handoff:${source.id}:lane`)?.state).toBe("done");
+    expect(transfers).toBe(0);
+    const replacement = await f.replaceConnection();
+    replacement.entries = structuredClone(host.entries);
+    Object.assign(f.config, { remoteMemorySync: true });
+    const restarted = await f.restartHead();
+    await imported.promise;
+    await Bun.sleep(0);
+    expect(await restarted.inspect(lane.id)).toMatchObject({ memorySync: { status: "synced", imported: 1 } });
+    await restarted.kick();
+    expect(transfers).toBe(1);
+    expect(replacement.prompts).toEqual([]);
+    expect(f.openedGenerations).toEqual([1]);
+  });
+
+  test("worker memory notes retry a failed idle snapshot read without replaying settled work", async () => {
+    const failed = Promise.withResolvers<void>();
+    const imported = Promise.withResolvers<void>();
+    const failure = new Error("Temporary worker journal read failure");
+    let transfers = 0;
+    const f = remoteFixture({ stream: true, syncWorkerMemory: async (_lane, entries) => {
+      expect(entries).toContainEqual(workerMemoryNote);
+      transfers++;
+      imported.resolve();
+      return { status: "synced", imported: 1, skipped: 0, uncertain: 0 };
+    } });
+    await f.runtime.start();
+    const source = headMessage("memory-read-retry", route("memory-read-retry"));
+    const lane = await startRemoteLane(f, source, { title: "Native notes", kickoff: "Complete the task.", model: executionModel });
+    const host = f.workerHost();
+    host.entries = [workerMemoryNote];
+    f.main.complete("");
+    host.complete("The original work is complete.");
+    await f.main.whenPrompts(2);
+    f.main.complete("The original work is complete.");
+    await f.messenger.whenSent(2);
+    const delivered = structuredClone(f.messenger.sent);
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    try {
+      host.beforeEntries = () => { host.beforeEntries = undefined; failed.resolve(); throw failure; };
+      Object.assign(f.config, { remoteMemorySync: true });
+      await f.runtime.kick();
+      await failed.promise;
+      await Bun.sleep(0);
+      expect(await f.runtime.inspect(lane.id)).toMatchObject({ memorySync: { status: "unavailable" } });
+      expect(transfers).toBe(0);
+      clock.mockReturnValue(now + 2000);
+      await f.runtime.kick();
+      await imported.promise;
+      await Bun.sleep(0);
+      expect(await f.runtime.inspect(lane.id)).toMatchObject({ memorySync: { status: "synced", imported: 1 } });
+      await f.runtime.kick();
+      expect(transfers).toBe(1);
+      expect(host.prompts).toHaveLength(1);
+      expect(f.store.input(`handoff:${source.id}:lane`)?.state).toBe("done");
+      expect(f.messenger.sent).toEqual(delivered);
+      expect(f.errors).toContain(failure);
+    } finally { clock.mockRestore(); }
+  });
+
+  test("worker memory notes discard a snapshot when the native epoch changes during its read", async () => {
+    const captured = Promise.withResolvers<void>();
+    const releaseRead = Promise.withResolvers<void>();
+    const imported = Promise.withResolvers<void>();
+    const currentNote = { ...workerMemoryNote, id: "current-native-memory-note" };
+    const snapshots: unknown[][] = [];
+    const f = remoteFixture({ stream: true, syncWorkerMemory: async (_lane, entries) => {
+      snapshots.push([...entries]);
+      imported.resolve();
+      return { status: "synced", imported: 1, skipped: 0, uncertain: 0 };
+    } });
+    await f.runtime.start();
+    const source = headMessage("memory-epoch", route("memory-epoch"));
+    const lane = await startRemoteLane(f, source, { title: "Native notes", kickoff: "Complete the task.", model: executionModel });
+    const host = f.workerHost();
+    host.entries = [workerMemoryNote];
+    f.main.complete("");
+    host.complete("First work completed.");
+    await f.main.whenPrompts(2);
+    f.main.complete("");
+    await f.runtime.kick();
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    try {
+      host.afterEntries = async () => { host.afterEntries = undefined; captured.resolve(); await releaseRead.promise; };
+      Object.assign(f.config, { remoteMemorySync: true });
+      await f.runtime.kick();
+      await captured.promise;
+      const followup = message("memory-epoch-followup", lane.route, "Continue the native session.");
+      await admit(f.runtime, followup);
+      await host.whenPrompts(2);
+      host.entries = [currentNote];
+      releaseRead.resolve();
+      await Bun.sleep(0);
+      expect(snapshots).toEqual([]);
+      host.complete("Current native work completed.");
+      await waitForOutput(f.messenger, `handoff:${followup.id}:${lane.id}:answer`);
+      clock.mockReturnValue(now + 2000);
+      await f.runtime.kick();
+      await imported.promise;
+      expect(snapshots).toEqual([[currentNote]]);
+      expect(host.prompts).toHaveLength(2);
+    } finally { releaseRead.resolve(); clock.mockRestore(); }
   });
 
   async function whileWorkerUploadHeld<T>(work: Promise<T>): Promise<T> {
@@ -16195,12 +16382,6 @@ describe("real Store runtime coordination", () => {
     const status = messenger.sent.find(output => output.sourceId === "lane-queue-status")?.text;
     expect(status).toContain("Native HEAD: unavailable or unverified.");
     expect(status).toContain("original-lane-input");
-    // An older StorePort offers full inputs only; the same status must include the same holds.
-    Object.defineProperty(store, "queueStates", { value: undefined, configurable: true });
-    try {
-      await admit(runtime, message("legacy-lane-queue-status", lane.route, "/status"));
-      expect(messenger.sent.find(output => output.sourceId === "legacy-lane-queue-status")?.text).toBe(status);
-    } finally { Reflect.deleteProperty(store, "queueStates"); }
     main.beforeState = undefined;
 
     await admit(runtime, message("other-topic-resolve", other.route, "/resolve --lane original-lane-input"));

@@ -28,7 +28,6 @@ impl Drop for Task {
 
 impl Task {
     pub async fn start(state: Arc<State>) -> Result<Self> {
-        let presence_account = state.restore_presence().await?;
         let shard = login::shard(&state).await?;
         let backlog = state.ctx.discord_intake().last()?;
         let (started, startup) = oneshot::channel();
@@ -53,7 +52,7 @@ impl Task {
                 }
             });
             let dispatcher = Dispatcher::new(state, incoming, interactions.clone(), child.clone());
-            if let Err(error) = socket::run(&dispatcher, shard, presence_account, Some(started), admission, &child).await {
+            if let Err(error) = socket::run(&dispatcher, shard, Some(started), admission, &child).await {
                 eprintln!("Discord Gateway stopped: {error}");
             }
             child.cancel();

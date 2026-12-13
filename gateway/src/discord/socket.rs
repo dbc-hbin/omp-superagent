@@ -21,7 +21,6 @@ struct Dispatch {
 pub(super) async fn run(
     dispatcher: &Dispatcher,
     mut shard: Shard,
-    presence_account: Option<String>,
     mut startup: Option<oneshot::Sender<Result<()>>>,
     mut admission: oneshot::Receiver<()>,
     cancel: &CancellationToken,
@@ -81,7 +80,7 @@ pub(super) async fn run(
                 if event == "READY" {
                     let ready = Ready::deserialize(&frame.d)
                         .map_err(|_| anyhow::anyhow!("Discord Gateway READY is invalid"))?;
-                    ready.authenticate(state, presence_account.as_deref())?;
+                    ready.authenticate(state)?;
                     dispatcher.prepare_ready(startup.is_none()).await?;
                     state.restore_ready_presence().await?;
                 }

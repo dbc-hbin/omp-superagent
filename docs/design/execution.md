@@ -180,34 +180,37 @@ backend before admission. Checkout verification and lifecycle rules still apply.
 ### Native memory on remote workers
 
 OMP owns ordinary `retain`, `learn` and `recall` on HEAD and each worker through
-their effective native memory backend and profile. The installed OMP 19.6 SDK's
-worker-backed Mnemopi bank does not expose the append-only import/export
-operations needed for cross-worker project memory transfer. Superagent therefore
-does not negotiate a new memory pairing, export worker facts or schedule imports.
-The custom transfer engine and its separately prepared memory SDK bundle have
-been removed.
+their effective native memory backend and profile. Optional
+`remoteMemorySync: true` imports explicit worker project observations into HEAD
+through the public OMP Mnemopi API. The default is `false`.
 
-For a remote lane with an existing `remoteMemorySync: true` configuration,
-`lane_inspect` reports:
+The root worker extension records successful project-scoped `retain` and `learn`
+tool results as native custom journal entries, including calls inside Eval.
+Global facts, failed or partially failed calls, managed skill files and source
+deletions are not transferred. Existing bank rows are not scanned or mirrored.
 
-```json
-{
-  "memorySync": {
-    "status": "unavailable",
-    "reason": "The installed OMP SDK does not support cross-worker memory import."
-  }
-}
-```
+After an authenticated idle snapshot, the controller passes these notes to HEAD's
+existing native `rememberScoped` API with `IMPORTED` trust and explicit owner,
+project, worker and session provenance. The SDK owns storage, indexing, recall
+and secret redaction. A unique note identity prevents native content deduplication
+from rewriting an unrelated existing fact. The imported text identifies itself
+as an observation about its source project.
 
-This status describes cross-worker transfer. Native memory remains available
-under the configured backend. Historical checked or imported pages are not
-reported as a current transfer capability.
+One durable receipt per owner, project and fact is reserved before a write.
+Confirmed receipts skip duplicates, including after HEAD forgets an imported
+note. An unconfirmed write is reported as uncertain and never automatically
+replayed. Idle pumps recover notes after reconnect and retry read/open failures;
+the independent memory operation does not hold replies, new work or shutdown.
+`lane_inspect.memorySync` reports pending, synced, unavailable or uncertain,
+with imported/skipped/uncertain counts when the native adapter ran. A missing
+adapter or unavailable native memory is explicit; old transfer receipts do not
+establish current capability.
 
 Existing private-bank and startup-profile bindings remain authoritative when
 a stopped worker Host reopens. The worker preserves those banks and their
-identity checks; it does not move, erase or copy their memories to HEAD.
+identity checks; synchronization neither opens them as a second client nor copies existing rows.
 New lanes follow ordinary native profile and managed-memory launch checks.
-Retention, recall and indexing remain OMP responsibilities.
+Only newly observed successful tool results participate in the optional import.
 
 ### Management tools
 
@@ -466,8 +469,9 @@ For on-disk completion evidence, the Host extension reads the file once through
 The same JavaScript index handles live session entries, including values that
 cannot be represented by JSON. Topic history also uses the stock journal parser
 directly, retaining its separate file-integrity and active-branch checks.
-The optional [Rust HEAD core](../../host-owner/src/head_core.rs) contains only
-DM timeline metadata/boundary operations and worker mount-candidate selection.
+DM timeline selection and worker mount-candidate filtering have one TypeScript
+implementation. No optional HEAD-core shared library, FFI loader or duplicate
+native implementation is packaged.
 
 ### Native memory preflight
 

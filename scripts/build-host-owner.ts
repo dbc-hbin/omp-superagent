@@ -2,7 +2,6 @@
 import { constants } from "node:fs";
 import { access, chmod, copyFile, cp, mkdir, mkdtempDisposable, readdir, rename, rm } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { headCoreFilename, verifyHeadCore } from "./head-core-artifact";
 
 const root = resolve(import.meta.dir, "..");
 const nativePackages = [
@@ -26,7 +25,6 @@ interface PackageToolchain {
   readonly cargo: string;
   readonly target: string;
   readonly sysroot: string;
-  readonly coreTarget: string | undefined;
 }
 
 const noticeName = /^(licen[cs]e|copyright|copying|notice|unlicense)([._-]|$)/i;
@@ -61,20 +59,13 @@ function licenseRevision(metadata: unknown): string {
   throw new NativeBuildError("Cargo VCS metadata did not record a full Git revision");
 }
 
-async function stageNotices(directory: string, manifest: string, { cargo, target, sysroot, coreTarget }: PackageToolchain): Promise<void> {
-  // Cover both the executable and the library's exact locked, target-filtered
-  // dependency graphs, including proc macros.
-  const packages: unknown[] = [];
-  for (const artifactTarget of coreTarget !== undefined && coreTarget !== target ? [target, coreTarget] : [target]) {
-    const metadata: unknown = JSON.parse(await capture([
-      cargo, "metadata", "--locked", "--manifest-path", manifest, "--format-version", "1", "--filter-platform", artifactTarget,
-    ]));
-    if (typeof metadata !== "object" || metadata === null || !("packages" in metadata) ||
-        !Array.isArray(metadata.packages)) {
-      throw new NativeBuildError("Cargo metadata did not include packages");
-    }
-    packages.push(...metadata.packages);
-  }
+async function stageNotices(directory: string, manifest: string, { cargo, target, sysroot }: PackageToolchain): Promise<void> {
+  const metadata: unknown = JSON.parse(await capture([
+    cargo, "metadata", "--locked", "--manifest-path", manifest, "--format-version", "1", "--filter-platform", target,
+  ]));
+  if (typeof metadata !== "object" || metadata === null || !("packages" in metadata) || !Array.isArray(metadata.packages))
+    throw new NativeBuildError("Cargo metadata did not include packages");
+  const packages: unknown[] = metadata.packages;
   const index: string[] = [];
   const sources: string[] = [];
   const upstreamTexts = new Map<string, string>();
@@ -189,7 +180,6 @@ const packages = (flags.includes("--owner") ? nativePackages.slice(0, 1) : nativ
     targetDir: isPackage ? join(dir, "target", "package") : join(dir, "target"),
     binDir: join(dir, "bin"),
     executable: `${pkg.binary}-${platform}`,
-    core: pkg.directory === "host-owner" ? headCoreFilename(platform) : undefined,
   };
 });
 const manifests = await Promise.all(packages.map(pkg => Bun.file(pkg.manifest).exists()));
@@ -201,8 +191,6 @@ if (isInstall && manifests.every(exists => !exists)) {
     } catch (cause) {
       throw new NativeBuildError(`This package lacks runnable ${pkg.executable}; install an official package or build from source`, { cause });
     }
-    // An older or worker-only install can use the SDK without a loadable
-    // HEAD core. Release packaging independently requires the new artifact.
   }
 } else {
   if (!manifests.every(Boolean)) throw new NativeBuildError("This checkout lacks the required native Cargo manifest(s)");
@@ -219,12 +207,6 @@ if (isInstall && manifests.every(exists => !exists)) {
   }
   const staticLinux = isPackage && process.platform === "linux";
   const target = staticLinux ? `${arch}-unknown-linux-musl` : host;
-  // Static musl builds must remain usable by worker transports. A cdylib is
-  // a different artifact, loaded by Bun (not by either static executable).
-  const libraryTarget = process.platform === "darwin" || host === `${arch}-unknown-linux-gnu` ? host : undefined;
-  if (isPackage && libraryTarget === undefined) {
-    throw new NativeBuildError("Packaging the Linux HEAD core requires a native GNU Rust toolchain and glibc Bun");
-  }
   const sysroot = isPackage ? (await capture([rustc, "--print", "sysroot"])).trim() : undefined;
   // Use the musl driver for both C and final linking: bundled Opus needs musl's libm.
   const musl = staticLinux ? Bun.which("musl-gcc") : undefined;
@@ -232,7 +214,6 @@ if (isInstall && manifests.every(exists => !exists)) {
   const cargoTarget = target.replaceAll("-", "_");
   for (const pkg of packages) {
     const isGateway = pkg.directory === "gateway";
-    const coreTarget = pkg.core ? libraryTarget : undefined;
     const gatewayMac = isGateway && process.platform === "darwin";
     const cmake = isGateway ? Bun.which("cmake") : undefined;
     if (isGateway && !cmake) throw new NativeBuildError("Building omp-gateway requires CMake for bundled Opus");
@@ -250,35 +231,23 @@ if (isInstall && manifests.every(exists => !exists)) {
       ...(gatewayMac && isPackage && cmake && { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", RUSTC: rustc, CMAKE: cmake }),
       ...(musl && { [`CC_${cargoTarget}`]: musl, [`CARGO_TARGET_${cargoTarget.toUpperCase()}_LINKER`]: musl }),
     };
-    const build = async (artifactTarget: string, selectors: string[]) => {
-      const child = Bun.spawn([
-        cargo, "build", "--release", "--locked", "--manifest-path", pkg.manifest,
-        "--target-dir", pkg.targetDir, "--target", artifactTarget, ...selectors,
-      ], { cwd: root, env, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
-      const code = await child.exited;
-      if (code !== 0) throw new NativeBuildError(`Locked ${pkg.binary} build (${selectors.join(" ")}) for ${artifactTarget} failed (${code})`);
-    };
-    await build(target, ["--bin", pkg.binary, ...(coreTarget === target ? ["--lib"] : [])]);
-    if (coreTarget !== undefined && coreTarget !== target) await build(coreTarget, ["--lib"]);
+    const child = Bun.spawn([
+      cargo, "build", "--release", "--locked", "--manifest-path", pkg.manifest,
+      "--target-dir", pkg.targetDir, "--target", target, "--bin", pkg.binary,
+    ], { cwd: root, env, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
+    const code = await child.exited;
+    if (code !== 0) throw new NativeBuildError(`Locked ${pkg.binary} build for ${target} failed (${code})`);
 
     // Do not overwrite a mapped executable in place (ETXTBSY on Linux).
     await using stage = await mkdtempDisposable(join(pkg.targetDir, ".install-"));
     const staged = join(stage.path, pkg.executable);
     await copyFile(join(pkg.targetDir, target, "release", pkg.binary), staged);
     await chmod(staged, 0o755);
-    let stagedCore: string | undefined;
-    if (pkg.core && coreTarget !== undefined) {
-      stagedCore = join(stage.path, pkg.core);
-      const cargoLibrary = process.platform === "darwin" ? "libomp_head_core.dylib" : "libomp_head_core.so";
-      await copyFile(join(pkg.targetDir, coreTarget, "release", cargoLibrary), stagedCore);
-      await chmod(stagedCore, 0o644);
-      if (isPackage) await verifyHeadCore(stagedCore);
-    }
     const noticesDir = join(pkg.binDir, "notices");
     const notices = join(noticesDir, platform);
     if (sysroot !== undefined) {
       const stagedNotices = join(stage.path, "notices");
-      await stageNotices(stagedNotices, pkg.manifest, { cargo, target, sysroot, coreTarget });
+      await stageNotices(stagedNotices, pkg.manifest, { cargo, target, sysroot });
       await mkdir(noticesDir, { recursive: true });
       await rm(notices, { recursive: true, force: true });
       await rename(stagedNotices, notices);
@@ -289,15 +258,5 @@ if (isInstall && manifests.every(exists => !exists)) {
     await mkdir(pkg.binDir, { recursive: true });
     await rename(staged, join(pkg.binDir, pkg.executable));
     console.log(`Staged ${pkg.directory}/bin/${pkg.executable}`);
-    if (pkg.core) {
-      const destination = join(pkg.binDir, pkg.core);
-      if (stagedCore) {
-        await rename(stagedCore, destination);
-        console.log(`Staged ${pkg.directory}/bin/${pkg.core}`);
-      } else {
-        await rm(destination, { force: true });
-        console.log(`HEAD core not built for ${host}; the SDK remains available`);
-      }
-    }
   }
 }

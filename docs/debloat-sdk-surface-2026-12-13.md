@@ -1,5 +1,7 @@
 # SDK ownership audit — 2026-12-13
 
+Follow-up: [minimal native memory and structural debloat](debloat-minimal-memory-2026-12-14.md) restores opt-in worker observations through the public SDK and removes the remaining HEAD FFI. The memory decision and counts below describe this earlier commit.
+
 ## Goal and evidence
 
 Move mechanisms already provided by maintained SDKs to those SDKs while retaining fast messenger answers, recovery, model switching, and reliable delivery state. The implementation is on `debloat/moonshot-20261213` in an isolated checkout. It does not replace the running installation.

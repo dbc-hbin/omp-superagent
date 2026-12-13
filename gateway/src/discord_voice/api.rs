@@ -11,7 +11,7 @@ use crate::sdk::Client;
 const LIVE: &str = "wss://api.openai.com/v1/live/sessions";
 const MAX_EVENT: usize = 256 * 1024;
 
-pub(super) struct Api {
+pub(in crate::discord::voice) struct Api {
     client: Client,
     events: mpsc::Receiver<Value>,
     input: VecDeque<u8>,

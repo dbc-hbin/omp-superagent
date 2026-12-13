@@ -25,7 +25,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   HEAD_MODEL_CONTROL, WORKFLOW_NAMES, isRetiredScopeInput, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, validDiscordNameMessage, validDiscordPeerMessage, type Approval, type Inbound, type InputRecord, type Lane, type LaneModel, type ModelPreset, type LanePresetSnapshot,
-  type ActiveInputState, type KickoffHold, type OutputRecord, type Route, type SettlementOutput, type StorePort, type WorkflowActivation,
+  type ActiveInputState, type KickoffHold, type OutputRecord, type Route, type SettlementOutput, type WorkflowActivation,
   type HeadModelChange, type HeadRecoveryEffect, type LaneRecoveryScope, type LocalHostIdentity,
 } from "../contracts.ts";
 import type { ApprovalResolution } from "../contracts";
@@ -258,7 +258,7 @@ const approvalIdentity = (approval: Approval) => ({
   ...(approval.decision ? { decision: approval.decision } : {}),
 });
 
-export class Store implements StorePort {
+export class Store {
   readonly deferredRouting: DeferredRoutingQueue;
   private readonly db: Database;
   private readonly writerLock: Database | null;
@@ -433,6 +433,7 @@ export class Store implements StorePort {
     return this.insertInput(input, target, metadata, workflow);
   }
 
+  /** Typed, noninteractive work on the confirmed bot offer; never valid for ordinary owner intake. */
   receivePrWork(input: Inbound, target: string | null, r: ReviewRound): boolean {
     const parent = { ...input.route, threadId: null };
     const offer = this.output(`cron-pr:offer:${r.repository}:${r.number}`);
@@ -515,6 +516,7 @@ export class Store implements StorePort {
     return null;
   }
 
+  /** Revalidate a report's exact failed admission, actionable owner and operator selection. */
   laneRecoveryScope(reportId: string): LaneRecoveryScope | null {
     const report = this.input(reportId);
     const target = this.getMeta(`lane-recovery-target:${reportId}`);
@@ -548,6 +550,7 @@ export class Store implements StorePort {
     return { sourceId, owner: source };
   }
 
+  /** Original parent route for a redirected report or a handoff derived from that report. */
   reportApprovalSource(id: string): InputRecord | null {
     const input = this.input(id);
     if (!input || isRetiredScopeInput(id)) return null;
@@ -573,6 +576,7 @@ export class Store implements StorePort {
     return null;
   }
 
+  /** Exact original owner and authorized delivery route for a topic-owned lane input. */
   topicDelivery(id: string) {
     const input = this.input(id);
     const source = input && this.topicOwner(input);
@@ -608,7 +612,8 @@ export class Store implements StorePort {
     return { source, route, outputSourceId };
   }
 
-  resultAttachmentDelivery(id: string): ReturnType<StorePort["topicDelivery"]> {
+  /** Original file recipient or its exact confirmed child for a remote admission; text routing does not grant file consent. */
+  resultAttachmentDelivery(id: string): ReturnType<Store["topicDelivery"]> {
     const topic = this.topicDelivery(id);
     const input = this.input(id);
     const lane = input?.target && input.target !== "main" ? this.lane(input.target) : null;
@@ -647,6 +652,7 @@ export class Store implements StorePort {
     return placement && !sameRoute ? null : { source, route: source.route, outputSourceId: source.id };
   }
 
+  /** Whether an unowned dialog could belong to a durable topic admission on this native generation. */
   hasTopicAdmission(target: string, generation: number): boolean {
     const rows = this.db.query<InputRow, [string, number]>(
       "SELECT * FROM inputs WHERE target = ? AND generation = ? AND request_id IS NOT NULL",
@@ -655,6 +661,7 @@ export class Store implements StorePort {
     return false;
   }
 
+  /** A timely owner choice or stop on the original route is durably admitted by Gateway and still awaiting its head receipt. */
   hasPendingTopicChoice(input: InputRecord, deadline: number): boolean {
     const { platform, accountId, authorityId, guildId, channelId, threadId } = input.route;
     if (threadId === null || platform !== "slack" && (platform !== "discord" || guildId === null)) return false;
@@ -733,6 +740,7 @@ export class Store implements StorePort {
     return false;
   }
 
+  /** At expiry, save the automatic pin (empty means current context) only if the same pending question still has no owner choice or Gateway fence. */
   tryAutoTopicChoice(input: InputRecord, deadline: number, pin: string): boolean {
     return this.db.transaction(() => {
       const current = this.input(input.id);
@@ -785,6 +793,7 @@ export class Store implements StorePort {
     return this.db.query("SELECT 1 FROM inputs WHERE target = ? AND state = ? LIMIT 1").get(target, state) !== null;
   }
 
+  /** Latest admitted lane run, excluding inputs joined to another run. */
   latestLaneRun(target: string): InputRecord | null {
     const admitted = this.getMeta(`lane-latest-run:${target}`);
     if (admitted) return this.input(admitted);
@@ -802,6 +811,7 @@ export class Store implements StorePort {
     return row ? toInput(row) : null;
   }
 
+  /** A successful lane run still has an unresolved final report or delivery. */
   hasPendingLaneResult(target: string): boolean {
     if (this.hasTable("scope_reviews") && this.db.query(`SELECT 1 FROM scope_reviews AS review
       JOIN outputs ON outputs.id IN (review.id || ':answer', review.correction_id || ':answer')
@@ -826,6 +836,7 @@ export class Store implements StorePort {
       LIMIT 1`).get(target) !== null;
   }
 
+  /** An uncertain HEAD input with a nonempty original native-owner record. */
   hasHeadRecoveryInput(): boolean {
     return this.db.query(`SELECT 1 FROM inputs
       JOIN metadata ON metadata.key = 'head-native-owner:' || inputs.id AND metadata.value <> ''
@@ -842,6 +853,7 @@ export class Store implements StorePort {
       ORDER BY inputs.sequence LIMIT 1`).get(target);
   }
 
+  /** The first authorized revision on the physical route, even after settlement. */
   firstAdmittedMessage(route: Route, messageId: string): InputRecord | null {
     const row = this.db.query<InputRow, [string, string, string, string, string | null, string | null, string]>(
       `SELECT inputs.* ${ADMITTED_MESSAGE_SCOPE}
@@ -857,6 +869,7 @@ export class Store implements StorePort {
     ).all(route.platform, route.channelId, route.accountId, route.authorityId, route.guildId, route.threadId, messageId).map(toInput);
   }
 
+  /** A physically later owner message (or revision of this original) was already admitted in this exact topic. */
   isLateTopicOriginal(source: InputRecord): boolean {
     const { messageId, route } = source;
     if (messageId === null) return false;
@@ -920,17 +933,24 @@ export class Store implements StorePort {
       && output.editOf?.messageId !== messageId);
   }
 
+  /** Exact logical child of a parent reply; unverified evidence must not select a stop target. */
   repliedParentTopic(route: Route, messageId: string): Lane | "unverified" | null {
     const placement = this.repliedPlacement(route, messageId, "logical");
     return placement === "unverified" || placement?.route.topicId ? placement : null;
   }
 
+  /** Workspace evidenced by a placed owner message or a confirmed bot reply on this physical route. */
   repliedTopicWorkspace(route: Route, messageId: string): string | null {
     const placement = this.repliedPlacement(route, messageId, "workspace");
     return placement === "unverified" ? null : placement?.cwd ?? null;
   }
 
-  repliedStop(route: Route, messageId: string): ReturnType<StorePort["repliedStop"]> {
+  /** Resolve one physical reply without treating its quoted content as identity. */
+  repliedStop(route: Route, messageId: string):
+    | { readonly kind: "lane"; readonly lane: Lane; readonly unplaced: readonly InputRecord[] }
+    | { readonly kind: "workspace"; readonly sourceId: string }
+    | { readonly kind: "sources"; readonly sources: readonly InputRecord[] }
+    | { readonly kind: "unverified" | "unknown" } {
     const revisions = this.admittedMessageRevisions(route, messageId);
     const outputs = this.outputReceiptsForMessage(route, messageId);
     const [output] = outputs;
@@ -1006,6 +1026,7 @@ export class Store implements StorePort {
     return lane;
   }
 
+  /** Exact HEAD lane_start placement, including its confirmed kickoff. */
   headLanePlacement(sourceId: string): Lane | "unverified" | null {
     const origin = this.input(sourceId);
     if (!origin || origin.target !== "main") return null;
@@ -1088,7 +1109,11 @@ export class Store implements StorePort {
     }).immediate();
   }
 
-  submitGoalResume(input: Inbound, target: string, sourceId: string, owner: Parameters<StorePort["submitGoalResume"]>[3],
+  /** Reopen the verified lane and submit its goal resume together, without admitting a prompt. */
+  submitGoalResume(input: Inbound, target: string, sourceId: string, owner: {
+    requestId: string; generation: number; sessionId: string; sessionFile: string; cursor: string | null; goalId?: string;
+    scopedWorkOwnerId?: string;
+  },
     priorWorkState?: Lane["workState"]): InputRecord {
     return this.db.transaction(() => {
       if (target !== "main") {
@@ -1187,6 +1212,7 @@ export class Store implements StorePort {
     return this.queueOutput({ ...output, text, status: true });
   }
 
+  /** Nonterminal native assistant observation; never settles or dispatches its owner. */
   progress(id: string, generation: number, sessionId: string, eventId: string, text: string, editInPlace = false): boolean {
     if (!text.trim()) return false;
     return this.db.transaction(() => {
@@ -1523,6 +1549,7 @@ export class Store implements StorePort {
     return effects;
   }
 
+  /** Manager handoff's verified reply route, pinned for a parent-origin thread handoff or a joined bound reply. */
   laneReplyRoute(input: InputRecord, source: InputRecord): Route {
     const scoped = this.scopedWorkSource(input);
     if (scoped) {
@@ -1535,6 +1562,7 @@ export class Store implements StorePort {
     return pinned ? JSON.parse(pinned) : this.deliveryRoute(source);
   }
 
+  /** Exact existing Discord reply thread for a handoff by its authorized parent, if verified. */
   parentThreadReply(input: InputRecord, source: InputRecord): Route | null {
     const handoffReply = this.getMeta(`handoff-reply:${input.id}`);
     const kickoffId = `${source.id}:kickoff`;
@@ -1640,6 +1668,7 @@ export class Store implements StorePort {
     }).immediate();
   }
 
+  /** Atomically replace this native Host's outstanding job bindings and enqueue observed results. */
   saveHeadJobs(bindingKey: string, owners: readonly (readonly [string, string, string])[],
     outputs: readonly Pick<OutputRecord, "id" | "sourceId" | "route" | "text">[] = []): void {
     this.db.transaction(() => {
@@ -1681,6 +1710,7 @@ export class Store implements StorePort {
     }).immediate();
   }
 
+  /** Every pending output, including work held by a route's retry fence. */
   outputs(physicalRoute?: string): OutputRecord[] {
     const route = physicalRoute === undefined ? "" : "AND outputs.physical_route = ?";
     return this.db.query<OutputRow, string[]>(`SELECT * FROM outputs
@@ -1688,6 +1718,7 @@ export class Store implements StorePort {
       .all(...(physicalRoute === undefined ? [] : [physicalRoute])).map(toOutput);
   }
 
+  /** Pending outputs before any future Slack joined retry on their physical route. */
   deliverableOutputs(physicalRoute?: string): OutputRecord[] {
     const route = physicalRoute === undefined ? "" : "AND outputs.physical_route = ?";
     return this.db.query<OutputRow, [number, ...string[]]>(`${SLACK_JOINED_FENCES}
@@ -1696,6 +1727,7 @@ export class Store implements StorePort {
       ORDER BY outputs.sequence`).all(Date.now(), ...(physicalRoute === undefined ? [] : [physicalRoute])).map(toOutput);
   }
 
+  /** No automatic head replacement while an original HEAD delivery is unresolved. */
   hasUnresolvedHeadDelivery(): boolean {
     return this.db.query(`SELECT 1 FROM outputs
       LEFT JOIN inputs ON inputs.id = outputs.source_id
@@ -1703,6 +1735,7 @@ export class Store implements StorePort {
         (inputs.target IS NULL OR inputs.target = 'main') LIMIT 1`).get() !== null;
   }
 
+  /** Any queued or held coordination work makes hibernating the controller unsafe. */
   hasHeadSleepWork(): boolean {
     return this.db.query(`SELECT 1 WHERE
       EXISTS (SELECT 1 FROM inputs WHERE ${ACTIVE_INPUTS}) OR
@@ -1833,6 +1866,7 @@ export class Store implements StorePort {
     return retry === null ? { count: 0 } : JSON.parse(retry);
   }
 
+  /** Retry only a Slack joined notice known not to have been posted. */
   deferSlackJoinedOutput(id: string, delayMs: number): boolean {
     return this.db.transaction(() => {
       const output = this.output(id);
@@ -2192,6 +2226,7 @@ export class Store implements StorePort {
       AND (?1 IS NULL OR target = ?1) ORDER BY sequence`).all(target ?? null) as ApprovalRow[]).map(toApproval);
   }
 
+  /** No Messenger card or automatic native response for a retired approval or its unresolved admission. */
   isNativeApprovalHeld(owner: {
     readonly target: string; readonly generation: number; readonly sessionId: string;
     readonly input?: { readonly id: string; readonly sessionFile: string };
@@ -2227,12 +2262,14 @@ export class Store implements StorePort {
       owner.input?.id ?? null, owner.input?.sessionFile ?? null) !== null;
   }
 
+  /** Retired card identities whose original remote dismissal is not yet confirmed. */
   retiredApprovalDismissals(): string[] {
     return this.db.query<{ id: string }, []>(`SELECT a.id FROM approvals AS a
       JOIN metadata AS dismissal ON dismissal.key = 'retired-approval-dismissal:' || a.id
       WHERE dismissal.value IN ('pending','attempted') ORDER BY a.sequence`).all().map(row => row.id);
   }
 
+  /** Consume the one dismissal attempt only when there is an exact remote card receipt. */
   claimRetiredApprovalDismissal(id: string): Approval | null {
     return this.db.transaction(() => {
       const dismissal = `retired-approval-dismissal:${id}`;
@@ -2347,6 +2384,7 @@ export class Store implements StorePort {
         AND (CASE WHEN json_valid(arguments) THEN json_extract(arguments, '$[0].id') END) = ? LIMIT ?`).all(id, limit);
   }
 
+  /** Settle a scoped in-flight Slack workspace question, kickoff, or restart ACK from its exact Gateway receipt. */
   reconcileSlackOutput(id: string): boolean {
     return this.db.transaction(() => {
       const output = this.output(id);
@@ -2355,6 +2393,7 @@ export class Store implements StorePort {
     }).immediate();
   }
 
+  /** Settle an in-flight Slack joined notice from its exact durable Gateway receipt. */
   reconcileSlackJoinedOutput(id: string): boolean {
     return this.db.transaction(() => {
       const output = this.output(id);

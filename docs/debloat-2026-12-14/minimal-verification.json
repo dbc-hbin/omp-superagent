@@ -1,0 +1,354 @@
+{
+  "worktree": "/Users/hanbinnoh/Documents/omp-superagent-debloat",
+  "branch": "debloat/moonshot-20261213",
+  "baseline": "722b7e35b9142f9d5627f7243caae123b266e7de",
+  "source_before_gate": {
+    "label": "working",
+    "ref": null,
+    "files": 575,
+    "lines": 169264,
+    "test_directory_lines": 65098,
+    "outside_test_directory_lines": 104166,
+    "source_sha256": "fc9b9fa18dea862b543a2d8930224a6c63b56a03274841764bf123e15758c765"
+  },
+  "dependency_sha256_before_gate": {
+    "package.json": "500e276b9ca641de17d7469cb2752c26c48ff2aeeccfdfc6e351613e97a85fd2",
+    "bun.lock": "f8326413766efa1fd38b5fdbe928e0eca97f938a542e10e73855936b916fd29b",
+    "gateway/Cargo.toml": "5015f54c97a47779755d66f02e82187bc35f38fb9e6c4b57733f65bda0b1fa43",
+    "gateway/Cargo.lock": "8ceadaa7725ea7504c8d6c61c80cafe6122c71e974718f9112b5db19f900f5bd",
+    "host-owner/Cargo.toml": "65221c546c97a8f8e6584da113ec361eb4563faa820a23d97c4408c28acd64d7",
+    "host-owner/Cargo.lock": "a3d3de0f1be3b86c33521b31125ef7a73e687ae8999d53723c49231f69518c86"
+  },
+  "upstream": {
+    "omp": "19.6.0",
+    "omp_release": "https://github.com/can1357/oh-my-pi/releases/tag/v19.6.0",
+    "superkit": "0.7.0",
+    "superkit_release": "https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.7.0",
+    "superkit_revision": "6d50692dccf662c62f3fdfb14d3719140692a1b5",
+    "superkit_archive_sha256": "e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f"
+  },
+  "focused_checks": [
+    {
+      "label": "structural consumers",
+      "command": "bun --no-env-file test test/dm-timeline.test.ts test/worker-mount-boundary.test.ts test/store.test.ts test/release-stage.test.ts",
+      "pass": 264,
+      "fail": 0,
+      "assertions": 1854,
+      "seconds": 11.55,
+      "log": "/tmp/omp-minimal-structural-tests.log",
+      "exit_code": 0,
+      "log_evidence": {
+        "path": "/tmp/omp-minimal-structural-tests.log",
+        "bytes": 34625,
+        "sha256": "c8039fa3c8c28bbaeb4606a39f57bf1b34b4180df9feca192f397b642d5caa17",
+        "tail": [
+          "(pass) native release extraction refuses missing link without publishing or changing outside files [2.36ms]",
+          "(pass) native release extraction refuses malformed PAX without publishing or changing outside files [1.06ms]",
+          "(pass) an incompatible Bun cannot publish a release or launch a previously staged one [19.69ms]",
+          "(pass) refuses an existing release with wrong provenance without replacing it [1.07ms]",
+          "",
+          " 264 pass",
+          " 0 fail",
+          " 1854 expect() calls",
+          "Ran 264 tests across 4 files. [11.55s]"
+        ]
+      }
+    },
+    {
+      "label": "runtime memory lifecycle",
+      "command": "bun --no-env-file test test/runtime.test.ts --test-name-pattern 'worker memory notes'",
+      "pass": 4,
+      "fail": 0,
+      "assertions": 32,
+      "seconds": 1.368,
+      "log": "/tmp/omp-worker-memory-lifecycle-tests.log",
+      "exit_code": 0,
+      "log_evidence": {
+        "path": "/tmp/omp-worker-memory-lifecycle-tests.log",
+        "bytes": 639,
+        "sha256": "cae8cd81efc5f22c7ae5d66830701bed4e3d40d2143891550b5b09b34b199d8d",
+        "tail": [
+          "(pass) remote lane ownership > worker memory notes on an idle reattached lane synchronize without replaying its work [29.47ms]",
+          "(pass) remote lane ownership > worker memory notes retry a failed idle snapshot read without replaying settled work [20.17ms]",
+          "(pass) remote lane ownership > worker memory notes discard a snapshot when the native epoch changes during its read [23.46ms]",
+          "",
+          " 4 pass",
+          " 1038 filtered out",
+          " 0 fail",
+          " 32 expect() calls",
+          "Ran 4 tests across 1 file. [1368.00ms]"
+        ]
+      }
+    },
+    {
+      "label": "actual OMP SDK memory",
+      "command": "bun --no-env-file test test/worker-memory-import.test.ts",
+      "pass": 1,
+      "fail": 0,
+      "assertions": 23,
+      "seconds": 0.835,
+      "log": "/tmp/omp-memory-notes-sdk-test.log",
+      "exit_code": 0,
+      "log_evidence": {
+        "path": "/tmp/omp-memory-notes-sdk-test.log",
+        "bytes": 253,
+        "sha256": "8daa89b2d6dd6d87e6e1941fd70bd6cb42ed3af0d6995a07a8cfa5d8064a3dd1",
+        "tail": [
+          "bun test v1.4.4 (38afee6c8)",
+          "",
+          "test/worker-memory-import.test.ts:",
+          "(pass) SDK worker notes preserve existing facts, source scope, once-only delivery and destination forget [167.78ms]",
+          "",
+          " 1 pass",
+          " 0 fail",
+          " 23 expect() calls",
+          "Ran 1 test across 1 file. [835.00ms]"
+        ]
+      }
+    },
+    {
+      "label": "actual SSH memory and cold reopen after final lifecycle change",
+      "command": "OMP_SUPERAGENT_WORKER_SSH_TEST=1 OMP_SUPERAGENT_NATIVE_TEST=1 OMP_TEST_EXPECTED_VERSION=19.6.0 OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT=/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed bun --no-env-file test test/native-worker-ssh.test.ts --test-name-pattern 'direct directory SSH preserves native memory'",
+      "pass": 1,
+      "fail": 0,
+      "assertions": 53,
+      "seconds": 14.17,
+      "log": "/tmp/omp-worker-memory-notes-native-cold-final.log",
+      "exit_code": 0,
+      "log_evidence": {
+        "path": "/tmp/omp-worker-memory-notes-native-cold-final.log",
+        "bytes": 262,
+        "sha256": "6b83e41d92e8f36dd154159378a93d7b373ea0f630a4e057ebe6e5c75915928f",
+        "tail": [
+          "",
+          "test/native-worker-ssh.test.ts:",
+          "(pass) direct directory SSH preserves native memory across different Git revisions and native reopen [13538.28ms]",
+          "",
+          " 1 pass",
+          " 8 filtered out",
+          " 0 fail",
+          " 53 expect() calls",
+          "Ran 1 test across 1 file. [14.17s]"
+        ]
+      }
+    },
+    {
+      "label": "Discord voice SDK and consent",
+      "command": "cargo test --manifest-path gateway/Cargo.toml discord::voice::",
+      "pass": 47,
+      "fail": 0,
+      "seconds": 2.11,
+      "log": "/tmp/omp-voice-structure-tests.log",
+      "exit_code": 0,
+      "log_evidence": {
+        "path": "/tmp/omp-voice-structure-tests.log",
+        "bytes": 6939,
+        "sha256": "e208b93fd388e5400466c95c0b1f6d18935835dac9a2dca0156130ce0a5cd778",
+        "tail": [
+          "",
+          "test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 326 filtered out; finished in 2.11s",
+          "",
+          "     Running unittests src/main.rs (gateway/target/debug/build/omp-gateway/0a379262d80e6ad1/out/omp_gateway-0a379262d80e6ad1)",
+          "",
+          "running 0 tests",
+          "",
+          "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          ""
+        ]
+      }
+    },
+    {
+      "label": "Slack and Telegram SDK behavior and recovery",
+      "command": "cargo test --offline --locked --manifest-path gateway/Cargo.toml --lib -- transport_contracts telegram::tests::sdk_behavior telegram::tests::sdk_recovery",
+      "pass": 15,
+      "fail": 0,
+      "seconds": 6.14,
+      "log": "/tmp/omp-debloat-slack-telegram-consumers.log",
+      "exit_code": 0,
+      "log_evidence": {
+        "path": "/tmp/omp-debloat-slack-telegram-consumers.log",
+        "bytes": 2171,
+        "sha256": "ac26231ad9d75e3d5d3444c470c9c68d9f8c59536392ef31f538376e718701fb",
+        "tail": [
+          "test slack::socket::tests::transport_contracts::native_slack_rejects_invalid_startup_identities_before_opening_socket_mode ... ok",
+          "test slack::socket::tests::transport_contracts::native_slack_revalidates_each_destination_and_preserves_read_rejections ... ok",
+          "test slack::socket::tests::transport_contracts::native_slack_activity_and_topic_probes_revalidate_original_physical_authority ... ok",
+          "test slack::socket::tests::transport_contracts::native_slack_private_download_requires_exact_file_share_and_never_follows_redirects ... ok",
+          "test telegram::tests::sdk_recovery::sdk_child_exit_resumes_the_committed_cursor_and_admits_new_input_once ... ok",
+          "test telegram::tests::sdk_recovery::poll_and_admission_failures_replay_the_same_cursor_once_after_restart ... ok",
+          "",
+          "test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 358 filtered out; finished in 6.14s",
+          ""
+        ]
+      }
+    },
+    {
+      "label": "Slack operator command registration",
+      "command": "OMP_TEST_OPERATOR_LOOPBACK_BIN=/Users/hanbinnoh/Documents/omp-superagent-debloat/gateway/target/debug/examples/operator-loopback bun test test/slack-command-registration.test.ts",
+      "pass": 20,
+      "fail": 0,
+      "assertions": 1658,
+      "seconds": 1.461,
+      "log": "/tmp/omp-debloat-slack-operator-final.log",
+      "exit_code": 0,
+      "log_evidence": {
+        "path": "/tmp/omp-debloat-slack-operator-final.log",
+        "bytes": 2927,
+        "sha256": "22d8962c36f8b9de811ba7020e80775abfa56fd7f3e6145524c77890527e3f45",
+        "tail": [
+          "(pass) explicit Slack command registration > missing installed grant honestly requires reinstall despite matching requested manifest scopes [31.45ms]",
+          "(pass) explicit Slack command registration > permissions_updated requires reinstall and missing scope metadata stays unknown [88.45ms]",
+          "(pass) explicit Slack command registration > native Web API form serialization sends only the intended app manifest and no token in the form [30.89ms]",
+          "(pass) explicit Slack command registration > manifest publication preserves nested numeric literals and readback compares their numeric values [62.24ms]",
+          "",
+          " 20 pass",
+          " 0 fail",
+          " 1658 expect() calls",
+          "Ran 20 tests across 1 file. [1461.00ms]"
+        ]
+      }
+    }
+  ],
+  "package_check": {
+    "command": "bun pm pack --ignore-scripts --filename /tmp/omp-minimal-memory-final-package.tgz",
+    "archive": "/tmp/omp-minimal-memory-final-package.tgz",
+    "archive_bytes": 14686750,
+    "archive_sha256": "02fa3086656b8e00335bf344b2f0b5b6ed978bfabb5b52718bff2cf805ff1787",
+    "file_count": 224,
+    "retired_artifacts": [],
+    "checked_files": [
+      {
+        "path": "package/host-owner/bin/omp-host-owner-darwin-arm64",
+        "mode": "0o755",
+        "sha256": "43b9958265b5b3b849935814fc5f4175342e62c310c83445685714ec2e4c659f",
+        "matches_current_file": true
+      },
+      {
+        "path": "package/gateway/bin/omp-gateway-darwin-arm64",
+        "mode": "0o755",
+        "sha256": "67cecfd05045366fe8d19e8073076b6e12b16eb8b92ad97138475a8212f327a4",
+        "matches_current_file": true
+      },
+      {
+        "path": "package/src/omp/worker-memory-notes.ts",
+        "mode": "0o644",
+        "sha256": "b1311eabd28915a5d3bdf2b9701dfb43ba5c42fc779eef3b03207b32611cf370",
+        "matches_current_file": true
+      }
+    ],
+    "scope": "Local packlist and staged executable/source identity check; no publication or release artifact assertion."
+  },
+  "routing_cost_file": "routing-cost.json",
+  "review_fixes": [
+    "Do not hold finishing/preparing/task drain while importing memory; permit second answer and stop.",
+    "Verify a fresh settled snapshot under the same native version before import.",
+    "Recover completed idle lanes and retry pre-write read/open failure on ordinary pumps.",
+    "Check ownership after SDK write before touching a possibly closed Store.",
+    "Restrict the npm Host file list so stale ignored shared libraries cannot ship."
+  ],
+  "earlier_attempts": [
+    {
+      "check": "Slack operator fixture before prebuild",
+      "outcome": "The default 5-second test deadline was exceeded by concurrent lazy Cargo compilation.",
+      "resolution": "Prebuilt the existing operator-loopback executable and reran the unchanged behavioral test; no deadline or assertion was weakened."
+    }
+  ],
+  "limitations": [
+    "Loopback/native test providers; no live bot login, provider inference or external messages.",
+    "Only fully successful explicit project retain/learn observations are imported; no bank backfill, global facts, partial-failure inference, skill files or source deletion propagation.",
+    "An unconfirmed native memory attempt is not replayed, including after loss of ownership; not exactly-once delivery.",
+    "One current routing timing sample against historical native references is not a paired/statistical benchmark or live response-time measurement.",
+    "The default suite retains its opt-in skips/ignored tests. The direct SSH memory scenario is separately run; other skipped scopes are not claimed.",
+    "Fresh CI selects real Superkit 0.7.0. Some deterministic native fixtures deliberately load the fixture Superkit package; the separate SSH memory proof uses real 0.7.0.",
+    "Native packaging/build was verified on darwin-arm64 here; other configured CI platforms were not run locally.",
+    "No push, deployment or restart of the user's existing service."
+  ],
+  "generated_at_utc": "2026-12-13T17:26:39.087202+00:00",
+  "source_after_gate": {
+    "label": "working",
+    "ref": null,
+    "files": 575,
+    "lines": 169264,
+    "test_directory_lines": 65098,
+    "outside_test_directory_lines": 104166,
+    "source_sha256": "fc9b9fa18dea862b543a2d8930224a6c63b56a03274841764bf123e15758c765"
+  },
+  "source_and_dependency_hashes_unchanged": true,
+  "final_gate": {
+    "command": "bash scripts/test-omp.sh --latest",
+    "exit_code": 0,
+    "observed_at_utc": "2026-12-13T17:26:39.087202+00:00",
+    "log": "/tmp/omp-minimal-memory-final-ci.log",
+    "log_bytes": 2756416,
+    "log_sha256": "90ee846c5b3c04cc5f7878bdf0619909f786df6e5c9f5ce313910f293fb7448a",
+    "rust_phases": [
+      {
+        "passed": 37,
+        "failed": 0,
+        "ignored": 0,
+        "seconds": 8.22
+      },
+      {
+        "passed": 366,
+        "failed": 0,
+        "ignored": 7,
+        "seconds": 43.69
+      },
+      {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "seconds": 0
+      },
+      {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "seconds": 0
+      }
+    ],
+    "rust_totals": {
+      "passed": 403,
+      "failed": 0,
+      "ignored": 7
+    },
+    "bun": {
+      "pass": 2903,
+      "skip": 10,
+      "fail": 0,
+      "assertions": 49581,
+      "tests": 2913,
+      "files": 100,
+      "seconds": 564
+    },
+    "tail": [
+      "10 tests skipped:",
+      "(skip) stock OMP without restricted launch capabilities cannot request the provider",
+      "(skip) enroll stock OMP over SSH, reconnect, and preserve native worker memory",
+      "(skip) a direct worker serves an enrolled checkout over an ordinary SSH alias without a forced command",
+      "(skip) HEAD initializes and verifies a new direct worker and runs an owner-selected non-Git folder",
+      "(skip) an owner can open and reopen a fresh remote empty workspace for the exact lane",
+      "(skip) opt-in direct SSH opens a non-Git directory, refuses its replacement, and reopens its original session",
+      "(skip) direct path-only SSH bootstrap runs two disjoint lanes and recovers their capacity",
+      "(skip) direct path bootstrap refuses an existing native profile even with a compound SSH command",
+      "(skip) explicit direct path SSH loads stock project dotenv and extensions on the original native session",
+      "(skip) direct directory SSH preserves native memory across different Git revisions and native reopen",
+      "",
+      " 2903 pass",
+      " 10 skip",
+      " 0 fail",
+      " 49581 expect() calls",
+      "Ran 2913 tests across 100 files. [564.00s]"
+    ],
+    "fail_lines": [],
+    "upstream_markers": [
+      "Testing stock OMP v19.6.0 (omp-darwin-arm64)",
+      "omp-darwin-arm64: OK",
+      "CI: Bun 1.4.4; ULW /private/var/folders/v5/z8dnxwrn5zl6tql92cn1y4_c0000gn/T/omp-sa-test-cli.vKBeLYGy/managed/releases/e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f/package"
+    ]
+  },
+  "whitespace_check": {
+    "command": "git diff --check",
+    "exit_code": 0
+  }
+}

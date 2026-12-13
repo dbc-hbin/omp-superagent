@@ -95,10 +95,9 @@ jobs:
           OMP_SUPERAGENT_WORKER_SSH_TEST: "1"
         run: |
           bash scripts/test-omp.sh "$OMP_TAG"
-          bun --no-env-file scripts/head-core-artifact.ts
 
   build-native:
-    name: Build Host owner, HEAD core, and Gateway (${{ matrix.platform }})
+    name: Build Host owner and Gateway (${{ matrix.platform }})
     if: github.event_name != 'schedule' && inputs.source_only != true
     strategy:
       fail-fast: false
@@ -147,7 +146,6 @@ jobs:
           owner="host-owner/bin/omp-host-owner-$NATIVE_PLATFORM"
           gateway="gateway/bin/omp-gateway-$NATIVE_PLATFORM"
           if [[ "$RUNNER_OS" == Linux ]]; then
-            core="host-owner/bin/omp-head-core-$NATIVE_PLATFORM.so"
             # No dynamic interpreter or host libraries, including libopus/SQLite.
             for binary in "$owner" "$gateway"; do
               headers=$(readelf -l "$binary")
@@ -157,23 +155,17 @@ jobs:
                 exit 1
               fi
             done
-            # The HEAD library is the GNU build loaded by Bun, not a dependency
-            # of either executable. Record its required symbol versions.
-            readelf --version-info "$core"
           else
-            core="host-owner/bin/omp-head-core-$NATIVE_PLATFORM.dylib"
             for binary in "$owner" "$gateway"; do
               # macOS may link system libraries, never Homebrew or runner paths.
               otool -L "$binary" | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// { print; bad = 1 } END { exit bad }'
             done
-            # Skip the first library row, which is the dylib's own install name.
-            otool -L "$core" | awk 'NR > 2 && $1 !~ /^\/(usr\/lib|System\/Library)\// { print; bad = 1 } END { exit bad }'
             # Assert the Gateway actually uses Apple's SQLite, not the amalgamation.
             otool -L "$gateway" | awk '$1 == "/usr/lib/libsqlite3.dylib" { found = 1 } END { exit !found }'
           fi
           # Actions artifacts do not preserve mode bits by themselves.
           tar -czf "$RUNNER_TEMP/native-$NATIVE_PLATFORM.tar.gz" \
-            "$owner" "$core" "host-owner/bin/notices/$NATIVE_PLATFORM" \
+            "$owner" "host-owner/bin/notices/$NATIVE_PLATFORM" \
             "$gateway" "gateway/bin/notices/$NATIVE_PLATFORM"
       - uses: actions/upload-artifact@v4
         with:
@@ -268,7 +260,6 @@ jobs:
               exit 1
             fi
             PATH="$(dirname "$bun")" "$bun" --no-env-file scripts/build-host-owner.ts --install
-            PATH="$(dirname "$bun")" "$bun" --no-env-file scripts/head-core-artifact.ts
           )
           owner="node_modules/omp-superagent/host-owner/bin/omp-host-owner-$NATIVE_PLATFORM"
           test -x "$owner"

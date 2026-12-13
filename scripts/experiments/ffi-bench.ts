@@ -6,18 +6,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const mode = process.argv[2];
-assert(mode === "native" || mode === "js");
-// Read the untouched baseline checkout so reruns still include the retired kernel.
+assert(mode === "native" || mode === "js" || mode === "current");
+// Native/JS modes reproduce the historical comparison; current uses the simplified implementation.
 const sourceRoot = process.argv[3] ?? join(import.meta.dir, "../../../omp-superagent");
 if (mode === "js") {
   mock.module(join(sourceRoot, "src/omp/head-core.ts"), () => ({
     optionalHeadQuery: () => () => undefined,
   }));
 }
-const { optionalHeadQuery } = await import(join(sourceRoot, "src/omp/head-core.ts"));
-assert.equal(!!optionalHeadQuery({ omp_head_dm_boundary_v1: {
-  args: ["ptr", "u32", "ptr", "u32", "u32", "ptr"], returns: "u32",
-} })(), mode === "native");
+if (mode !== "current") {
+  const { optionalHeadQuery } = await import(join(sourceRoot, "src/omp/head-core.ts"));
+  assert.equal(!!optionalHeadQuery({ omp_head_dm_boundary_v1: {
+    args: ["ptr", "u32", "ptr", "u32", "u32", "ptr"], returns: "u32",
+  } })(), mode === "native");
+}
 const { DmTimeline } = await import(join(sourceRoot, "src/runtime/dm-timeline.ts"));
 const { physicalRouteKey } = await import(join(sourceRoot, "src/contracts.ts"));
 const { workerMountInfoOverlap } = await import(join(sourceRoot, "src/worker/worker-mount-boundary.ts"));

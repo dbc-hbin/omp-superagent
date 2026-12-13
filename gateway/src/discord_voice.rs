@@ -134,7 +134,7 @@ impl Voice {
             return Ok(Command::Consumed);
         }
         if matches!(control, Control::Start(Permission::One))
-            && !matches!(service.config.auth, Auth::Subscription)
+            && !matches!(service.config.voice.auth, Auth::Subscription)
         {
             service.notice(route, "/voice start share is only available in subscription mode. Use /voice start work for API voice drafts.");
             return Ok(Command::Consumed);
@@ -197,7 +197,7 @@ impl Voice {
                 });
             }
             Control::Help => {
-                let help = match service.config.auth {
+                let help = match service.config.voice.auth {
                     Auth::Subscription => {
                         "Use /voice start for conversation, /voice start work for work drafts, or /voice start share for one draft. Use /voice work off or /voice stop to revoke."
                     }

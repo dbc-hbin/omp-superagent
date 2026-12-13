@@ -13,22 +13,10 @@ pub(super) struct Slack<'a> {
     sdk: crate::sdk::Client,
 }
 
-pub(super) enum Method<'a> {
-    Auth { team: &'a str },
-    Bot { team: &'a str, bot: &'a str },
-    Validate { app: &'a str, manifest: &'a str },
-    Update { app: &'a str, manifest: &'a str },
-}
-
-pub(super) struct Reply {
-    pub(super) body: Value,
-    pub(super) commands_grant: Option<CommandsGrant>,
-}
-
 #[derive(Deserialize)]
 struct Export { manifest: Box<RawValue> }
 
-fn commands_grant(body: &Value) -> Option<CommandsGrant> {
+pub(super) fn commands_grant(body: &Value) -> Option<CommandsGrant> {
     let scopes = body.pointer("/response_metadata/scopes").filter(|value| !value.is_null())?;
     Some(match scopes.as_array() {
         Some(scopes) if scopes.iter().all(Value::is_string) => {
@@ -46,16 +34,14 @@ impl<'a> Slack<'a> {
         Ok(Self { api, configuration_token, sdk })
     }
 
-    pub(super) async fn call(&self, method: Method<'_>) -> Result<Reply, ()> {
+    pub(super) async fn call(&self, method: &str, args: Value) -> Result<Value, ()> {
         if nix::unistd::getppid() != self.api.parent { return Err(()); }
-        let (name, token, args) = match method {
-            Method::Auth { team } => ("auth.test", self.api.bot.as_str(), json!({"team_id":team})),
-            Method::Bot { team, bot } => ("bots.info", self.api.bot.as_str(), json!({"team_id":team,"bot":bot})),
-            Method::Validate { app, manifest } => ("apps.manifest.validate", self.configuration_token, json!({"app_id":app,"manifest":manifest})),
-            Method::Update { app, manifest } => ("apps.manifest.update", self.configuration_token, json!({"app_id":app,"manifest":manifest})),
+        let token = match method {
+            "auth.test" | "bots.info" => None,
+            "apps.manifest.validate" | "apps.manifest.update" => Some(self.configuration_token),
+            _ => return Err(()),
         };
-        let body = self.sdk.call("api", json!({"method":name,"token":token,"args":args})).await.map_err(|_| ())?;
-        Ok(Reply { commands_grant: commands_grant(&body), body })
+        self.sdk.call("api", json!({"method":method,"token":token,"args":args})).await.map_err(|_| ())
     }
 
     pub(super) async fn export(&self, app: &str) -> Result<Manifest, ()> {

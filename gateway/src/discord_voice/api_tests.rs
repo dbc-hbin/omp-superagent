@@ -1,5 +1,5 @@
 use super::*;
-use super::super::{Backend, Provider};
+use super::super::Provider;
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::{WebSocketStream, tungstenite::{Message, http::header::AUTHORIZATION}};
 use std::time::Duration;
@@ -165,7 +165,7 @@ async fn failures_cancelled_calls_and_response_budget_never_forward_work() -> Re
 async fn provider_close_is_bounded_and_drops_the_socket_without_a_late_result() -> Result<()> {
     for acknowledge in [true, false] {
         let (api, mut peer, _) = ready().await?;
-        let provider = Provider(Backend::Api(Box::new(api)));
+        let provider = Provider::Api(Box::new(api));
         let started = Instant::now();
         let close = tokio::spawn(async move { let mut provider = provider; provider.close().await; });
         assert_eq!(read(&mut peer).await?, json!({"type":"session.close"}));

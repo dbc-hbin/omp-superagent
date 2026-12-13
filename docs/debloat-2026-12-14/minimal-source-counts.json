@@ -1,0 +1,589 @@
+{
+  "generated_at_utc": "2026-12-13T17:14:49.479431+00:00",
+  "worktree": "/Users/hanbinnoh/Documents/omp-superagent-debloat",
+  "branch": "debloat/moonshot-20261213",
+  "methodology": {
+    "extensions": [
+      ".mjs",
+      ".py",
+      ".rs",
+      ".sh",
+      ".sql",
+      ".ts"
+    ],
+    "files": "Tracked plus unignored untracked regular authored source files; deleted paths excluded",
+    "line_count": "LF bytes plus one for a nonempty unterminated final line",
+    "source_sha256": "SHA-256 of sorted UTF-8 path + NUL + lowercase file SHA-256 + LF records",
+    "dependencies_lockfiles_documents_generated_outputs_excluded": true,
+    "inline_rust_tests_included": true,
+    "outside_test_directory_is_not_pure_production": true
+  },
+  "snapshots": [
+    {
+      "label": "original",
+      "ref": "9b831e82b1d773530657f7dc40eecb1fc2b2e719",
+      "files": 607,
+      "lines": 189384,
+      "test_directory_lines": 78228,
+      "outside_test_directory_lines": 111156,
+      "source_sha256": "05ce65af5b74783e2f5075b0a07b4e7fbf64415b943673f3cb93a2f60171141a"
+    },
+    {
+      "label": "before_minimal_memory",
+      "ref": "722b7e35b9142f9d5627f7243caae123b266e7de",
+      "files": 579,
+      "lines": 170003,
+      "test_directory_lines": 64792,
+      "outside_test_directory_lines": 105211,
+      "source_sha256": "b3e1d8f1275f2eeb6d3d58b215e85e68153474b66c1b9939881bea39cc4a9710"
+    },
+    {
+      "label": "working",
+      "ref": null,
+      "files": 575,
+      "lines": 169264,
+      "test_directory_lines": 65098,
+      "outside_test_directory_lines": 104166,
+      "source_sha256": "fc9b9fa18dea862b543a2d8930224a6c63b56a03274841764bf123e15758c765"
+    }
+  ],
+  "change": {
+    "this_pass_removed_lines": 739,
+    "cumulative_removed_lines": 20120,
+    "cumulative_reduction_percent": 10.623917543192666,
+    "target_reduction_percent": 50,
+    "target_reached": false
+  },
+  "dependency_sha256": {
+    "package.json": "500e276b9ca641de17d7469cb2752c26c48ff2aeeccfdfc6e351613e97a85fd2",
+    "bun.lock": "f8326413766efa1fd38b5fdbe928e0eca97f938a542e10e73855936b916fd29b",
+    "gateway/Cargo.toml": "5015f54c97a47779755d66f02e82187bc35f38fb9e6c4b57733f65bda0b1fa43",
+    "gateway/Cargo.lock": "8ceadaa7725ea7504c8d6c61c80cafe6122c71e974718f9112b5db19f900f5bd",
+    "host-owner/Cargo.toml": "65221c546c97a8f8e6584da113ec361eb4563faa820a23d97c4408c28acd64d7",
+    "host-owner/Cargo.lock": "a3d3de0f1be3b86c33521b31125ef7a73e687ae8999d53723c49231f69518c86"
+  },
+  "changed_files": [
+    {
+      "path": "gateway/src/discord/dispatch.rs",
+      "before": {
+        "lines": 255,
+        "sha256": "2ada90861818bff9f406a422ecb8803d8196281d6c80997c36d53f2930de7afe"
+      },
+      "after": {
+        "lines": 254,
+        "sha256": "397f85d108148aa366401ef66ebeabf7f6ea5b2fa0097abc4d38d6254dfef020"
+      },
+      "net_removed_lines": 1
+    },
+    {
+      "path": "gateway/src/discord/presence.rs",
+      "before": {
+        "lines": 196,
+        "sha256": "7f091e55de80a24f91f9220fd54fbc239f0f0c06b52e9f1dee3cab1f253da545"
+      },
+      "after": {
+        "lines": 177,
+        "sha256": "731d00ab4df5ba0b5f27d8f5d2cafe1616c2fdd35666c15189d39f1b0a25728b"
+      },
+      "net_removed_lines": 19
+    },
+    {
+      "path": "gateway/src/discord/socket.rs",
+      "before": {
+        "lines": 103,
+        "sha256": "77e81efd9e07dee658a6b22cb0a5df9e5d04e1cd264ab668ba576fb78649edeb"
+      },
+      "after": {
+        "lines": 102,
+        "sha256": "6a5c2beab87a485d3f0bd98617f488eb7cd2aa8fad86102bb84d160e45e35e79"
+      },
+      "net_removed_lines": 1
+    },
+    {
+      "path": "gateway/src/discord/supervisor.rs",
+      "before": {
+        "lines": 111,
+        "sha256": "2d754083b5714999587de6c417bb7f8973066f4d80d2dec615c17206d27a766b"
+      },
+      "after": {
+        "lines": 110,
+        "sha256": "61b8fde9058216b65cff3626d27572735e3ecad9dbd14a189a328205e72bd5b4"
+      },
+      "net_removed_lines": 1
+    },
+    {
+      "path": "gateway/src/discord_voice.rs",
+      "before": {
+        "lines": 443,
+        "sha256": "f2143d970ff9aa3feefccf700c2f526b97f4cf3929ca08d95b0976e8e24e07b3"
+      },
+      "after": {
+        "lines": 443,
+        "sha256": "a3637d4d118149ae9c347fffd09ba90637a184a96c6198fa52d3be6b1dc19a4c"
+      },
+      "net_removed_lines": 0
+    },
+    {
+      "path": "gateway/src/discord_voice/api.rs",
+      "before": {
+        "lines": 172,
+        "sha256": "21afcf0b389a5518b188bb0490b075830873b0f8a85e12c93678d8fb51984c81"
+      },
+      "after": {
+        "lines": 172,
+        "sha256": "9917645a0ab0b3a5240370a17f19b0f2df4944022b3f2cd8f12e95ac71238ee3"
+      },
+      "net_removed_lines": 0
+    },
+    {
+      "path": "gateway/src/discord_voice/api_tests.rs",
+      "before": {
+        "lines": 180,
+        "sha256": "d1f9c9eef464382f7b38ebef60c430d65dc892347452fe4a926ba209502ff660"
+      },
+      "after": {
+        "lines": 180,
+        "sha256": "8fdf5e3661438cfe47335b345776ad7ba3fb645ddd5f08eb82a1cc41872d860c"
+      },
+      "net_removed_lines": 0
+    },
+    {
+      "path": "gateway/src/discord_voice/link.rs",
+      "before": {
+        "lines": 202,
+        "sha256": "a9fe3a8dcd750fe38523a098901538efbc5e28d22c21a6053facbe5d22638129"
+      },
+      "after": {
+        "lines": 186,
+        "sha256": "5f14e005b32613d3bbeb260d4ad24281d8ead68eab95d9946b38f0803312c444"
+      },
+      "net_removed_lines": 16
+    },
+    {
+      "path": "gateway/src/discord_voice/policy.rs",
+      "before": {
+        "lines": 326,
+        "sha256": "7b5c3dd69f38ab367c864eb97829ac855d200e79f2e5c60804a60ed989f8e987"
+      },
+      "after": {
+        "lines": 323,
+        "sha256": "4d2efec1e4df4d84a40a8fa838019cb67d9405b598f552cc46ef2e2ab772afd5"
+      },
+      "net_removed_lines": 3
+    },
+    {
+      "path": "gateway/src/discord_voice/provider.rs",
+      "before": {
+        "lines": 134,
+        "sha256": "4211d32311dafc8a5ed6caf9c333903067ee99ced1c29b0980a909c81fda6693"
+      },
+      "after": {
+        "lines": 130,
+        "sha256": "2bdc8e5fc83feb4e402b07abbb54cc7e1712da28b71976d7686cac794f4a3fca"
+      },
+      "net_removed_lines": 4
+    },
+    {
+      "path": "gateway/src/discord_voice/session.rs",
+      "before": {
+        "lines": 428,
+        "sha256": "36b8a86c3f5bddb4b7357325158b6f67b4ddb61f066b4d85d2933bc93b291eb7"
+      },
+      "after": {
+        "lines": 414,
+        "sha256": "50ca076a76620c2e0430450c7ee0e9fba15a92cc3d9d3abe7906a131bccb9cce"
+      },
+      "net_removed_lines": 14
+    },
+    {
+      "path": "gateway/src/discord_voice/subscription.rs",
+      "before": {
+        "lines": 172,
+        "sha256": "bb9b3e7732f6246e4c938a1e3d231a069131410eb2708ef06831eb69b180f1a1"
+      },
+      "after": {
+        "lines": 172,
+        "sha256": "40d71c2181ae58e32c068c562dc212781447bf25fc6b62bb2eafbfe8fdd09019"
+      },
+      "net_removed_lines": 0
+    },
+    {
+      "path": "gateway/src/operator/slack.rs",
+      "before": {
+        "lines": 185,
+        "sha256": "4bac24ecf493e2350f2a2c304a2d96a032c96b49d7c9af2fe691b8f6770ad4e5"
+      },
+      "after": {
+        "lines": 174,
+        "sha256": "0daceec085c97daf6d56c61f6b90cd656098ca4bb2b318b56206b56b41f29397"
+      },
+      "net_removed_lines": 11
+    },
+    {
+      "path": "gateway/src/operator/slack/api.rs",
+      "before": {
+        "lines": 67,
+        "sha256": "726ef8c9f18788beb12ec63c8901aaaf8a83c01dcce15d2273fe83a661114896"
+      },
+      "after": {
+        "lines": 53,
+        "sha256": "c96166264429bcb8c629595a392746fe1bae0c642d9b75a720dce6fd26cb6ea7"
+      },
+      "net_removed_lines": 14
+    },
+    {
+      "path": "gateway/src/slack.rs",
+      "before": {
+        "lines": 254,
+        "sha256": "246f108c5de67da00e24d6bd15bd50ba924b0e0ab376e5c4093f8f891a674708"
+      },
+      "after": {
+        "lines": 248,
+        "sha256": "10e7ad9ea3105b24e227a1812cf97dbb5c9443a53bca14e4a0bf07ec1741a762"
+      },
+      "net_removed_lines": 6
+    },
+    {
+      "path": "gateway/src/slack/api.rs",
+      "before": {
+        "lines": 400,
+        "sha256": "379bfc4c2dc138bc180222f4bcb069eaa89e4bd86daf4014cfbed62a9b09f611"
+      },
+      "after": {
+        "lines": 380,
+        "sha256": "e6e848f089717dab9d494cb4bf04ad90fc13e8ad652b58197ade4a9277e52e41"
+      },
+      "net_removed_lines": 20
+    },
+    {
+      "path": "gateway/src/slack/transport_contract_tests.rs",
+      "before": {
+        "lines": 218,
+        "sha256": "9caf45a99d8d1f7e5edd5989527348471ab30d7e478691329e8603abb194f14c"
+      },
+      "after": {
+        "lines": 229,
+        "sha256": "d35f043a04815d065d3f75b09bd8f7b955b5d88446f01e3965e46709de12b673"
+      },
+      "net_removed_lines": -11
+    },
+    {
+      "path": "gateway/src/store/discord_presence.rs",
+      "before": {
+        "lines": 267,
+        "sha256": "8662f853d3c25e80b7a875634cd882ebe66c718b2a2fbc7aed21e9239e858efc"
+      },
+      "after": {
+        "lines": 259,
+        "sha256": "314188877ff8f3f6d107c3383bb42c2792b2dc9d7dd9ba3958487f8e060a4883"
+      },
+      "net_removed_lines": 8
+    },
+    {
+      "path": "gateway/src/telegram.rs",
+      "before": {
+        "lines": 213,
+        "sha256": "863d83bd91d7015b01147fba338fa1e09292fc31aa5b319aa9c610b8f953176e"
+      },
+      "after": {
+        "lines": 200,
+        "sha256": "a2580446536ffc9e801bd59cb190387aa62514f80a937c9dc4d99132a1405a85"
+      },
+      "net_removed_lines": 13
+    },
+    {
+      "path": "gateway/src/telegram/api.rs",
+      "before": {
+        "lines": 218,
+        "sha256": "9b2a130d2ade3ae98bb2090e52d3d78556713c38ae5958ac568aac04810b3c61"
+      },
+      "after": {
+        "lines": 193,
+        "sha256": "23e5a6ef52765376cfad514e0b1c0d95e4dc4575fd20435680ec41869416e538"
+      },
+      "net_removed_lines": 25
+    },
+    {
+      "path": "gateway/src/telegram/effects.rs",
+      "before": {
+        "lines": 297,
+        "sha256": "3cbfb5e1d5e2cc6d76dac586db18779c3861607639ab05c1ae9be5a88546d29c"
+      },
+      "after": {
+        "lines": 273,
+        "sha256": "efd4c412e03b1b4bce0ef278ecf8372e0f2182469bee481a1078f3730dbac514"
+      },
+      "net_removed_lines": 24
+    },
+    {
+      "path": "gateway/src/telegram/poll.rs",
+      "before": {
+        "lines": 206,
+        "sha256": "099ed282e092e598e11448d4360b3b96e3065c1e456cb5def88bc8ac58b97ee6"
+      },
+      "after": {
+        "lines": 206,
+        "sha256": "7094ad665ed8bc85f42fe04db5df9281d2987613c1ffea6ba44a7fa4ef9fd5db"
+      },
+      "net_removed_lines": 0
+    },
+    {
+      "path": "gateway/src/telegram/tests/sdk_behavior.rs",
+      "before": {
+        "lines": 245,
+        "sha256": "09015df861212b524f91182a84e24466e90b3d10159f30c65f52ee273225a24b"
+      },
+      "after": {
+        "lines": 262,
+        "sha256": "68ed68caa40248bce4b3c54685912047d35dac3aec5916b05ecb7d65b1da2989"
+      },
+      "net_removed_lines": -17
+    },
+    {
+      "path": "host-owner/src/dm_timeline.rs",
+      "before": {
+        "lines": 538,
+        "sha256": "c6e583923b5ba1a872b51157dc18650c9dfa85868753c68c0e4683401a70d794"
+      },
+      "after": null,
+      "net_removed_lines": 538
+    },
+    {
+      "path": "host-owner/src/head_core.rs",
+      "before": {
+        "lines": 4,
+        "sha256": "57d8d7f233d4c8fd3477d9c09b0a6156541202e781aa4ae94afbb187e9d35eaa"
+      },
+      "after": null,
+      "net_removed_lines": 4
+    },
+    {
+      "path": "host-owner/src/mount_candidates.rs",
+      "before": {
+        "lines": 74,
+        "sha256": "c3fcf6fd4180c50365af3ff7d214bf0e1df4777765a9ce01b474ac3ccd6878d1"
+      },
+      "after": null,
+      "net_removed_lines": 74
+    },
+    {
+      "path": "scripts/build-host-owner.ts",
+      "before": {
+        "lines": 303,
+        "sha256": "17efe95f1943c4157520076099c216d13a1e56144dccafbe40545aa900c5d370"
+      },
+      "after": {
+        "lines": 262,
+        "sha256": "996870822e9eb21f52454e9a4ef4c9a1429ce22987f9674f2bc7fae05383406c"
+      },
+      "net_removed_lines": 41
+    },
+    {
+      "path": "scripts/experiments/ffi-bench.ts",
+      "before": {
+        "lines": 87,
+        "sha256": "5f6f2996e2e538f494ffa347dbf0f9e4fb047df3db4e6304e892eefa4c987ab5"
+      },
+      "after": {
+        "lines": 89,
+        "sha256": "dceb032b50fb637c4b3823d1a1250e0f916de22525485559c15507ea1927c579"
+      },
+      "net_removed_lines": -2
+    },
+    {
+      "path": "scripts/head-core-artifact.ts",
+      "before": {
+        "lines": 53,
+        "sha256": "29287f44d10ec31d82f335baf92ffc8b6c8659495a5699a98d1efe7cf51c5b10"
+      },
+      "after": null,
+      "net_removed_lines": 53
+    },
+    {
+      "path": "scripts/release.ts",
+      "before": {
+        "lines": 119,
+        "sha256": "9e6a9f630aa395fbbddceb357c69850a9cc47522acf5beb1cd2aec0e26f36586"
+      },
+      "after": {
+        "lines": 112,
+        "sha256": "3720bdb759df04277886d2c151479b0d2c402499cd8cae0e8d84616b2a2ab011"
+      },
+      "net_removed_lines": 7
+    },
+    {
+      "path": "src/contracts.ts",
+      "before": {
+        "lines": 714,
+        "sha256": "5e33fd0549d517ba17347d68b067123efd930e4cd497e433ed936b283a7f8948"
+      },
+      "after": {
+        "lines": 572,
+        "sha256": "1043cc55922a5ec3d4802d1742574cfc297b09264c00d12b46e3f44e31b55957"
+      },
+      "net_removed_lines": 142
+    },
+    {
+      "path": "src/extension.ts",
+      "before": {
+        "lines": 586,
+        "sha256": "3ee83ee1057c91caa726f7f9f766d793bbf90de86194bcfaab197fb8a67a52f5"
+      },
+      "after": {
+        "lines": 588,
+        "sha256": "5f9d2a8c556a74ce859cff87f402ab98a103a3708ad7282c84064ee738578b5f"
+      },
+      "net_removed_lines": -2
+    },
+    {
+      "path": "src/gateway/release-stage.ts",
+      "before": {
+        "lines": 325,
+        "sha256": "82bc485ed49ba6836d97c9d00dc6000082727e1f72653a56007e1dd022edb6cb"
+      },
+      "after": {
+        "lines": 321,
+        "sha256": "66fd23c6e7d0f0e18e05264ed39cbf5bda7a50d292e99f81c7e91369417c1585"
+      },
+      "net_removed_lines": 4
+    },
+    {
+      "path": "src/host-extension.ts",
+      "before": {
+        "lines": 1115,
+        "sha256": "8baf12dd710ec0eb7581a770ba10faca7f1915832a80adeec008e83585bbd25a"
+      },
+      "after": {
+        "lines": 1117,
+        "sha256": "d5958bef8bac42943fe0f68c670de04e7cf358e1241e6c3224d7e65a4e3d75e5"
+      },
+      "net_removed_lines": -2
+    },
+    {
+      "path": "src/omp/head-core.ts",
+      "before": {
+        "lines": 21,
+        "sha256": "fa0501748431c5f9be8f3bfbd2ee137febb2adbbb3d435323e56dea95c603502"
+      },
+      "after": null,
+      "net_removed_lines": 21
+    },
+    {
+      "path": "src/omp/worker-memory-notes.ts",
+      "before": null,
+      "after": {
+        "lines": 106,
+        "sha256": "b1311eabd28915a5d3bdf2b9701dfb43ba5c42fc779eef3b03207b32611cf370"
+      },
+      "net_removed_lines": -106
+    },
+    {
+      "path": "src/runtime/controller.ts",
+      "before": {
+        "lines": 10083,
+        "sha256": "e38fa8493c80c0cfc2a6485304aa016ebe17ae86c68f6c01fbc3552d53f1a0a0"
+      },
+      "after": {
+        "lines": 10121,
+        "sha256": "9d90fdade2fde3c650c814d9f57bad44dc4fdfba3c52ac29dfd8fd41d000a8f8"
+      },
+      "net_removed_lines": -38
+    },
+    {
+      "path": "src/runtime/dm-timeline.ts",
+      "before": {
+        "lines": 370,
+        "sha256": "0f95db2eb11f2ab964497f74e61fb38a3632325da50d80f3a61c4f9fe399e91a"
+      },
+      "after": {
+        "lines": 194,
+        "sha256": "28e98146c6fecd4585541c2e7f0fcd9333591d5ae3a90d3765d2a18eb33c34dc"
+      },
+      "net_removed_lines": 176
+    },
+    {
+      "path": "src/storage/deferred-routing.ts",
+      "before": {
+        "lines": 165,
+        "sha256": "d9e0a1f81376ff100da3ec8f325f16b31182cf843da44c49497322b365bcbb42"
+      },
+      "after": {
+        "lines": 167,
+        "sha256": "8961add84f9884663a7d85e82472e5a6c83934a7810aceaf77844d45b6c0ceee"
+      },
+      "net_removed_lines": -2
+    },
+    {
+      "path": "src/storage/store.ts",
+      "before": {
+        "lines": 2539,
+        "sha256": "6e7bd8142ee770cd94d41714ef457bb9e12a3b40d1423b78c749eb2b2b281e44"
+      },
+      "after": {
+        "lines": 2578,
+        "sha256": "ceadfe0462b565cb7c863e320e8a11bca58f5041b1a35b6ea2d5676a81f9354b"
+      },
+      "net_removed_lines": -39
+    },
+    {
+      "path": "src/worker/worker-mount-boundary.ts",
+      "before": {
+        "lines": 154,
+        "sha256": "75c8f98faf74454324274d3ef619ca1788672a1c4bd8009cce9de98461f83bc5"
+      },
+      "after": {
+        "lines": 130,
+        "sha256": "97e260c1acac4e5589cea581ea3d3d5d7cc0a626d96624b58256cf0750939b5f"
+      },
+      "net_removed_lines": 24
+    },
+    {
+      "path": "test/fixtures/native-worker-memory-proof.ts",
+      "before": {
+        "lines": 242,
+        "sha256": "9281f865c9b0d567cafd0f97c3df297cdf98a479c7307d6820e5d776d71e7a98"
+      },
+      "after": {
+        "lines": 267,
+        "sha256": "dc95ddf7670198148e46864be3ee58471ebc3d4de17930ad248ba0ca58f48f63"
+      },
+      "net_removed_lines": -25
+    },
+    {
+      "path": "test/release-stage.test.ts",
+      "before": {
+        "lines": 486,
+        "sha256": "b52a9f7c3650bc1c5498d945f6da81a862eddaf8713a0ce6ce3d34d1ec1952ff"
+      },
+      "after": {
+        "lines": 484,
+        "sha256": "fb53bf2b198251fdccbc0b65a59cdc31f90825e169b9ff5fa31a5b9d51d0c447"
+      },
+      "net_removed_lines": 2
+    },
+    {
+      "path": "test/runtime.test.ts",
+      "before": {
+        "lines": 20604,
+        "sha256": "f67262ebb75b3e2f4a06e5b7546bce41476af37c54206baaa66d5cd31195e1be"
+      },
+      "after": {
+        "lines": 20785,
+        "sha256": "4a2819aa53a104257c0e568ea354bba39992bf55c87543f649f3ea407224fef5"
+      },
+      "net_removed_lines": -181
+    },
+    {
+      "path": "test/worker-memory-import.test.ts",
+      "before": {
+        "lines": 48,
+        "sha256": "af1b5c0b93b095f301a49f5dd47e94198fe0d405ccc0e7ca3bce89e18bf23cbf"
+      },
+      "after": {
+        "lines": 150,
+        "sha256": "66b039b2c61006ff944497dc6cf15042ae7bb846f3d103d32ed3da97c9a765d1"
+      },
+      "net_removed_lines": -102
+    }
+  ]
+}

@@ -22,7 +22,7 @@ enum EditError {
 pub(super) struct ApiError {
     code: Option<u16>,
     retry_after_ms: Option<u64>,
-    message: Option<&'static str>,
+    message: &'static str,
     edit: EditError,
 }
 
@@ -49,26 +49,8 @@ impl ApiError {
         Self {
             code: None,
             retry_after_ms: None,
-            message: Some(message),
+            message,
             edit: EditError::Other,
-        }
-    }
-
-    fn remote(code: u16, description: &str, retry: Option<u64>) -> Self {
-        let edit = if code == 400 && description.contains("message is not modified") {
-            EditError::Unchanged
-        } else if code == 400 && description.contains("message to edit not found") {
-            EditError::Missing
-        } else {
-            EditError::Other
-        };
-        Self {
-            code: Some(code),
-            retry_after_ms: retry
-                .filter(|_| code == 429)
-                .map(|seconds| seconds.saturating_mul(1000)),
-            message: None,
-            edit,
         }
     }
 
@@ -90,15 +72,8 @@ impl ApiError {
                 format!("Telegram API rejected operation ({status})")
             }
             Some(status) => format!("Telegram operation outcome is unknown ({status})"),
-            None => self
-                .message
-                .unwrap_or("Telegram operation outcome is unknown")
-                .to_owned(),
+            None => self.message.to_owned(),
         }
-    }
-
-    pub fn into_anyhow(self) -> anyhow::Error {
-        self.into()
     }
 }
 
@@ -119,21 +94,18 @@ impl From<ApiError> for EffectError {
     }
 }
 
-#[derive(Clone)]
 pub(super) struct Api {
     token: String,
-    file_base: String,
     http: Client,
-    worker: std::sync::Arc<tokio::sync::Mutex<Option<crate::sdk::Client>>>,
+    worker: tokio::sync::Mutex<Option<crate::sdk::Client>>,
     test_root: Option<String>,
 }
 
 impl Api {
-    pub fn new(http: Client, token: String) -> anyhow::Result<Self> {
-        Ok(Self {
-            file_base: format!("https://api.telegram.org/file/bot{token}/"),
+    pub fn new(http: Client, token: String) -> Self {
+        Self {
             token, http, worker: Default::default(), test_root: None,
-        })
+        }
     }
 
     pub async fn bot_user(&self) -> Result<Identity, ApiError> {
@@ -152,7 +124,6 @@ impl Api {
     pub fn test_instance(http: Client, base: &str) -> Self {
         Self {
             token: "900:LOCAL_TEST_ONLY".to_owned(),
-            file_base: format!("{base}/file/bot900:LOCAL_TEST_ONLY/"),
             http, worker: Default::default(), test_root: Some(base.to_owned()),
         }
     }
@@ -197,7 +168,8 @@ impl Api {
     }
 
     pub async fn download(&self, path: &str) -> Result<Response, EffectError> {
-        let url = format!("{}{path}", self.file_base);
+        let base = self.test_root.as_deref().unwrap_or("https://api.telegram.org");
+        let url = format!("{base}/file/bot{}/{path}", self.token);
         let response = self
             .http
             .get(&url)
@@ -211,7 +183,10 @@ impl Api {
             ));
         }
         if !response.status().is_success() {
-            return Err(ApiError::remote(response.status().as_u16(), "", None).into());
+            return Err(ApiError {
+                code: Some(response.status().as_u16()),
+                ..ApiError::uncertain("Telegram operation outcome is unknown")
+            }.into());
         }
         Ok(response)
     }

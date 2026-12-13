@@ -84,7 +84,7 @@ fn owner_identity_reply_and_media_contracts_use_production_normalization() -> Re
 }
 
 #[tokio::test]
-async fn sdk_sends_coalesce_only_route_authorization_and_keep_output_and_forum_contracts() -> Result<()> {
+async fn sdk_sends_revalidate_each_destination_and_keep_output_and_forum_contracts() -> Result<()> {
     let fixture = Fixture::start().await?;
     let mut parent = route(); parent["threadId"] = Value::Null;
     fixture.remote.chat_open.send_replace(false);
@@ -94,19 +94,26 @@ async fn sdk_sends_coalesce_only_route_authorization_and_keep_output_and_forum_c
         sends.spawn(async move { sent(hub, destination, text).await });
     }
     timeout(WAIT, async {
-        while calls(&fixture.remote, "getChat").len() != 2 { tokio::task::yield_now().await; }
+        while calls(&fixture.remote, "getChat").len() != 3 { tokio::task::yield_now().await; }
     }).await?;
     fixture.remote.chat_open.send_replace(true);
     let mut receipts = std::collections::HashSet::new();
     while let Some(result) = sends.join_next().await { receipts.insert(result??.to_string()); }
     assert_eq!(receipts.len(), 3);
-    assert_eq!(calls(&fixture.remote, "getChat").len(), 2);
+    assert_eq!(calls(&fixture.remote, "getChat").len(), 3);
+    response(&fixture.remote, "getChat", json!({"ok":false,"error_code":429,"parameters":{"retry_after":2}}));
+    let limited = fixture.hub.effect("send",
+        &[json!({"id":"limited","route":parent,"text":"limited"})]).await.unwrap_err();
+    assert_eq!(limited.certainty, "rejected");
+    assert_eq!(limited.retry_after_ms, Some(2_000));
+    assert_eq!(calls(&fixture.remote, "getChat").len(), 4);
+    assert_eq!(calls(&fixture.remote, "sendMessage").len(), 3);
     response(&fixture.remote, "getChat", json!({"ok":false,"error_code":403}));
     assert!(sent(fixture.hub.clone(), parent.clone(), "revoked").await.is_err());
     assert_eq!(calls(&fixture.remote, "sendMessage").len(), 3);
     fixture.remote.responses.lock().unwrap().clear();
     sent(fixture.hub.clone(), parent.clone(), "restored").await?;
-    assert_eq!(calls(&fixture.remote, "getChat").len(), 4);
+    assert_eq!(calls(&fixture.remote, "getChat").len(), 6);
 
     sent(fixture.hub.clone(), route(), "**literal** https://example.invalid").await?;
     let payload = calls(&fixture.remote, "sendMessage").pop().unwrap();
@@ -172,6 +179,16 @@ async fn sdk_downloads_keep_admitted_resource_identity_and_safe_metadata() -> Re
     assert_eq!(fixture.remote.downloads.load(Ordering::Relaxed), downloads);
     response(&fixture.remote, "getFile", json!({"ok":true,"result":{"file_id":"voice_1","file_path":"documents/file_1.txt"}}));
     assert_eq!(fixture.hub.attachment(&route(), &file).await?.text().await?, "contents");
+    for (status, certainty) in [
+        (StatusCode::BAD_REQUEST, "rejected"), (StatusCode::FORBIDDEN, "rejected"),
+        (StatusCode::REQUEST_TIMEOUT, "uncertain"), (StatusCode::TOO_MANY_REQUESTS, "rejected"),
+        (StatusCode::INTERNAL_SERVER_ERROR, "uncertain"),
+    ] {
+        *fixture.remote.download_status.lock().unwrap() = status;
+        let error = fixture.hub.attachment(&route(), &file).await.unwrap_err();
+        assert_eq!(error.certainty, certainty);
+        assert_eq!(error.retry_after_ms, None);
+    }
     *fixture.remote.download_status.lock().unwrap() = StatusCode::FOUND;
     assert_eq!(fixture.hub.attachment(&route(), &file).await.unwrap_err().certainty, "rejected");
     fixture.hub.stop().await?;

@@ -17,7 +17,7 @@ use crate::store::{
 
 use super::{
     Effect, EffectError, State,
-    model::{Route, User, read, snowflake, utf16},
+    model::{Route, read, utf16},
     rest::broken,
 };
 
@@ -114,25 +114,6 @@ fn payload(intent: Intent) -> Value {
 }
 
 impl State {
-    pub(super) async fn restore_presence(&self) -> Result<Option<String>> {
-        let store = self.ctx.discord_presence();
-        if !store.has_discord_presence()? {
-            return Ok(None);
-        }
-        // IDENTIFY precedes READY. Ask the same authenticated bot REST client
-        // which account owns the token before adding any saved presence to it.
-        match self.rest.get::<User>("users/@me").await {
-            Ok(bot) if bot.bot && snowflake(&bot.id) => {
-                self.presence.desired.send_replace(store.discord_presence(&bot.id)?);
-                Ok(Some(bot.id))
-            }
-            _ => {
-                eprintln!("Discord presence pre-identification unavailable; waiting for READY");
-                Ok(None)
-            }
-        }
-    }
-
     pub(super) async fn restore_ready_presence(&self) -> Result<()> {
         if let Some(identity) = self.identity.get() {
             let _order = self.presence.order.lock().await;

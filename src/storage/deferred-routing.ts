@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { deferredRecoveryCandidate, physicalRouteKey, routingConversation, type DeferredRoutingPort, type Inbound, type Lane } from "../contracts";
+import { deferredRecoveryCandidate, physicalRouteKey, routingConversation, type Inbound, type Lane } from "../contracts";
 
 const LEGACY_QUEUE = "intake:deferred-routing";
 const SLACK_CHOICE_CLOCK = "intake:slack-choice-clock";
@@ -43,7 +43,7 @@ export interface DeferredChoiceRow {
   readonly attached: 0 | 1;
 }
 
-export class DeferredRoutingQueue implements DeferredRoutingPort {
+export class DeferredRoutingQueue {
   constructor(private readonly db: Database,
     private readonly reconcileInbound: (existing: Inbound, incoming: Inbound) => Inbound | null) {
     this.db.transaction(() => {
@@ -84,6 +84,7 @@ export class DeferredRoutingQueue implements DeferredRoutingPort {
     );
   }
 
+  /** Verify an existing deferred receipt and refresh eligible attachment URLs without changing order. */
   reconcile(incoming: Inbound): boolean {
     const existing = this.input(incoming.id);
     if (!existing) return false;
@@ -140,6 +141,7 @@ export class DeferredRoutingQueue implements DeferredRoutingPort {
     `).get(input.id, physicalRouteKey(input.route), messageId) !== null;
   }
 
+  /** IDs before this queued receipt, or all currently queued IDs for fresh direct admission. */
   idsBefore(id: string): readonly string[] {
     return this.db.query<IdRow, [string]>(`
       SELECT id FROM deferred_routing WHERE ${EARLIER} ORDER BY sequence

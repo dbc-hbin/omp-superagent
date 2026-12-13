@@ -8,6 +8,8 @@ import { hostPaths, type Config } from "../../src/config/config";
 import { routeKey, type Lane } from "../../src/contracts";
 import { toLane, type LaneRow } from "../../src/lane/lane-rows";
 import { HostConnection } from "../../src/omp/host";
+import { nativeBranch } from "../../src/omp/native-outcome";
+import { WORKER_MEMORY_NOTE_TYPE } from "../../src/omp/worker-memory-notes";
 import { lookupWorker, workerConnect, workerProbe, workerRef } from "../../src/worker/worker-wire";
 import { startGateway } from "../oracles/bun-gateway/gateway";
 import { waitForFixtureProcessExit } from "./host-fixture-processes";
@@ -25,7 +27,7 @@ function projectBank(root: string): Promise<string> {
   });
 }
 
-/** Actual stock HEAD and SSH worker preserve native memory without a private import engine. */
+/** Actual stock HEAD and SSH worker transfer scoped observations through native memory and session APIs. */
 export async function verifyNativeWorkerMemory(config: Config, options: {
   readonly workerHome: string; readonly workerCwd: string; readonly workerId: string; readonly path: string;
   readonly managedUlwPath: string;
@@ -98,9 +100,9 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
       pid: headState.hostPid, sessionId: headState.sessionId, model: f.embeddingModel, capability: "store-worker",
     });
     using headBank = new Database(await projectBank(memoryRoot), { readonly: true });
-    const imported = headBank.query<{ id: string; content: string; scope: string; trust: string; cwd: string }, []>(
-      "SELECT id, content, scope, trust_tier AS trust, json_extract(metadata_json, '$.cwd') AS cwd"
-      + " FROM working_memory WHERE source = 'superagent-worker-fact' ORDER BY rowid",
+    const imported = headBank.query<{ id: string; content: string; scope: string; trust: string; metadata: string }, []>(
+      "SELECT id, content, scope, trust_tier AS trust, metadata_json AS metadata"
+      + " FROM working_memory WHERE source = 'superagent-worker-note' ORDER BY rowid",
     );
     expect(imported.all()).toEqual([]);
 
@@ -175,10 +177,20 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     expect(typeof originalBank.dbPath).toBe("string");
     expect(typeof originalBank.bank).toBe("string");
     expect(await worker.client.getState()).toMatchObject({ hostPid: lane.pid, sessionId: lane.sessionId, isSettled: false });
+    expect(imported.all()).toEqual([]);
     expect(firstProbe).not.toHaveProperty("memoryPreparedVersion");
     expect(firstProbe).not.toHaveProperty("memorySyncVersion");
     await writeFile(release, "", { mode: 0o600 });
     await wait(() => done.get(`handoff:${startId}:lane`)?.state === "done", "The ordinary worker memory turn did not settle");
+    await wait(() => imported.all().length === 2, "Settled remote retain/learn observations did not reach native HEAD memory");
+    expect(imported.all().map(row => row.trust)).toEqual(["IMPORTED", "IMPORTED"]);
+    expect(imported.all().map(row => row.content).map((content, index) => content.includes([f.retained, f.learned][index]!)))
+      .toEqual([true, true]);
+    for (const row of imported.all()) expect(JSON.parse(row.metadata)).toMatchObject({
+      owner: [route.platform, route.accountId, route.authorityId], workerId, laneId: lane.id, sessionId: lane.sessionId,
+      project: "directory" in lane.remote ? { directory: workerCwd, identity: lane.remote.directory.identity }
+        : { repository: lane.remote.repoId, subdir: lane.remote.subdir },
+    });
     const refused = await worker.request({ type: "get_worker_memory", after: 0 });
     expect(refused).toMatchObject({ success: false, code: "worker_rpc_forbidden",
       error: "Command or arguments are not allowed on a remote worker Host" });
@@ -198,6 +210,15 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
       { name: "learn", ok: true, args: { memory: f.learned } },
       { name: "eval", ok: true, args: { language: "js", code: `print(await tool.learn(${JSON.stringify({ memory: f.later })}));` } },
     ]);
+    expect(nativeBranch(journal.data.entries).filter(entry => entry.type === "custom" && entry.customType === WORKER_MEMORY_NOTE_TYPE)
+      .map(entry => entry.type === "custom" && entry.data)).toEqual([
+      { tool: "retain", toolCallId: expect.any(String), facts: [f.retained] },
+      { tool: "learn", toolCallId: expect.any(String), facts: [f.learned] },
+      { tool: "learn", toolCallId: expect.any(String), facts: [f.later] },
+    ]);
+    await wait(() => imported.all().length === 3, "The resumed worker's Eval-contained learn observation did not reach HEAD");
+    expect(imported.all().map(row => row.content).map((content, index) => content.includes([f.retained, f.learned, f.later][index]!)))
+      .toEqual([true, true, true]);
     await releaseGeneration(resumed);
     expect(JSON.parse(await readFile(join(workerMarker, `bank-${resumed.pid}.json`), "utf8"))).toEqual(originalBank);
     using workerBank = new Database(originalBank.dbPath, { readonly: true });
@@ -206,7 +227,11 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
       .toEqual([f.retained, f.learned, f.later]);
     expect((await readdir(dirname(lane.sessionFile))).filter(name => name.startsWith("memory-"))).toEqual([]);
     expect(ledger.query("SELECT key FROM metadata WHERE key GLOB 'worker-memory:*'").all()).toEqual([]);
-    expect(imported.all()).toEqual([]);
+    expect(ledger.query("SELECT key FROM metadata WHERE key GLOB 'worker-memory-note:*'").all()).toHaveLength(3);
+    const status = ledger.query<{ value: string }, [string]>("SELECT value FROM metadata WHERE key = ?")
+      .get(`worker-memory-sync:${lane.id}:${resumed.generation}`);
+    expect(status && JSON.parse(status.value)).toMatchObject({ status: "synced", uncertain: 0 });
+    expect(imported.all()).toHaveLength(3);
   } finally {
     await writeFile(release, "", { mode: 0o600 });
     try {

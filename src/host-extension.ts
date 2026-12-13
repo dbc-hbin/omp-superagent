@@ -40,6 +40,7 @@ import { matchesPreparedLaunch } from "./omp/stock-head-launch";
 import { NATIVE_PROFILE_ENV, bindNativeProfile, matchesNativeProfile, type HostReadyEvent,
   type NativeProfileBinding, type NativeProfilePaths } from "./omp/native-sessions";
 import { WORKER_MEMORY_PROFILE_ENV } from "./worker/worker-memory-storage";
+import { registerWorkerMemoryNotes } from "./omp/worker-memory-notes";
 import { WorkerResultAttachments } from "./worker/worker-result-attachments";
 import { attestWorkerCheckout, workerCheckoutPinSchema,
   type WorkerCheckoutPin, type WorkerCheckoutProof } from "./worker/worker-checkout";
@@ -92,6 +93,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
   let instanceKey: string | undefined;
   const selectedSuperkit = process.env[MANAGED_ULW_ENV];
   const workerAttempt = process.env.OMP_SUPERAGENT_WORKER_ATTEMPT;
+  if (workerAttempt && process.env.OMP_SUPERAGENT_ROLE === "lane") registerWorkerMemoryNotes(pi);
   const workerWorkspace = process.env.OMP_SUPERAGENT_WORKER_RESULT_WORKSPACE;
   let workerCheckout: { readonly pin: WorkerCheckoutPin; readonly proof: WorkerCheckoutProof } | undefined;
   let workerResults = workerAttempt && process.env.OMP_SUPERAGENT_ROLE === "lane" &&

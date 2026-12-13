@@ -28,16 +28,12 @@ pub(super) enum Event {
     Reject(String),
 }
 
-pub(super) struct Provider(Backend);
-
-enum Backend {
+pub(super) enum Provider {
     Api(Box<Api>),
     Subscription(Box<Subscription>),
 }
 
-pub(super) struct Setup<'a>(Authorization<'a>);
-
-enum Authorization<'a> {
+pub(super) enum Setup<'a> {
     Api { settings: &'a Settings, key: String },
     Subscription { voice: &'a str },
 }
@@ -45,28 +41,28 @@ enum Authorization<'a> {
 impl<'a> Setup<'a> {
     pub(super) fn authorize(service: &'a Service) -> Option<Self> {
         let settings = &service.config.voice;
-        match service.config.auth {
+        match settings.auth {
             Auth::Api => {
                 let voice = serde_json::json!({"apiKeyEnv":settings.api_key_env});
                 let key = service.ctx.voice_api_key(&voice)?;
-                Some(Self(Authorization::Api { settings, key }))
+                Some(Self::Api { settings, key })
             }
-            Auth::Subscription => Some(Self(Authorization::Subscription {
+            Auth::Subscription => Some(Self::Subscription {
                 voice: &settings.voice,
-            })),
+            }),
         }
     }
 
     pub(super) async fn open(self) -> Result<Provider> {
-        match self.0 {
-            Authorization::Api { settings, key } => {
+        match self {
+            Self::Api { settings, key } => {
                 let api = timeout(Duration::from_secs(15), Api::open(settings, &key)).await??;
-                Ok(Provider(Backend::Api(Box::new(api))))
+                Ok(Provider::Api(Box::new(api)))
             }
-            Authorization::Subscription { voice } => {
+            Self::Subscription { voice } => {
                 let subscription =
                     timeout(Duration::from_secs(45), Subscription::open(voice)).await??;
-                Ok(Provider(Backend::Subscription(Box::new(subscription))))
+                Ok(Provider::Subscription(Box::new(subscription)))
             }
         }
     }
@@ -78,31 +74,31 @@ impl Provider {
             pcm.len() <= MAX_INPUT && pcm.len() % 2 == 0,
             "Invalid provider PCM input"
         );
-        match &mut self.0 {
-            Backend::Api(api) => api.input(pcm),
-            Backend::Subscription(subscription) => subscription.input(pcm),
+        match self {
+            Self::Api(api) => api.input(pcm),
+            Self::Subscription(subscription) => subscription.input(pcm),
         }
     }
 
     pub(super) async fn tick(&mut self) -> Result<()> {
-        match &mut self.0 {
-            Backend::Api(api) => timeout(IO_TIMEOUT, api.tick()).await?,
-            Backend::Subscription(_) => Ok(()),
+        match self {
+            Self::Api(api) => timeout(IO_TIMEOUT, api.tick()).await?,
+            Self::Subscription(_) => Ok(()),
         }
     }
 
     pub(super) async fn recv(&mut self) -> Result<Event> {
-        match &mut self.0 {
-            Backend::Api(api) => api.recv().await,
-            Backend::Subscription(subscription) => subscription.recv().await,
+        match self {
+            Self::Api(api) => api.recv().await,
+            Self::Subscription(subscription) => subscription.recv().await,
         }
     }
 
     pub(super) async fn draft_result(&mut self, id: &str, posted: bool) -> Result<()> {
         timeout(IO_TIMEOUT, async {
-            match &mut self.0 {
-                Backend::Api(api) => api.draft_result(id, posted).await,
-                Backend::Subscription(subscription) => subscription.draft_result(id, posted).await,
+            match self {
+                Self::Api(api) => api.draft_result(id, posted).await,
+                Self::Subscription(subscription) => subscription.draft_result(id, posted).await,
             }
         })
         .await?
@@ -110,9 +106,9 @@ impl Provider {
 
     pub(super) async fn close(&mut self) {
         let _ = timeout(IO_TIMEOUT, async {
-            match &mut self.0 {
-                Backend::Api(api) => api.close().await,
-                Backend::Subscription(subscription) => subscription.close().await,
+            match self {
+                Self::Api(api) => api.close().await,
+                Self::Subscription(subscription) => subscription.close().await,
             }
         })
         .await;

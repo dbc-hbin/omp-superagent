@@ -2,7 +2,6 @@ import { closeSync, openSync, readSync } from "node:fs";
 import { dirname, posix } from "node:path";
 import { workerDirectoryIdentity } from "./worker-checkout";
 import { workerPathContains } from "./worker-trust";
-import { optionalHeadQuery } from "../omp/head-core";
 
 type Directory = { readonly path: string; readonly identity: string };
 type FilesystemPath = { readonly device: string; readonly root: string; readonly filesystem: string };
@@ -47,33 +46,11 @@ function parseMountInfo(text: string): MountTable | undefined {
   return { root, mounts };
 }
 
-const mountCore = optionalHeadQuery({ omp_worker_mount_candidates_v1: {
-  args: ["ptr", "u32", "ptr", "u32", "ptr", "u32", "ptr"], returns: "u32",
-} });
-
-function candidateFilter(mounts: readonly Mount[]) {
-  if (process.platform === "win32") return;
-  const scan = mountCore()?.omp_worker_mount_candidates_v1;
-  if (!scan) return;
-  const ends = new Uint32Array(mounts.length), indices = new Uint32Array(mounts.length);
-  let offset = 0;
-  const points = Buffer.from(mounts.map((mount, index) => {
-    ends[index] = offset += Buffer.byteLength(mount.point);
-    return mount.point;
-  }).join(""));
-  // A single immutable mountinfo snapshot backs every comparison in this decision.
-  // Keep the original objects: parent selection, duplicates and identity checks stay in JS.
-  return (path: string): Mount[] | undefined => {
-    const normalized = posix.resolve(path);
-    if (normalized.length > mountInfoLimit) return;
-    const query = Buffer.from(normalized);
-    const found = scan(points, points.length, ends, ends.length, query, query.length, indices);
-    if (!found) return;
-    return Array.from(indices.subarray(0, found - 1), i => mounts[i]);
-  };
-}
-
-function mountFootprint(path: string, table: MountTable, related = table.mounts): readonly FilesystemPath[] | undefined {
+function mountFootprint(path: string, table: MountTable): readonly FilesystemPath[] | undefined {
+  const normalized = posix.resolve(path);
+  // These mount points are already canonical. Keep traversal order and duplicate views.
+  const related = table.mounts.filter(({ point }) => point === "/" || normalized === "/" || point === normalized
+    || point.startsWith(normalized + "/") || normalized.startsWith(point + "/"));
   let owner = table.root;
   // Follow mounts in traversal order, not the longest textual prefix. A
   // deeper mount of the old parent can be hidden by an earlier mount.
@@ -103,11 +80,10 @@ function mountFootprint(path: string, table: MountTable, related = table.mounts)
 /** Compare filesystem-relative Linux mount footprints. Unknown topology is not separation. */
 export function workerMountInfoOverlap(text: string): MountOverlap {
   const mounts = parseMountInfo(text);
-  const candidates = mounts && candidateFilter(mounts.mounts);
   return (left, right) => {
     if (!mounts) return true;
-    const first = mountFootprint(left, mounts, candidates?.(left));
-    const second = mountFootprint(right, mounts, candidates?.(right));
+    const first = mountFootprint(left, mounts);
+    const second = mountFootprint(right, mounts);
     if (!first || !second) return true;
     return first.some(a => second.some(b => a.device === b.device
       ? workerPathContains(a.root, b.root) || workerPathContains(b.root, a.root)

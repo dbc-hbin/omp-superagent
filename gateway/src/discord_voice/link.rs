@@ -1,19 +1,21 @@
 use anyhow::{Context as _, Result, ensure};
+use futures_util::FutureExt;
 use songbird::{
     Config, ConnectionInfo, CoreEvent, Driver, Event, EventContext, EventHandler,
     driver::{Channels, DecodeConfig, DecodeMode, SampleRate},
     id::{ChannelId, GuildId, UserId},
-    input::{RawAdapter, core::io::MediaSource},
+    input::{AsyncAdapterStream, AsyncReadOnlySource, RawAdapter},
 };
 use std::{
-    collections::VecDeque,
-    io::{self, Read, Seek, SeekFrom},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::{io::{AsyncWriteExt, DuplexStream, duplex}, sync::mpsc};
 
 use super::policy::{Id, Route};
+
+const PLAYBACK_BYTES: usize = 24_000 * 4 * 20;
+const FRAME_BYTES: usize = 480 * 4;
 
 pub(super) struct Join {
     pub(super) endpoint: String,
@@ -24,7 +26,7 @@ pub(super) struct Join {
 pub(super) struct Link {
     driver: Driver,
     received: mpsc::Receiver<Option<Vec<i16>>>,
-    playback: Option<Playback>,
+    playback: Option<DuplexStream>,
     last_speech: Option<Instant>,
 }
 
@@ -104,15 +106,15 @@ impl Link {
         ensure!(pcm.len().is_multiple_of(2), "Voice provider returned incomplete PCM samples");
         if pcm.is_empty() { return Ok(()); }
         let playback = self.playback.get_or_insert_with(|| {
-            let playback = Playback::default();
-            self.driver.play_input(RawAdapter::new(playback.clone(), 24_000, 1).into());
-            playback
+            let (writer, input) = playback_source();
+            self.driver.play_input(input.into());
+            writer
         });
-        playback.push(pcm)
+        write_pcm(playback, pcm)
     }
 
     fn stop_playback(&mut self) {
-        if let Some(playback) = self.playback.take() { playback.close(); }
+        self.playback = None;
         self.driver.stop();
     }
 }
@@ -124,79 +126,61 @@ impl Drop for Link {
     }
 }
 
-#[derive(Clone, Default)]
-struct Playback(Arc<(Mutex<Buffer>, Condvar)>);
-
-#[derive(Default)]
-struct Buffer {
-    bytes: VecDeque<u8>,
-    closed: bool,
+fn playback_source() -> (DuplexStream, RawAdapter<AsyncAdapterStream>) {
+    let (writer, reader) = duplex(PLAYBACK_BYTES - FRAME_BYTES);
+    let source = AsyncAdapterStream::new(Box::new(AsyncReadOnlySource::new(reader)), FRAME_BYTES);
+    (writer, RawAdapter::new(source, 24_000, 1))
 }
 
-impl Playback {
-    fn push(&self, pcm: &[u8]) -> Result<()> {
-        let (buffer, ready) = &*self.0;
-        let mut buffer = buffer.lock().unwrap();
-        ensure!(pcm.len() * 2 <= (24_000 * 4 * 20usize).saturating_sub(buffer.bytes.len()),
-            "Discord voice playback exceeded its 20-second buffer");
-        buffer.bytes.extend(pcm.chunks_exact(2).flat_map(|sample|
-            (f32::from(i16::from_le_bytes([sample[0], sample[1]])) / 32768.0).to_le_bytes()));
-        ready.notify_one();
-        Ok(())
-    }
-
-    fn close(&self) {
-        let (buffer, ready) = &*self.0;
-        let mut buffer = buffer.lock().unwrap();
-        buffer.bytes.clear();
-        buffer.closed = true;
-        ready.notify_all();
-    }
-}
-
-impl Read for Playback {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if output.is_empty() { return Ok(0); }
-        let (buffer, ready) = &*self.0;
-        let mut buffer = buffer.lock().unwrap();
-        while buffer.bytes.is_empty() && !buffer.closed {
-            buffer = ready.wait(buffer).unwrap();
-        }
-        let count = output.len().min(buffer.bytes.len()).min(480 * 4);
-        for byte in &mut output[..count] { *byte = buffer.bytes.pop_front().unwrap(); }
-        Ok(count)
-    }
-}
-
-impl Seek for Playback {
-    fn seek(&mut self, _: SeekFrom) -> io::Result<u64> { Err(io::ErrorKind::Unsupported.into()) }
-}
-
-impl MediaSource for Playback {
-    fn is_seekable(&self) -> bool { false }
-    fn byte_len(&self) -> Option<u64> { None }
+fn write_pcm(writer: &mut DuplexStream, pcm: &[u8]) -> Result<()> {
+    ensure!(pcm.len() <= PLAYBACK_BYTES / 2, "Discord voice playback exceeded its 20-second buffer");
+    let samples: Vec<_> = pcm.chunks_exact(2).flat_map(|sample|
+        (f32::from(i16::from_le_bytes([sample[0], sample[1]])) / 32768.0).to_le_bytes()).collect();
+    // A full real-time buffer ends the call; never stall owner interruption behind playback.
+    writer.write_all(&samples).now_or_never()
+        .context("Discord voice playback exceeded its 20-second buffer")?
+        .context("Discord voice playback ended")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
-    #[test]
-    fn sdk_raw_audio_has_native_format_and_close_releases_the_reader() {
-        let playback = Playback::default();
-        playback.push(&[0, 128, 0, 0, 255, 127]).unwrap();
-        let mut stream = RawAdapter::new(playback.clone(), 24_000, 1);
-        let mut header = [0u8; 16];
-        stream.read_exact(&mut header).unwrap();
-        assert_eq!(&header[..8], b"SbirdRaw");
-        assert_eq!(u32::from_le_bytes(header[8..12].try_into().unwrap()), 24_000);
-        assert_eq!(u32::from_le_bytes(header[12..].try_into().unwrap()), 1);
-        let mut samples = [0u8; 12];
-        stream.read_exact(&mut samples).unwrap();
-        assert_eq!(f32::from_le_bytes(samples[..4].try_into().unwrap()), -1.0);
-        assert_eq!(f32::from_le_bytes(samples[4..8].try_into().unwrap()), 0.0);
-        let reader = std::thread::spawn(move || stream.read(&mut [0; 4]).unwrap());
-        playback.close();
-        assert_eq!(reader.join().unwrap(), 0);
+    #[tokio::test]
+    async fn sdk_raw_audio_has_native_format_and_close_releases_the_reader() {
+        let (mut writer, mut stream) = playback_source();
+        write_pcm(&mut writer, &[0, 128, 0, 0, 255, 127]).unwrap();
+        let (read, started) = tokio::sync::oneshot::channel();
+        let reader = tokio::task::spawn_blocking(move || {
+            let mut header = [0u8; 16];
+            stream.read_exact(&mut header).unwrap();
+            assert_eq!(&header[..8], b"SbirdRaw");
+            assert_eq!(u32::from_le_bytes(header[8..12].try_into().unwrap()), 24_000);
+            assert_eq!(u32::from_le_bytes(header[12..].try_into().unwrap()), 1);
+            let mut samples = [0u8; 12];
+            stream.read_exact(&mut samples).unwrap();
+            assert_eq!(f32::from_le_bytes(samples[..4].try_into().unwrap()), -1.0);
+            assert_eq!(f32::from_le_bytes(samples[4..8].try_into().unwrap()), 0.0);
+            read.send(()).unwrap();
+            stream.read(&mut [0; 4]).unwrap()
+        });
+        started.await.unwrap();
+        drop(writer);
+        assert_eq!(reader.await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn full_playback_fails_without_waiting_and_remains_bounded() {
+        let (mut writer, mut stream) = playback_source();
+        writer.write_all(&vec![0; PLAYBACK_BYTES - FRAME_BYTES]).await.unwrap();
+        assert!(write_pcm(&mut writer, &vec![0; PLAYBACK_BYTES / 2]).is_err());
+        drop(writer);
+        let bytes = tokio::task::spawn_blocking(move || {
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).unwrap();
+            bytes.len()
+        }).await.unwrap();
+        assert!(bytes <= PLAYBACK_BYTES + 16);
     }
 }

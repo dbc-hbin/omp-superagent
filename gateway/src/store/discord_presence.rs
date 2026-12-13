@@ -121,14 +121,6 @@ pub(super) fn create(db: &Connection) -> Result<()> {
 }
 
 impl PresenceStore<'_> {
-    pub(crate) fn has_discord_presence(&self) -> Result<bool> {
-        Ok(self.0.db()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM discord_presence_intent)",
-            [],
-            |row| row.get(0),
-        )?)
-    }
-
     pub(crate) fn discord_presence(&self, account_id: &str) -> Result<Option<Intent>> {
         let db = self.0.db()?;
         Ok(current(&db, account_id)?.map(|(_, desired)| desired))

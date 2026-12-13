@@ -51,7 +51,7 @@ async fn native_slack_rejects_invalid_startup_identities_before_opening_socket_m
 }
 
 #[tokio::test]
-async fn native_slack_shares_only_pending_physical_authorization_and_rechecks_revocation() {
+async fn native_slack_revalidates_each_destination_and_preserves_read_rejections() {
     let mut fixture = Fixture::new().await;
     let (_peer, started) = fixture.start("ALOCAL").await;
     started.unwrap();
@@ -68,21 +68,32 @@ async fn native_slack_shares_only_pending_physical_authorization_and_rechecks_re
             hub.effect("send", &[json!({"id":name,"route":destination,"text":name})]).await.unwrap()
         }));
     }
-    for _ in 0..2 { fixture.called("conversations.info").await; }
+    for _ in 0..3 { fixture.called("conversations.info").await; }
     assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 0);
     assert!(fixture.traces.try_recv().is_err());
-    fixture.state.hold_channel.add_permits(2);
+    fixture.state.hold_channel.add_permits(3);
     let mut receipts = std::collections::HashSet::new();
     for task in pending { assert!(receipts.insert(task.await.unwrap().as_str().unwrap().to_owned())); }
     let mut posts = 0;
     while let Ok((method, args)) = fixture.traces.try_recv() {
-        assert_ne!(method, "conversations.info", "overlapping physical route authorization was duplicated");
+        assert_ne!(method, "conversations.info", "an authorization read was automatically retried");
         if method == "chat.postMessage" {
             posts += 1;
             if args["text"] == "thread" { assert_eq!(args["thread_ts"], "1000.000001"); }
         }
     }
     assert_eq!(posts, 3);
+    fixture.state.api_overrides.lock().await.insert("conversations.info", (
+        StatusCode::TOO_MANY_REQUESTS, [("retry-after", "2")],
+        Json(json!({"ok":false,"error":"ratelimited"})),
+    ).into_response());
+    let limited = fixture.hub.effect("send",
+        &[json!({"id":"limited","route":parent,"text":"limited"})]).await.unwrap_err();
+    assert_eq!(limited.certainty, "rejected");
+    assert_eq!(limited.retry_after_ms, Some(2_000));
+    assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 3);
+    fixture.called("conversations.info").await;
+    assert!(fixture.traces.try_recv().is_err());
     fixture.state.api_overrides.lock().await.insert("conversations.info",
         Json(json!({"ok":false,"error":"not_in_channel"})).into_response());
     let error = fixture.hub.effect("send",

@@ -4,7 +4,7 @@ mod manifest;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use self::api::{CommandsGrant, Method, Slack};
+use self::api::{CommandsGrant, Slack, commands_grant};
 use self::manifest::Manifest;
 use super::{Api, redact};
 use crate::commands::slack_catalog as catalog;
@@ -65,33 +65,30 @@ pub(super) async fn run(op: &str, req: &Value, api: &Api) -> Result<Value, &'sta
     let slack = Slack::new(api, configuration_token).await.map_err(|()| INSPECTION)?;
 
     let identity = slack
-        .call(Method::Auth { team })
+        .call("auth.test", json!({"team_id":team}))
         .await
         .map_err(|()| INSPECTION)?;
-    if identity.body["team_id"].as_str() != Some(team) {
+    if identity["team_id"].as_str() != Some(team) {
         return Err(INSPECTION);
     }
-    let bot = slack_id(identity.body["bot_id"].as_str(), b"B").ok_or(INSPECTION)?;
-    let user = slack_id(identity.body["user_id"].as_str(), b"UW").ok_or(INSPECTION)?;
+    let bot = slack_id(identity["bot_id"].as_str(), b"B").ok_or(INSPECTION)?;
+    let user = slack_id(identity["user_id"].as_str(), b"UW").ok_or(INSPECTION)?;
     let details = slack
-        .call(Method::Bot { team, bot })
+        .call("bots.info", json!({"team_id":team,"bot":bot}))
         .await
         .map_err(|()| INSPECTION)?;
-    let binding = &details.body["bot"];
+    let binding = &details["bot"];
     let app = slack_id(binding["app_id"].as_str(), b"A").ok_or(INSPECTION)?;
     if binding["id"].as_str() != Some(bot)
         || binding["user_id"].as_str() != Some(user)
         || binding["deleted"].as_bool() == Some(true)
-        || identity
-            .body
-            .get("app_id")
+        || identity.get("app_id")
             .is_some_and(|id| id.as_str() != Some(app))
     {
         return Err(INSPECTION);
     }
-    let grant = identity
-        .commands_grant
-        .or(details.commands_grant)
+    let grant = commands_grant(&identity)
+        .or_else(|| commands_grant(&details))
         .unwrap_or(CommandsGrant::Unknown);
     let current = slack.export(app).await.map_err(|()| INSPECTION)?;
     let planned_commands: Vec<Value> = catalog()
@@ -112,30 +109,22 @@ pub(super) async fn run(op: &str, req: &Value, api: &Api) -> Result<Value, &'sta
     let changed = !current.matches(&intended).map_err(|()| INSPECTION)?;
     let (permissions_updated, matched) = if apply && changed {
         let validation = slack
-            .call(Method::Validate {
-                app,
-                manifest: intended.get(),
-            })
+            .call("apps.manifest.validate", json!({"app_id":app,"manifest":intended.get()}))
             .await
             .map_err(|()| VALIDATION)?;
-        if validation
-            .body
-            .get("errors")
+        if validation.get("errors")
             .is_some_and(|errors| !errors.as_array().is_some_and(Vec::is_empty))
         {
             return Err(VALIDATION);
         }
         let update = slack
-            .call(Method::Update {
-                app,
-                manifest: intended.get(),
-            })
+            .call("apps.manifest.update", json!({"app_id":app,"manifest":intended.get()}))
             .await
             .map_err(|()| UPDATE)?;
-        if update.body["app_id"].as_str() != Some(app) {
+        if update["app_id"].as_str() != Some(app) {
             return Err(UPDATE);
         }
-        let permissions = update.body["permissions_updated"].as_bool().ok_or(UPDATE)?;
+        let permissions = update["permissions_updated"].as_bool().ok_or(UPDATE)?;
         let readback = slack.export(app).await.map_err(|()| READBACK)?;
         if !readback.matches(&intended).map_err(|()| READBACK)? {
             return Err(READBACK);

@@ -1,0 +1,187 @@
+{
+  "command": "bun scripts/experiments/ffi-bench.ts current /Users/hanbinnoh/Documents/omp-superagent-debloat",
+  "scope": "One absolute-cost sample of DM/mount operations, compared only with historical reference output and timing. Not a contemporaneous paired benchmark, statistical non-regression claim, or live messenger latency measurement. Completion rows are unchanged controls and are not part of this removal.",
+  "raw_sha256": "63bf8229507cc4b869f1ba7c58dcaf1430b9f03484e7a9ed7bcd0d912ca514d9",
+  "current_rows": [
+    {
+      "mode": "current",
+      "case": "dm-write-64",
+      "count": 600,
+      "elapsedMs": 5.642959000000005,
+      "usPerCall": 9.404931666666673,
+      "digest": "d6403aa231b8a9f505fa5d9208adab04b0c75469ab587c56488615c2b31a227b",
+      "checksum": 1200
+    },
+    {
+      "mode": "current",
+      "case": "dm-admit-64",
+      "count": 1000,
+      "elapsedMs": 8.23920799999999,
+      "usPerCall": 8.23920799999999,
+      "digest": "f8e1b487f73246bf46bb706ea77dfcfa6683dce68d77aade477ddd4c08c7ea7a",
+      "checksum": 3200
+    },
+    {
+      "mode": "current",
+      "case": "dm-write-1024",
+      "count": 100,
+      "elapsedMs": 19.895832999999982,
+      "usPerCall": 198.95832999999982,
+      "digest": "29e06b137e9d7472edb6c9b8d724c41ccba6f77407401145555b77c0b1e2c5a6",
+      "checksum": 3400
+    },
+    {
+      "mode": "current",
+      "case": "dm-admit-1024",
+      "count": 150,
+      "elapsedMs": 27.620666999999997,
+      "usPerCall": 184.13778,
+      "digest": "79cfc3214a5b2de6359e15e3d13a6faa2084be184fa8d8918eb41bc78d60e4bf",
+      "checksum": 3700
+    },
+    {
+      "mode": "current",
+      "case": "dm-write-8192",
+      "count": 15,
+      "elapsedMs": 23.290832999999992,
+      "usPerCall": 1552.7221999999995,
+      "digest": "b6d11612c343603033ca2f9cbc682b55cb222e26027a9af9ba81745cc97ddea4",
+      "checksum": 3730
+    },
+    {
+      "mode": "current",
+      "case": "dm-admit-8192",
+      "count": 20,
+      "elapsedMs": 26.619459000000006,
+      "usPerCall": 1330.9729500000003,
+      "digest": "62d05b17521c77a50d31e21d04f824e7183dfd3ca37d7c4e8ddf774c101100f1",
+      "checksum": 3770
+    },
+    {
+      "mode": "current",
+      "case": "mount-32-1-queries",
+      "count": 150,
+      "elapsedMs": 2.8627910000000156,
+      "usPerCall": 19.085273333333436,
+      "digest": "456e2e3fa05ee1e2f4e529558008ce162bbd388a9dd4a923c79543a4a1dba618",
+      "checksum": 3920
+    },
+    {
+      "mode": "current",
+      "case": "mount-32-64-queries",
+      "count": 30,
+      "elapsedMs": 5.419750000000022,
+      "usPerCall": 180.65833333333407,
+      "digest": "0966320eb848d7896dbad9037a4b63bfb49b1833e14ea3a92161b365b608e8c0",
+      "checksum": 5840
+    },
+    {
+      "mode": "current",
+      "case": "mount-512-1-queries",
+      "count": 150,
+      "elapsedMs": 31.58170899999999,
+      "usPerCall": 210.54472666666658,
+      "digest": "456e2e3fa05ee1e2f4e529558008ce162bbd388a9dd4a923c79543a4a1dba618",
+      "checksum": 5990
+    },
+    {
+      "mode": "current",
+      "case": "mount-512-64-queries",
+      "count": 30,
+      "elapsedMs": 46.40833299999997,
+      "usPerCall": 1546.9444333333324,
+      "digest": "0966320eb848d7896dbad9037a4b63bfb49b1833e14ea3a92161b365b608e8c0",
+      "checksum": 7910
+    },
+    {
+      "mode": "current",
+      "case": "completion-read-128",
+      "count": 60,
+      "elapsedMs": 5.574250000000006,
+      "usPerCall": 92.90416666666677,
+      "digest": "b37f57ccdf81ab241bbc5e603a3bfed7252df162b57b5790a9906d1ace109f74",
+      "checksum": 8090
+    },
+    {
+      "mode": "current",
+      "case": "completion-read-4096",
+      "count": 8,
+      "elapsedMs": 11.686666000000002,
+      "usPerCall": 1460.8332500000004,
+      "digest": "b37f57ccdf81ab241bbc5e603a3bfed7252df162b57b5790a9906d1ace109f74",
+      "checksum": 8114
+    }
+  ],
+  "comparisons": [
+    {
+      "case": "dm-write-64",
+      "current_ms": 0.009404931666666673,
+      "historical_native_median_ms": 0.003731526666666672,
+      "historical_native_runs": 7,
+      "all_output_digests_match": true
+    },
+    {
+      "case": "dm-admit-64",
+      "current_ms": 0.008239207999999991,
+      "historical_native_median_ms": 0.0029496659999999936,
+      "historical_native_runs": 7,
+      "all_output_digests_match": true
+    },
+    {
+      "case": "dm-write-1024",
+      "current_ms": 0.19895832999999982,
+      "historical_native_median_ms": 0.02614083000000008,
+      "historical_native_runs": 7,
+      "all_output_digests_match": true
+    },
+    {
+      "case": "dm-admit-1024",
+      "current_ms": 0.18413778,
+      "historical_native_median_ms": 0.022805559999999996,
+      "historical_native_runs": 7,
+      "all_output_digests_match": true
+    },
+    {
+      "case": "dm-write-8192",
+      "current_ms": 1.5527221999999994,
+      "historical_native_median_ms": 0.17790560000000064,
+      "historical_native_runs": 7,
+      "all_output_digests_match": true
+    },
+    {
+      "case": "dm-admit-8192",
+      "current_ms": 1.3309729500000003,
+      "historical_native_median_ms": 0.20618750000000005,
+      "historical_native_runs": 7,
+      "all_output_digests_match": true
+    },
+    {
+      "case": "mount-32-1-queries",
+      "current_ms": 0.019085273333333437,
+      "historical_native_median_ms": 0.020693333333333425,
+      "historical_native_runs": 7,
+      "all_output_digests_match": true
+    },
+    {
+      "case": "mount-32-64-queries",
+      "current_ms": 0.18065833333333406,
+      "historical_native_median_ms": 0.12048056666666677,
+      "historical_native_runs": 7,
+      "all_output_digests_match": true
+    },
+    {
+      "case": "mount-512-1-queries",
+      "current_ms": 0.21054472666666657,
+      "historical_native_median_ms": 0.21510250000000006,
+      "historical_native_runs": 7,
+      "all_output_digests_match": true
+    },
+    {
+      "case": "mount-512-64-queries",
+      "current_ms": 1.5469444333333324,
+      "historical_native_median_ms": 0.4104611333333338,
+      "historical_native_runs": 7,
+      "all_output_digests_match": true
+    }
+  ]
+}

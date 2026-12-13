@@ -40,6 +40,7 @@ import { admitHeadSuperstack, advertisesSuperstack, headSuperstackTaskPrefix, he
   superstackBranchEnabled, superstackControlOutcome } from "./head-superstack";
 import type { NativePresetInspection } from "../omp/native-presets";
 import { PresetRoleSync, type PresetRoleSyncAdapters } from "./preset-sync";
+import type { WorkerMemorySyncStatus } from "../omp/worker-memory-notes";
 import type { HeadInitialization } from "../gateway/gateway-wire";
 import { repositoryRoot } from "../operator/repository";
 import { discordThreadSplit, editsTopicPlacement, existingWorkspace, inferredWorkspace, matchingSlackHistoryChoice, namedWorkspaces, slackWorkspaceAnswer, slackWorkspacePlacement, TOPIC_CHOICE_WAIT_MS, topicRequest } from "../routing/topic-request";
@@ -232,6 +233,7 @@ interface CapacityHold {
 
 export interface RuntimeAdapters extends PresetRoleSyncAdapters {
   topicMemory?: Pick<MemoryRuntimeContext, "status" | "search">;
+  syncWorkerMemory?: (lane: Lane, entries: readonly unknown[], current: () => boolean) => Promise<WorkerMemorySyncStatus>;
   connect(path: string): Promise<RuntimeHost>;
   startHost(options: HostOptions): Promise<{ pid: number; localIdentity?: LocalHostIdentity }>;
   selectWorkerPlacement: typeof selectWorkerPlacement;
@@ -314,6 +316,9 @@ interface Live {
   goalId?: string;
   observationCursor?: string | null;
   observationSync?: Promise<void>;
+  memorySync?: Promise<void>;
+  memorySyncVersion?: number;
+  memorySyncAfter?: number;
   unsubscribe: () => void;
 }
 
@@ -5212,23 +5217,19 @@ export class Superagent {
       ...lane, state: state ? { ...state, model: actual } : null, stateError,
       queueHolds: this.laneQueueHolds(id),
       observationState: this.observationState(lane, state),
-      ...(lane.remote && this.config.remoteMemorySync && { memorySync: {
-        status: "unavailable",
-        reason: "The installed OMP SDK does not support cross-worker memory import.",
-      } }),
+      ...(lane.remote && this.config.remoteMemorySync && { memorySync:
+        JSON.parse(this.store.getMeta(`worker-memory-sync:${id}:${lane.generation}`) ?? "null")
+        ?? (this.adapters.syncWorkerMemory ? { status: "pending" }
+          : { status: "unavailable", reason: "The native memory synchronization adapter is not active." }) }),
       modelCheck: { expected: lane.model, actual, error: this.modelHolds.get(id) ?? null },
       modelChange: this.modelIntent(id),
       modelApply: this.modelIntent(id, "apply"),
     };
   }
 
-  private queueStates(target: string): Pick<InputRecord, "id" | "state">[] {
-    return this.store.queueStates?.(target) ?? this.store.inputs(target);
-  }
-
   private laneQueueHolds(id: string, beforeInputId?: string) {
     const uncertainInputIds: string[] = [];
-    const inputs = this.queueStates(id);
+    const inputs = this.store.queueStates(id);
     const live = this.live.get(id);
     const active = live && this.current(live) ? new Set(Array.from(live.admitted.values(), receipt => receipt.input.id)) : null;
     let earlier = true;
@@ -6250,7 +6251,7 @@ export class Superagent {
   }
 
   private async queueStatus(input: InputRecord, state: RuntimeState | null): Promise<string> {
-    const inputs = this.queueStates("main").filter(candidate => candidate.id !== input.id);
+    const inputs = this.store.queueStates("main").filter(candidate => candidate.id !== input.id);
     const counts = (targetInputs: Pick<InputRecord, "state">[]) => ["pending", "submitted", "uncertain"].map(status => `${status}: ${targetInputs.filter(candidate => candidate.state === status).length}`).join(", ");
     const bound = this.boundLane(input.route);
     let laneStatus = "none";
@@ -6263,7 +6264,7 @@ export class Superagent {
       }
       const current = this.requireLane(bound.id);
       const holds = this.laneQueueHolds(bound.id);
-      laneStatus = `${JSON.stringify(bound.id)}; work: ${current.workState}; stored runtime: ${current.runtimeState}; ${counts(this.queueStates(bound.id))}; approvals: ${this.store.approvals(bound.id).length}; actual: ${actual}\nLane queue holds: ${JSON.stringify(holds)}${holds.uncertainInputIds.length ? " (owner: /resolve --lane <input-id> after checking the original work)" : ""}\nRecorded lane observation (not verified acceptance or live-target proof): ${JSON.stringify(current.observation ?? null)}\nObservation ownership/ages: ${JSON.stringify(this.observationState(current, native))}`;
+      laneStatus = `${JSON.stringify(bound.id)}; work: ${current.workState}; stored runtime: ${current.runtimeState}; ${counts(this.store.queueStates(bound.id))}; approvals: ${this.store.approvals(bound.id).length}; actual: ${actual}\nLane queue holds: ${JSON.stringify(holds)}${holds.uncertainInputIds.length ? " (owner: /resolve --lane <input-id> after checking the original work)" : ""}\nRecorded lane observation (not verified acceptance or live-target proof): ${JSON.stringify(current.observation ?? null)}\nObservation ownership/ages: ${JSON.stringify(this.observationState(current, native))}`;
     }
     const uncertainInputs = inputs.filter(candidate => candidate.state === "uncertain");
     const uncertain = uncertainInputs.length
@@ -7910,6 +7911,7 @@ export class Superagent {
               this.background(this.finish(live));
             }
           }
+          this.syncWorkerMemory(live);
         }
         const resumeSources = new Map<string, { input: InputRecord; laneId: string }>();
         const stoppingLanes = new Set(this.store.inputs("main", "submitted").flatMap(input => {
@@ -9053,8 +9055,8 @@ export class Superagent {
     // The frame stream owns worker admission evidence both before and after
     // the request waiter times out. The waiter never classifies refusals.
     if (frame.type === "response") this.observeWorkerDispatch(live, frame);
-    // Worker memory and file transport acknowledgements are not native run evidence.
-    if (frame.type === "response" && (frame.command === "get_worker_memory" || frame.command === "copy_worker_result_attachment"
+    // File transport acknowledgements are not native run evidence.
+    if (frame.type === "response" && (frame.command === "copy_worker_result_attachment"
       || frame.command === "stage_worker_attachments")) return;
     if (live.id === "main" && frame.type !== "response" && frame.type !== "ready")
       this.headActivityAt = performance.now();
@@ -9242,6 +9244,7 @@ export class Superagent {
         // Release ownership before resolving the drain. A native settle arriving
         // before an outer await resumes must start a new drain, not wake a done one.
         live.finishing = undefined;
+        this.syncWorkerMemory(live);
       }
     })();
     await live.finishing;
@@ -9475,6 +9478,41 @@ export class Superagent {
     if (headFailed && this.nextHeadQuotaCheck === undefined && this.adapters.readHeadQuota)
       await this.reconcileHeadRecovery();
     void this.kick().catch(this.report);
+  }
+
+  private syncWorkerMemory(live: Live): void {
+    const sync = this.adapters.syncWorkerMemory;
+    if (!sync || !this.config.remoteMemorySync || !this.ready || !this.current(live) || live.id === "main"
+      || live.releasing || live.input || live.busy || live.preparing || live.finishing || live.memorySync
+      || Date.now() < (live.memorySyncAfter ?? 0)) return;
+    const lane = this.requireLane(live.id);
+    const version = live.nativeVersion;
+    if (!lane.remote || live.memorySyncVersion === version) return;
+    const current = () => this.current(live) && !live.releasing;
+    const idleSnapshot = () => current() && live.nativeVersion === version && !live.input && !live.busy && !live.preparing;
+    const statusKey = `worker-memory-sync:${lane.id}:${lane.generation}`;
+    // Reuse the idle pump for read/open retries and crash recovery. Memory never
+    // owns answer settlement, worker preparation, or the controller stop drain.
+    live.memorySyncAfter = Date.now() + 1000;
+    live.memorySync = (async () => {
+      const state = await this.state(live);
+      if (!idleSnapshot() || state.isStreaming || !state.isSettled) return;
+      const entries = successful(await live.connection.request({ type: "get_entries" }), "read worker memory notes").entries;
+      if (!Array.isArray(entries)) throw new Error("Native worker memory notes are unavailable");
+      if (!idleSnapshot()) return;
+      // Once captured, these immutable notes may finish while the next turn runs.
+      const status = await sync(lane, entries, current);
+      if (current()) {
+        this.store.setMeta(statusKey, JSON.stringify(status));
+        if (status.status !== "unavailable") live.memorySyncVersion = version;
+      }
+    })().catch(error => {
+      if (!current()) return;
+      this.store.setMeta(statusKey, JSON.stringify({
+        status: "unavailable", reason: "Worker memory note synchronization could not finish; inspect the original native session.",
+      }));
+      this.report(error);
+    }).finally(() => { live.memorySync = undefined; });
   }
 
   /** A stopped or unanswered HEAD review never answers the lane by itself. */

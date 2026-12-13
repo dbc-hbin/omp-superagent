@@ -108,7 +108,7 @@ pub(super) async fn run(core: Arc<Core>, mut cursor: Cursor, mut stop: watch::Re
     let mut recovering = false;
     loop {
         let start = async {
-            let sdk = core.api.sdk().await.map_err(ApiError::into_anyhow)?;
+            let sdk = core.api.sdk().await?;
             let events = sdk.events().await?;
             sdk.call("start", json!({"recovering":recovering})).await
                 .map_err(|error| if error["kind"] == "identity" {
@@ -161,7 +161,7 @@ pub(super) async fn run(core: Arc<Core>, mut cursor: Cursor, mut stop: watch::Re
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
             let replace = async {
-                core.api.replace_sdk().await.map_err(ApiError::into_anyhow)?;
+                core.api.replace_sdk().await?;
                 let me = core.api.restore_user().await?;
                 anyhow::ensure!(me.is_bot && core.identity().await?.id == me.id, "Telegram SDK bot identity changed");
                 let cursor = Cursor::load(&core.ctx, me.id)?;

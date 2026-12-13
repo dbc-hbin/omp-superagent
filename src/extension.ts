@@ -25,6 +25,7 @@ import { readHeadQuota } from "./runtime/head-quota";
 import { soulUpdateSchema } from "./omp/soul";
 import { MANAGED_ULW_ENV } from "./omp/managed-super";
 import { managedSuperkitSkillPaths } from "./omp/superkit-skills";
+import { createWorkerMemorySync } from "./omp/worker-memory-notes";
 
 // Inject the role contract, not the references. Resolve the reference directory
 // from this package so a same-name workspace skill cannot change the procedure.
@@ -525,6 +526,7 @@ export default function superagentExtension(pi: ExtensionAPI): void {
           pi.logger.error(`Superagent: ${error instanceof Error ? error.message : String(error)}`);
         }, {
           topicMemory: ctx.memory,
+          syncWorkerMemory: createWorkerMemorySync(pi, ctx, store),
           readHeadQuota: (failure, sessionId, signal) => {
             const session = pi.pi.AgentRegistry.global().get(pi.pi.MAIN_AGENT_ID)?.session;
             return session instanceof pi.pi.AgentSession && session.sessionId === sessionId
