@@ -8,7 +8,6 @@ import { resolveSessionLeafId, type SessionEntry } from "@oh-my-pi/pi-coding-age
 import { parseSessionContent, type SessionLoadResult } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { Inbound, Lane } from "../contracts";
 import { parseLaneReportResult } from "../lane/lane-report";
-import { optionalHeadQuery } from "../omp/head-core";
 
 export interface TopicMatch {
   readonly laneId: string;
@@ -438,47 +437,6 @@ function journalBranch({ entries, invalidHeader, malformedRecords }: SessionLoad
   return branch.length === body.length ? activeBranch(branch) : [];
 }
 
-const topicJournalCore = optionalHeadQuery({ omp_head_topic_journal_spans_v1: { args: ["ptr", "u32", "ptr", "u32"], returns: "u32" } });
-
-function projectedJournal(bytes: Buffer, lane: Lane): readonly SessionEntry[] | undefined {
-  const scan = topicJournalCore()?.omp_head_topic_journal_spans_v1;
-  if (!scan) return;
-  // Each returned interval accounts for at least 1024 input bytes.
-  const spans = new Uint32Array(1 + Math.min(4096, Math.floor(bytes.length / 1024)) * 5);
-  const size = scan(bytes, bytes.length, spans, spans.length);
-  if (!size) return;
-  const chunks: string[] = [];
-  let offset = 0;
-  // Keep the surrounding quotes or array brackets. Such long strings aren't
-  // admissible branch IDs; content arrays don't participate in leaf selection.
-  for (let i = 1; i < size; i += 5) {
-    chunks.push(bytes.toString("utf8", offset, spans[i]));
-    offset = spans[i + 1];
-  }
-  chunks.push(bytes.toString("utf8", offset));
-  const parsed = parseSessionContent(chunks.join(""));
-  const titleRows = parsed.titleSlot ? 1 : 0;
-  if (parsed.invalidHeader || parsed.malformedRecords || parsed.entries.length !== spans[0] - titleRows) return;
-  const branch = journalBranch(parsed, lane);
-  if (!branch.length) return branch;
-  const changed = new Map<unknown, readonly [number, number]>();
-  for (let i = 1; i < size; i += 5) changed.set(parsed.entries[spans[i + 4] - titleRows], [spans[i + 2], spans[i + 3]]);
-  // Matchers never inspect non-owner message payloads. Restore any changed
-  // active evidence from the original snapshot; abandoned rows are not restored.
-  const result: SessionEntry[] = [];
-  for (const entry of branch) {
-    const source = changed.get(entry);
-    if (!source || entry.type === "message" && (!record(entry.message) || entry.message.role !== "user")) {
-      result.push(entry);
-      continue;
-    }
-    const original = parseSessionContent(bytes.toString("utf8", source[0], source[1] + 1));
-    if (original.malformedRecords || original.entries.length !== 1) return;
-    result.push(original.entries[0] as SessionEntry);
-  }
-  return result;
-}
-
 /** Reuse OMP's title-slot aware parser and leaf replay without opening an OMP session. */
 async function readJournal(lane: Lane, budget: { remaining: number; buffer?: Buffer }): Promise<readonly SessionEntry[] | null> {
   if (lane.remote || !lane.sessionId || !/^[\w-]+$/.test(lane.id) || lane.id === "main" || !isAbsolute(lane.cwd) || normalize(lane.cwd) !== lane.cwd) return [];
@@ -515,7 +473,7 @@ async function readJournal(lane: Lane, budget: { remaining: number; buffer?: Buf
       if (!after.isFile() || after.dev !== before.dev || after.ino !== before.ino || after.nlink !== before.nlink
         || after.size !== before.size || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs
         || await realpath(lane.sessionFile) !== expected || buffer.at(-1) !== 10) return [];
-      return projectedJournal(buffer, lane) ?? journalBranch(parseSessionContent(buffer.toString("utf8")), lane);
+      return journalBranch(parseSessionContent(buffer.toString("utf8")), lane);
     } finally {
       await file.close();
     }

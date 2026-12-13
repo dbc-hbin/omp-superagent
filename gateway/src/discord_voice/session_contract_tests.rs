@@ -151,6 +151,15 @@ impl Fixture {
         }
         self.voice.command(&message, &self.outbound).await.unwrap()
     }
+
+    async fn draft(&self, call: &Call, text: &str) -> String {
+        let publication = self.voice.0.offer(call, text).await.unwrap();
+        let delivery = publication.offer.publish(&self.voice.0.rest, Instant::now() + Duration::from_secs(2)).await;
+        assert!(self.voice.0.record_draft(call, delivery, publication.grant).await);
+        self.posts.lock().unwrap().iter().rev()
+            .find(|post| post["content"].as_str().unwrap().starts_with("Proposed work"))
+            .unwrap()["id"].as_str().unwrap().to_owned()
+    }
 }
 
 #[tokio::test]
@@ -269,4 +278,72 @@ async fn disconnected_or_replayed_start_cannot_open_a_second_provider_session() 
     .unwrap();
     fixture.command(102, "/voice start", None).await;
     assert_eq!(opened(), 2);
+}
+
+#[tokio::test]
+async fn actual_service_keeps_consent_with_each_call_and_only_consumes_written_confirmation() {
+    for auth in [Auth::Api, Auth::Subscription] {
+        let f = Fixture::new(auth).await;
+        let private = f.call(1, Permission::Off, true).await;
+        f.command(101, "/voice start work", None).await;
+        assert!(f.voice.0.offer(&private, "Private audio").await.is_none());
+        assert_eq!(f.voice.0.state.lock().await.call.as_ref().unwrap().generation, 1);
+        f.command(102, "/voice stop", None).await;
+        assert!(!f.voice.0.state.lock().await.call.as_ref().unwrap().open());
+        if matches!(auth, Auth::Subscription) {
+            let share = f.call(2, Permission::One, true).await;
+            let card = f.draft(&share, "One authorized draft").await;
+            assert!(matches!(f.command(103, "/voice confirm", Some(&card)).await,
+                Command::Confirmed(text) if text.ends_with("One authorized draft")));
+            assert!(f.voice.0.offer(&share, "No second draft").await.is_none());
+        }
+        let work = f.call(3, Permission::Call, true).await;
+        assert!(f.voice.0.offer(&private, "Late private result").await.is_none());
+        let card = f.draft(&work, "Inspect the failed check").await;
+        assert!(matches!(f.command(104, "/voice confirm", None).await, Command::Consumed));
+        f.command(106, "/voice start work", None).await;
+        f.command(107, "/voice start share", None).await;
+        assert!(matches!(f.command(105, "/voice confirm", Some(&card)).await,
+            Command::Confirmed(text) if text.ends_with("Inspect the failed check")));
+        assert!(matches!(f.command(105, "/voice confirm", Some(&card)).await, Command::Consumed));
+        let revoked = f.draft(&work, "Do not submit after revocation").await;
+        f.command(108, "/voice work off", None).await;
+        assert!(f.voice.0.state.lock().await.call.as_ref().unwrap().open());
+        assert!(matches!(f.command(109, "/voice confirm", Some(&revoked)).await, Command::Consumed));
+        f.command(110, "/voice start work", None).await;
+        assert!(f.voice.0.offer(&work, "Cannot restore revoked permission").await.is_none());
+        f.command(111, "/voice stop", None).await;
+        assert!(f.voice.0.offer(&work, "Late work result").await.is_none());
+        let opening = f.call(4, Permission::Call, false).await;
+        f.command(112, "/voice work off", None).await;
+        assert!(f.voice.0.mark_ready(&opening).await);
+        assert!(f.voice.0.offer(&opening, "Revoked during startup").await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn room_changes_disconnect_and_stop_revoke_media_and_late_publications() {
+    for change in ["owner moves", "bot leaves", "other arrives", "disconnect", "stop", "replacement"] {
+        let f = Fixture::new(Auth::Api).await;
+        let call = f.call(1, Permission::Call, true).await;
+        let pending = f.voice.0.offer(&call, "Delayed acknowledgment").await.unwrap();
+        let delivery = pending.offer.publish(&f.voice.0.rest, Instant::now() + Duration::from_secs(2)).await;
+        match change {
+            "disconnect" => f.voice.on_disconnect().await,
+            "stop" => { f.command(101, "/voice stop", None).await; }
+            "replacement" => { f.call(2, Permission::Off, true).await; }
+            _ => {
+                let (user, channel) = match change {
+                    "owner moves" => ("22", json!("66")),
+                    "bot leaves" => ("11", Value::Null),
+                    _ => ("99", json!("55")),
+                };
+                f.voice.on_dispatch("VOICE_STATE_UPDATE", &json!({"guild_id":"33",
+                    "user_id":user,"channel_id":channel,"session_id":"changed"}), &f.outbound).await;
+                assert!(!f.voice.0.state.lock().await.call.as_ref().unwrap().open(), "{change}");
+            }
+        }
+        assert!(!f.voice.0.record_draft(&call, delivery, pending.grant).await, "{change}");
+        assert!(f.voice.0.offer(&call, "Never reuse old audio").await.is_none(), "{change}");
+    }
 }

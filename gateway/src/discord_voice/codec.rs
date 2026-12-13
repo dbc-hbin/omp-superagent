@@ -118,12 +118,12 @@ mod tests {
     #[test]
     fn fragmented_provider_pcm_becomes_real_stereo_opus_and_owner_audio_decodes_to_mono() {
         let tone: Vec<u8> = (0..SAMPLES)
-            .flat_map(|i| (if i % 48 < 24 { 6_000i16 } else { -6_000i16 }).to_le_bytes())
+            .flat_map(|i| ((12_000.0 * (std::f64::consts::TAU * i as f64 / 50.0).sin()).round() as i16).to_le_bytes())
             .collect();
         let mut bridge = Audio::new().unwrap();
         bridge.push(&tone[..471]).unwrap();
         assert!(bridge.playback(&mut [0; 2048]).unwrap().is_none());
-        bridge.push(&tone[471..]).unwrap();
+        for fragment in tone[471..].chunks(77) { bridge.push(fragment).unwrap(); }
         let mut packet = [0; 2048];
         let (size, speaking) = bridge.playback(&mut packet).unwrap().unwrap();
         assert!(speaking);
@@ -136,6 +136,18 @@ mod tests {
             960
         );
         assert!(decoded.iter().any(|sample| sample.unsigned_abs() > 1000));
+        for channel in 0..2 {
+            let (mut sine, mut cosine, mut power) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for i in 460..960 {
+                let sample = f64::from(decoded[i * 2 + channel]);
+                let phase = std::f64::consts::TAU * i as f64 / 100.0;
+                sine += sample * phase.sin();
+                cosine += sample * phase.cos();
+                power += sample * sample;
+            }
+            assert!((power / 500.0).sqrt() > 2_000.0);
+            assert!(sine.hypot(cosine) / (power * 250.0).sqrt() > 0.85);
+        }
         let owner = bridge.decode(&packet[..size]).unwrap().unwrap();
         assert_eq!(owner.len(), 960);
         assert!(
@@ -143,5 +155,36 @@ mod tests {
                 .chunks_exact(2)
                 .any(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 1000)
         );
+        let mut reference = Decoder::new(24_000, Channels::Mono).unwrap();
+        let mut mono = [0; SAMPLES * 6];
+        let count = reference.decode(&packet[..size], &mut mono, false).unwrap();
+        assert_eq!(owner, mono[..count].iter().flat_map(|sample| sample.to_le_bytes()).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn owner_barge_in_discards_old_playback_and_preserves_fragmented_silent_tail() {
+        let mut source = Audio::new().unwrap();
+        source.push(&[0x10, 0x27].repeat(SAMPLES)).unwrap();
+        let mut packet = [0; 2048];
+        let (size, _) = source.playback(&mut packet).unwrap().unwrap();
+        let mut bridge = Audio::new().unwrap();
+        bridge.push(&[0x10, 0x27].repeat(SAMPLES * 2)).unwrap();
+        assert!(bridge.decode(&packet[..size]).unwrap().is_some());
+        for fragment in [&[0; 1][..], &[0; 316][..], &[0; 323][..]] { bridge.push(fragment).unwrap(); }
+        assert!(bridge.playback(&mut packet).unwrap().is_none());
+        tokio::time::advance(TAIL).await;
+        let (size, _) = bridge.playback(&mut packet).unwrap().unwrap();
+        let mut decoder = Decoder::new(48_000, Channels::Stereo).unwrap();
+        let mut decoded = [1; SAMPLES * 4];
+        assert_eq!(decoder.decode(&packet[..size], &mut decoded, false).unwrap(), 960);
+        assert!(decoded.iter().all(|sample| *sample == 0));
+        for remaining in (0..5).rev() {
+            let (size, speaking) = bridge.playback(&mut packet).unwrap().unwrap();
+            assert_eq!(&packet[..size], SILENCE);
+            assert_eq!(speaking, remaining != 0);
+        }
+        assert!(bridge.playback(&mut packet).unwrap().is_none());
+        bridge.push(&vec![0; MAX_PLAYBACK]).unwrap();
+        assert!(bridge.push(&[0]).is_err());
     }
 }

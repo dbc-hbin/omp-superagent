@@ -123,6 +123,23 @@ async fn exchange_real_mls() -> Result<()> {
         owner.decrypt(route.account.get(), MediaType::AUDIO, &reply)?,
         opus
     );
+    let mut outsider = DaveSession::new(
+        NonZeroU16::new(DAVE_PROTOCOL_VERSION).unwrap(), 99, channel.get(), None,
+    )?;
+    let package = outsider.create_key_package()?;
+    let package = KeyPackageIn::tls_deserialize_exact_bytes(&package)?
+        .validate(backend.crypto(), ProtocolVersion::Mls10)?;
+    let add = ExternalProposal::new_add::<OpenMlsRustCrypto>(
+        package, GroupId::from_slice(&channel.get().to_be_bytes()),
+        owner.group().unwrap().epoch(), &signer, SenderExtensionIndex::new(0),
+    )?.tls_serialize_detached()?;
+    let proposal = VLBytes::new(add).tls_serialize_detached()?;
+    let addition = owner.process_proposals(ProposalsOperationType::APPEND, &proposal,
+        Some(&[route.account.get(), route.owner.get(), 99]))?.unwrap();
+    let mut transition = 43u16.to_be_bytes().to_vec();
+    transition.extend(addition.commit);
+    assert!(bot.signal(Frame::Binary(29, transition.into()), &mut wire).await.is_err(),
+        "A three-member MLS group must fail before transition execution");
     assert!(
         bot.signal(
             Frame::Text(21, json!({"transition_id":43,"protocol_version":0})),

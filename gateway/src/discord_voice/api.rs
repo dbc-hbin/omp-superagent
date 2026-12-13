@@ -25,7 +25,11 @@ pub(super) struct Api {
 
 impl Api {
     pub(super) async fn open(config: &Settings, key: &str) -> Result<Self> {
-        let mut request = LIVE.into_client_request().context("Invalid Live URL")?;
+        Self::connect(config, key, LIVE).await
+    }
+
+    async fn connect(config: &Settings, key: &str, endpoint: &str) -> Result<Self> {
+        let mut request = endpoint.into_client_request().context("Invalid Live URL")?;
         request.headers_mut().insert(
             AUTHORIZATION,
             format!("Bearer {key}")
@@ -198,3 +202,7 @@ fn start(config: &Settings) -> Value {
         }
     })
 }
+
+#[cfg(test)]
+#[path = "api_tests.rs"]
+mod tests;

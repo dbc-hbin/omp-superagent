@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ApplicationCommandOptionType, ApplicationCommandType, ApplicationIntegrationType, InteractionContextType } from "discord.js";
+import { ApplicationCommandOptionType, ApplicationCommandType, ApplicationIntegrationType, InteractionContextType } from "discord-api-types/v10";
 import { DISCORD_COMMANDS, parseDiscordCommand } from "./fixtures/messenger-contract";
 
 describe("Discord command catalog", () => {

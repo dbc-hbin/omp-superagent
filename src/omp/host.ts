@@ -583,7 +583,7 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
       throw new Error("Native preparation did not bind the local Host's discovery profile");
     await fs.writeFile(manifestPath, JSON.stringify({ ...manifest, toolsExplicitlySelected: flags.toolsExplicitlySelected,
       noTools: flags.noTools, ...(options.prReviewOnly ? { emptyToolSelection: true } : {}),
-      inventory: flags.inventory, nativeProfileBinding: flags.nativeProfileBinding, replayableArgvHash: flags.replayableArgvHash }), { flag: "wx", mode: 0o600 });
+      nativeProfileBinding: flags.nativeProfileBinding, replayableArgvHash: flags.replayableArgvHash }), { flag: "wx", mode: 0o600 });
     if (performance.now() >= deadline) throw new Error("Native Host startup timed out before launch");
     const env = workerMemory ? { ...options.env, ...workerMemory.env,
       [WORKER_MEMORY_PROFILE_ENV]: JSON.stringify(flags.workerMemoryProfileBinding ?? null) } : options.env;

@@ -79,6 +79,12 @@ test("multi-read worker headers retain JavaScript string identity and reject inv
   await expect(readNativeSessionId(path)).rejects.toBeInstanceOf(NativeJournalFormatError);
   await writeFile(path, prefix);
   await expect(readNativeSessionId(path)).rejects.toBeInstanceOf(NativeJournalFormatError);
+  const damagedTitle = Buffer.from(titleSlot + line(header));
+  damagedTitle[damagedTitle.indexOf("Journal identity")] = 0xff;
+  for (const bytes of [line({ ...header, id: "" }), damagedTitle]) {
+    await writeFile(path, bytes);
+    await expect(readNativeSessionId(path)).rejects.toBeInstanceOf(NativeJournalFormatError);
+  }
 });
 
 test("Gateway refuses a journal without a leading native header instead of treating it as absent", async () => {
@@ -171,6 +177,7 @@ test.each([
   const { sessionFile, result, receipt } = await exitFixture(({ start, receipt }) =>
     prefix + [header, start, receipt].map(line).join(""));
   expect(await readSessionHeaderId(sessionFile)).toBeUndefined();
+  await expect(readNativeSessionId(sessionFile)).rejects.toBeInstanceOf(NativeJournalFormatError);
   const identity = await rust(["session-id", sessionFile]);
   expect(identity.code).toBe(1);
   expect(identity.stdout).toBe("");
@@ -194,6 +201,7 @@ test.each([0, 32 * 1024])("body UTF-8 damage after %i padding bytes affects exit
     Buffer.from([0xff]), Buffer.from('"}\n'),
   ]));
   expect(await readSessionHeaderId(sessionFile)).toBe(sessionId);
+  expect(await readNativeSessionId(sessionFile)).toBe(sessionId);
   const identity = await rust(["session-id", sessionFile]);
   expect(identity).toEqual({ code: 0, stdout: `${JSON.stringify(sessionId)}\n`, stderr: "" });
   expect(result.code).toBe(1);

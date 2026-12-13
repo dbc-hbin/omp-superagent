@@ -6,7 +6,6 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { GROUP_MODEL_SELECTOR } from "./group-policy";
 import { restrictedWorkTools } from "../group-runner-extension";
-import { optionalHeadQuery } from "../omp/head-core";
 
 type Input = {
   readonly mode: "chat" | "work";
@@ -233,11 +232,7 @@ async function checkout(input: Input, state: string, sandbox: string, signal: Ab
   return worktree;
 }
 
-const deltaCore = optionalHeadQuery({ omp_group_compact_deltas_v1: { args: ["ptr", "u32"], returns: "u32" } });
-
 function settledResult(output: Buffer, input: Input): { readonly text?: string } | undefined {
-  const compact = deltaCore()?.omp_group_compact_deltas_v1;
-  if (compact) output = output.subarray(0, compact(output.length ? output : null, output.length));
   const permitted: readonly string[] = input.mode === "work" ? restrictedWorkTools : [];
   let reply: string | undefined;
   let terminalCount = 0;

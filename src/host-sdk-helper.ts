@@ -143,13 +143,11 @@ async function run(operation: string | undefined, manifest: Manifest, input: unk
           && matchesNativeProfile(sdkNativeProfilePaths(), manifest.workerMemoryProfile))
           workerMemoryProfileBinding = { profile: manifest.workerMemoryProfile, discoveryEntry };
       }
-      const { hostInventoryManifest } = await import("./omp/host-inventory-manifest");
       return { toolsExplicitlySelected: parsed.tools !== undefined, noTools: parsed.noTools === true,
         nativeProfileBinding, workerMemoryProfileBinding,
         replayableArgvHash: argv.argv[0] === "launch" && !stockReplayRefusal(parsed, options.sessionFile)
           ? launchArgvHash(launchArgs) : undefined,
-        ...(options.prReviewOnly ? { emptyToolSelection } : {}),
-        inventory: await hostInventoryManifest(manifest.processBackend, options.cwd) };
+        ...(options.prReviewOnly ? { emptyToolSelection } : {}) };
     }
     case "inventory": {
       const { projectDir, serviceName } = input as { projectDir?: string; serviceName?: string };

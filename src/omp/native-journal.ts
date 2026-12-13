@@ -1,15 +1,11 @@
 import { constants, type Stats } from "node:fs";
 import { open, stat, type FileHandle } from "node:fs/promises";
-import { optionalHeadQuery } from "./head-core";
+import { sessionHeaderFromPrefix } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
 
-// OMP 19.2.1 docs/session.md: JSONL with an optional initial title slot.
-// Older versions share the header identity; native resume owns migrations.
 const HEADER_LIMIT = 1024 * 1024;
 const CHUNK_BYTES = 16 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const core = optionalHeadQuery({ omp_head_object_end_v1: { args: ["ptr", "u32"], returns: "u32" } });
 
-type Entry = Readonly<Record<string, unknown>> & { readonly type: string };
 type FileIdentity = Pick<Stats, "dev" | "ino">;
 type Journal = { readonly file: FileHandle; readonly initial: Stats };
 
@@ -40,71 +36,18 @@ async function openJournal(path: string, expected?: FileIdentity): Promise<Journ
   }
 }
 
-function isEntry(value: unknown): value is Entry {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    && "type" in value && typeof value.type === "string";
-}
-
-function titleSlot(entry: Entry): boolean {
-  return entry.type === "title" && entry.v === 1 && typeof entry.title === "string"
-    && typeof entry.updatedAt === "string" && typeof entry.pad === "string"
-    && (entry.source === undefined || entry.source === "auto" || entry.source === "user");
-}
-
-/** Only a complete title record on the first physical line is outside the journal. */
-function titleSlotEnd(prefix: Buffer): number {
-  const lf = prefix.indexOf(0x0a);
-  if (lf < 0) return 0;
-  try {
-    const entry: unknown = JSON.parse(utf8.decode(prefix.subarray(0, lf)).trim());
-    return isEntry(entry) && titleSlot(entry) ? lf + 1 : 0;
-  } catch (error) {
-    if (error instanceof SyntaxError || error instanceof TypeError) return 0;
-    throw error;
-  }
-}
-
 function headerId(prefix: Buffer): string | undefined {
-  // Stock trims the physical title line, but skips only JSON whitespace
-  // before a header. In particular, a BOM is not a header prefix.
-  let start = titleSlotEnd(prefix);
-  while (start < prefix.length) {
-    const byte = prefix[start];
-    if (byte !== 0x20 && byte !== 0x09 && byte !== 0x0a && byte !== 0x0d) break;
-    start++;
-  }
-  if (prefix[start] !== 0x7b) return undefined;
-
-  // A header can span lines. Decode through its closing brace, not the body.
-  const bytes = prefix.subarray(start);
-  const scan = core()?.omp_head_object_end_v1;
-  const end = scan ? scan(bytes, bytes.length) : objectEnd(bytes);
-  if (!end) return undefined;
+  const parsed = sessionHeaderFromPrefix(prefix);
+  if (!parsed?.header.id) return undefined;
+  // The SDK replaces invalid UTF-8. Identity requires exact prefix bytes;
+  // damage after the complete header does not invalidate that identity.
   try {
-    const entry: unknown = JSON.parse(utf8.decode(bytes.subarray(0, end)));
-    if (isEntry(entry) && entry.type === "session" && typeof entry.id === "string" && entry.id) return entry.id;
-    // A complete title object can still be waiting for its physical newline.
-    return undefined;
+    utf8.decode(prefix.subarray(0, parsed.end));
   } catch (error) {
-    if (error instanceof SyntaxError || error instanceof TypeError) throw new NativeJournalFormatError();
+    if (error instanceof TypeError) throw new NativeJournalFormatError();
     throw error;
   }
-}
-
-function objectEnd(bytes: Buffer): number {
-  let depth = 0;
-  let quoted = false;
-  for (let i = 0; i < bytes.length; i++) {
-    const byte = bytes[i];
-    if (quoted && byte === 0x5c) { i++; continue; } // escaped byte inside a string
-    if (byte === 0x22) quoted = !quoted;
-    if (quoted) continue;
-    if (byte === 0x7b) depth++;
-    if (byte !== 0x7d) continue;
-    depth--;
-    if (depth === 0) return i + 1;
-  }
-  return 0;
+  return parsed.header.id;
 }
 
 /** Read a bounded identity prefix. Only a missing path is reported as absent. */
@@ -130,4 +73,3 @@ export async function readNativeSessionId(path: string, expected?: FileIdentity)
     throw new NativeJournalFormatError();
   } finally { await journal.file.close(); }
 }
-

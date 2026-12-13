@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { Routes } from "discord.js";
+import { Routes } from "discord-api-types/v10";
 import { homepage, version } from "../package.json";
 import { main } from "../src/cli";
 import type { Config } from "../src/config/config";

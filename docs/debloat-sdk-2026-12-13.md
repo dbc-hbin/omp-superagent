@@ -1,5 +1,9 @@
 # Test retirement, latest OMP compatibility and Telegram SDK adoption
 
+This is the previous phase snapshot at `48e4481`. See
+[the subsequent complexity reduction report](debloat-complexity-2026-12-13.md)
+for the current source count, SDK inventory ownership and voice test retirement.
+
 Worktree: `/Users/hanbinnoh/Documents/omp-superagent-debloat`.
 Branch: `debloat/moonshot-20261213`.
 Original baseline: `9b831e82b1d773530657f7dc40eecb1fc2b2e719`.

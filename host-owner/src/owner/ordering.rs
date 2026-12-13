@@ -107,7 +107,6 @@ impl Fixture {
                 script: PathBuf::new(),
                 manifest: PathBuf::new(),
                 cwd: PathBuf::new(),
-                inventory: None,
             }),
             control: OnceLock::from(control.clone()),
             identity,

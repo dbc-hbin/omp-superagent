@@ -31,7 +31,6 @@ use tokio::{
 use crate::{
     commands,
     exit_receipt::{ExitProof, ExitVerification, ExitingHost},
-    inventory::InventoryConfig,
     projection::EventFanout,
     transport::{Channel, Error, Link, Packet, Pump, REQUEST_TIMEOUT, Result, new_id},
     wire, worker_attachments,
@@ -61,7 +60,6 @@ struct Manifest {
     no_tools: bool,
     #[serde(default)]
     empty_tool_selection: bool,
-    inventory: Option<Value>,
     native_profile_binding: Option<Value>,
     replayable_argv_hash: Option<String>,
     head_hibernation_session_id: Option<String>,
@@ -277,7 +275,6 @@ pub(crate) struct Helper {
     script: PathBuf,
     manifest: PathBuf,
     cwd: PathBuf,
-    inventory: Option<InventoryConfig>,
 }
 
 #[derive(Clone, Copy)]
@@ -327,7 +324,7 @@ impl Helper {
         };
         match operation {
             // inventory_request already bounds the whole operation, including
-            // queueing, the fast probe, SDK startup and the daemon query.
+            // queueing, SDK startup and the daemon query.
             Operation::Inventory => invoke.await,
             Operation::Fit => timeout(REQUEST_TIMEOUT, invoke)
                 .await
@@ -958,13 +955,6 @@ impl Owner {
                     .acquire()
                     .await
                     .map_err(|_| Error::Disconnected)?;
-                if let Some(inventory) = &owner.helper.inventory
-                    && let Some(units) = inventory
-                        .probe(key.project_dir.as_deref(), key.service_name.as_deref())
-                        .await
-                {
-                    return Ok(units);
-                }
                 owner.helper.call(Operation::Inventory, &key).await
             };
             let inventory = tokio::select! {
@@ -1113,12 +1103,8 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
     let content = fs::read(&path)
         .await
         .context("Could not read owner manifest")?;
-    let mut manifest: Manifest =
+    let manifest: Manifest =
         serde_json::from_slice(&content).context("Invalid owner manifest")?;
-    let inventory = manifest
-        .inventory
-        .take()
-        .and_then(|value| serde_json::from_value(value).ok());
     let options = &manifest.options;
     let worker_attempt = env::var("OMP_SUPERAGENT_WORKER_ATTEMPT").ok();
     ensure!(
@@ -1184,7 +1170,6 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
         script: manifest.helper_path.clone(),
         manifest: path,
         cwd: bootstrap_cwd.to_path_buf(),
-        inventory,
     };
     let mut command = if manifest.worker_native_profile {
         manifest.native_worker(worker_attempt.as_deref())?;

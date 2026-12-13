@@ -247,3 +247,41 @@ async fn wait_for(deadline: Option<Instant>) {
         pending().await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, client_async};
+
+    #[tokio::test]
+    async fn actual_voice_wire_rejects_unknown_participants_and_disconnects() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (client, peer) = tokio::try_join!(async {
+            let tcp = TcpStream::connect(address).await?;
+            Ok::<_, anyhow::Error>(client_async(format!("ws://{address}"), MaybeTlsStream::Plain(tcp)).await?.0)
+        }, async { Ok::<_, anyhow::Error>(accept_async(listener.accept().await?.0).await?) })?;
+        let mut peer = peer;
+        let id = |value| Id::parse(value).unwrap();
+        let mut wire = Wire::from_socket(client, Route {
+            account: id("11"), owner: id("22"), guild: id("33"), text: id("44"),
+        });
+        for (op, data, accepted) in [
+            (11, json!({"user_ids":["11","22"]}), true),
+            (5, json!({"user_id":"22","ssrc":7}), true),
+            (11, json!({"user_ids":["11","22","99"]}), false),
+            (5, json!({"user_id":"99","ssrc":8}), false),
+            (13, json!({"user_id":"22"}), false),
+            (13, json!({"user_id":"11"}), false),
+        ] {
+            peer.send(Message::Text(json!({"op":op,"d":data}).to_string().into())).await?;
+            let frame = timeout(Duration::from_secs(1), wire.recv()).await??;
+            assert_eq!(wire.control(frame).await.is_ok(), accepted, "opcode {op}");
+        }
+        assert_eq!(wire.owner_ssrc, Some(7));
+        peer.close(None).await?;
+        assert!(timeout(Duration::from_secs(1), wire.recv()).await?.is_err());
+        Ok(())
+    }
+}

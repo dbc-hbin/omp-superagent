@@ -504,10 +504,11 @@ SDK helpers for operations that depend on stock semantics, including fitting a w
 queue. The Gateway reads the [session header](../../native-journal/header.rs) itself.
 After its child exits, the [Rust owner](../../host-owner/src/exit_receipt.rs) verifies
 the journal and publishes the exit receipt without starting Bun or loading an SDK.
-The [resident worker](../../src/omp/native-journal.ts) reads a header in process.
-When a header spans multiple reads it can use the same Rust object scanner as
-the Gateway and Host owner. Only byte framing crosses this boundary; the worker
-still checks the open file's identity and decodes the ID using JavaScript.
+The [resident worker](../../src/omp/native-journal.ts) reads a bounded header in
+process using the stock SDK's `sessionHeaderFromPrefix`. It verifies the open
+file's identity, requires a nonempty session ID and checks the exact header
+prefix with strict UTF-8 decoding. The Gateway and Host owner retain their
+shared Rust journal scanner for their own lifecycle and exit proofs.
 Only the first physical line, with
 surrounding whitespace trimmed, may be a title slot. Before the session header
 only JSON whitespace is skipped, not a UTF-8 BOM. Identity lookup stops at the
@@ -542,6 +543,8 @@ checks. The configured CLI's advertised process interface selects the read-only
 [OMP 18 broker](../../src/omp/host-broker-services.ts) or [OMP 19 daemon](../../src/omp/host-services.ts)
 observation path. Do not start or take over their services, treat probe failure
 as an empty result, or invent native service generations for old broker records.
+The existing SDK helper owns each inventory query; there is no separate native
+daemon-protocol shortcut or inventory manifest.
 The SDK daemon probe can wait up to eight seconds for a lock-holding daemon
 to listen. The Host bounds the entire inventory request, including queueing,
 helper startup and the probe, to its existing ten-second budget.
@@ -550,13 +553,13 @@ delivered. Reconcile exact ownership and matching completion journal evidence
 with the yield queue. Name collision checks do not make service launch atomic
 against another process using the same name.
 
-For on-disk completion evidence, the Host extension reads the file once and
-passes those bytes to the [in-process Rust index](../../host-owner/src/head_core.rs).
-The index has no SQLite connection, session handle or filesystem access.
-It accepts compact JSONL with unambiguous completion keys; an unsupported
-record or unavailable library sends the *same bytes* to the original SDK
-parser. Live session entries keep the JavaScript lookup, including its
-handling of values that cannot be represented by JSON.
+For on-disk completion evidence, the Host extension reads the file once through
+[the SDK parser and completion index](../../src/omp/head-completion-index.ts).
+The same JavaScript index handles live session entries, including values that
+cannot be represented by JSON. Topic history also uses the stock journal parser
+directly, retaining its separate file-integrity and active-branch checks.
+The optional [Rust HEAD core](../../host-owner/src/head_core.rs) contains only
+DM timeline metadata/boundary operations and worker mount-candidate selection.
 
 ### Native memory preflight
 

@@ -1,5 +1,4 @@
 import { Type, type Static } from "@sinclair/typebox/type";
-import { optionalHeadQuery } from "../omp/head-core";
 import { parsePrRef } from "./pr-github";
 import { loginSchema, parseWire, PrReadError, sha40 as sha } from "./pr-github-schema";
 import { openIntakeGitHubSession, type IntakeRepositoryIdentity } from "./pr-intake-github";
@@ -85,22 +84,8 @@ function normalizePull(pull: Pull) {
   };
 }
 
-const patchCore = optionalHeadQuery({
-  omp_head_pr_complete_patch_v1: { args: ["ptr", "u32", "ptr", "u32", "ptr", "u32", "f64", "f64", "f64"], returns: "u32" },
-});
-
 /** Prove the patch describes the entire change between the immutable Git blobs. */
 function completePatch(row: ReviewedFile, before: string, after: string): boolean {
-  const verify = patchCore()?.omp_head_pr_complete_patch_v1;
-  // Git blobs were decoded as fatal UTF-8, but JSON patches can contain lone surrogates.
-  // Buffer.from would collapse those to U+FFFD, so keep JavaScript's exact equality for them.
-  if (verify && row.patch.isWellFormed()) {
-    // The caller bounds patch/blob byte lengths to u32, and fileSchema's safe
-    // integers remain exact as f64 (including contradictory counts above u32).
-    const patch = Buffer.from(row.patch), old = Buffer.from(before), next = Buffer.from(after);
-    return verify(patch.length ? patch : null, patch.length, old.length ? old : null, old.length,
-      next.length ? next : null, next.length, row.additions, row.deletions, row.changes) === 1;
-  }
   const patch = row.patch.replace(/\n$/, "").split("\n");
   let added = 0, removed = 0, oldLines = 0, newLines = 0;
   let oldPosition = 0, newPosition = 0;

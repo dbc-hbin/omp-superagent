@@ -1,4 +1,4 @@
-import type { RESTPostAPIChatInputApplicationCommandsJSONBody } from "discord.js";
+import type { RESTPostAPIChatInputApplicationCommandsJSONBody } from "discord-api-types/v10";
 import { nativeExample, nativeExampleRequest } from "./native-example";
 
 const executable = await nativeExample("messenger-contract");
