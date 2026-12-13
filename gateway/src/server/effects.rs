@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::{
     Hub,
     events::safe_integer,
-    protocol::{Fault, WireResult, effect_id, object, rejected},
+    protocol::{WireResult, effect_id, object, rejected},
     repair::DELIVERY_LIMIT,
 };
 use crate::{
@@ -101,12 +101,11 @@ impl Hub {
         // after its attempt has been journaled. Shutdown drains this task too.
         drop(self.effects.spawn(async move {
             let dispatched = match group_output {
-                Some(output) => hub.adapters.send_group(output).await.map_err(Fault::from),
+                Some(output) => hub.adapters.send_group(output).await,
                 None if presence => hub
                     .adapters
                     .messenger_presence(&id, &args[0])
-                    .await
-                    .map_err(Fault::from),
+                    .await,
                 None => match attachment {
                     Some(attempt) => hub.dispatch_result_attachment(&args[0], attempt.payload).await,
                     None => hub.dispatch_effect(&operation, &args).await,
@@ -163,7 +162,7 @@ impl Hub {
             };
             let result = match delivered {
                 Ok(value) => json!({"ok":true,"value":value}),
-                Err(error) => Fault::from(error).into_json(),
+                Err(error) => error.into_json(),
             };
             drop(send.send(hub.store.finish_effect(&id, &result).map(|()| result)));
         }));
@@ -224,7 +223,7 @@ impl Hub {
                 AttachmentPayload::Legacy(payload) => payload.verify(),
             }
         }).await.map_err(anyhow::Error::from)??;
-        self.adapters.send_result_attachment(output, file).await.map_err(Fault::from)
+        self.adapters.send_result_attachment(output, file).await
     }
 
     async fn dispatch_effect(&self, operation: &str, args: &[Value]) -> WireResult<Value> {
@@ -279,7 +278,7 @@ impl Hub {
             }
             _ => {}
         }
-        self.adapters.effect(operation, args).await.map_err(Fault::from)
+        self.adapters.effect(operation, args).await
     }
 
     async fn fetch_history(&self, args: &[Value], sequence: Option<i64>) -> WireResult<Value> {

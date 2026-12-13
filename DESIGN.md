@@ -165,8 +165,8 @@ for platform commands, checkpoints, refusals and readiness.
 
 ## Stock OMP and verification scope
 
-The [package manifest](package.json) pins the published SDK to **19.4.1**, with
-upstream [v19.4.1 source](https://github.com/can1357/oh-my-pi/commit/4d358eb90b1805528527240c7819dfe32edd3263).
+The [package manifest](package.json) pins the published SDK to **19.6.0**, with
+upstream [v19.6.0 source](https://github.com/can1357/oh-my-pi/tree/v19.6.0).
 That pin is not a CLI version allowlist. [CLI inspection](src/omp/installed-omp.ts)
 checks CLI identity, public `rpc-ui`, resume, extension and model flags, and the
 advertised process interface. A process reuses an inspection only while the

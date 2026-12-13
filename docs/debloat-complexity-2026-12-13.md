@@ -1,5 +1,9 @@
 # Complexity reduction and SDK ownership
 
+Historical snapshot at `5db5ce9`. See
+[the subsequent structural consolidation report](debloat-structure-2026-12-13.md)
+for the current source count and helper/error ownership changes.
+
 Worktree: `/Users/hanbinnoh/Documents/omp-superagent-debloat`.
 Branch: `debloat/moonshot-20261213`.
 Original baseline: `9b831e82b1d773530657f7dc40eecb1fc2b2e719`.

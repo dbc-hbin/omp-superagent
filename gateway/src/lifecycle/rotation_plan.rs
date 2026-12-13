@@ -168,10 +168,6 @@ impl Selection {
             && self.effective_service_tier.as_ref().is_some_and(|tier| !tier.is_empty())
     }
 
-    pub fn configured_effort(&self) -> Option<&str> {
-        self.configured_thinking_level.as_deref()
-    }
-
     pub fn matches(&self, state: &Value) -> bool {
         let model = &state["model"];
         let level = state["thinkingLevel"].as_str();

@@ -1,0 +1,127 @@
+{
+  "baseRevision": "5db5ce9fb08e129c96f6a4547a51d6d8ce523aed",
+  "originalRevision": "9b831e82b1d773530657f7dc40eecb1fc2b2e719",
+  "original": {
+    "files": 607,
+    "lines": 189384,
+    "nonblank": 179018,
+    "groups": {
+      "gateway": {
+        "files": 225,
+        "lines": 58371,
+        "nonblank": 54685
+      },
+      "host-owner": {
+        "files": 32,
+        "lines": 11026,
+        "nonblank": 10416
+      },
+      "native-journal": {
+        "files": 4,
+        "lines": 396,
+        "nonblank": 369
+      },
+      "scripts": {
+        "files": 12,
+        "lines": 1408,
+        "nonblank": 1330
+      },
+      "src": {
+        "files": 146,
+        "lines": 39955,
+        "nonblank": 37963
+      },
+      "test": {
+        "files": 188,
+        "lines": 78228,
+        "nonblank": 74255
+      }
+    },
+    "sourceSha256": "da85551d57d831ac201df704d71c05fc2ea4cd09a9d6f28b7d17afcaf1531d0e"
+  },
+  "previous": {
+    "files": 597,
+    "lines": 179625,
+    "nonblank": 169817,
+    "groups": {
+      "gateway": {
+        "files": 238,
+        "lines": 61974,
+        "nonblank": 58140
+      },
+      "host-owner": {
+        "files": 25,
+        "lines": 8988,
+        "nonblank": 8484
+      },
+      "native-journal": {
+        "files": 4,
+        "lines": 396,
+        "nonblank": 369
+      },
+      "scripts": {
+        "files": 14,
+        "lines": 1471,
+        "nonblank": 1392
+      },
+      "src": {
+        "files": 147,
+        "lines": 39773,
+        "nonblank": 37794
+      },
+      "test": {
+        "files": 169,
+        "lines": 67023,
+        "nonblank": 63638
+      }
+    },
+    "sourceSha256": "c82ece8beec544eacbde257aceb9e8e4e95c06a0e88aed6e8ab59ea9bcdec297"
+  },
+  "current": {
+    "files": 597,
+    "lines": 179527,
+    "nonblank": 169718,
+    "groups": {
+      "gateway": {
+        "files": 238,
+        "lines": 61876,
+        "nonblank": 58041
+      },
+      "host-owner": {
+        "files": 25,
+        "lines": 8988,
+        "nonblank": 8484
+      },
+      "native-journal": {
+        "files": 4,
+        "lines": 396,
+        "nonblank": 369
+      },
+      "scripts": {
+        "files": 14,
+        "lines": 1471,
+        "nonblank": 1392
+      },
+      "src": {
+        "files": 147,
+        "lines": 39773,
+        "nonblank": 37794
+      },
+      "test": {
+        "files": 169,
+        "lines": 67023,
+        "nonblank": 63638
+      }
+    },
+    "sourceSha256": "2571839a5b9fe6ee5f89abc327d9318126fd39f752ea9a2eb72570417a43f5d9"
+  },
+  "phaseRemovedLines": 98,
+  "cumulativeRemovedLines": 9857,
+  "cumulativeRemovedPercent": 5.2047691462847965,
+  "targetLines": 94692,
+  "remainingTo50Percent": 84835,
+  "extraPreviousContractDataLines": 149,
+  "conservativeCumulativeRemovedLines": 9708,
+  "conservativeCumulativeRemovedPercent": 5.126093017361551,
+  "definition": "Git-tracked authored .ts, .rs, .py, .sh, .mjs and .sql plus new unignored files of those types; includes tests, fixtures, SDK bridges and benchmark source. No credit for source moves. Excludes dependencies, binaries, documents, lockfiles and recorded measurements. Previous 149-line JSON contract corpus is also charged in the conservative measure."
+}

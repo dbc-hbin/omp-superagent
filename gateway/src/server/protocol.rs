@@ -18,15 +18,9 @@ use crate::{
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 
-pub(super) type WireResult<T> = Result<T, Fault>;
+pub(super) type WireResult<T> = Result<T, EffectError>;
 
-pub(super) struct Fault {
-    message: String,
-    certainty: &'static str,
-    retry_after_ms: Option<u64>,
-}
-
-impl Fault {
+impl EffectError {
     pub(super) fn is_rejected(&self) -> bool {
         self.certainty == "rejected"
     }
@@ -40,27 +34,13 @@ impl Fault {
     }
 }
 
-impl From<EffectError> for Fault {
-    fn from(error: EffectError) -> Self {
-        Self {
-            message: error.message,
-            certainty: error.certainty,
-            retry_after_ms: error.retry_after_ms,
-        }
-    }
-}
-
-impl From<anyhow::Error> for Fault {
+impl From<anyhow::Error> for EffectError {
     fn from(error: anyhow::Error) -> Self {
         if let Some(error) = error.downcast_ref::<AuthorityError>() {
             return rejected(error.0);
         }
         if let Some(error) = error.downcast_ref::<EffectError>() {
-            return Self {
-                message: error.message.clone(),
-                certainty: error.certainty,
-                retry_after_ms: error.retry_after_ms,
-            };
+            return error.clone();
         }
         // Do not return native/SQLite/transport error details from a generic
         // failure. These may contain paths or private provider data.
@@ -69,20 +49,12 @@ impl From<anyhow::Error> for Fault {
     }
 }
 
-pub(super) fn rejected(message: impl Into<String>) -> Fault {
-    Fault {
-        message: message.into(),
-        certainty: "rejected",
-        retry_after_ms: None,
-    }
+pub(super) fn rejected(message: impl Into<String>) -> EffectError {
+    EffectError::rejected(message)
 }
 
-pub(super) fn uncertain(message: impl Into<String>) -> Fault {
-    Fault {
-        message: message.into(),
-        certainty: "uncertain",
-        retry_after_ms: None,
-    }
+pub(super) fn uncertain(message: impl Into<String>) -> EffectError {
+    EffectError::uncertain(message)
 }
 
 pub(super) fn object(value: &Value) -> WireResult<&Map<String, Value>> {
@@ -252,13 +224,13 @@ async fn read_json(body: Body) -> WireResult<Value> {
             }
             match cause.source() {
                 Some(source) => cause = source,
-                None => break Fault::from(anyhow::Error::new(error)),
+                None => break EffectError::from(anyhow::Error::new(error)),
             }
         }
     })?;
     // Node decodes socket bytes via Buffer.toString("utf8") before JSON.parse.
     serde_json::from_str(&String::from_utf8_lossy(&bytes))
-        .map_err(|error| Fault::from(anyhow::Error::new(error)))
+        .map_err(|error| EffectError::from(anyhow::Error::new(error)))
 }
 
 impl Hub {
@@ -318,5 +290,33 @@ impl Hub {
         }
         state.controller(revision)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_errors_preserve_delivery_proof_without_exposing_internal_context() {
+        let mut limited = EffectError::rejected("Rate limited");
+        limited.retry_after_ms = Some(321);
+        for (error, expected) in [
+            (anyhow::Error::new(limited), json!({
+                "ok": false, "error": "Rate limited", "certainty": "rejected", "retryAfterMs": 321,
+            })),
+            (anyhow::Error::new(EffectError::uncertain("Receipt missing")), json!({
+                "ok": false, "error": "Receipt missing", "certainty": "uncertain",
+            })),
+            (anyhow::Error::new(AuthorityError("Owner required")), json!({
+                "ok": false, "error": "Owner required", "certainty": "rejected",
+            })),
+            (anyhow::anyhow!("private provider token"), json!({
+                "ok": false, "error": "Gateway operation failed", "certainty": "uncertain",
+            })),
+        ] {
+            let fault = EffectError::from(error.context("private filesystem path"));
+            assert_eq!(fault.into_json(), expected);
+        }
     }
 }

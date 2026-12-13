@@ -8,10 +8,10 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
     sync::{Semaphore, oneshot},
-    time::timeout,
+    time::{Instant, error::Elapsed, timeout, timeout_at},
 };
 
 use super::LifecycleConfig;
@@ -210,56 +210,92 @@ pub(super) async fn capture(
 }
 
 pub(crate) async fn capture_bounded(
-    mut command: Command,
+    command: Command,
     data: Option<&[u8]>,
     limit: Duration,
     output_limit: u64,
 ) -> Result<Vec<u8>> {
-    let mut child = command
-        .stdin(if data.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("Could not start stock OMP operation")?;
-    let mut output = child
-        .stdout
-        .take()
-        .context("Stock OMP output was not piped")?
-        .take(output_limit + 1);
-    timeout(limit, async {
-        let mut buffer = Vec::new();
-        let write = async {
-            if let Some(data) = data {
-                let mut input = child
-                    .stdin
-                    .take()
-                    .context("Stock OMP input was not piped")?;
-                input.write_all(data).await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        };
-        let read = async {
-            output.read_to_end(&mut buffer).await?;
-            ensure!(
-                u64::try_from(buffer.len())? <= output_limit,
-                "Stock OMP output exceeded its bound"
-            );
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::try_join!(write, read)?;
-        ensure!(
-            child.wait().await?.success(),
-            "Stock OMP operation failed; private diagnostics suppressed"
-        );
-        Ok(buffer)
-    })
-    .await
-    .context("Stock OMP operation timed out")?
+    HelperProcess::spawn(command, data.is_some())?
+        .finish(data, Instant::now() + limit, output_limit, "Stock OMP operation timed out")
+        .await
+}
+
+/// Own the helper and both pipes across discovery and preparation. Buffered
+/// bytes belong to the process, so crossing a phase cannot discard early output.
+pub(super) struct HelperProcess {
+    child: Child,
+    input: Option<ChildStdin>,
+    pub output: BufReader<ChildStdout>,
+}
+
+impl HelperProcess {
+    pub fn spawn(mut command: Command, input: bool) -> Result<Self> {
+        let mut child = command
+            .stdin(if input { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true)
+            .spawn().context("Could not start stock OMP operation")?;
+        let input = child.stdin.take();
+        let output = BufReader::with_capacity(4096,
+            child.stdout.take().context("Stock OMP output was not piped")?);
+        Ok(Self { child, input, output })
+    }
+
+    pub async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        let input = self.input.as_mut().context("Stock OMP input was not piped")?;
+        input.write_all(bytes).await?;
+        input.flush().await?;
+        Ok(())
+    }
+
+    pub async fn settle<T>(
+        &mut self, outcome: std::result::Result<Result<T>, Elapsed>,
+        deadline: Instant, timed_out: &'static str,
+    ) -> Result<T> {
+        let result = outcome.context(timed_out).and_then(|result| result);
+        if result.is_err() {
+            self.input.take();
+            let _ = self.child.start_kill();
+            // Cleanup shares the phase deadline; inherited pipes cannot extend it.
+            let _ = timeout_at(deadline, self.child.wait()).await;
+        }
+        result
+    }
+
+    async fn exited(&mut self) -> Result<()> {
+        ensure!(self.child.wait().await?.success(),
+            "Stock OMP operation failed; private diagnostics suppressed");
+        Ok(())
+    }
+
+    pub async fn wait(mut self, deadline: Instant, timed_out: &'static str) -> Result<()> {
+        self.input.take();
+        let outcome = timeout_at(deadline, self.exited()).await;
+        self.settle(outcome, deadline, timed_out).await
+    }
+
+    pub async fn finish(mut self, data: Option<&[u8]>, deadline: Instant,
+        output_limit: u64, timed_out: &'static str) -> Result<Vec<u8>> {
+        let outcome = timeout_at(deadline, async {
+            let input = self.input.take();
+            let write = async {
+                if let Some(data) = data {
+                    input.context("Stock OMP input was not piped")?.write_all(data).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let mut buffer = Vec::new();
+            let read = async {
+                (&mut self.output).take(output_limit + 1).read_to_end(&mut buffer).await?;
+                ensure!(u64::try_from(buffer.len())? <= output_limit,
+                    "Stock OMP output exceeded its bound");
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(write, read)?;
+            self.exited().await?;
+            Ok(buffer)
+        }).await;
+        self.settle(outcome, deadline, timed_out).await
+    }
 }
 
 #[cfg(test)]

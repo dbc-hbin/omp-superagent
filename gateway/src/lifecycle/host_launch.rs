@@ -16,8 +16,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{AsyncBufReadExt, AsyncReadExt},
+    process::Command,
     signal::unix::{Signal as ExitNotifications, SignalKind, signal},
     time::{Instant, sleep, timeout, timeout_at},
 };
@@ -31,7 +31,7 @@ use super::{
     process::{ChildKind, detached, host_owner_executable},
     rotation::{self, Mode, Rotation},
     rotation_plan::NativeProfile,
-    stock_ops::{OUTPUT_LIMIT, bun, capture, inspect_omp, session_id, tagged_output, verify_session_journal},
+    stock_ops::{HelperProcess, OUTPUT_LIMIT, bun, capture, inspect_omp, session_id, tagged_output, verify_session_journal},
     wake_retry::WakeRefusal,
 };
 use crate::store::Store;
@@ -89,7 +89,6 @@ struct DiscoveryProfilePaths {
 struct Preparation {
     tools_explicitly_selected: bool,
     no_tools: bool,
-    inventory: Option<Value>,
     native_profile_binding: Option<Value>,
     replayable_argv_hash: Option<String>,
 }
@@ -101,176 +100,67 @@ struct HeadLaunch {
 }
 
 struct LaunchHelper {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: ChildStdout,
-    leftover: Vec<u8>,
+    process: HelperProcess,
     phase1_deadline: Instant,
     discovery: Discovery,
 }
 
-async fn kill_wait(child: &mut Child, deadline: Instant) {
-    let _ = child.start_kill();
-    // Try to reap the direct child without extending the phase deadline. On
-    // drop, Tokio still takes care of a child that has not been reaped yet.
-    let _ = timeout_at(deadline, child.wait()).await;
-}
-
 impl LaunchHelper {
     async fn start(
-        mut command: Command,
+        command: Command,
         input: &Value,
         phase1_timeout: Duration,
     ) -> Result<Self> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            // The diagnostic stream is private and not used by the Gateway.
-            // A background child can inherit it, so do not wait for its EOF.
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
+        let mut process = HelperProcess::spawn(command, true)
             .context("Could not start Host SDK launch helper")?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .context("Host SDK launch input was not piped")?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .context("Host SDK launch output was not piped")?;
-
         let phase1_deadline = Instant::now() + phase1_timeout;
         let mut discovery_line = serde_json::to_vec(input)?;
         discovery_line.push(b'\n');
 
         let outcome = timeout_at(phase1_deadline, async {
-            stdin.write_all(&discovery_line).await?;
-            stdin.flush().await?;
+            process.write(&discovery_line).await?;
+            let mut output = (&mut process.output).take(OUTPUT_LIMIT + 1);
             let mut line = Vec::new();
-            let mut total = 0_u64;
-            let mut chunk = [0u8; 4096];
             loop {
-                let read = stdout.read(&mut chunk).await?;
-                if read == 0 {
-                    anyhow::bail!("Stock OMP discovery did not return a launch composition");
-                }
-                total += u64::try_from(read)?;
+                line.clear();
+                let read = output.read_until(b'\n', &mut line).await?;
+                // Charge consumed diagnostics and bytes prefetched beyond the tag,
+                // just as a raw pipe read does. Take bounds an unterminated line.
+                let total = OUTPUT_LIMIT + 1 - output.limit()
+                    + u64::try_from(output.get_ref().buffer().len())?;
                 ensure!(total <= OUTPUT_LIMIT, "Stock OMP discovery output exceeded its bound");
-                // Only fresh bytes can contain a new delimiter. Keep the unfinished
-                // line, but charge even discarded diagnostics against the total limit.
-                let mut fresh = &chunk[..read];
-                while let Some(end) = fresh.iter().position(|&byte| byte == b'\n') {
-                    line.extend_from_slice(&fresh[..end]);
-                    fresh = &fresh[end + 1..];
-                    let record = line.strip_suffix(b"\r").unwrap_or(&line);
-                    if let Some(payload) = record.strip_prefix(b"MANAGED_ULW_LAUNCH ") {
-                        let discovery: Discovery = serde_json::from_slice(payload)?;
-                        return Ok::<_, anyhow::Error>((discovery, fresh.to_vec()));
-                    }
-                    if let Some(payload) = record.strip_prefix(b"MANAGED_ULW_LAUNCH_ERROR ") {
-                        let message: String = serde_json::from_slice(payload)?;
-                        return Err(anyhow::anyhow!(message));
-                    }
-                    line.clear();
+                ensure!(read != 0 && line.last() == Some(&b'\n'),
+                    "Stock OMP discovery did not return a launch composition");
+                line.pop();
+                let record = line.strip_suffix(b"\r").unwrap_or(&line);
+                if let Some(payload) = record.strip_prefix(b"MANAGED_ULW_LAUNCH ") {
+                    return Ok::<Discovery, anyhow::Error>(serde_json::from_slice(payload)?);
                 }
-                line.extend_from_slice(fresh);
+                if let Some(payload) = record.strip_prefix(b"MANAGED_ULW_LAUNCH_ERROR ") {
+                    let message: String = serde_json::from_slice(payload)?;
+                    return Err(anyhow::anyhow!(message));
+                }
             }
         })
         .await;
-
-        match outcome {
-            Err(_) => {
-                drop(stdin);
-                kill_wait(&mut child, phase1_deadline).await;
-                anyhow::bail!("Native launch discovery timed out");
-            }
-            Ok(Err(error)) => {
-                drop(stdin);
-                kill_wait(&mut child, phase1_deadline).await;
-                Err(error)
-            }
-            Ok(Ok((discovery, leftover))) => Ok(Self {
-                child,
-                stdin: Some(stdin),
-                stdout,
-                leftover,
-                phase1_deadline,
-                discovery,
-            }),
-        }
+        let discovery = process.settle(outcome, phase1_deadline, "Native launch discovery timed out").await?;
+        Ok(Self { process, phase1_deadline, discovery })
     }
 
-    async fn finish_discovery(mut self) -> Result<Discovery> {
+    async fn finish_discovery(self) -> Result<Discovery> {
         // Closing stdin without writing a manifest selects discovery-only EOF mode.
-        drop(self.stdin.take());
-        match timeout_at(self.phase1_deadline, self.child.wait()).await {
-            Err(_) => {
-                kill_wait(&mut self.child, self.phase1_deadline).await;
-                anyhow::bail!("Native launch discovery timed out");
-            }
-            Ok(Err(error)) => {
-                kill_wait(&mut self.child, self.phase1_deadline).await;
-                Err(error.into())
-            }
-            Ok(Ok(status)) => {
-                ensure!(
-                    status.success(),
-                    "Stock OMP operation failed; private diagnostics suppressed"
-                );
-                Ok(self.discovery)
-            }
-        }
+        // Wait only for the direct child, not inherited stdout or stderr.
+        self.process.wait(self.phase1_deadline, "Native launch discovery timed out").await?;
+        Ok(self.discovery)
     }
 
-    async fn prepare(mut self, payload: &[u8], phase2_timeout: Duration) -> Result<(Instant, Preparation)> {
+    async fn prepare(self, payload: &[u8], phase2_timeout: Duration) -> Result<(Instant, Preparation)> {
         let deadline = Instant::now() + phase2_timeout;
-        let outcome = timeout_at(deadline, async {
-            let mut stdin = self
-                .stdin
-                .take()
-                .context("Host SDK launch input was already closed")?;
-            stdin.write_all(payload).await?;
-            stdin.flush().await?;
-            drop(stdin);
-
-            let mut chunk = [0u8; 4096];
-            loop {
-                let read = self.stdout.read(&mut chunk).await?;
-                if read == 0 {
-                    break;
-                }
-                let next_len = self.leftover.len().saturating_add(read);
-                ensure!(
-                    u64::try_from(next_len)? <= OUTPUT_LIMIT,
-                    "Stock OMP output exceeded its bound"
-                );
-                self.leftover.extend_from_slice(&chunk[..read]);
-            }
-            let status = self.child.wait().await?;
-            ensure!(
-                status.success(),
-                "Stock OMP operation failed; private diagnostics suppressed"
-            );
-            Ok::<_, anyhow::Error>(())
-        })
-        .await;
-
-        match outcome {
-            Err(_) => {
-                kill_wait(&mut self.child, deadline).await;
-                anyhow::bail!("Native session preparation timed out");
-            }
-            Ok(Err(error)) => {
-                kill_wait(&mut self.child, deadline).await;
-                Err(error)
-            }
-            Ok(Ok(())) => {
-                let flags: Preparation = serde_json::from_slice(&self.leftover)
-                    .context("Native session preparation did not confirm tool selection")?;
-                Ok((deadline, flags))
-            }
-        }
+        let output = self.process.finish(Some(payload), deadline, OUTPUT_LIMIT,
+            "Native session preparation timed out").await?;
+        let flags = serde_json::from_slice(&output)
+            .context("Native session preparation did not confirm tool selection")?;
+        Ok((deadline, flags))
     }
 }
 
@@ -380,26 +270,6 @@ async fn resume_command(
         return Err(WakeRefusal::ResumeCommand(
             "The original HEAD did not attest exact stock launch replay, routed model and service tier".into(),
         ).into());
-    }
-    if matches!(mode, ResumeSelection::VerifiedSleep)
-        && !prefix.iter().any(|arg| {
-            matches!(
-                arg.split('=').next(),
-                Some("--model" | "--provider" | "--thinking" | "--service-tier"
-                    | "--preset" | "--smol" | "--slow" | "--plan"
-                    | "--max-time" | "--plan-yolo" | "--plan-yolo-into" | "--prewalk" | "--prewalk-into"
-                    | "--fork" | "--session" | "--resume" | "-r" | "--restore" | "--continue" | "-c"
-                    | "--no-session" | "--from-claude" | "--from-codex")
-            )
-        })
-    {
-        // The sleep preflight already parsed the unchanged prefix and proved
-        // that appending the saved effort changes no other stock option.
-        let mut command = command.to_vec();
-        if let Some(effort) = plan.attestation.selection.configured_effort() {
-            command.push(format!("--thinking={effort}"));
-        }
-        return Ok(command);
     }
     let input = serde_json::to_vec(&json!({
         "argv": prefix, "sessionFile": plan.original.session_file,
@@ -545,7 +415,6 @@ impl<'a> PreparedHost<'a> {
         manifest["toolsExplicitlySelected"] = json!(flags.tools_explicitly_selected);
         manifest["replayableArgvHash"] = json!(flags.replayable_argv_hash);
         manifest["noTools"] = json!(flags.no_tools);
-        manifest["inventory"] = json!(flags.inventory);
         let binding = flags.native_profile_binding.context("Native preparation did not bind HEAD discovery")?;
         ensure!(binding["profile"] == discovered_profile, "Native HEAD profile changed during journal preparation");
         manifest["nativeProfileBinding"] = binding;
@@ -896,13 +765,15 @@ mod tests {
         diagnostic[4095] = b'\n';
         let mut output = diagnostic.repeat(usize::try_from(OUTPUT_LIMIT)? / diagnostic.len());
         output.extend_from_slice(b"MANAGED_ULW_LAUNCH {\"extensionPaths\":[],\"noExtensions\":true,\"memoryWriteDir\":null}\n");
-        let body = tmp.path().join("stdout");
-        fs::write(&body, output)?;
         let script = write_script(tmp.path(), "over-limit.sh", "IFS= read -r _input\nexec cat \"$1\"");
-        let mut cmd = mock_launch_command(&script);
-        cmd.arg(body);
-        let error = LaunchHelper::start(cmd, &json!({}), Duration::from_secs(5)).await.err().unwrap();
-        assert_eq!(error.to_string(), "Stock OMP discovery output exceeded its bound");
+        for output in [output, vec![b'd'; usize::try_from(OUTPUT_LIMIT)? + 1]] {
+            let body = tmp.path().join("stdout");
+            fs::write(&body, output)?;
+            let mut cmd = mock_launch_command(&script);
+            cmd.arg(body);
+            let error = LaunchHelper::start(cmd, &json!({}), Duration::from_secs(5)).await.err().unwrap();
+            assert_eq!(error.to_string(), "Stock OMP discovery output exceeded its bound");
+        }
         Ok(())
     }
 

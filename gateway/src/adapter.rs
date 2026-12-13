@@ -40,7 +40,7 @@ pub(crate) fn approval_token(
     format!("{:.24x}", Sha256::digest(identity.as_bytes()))
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct EffectError {
     pub message: String,
     pub certainty: &'static str,

@@ -9,8 +9,9 @@ use tokio::{io::AsyncWriteExt, time::timeout};
 use super::{
     Hub,
     events::safe_integer,
-    protocol::{Fault, WireResult, object, rejected},
+    protocol::{WireResult, object, rejected},
 };
+use crate::adapter::EffectError;
 
 mod spool;
 use spool::Spool;
@@ -83,8 +84,7 @@ impl Hub {
                 let upstream = self
                     .adapters
                     .attachment(&request.route, attachment)
-                    .await
-                    .map_err(Fault::from)?;
+                    .await?;
                 download(upstream, size, remaining, &mut spool).await
             })
             .await
@@ -219,6 +219,6 @@ fn image_mime_type(prefix: &[u8]) -> &'static str {
     }
 }
 
-fn spool_error(error: io::Error) -> Fault {
-    Fault::from(anyhow::Error::from(error))
+fn spool_error(error: io::Error) -> EffectError {
+    EffectError::from(anyhow::Error::from(error))
 }

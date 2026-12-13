@@ -1,0 +1,218 @@
+{
+  "date": "2026-12-13",
+  "baseRevision": "5db5ce9fb08e129c96f6a4547a51d6d8ce523aed",
+  "sourceSha256": "2571839a5b9fe6ee5f89abc327d9318126fd39f752ea9a2eb72570417a43f5d9",
+  "sourceCountsFile": "structure-source-counts.json",
+  "fullGate": {
+    "command": "bash scripts/test-omp.sh --installed",
+    "exitCode": 0,
+    "log": ".upstream/debloat-structure-20261213/full-ci.log",
+    "logBytes": 2789557,
+    "logSha256": "3bdc81718c84ebd4e38ae1ddf3248e42804d5e7817d57b84748129283e664d54",
+    "bun": {
+      "passed": 3007,
+      "skipped": 10,
+      "failed": 0,
+      "expectations": 50433,
+      "files": 100,
+      "durationSeconds": 522.48
+    },
+    "rust": [
+      {
+        "target": "omp-head-core",
+        "passed": 5,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "omp-host-owner",
+        "passed": 42,
+        "failed": 0,
+        "ignored": 0,
+        "durationSeconds": 8.21
+      },
+      {
+        "target": "omp-gateway library",
+        "passed": 377,
+        "failed": 0,
+        "ignored": 7,
+        "durationSeconds": 31.83
+      }
+    ],
+    "typecheck": {
+      "command": "tsc --noEmit",
+      "exitCode": 0
+    },
+    "bunSkippedNames": [
+      "stock OMP without restricted launch capabilities cannot request the provider",
+      "enroll stock OMP over SSH, reconnect, and sync explicit remote project facts into native HEAD",
+      "a direct worker serves an enrolled checkout over an ordinary SSH alias without a forced command",
+      "HEAD initializes and verifies a new direct worker and runs an owner-selected non-Git folder",
+      "an owner can open and reopen a fresh remote empty workspace for the exact lane",
+      "opt-in direct SSH opens a non-Git directory, refuses its replacement, and reopens its original session",
+      "direct path-only SSH bootstrap runs two disjoint lanes and recovers their capacity",
+      "direct path bootstrap refuses an existing native profile even with a compound SSH command",
+      "explicit direct path SSH loads stock project dotenv and extensions on the original native session",
+      "direct directory SSH syncs explicit project facts across different Git revisions and native reopen"
+    ],
+    "rustIgnored": [
+      "test lifecycle::repair_session::tests::a_prepared_daemon_token_without_a_pid_does_not_confirm_close ... ignored, requires pinned stock OMP packages and OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::authenticated_daemon_shutdown_can_be_reconciled_without_a_listening_endpoint ... ignored, requires pinned stock OMP packages, OMP_SUPERAGENT_REPAIR_TEST_BUN and an outbound-denied sandbox",
+      "test lifecycle::repair_session::tests::owner_profile_references_original_model_settings_without_copying_credentials ... ignored, requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::owner_profile_rejects_legacy_and_relative_selectors_without_changing_sources ... ignored, requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::project_config_preflight_never_quarantines_or_runs_project_preloads ... ignored, requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::stock_omp_opens_fresh_project_and_home_sessions_without_ambient_resources ... ignored, requires OMP_SUPERAGENT_REPAIR_TEST_OMP, OMP_SUPERAGENT_REPAIR_TEST_BUN, and an outbound-denied sandbox",
+      "test server::repair::tests::repair_diagnoses_reports_recovers_verifies_and_closes_without_head ... ignored, requires disposable HOME/agent, stock OMP, and loopback-only networking"
+    ],
+    "note": "Native tests also run within Bun; counts are not a unique combined total."
+  },
+  "targetedGates": [
+    {
+      "command": "cargo test --offline --locked --manifest-path gateway/Cargo.toml --lib -- lifecycle::host_launch::tests lifecycle::stock_ops::tests",
+      "passed": 9,
+      "failed": 0,
+      "durationSeconds": 2.04
+    },
+    {
+      "command": "cargo test --offline --locked --manifest-path gateway/Cargo.toml --lib server::",
+      "passed": 25,
+      "failed": 0,
+      "ignored": 1,
+      "filtered": 358,
+      "durationSeconds": 2.04
+    }
+  ],
+  "provenance": {
+    "platform": "darwin-arm64",
+    "bun": "1.4.4",
+    "latestReleases": {
+      "checkedAt": "2026-12-13T09:53:24.740307+00:00",
+      "releases": [
+        {
+          "repository": "can1357/oh-my-pi",
+          "tag": "v19.6.0",
+          "publishedAt": "2026-12-13T02:12:50Z",
+          "url": "https://github.com/can1357/oh-my-pi/releases/tag/v19.6.0"
+        },
+        {
+          "repository": "dbc-hbin/omp-superkit",
+          "tag": "v0.6.3",
+          "publishedAt": "2026-12-13T02:25:53Z",
+          "url": "https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.6.3"
+        }
+      ]
+    },
+    "lockedOmpSdkPackages": {
+      "@oh-my-pi/pi-ai": "19.6.0",
+      "@oh-my-pi/pi-catalog": "19.6.0",
+      "@oh-my-pi/pi-coding-agent": "19.6.0",
+      "@oh-my-pi/pi-mnemopi": "19.6.0",
+      "@oh-my-pi/pi-natives": "19.6.0",
+      "@oh-my-pi/pi-utils": "19.6.0"
+    },
+    "installedSdk": "19.6.0",
+    "stockOmpMatchesPreviouslyVerifiedOfficialChecksum": true,
+    "superkit": {
+      "releaseTag": "v0.6.3",
+      "revision": "a973ea21c7f1372714151b2a7cfaecd5fe993cc0",
+      "checkedAt": "2026-12-13T09:57:57.053Z",
+      "managedDigest": "e1e46d202889871750f5bfbe6c90993240a70bcb0e8fecf25d4adb7e49d0f5b6"
+    }
+  },
+  "artifacts": [
+    {
+      "path": "gateway/bin/omp-gateway-darwin-arm64",
+      "sha256": "f649f5508cc2051ff029b4a32129b3b63a25ade1258d92ca17fc60b2572d7ce1"
+    },
+    {
+      "path": "/Users/hanbinnoh/.local/bin/omp",
+      "sha256": "7766357b8afc38f3954371b4f873aad4cab09b85c441713bada035c3ad37e453"
+    }
+  ],
+  "sdkAlternatives": {
+    "sourceRoot": "node_modules/@oh-my-pi/pi-coding-agent/src",
+    "inspectedVersion": "19.6.0",
+    "rpcClient": {
+      "path": "modes/rpc/rpc-client.ts",
+      "symbols": {
+        "#send": 1736,
+        "#writeFrame": 1839,
+        "onEvent": 624,
+        "onSessionEvent": 637,
+        "isAgentSessionEvent": 226,
+        "genericFrameFilter": 1723
+      },
+      "reason": "Public typed methods/listeners do not supply the generic Host command/frame surface and persisted caller IDs; onPromptResult exists but does not close that gap."
+    },
+    "nativeSession": {
+      "paths": {
+        "modes/rpc/rpc-mode.ts": {
+          "RpcModeOptions": 1702,
+          "stdoutSelection": 1743,
+          "promptResultTracker": 1801,
+          "stdinEofTeardown": 3406,
+          "disposeAndExit": 3426
+        },
+        "session/agent-session.ts": {
+          "subscribe": 7369
+        },
+        "session/agent-session-events.ts": {
+          "eventUnion": 25,
+          "listenerType": 144
+        },
+        "modes/rpc/rpc-prompt-results.ts": {
+          "privateOutput": 78,
+          "correlatedTicket": 119,
+          "resultEmission": 273
+        }
+      },
+      "reason": "Native session subscription is not the active command-correlated RPC result tracker; default runRpcMode binds stdout and disposes on input EOF."
+    },
+    "daemonAttach": {
+      "paths": {
+        "daemon/units.ts": {
+          "attach": 930,
+          "tunnelClose": 946,
+          "wirePipeChild": 1938,
+          "onStdout": 1948,
+          "onStderr": 1949
+        },
+        "daemon/protocol.ts": {
+          "DaemonTunnel": 244,
+          "attach": 282
+        }
+      },
+      "reason": "The proc tunnel forwards live stdout and stderr into one stream; it does not implement the Host's durable completion/identity bridge."
+    },
+    "modelPreset": {
+      "path": "config/model-presets.ts",
+      "symbols": {
+        "applyModelPreset": 357,
+        "getModelPreset": 375,
+        "replaceModelRoles": 398,
+        "thinkingWrite": 400,
+        "setModel": 406
+      },
+      "reason": "Direct named-preset application writes through supplied Settings and changes the live model, unlike the frozen session-only snapshot and preserveActiveModel paths. An adaptation would require separate proof."
+    }
+  },
+  "sourceReviews": [
+    {
+      "scope": "HelperProcess, host_launch and unused selection accessor",
+      "result": "No blocker",
+      "kind": "Independent source review"
+    },
+    {
+      "scope": "Final five-file EffectError migration",
+      "result": "No blocker",
+      "kind": "Independent source review"
+    }
+  ],
+  "limitations": [
+    "50 percent source-reduction target remains unmet.",
+    "No performance improvement is claimed; ordinary wake adds one stock SDK helper invocation.",
+    "No live messenger accounts or full external-provider voice lifecycle were exercised.",
+    "Broader Host/remote-placement replacements were inspected but not established equivalent.",
+    "The focused retry test uses 321 ms; u64-domain preservation is source evidence from unchanged type/serialization."
+  ]
+}
