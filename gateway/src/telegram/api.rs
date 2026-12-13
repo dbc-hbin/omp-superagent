@@ -1,15 +1,18 @@
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
-use reqwest::{Client, RequestBuilder, Response, StatusCode, multipart::Form};
+use base64::{Engine, prelude::BASE64_STANDARD};
+use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use tokio::process::Command;
 
-use crate::adapter::EffectError;
+use crate::{adapter::EffectError, lifecycle::{capture_bounded, launcher_path}};
 
 use super::model::{Identity, SAFE_INTEGER};
 
 const MAX_API_BYTES: usize = 16 * 1024 * 1024;
 const API_TIMEOUT: Duration = Duration::from_secs(45);
+const SDK_SCRIPT: &str = "src/gateway/telegram-sdk.ts";
 
 #[derive(Clone, Copy)]
 enum EditError {
@@ -117,18 +120,27 @@ struct Parameters {
 
 #[derive(Clone)]
 pub(super) struct Api {
-    method_base: String,
+    token: String,
     file_base: String,
     http: Client,
+    root: PathBuf,
+    bun: PathBuf,
+    test_root: Option<String>,
 }
 
 impl Api {
-    pub fn new(http: Client, token: String) -> Self {
-        Self {
-            method_base: format!("https://api.telegram.org/bot{token}/"),
+    pub fn new(http: Client, token: String) -> anyhow::Result<Self> {
+        let root = launcher_path("OMP_SUPERAGENT_ROOT")?;
+        anyhow::ensure!(
+            std::fs::read(root.join(SDK_SCRIPT))? == include_bytes!("../../../src/gateway/telegram-sdk.ts"),
+            "Telegram SDK transport does not match the installed native Gateway"
+        );
+        Ok(Self {
             file_base: format!("https://api.telegram.org/file/bot{token}/"),
-            http,
-        }
+            token, http, root,
+            bun: launcher_path("OMP_SUPERAGENT_BUN")?,
+            test_root: None,
+        })
     }
 
     pub async fn bot_user(&self) -> Result<Identity, ApiError> {
@@ -142,9 +154,12 @@ impl Api {
     #[cfg(test)]
     pub fn test_instance(http: Client, base: &str) -> Self {
         Self {
-            method_base: format!("{base}/bot900:LOCAL_TEST_ONLY/"),
+            token: "900:LOCAL_TEST_ONLY".to_owned(),
             file_base: format!("{base}/file/bot900:LOCAL_TEST_ONLY/"),
             http,
+            root: PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_owned(),
+            bun: std::env::var_os("OMP_SUPERAGENT_BUN").map(PathBuf::from).unwrap_or_else(|| "bun".into()),
+            test_root: Some(base.to_owned()),
         }
     }
 
@@ -153,42 +168,47 @@ impl Api {
         method: &'static str,
         body: &Value,
     ) -> Result<T, ApiError> {
-        self.execute(
-            self.http
-                .post(format!("{}{method}", self.method_base))
-                .json(body),
-        )
-        .await
+        self.execute(method, body, None).await
     }
 
-    pub async fn send_document<T: DeserializeOwned>(&self, body: Form) -> Result<T, ApiError> {
-        self.execute(
-            self.http
-                .post(format!("{}sendDocument", self.method_base))
-                .multipart(body),
-        )
-        .await
+    pub async fn send_document<T: DeserializeOwned>(
+        &self, body: &Value, name: &str, bytes: &[u8],
+    ) -> Result<T, ApiError> {
+        let document = json!({"name":name,"data":BASE64_STANDARD.encode(bytes)});
+        self.execute("sendDocument", body, Some(document)).await
     }
 
-    async fn execute<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, ApiError> {
-        // Do not retain reqwest errors, API descriptions, URLs or response payloads.
+    async fn execute<T: DeserializeOwned>(
+        &self, method: &str, body: &Value, document: Option<Value>,
+    ) -> Result<T, ApiError> {
+        // Tokens and payloads travel over the private pipe, never argv or env.
         let network = |_| ApiError::uncertain("Telegram HTTP request did not complete");
         let malformed = || ApiError::uncertain("Telegram returned an invalid API response");
-        let mut answer = request.timeout(API_TIMEOUT).send().await.map_err(network)?;
-        let status = answer.status();
+        let mut request = json!({"token":self.token,"method":method,"body":body,"document":document});
+        if let Some(root) = &self.test_root { request["testRoot"] = json!(root); }
+        let data = serde_json::to_vec(&request).map_err(|_| malformed())?;
+        let mut command = Command::new(&self.bun);
+        command.args(["--no-env-file", "--no-install"])
+            .arg(self.root.join(SDK_SCRIPT)).current_dir(&self.root)
+            .env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        // Match reqwest's uppercase precedence and CGI proxy suppression.
+        if std::env::var_os("REQUEST_METHOD").is_none() {
+            for (upper, lower) in [("HTTP_PROXY", "http_proxy"), ("HTTPS_PROXY", "https_proxy"),
+                                   ("ALL_PROXY", "all_proxy"), ("NO_PROXY", "no_proxy")] {
+                if let Ok(value) = std::env::var(upper).or_else(|_| std::env::var(lower)) {
+                    command.env(upper, value);
+                }
+            }
+        }
+        let output = capture_bounded(command, Some(&data), API_TIMEOUT, (MAX_API_BYTES + 4) as u64)
+            .await.map_err(network)?;
+        let (header, bytes) = output.split_at_checked(4).ok_or_else(malformed)?;
+        if header[3] != b'\n' { return Err(malformed()); }
+        let status = StatusCode::from_bytes(&header[..3]).map_err(|_| malformed())?;
         if status.is_redirection() {
             return Err(ApiError::uncertain("Telegram API redirects are forbidden"));
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = answer.chunk().await.map_err(network)? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_API_BYTES {
-                return Err(ApiError::uncertain(
-                    "Telegram API response exceeded its size bound",
-                ));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+        let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| malformed())?;
         if !envelope.ok {
             // An HTTP status alone might be a proxy response after Telegram
             // applied the operation. Only an authoritative Bot API envelope

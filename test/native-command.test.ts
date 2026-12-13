@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { nativeTestCommand, nativeTestSuperkitBehaviorPackage, nativeTestUlwPackage } from "./fixtures/native-command";
+import { nativeTestCommand, nativeTestUlwPackage } from "./fixtures/native-command";
 import { dependencies } from "../package.json";
 
 const testedVersion = dependencies["@oh-my-pi/pi-coding-agent"];
@@ -36,7 +36,7 @@ test.each(["discovered", "explicit", "bare override"] as const)(
     const shim = join(dependency.directory, "node_modules", ".bin");
     mkdirSync(shim, { recursive: true });
     symlinkSync(dependency.executable, join(shim, "omp"));
-    const environment: NodeJS.ProcessEnv = { PATH: [shim, installed.directory].join(delimiter) };
+    const environment: NodeJS.ProcessEnv = { PATH: [shim, installed.directory].join(delimiter), OMP_TEST_EXPECTED_VERSION: testedVersion };
     switch (selection) {
       case "discovered": break;
       case "explicit":
@@ -71,6 +71,12 @@ test.each(["null", "[]", '[""]', '["omp",3]', '"omp"'])(
       .rejects.toThrow("OMP_TEST_COMMAND must be a nonempty JSON array of argv strings");
   },
 );
+
+test("a stale installed CLI cannot silently substitute for the selected latest release", async () => {
+  const installed = installation("installed");
+  await expect(nativeTestCommand({ PATH: installed.directory, OMP_TEST_EXPECTED_VERSION: "999.0.0" }))
+    .rejects.toThrow(`Selected OMP ${testedVersion} does not match required release 999.0.0`);
+});
 
 test.each(["", "not-json"])("malformed native argv %j cannot fall back to discovery", async override => {
   const installed = installation("installed");
@@ -108,10 +114,4 @@ test.each([
 
 test.each(["", "./omp-superkit"])("an explicit malformed Superkit directory %j cannot become an opt-out", path => {
   expect(() => nativeTestUlwPackage({ OMP_TEST_ULW_PACKAGE: path })).toThrow("must be an absolute package directory");
-});
-
-test("rolling load and pinned workflow tests select different Superkit packages", () => {
-  const env = { OMP_TEST_ULW_PACKAGE: "/rolling/package", OMP_TEST_SUPERKIT_BEHAVIOR_PACKAGE: "/workflow-fixture/package" };
-  expect(nativeTestUlwPackage(env)).toBe("/rolling/package");
-  expect(nativeTestSuperkitBehaviorPackage(env)).toBe("/workflow-fixture/package");
 });

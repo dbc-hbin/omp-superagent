@@ -308,10 +308,10 @@ export default function restartNativeProvider(pi: ExtensionAPI): void {
       const held = history.find(event => event.kind === "held");
       if (process.env.OMP_RESTART_NATIVE_SCENARIO !== "settled-goal") {
         if (!held) {
-          if (busyHead && !turn.executions.some(call => call.name === "bash" && call.args?.async === true)) {
+          if (busyHead && !turn.executions.some(call => call.name === "bash" && call.args?.timeout === 0)) {
             // This subprocess may exit naturally only during fixture teardown.
-            // An unnamed async Bash call uses the session manager, not the service broker.
-            return invoke("bash", { async: true, timeout: 0,
+            // Stock promotes this unnamed finite command through its session job manager.
+            return invoke("bash", { timeout: 0,
               command: `/bin/sh -c 'printf "%s\\n" "$$" > restart-job.pid; while [ ! -e ../cleanup ]; do /bin/sleep 0.05; done; printf "returned\\n" > restart-job-returned'` });
           }
           return invoke("fixture_restart_hold", {});

@@ -20,9 +20,19 @@ struct Case {
 
 #[tokio::test]
 async fn transport_substitutions_preserve_api_outcome_certainty() -> anyhow::Result<()> {
-    let cases: Vec<Case> = serde_json::from_str(include_str!(
+    let mut cases: Vec<Case> = serde_json::from_str(include_str!(
         "../../../../test/fixtures/telegram-api-contract.json"
     ))?;
+    for (retry, certainty, milliseconds) in [
+        ("18446744073709551615", "rejected", json!(u64::MAX)),
+        ("18446744073709551616", "uncertain", Value::Null),
+    ] {
+        cases.push(Case {
+            name: format!("SDK preserves native u64 retry domain: {retry}"), status: 429,
+            body: format!(r#"{{"ok":false,"error_code":429,"parameters":{{"retry_after":{retry}}}}}"#),
+            expected: json!({"certainty":certainty,"retryAfterMs":milliseconds}),
+        });
+    }
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;

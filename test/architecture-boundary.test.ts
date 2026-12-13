@@ -13,7 +13,9 @@ const tokenOwningSdks = [
 const ts = new Bun.Transpiler({ loader: "ts" });
 const tsx = new Bun.Transpiler({ loader: "tsx" });
 
-function crossedBoundary(importer: string, specifier: string) {
+function crossedBoundary(importer: string, specifier: string, kind: string) {
+  if (importer === join(root, "src/gateway/telegram-sdk.ts") && specifier === "grammy/web" && kind === "import-statement")
+    return; // The native Gateway owns this bounded, single-request SDK child.
   const packagePath = specifier.replace(/[?#].*$/, "");
   if (tokenOwningSdks.some(sdk => packagePath === sdk || packagePath.startsWith(`${sdk}/`))) {
     return "messenger SDK: use the native Gateway";
@@ -42,7 +44,7 @@ function crossings(importer: string, source: string) {
   // Bun reports runtime edges, including re-exports and literal dynamic imports,
   // but deliberately erases type-only edges and cannot resolve computed imports.
   return parser.scanImports(source.replace(/^#![^\n]*/, "")).flatMap(({ kind, path }) => {
-    const boundary = crossedBoundary(importer, path);
+    const boundary = crossedBoundary(importer, path, kind);
     return boundary ? [{ path, kind, boundary }] : [];
   });
 }
@@ -72,6 +74,8 @@ test.each([
     [{ path: "@slack/web-api/dist/index", kind: "dynamic-import", boundary: "messenger SDK: use the native Gateway" }]],
   ["Telegram SDK in a literal require", 'require("grammy");',
     [{ path: "grammy", kind: "require-call", boundary: "messenger SDK: use the native Gateway" }]],
+  ["Telegram Web SDK outside its native transport child", 'import { Api } from "grammy/web";',
+    [{ path: "grammy/web", kind: "import-statement", boundary: "messenger SDK: use the native Gateway" }]],
   ["oracle behind a normalized re-export path", 'export { SlackMessenger } from "../test/./oracles/bun-gateway/slack";',
     [{ path: "../test/./oracles/bun-gateway/slack", kind: "import-statement", boundary: "test oracle: use the native Gateway" }]],
   ["physical OMP install path", 'await import("../node_modules/@oh-my-pi/pi-coding-agent/src/config/settings.ts");',
@@ -88,4 +92,15 @@ test.each([
   `, []],
 ] as const)("recognizes the boundary for %s", (_description, source, expected) => {
   expect(crossings(join(root, "src", "architecture-example.ts"), source)).toEqual([...expected]);
+});
+
+test("the native Telegram child only imports its approved public SDK entry", () => {
+  expect(crossings(join(root, "src/gateway/telegram-sdk.ts"), `
+    import { Api } from "grammy/web";
+    import { Client } from "discord.js";
+    await import("grammy/web");
+  `)).toEqual([
+    { path: "discord.js", kind: "import-statement", boundary: "messenger SDK: use the native Gateway" },
+    { path: "grammy/web", kind: "dynamic-import", boundary: "messenger SDK: use the native Gateway" },
+  ]);
 });

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +31,8 @@ mod commands;
 mod context;
 #[path = "group_tests.rs"]
 mod group;
+#[path = "history_contract_tests.rs"]
+mod history_contracts;
 #[path = "output_tests.rs"]
 mod output;
 #[path = "picker_tests.rs"]
@@ -39,6 +41,8 @@ mod picker;
 mod result_attachment;
 #[path = "thread_tests.rs"]
 mod thread_titles;
+#[path = "transport_contract_tests.rs"]
+mod transport_contracts;
 
 const LIMIT: Duration = Duration::from_secs(5);
 type Peer = WebSocketStream<TcpStream>;
@@ -49,6 +53,7 @@ struct SlackFixture {
     traces: mpsc::UnboundedSender<(String, Value)>,
     card: Arc<Mutex<Value>>,
     history: Arc<Mutex<Vec<Value>>>,
+    history_pages: Arc<Mutex<VecDeque<Value>>>,
     api_overrides: Arc<Mutex<HashMap<&'static str, Response>>>,
     hold_channel: Arc<Semaphore>,
     posts: Arc<AtomicUsize>,
@@ -101,6 +106,11 @@ async fn api(
         .expect("fixture trace receiver");
     if let Some(reply) = state.api_overrides.lock().await.remove(method.as_str()) {
         return reply;
+    }
+    if matches!(method.as_str(), "conversations.history" | "conversations.replies")
+        && let Some(page) = state.history_pages.lock().await.pop_front()
+    {
+        return Json(page).into_response();
     }
     let mut reply = match method.as_str() {
         "auth.test" => json!({"team_id":"TLOCAL","user_id":"UBOT","bot_id":"BBOT"}),
@@ -241,6 +251,7 @@ impl Fixture {
             traces: trace_tx,
             card: Arc::new(Mutex::new(Value::Null)),
             history: Arc::new(Mutex::new(Vec::new())),
+            history_pages: Arc::new(Mutex::new(VecDeque::new())),
             api_overrides: Arc::new(Mutex::new(HashMap::new())),
             hold_channel: Arc::new(Semaphore::new(0)),
             posts: Arc::new(AtomicUsize::new(0)),
@@ -252,6 +263,7 @@ impl Fixture {
             .route("/api/{method}", post(api))
             .route("/upload/v1/result", post(result_attachment::upload))
             .route("/upload/v1/output", post(output::upload))
+            .route("/files-pri/TLOCAL-FFILE/file.txt", axum::routing::get(transport_contracts::download))
             .with_state(state.clone());
         let server = tokio::spawn(async move {
             axum::serve(api_listener, app)
@@ -465,6 +477,24 @@ async fn real_socket_waits_for_ready_and_sqlite_then_acks_exact_delivery() {
     assert_eq!(shared.event["input"]["text"], "From now on, answer like a mentor.");
     assert_eq!(shared.event["input"]["unresolvedReply"], true);
     assert!(!shared.event.to_string().contains("copied content"));
+    writer.execute_batch("CREATE TRIGGER fail_input BEFORE INSERT ON gateway_events
+        BEGIN SELECT RAISE(ABORT, 'fixture input admission failure'); END;").unwrap();
+    let mut retryable = message("failed-input", "CALLOWED", "retryable owner input");
+    retryable["payload"]["event"]["ts"] = json!("1009.000001");
+    send(&mut peer, retryable.clone()).await;
+    assert!(timeout(Duration::from_millis(100), peer.next()).await.is_err());
+    assert_eq!(fixture.store.pending().unwrap(), 3);
+    writer.execute_batch("DROP TRIGGER fail_input").unwrap();
+    retryable["envelope_id"] = json!("retryable-input");
+    send(&mut peer, retryable.clone()).await;
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"retryable-input"}));
+    let recovered = fixture.store.next(Some(shared.sequence + 1)).unwrap().unwrap();
+    assert_eq!(recovered.event["input"]["messageId"], "1009.000001");
+    assert_eq!(recovered.event["input"]["text"], "retryable owner input");
+    retryable["envelope_id"] = json!("input-duplicate");
+    send(&mut peer, retryable).await;
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"input-duplicate"}));
+    assert_eq!(fixture.store.pending().unwrap(), 4);
     fixture.hub.stop().await.expect("stop Slack adapter");
 }
 

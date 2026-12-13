@@ -104,7 +104,7 @@ if (superkit) {
 // A supported, conflict-bearing profile over the actual native prompt. Nothing
 // streams this model: the fixture only inspects native extension hook results.
 const compositionModel = buildModel({
-  provider: "xai", id: "grok-4.5", name: "Grok 4.5", api: "openai-responses",
+  provider: "openai", id: "gpt-6.3-astra", name: "GPT 6.3 Astra", api: "openai-responses",
   baseUrl: "https://native-composition.invalid/v1", reasoning: false, input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 131_072, maxTokens: 8192,
 });
@@ -634,8 +634,7 @@ try {
   }
   if (kind === "main") assert.deepEqual(session.getEnabledToolNames(), expectedActive);
   if (superkit && role === "head" && kind === "main" && selection === "default" && extensionOrder === "superagent-first") {
-    // Keep the private pointer and arming contract on the workflow test
-    // fixture only. Calling the native hook here does not start a turn.
+    // Observe the selected release's real command inventory and hooks without starting a turn.
     const layout = superkitSkillLayout(packageSuperkitSkills(session.skills, superkit.packagePath));
     const directive = readSuperkitDirective(layout.directive);
     const workflowBranch = structuredClone(sessionManager.getBranch());
@@ -645,6 +644,11 @@ try {
       const activation = await runner.emitBeforeAgentStart(`${command} Inspect the requested implementation.`, undefined, [...nativeBase]);
       const pointers = (activation?.messages ?? []).flatMap(message =>
         typeof message === "object" && "customType" in message && message.customType === directive.directiveType ? [message] : []);
+      if (command === "super-loop" && !runner.getCommand(command)) {
+        assert.equal(pointers.length, 0, "A retired command must not select another workflow implicitly");
+        assert.deepEqual(sessionManager.getBranch(), workflowBranch, "A retired command cannot arm work");
+        continue;
+      }
       assert.equal(pointers.length, 1, `${command} must select exactly one native pointer`);
       assert(matchesSuperkitPointer(pointers[0]?.content, workflow, layout.workflow(workflow)),
         `${command} must point to its installed skill`);

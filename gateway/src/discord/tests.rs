@@ -32,10 +32,14 @@ mod addressing_tests;
 mod addressing_authority_tests;
 #[path = "tests/addressing_recovery.rs"]
 mod addressing_recovery_tests;
+#[path = "tests/approval_contracts.rs"]
+mod approval_contracts;
 #[path = "tests/collaboration.rs"]
 mod collaboration_tests;
 #[path = "tests/commands.rs"]
 mod command_tests;
+#[path = "tests/download_contracts.rs"]
+mod download_contracts;
 #[path = "tests/history_gap.rs"]
 mod history_gap_tests;
 #[path = "tests/model_picker.rs"]
@@ -46,6 +50,8 @@ mod presence_tests;
 mod release_tests;
 #[path = "tests/work_threads.rs"]
 mod work_thread_tests;
+#[path = "tests/thread_contracts.rs"]
+mod thread_contracts;
 
 struct Temp(PathBuf);
 impl Temp {
@@ -356,7 +362,14 @@ async fn discord_fixture_with_store(config: Value, store: &Arc<Store>) -> (
     discord_fixture_with_dm_receipts(config, store, DmPostReceipts::default()).await
 }
 
-async fn discord_fixture_with_dm_receipts(mut config: Value, store: &Arc<Store>, dm_post_receipts: DmPostReceipts) -> (
+async fn discord_fixture_with_dm_receipts(config: Value, store: &Arc<Store>, dm_post_receipts: DmPostReceipts) -> (
+    Arc<Hub>, TcpListener, mpsc::UnboundedReceiver<(String, Value)>,
+    Arc<SyncMutex<Value>>, JoinHandle<()>, Responses, Arc<State>,
+) {
+    discord_fixture_with_http(config, store, dm_post_receipts, Router::new().fallback(rest)).await
+}
+
+async fn discord_fixture_with_http(mut config: Value, store: &Arc<Store>, dm_post_receipts: DmPostReceipts, router: Router<RestFixture>) -> (
     Arc<Hub>, TcpListener, mpsc::UnboundedReceiver<(String, Value)>,
     Arc<SyncMutex<Value>>, JoinHandle<()>, Responses, Arc<State>,
 ) {
@@ -374,7 +387,7 @@ async fn discord_fixture_with_dm_receipts(mut config: Value, store: &Arc<Store>,
     let (emitted, observed) = mpsc::unbounded_channel();
     let last_card = Arc::new(SyncMutex::new(Value::Null));
     let responses = Responses::default();
-    let router = Router::new().fallback(rest).with_state(RestFixture {
+    let router = router.with_state(RestFixture {
         socket: format!("ws://{}/", ws.local_addr().unwrap()),
         emitted,
         last_card: Arc::clone(&last_card),
@@ -590,7 +603,7 @@ async fn usage_interactions_and_text_reach_the_original_discord_thread_without_s
         assert_eq!(admitted["input"]["route"]["threadId"], "90");
         assert_eq!(admitted["input"]["messageId"], id);
     }
-    hub.stop().await;
+    hub.stop().await.unwrap();
     server.abort();
 }
 

@@ -20,7 +20,7 @@ import { modelAbortMarker, modelCompactAbortInstructions, modelCompactInstructio
 import { nativeTestUlwPackage } from "./native-command";
 import { requestIds } from "./native-request-envelope";
 import { offlineMnemopi } from "./native-memory";
-import { fixtureManagedUlw, nativeProcessAlive, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./native-subprocess";
+import { fixtureManagedUlw, nativeBackgroundDeadline, nativeProcessAlive, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./native-subprocess";
 import { RecordingMessenger as NativeMessenger } from "./recording-messenger";
 
 const managedUlwPath = nativeTestUlwPackage() ?? fixtureManagedUlw;
@@ -183,10 +183,10 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
   const outbox = () => ledger.query("SELECT id, source_id, route, text, state, remote_id, error FROM outputs ORDER BY sequence").all() as Array<{
     id: string; source_id: string; route: string; text: string; state: string; remote_id: string | null; error: string | null;
   }>;
-  const until = (predicate: () => boolean, label: string) => waitForNativeCondition(() => {
+  const until = (predicate: () => boolean, label: string, deadline = 40_000) => waitForNativeCondition(() => {
     if (errors.length) throw new AggregateError(errors, "Production runtime reported an error");
     return predicate();
-  }, 40_000, `Native runtime did not reach: ${label}`);
+  }, deadline, `Native runtime did not reach: ${label}`);
   const delivered = (id: string) => store.input(id)?.state === "done" && outbox().some(row => row.source_id === id && row.state === "sent");
   const firstHandoff = "handoff:102:lane";
   const report = (id: string) => `report:${id}`;
@@ -962,7 +962,7 @@ export async function nativeRuntime(modelSelection = false): Promise<void> {
       const otherAnswer = { id: `${other.id}:answer`, sourceId: other.id, route: otherRoute, text: other.answer };
 
       await messenger.deliver(headInput(original.id, route, original.task));
-      await until(() => delivered(original.id), "original HEAD answer while native Bash job is running");
+      await until(() => delivered(original.id), "original HEAD answer while native Bash job is running", nativeBackgroundDeadline);
       expect(sentSince()).toEqual([originalAnswer]);
       const paused: RuntimeState = await initial.client.getState();
       expect(paused).toMatchObject({

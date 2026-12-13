@@ -2737,35 +2737,38 @@ local and CI suites build the loopback operator once through Cargo and pass its 
 executable to those workers. A targeted `bun test` builds it on demand. To check for
 order dependencies, run the same set serially with `bun test test`. The default tests exclude
 opt-in native/PTY scenarios. Do not substitute a bare `bun test`, which also discovers tests
-in `.upstream`. In a source checkout with OMP installed, `bun run test:ci`
-runs type checks, Rust Host owner and Gateway tests, and local project/native/PTY and
-omp-superkit integration regressions. `scripts/ci.ts` uses the selected package root.
-CI and targeted native/PTY runs use the same selector to find the currently installed
-standalone CLI on `PATH`. It skips `node_modules/.bin`, which Bun puts at the front, and does
-not fall back to the SDK CLI or an older binary. It prints the selected OMP version and
-executable path and checks metadata for the public RPC and process observation capabilities.
-`test:ci` itself does not download, build, or update OMP. It prepares the latest
-stable Superkit in a temporary directory unless an explicit package is supplied.
-Python 3 is required, and launchd
-checks run only on macOS. `test:ci` shares the native binaries extracted by the
-installed CLI in a temporary per-run cache. Each fixture's HOME, settings, and authentication
-remain isolated. Setting `OMP_TEST_NATIVES_DIR` to a trusted absolute path uses that path
-instead of the temporary cache; it is not deleted after the run.
+in `.upstream`. `bun run test:ci` resolves the latest stable official OMP and Superkit
+releases, then runs type checks, Rust Host owner and Gateway tests, and local
+project/native/PTY and Superkit integration regressions. The locked OMP SDK must match
+the selected CLI; a newer release fails with the dependency update command instead of
+silently testing an old SDK or falling back to an older CLI. `test:baseline` is an alias
+for this same latest-release check.
+
+The OMP binary is downloaded to a private temporary directory and its published SHA-256
+and version are verified. The same immutable Superkit package serves load, workflow,
+composition and SOUL checks. No separate old behavior fixture is used. Neither release
+replaces the operator's installation. `bash scripts/test-omp.sh --installed` instead
+checks an already installed standalone CLI against the current latest release; this
+mode accepts explicit test-input overrides. CLI discovery skips `node_modules/.bin`
+and checks public RPC and process observation capabilities. It never uses the SDK CLI.
+
+Python 3 is required, and launchd checks run only on macOS. Native fixtures share a
+temporary extracted-binary cache while their HOME, settings and authentication remain
+isolated. `OMP_TEST_NATIVES_DIR` may select a trusted absolute cache path that is retained
+after the run. Downloads require internet access, `gh`, curl and shasum.
 
 PRs, `main`, manual dispatches and release tags run the source checks on Ubuntu 24.04
 and macOS 15 ARM64. CI resolves one OMP/Superkit pair before either runner starts.
 `bash scripts/test-omp.sh --latest` reproduces CI's selection of the latest stable
 official OMP CLI and Superkit.
-For an SDK-matched OMP instead, use `bun run test:baseline`. The script installs locked dependencies without
-lifecycle scripts, prepares the rolling and pinned Superkit packages plus both native executables,
-and checks the temporary OMP binary's SHA-256 and version before running the suite.
-Neither selected release replaces the operator's installation. The downloads require
-internet access, curl and shasum. PR, `main`, tag and manual full runs also build,
+The script installs locked dependencies without lifecycle scripts and prepares the
+selected Superkit package plus both native executables. PR, `main`, tag and manual full runs also build,
 link-check and install the current package on all four platforms, including macOS
 Intel. Every job uses the Superkit tag and ZIP digest selected when CI starts, so
 a release published while the run is in progress cannot split the test matrix.
-To check an older release, run `bash scripts/test-omp.sh v18.22.2`, or specify `v18.20.3` to
-test the older asynchronous task API.
+An explicit release tag reproduces a selected CI pair and must match that checkout's SDK.
+Use a separate checkout for an intentional older-version audit; its result cannot replace
+a failed latest-release check.
 
 CI caches Rust dependencies, not the project's binaries or test results. Only a
 successful `main` push saves the cache. Source tests and package builds use separate
@@ -2804,7 +2807,7 @@ OMP_SUPERAGENT_NATIVE_TEST=1 bun test test/native-autonomy.test.ts
 
 Only when verifying a deliberately isolated installation, set `OMP_TEST_COMMAND` to a
 nonempty JSON array of strings containing the standalone CLI argv. Direct invocations,
-fixture subprocesses, PTY runs, and `test:ci` all respect the same override. Invalid argv,
+fixture subprocesses, PTY runs, and `scripts/test-omp.sh --installed` respect the same override. Invalid argv,
 unsupported versions, and execution failures cause the test to fail rather than falling
 back to automatic selection. Even if the first override argument is `omp`, it is resolved
 to the installed CLI, not a dependency shim. The PTY test for fresh setup links the selected
@@ -2815,8 +2818,9 @@ options from the test override. Explicit options in existing settings are preser
 The omp-superkit composition regression loads the specified package directory through
 OMP's native manifest discovery without modifying or installing the external checkout.
 Direct tests skip external composition if no package is supplied. `test:ci` runs
-workflow and composition scenarios against a separate checksum-verified release fixture,
-so the rolling Superkit release does not have to preserve those private formats.
+workflow and composition scenarios against the same checksum-verified latest release
+that the load check uses. Upstream changes must be reconciled at the actual integration
+boundary; a historical package cannot mask a current compatibility failure.
 
 ```sh
 OMP_TEST_ULW_PACKAGE=/absolute/path/to/omp-superkit bun test test/skills.test.ts

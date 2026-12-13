@@ -65,7 +65,7 @@ export default function modelSelectionFixture(pi: ExtensionAPI): void {
         })) return { content: [resultAnswer] };
         if (requestId === original.id) {
           if (!answered) return { content: [{ type: "toolCall", name: "bash", arguments: {
-            async: true, timeout: 90,
+            timeout: 0,
             command: `while [ ! -s '${gate}' ]; do /bin/sleep 0.05; done; /bin/cat '${gate}'`,
           } }] };
           if (!context.messages.slice(userIndex + 1).some(message => message.role === "toolResult" && message.toolName === "bash" && !message.isError))

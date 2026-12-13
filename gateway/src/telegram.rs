@@ -110,7 +110,7 @@ impl Telegram {
             "Invalid Telegram credential format"
         );
         Ok(Self::with_api(
-            Api::new(ctx.http.clone(), token),
+            Api::new(ctx.http.clone(), token)?,
             ctx,
             policy,
         ))

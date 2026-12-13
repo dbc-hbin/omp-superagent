@@ -340,13 +340,14 @@ describe("native lane reporting", () => {
     await expect(f.execute(input("tool", "pending"))).rejects.toThrow("actual pending native tool call");
     await expect(f.execute(input("approval", "approval"))).rejects.toThrow("observed pending native tool approval");
     const approval = { type: "tool_approval_requested" as const, sessionId: f.session.getSessionId(),
-      toolCallId: "approval", toolName: "bash", approvalMode: "always-ask" as const };
+      approvalId: "native-approval", toolCallId: "approval", toolName: "bash", approvalMode: "always-ask" as const,
+      prompt: { full: "Run the compiler?", compact: "Run compiler?" }, safetyChecks: false, answerable: false };
     await f.runner.emit({ ...approval, sessionId: "other-session" });
     await expect(f.execute(input("approval", "approval"))).rejects.toThrow("observed pending native tool approval");
     await f.runner.emit(approval);
     expect(parseLaneReportResult(await f.execute(input("approval", "approval")))!.report.status).toBe("waiting");
     await f.runner.emit({ type: "tool_approval_resolved", sessionId: f.session.getSessionId(),
-      toolCallId: "approval", toolName: "bash", approved: false });
+      approvalId: approval.approvalId, toolCallId: "approval", toolName: "bash", approved: false, by: "local" });
     await expect(f.execute(input("approval", "approval"))).rejects.toThrow("observed pending native tool approval");
     await f.runner.emit(approval);
     await f.session.newSession();

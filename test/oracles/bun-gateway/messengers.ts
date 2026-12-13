@@ -1,13 +1,7 @@
-import type { Config } from "../../../src/config/config";
-import { requireMessengerCredentials } from "../../../src/config/config";
 import type { Approval, Attachment, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, Inbound, MessageActivity, MessageReference, OutputRecord, Platform, Route, ThreadInfo, ThreadUpdate } from "../../../src/contracts";
 import type { DownloadMessenger as Messenger } from "../../fixtures/inbound-attachments";
 import { physicalRouteKey } from "../../../src/contracts";
 import { DeliveryError } from "../../../src/messaging/delivery";
-import { DiscordMessenger } from "./discord";
-import { SlackMessenger } from "./slack";
-import { TelegramMessenger } from "./telegram";
-import type { GatewayStore } from "./gateway-store";
 
 /** One head; transports retain their own authenticated account and recovery state. */
 export class MessengerHub implements Messenger {
@@ -124,22 +118,4 @@ export class MessengerHub implements Messenger {
     const failed = stopped.filter((result): result is PromiseRejectedResult => result.status === "rejected");
     if (failed.length) throw new AggregateError(failed.map(result => result.reason), "Messenger shutdown failed");
   }
-}
-
-export function createMessenger(config: Config, store: Pick<GatewayStore, "getMeta" | "setMeta" | "telegramAdmittedInput">, onError: (error: unknown) => void): MessengerHub {
-  requireMessengerCredentials(config);
-  const adapters: Partial<Record<Platform, Messenger>> = {};
-  if (config.discord) {
-    adapters.discord = new DiscordMessenger({
-      ...config.discord, token: process.env[config.discord.tokenEnv]!, store, onError,
-    });
-  }
-  if (config.telegram) adapters.telegram = new TelegramMessenger({
-    ...config.telegram, token: process.env[config.telegram.tokenEnv]!, store, onError,
-  });
-  if (config.slack) adapters.slack = new SlackMessenger({
-    ...config.slack, botToken: process.env[config.slack.botTokenEnv]!,
-    appToken: process.env[config.slack.appTokenEnv]!, onError,
-  });
-  return new MessengerHub(adapters);
 }

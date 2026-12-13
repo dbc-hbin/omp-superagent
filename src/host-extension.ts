@@ -8,6 +8,7 @@ import { Value } from "@sinclair/typebox/value";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { UnitScope } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgContinueShortcuts } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { formatModelStringWithRouting, pickDefaultAvailableModel, resolveModelRoleValue,
@@ -688,6 +689,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
           name: tool.name, description: tool.description, parameters: toolWireSchema(tool), examples: tool.examples,
         })),
         contextUsage: session.getContextUsage(), goal: session.getGoalModeState() ?? null,
+        continueShortcuts: [...cfgContinueShortcuts.get(readOnly(session.settings))],
       } satisfies RpcSessionState;
     }
     if (command.type === "interrupt_maintenance") {

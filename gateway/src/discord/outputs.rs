@@ -439,6 +439,16 @@ impl State {
             ));
         }
         self.destination(route).await?;
+        // Unit fixtures keep the validated CDN identity but use their real loopback HTTP server.
+        #[cfg(test)]
+        let url = match Url::parse(&self.rest.api) {
+            Ok(mut origin) if origin.scheme() == "http" && origin.host_str() == Some("127.0.0.1") => {
+                origin.set_path(url.path());
+                origin.set_query(url.query());
+                origin
+            }
+            _ => url,
+        };
         let response = self
             .rest
             .client

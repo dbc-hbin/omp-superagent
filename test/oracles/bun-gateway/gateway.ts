@@ -8,7 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RpcCommandError } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { credentialEnvNames, hostPaths, loadConfig, privateDirectory, requireMessengerCredentials, type Config } from "../../../src/config/config";
+import { credentialEnvNames, hostPaths, privateDirectory, requireMessengerCredentials, type Config } from "../../../src/config/config";
 import type { GatewayRestartRecord, GatewayRestartRequest, LanePresetSnapshot } from "../../../src/contracts";
 import type { DownloadMessenger as Messenger } from "../../fixtures/inbound-attachments";
 import { DeliveryError } from "../../../src/messaging/delivery";
@@ -19,7 +19,6 @@ import { GatewayStore } from "./gateway-store";
 import { readRestartConfig, readRestartPlan, restartCompatible, restartConfigHash, validateRestartPlan,
   type RestartPlan } from "./gateway-restart";
 import { connect, HostConnection, startHost } from "../../../src/omp/host";
-import { createMessenger } from "./messengers";
 import { activeManagedUlw, managedUlwStatus, readUlwManifest, updateManagedUlw, validateManagedUlwPackage,
   type ManagedUlwStatus } from "../../../src/omp/managed-super";
 
@@ -124,7 +123,8 @@ export class GatewayService {
     this.store = new GatewayStore(config.stateDir);
     try {
       this.head = JSON.parse(this.store.getMeta("gateway:head") ?? "null") as HeadIdentity | null;
-      this.messenger = options.messenger ?? createMessenger(config, this.store, this.report);
+      if (!options.messenger) throw new Error("Reference Gateway requires an injected fixture messenger");
+      this.messenger = options.messenger;
       this.server = new GatewayServer({
         socketPath: gatewayPaths(config).socketPath, store: this.store, messenger: this.messenger,
         downloadAttachment: this.messenger.openAttachment.bind(this.messenger),
@@ -601,8 +601,7 @@ export async function stopGateway(config: Config): Promise<void> {
 }
 
 /** Explicit reference-test activation; importing this module does not launch it. */
-export async function launchGateway(config: Config, restartRequestId?: string, command = [process.execPath, "--no-env-file",
-  fileURLToPath(new URL("./gateway.ts", import.meta.url))]): Promise<GatewayStatus> {
+export async function launchGateway(config: Config, restartRequestId?: string, command?: string[]): Promise<GatewayStatus> {
   let restart: GatewayRestartRecord | null = null;
   let plan: RestartPlan | null = null;
   let handoff: GatewayStore | undefined;
@@ -636,6 +635,10 @@ export async function launchGateway(config: Config, restartRequestId?: string, c
     handoff?.close();
     if (restartRequestId) throw new Error("Restart cannot return or adopt an existing Gateway endpoint");
     return running;
+  }
+  if (!command?.length) {
+    handoff?.close();
+    throw new Error("Reference Gateway launch requires an explicit fixture command");
   }
   requireMessengerCredentials(config);
   privateDirectory(config.stateDir);
@@ -672,14 +675,4 @@ export async function launchGateway(config: Config, restartRequestId?: string, c
   }
   // The service may already own a live head. Never kill it on a lost receipt.
   throw new Error(`Gateway startup outcome unresolved; inspect status and ${paths.logPath} before retrying`);
-}
-
-if (import.meta.main) {
-  const index = process.argv.indexOf("--config");
-  if (index < 0 || !process.argv[index + 1]) throw new Error("Gateway requires --config FILE");
-  const restartAt = process.argv.indexOf("--restart-request");
-  try { await startGateway(await loadConfig(process.argv[index + 1]!), {
-    ...(restartAt >= 0 ? { restartRequestId: process.argv[restartAt + 1] } : {}),
-  }); }
-  catch { console.error("Gateway startup failed; no unowned host/socket was removed"); process.exitCode = 1; }
 }

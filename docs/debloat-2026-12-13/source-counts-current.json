@@ -1,0 +1,123 @@
+{
+  "base": "9b831e82b1d773530657f7dc40eecb1fc2b2e719",
+  "previousCommit": "0b2250b79c0ba907abafaa6315d9c5e3d8361d22",
+  "before": {
+    "files": 607,
+    "lines": 189384,
+    "nonblank": 179018,
+    "groups": {
+      "gateway": {
+        "files": 225,
+        "lines": 58371,
+        "nonblank": 54685
+      },
+      "host-owner": {
+        "files": 32,
+        "lines": 11026,
+        "nonblank": 10416
+      },
+      "native-journal": {
+        "files": 4,
+        "lines": 396,
+        "nonblank": 369
+      },
+      "scripts": {
+        "files": 12,
+        "lines": 1408,
+        "nonblank": 1330
+      },
+      "src": {
+        "files": 146,
+        "lines": 39955,
+        "nonblank": 37963
+      },
+      "test": {
+        "files": 188,
+        "lines": 78228,
+        "nonblank": 74255
+      }
+    }
+  },
+  "previous": {
+    "files": 609,
+    "lines": 188148,
+    "nonblank": 177920,
+    "groups": {
+      "gateway": {
+        "files": 229,
+        "lines": 58858,
+        "nonblank": 55155
+      },
+      "host-owner": {
+        "files": 32,
+        "lines": 10873,
+        "nonblank": 10271
+      },
+      "native-journal": {
+        "files": 4,
+        "lines": 396,
+        "nonblank": 369
+      },
+      "scripts": {
+        "files": 15,
+        "lines": 1620,
+        "nonblank": 1539
+      },
+      "src": {
+        "files": 146,
+        "lines": 39896,
+        "nonblank": 37907
+      },
+      "test": {
+        "files": 183,
+        "lines": 76505,
+        "nonblank": 72679
+      }
+    }
+  },
+  "after": {
+    "files": 612,
+    "lines": 183285,
+    "nonblank": 173262,
+    "groups": {
+      "gateway": {
+        "files": 237,
+        "lines": 61550,
+        "nonblank": 57736
+      },
+      "host-owner": {
+        "files": 32,
+        "lines": 10873,
+        "nonblank": 10271
+      },
+      "native-journal": {
+        "files": 4,
+        "lines": 396,
+        "nonblank": 369
+      },
+      "scripts": {
+        "files": 14,
+        "lines": 1513,
+        "nonblank": 1434
+      },
+      "src": {
+        "files": 148,
+        "lines": 39980,
+        "nonblank": 37987
+      },
+      "test": {
+        "files": 177,
+        "lines": 68973,
+        "nonblank": 65465
+      }
+    }
+  },
+  "removedLines": 6099,
+  "removedPercent": 3.220441008744139,
+  "phaseRemovedLines": 4863,
+  "extraContractDataLines": 149,
+  "conservativeRemovedLinesIncludingNewContractData": 5950,
+  "targetRemainingSourceLines": 94692,
+  "definition": "Git baseline/current authored .ts .rs .py .sh .mjs .sql, including every new test, fixture, SDK bridge and benchmark source. Source moves are not reductions. Excludes dependencies, binaries, documents, lockfiles and recorded measurement data.",
+  "additionalLinesToRemoveFor50Percent": 88593
+}

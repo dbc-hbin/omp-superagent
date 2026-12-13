@@ -133,6 +133,429 @@ async fn slack_modal_and_rehydrated_card_keep_their_original_route_and_generatio
 
 const DECISION_ID: &str = "d-0123456789abcdef01234567";
 
+fn approval_with(request: Value) -> Value {
+    json!({
+        "id":"contract-approval","target":"lane","generation":3,"requestId":"native-request",
+        "route":{"platform":"slack","accountId":"TLOCAL:UBOT","authorityId":"UOWNER",
+            "guildId":"TLOCAL","channelId":"CALLOWED","threadId":"1000.000001","topicId":"original-topic"},
+        "state":"pending","remoteId":null,"request":request,
+    })
+}
+
+fn modal_submission(view: &Value, id: &str, envelope: &str, text: &str) -> Value {
+    json!({"type":"interactive","envelope_id":envelope,"payload":{
+        "type":"view_submission","team":{"id":"TLOCAL"},"user":{"id":"UOWNER"},
+        "view":{"id":id,"callback_id":view["callback_id"],"private_metadata":view["private_metadata"],
+            "state":{"values":{"response":{"value":{"type":"plain_text_input","value":text}}}}},
+    }})
+}
+
+#[tokio::test]
+async fn native_slack_serializes_distinct_choices_and_deduplicates_original_actions() {
+    let mut fixture = Fixture::new().await;
+    let (mut peer, started) = fixture.start("ALOCAL").await;
+    started.expect("authenticated adapter");
+    fixture.hub.ready.send(true).expect("reconciled native requests");
+    let approval = approval_with(json!({"method":"ask","questions":[
+        {"id":"choice","question":"Pick one","options":[{"label":"A"},{"label":"B"}]},
+    ]}));
+    fixture.hub.effect("showApproval", &[approval.clone()]).await.unwrap();
+    fixture.called("chat.postMessage").await;
+    let card = fixture.state.card.lock().await.clone();
+    let mut first = decision_action(&card, "choose-0", "first");
+    first["payload"]["actions"][0]["selected_option"] = json!({"value":"0"});
+    let mut latest = decision_action(&card, "choose-0", "latest");
+    latest["payload"]["actions"][0]["action_ts"] = json!("2001.000002");
+    let mut retry = first.clone();
+    retry["envelope_id"] = json!("retry");
+    let submit = decision_action(&card, "next-0", "submit");
+
+    // Hold the actual history read behind the first refresh. Later callbacks
+    // must queue by card identity even when the earlier receipt has been ACKed.
+    let remote = fixture.state.card.clone();
+    let held = remote.lock().await;
+    send(&mut peer, first).await;
+    assert_eq!(ack(&mut peer).await, json!({"envelope_id":"first"}));
+    fixture.called("conversations.replies").await;
+    for event in [latest, retry, submit] {
+        send(&mut peer, event).await;
+    }
+    assert!(timeout(Duration::from_millis(100), peer.next()).await.is_err());
+    assert_eq!(fixture.store.pending().unwrap(), 0);
+    drop(held);
+    for envelope in ["latest", "retry", "submit"] {
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":envelope}));
+    }
+    let event = fixture.store.next(None).unwrap().unwrap().event;
+    assert_eq!(event, json!({"kind":"answer","approvalId":approval["id"],"route":approval["route"],
+        "response":{"answers":[{"id":"choice","selectedOptions":["B"]}]}}));
+    let mut updates = 0;
+    while let Ok((method, _)) = fixture.traces.try_recv() {
+        if method == "chat.update" { updates += 1; }
+    }
+    assert_eq!(updates, 3, "two distinct refreshes and one final closure");
+    assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 1);
+    fixture.hub.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_slack_keeps_multi_question_modal_drafts_private_until_exact_durable_answer() {
+    let mut fixture = Fixture::new().await;
+    let (mut peer, started) = fixture.start("ALOCAL").await;
+    started.expect("authenticated adapter");
+    fixture.hub.ready.send(true).unwrap();
+    let mut approval = approval_with(json!({"method":"ask","questions":[
+        {"id":"many","question":"Choose many","multi":true,"options":[{"label":" A "},{"label":"B"}]},
+        {"id":"free","question":"Choose or type","options":[{"label":"Original label"}]},
+    ]}));
+    let receipt = fixture.hub.effect("showApproval", &[approval.clone()]).await.unwrap();
+    approval["remoteId"] = receipt.clone();
+    fixture.called("chat.postMessage").await;
+    let draft = "  private-first-draft <@UOTHER>\n";
+    let final_draft = "private-second-draft & exact ";
+
+    for (index, text, view_id) in [(0, draft, "VFIRST"), (1, final_draft, "VSECOND")] {
+        let card = fixture.state.card.lock().await.clone();
+        let choose = format!("choose-{index}");
+        let mut selection = decision_action(&card, &choose, &choose);
+        let action = &mut selection["payload"]["actions"][0];
+        if index == 0 {
+            action["selected_options"] = json!([{"value":"0"},{"value":"1"}]);
+        } else {
+            action["selected_option"] = json!({"value":"0"});
+        }
+        send(&mut peer, selection).await;
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":choose}));
+        fixture.called("chat.update").await;
+
+        fixture.state.api_overrides.lock().await.insert("views.open",
+            Json(json!({"ok":true,"view":{"id":view_id}})).into_response());
+        let card = fixture.state.card.lock().await.clone();
+        let other = format!("other-{index}");
+        let mut open = decision_action(&card, &other, &other);
+        open["payload"]["trigger_id"] = json!("original-private-trigger");
+        send(&mut peer, open).await;
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":other}));
+        let opened = fixture.called("views.open").await;
+        let view = &opened["view"];
+        let submit = modal_submission(view, view_id, "draft", text);
+        for (pointer, value) in [
+            ("/payload/team/id", "TOTHER"), ("/payload/user/id", "UOTHER"),
+            ("/payload/view/id", "VFOREIGN"), ("/payload/view/private_metadata", "forged"),
+        ] {
+            let mut forged = submit.clone();
+            *forged.pointer_mut(pointer).unwrap() = json!(value);
+            send(&mut peer, forged).await;
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"draft"}));
+            assert_eq!(fixture.store.pending().unwrap(), 0);
+        }
+        send(&mut peer, submit.clone()).await;
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"draft"}));
+        let updated = fixture.called("chat.update").await;
+        assert!(!updated.to_string().contains("private-"));
+        send(&mut peer, submit).await;
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"draft"}));
+        assert_eq!(fixture.store.pending().unwrap(), 0);
+
+        let card = fixture.state.card.lock().await.clone();
+        let next = format!("next-{index}");
+        let event = decision_action(&card, &next, &next);
+        if index == 0 {
+            send(&mut peer, event).await;
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":next}));
+            fixture.called("chat.update").await;
+        } else {
+            let mut writer = Connection::open(fixture.root.join("coordination.sqlite")).unwrap();
+            let transaction = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            send(&mut peer, event.clone()).await;
+            assert!(timeout(Duration::from_millis(100), peer.next()).await.is_err(),
+                "final callback ACKed before durable answer admission");
+            assert!(fixture.state.card.lock().await["blocks"].as_array().unwrap()
+                .iter().any(|block| block["type"] == "actions"));
+            transaction.rollback().unwrap();
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":next}));
+            let closed = fixture.called("chat.update").await;
+            assert!(!closed.to_string().contains("private-"));
+            assert!(closed["blocks"].as_array().unwrap().iter().all(|block| block["type"] != "actions"));
+            send(&mut peer, event).await;
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":next}));
+        }
+    }
+    assert_eq!(fixture.store.next(None).unwrap().unwrap().event,
+        json!({"kind":"answer","approvalId":approval["id"],"route":approval["route"],"response":{"answers":[
+            {"id":"many","selectedOptions":[" A ","B"],"customInput":draft},
+            {"id":"free","selectedOptions":[],"customInput":final_draft},
+        ]}}));
+    assert_eq!(fixture.store.pending().unwrap(), 1);
+    assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 1);
+    fixture.hub.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_slack_exact_select_and_cancellation_never_disclose_unsupported_values() {
+    for (request, selected, expected) in [
+        (json!({"method":"select","title":"Original labels","options":[" A ","Done selecting"],
+            "selectionMarker":"checkbox","markableCount":1,"checkedIndices":[0]}),
+            Some("0"), json!({"value":" A "})),
+        (json!({"method":"input","title":"Secret","secret":true,"prefill":"private-secret"}),
+            None, json!({"cancelled":true})),
+        (json!({"method":"select","title":"Long label","options":["x".repeat(76)]}),
+            None, json!({"cancelled":true})),
+        (json!({"method":"editor","title":"Long editor","prefill":"x".repeat(3001)}),
+            None, json!({"cancelled":true})),
+    ] {
+        let mut fixture = Fixture::new().await;
+        let (mut peer, started) = fixture.start("ALOCAL").await;
+        started.expect("authenticated adapter");
+        fixture.hub.ready.send(true).unwrap();
+        let approval = approval_with(request);
+        fixture.hub.effect("showApproval", &[approval.clone()]).await.unwrap();
+        let posted = fixture.called("chat.postMessage").await;
+        assert!(!posted.to_string().contains("private-secret"));
+        if let Some(selected) = selected {
+            let card = fixture.state.card.lock().await.clone();
+            let mut event = decision_action(&card, "select", "select");
+            event["payload"]["actions"][0]["selected_option"] = json!({"value":selected});
+            send(&mut peer, event).await;
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"select"}));
+        } else {
+            assert!(posted["blocks"].as_array().unwrap().iter().all(|block| block["type"] != "actions"));
+        }
+        assert_eq!(fixture.store.next(None).unwrap().unwrap().event,
+            json!({"kind":"answer","approvalId":approval["id"],"route":approval["route"],"response":expected}));
+        assert_eq!(fixture.store.pending().unwrap(), 1);
+        fixture.hub.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn native_slack_cancel_invalidates_open_modal_without_publishing_private_draft() {
+    for ask in [false, true] {
+        let mut fixture = Fixture::new().await;
+        let (mut peer, started) = fixture.start("ALOCAL").await;
+        started.unwrap();
+        fixture.hub.ready.send(true).unwrap();
+        let request = if ask {
+            json!({"method":"ask","questions":[{"id":"choice","question":"Choose or type","options":[{"label":"A"}]}]})
+        } else { json!({"method":"input","title":"Original input"}) };
+        let mut approval = approval_with(request);
+        approval["remoteId"] = fixture.hub.effect("showApproval", &[approval.clone()]).await.unwrap();
+        fixture.called("chat.postMessage").await;
+        let card = fixture.state.card.lock().await.clone();
+        let control = if ask { "other-0" } else { "open" };
+        let mut open = decision_action(&card, control, "open");
+        open["payload"]["trigger_id"] = json!("private-trigger");
+        send(&mut peer, open.clone()).await;
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"open"}));
+        let first = fixture.called("views.open").await;
+        if ask {
+            let remote = fixture.state.card.clone();
+            let held = remote.lock().await;
+            let mut selection = decision_action(&card, "choose-0", "choose");
+            selection["payload"]["actions"][0]["selected_option"] = json!({"value":"0"});
+            send(&mut peer, selection).await;
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"choose"}));
+            fixture.called("conversations.replies").await;
+            send(&mut peer, modal_submission(&first["view"], "VMODAL", "draft", "private-cancel-draft")).await;
+            assert!(timeout(Duration::from_millis(100), peer.next()).await.is_err(),
+                "modal submission must wait behind the earlier selection refresh");
+            drop(held);
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"draft"}));
+            for _ in 0..2 {
+                assert!(!fixture.called("chat.update").await.to_string().contains("private-cancel-draft"));
+            }
+        } else {
+            let mut closed = modal_submission(&first["view"], "VMODAL", "closed", "");
+            closed["payload"]["type"] = json!("view_closed");
+            send(&mut peer, closed).await;
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"closed"}));
+        }
+        assert_eq!(fixture.store.pending().unwrap(), 0);
+        fixture.state.api_overrides.lock().await.insert("views.open",
+            Json(json!({"ok":true,"view":{"id":"VSECOND"}})).into_response());
+        open["envelope_id"] = json!("reopen");
+        open["payload"]["actions"][0]["action_ts"] = json!("2001.000002");
+        send(&mut peer, open).await;
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"reopen"}));
+        let second = fixture.called("views.open").await;
+        if ask {
+            assert_eq!(second["view"]["blocks"][0]["element"]["initial_value"], "private-cancel-draft");
+        }
+        let card = fixture.state.card.lock().await.clone();
+        send(&mut peer, decision_action(&card, "cancel", "cancel")).await;
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"cancel"}));
+        let closed = fixture.called("chat.update").await;
+        assert!(closed["blocks"].as_array().unwrap().iter().all(|block| block["type"] != "actions"));
+        assert!(!closed.to_string().contains("private-cancel-draft"));
+        if ask { assert!(closed["text"].as_str().unwrap().contains("Request cancelled.")); }
+        for (view, id) in [(&first["view"], "VMODAL"), (&second["view"], "VSECOND")] {
+            send(&mut peer, modal_submission(view, id, "late", "private-late-answer")).await;
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"late"}));
+        }
+        approval["state"] = json!("answered");
+        fixture.hub.effect("dismissApproval", &[approval.clone()]).await.unwrap();
+        fixture.hub.effect("dismissApproval", &[approval.clone()]).await.unwrap();
+        assert_eq!(fixture.store.next(None).unwrap().unwrap().event,
+            json!({"kind":"answer","approvalId":approval["id"],"route":approval["route"],"response":{"cancelled":true}}));
+        assert_eq!(fixture.store.pending().unwrap(), 1);
+        while let Ok((method, args)) = fixture.traces.try_recv() {
+            if method.starts_with("chat.") { assert!(!args.to_string().contains("private-")); }
+        }
+        fixture.hub.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn native_slack_answer_failures_never_readmit_or_repeat_the_remote_mutation() {
+    use std::os::fd::AsRawFd;
+    use nix::libc;
+
+    for failure in ["admission", "update", "ack"] {
+        let mut fixture = Fixture::new().await;
+        let (mut peer, started) = fixture.start("ALOCAL").await;
+        started.unwrap();
+        fixture.hub.ready.send(true).unwrap();
+        let mut approval = approval_with(json!({"method":"ask","questions":[
+            {"id":"choice","question":"Pick one","options":[{"label":"A"}]},
+        ]}));
+        let receipt = fixture.hub.effect("showApproval", &[approval.clone()]).await.unwrap();
+        approval["remoteId"] = receipt.clone();
+        fixture.called("chat.postMessage").await;
+        let card = fixture.state.card.lock().await.clone();
+        let mut selection = decision_action(&card, "choose-0", "choice");
+        selection["payload"]["actions"][0]["selected_option"] = json!({"value":"0"});
+        send(&mut peer, selection).await;
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"choice"}));
+        fixture.called("chat.update").await;
+        // Showing the same pending card waits for the earlier refresh to finish.
+        assert_eq!(fixture.hub.effect("showApproval", &[approval.clone()]).await.unwrap(), receipt);
+        let card = fixture.state.card.lock().await.clone();
+        let mut final_action = decision_action(&card, "next-0", "final");
+        let db = Connection::open(fixture.root.join("coordination.sqlite")).unwrap();
+        if failure == "admission" {
+            db.execute_batch("CREATE TRIGGER fail_answer BEFORE INSERT ON gateway_events
+                BEGIN SELECT RAISE(ABORT, 'fixture admission failure'); END;").unwrap();
+        } else if failure == "update" {
+            fixture.state.api_overrides.lock().await.insert("chat.update",
+                Json(json!({"ok":false,"error":"internal_error"})).into_response());
+        }
+        let remote = fixture.state.card.clone();
+        let held = if failure == "ack" { Some(remote.lock().await) } else { None };
+        send(&mut peer, final_action.clone()).await;
+        if failure == "ack" {
+            // Admission has committed, but the final card read still holds the ACK.
+            fixture.called("conversations.replies").await;
+            let reset = libc::linger { l_onoff: 1, l_linger: 0 };
+            assert_eq!(unsafe {
+                libc::setsockopt(peer.get_ref().as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER,
+                    (&reset as *const libc::linger).cast(), std::mem::size_of_val(&reset) as libc::socklen_t)
+            }, 0, "reset the actual Slack receipt connection");
+            drop(peer);
+            drop(held);
+            peer = timeout(LIMIT, fixture.accept("ALOCAL")).await.expect("fresh Socket Mode connection");
+        }
+        let attempted_close = fixture.called("chat.update").await;
+        assert_eq!(attempted_close["channel"], approval["route"]["channelId"]);
+        assert_eq!(attempted_close["ts"], receipt);
+        assert_eq!(fixture.hub.effect("showApproval", &[approval.clone()]).await.unwrap(), receipt);
+        if failure != "ack" {
+            assert!(timeout(Duration::from_millis(100), peer.next()).await.is_err(),
+                "failed {failure} must not acknowledge the original final action");
+        }
+        let settled = fixture.state.card.lock().await.clone();
+        match failure {
+            "admission" => {
+                assert!(settled["text"].as_str().unwrap().contains("Request closed."));
+                assert!(!settled.to_string().contains("Answers submitted."));
+                // Recovery must not turn the ambiguous original action into a new answer.
+                db.execute_batch("DROP TRIGGER fail_answer").unwrap();
+            }
+            "update" => assert_eq!(settled, card, "failed publication must not claim submission"),
+            "ack" => assert!(settled["text"].as_str().unwrap().contains("Answers submitted.")),
+            _ => unreachable!(),
+        }
+        let answers = || db.query_row(
+            "SELECT COUNT(*) FROM gateway_events WHERE json_extract(data,'$.kind')='answer'",
+            [], |row| row.get::<_, i64>(0)).unwrap();
+        let expected = i64::from(failure != "admission");
+        assert_eq!(answers(), expected, "{failure}");
+        if expected == 1 {
+            let row = fixture.store.next(None).unwrap().unwrap();
+            assert_eq!(row.event, json!({"kind":"answer","approvalId":approval["id"],
+                "route":approval["route"],"response":{"answers":[{"id":"choice","selectedOptions":["A"]}]}}));
+            fixture.store.receipt(row.sequence, crate::store::GatewayReceipt::Accepted).unwrap();
+        }
+        final_action["envelope_id"] = json!("retried");
+        send(&mut peer, final_action.clone()).await;
+        if failure == "admission" {
+            assert!(timeout(Duration::from_millis(100), peer.next()).await.is_err());
+        } else {
+            assert_eq!(ack(&mut peer).await, json!({"envelope_id":"retried"}));
+        }
+        final_action["envelope_id"] = json!("late");
+        final_action["payload"]["actions"][0]["action_ts"] = json!("2001.000002");
+        send(&mut peer, final_action).await;
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":"late"}));
+        assert_eq!(answers(), expected, "{failure} replay after recovery");
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM gateway_events
+            WHERE delivered_at IS NULL AND json_extract(data,'$.kind')='answer'",
+            [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(*fixture.state.card.lock().await, settled);
+        assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 1);
+        while let Ok((method, _)) = fixture.traces.try_recv() {
+            assert!(!matches!(method.as_str(), "chat.update" | "chat.postMessage" | "views.open"),
+                "{failure} replay repeated {method}");
+        }
+        fixture.hub.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn native_slack_reconciles_queued_original_controls_and_stop_discards_unready_work() {
+    for reconciled in [true, false] {
+        let fixture = Fixture::new().await;
+        let (_first_peer, started) = fixture.start("ALOCAL").await;
+        started.unwrap();
+        let mut approval = approval_with(json!({"method":"confirm","title":"Original approval","message":"Continue?"}));
+        approval["remoteId"] = fixture.hub.effect("showApproval", &[approval.clone()]).await.unwrap();
+        let card = fixture.state.card.lock().await.clone();
+        fixture.hub.stop().await.unwrap();
+        let (mut peer, started) = fixture.start("ALOCAL").await;
+        started.unwrap();
+        send(&mut peer, decision_action(&card, "yes", "old-card")).await;
+        send(&mut peer, message("queued-input", "CALLOWED", "queued owner input")).await;
+        peer.send(Message::Ping(vec![42].into())).await.unwrap();
+        assert_eq!(timeout(LIMIT, peer.next()).await.unwrap().unwrap().unwrap(), Message::Pong(vec![42].into()));
+        assert_eq!(fixture.store.pending().unwrap(), 0);
+        if reconciled {
+            assert_eq!(fixture.hub.effect("showApproval", &[approval.clone()]).await.unwrap(), approval["remoteId"]);
+            fixture.hub.ready.send(true).unwrap();
+            let mut receipts = std::collections::HashSet::new();
+            for _ in 0..2 {
+                receipts.insert(ack(&mut peer).await["envelope_id"].as_str().unwrap().to_owned());
+            }
+            assert_eq!(receipts, ["old-card".to_owned(), "queued-input".to_owned()].into_iter().collect::<std::collections::HashSet<_>>());
+            let first = fixture.store.next(None).unwrap().unwrap();
+            let second = fixture.store.next(Some(first.sequence + 1)).unwrap().unwrap();
+            let answer = [&first.event, &second.event].into_iter().find(|event| event["kind"] == "answer").unwrap();
+            assert_eq!(answer, &json!({"kind":"answer","approvalId":approval["id"],
+                "route":approval["route"],"response":{"confirmed":true}}));
+            assert!([&first.event, &second.event].iter().any(|event| event["input"]["text"] == "queued owner input"));
+            assert_eq!(fixture.store.pending().unwrap(), 2);
+            fixture.hub.stop().await.unwrap();
+        } else {
+            // An unresolved or failed reconciliation never opens the native gate.
+            fixture.hub.stop().await.unwrap();
+            fixture.hub.ready.send(true).unwrap();
+            while let Ok(Some(frame)) = timeout(Duration::from_millis(100), peer.next()).await {
+                assert!(!matches!(frame, Ok(Message::Text(_))), "stopped unready work was ACKed");
+            }
+            assert_eq!(fixture.store.pending().unwrap(), 0);
+        }
+        assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 1);
+    }
+}
+
 fn decision_approval(decision_id: &str, suffixes: [&str; 2]) -> Value {
     json!({
         "id":"lane-approval", "target":"lane-12", "generation":7, "requestId":"native-decision-request",
@@ -230,6 +653,10 @@ async fn slack_decision_cards_submit_both_original_id_formats_on_the_original_ro
 
         for index in 0..2 {
             let card = fixture.state.card.lock().await.clone();
+            send(&mut peer, decision_action(&card, &format!("next-{index}"), "empty")).await;
+            assert!(timeout(Duration::from_millis(100), peer.next()).await.is_err());
+            assert_eq!(fixture.store.pending().unwrap(), 0, "empty tracked answer advanced the decision");
+            assert_eq!(*fixture.state.card.lock().await, card);
             let choose = format!("choose-{index}");
             send(&mut peer, decision_action(&card, &choose, &choose)).await;
             assert_eq!(ack(&mut peer).await, json!({"envelope_id":choose}));

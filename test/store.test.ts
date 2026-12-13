@@ -4,9 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { Client, Collection, type ClientUser, type Message } from "discord.js";
 import { physicalRoute, physicalRouteKey, routeKey, routingConversation, type Approval, type Inbound, type Lane, type LaneModel, type Route } from "../src/contracts.ts";
-import { DiscordMessenger } from "./oracles/bun-gateway/discord.ts";
 import { extractDiscordCards } from "./fixtures/discord-format";
 import { GatewayStore } from "./oracles/bun-gateway/gateway-store";
 import { Store } from "../src/storage/store.ts";
@@ -1542,38 +1540,24 @@ describe("durable coordination store", () => {
     expect(open(path).getMeta("cursor")).toBe("event-2");
   });
 
-  test("normalized Discord signature refresh replays update only pending attachment URLs", async () => {
+  test("admitted Discord signature refresh replays update only pending attachment URLs", () => {
     const { store, path } = fixture();
-    const client = new Client({ intents: [] });
-    client.user = { id: "2" } as ClientUser;
-    const messenger = new DiscordMessenger({ token: "unused", ownerId: "1", allowedGuildIds: ["3"], allowedChannelIds: ["4"], client });
     const attachment = { id: "77", name: "notes.txt", size: 12, contentType: "text/plain" };
     const originalUrl = "https://cdn.discordapp.com/attachments/10/77/notes.txt?ex=100&is=10&hm=original";
     const refreshedUrl = "https://cdn.discordapp.com/attachments/10/77/notes.txt?ex=200&is=20&hm=refreshed";
     const laterUrl = "https://cdn.discordapp.com/attachments/10/77/notes.txt?ex=300&is=30&hm=later";
-    const message = {
-      id: "100", author: { id: "1", bot: false }, webhookId: null, type: 0, content: "Review attached notes",
-      channel: { id: "10", guildId: "3", parentId: "4", isThread: () => true },
-      editedTimestamp: 2000, createdTimestamp: 1000,
-      attachments: new Collection([[attachment.id, { ...attachment, url: originalUrl }]]),
-    } as unknown as Message;
-    try {
-      const original = messenger.normalize(message)!;
-      expect(original.attachments).toEqual([{ ...attachment, url: originalUrl }]);
-      const replay = messenger.normalize({ ...message, attachments: new Collection([[attachment.id, { ...attachment, url: refreshedUrl }]]) } as Message)!;
-      expect(replay.id).toBe(original.id);
-      expect(store.receive(original, "main")).toBe(true);
-      expect(store.receive(replay, null)).toBe(false);
-      expect(store.input(original.id)).toEqual({ ...replay, workflow: null, target: "main", state: "pending", requestId: null, generation: null });
-      expect(store.inputs()).toHaveLength(1);
-      expect(store.submit(original.id, "native", 0)).toBe(true);
-      const afterSubmit = messenger.normalize({ ...message, attachments: new Collection([[attachment.id, { ...attachment, url: laterUrl }]]) } as Message)!;
-      expect(afterSubmit.id).toBe(original.id);
-      expect(store.receive(afterSubmit, null)).toBe(false);
-      expect(store.input(original.id)).toMatchObject({ target: "main", state: "submitted", requestId: "native", generation: 0, attachments: [{ ...attachment, url: refreshedUrl }] });
-      store.close();
-      expect(open(path).input(original.id)?.attachments[0]?.url).toBe(refreshedUrl);
-    } finally { await messenger.stop(); }
+    const original = { ...inbound("discord:2:100:edit:2000"), attachments: [{ ...attachment, url: originalUrl }] };
+    const replay = { ...original, attachments: [{ ...attachment, url: refreshedUrl }] };
+    expect(store.receive(original, "main")).toBe(true);
+    expect(store.receive(replay, null)).toBe(false);
+    expect(store.input(original.id)).toEqual({ ...replay, workflow: null, target: "main", state: "pending", requestId: null, generation: null });
+    expect(store.inputs()).toHaveLength(1);
+    expect(store.submit(original.id, "native", 0)).toBe(true);
+    const afterSubmit = { ...original, attachments: [{ ...attachment, url: laterUrl }] };
+    expect(store.receive(afterSubmit, null)).toBe(false);
+    expect(store.input(original.id)).toMatchObject({ target: "main", state: "submitted", requestId: "native", generation: 0, attachments: [{ ...attachment, url: refreshedUrl }] });
+    store.close();
+    expect(open(path).input(original.id)?.attachments[0]?.url).toBe(refreshedUrl);
   });
 
   test("attachment replay preserves stable metadata and rejects all non-signature URL changes", () => {

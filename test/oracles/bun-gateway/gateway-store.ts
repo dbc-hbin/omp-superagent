@@ -9,7 +9,11 @@ import { authorizeDiscordPurpose } from "../../../src/messaging/discord-context"
 import { DeliveryError } from "../../../src/messaging/delivery";
 import { telegramCommandBlocked } from "../../../src/messaging/messenger-commands";
 import type { GatewayEvent, GatewayReceipt, QueuedEvent } from "../../../src/gateway/gateway-wire";
-import type { TelegramRedelivery } from "./telegram";
+
+interface TelegramRedelivery {
+  readonly addressedElsewhere: boolean;
+  readonly legacy: { readonly text: string; readonly routingText: string } | null;
+}
 
 interface EventRow {
   readonly sequence: number;

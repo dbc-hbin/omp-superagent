@@ -108,12 +108,6 @@ export async function runNativeUlwProof(options: {
   const laneState = await actualLane.client.getState();
   assert.equal(laneState.loadedSuperkitPath, packagePath);
   assert.equal(laneState.goal, null);
-  for (const [role, state] of [["head", headState], ["lane", laneState]] as const) {
-    for (const name of WORKFLOW_NAMES) {
-      if (name !== "jevify") assert(state.managedSuperkitCommands?.includes(name),
-        `Actual ${role} Host must attest /${name} belongs to the selected package`);
-    }
-  }
   const firstHandoff = "handoff:303:lane";
   const secondHandoff = `handoff:307:${lane.id}`;
   const bulkHandoff = `handoff:308:${lane.id}`;
@@ -121,6 +115,14 @@ export async function runNativeUlwProof(options: {
   const laneEntries = parseSessionEntries(await fs.readFile(lane.sessionFile, "utf8"));
   const headSkills = nativeSuperkitSkills(headEntries);
   const laneSkills = nativeSuperkitSkills(laneEntries);
+  for (const [role, state, skills] of [["head", headState, headSkills.skills], ["lane", laneState, laneSkills.skills]] as const) {
+    for (const name of WORKFLOW_NAMES) {
+      if (name === "jevify") continue;
+      const expected = name !== "super-loop" || skills.some(skill => skill.name === "super-loop" || skill.name === "ulw-loop");
+      assert.equal(state.managedSuperkitCommands?.includes(name) ?? false, expected,
+        `Actual ${role} Host must attest only /${name} registered by the selected package`);
+    }
+  }
   const headRequests = userRequests(headEntries);
   const laneRequests = userRequests(laneEntries);
   assert.deepEqual(headRequests.map(request => request.id).sort(), [...inputs.map(item => item.id), `report:${firstHandoff}`, `report:${secondHandoff}`, `report:${bulkHandoff}`].sort());

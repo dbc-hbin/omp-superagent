@@ -5,14 +5,15 @@ import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { MAIN_AGENT_ID, type AgentSession } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { getMemoriesDir } from "@oh-my-pi/pi-utils/dirs";
+import type { Mnemopi } from "@oh-my-pi/pi-mnemopi";
 import { nativeMemoryProjectCwd } from "./native-sessions";
+import { isInProcessMemory } from "./worker-memory-bank";
 import type * as StockMemorySdk from "./worker-memory-sdk";
 import {
   type WorkerMemoryRecord, WORKER_MEMORY_PAGE_BYTES, WORKER_MEMORY_ROWS, safeWorkerMemoryText, workerMemoryId,
 } from "../worker/worker-memory-page";
 
-type NativeState = NonNullable<ReturnType<AgentSession["getMnemopiSessionState"]>>;
-type NativeMemory = NativeState["memory"];
+type NativeMemory = Mnemopi;
 type Sdk = typeof StockMemorySdk;
 export type WorkerMemoryImportResult = WorkerMemoryIndexStatus & {
   readonly inserted: number;
@@ -125,6 +126,7 @@ function liveDestination(session: AgentSession, cwd: string, sdk: Sdk) {
   const configuredBank = readNativeSetting(settings, "mnemopi.bank");
   const scope = sdk.computeMnemopiBankScope(typeof configuredBank === "string" ? configuredBank : undefined, settingsCwd, "per-project");
   const { bank, memory } = state.getScopedRetainTarget();
+  if (!isInProcessMemory(memory)) return;
   const beam = memory.beam;
   const recall = state.getScopedRecallTargets();
   if (bank !== scope.retainBank || state.config.retainBank !== bank || state.config.globalBank !== scope.globalBank

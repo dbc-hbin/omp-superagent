@@ -976,9 +976,10 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
   limits stays verbatim as its code block. Slack renders the same card format
   as non-interactive Block Kit with HTTPS-only images and its own block bounds;
   unsupported content stays literal. Telegram keeps the original text.
-  The [Rust renderer](../../gateway/src/discord/embeds.rs) and the
-  [test-only Bun renderer](../../test/oracles/bun-gateway/discord-markdown.ts)
-  share one [fixture](../../test/fixtures/discord-cards.json).
+  The [Rust renderer](../../gateway/src/discord/embeds.rs) is exercised by the
+  [shared rendering corpus](../../test/discord-markdown.test.ts) through the
+  [native test driver](../../test/fixtures/discord-format.ts), using one
+  [fixture](../../test/fixtures/discord-cards.json).
 
 ## Discord voice
 

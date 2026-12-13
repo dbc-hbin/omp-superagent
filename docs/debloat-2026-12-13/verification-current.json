@@ -1,0 +1,215 @@
+{
+  "recordedAt": "2026-12-13T08:21:11.052611+00:00",
+  "base": "9b831e82b1d773530657f7dc40eecb1fc2b2e719",
+  "previousCommit": "0b2250b79c0ba907abafaa6315d9c5e3d8361d22",
+  "worktree": "/Users/hanbinnoh/Documents/omp-superagent-debloat",
+  "branch": "debloat/moonshot-20261213",
+  "originalCheckoutClean": true,
+  "sequence": "Full latest-release CI passed before the final native test-only parity additions. The final native release build, complete Gateway suite, default messenger gate and type check passed after those additions. No later production edits were made.",
+  "checks": [
+    {
+      "name": "initial-current-release-integrated-ci",
+      "command": "bash scripts/test-omp.sh --installed",
+      "exitCode": 1,
+      "result": "resolved failures",
+      "bun": {
+        "passed": 3078,
+        "failed": 2,
+        "skipped": 10,
+        "expectations": 49727
+      },
+      "failures": [
+        "Latest native task returns admission before completion; fixture now waits and reads the exact agent job.",
+        "Setup raw JSON expectation omitted releaseUpdates: false already present in the baseline template."
+      ],
+      "log": {
+        "path": "/tmp/omp-sa-latest-full-ci-20261213.log",
+        "sha256": "75b7049230433c3e025180f626d2034693ae5b4894bc8fcfe6130c101f9c58e6",
+        "bytes": 2796523,
+        "completedSummary": [
+          "Staged host-owner/bin/omp-host-owner-darwin-arm64",
+          "Staged host-owner/bin/omp-head-core-darwin-arm64.dylib",
+          "Staged gateway/bin/omp-gateway-darwin-arm64",
+          "test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+          "test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.22s",
+          "test result: ok. 350 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 31.82s",
+          "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          "3078 pass",
+          "10 skip",
+          "2 fail",
+          "49727 expect() calls",
+          "Ran 3090 tests across 104 files. [459.99s]"
+        ]
+      }
+    },
+    {
+      "name": "native-chat-targeted-fix",
+      "result": "passed",
+      "exitCode": 0,
+      "log": {
+        "path": "/tmp/omp-sa-native-chat-observation-latest-20261213.log",
+        "sha256": "4f9f431fcde5ffbf88169f812ad48f350648b87e31d0a49d8cf6905acf426aae",
+        "bytes": 242,
+        "completedSummary": [
+          "1 pass",
+          "0 fail",
+          "Ran 1 test across 1 file. [7.12s]"
+        ]
+      }
+    },
+    {
+      "name": "setup-pty-targeted-fix",
+      "result": "passed",
+      "exitCode": 0,
+      "log": {
+        "path": "/tmp/omp-sa-setup-pty-template-regression-20261213.log",
+        "sha256": "f337427ec06a34c0c868261a40bb88009698d7266548d125145e83ee310f9c12",
+        "bytes": 332,
+        "completedSummary": [
+          "1 pass",
+          "0 fail",
+          "1049 expect() calls",
+          "Ran 1 test across 1 file. [1.62s]"
+        ]
+      }
+    },
+    {
+      "name": "current-release-integrated-ci",
+      "command": "bash scripts/test-omp.sh --installed",
+      "result": "passed",
+      "exitCode": 0,
+      "bun": {
+        "passed": 3080,
+        "failed": 0,
+        "skipped": 10,
+        "expectations": 50713,
+        "files": 104,
+        "seconds": 447.69
+      },
+      "host": {
+        "libraryPassed": 22,
+        "binaryPassed": 48,
+        "failed": 0
+      },
+      "gateway": {
+        "passed": 350,
+        "failed": 0,
+        "ignored": 7
+      },
+      "log": {
+        "path": "/tmp/omp-sa-latest-full-ci-verified-20261213.log",
+        "sha256": "6481bd4cd03e4a9e4fdcd711e2b1744e4bd6fada62500414880f9d378021dc0a",
+        "bytes": 2793143,
+        "completedSummary": [
+          "Staged host-owner/bin/omp-host-owner-darwin-arm64",
+          "Staged host-owner/bin/omp-head-core-darwin-arm64.dylib",
+          "Staged gateway/bin/omp-gateway-darwin-arm64",
+          "test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+          "test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.22s",
+          "test result: ok. 350 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 31.84s",
+          "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          "3080 pass",
+          "10 skip",
+          "0 fail",
+          "50713 expect() calls",
+          "Ran 3090 tests across 104 files. [447.69s]"
+        ]
+      }
+    },
+    {
+      "name": "final-native-build",
+      "command": "bun --no-env-file run build:native",
+      "result": "passed",
+      "evidence": "Native release build/staging completed; sequential set -e validation advanced to the Gateway gate.",
+      "log": {
+        "path": "/tmp/omp-sa-final-native-build-20261213.log",
+        "sha256": "db18d1cf45922cbaa58b720b64077ff91f8d6d5080318c34fb9d3f66e0a80d57",
+        "bytes": 414,
+        "completedSummary": [
+          "Staged host-owner/bin/omp-host-owner-darwin-arm64",
+          "Staged host-owner/bin/omp-head-core-darwin-arm64.dylib",
+          "Staged gateway/bin/omp-gateway-darwin-arm64"
+        ]
+      }
+    },
+    {
+      "name": "final-gateway",
+      "command": "cargo test --offline --locked --manifest-path gateway/Cargo.toml",
+      "result": "passed",
+      "passed": 367,
+      "failed": 0,
+      "ignored": 7,
+      "seconds": 31.83,
+      "log": {
+        "path": "/tmp/omp-sa-final-gateway-20261213.log",
+        "sha256": "ec8260baf781287f8593a273f159c2facaf8284a160d8ab533c7a14e95e1f2ba",
+        "bytes": 42535,
+        "completedSummary": [
+          "test result: ok. 367 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 31.83s",
+          "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+          "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+        ]
+      }
+    },
+    {
+      "name": "final-default-messenger-gate",
+      "command": "bun --no-env-file test test/native-messenger-contracts.test.ts",
+      "result": "passed",
+      "passed": 3,
+      "failed": 0,
+      "expectations": 3,
+      "seconds": 38.34,
+      "log": {
+        "path": "/tmp/omp-sa-final-native-messenger-gate-20261213.log",
+        "sha256": "b1f16e0490b809b2f30722aa39ce317e3fa8f100b44f3f02aa5b5fbae27ecb34",
+        "bytes": 309,
+        "completedSummary": [
+          "3 pass",
+          "0 fail",
+          "3 expect() calls",
+          "Ran 3 tests across 1 file. [38.34s]"
+        ]
+      }
+    },
+    {
+      "name": "final-types-and-whitespace",
+      "command": "bun --no-env-file run check && git diff --check",
+      "result": "passed",
+      "exitCode": 0,
+      "log": {
+        "path": "/tmp/omp-sa-final-types-confirmed-20261213.log",
+        "sha256": "8366207267355d3e3d5bf3bf6e8c94c5f93f6078c34f08973fa2b38cdda6cc92",
+        "bytes": 15,
+        "completedSummary": []
+      }
+    }
+  ],
+  "skipScope": {
+    "bun": "Nine opt-in SSH scenarios and one restricted-launch sandbox scenario.",
+    "gateway": "Seven ignored repair tests require separately prepared stock packages, trusted executable variables and sometimes an outbound-denied sandbox."
+  },
+  "limits": [
+    "Overlapping gates are not additive counts of unique coverage.",
+    "No live messenger/provider accounts or remote SSH hosts were exercised.",
+    "Worker-owned remote memory import remains an explicitly tested pre-existing unsupported operation; current local native memory works."
+  ],
+  "independentSourceCount": {
+    "files": 612,
+    "lines": 183285,
+    "nonblank": 173262,
+    "removedLines": 6099,
+    "allNewSourceIncluded": true,
+    "newSourceFiles": 13,
+    "newSourceLines": 2386
+  },
+  "relatedEvidence": [
+    "latest-provenance.json",
+    "source-counts-current.json",
+    "telegram-sdk-current-resource.json",
+    "telegram-sdk-proxy-checks.json",
+    "telegram-sdk-native-proxy-checks.json"
+  ],
+  "finalWhitespaceCleanup": "Staged diff inspection removed one blank EOF line in each of sdk_behavior.rs and sdk_recovery.rs; no executable tokens changed."
+}

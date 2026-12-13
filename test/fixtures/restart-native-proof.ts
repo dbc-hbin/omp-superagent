@@ -17,7 +17,7 @@ import { nativeDisabledProviders } from "./native-extension";
 import { nativeRequestEnvelope } from "./native-request-envelope";
 import { nativeTestArgv } from "./native-command";
 import { offlineMnemopi } from "./native-memory";
-import { within } from "./native-subprocess";
+import { nativeBackgroundDeadline, within } from "./native-subprocess";
 import { nativeJournalDispatches } from "./native-tool-transport";
 
 interface Event {
@@ -81,8 +81,8 @@ const interrupted = new AbortController();
 const terminate = () => { interrupted.abort(new Error("Owned native restart proof interrupted")); };
 process.on("SIGTERM", terminate);
 process.on("SIGINT", terminate);
-async function until(predicate: () => boolean | Promise<boolean>, label: string, cleanup = false): Promise<void> {
-  const deadline = Date.now() + (cleanup ? 15_000 : 60_000);
+async function until(predicate: () => boolean | Promise<boolean>, label: string, cleanup = false, timeout = 60_000): Promise<void> {
+  const deadline = Date.now() + (cleanup ? 15_000 : timeout);
   while (!await predicate()) {
     if (!cleanup) interrupted.signal.throwIfAborted();
     assert(Date.now() < deadline, `Native restart did not reach ${label}; retained ${root}`);
@@ -274,7 +274,8 @@ try {
     assert.equal(continuations.length, 1, "The real native continuation must run before empty-activity suppression settles the goal");
     assert.equal((await events("native-events.jsonl")).filter(event => event.kind === "no-progress-response").length, 2);
   } else {
-    await until(async () => (await events("native-events.jsonl")).some(event => event.kind === "held"), "completed real file effect and active native tool gate");
+    await until(async () => (await events("native-events.jsonl")).some(event => event.kind === "held"),
+      "completed real file effect and active native tool gate", false, busy ? nativeBackgroundDeadline : 60_000);
   }
   assert.equal(await fs.readFile(path.join(root, "head/completed-effect.log"), "utf8"), "completed-once\n");
   const before = await old.client.getState();
@@ -817,7 +818,7 @@ try {
   const effect = dispatches.filter(call => call.name === "bash" && call.args?.command === "printf 'completed-once\\n' >> completed-effect.log");
   assert.deepEqual(effect.map(call => call.ok), [true], "The persisted file must have exactly one successful native execution receipt");
   if (busy) {
-    const admissions = dispatches.filter(call => call.name === "bash" && call.args?.async === true);
+    const admissions = dispatches.filter(call => call.name === "bash" && call.args?.timeout === 0);
     assert.equal(admissions.length, 1, "No background Bash job may be replayed by restart");
     const admission = admissions[0];
     assert(admission?.ok && admission.args?.name === undefined && admission.args?.timeout === 0);

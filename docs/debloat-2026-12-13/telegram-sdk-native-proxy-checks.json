@@ -1,0 +1,36 @@
+{
+  "scope": "isolated native API -> production SDK child -> loopback HTTP; dummy token; no live service or inherited proxy config",
+  "bun": "1.4.4",
+  "checks": [
+    {
+      "case": "uppercase proxy wins over lowercase",
+      "passedNativeCases": 18,
+      "proxyRequests": 18,
+      "exitCode": 0
+    },
+    {
+      "case": "ALL_PROXY fallback",
+      "passedNativeCases": 18,
+      "proxyRequests": 18,
+      "exitCode": 0
+    },
+    {
+      "case": "uppercase NO_PROXY wins",
+      "passedNativeCases": 18,
+      "proxyRequests": 0,
+      "exitCode": 0
+    },
+    {
+      "case": "empty uppercase NO_PROXY remains authoritative",
+      "passedNativeCases": 18,
+      "proxyRequests": 18,
+      "exitCode": 0
+    },
+    {
+      "case": "CGI request bypasses proxy",
+      "passedNativeCases": 18,
+      "proxyRequests": 0,
+      "exitCode": 0
+    }
+  ]
+}

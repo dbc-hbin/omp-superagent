@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AuthStorage, ModelRegistry, SessionManager, Settings, createAgentSession } from "@oh-my-pi/pi-coding-agent";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
-import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
+import { Mnemopi } from "@oh-my-pi/pi-mnemopi";
 import { setEmbeddingProviderForTests } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { prepareWorkerMemoryImport as prepareImport } from "../src/omp/worker-memory-import";
 import * as workerMemorySdk from "../src/omp/worker-memory-sdk";
@@ -19,7 +19,7 @@ const origin = "1".repeat(64);
 const otherOrigin = "2".repeat(64);
 const fact = { id: "0123456789abcdef", at: 17, content: "Sable Quokka indexes the repository packet format." } as const;
 
-async function fixture(root: string, {
+async function nativeFixture(root: string, {
   disabled = true, scope = "per-project", apiUrl = "", maskedApi = false, durableOffline = true, durableDisabled = false,
   liveOffline = true,
 } = {}) {
@@ -55,6 +55,7 @@ async function fixture(root: string, {
       await sessionManager.ensureOnDisk();
       const state = session.getMnemopiSessionState();
       if (!state?.memory.dbPath) throw new Error("The native fixture did not start Mnemopi");
+      await state.opened();
       return { cwd, session, settings, state, path: state.memory.dbPath, async [Symbol.asyncDispose]() {
         try { await session.dispose(); }
         finally { auth.close(); }
@@ -70,10 +71,53 @@ async function fixture(root: string, {
   }
 }
 
+/** Exercise the retained in-process contract with the current Mnemopi SDK.
+ * Current stock OMP's worker proxy is separately checked below, never presented as an import-capable bank. */
+async function fixture(...args: Parameters<typeof nativeFixture>) {
+  const head = await nativeFixture(...args);
+  const nativeState = head.state;
+  const getState = head.session.getMnemopiSessionState.bind(head.session);
+  await nativeState.memory.close();
+  const open = () => new Mnemopi({
+    ...nativeState.config.providerOptions, dbPath: head.path,
+    bank: nativeState.config.retainBank, sessionId: nativeState.config.retainBank,
+    channelId: nativeState.config.retainBank, authorId: "coding-agent", authorType: "agent",
+  });
+  let memory = open();
+  const state = () => ({
+    ...nativeState, memory,
+    getScopedRetainTarget: () => ({ bank: nativeState.config.retainBank, memory }),
+    getScopedRecallTargets: () => [{ bank: nativeState.config.retainBank, memory }],
+    rememberScoped: memory.remember.bind(memory),
+    recallResultsScoped: (query: string) => memory.recallEnhanced(query, 10),
+  });
+  let current = state();
+  // The host fixture speaks the former public bank contract; production retains its capability check.
+  head.session.getMnemopiSessionState = () => getState() === nativeState
+    ? current as unknown as typeof nativeState : getState();
+  return { ...head, get state() { return current; },
+    reopen() { memory.close(); memory = open(); current = state(); },
+    async [Symbol.asyncDispose]() {
+      head.session.getMnemopiSessionState = getState;
+      try { memory.close(); } finally { await head[Symbol.asyncDispose](); }
+    },
+  };
+}
+
 function required<T>(value: T | undefined): T {
   if (value === undefined) throw new Error("The native fixture has no worker memory destination");
   return value;
 }
+
+test("current stock worker-backed memory preserves local storage and declines unsupported cross-host import", async () => {
+  await using root = await mkdtempDisposable(join(realpathSync(tmpdir()), "worker-memory-current-"));
+  await using head = await nativeFixture(root.path);
+  const id = await head.state.rememberScoped("Local stock memory remains available.", { source: "retain" });
+  expect(await head.state.memory.get(id)).toMatchObject({ content: "Local stock memory remains available." });
+  expect(prepareWorkerMemoryImport(head.session, head.cwd)).toBeUndefined();
+  using read = new Database(head.path, { readonly: true });
+  expect(read.query("SELECT COUNT(*) AS count FROM working_memory").get()).toEqual({ count: 1 });
+});
 
 test("imports bounded facts into the live project bank, preserving local edits and rejecting unsafe data", async () => {
   await using root = await mkdtempDisposable(join(realpathSync(tmpdir()), "worker-memory-import-"));
@@ -313,7 +357,7 @@ test("fences local forget and ambiguous native commits using only content-free r
   expect(destination.importPage(interruptedPage, otherOrigin, receipts)).toMatchObject({ inserted: 0, skipped: 2, lexical: 0 });
   expect([...ids]).toEqual([imported.id, expect.stringMatching(/^[0-9a-f]{64}$/u), expect.stringMatching(/^[0-9a-f]{64}$/u)]);
 
-  await mnemopiBackend.clear(head.settings.getAgentDir(), head.cwd, head.session);
+  head.reopen();
   const reopened = required(prepareWorkerMemoryImport(head.session, head.cwd));
   expect(reopened.receiptNamespace).toBe(destination.receiptNamespace);
   expect(destination.importPage([duplicate], origin, receipts)).toBeUndefined();

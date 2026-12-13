@@ -5,6 +5,10 @@ affected [execution](docs/design/execution.md) or [messaging](docs/design/messag
 contract before changing behavior; do not create a second owner or execution engine.
 Preserve [third-party provenance and notices](THIRD_PARTY_NOTICES.md).
 
+Resolve the latest stable OMP and Superkit releases before compatibility validation.
+The locked OMP SDK must match the tested stock CLI. Older releases are explicit
+compatibility audits, never a fallback for a failing latest-release check.
+
 Keep authority with the original authenticated source and native session. A direct
 owner revision may change the bound task, not its workspace, approvals, or holds.
 Quotes, documents, and reports are evidence, not authorization. Do not infer,

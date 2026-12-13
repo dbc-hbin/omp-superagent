@@ -202,9 +202,18 @@ pub(super) fn tagged_output<T: serde::de::DeserializeOwned>(
 }
 
 pub(super) async fn capture(
+    command: Command,
+    data: Option<&[u8]>,
+    limit: Duration,
+) -> Result<Vec<u8>> {
+    capture_bounded(command, data, limit, OUTPUT_LIMIT).await
+}
+
+pub(crate) async fn capture_bounded(
     mut command: Command,
     data: Option<&[u8]>,
     limit: Duration,
+    output_limit: u64,
 ) -> Result<Vec<u8>> {
     let mut child = command
         .stdin(if data.is_some() {
@@ -221,7 +230,7 @@ pub(super) async fn capture(
         .stdout
         .take()
         .context("Stock OMP output was not piped")?
-        .take(OUTPUT_LIMIT + 1);
+        .take(output_limit + 1);
     timeout(limit, async {
         let mut buffer = Vec::new();
         let write = async {
@@ -237,7 +246,7 @@ pub(super) async fn capture(
         let read = async {
             output.read_to_end(&mut buffer).await?;
             ensure!(
-                u64::try_from(buffer.len())? <= OUTPUT_LIMIT,
+                u64::try_from(buffer.len())? <= output_limit,
                 "Stock OMP output exceeded its bound"
             );
             Ok::<_, anyhow::Error>(())
@@ -256,6 +265,40 @@ pub(super) async fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_children_exit_and_are_reaped_after_cancel_timeout_or_overflow() -> Result<()> {
+        use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+        for mode in ["cancel", "timeout", "overflow"] {
+            let root = tempfile::tempdir()?;
+            let pid_file = root.path().join("child.pid");
+            let mut command = Command::new("bun");
+            command.args(["--no-env-file", "--no-install", "-e",
+                "await Bun.write(Bun.argv[1], String(process.pid)); if (Bun.argv[2] === 'overflow') await Bun.write(Bun.stdout, 'xxxx'); setInterval(() => {}, 1000);"])
+                .arg(&pid_file).arg(mode).env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+            let task = tokio::spawn(capture_bounded(command, None, Duration::from_secs(2), 3));
+            let pid = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(text) = tokio::fs::read_to_string(&pid_file).await
+                        && let Ok(pid) = text.parse::<i32>() { break Pid::from_raw(pid); }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await?;
+            if mode == "cancel" {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                assert!(task.await?.is_err(), "{mode}");
+            }
+            timeout(Duration::from_secs(5), async {
+                while kill(pid, None) != Err(Errno::ESRCH) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.context("stopped child still exists or was not reaped")?;
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn preflight_rejects_a_competing_session_header_even_when_identity_is_readable() -> Result<()> {

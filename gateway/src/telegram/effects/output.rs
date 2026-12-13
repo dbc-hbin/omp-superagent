@@ -1,6 +1,5 @@
-use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     adapter::EffectError,
@@ -35,14 +34,9 @@ struct AttachedMessage {
     document: Media,
 }
 
-fn document_form(route: &Route, document: Part) -> Form {
-    let mut body = Form::new()
-        .text("chat_id", route.channel_id.clone())
-        .text("allow_paid_broadcast", "false")
-        .part("document", document);
-    if let Some(thread) = &route.thread_id {
-        body = body.text("message_thread_id", thread.clone());
-    }
+fn document_payload(route: &Route) -> Value {
+    let mut body = topic_payload(route);
+    body["allow_paid_broadcast"] = json!(false);
     body
 }
 
@@ -56,8 +50,7 @@ impl Core {
         let route = &output.route;
         self.destination(me, route).await?;
         let size = file.bytes.len();
-        let document = Part::bytes(file.bytes).file_name(file.name.clone());
-        let sent: AttachedMessage = self.api.send_document(document_form(route, document)).await?;
+        let sent: AttachedMessage = self.api.send_document(&document_payload(route), &file.name, &file.bytes).await?;
         if sent.document.file_name.as_deref() != Some(file.name.as_str())
             || sent.document.file_size.is_some_and(|actual| usize::try_from(actual) != Ok(size))
             || sent.document.file_id.is_empty() {
@@ -104,9 +97,9 @@ impl Core {
             body["allow_paid_broadcast"] = json!(false);
             self.api.call("sendMessage", &body).await?
         } else {
-            let document = Part::bytes(output.text.as_bytes().to_vec())
-                .file_name(format!("omp-{}.txt", hash(output.id)));
-            self.api.send_document(document_form(route, document).text("caption", "Full output is attached.")).await?
+            let mut body = document_payload(route);
+            body["caption"] = json!("Full output is attached.");
+            self.api.send_document(&body, &format!("omp-{}.txt", hash(output.id)), output.text.as_bytes()).await?
         };
         self.receipt(me, route, &message)
     }

@@ -40,6 +40,10 @@ type Tool = { readonly name: string; readonly action?: string };
 const closeReceiptLimit = 4;
 const failureLabelInputLimit = 2_048;
 
+function field(value: unknown, key: string): unknown {
+  return typeof value === "object" && value !== null ? Object.entries(value).find(([name]) => name === key)?.[1] : undefined;
+}
+
 // Read the journal only after a confirmed output fails the settlement assertion.
 async function nativeReceipt(requestId: string, sourceId: string) {
   try {
@@ -124,10 +128,10 @@ try {
   const nativeSettingsFile = join(root, "agent", "config.yml");
   const nativeSettings = Bun.YAML.parse(await readFile(nativeSettingsFile, "utf8"));
   assert(nativeSettings && typeof nativeSettings === "object" && !Array.isArray(nativeSettings));
-  // Keep a single, determinate native child call and its real result together.
+  // Keep one native child; the model consumes its public background completion and output.
   await writeFile(nativeSettingsFile, JSON.stringify({ ...nativeSettings,
     modelRoles: { default: config.model, judge: config.model, task: config.model },
-    async: { enabled: false }, task: { batch: false, structured: false }, bash: { autoBackground: { enabled: false } },
+    task: { batch: false, structured: false },
   }), { mode: 0o600 });
   const instance = await fixture.start();
   using db = new Database(join(root, "coordination.sqlite"), { readonly: true, strict: true });
@@ -246,9 +250,30 @@ try {
   const nativeCalls = nativeJournalDispatches(entries).filter(call => call.mode === "execute");
   for (const [sourceId, expected] of expectedCalls) {
     const calls = nativeCalls.filter(call => call.result.toolCallId.startsWith(`observation-proof:${sourceId}:`));
-    assert.deepEqual(calls.map(call => ({ name: call.name, ok: call.ok, action: call.args?.action })), [
-      { name: expected.name, ok: true, action: expected.action },
-    ]);
+    if (expected.name === "task") {
+      const task = calls[0];
+      const waits = calls.slice(1, -1);
+      const output = calls.at(-1);
+      assert(task?.name === "task" && task.ok && waits.length > 0 && output?.name === "read" && output.ok);
+      const admission = field(task.details, "async");
+      const jobId = field(admission, "jobId");
+      assert(typeof jobId === "string" && field(admission, "state") === "running");
+      assert(waits.every(call => call.name === "wait" && call.ok));
+      assert.equal(output.args?.path, `agent://${jobId}`);
+      const completed = waits.some(call => {
+        const jobs = field(call.details, "jobs");
+        return Array.isArray(jobs) && jobs.some(job => field(job, "id") === jobId && field(job, "status") === "completed");
+      }) || entries.some(entry => entry.type === "custom" && entry.customType === "job_result"
+        && field(entry.data, "toolCallId") === task.result.toolCallId
+        && field(field(field(field(entry.data, "result"), "details"), "async"), "state") === "completed"
+        && field(field(field(field(entry.data, "result"), "details"), "async"), "jobId") === jobId);
+      assert(completed, "The exact admitted native child must have a public completed receipt");
+      assert(output.result.content.some(part => part.type === "text" && part.text.includes(child.text)));
+    } else {
+      assert.deepEqual(calls.map(call => ({ name: call.name, ok: call.ok, action: call.args?.action })), [
+        { name: expected.name, ok: true, action: expected.action },
+      ]);
+    }
     if (["messenger_presence", "lane_watch", "pr_watch", "pr_watch_list"].includes(expected.name))
       assert.equal(calls[0]?.args?.sourceId, sourceId, "Native manager call applied the exact original owner source");
   }

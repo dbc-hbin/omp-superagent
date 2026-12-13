@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { WORKFLOW_NAMES } from "../../src/contracts";
 import { MANAGED_ULW_ENV } from "../../src/omp/managed-super";
 import { packageSuperkitSkills } from "../../src/omp/superkit-skills";
 import { nativeRequestEnvelope } from "./native-request-envelope";
@@ -59,7 +58,7 @@ export default function nativeUlwProvider(pi: ExtensionAPI): void {
     const notices = nativeContextMessages.filter(message => ["ultrathink-notice", "orchestrate-notice", "workflow-notice", "jevify-notice"].includes(message.customType));
     if (installedDirective === undefined) {
       const commands = pi.getCommands();
-      for (const name of [...WORKFLOW_NAMES.filter(name => name !== "jevify"), "stop-continuation", "resume-continuation"]) {
+      for (const name of ["stop-continuation", "resume-continuation"]) {
         assert(commands.some(command => command.name === name && command.source === "extension"),
           `Actual ${role} Host must advertise /${name} as an extension command, not a template`);
       }

@@ -1,6 +1,7 @@
 import { mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate as drainEvents } from "node:timers/promises";
+import { FOREGROUND_WINDOW_MS } from "@oh-my-pi/pi-coding-agent/async";
 import { privateDirectory } from "../../src/config/config";
 import { nativeTestCommand } from "./native-command";
 
@@ -22,6 +23,8 @@ export function isolatedNativeEnvironment(root: string) {
 }
 
 export const fixtureManagedUlw = join(import.meta.dir, "managed-super");
+// Stock Bash promotes a still-running command after its public foreground window.
+export const nativeBackgroundDeadline = FOREGROUND_WINDOW_MS + 40_000;
 
 /** Private native Host roots; scenarios retain responsibility for their process and directory cleanup. */
 export async function nativeRuntimeFixture(prefix: string) {

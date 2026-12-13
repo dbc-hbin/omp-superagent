@@ -78,7 +78,7 @@ export default function steeringFixture(pi: ExtensionAPI): void {
           } }],
         };
         if (!toolResult("steering-job")) return {
-          content: [{ type: "toolCall", id: "steering-job", name: "bash", arguments: { async: true, timeout: 45,
+          content: [{ type: "toolCall", id: "steering-job", name: "bash", arguments: { timeout: 0,
             command: `while [ ! -e '${steeringJobGate}' ]; do /bin/sleep 0.05; done`,
           } }],
         };
@@ -88,7 +88,7 @@ export default function steeringFixture(pi: ExtensionAPI): void {
           content: [{ type: "toolCall", id: "steering-goal-complete", name: "goal", arguments: { op: "complete" } }],
         };
         if (run === 2 && !toolResult("steering-continuation-job")) return {
-          content: [{ type: "toolCall", id: "steering-continuation-job", name: "bash", arguments: { async: true, timeout: 45,
+          content: [{ type: "toolCall", id: "steering-continuation-job", name: "bash", arguments: { timeout: 0,
             command: `while [ ! -e '${steeringContinuationJobGate}' ]; do /bin/sleep 0.05; done`,
           } }],
         };

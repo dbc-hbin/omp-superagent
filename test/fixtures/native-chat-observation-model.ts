@@ -178,10 +178,20 @@ export default function chatObservationModel(pi: ExtensionAPI): void {
       return answer(`Lane ${field(state, "laneId")}: tracking=${field(state, "tracking")}, work=${field(state, "workState")}.`);
     }
     if (text.includes("Use a native child to check")) {
-      const task = result("task");
+      const task = turn.executions.find(call => call.name === "task");
       if (!task) return invoke("task", { agent: "task", task: childTask,
         solutionSpace: "A single read-only capability inspection." });
-      assert(toolText(task.content).includes(childAnswer), "Native child did not complete the authority probe");
+      const admission = field(task.details, "async");
+      const jobId = field(admission, "jobId");
+      assert.equal(field(admission, "state"), "running", "Expected the stock task admission receipt");
+      assert(typeof jobId === "string" && jobId.length > 0);
+      const waited = turn.executions.findLast(call => call.name === "wait");
+      const jobs = field(waited?.details, "jobs");
+      if (!waited || Array.isArray(jobs) && jobs.some(job => field(job, "id") === jobId && field(job, "status") === "running"))
+        return invoke("wait", {});
+      const output = result("read");
+      if (!output) return invoke("read", { path: `agent://${jobId}` });
+      assert(toolText(output.content).includes(childAnswer), "Native child did not complete the authority probe");
       return answer(childAnswer);
     }
     throw new Error(`Unexpected input to observation script (${requestId})`);

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { Context } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { isInProcessMemory } from "../../src/omp/worker-memory-bank";
 import { nativeRequestEnvelope } from "./native-request-envelope";
 import { nativeToolExchanges, nativeToolTurn } from "./native-tool-transport";
 
@@ -91,6 +92,7 @@ export function installNativeWorkerMemoryEmbeddings(pi: ExtensionAPI, home: stri
       await ready("store-worker");
       return;
     }
+    if (!isInProcessMemory(memory)) throw new Error("Unsupported native memory capability");
     const options = memory.runtimeOptions?.embeddings;
     if (!options || options.disabled !== false || options.model !== f.embeddingModel || options.apiUrl !== undefined
       || options.provider !== undefined || options.allowLocal?.() !== false || options.allowLocalLoad?.() !== false

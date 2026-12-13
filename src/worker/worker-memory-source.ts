@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/memory-backend";
+import type { Mnemopi } from "@oh-my-pi/pi-mnemopi";
 import { nativeMemoryProjectCwd } from "../omp/native-sessions";
+import { isInProcessMemory } from "../omp/worker-memory-bank";
 import { isWorkerMemoryCursor, isWorkerMemoryStamp, parseWorkerMemoryPage, safeWorkerMemoryText, workerMemoryId,
   WORKER_MEMORY_PAGE_BYTES, WORKER_MEMORY_ROWS, WORKER_MEMORY_TEXT_BYTES, type WorkerMemoryRecord } from "./worker-memory-page";
 import { checkWorkerMemoryFiles, readWorkerMemoryIdentity, workerMemoryPaths } from "./worker-memory-storage";
@@ -16,7 +17,7 @@ import { WorkerRefusal } from "./worker-request";
 const memoryScanRows = 64;
 const metadataBytes = 8192;
 const journalTailBytes = 128 * 1024;
-type NativeMemory = Pick<MnemopiSessionState["memory"], "beam" | "get">;
+type NativeMemory = Pick<Mnemopi, "beam" | "get">;
 type MemoryOrigin = { readonly sessionId: string; readonly cwd: string; readonly bank: string;
   readonly attempt: string; readonly bankFile: string };
 type Candidate = { readonly at: number; readonly id: string | null };
@@ -179,6 +180,7 @@ export function bindWorkerMemorySource(session: AgentSession, binding: {
   const state = session.getMnemopiSessionState();
   if (!state || state.aliasOf || state.session !== session) unavailable();
   const memory = state.getScopedRetainTarget().memory;
+  if (!isInProcessMemory(memory)) unavailable();
   const claim = { gitDir: identity.checkout.gitDir, attempt };
   const checkoutStamp = () => ("project" in identity.checkout ? binding.directoryCurrent() : ownsCheckout(claim))
     ? workerMemoryCheckoutStamp(origin.cwd, identity.checkout) : null;

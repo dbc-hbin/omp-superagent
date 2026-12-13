@@ -14,7 +14,7 @@ import { nativeDisabledProviders } from "./native-extension";
 import { nativeRequestEnvelope } from "./native-request-envelope";
 import { steeringContinuationJobGate, steeringJobGate, steeringModel, steeringRecord } from "./steering-native-extension";
 import { offlineMnemopi } from "./native-memory";
-import { fixtureManagedUlw, nativeProcessAlive, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./native-subprocess";
+import { fixtureManagedUlw, nativeBackgroundDeadline, nativeProcessAlive, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./native-subprocess";
 import { RecordingMessenger as NativeMessenger } from "./recording-messenger";
 
 const managedUlwPath = nativeTestUlwPackage() ?? fixtureManagedUlw;
@@ -166,16 +166,16 @@ export async function nativeSteeringRuntime(): Promise<void> {
     text, receivedAt: Date.now(), attachments: [] });
   const entries = async (sessionFile = mainPaths.sessionFile) => parseSessionEntries(await fs.readFile(sessionFile, "utf8"));
   const healthy = () => { if (errors.length) throw new AggregateError(errors, "Native steering runtime reported an error"); };
-  const wait = (predicate: () => boolean | Promise<boolean>, label: string) =>
-    waitForNativeCondition(() => { healthy(); return predicate(); }, 40_000, `Native steering condition deadline: ${label}`);
+  const wait = (predicate: () => boolean | Promise<boolean>, label: string, deadline = 40_000) =>
+    waitForNativeCondition(() => { healthy(); return predicate(); }, deadline, `Native steering condition deadline: ${label}`);
   const headInput = (id: string, destination: Route, task: string) => inbound(id, destination, `/head ${task}`);
   const done = (...ids: string[]) => ids.every(id => store.input(id)?.state === "done");
   const results = (id: string) => trace.filter(event => event.frame.type === "prompt_result" && event.frame.id === store.input(id)?.requestId);
   const checkpoint = async (connection: HostConnection, count: number) => {
     await wait(async () => (await connection.client.getState()).queuedMessageCount === count, `native queue count ${count}`);
   };
-  const gate = async (token: string) => {
-    await wait(() => gates.has(token), `real native tool barrier ${token}`);
+  const gate = async (token: string, deadline?: number) => {
+    await wait(() => gates.has(token), `real native tool barrier ${token}`, deadline);
     return gates.get(token)!;
   };
   const release = (token: string) => {
@@ -211,7 +211,7 @@ export async function nativeSteeringRuntime(): Promise<void> {
     const secondFollow = inbound("104", route, "Another ordinary same-route followup [native-steering-finish]");
     const cross = headInput("103", otherRoute, "Independent cross-topic request [native-cross]");
     await messenger.deliver(first);
-    const firstGate = await gate("head-live");
+    const firstGate = await gate("head-live", nativeBackgroundDeadline);
     expect(firstGate).toMatchObject({ pid: started.pid, sessionId: mainIdentity.sessionId, run: 1 });
     const expectBusyGoal = async () => expect(await main.client.getState()).toMatchObject({
       isSettled: false, isStreaming: true, hasOwnedRunningWork: true, hasPendingAsyncWork: true,
@@ -252,7 +252,7 @@ export async function nativeSteeringRuntime(): Promise<void> {
     await wait(() => (continuationLaunch = trace.find(({ frame, socketPath }) => socketPath === mainPaths.socketPath
       && frame.type === "message_end"
       && (frame.message as { toolCallId?: string } | undefined)?.toolCallId === "steering-continuation-job")) !== undefined,
-    "second native Bash job launched from the original request's async continuation");
+    "second native Bash job launched from the original request's async continuation", nativeBackgroundDeadline);
     // Keep the second job pending until stock OMP has actually yielded and is
     // waiting on external work; an early completion can fold into the same loop.
     await wait(() => trace.some(event => event.socketPath === mainPaths.socketPath && event.sequence > continuationLaunch!.sequence
