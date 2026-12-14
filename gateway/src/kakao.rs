@@ -271,10 +271,12 @@ pub(crate) fn plain_text(text: &str) -> String {
     let mut links = Vec::new();
     let mut cells = 0;
     let mut item_prefix = false;
+    let mut code_block = false;
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         match event {
-            Event::Start(Tag::Paragraph | Tag::Heading { .. } | Tag::CodeBlock(_) | Tag::BlockQuote(_) | Tag::Table(_)) => {
+            Event::Start(tag @ (Tag::Paragraph | Tag::Heading { .. } | Tag::CodeBlock(_) | Tag::BlockQuote(_) | Tag::Table(_))) => {
+                code_block = matches!(tag, Tag::CodeBlock(_));
                 if !item_prefix {
                     let breaks = text[..range.start].chars().rev().take_while(|ch| ch.is_whitespace())
                         .filter(|ch| *ch == '\n').count().clamp(1, 2);
@@ -300,6 +302,7 @@ pub(crate) fn plain_text(text: &str) -> String {
             Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::BlockQuote(_)
                 | TagEnd::Item | TagEnd::Table | TagEnd::TableHead | TagEnd::TableRow) => {
                 item_prefix = false;
+                code_block = false;
                 newline(&mut out, 1);
             }
             Event::Start(Tag::TableHead | Tag::TableRow) => cells = 0,
@@ -316,7 +319,7 @@ pub(crate) fn plain_text(text: &str) -> String {
             Event::Text(value) => {
                 item_prefix = false;
                 // Kakao can interpret an ordinary Korean range as strikethrough.
-                if links.last().is_some_and(|(_, url)| url == &value) { out.push_str(&value); }
+                if code_block || links.last().is_some_and(|(_, url)| url == &value) { out.push_str(&value); }
                 else { out.push_str(&value.replace('~', "∼")); }
             }
             Event::Code(value) | Event::Html(value) | Event::InlineHtml(value) => {

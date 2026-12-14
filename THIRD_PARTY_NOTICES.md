@@ -8,8 +8,10 @@ redistribute them.
 
 ## Cataly dashboard design reference
 
-The text-section layout of `src/runtime/dashboard.ts` was informed by
+The text-section layout of `src/runtime/dashboard.ts` and persistent-board design
+of `gateway/src/discord/dashboard.rs` were informed by
 [Cataly's ops panel](https://github.com/vntrevx/Cataly/blob/ebccd489596f56b140651d5f617aaf780c737f9c/src/jobs/ops/render.rs)
+and [publication lifecycle](https://github.com/vntrevx/Cataly/blob/ebccd489596f56b140651d5f617aaf780c737f9c/src/jobs/ops/mod.rs)
 at `ebccd489596f56b140651d5f617aaf780c737f9c`.
 Cataly is [MIT licensed](https://github.com/vntrevx/Cataly/blob/ebccd489596f56b140651d5f617aaf780c737f9c/LICENSE),
 Copyright (c) 2026 vntrevx and the Cataly contributors. The dashboard is an

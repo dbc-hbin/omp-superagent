@@ -132,6 +132,18 @@ impl Fixture {
 
 const CURSOR: &str = "kakao:900:777:inbox-cursor";
 
+#[test]
+fn code_samples_preserve_literal_tildes() {
+    for (code, expected) in [
+        ("`~/project`", "~/project"),
+        ("```sh\ncd ~/project\n```", "cd ~/project"),
+        ("    cd ~/project\n", "cd ~/project"),
+    ] {
+        assert_eq!(super::plain_text(code), expected);
+    }
+    assert_eq!(super::plain_text("3~4잔"), "3∼4잔");
+}
+
 fn route() -> Value {
     json!({"platform":"kakao","accountId":"900","authorityId":"42","guildId":null,"channelId":"777","threadId":null})
 }

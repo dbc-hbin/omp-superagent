@@ -30,6 +30,29 @@ pub(crate) enum HibernationChange<'a> {
 }
 
 impl Store {
+    /// Presentation only: read the parked checkpoint and its boundaries under one lock.
+    pub(crate) fn head_sleeping(&self) -> Result<bool> {
+        let db = self.db()?;
+        let Some(encoded) = get_meta(&db, HEAD_ROTATION)? else { return Ok(false) };
+        let Ok(plan) = serde_json::from_str::<Value>(&encoded) else { return Ok(false) };
+        let Some(session) = plan["original"]["sessionId"].as_str().filter(|id| !id.is_empty()) else { return Ok(false) };
+        let Some(file) = plan["sessionFile"].as_str().filter(|file| std::path::Path::new(file).is_absolute()) else { return Ok(false) };
+        let generation = get_meta(&db, "main:generation")?.as_deref().unwrap_or("0").parse::<u64>()?;
+        Ok(plan["mode"] == "hibernate" && plan["stage"] == "sleeping"
+            && plan["id"].as_str().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            && plan["configHash"].as_str().is_some_and(|hash| !hash.is_empty())
+            && plan["resumeProfileHash"].as_str().is_some_and(|hash| !hash.is_empty())
+            && plan["replacementSessionId"].is_null() && plan["replacementOwnerPid"].is_null() && plan["wakeStop"].is_null()
+            && plan.get("stopBoundary").is_some_and(|value| value.is_null() || value.is_string())
+            && get_meta(&db, "gateway:operator-stop")?.as_deref() == plan["stopBoundary"].as_str()
+            && get_meta(&db, "gateway:head")?.as_deref() == Some("null")
+            && !get_meta(&db, "head:restart-fence")?.is_some_and(|value| !value.is_empty())
+            && plan["original"]["sessionFile"].as_str() == Some(file)
+            && get_meta(&db, HEAD_SESSION_FILE)?.is_none_or(|saved| saved == file)
+            && get_meta(&db, "main:sessionId")?.as_deref() == Some(session)
+            && plan["attestation"]["generation"].as_u64() == Some(generation))
+    }
+
     /// Compare the durable plan byte for byte. Wake owns an exact launch
     /// reservation before spawning; publication cannot survive a new stop
     /// fence. No hibernation transition changes the native session pointer.

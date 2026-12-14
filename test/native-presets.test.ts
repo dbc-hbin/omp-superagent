@@ -34,21 +34,28 @@ if (!root) {
     const { getAgentDbPath } = await import("@oh-my-pi/pi-utils/dirs");
     const { getBundledModel } = await import("@oh-my-pi/pi-catalog/models");
     const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-    if (!model) throw new Error("The SDK bundled fixture model is unavailable");
+    const routed = getBundledModel("openrouter", "z-ai/glm-4.7");
+    if (!model || !routed) throw new Error("The SDK bundled fixture model is unavailable");
     const agentDir = path.join(root, "selected-profile"), cwd = path.join(root, "project");
     await Promise.all([fs.mkdir(agentDir), fs.mkdir(cwd)]);
     const config = path.join(agentDir, "config.yml"), auth = path.join(agentDir, "auth.json");
-    const original = JSON.stringify({ customFixture: { untouched: true }, memory: { backend: "off" } });
+    const routedSelector = "openrouter/z-ai/glm-4.7@cerebras:high";
+    const original = JSON.stringify({ customFixture: { untouched: true }, memory: { backend: "off" }, modelRoles: { slow: routedSelector },
+      modelPresets: { routed: { modelRoles: { default: routedSelector } } } });
     await fs.writeFile(config, original);
     await fs.writeFile(auth, "private test sentinel", { mode: 0o600 });
     const settings = await Settings.loadReadOnly({ cwd, agentDir });
     try {
-      const manager = new NativePresetManager(settings, async () => [model], () => true);
+      const manager = new NativePresetManager(settings, async () => [model, routed], () => true);
       await manager.inspect();
+      expect((await manager.resolve("routed")).snapshot.modelRoles.default).toBe(routedSelector);
       expect(await fs.readFile(config, "utf8")).toBe(original);
       expect(await Bun.file(getAgentDbPath(agentDir)).exists()).toBe(false);
+      const metadata = new Map<string, string>();
+      const receipts = { getMeta: (key: string) => metadata.get(key) ?? null,
+        setMeta: (key: string, value: string) => { metadata.set(key, value); } };
       expect((await manager.initialize({ high: { model: { provider: model.provider, id: model.id },
-        reason: "The owner selected the available native model." } })).created).toEqual(["high"]);
+        reason: "The owner selected the available native model." } }, receipts)).created).toEqual(["high"]);
       const selected = await manager.resolve("high");
       expect(selected.model).toEqual({ provider: model.provider, id: model.id });
       expect(await manager.persistSelection(selected)).toEqual(selected.snapshot);
@@ -59,6 +66,41 @@ if (!root) {
       expect(await Bun.file(getAgentDbPath(agentDir)).exists()).toBe(true);
       expect(await Bun.file(getAgentDbPath()).exists()).toBe(false);
       expect((await manager.initialize({ high: { model: selected.model, reason: "Repeated setup" } })).created).toEqual([]);
+      expect(await manager.syncRoles(receipts, () => true)).toBe("applied");
+      expect((await manager.resolve("high")).snapshot.modelRoles.default).toBe(routedSelector);
+      const manualSelector = "openrouter/z-ai/glm-4.7@fireworks:high";
+      const manual = { ...settings.getGlobalSettings(), modelRoles: { ...selected.snapshot.modelRoles },
+        modelPresets: { routed: { modelRoles: { default: routedSelector } },
+          high: { ...selected.snapshot, modelRoles: { ...selected.snapshot.modelRoles, default: manualSelector } } } };
+      metadata.clear();
+      for (const selector of [routedSelector, "openrouter/z-ai/glm-4.7@together:high"]) {
+        manual.modelRoles.slow = selector;
+        await fs.writeFile(config, JSON.stringify(manual));
+        expect(await manager.syncRoles(receipts, () => true)).toBe("applied");
+      }
+      expect((await manager.resolve("high")).snapshot.modelRoles.default).toBe(manualSelector);
     } finally { settings.cancelPendingSaves(); AgentStorage.close(); }
+
+    const repair = path.join(root, "repair"), overlay = path.join(root, "owner-overlay.yml");
+    await fs.mkdir(repair);
+    await fs.writeFile(overlay, "modelPresets:\n  high: null\n");
+    const preflight = Bun.spawn([process.execPath, "--no-env-file", "--no-install",
+      path.resolve(import.meta.dir, "../src/omp/repair-profile-preflight.ts")], {
+      cwd: repair, env: { HOME: process.env.HOME, XDG_CONFIG_HOME: repair },
+      stdin: new Blob([JSON.stringify({ installation: import.meta.dir, workspace: cwd, profile: null,
+        selectors: { PI_CODING_AGENT_DIR: agentDir, XDG_DATA_HOME: process.env.XDG_DATA_HOME },
+        files: [overlay], limit: 1024 * 1024 })]), stdout: "pipe", stderr: "pipe",
+    });
+    try {
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(preflight.stdout).text(), new Response(preflight.stderr).text(), preflight.exited,
+      ]);
+      expect({ code, error: stderr }).toEqual({ code: 0, error: "" });
+      const projected = JSON.parse(stdout).overlays[0];
+      expect(Bun.YAML.parse(await fs.readFile(projected, "utf8"))).toEqual({ modelPresets: { high: null } });
+    } finally {
+      if (preflight.exitCode === null) preflight.kill("SIGKILL");
+      await preflight.exited;
+    }
   });
 }

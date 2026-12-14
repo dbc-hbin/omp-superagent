@@ -253,6 +253,9 @@ class GatewayMessenger implements GatewayHeadMessenger {
   setActivity(message: MessageReference, activity: MessageActivity): Promise<void> {
     return this.effect("setActivity", [{ route: message.route, messageId: message.messageId }, activity]);
   }
+  publishDashboard(text: string): Promise<void> {
+    return this.call("/dashboard", { text }, AbortSignal.timeout(3_000));
+  }
   showApproval(approval: Approval): Promise<string> { return this.effect("showApproval", [approval]); }
   dismissApproval(approval: Approval): Promise<void> { return this.effect("dismissApproval", [approval]); }
   canCreateThread(route: Route, appliedTags?: readonly string[], placementSource?: Route): Promise<boolean> {

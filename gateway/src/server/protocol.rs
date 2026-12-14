@@ -165,6 +165,17 @@ async fn dispatch(hub: &Arc<Hub>, finish: OnFinish, request: Request) -> WireRes
         }
         "/receipt" => hub.receipt(revision, &data)?,
         "/detach" => hub.detach(revision)?,
+        "/dashboard" => {
+            let text = data.get("text").and_then(Value::as_str)
+                .filter(|text| text.len() <= 16 * 1024)
+                .ok_or_else(|| rejected("Invalid dashboard snapshot"))?;
+            let mut state = hub.state()?;
+            let client = state.controller(revision)?;
+            if !client.connected() || !client.ready {
+                return Err(rejected("Dashboard controller is not ready"));
+            }
+            hub.adapters.dashboard(text)?;
+        }
         "/route" | "/history/route" => {
             hub.assert_route(revision, &data, endpoint == "/route").await?;
         }

@@ -34,8 +34,10 @@ test("an overdue weekday job admits one durable run, skips overlap, and holds an
     }]);
     for (const other of [{ ...route, accountId: "other" }, { ...route, threadId: "other" }, { ...route, topicId: "other" }])
       expect(cron.snapshot(other)).toEqual([]);
+    expect(cron.snapshot()).toEqual(cron.snapshot(route));
     store.setMeta("user-source:100", "false");
     expect(cron.snapshot(route)).toEqual([]);
+    expect(cron.snapshot()).toEqual([]);
     store.setMeta("user-source:100", "true");
     expect(store.getMeta("cron:jobs")).toBe(saved);
     cron.poll(friday - 1);
@@ -66,6 +68,7 @@ test("an overdue weekday job admits one durable run, skips overlap, and holds an
     expect(later?.route).toEqual(route);
     store.setMeta("head:restart-fence", "held");
     expect(recovered.snapshot(route)[0]).toMatchObject({ state: "restart-held", lastRun: "pending" });
+    expect(recovered.control(source, "list", tuesday).text).toContain("held by HEAD restart");
     store.setMeta("head:stop-boundary", "stopped");
     expect(recovered.snapshot(route)[0]).toMatchObject({ state: "head-stopped", lastRun: "pending" });
     const existing = JSON.parse(store.getMeta("cron:jobs")!);

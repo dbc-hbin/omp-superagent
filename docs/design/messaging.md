@@ -697,10 +697,17 @@ a dialog, or replays a prompt.
 | Telegram | Ordinary slash messages and owner-scoped menus keep real message IDs. Normalize only actual bot-command entities addressed to this bot; ignore commands addressed to other bots. Native topics require eligible forum supergroups or topic-enabled private chat; group topic creation needs the granted capability. |
 | Slack | Ordinary `!...` messages and registered `/superagent-*` commands use Socket Mode. Slack does not allow app slash commands inside threads; use `!` there. Slash commands have no message `ts`: deduplicate with a token-free scoped invocation fingerprint; anchor topic boundaries to the last durably admitted real owner message and use admission order on the same anchor. Do not persist trigger/response tokens or invent a timestamp. Use real root messages for threads, never nested threads. |
 
-[Command definitions](../../src/messaging/messenger-commands.ts) are shared. Menu registration
-is a separate explicit apply, not a side effect of setup, doctor or start. Command
-intake must not wait for a model; Discord's ephemeral admission reply and Slack's
-Socket Mode acknowledgement are not the actual command result.
+[Command definitions](../../src/messaging/messenger-commands.ts) are shared. After Discord
+authenticates, one background startup task reconciles the global slash menu through
+the same native registrar used by `discord-commands`. Matching definitions need only
+GETs; changed definitions receive one overwrite and authoritative readback. Reconnects
+do not start another registration loop. Guild shadows and unrelated global commands
+block automatic writes; only supported names and the retired `/dashboard` are managed
+automatically. Explicit CLI `--apply` still owns the dedicated app's entire global list.
+Registration failure is logged without blocking messenger startup or ordinary input.
+`setup` and `doctor` do not register commands; other platforms keep explicit menu
+registration. Command intake must not wait for a model; Discord's ephemeral admission
+reply and Slack's Socket Mode acknowledgement are not the actual command result.
 
 Discord application commands take arguments in the registered `text` option.
 For commands with fixed tokens, repeated spaces and tabs are separators, not
@@ -815,14 +822,26 @@ updates and automatic `⏳`/`✅` changes edit that starter using `chat.update`,
 an owner message or the Slack channel's name. Slack has no per-thread archive,
 reopen, or forum tag API; those fields are not simulated.
 
-`/help`, `/status`, `/dashboard`, `/context` and `/usage` are code-handled reads with no model turn.
-[`/dashboard`](../../src/runtime/dashboard.ts) projects existing native lifecycle
-observations, body-free active queue states, masked quota summaries and the existing
-`CronJobs.snapshot` into one bounded card. It adds no state cache, scheduler or
-Host probes. The command stays readable while HEAD is busy, and explicit repeats
-refresh it. Owner DMs show authorized lanes from the same platform/bot account;
-other destinations show the current channel's lanes. Schedule lists preserve the
-original source's exact full route. Unknown quota or schedule reads stay unknown.
+`/help`, `/status`, `/context` and `/usage` are code-handled reads with no model turn.
+The persistent [`dashboard`](../../src/runtime/dashboard.ts) projects existing
+native lifecycle observations, body-free active queue states, masked quotas and
+authorized `CronJobs.snapshot` entries into one bounded, image-free card. The
+existing runtime maintenance pass publishes it every 30 seconds through the
+authenticated Gateway `/dashboard` endpoint; the endpoint accepts only a display
+snapshot from the currently connected, ready controller, never an outgoing route
+or a model instruction. A five-minute display-only quota cache avoids repeated
+CLI work. There are no extra Host probes or execution owners.
+
+The native Discord adapter owns a private `sa-dashboard` channel per allowed
+server and one durable message, with channel permissions for the owner and bot.
+Its existing Twilight client performs channel discovery, creation and message
+edits; channel/message metadata and creation intents survive restart. Unknown
+creation outcomes are reconciled before any new post. Stale or absent controller
+snapshots display a connection check; a current, identity-matched hibernation
+checkpoint instead displays verified sleep without waking HEAD. The board includes authorized work across
+conversations; ordinary `/cron` commands retain their exact original-source route
+scope. Unknown quota or schedule reads stay unknown. The board is not a command
+and is not duplicated in other messenger command catalogs.
 The text-section layout follows [Cataly's ops panel at ebccd489](https://github.com/vntrevx/Cataly/blob/ebccd489596f56b140651d5f617aaf780c737f9c/src/jobs/ops/render.rs),
 independently implemented with this project's existing card renderer.
 [`/usage`](../../src/omp/omp-usage.ts) invokes the configured executable and

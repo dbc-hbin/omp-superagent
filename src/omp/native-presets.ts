@@ -1,14 +1,15 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { getProjectAgentDir, MAIN_CONFIG_FILENAMES, normalizePathForComparison } from "@oh-my-pi/pi-utils/dirs";
 import { IsStandardObject as isRecord } from "@sinclair/typebox/value";
 import { acquireModelRoleMutation, getModelPreset, getModelPresetNames, isValidModelPresetName, saveModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
-import { pickDefaultAvailableModel, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { formatModelStringWithRouting, pickDefaultAvailableModel, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { Settings, SettingsMirrorState } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { MODEL_PRESET_NAMES, type LaneModel, type LanePresetSnapshot, type ResolvedLanePreset, type StorePort } from "../contracts";
-import { isLaneModel, sameLaneModel } from "../lane/lane-models";
+import { isLaneModel } from "../lane/lane-models";
 import { editNativeGlobalConfig, hasUnresolvedNativeLegacy, readNativeSettings } from "./native-settings";
 
 export type NativeModel = Awaited<ReturnType<ExtensionContext["models"]["list"]>>[number];
@@ -127,7 +128,7 @@ export class NativePresetManager {
       ? `:${resolved.thinkingLevel}` : "";
     const snapshot: LanePresetSnapshot = {
       ...preset,
-      modelRoles: { ...preset.modelRoles, default: `${model.provider}/${model.id}${suffix}` },
+      modelRoles: { ...preset.modelRoles, default: `${formatModelStringWithRouting(model)}${suffix}` },
       // Native omission keeps the current level. A supplied HEAD context owns
       // that policy even when undefined; lanes freeze the persistent base now
       // rather than reading a changed level when the lane is reopened.
@@ -198,7 +199,7 @@ export class NativePresetManager {
         const selector = base.modelRoles[followingRoles[name]];
         const resolution = selector ? resolveModelRoleValue(selector, models, { settings }) : undefined;
         const model = resolution?.model;
-        const defaultSelector = model ? `${model.provider}/${model.id}${
+        const defaultSelector = model ? `${formatModelStringWithRouting(model)}${
           resolution?.explicitThinkingLevel && resolution.thinkingLevel !== undefined ? `:${resolution.thinkingLevel}` : ""}` : null;
         return { name, selector, model, defaultSelector };
       });
@@ -237,7 +238,7 @@ export class NativePresetManager {
           const { default: _old, ...oldRoles } = preset.modelRoles;
           const { default: _base, ...baseRoles } = base.modelRoles;
           const old = resolveModelRoleValue(preset.modelRoles.default, models, { settings });
-          if (!Bun.deepEquals(oldRoles, baseRoles) || !sameLaneModel(old?.model, model)) continue;
+          if (!Bun.deepEquals(oldRoles, baseRoles) || !routedModelsAreEqual(old?.model, model)) continue;
           ownership[name] = { preset, roles };
           continue;
         }

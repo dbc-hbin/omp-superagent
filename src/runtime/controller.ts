@@ -490,6 +490,7 @@ export class Superagent {
   private ready = false;
   private readonly intakeReady = Promise.withResolvers<void>();
   private timer?: NodeJS.Timeout;
+  private readonly dashboard = { next: 0, usageAfter: 0, publishing: false, usage: "남은 한도 미확인" };
   private readonly prWatcher: PrWatcher;
   private readonly laneWatcher: LaneWatcher;
   private laneWatchObservation?: Promise<void>;
@@ -736,6 +737,7 @@ export class Superagent {
         void this.kick().catch(this.report);
         this.observePrs();
         this.presetRoles.tick();
+        this.updateDashboard();
         if (this.groups && !this.stopped && !this.restartFence() && !this.headRotationHeld()) {
           this.groups.tick(!this.headStopping && this.residentHosts().size < this.config.maxHosts, this.report);
         }
@@ -744,6 +746,7 @@ export class Superagent {
       await this.kick();
       this.observePrs();
       await this.presetRoles.start();
+      this.updateDashboard();
     } catch (error) {
       await this.stop();
       throw error;
@@ -5934,17 +5937,27 @@ export class Superagent {
     this.store.settle(input.id, outcome, { id: `${input.id}:head-control`, text });
   }
 
-  private async dashboardControl(input: InputRecord, command: HeadCommand): Promise<void> {
-    if (command.argument) {
-      this.controlReply(input, `Use ${input.route.platform === "slack" ? "!" : "/"}dashboard with no arguments.`, "cancelled");
-      return;
-    }
-    const usage = await this.adapters.readOmpUsage(this.config, undefined, { compact: true, timeoutMs: 3_000 })
-      .catch(() => "남은 한도 미확인 · 사용량 조회를 완료하지 못했습니다.");
+  private updateDashboard(now = Date.now()): void {
+    const board = this.dashboard;
+    if (!this.ready || this.stopped || !this.config.discord?.allowedGuildIds.length
+      || !this.messenger.publishDashboard || board.publishing || now < board.next) return;
+    board.next = now + 30_000;
+    board.publishing = true;
+    this.background((async () => {
+      if (now >= board.usageAfter) {
+        board.usageAfter = now + 300_000;
+        board.usage = await this.adapters.readOmpUsage(this.config, undefined, { compact: true, timeoutMs: 3_000 })
+          .catch(() => "남은 한도 미확인 · 사용량 조회를 완료하지 못했습니다.");
+      }
+      if (!this.stopped) await this.messenger.publishDashboard!(this.dashboardSnapshot(board.usage));
+    })().finally(() => { board.publishing = false; }));
+  }
+
+  private dashboardSnapshot(usage: string): string {
     const activity = (id: string, lane?: Lane) => {
       const candidate = this.live.get(id);
       const live = candidate && this.current(candidate) ? candidate : undefined;
-      const queue = this.store.queueStates(id).filter(row => row.id !== input.id);
+      const queue = this.store.queueStates(id);
       const pending = queue.filter(row => row.state === "pending").length;
       const submitted = queue.some(row => row.state === "submitted");
       const uncertain = queue.filter(row => row.state === "uncertain").length;
@@ -5963,17 +5976,14 @@ export class Superagent {
       return { state: [work, state, pending ? `대기열 ${pending}` : "", uncertain ? `미확인 ${uncertain}` : ""].filter(Boolean).join(" · "),
         model: model ? `${live ? "" : "설정: "}${laneModelArgument(model)}` : "모델 미확인" };
     };
-    const dm = this.isDm(input.route);
-    const lanes = this.store.lanes().filter(lane => this.workRoute(lane.route)
-      && (dm ? lane.route.platform === input.route.platform && lane.route.accountId === input.route.accountId
-        && lane.route.authorityId === input.route.authorityId : this.sameConversation(lane.route, input.route)))
+    const lanes = this.store.lanes().filter(lane => this.workRoute(lane.route))
       .sort((a, b) => Number(a.workState === "completed" || a.workState === "cancelled")
         - Number(b.workState === "completed" || b.workState === "cancelled") || b.lastActivityAt - a.lastActivityAt);
     let jobs: ReturnType<CronJobs["snapshot"]> | null = null;
-    try { jobs = this.cronJobs.snapshot(input.route); } catch { /* Other sections remain readable. */ }
-    this.controlReply(input, renderDashboard({ platform: input.route.platform, head: activity("main"),
+    try { jobs = this.cronJobs.snapshot(); } catch { /* Other sections remain readable. */ }
+    return renderDashboard({ head: activity("main"),
       lanes: lanes.slice(0, 6).map(lane => ({ title: lane.title, ...activity(lane.id, lane) })),
-      laneCount: lanes.length, laneScope: dm ? "이 계정" : "이 채널", usage, jobs }));
+      laneCount: lanes.length, usage, jobs });
   }
 
   private submittedHeadHint(input: InputRecord): string {
@@ -6624,7 +6634,6 @@ export class Superagent {
     }
     if (command.name === "cron") { this.cronControl(input.id, command.argument); return; }
     if (command.name === "usage" || command.name === "usage-reset") { await this.usageControl(input, command); return; }
-    if (command.name === "dashboard") { await this.dashboardControl(input, command); return; }
     if (command.name === "restart") {
       if (this.restartActive === input.id || this.admitRestart(input, command)) await this.runHeadRestart(input);
       return;
@@ -6797,7 +6806,14 @@ export class Superagent {
           const group = picker.groups[selection.group];
           const identity = group?.options[selection.option];
           model = available.find(candidate => candidate.provider === group?.label && laneModelArgument(candidate) === identity);
-        } else model = available.find(candidate => laneModelArgument(candidate) === command.argument);
+        } else {
+          const matching = available.filter(candidate => laneModelArgument(candidate) === command.argument);
+          if (matching.length > 1) {
+            reply(`Ambiguous model identity. Open ${prefix}model and choose its provider and model from the menu; nothing was changed.`, "cancelled");
+            return;
+          }
+          model = matching[0];
+        }
         if (!model) { reply("Unknown model. Use /model list, then /model <exact provider/id> with one advertised chat identity.", "cancelled"); return; }
       }
       // Capability reads can yield to autonomous native work or an operator.

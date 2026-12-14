@@ -178,7 +178,7 @@ function verifyShape(id: string, value: unknown): void {
           ["email", "accountId", "projectId", "orgId"].includes(key) && typeof selector === "string")
         : key === "provider" ? typeof data === "string"
         : ["priority", "reservePct", "reclaimAbovePct"].includes(key) && typeof data === "number")); break;
-    case "modelPresets": valid = Object.values(recordOf(value) ?? {invalid: true}).every(preset =>
+    case "modelPresets": valid = Object.values(recordOf(value) ?? {invalid: true}).every(preset => preset === null ||
       Object.entries(recordOf(preset) ?? {invalid: true}).every(([key, data]) => key === "modelRoles"
         ? Object.values(recordOf(data) ?? {invalid: false}).every(role => role == null || typeof role === "string")
         : key === "defaultThinkingLevel" && isScalar(data))); break;

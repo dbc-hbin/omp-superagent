@@ -17,6 +17,7 @@ pub(super) struct Task {
     cancel: CancellationToken,
     handle: JoinHandle<()>,
     releases: Option<JoinHandle<()>>,
+    dashboard: Option<JoinHandle<()>>,
     release_posts: TaskTracker,
 }
 
@@ -34,6 +35,7 @@ impl Task {
         let cancel = CancellationToken::new();
         let child = cancel.clone();
         let releases = Arc::clone(&state);
+        let dashboard = Arc::clone(&state);
         let release_posts = state.releases.posts.clone();
         release_posts.reopen();
         let handle = tokio::spawn(async move {
@@ -62,19 +64,25 @@ impl Task {
             interactions.close();
             interactions.wait().await;
         });
-        let mut task = Self { cancel, handle, releases: None, release_posts };
+        let mut task = Self { cancel, handle, releases: None, dashboard: None, release_posts };
         match time::timeout(Duration::from_secs(45), startup).await {
             Ok(Ok(Ok(()))) => {
-                if releases.releases.has_source() {
-                    let cancel = task.cancel.clone();
-                    task.releases = Some(tokio::spawn(async move {
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => (),
-                            () = releases.poll_releases() => (),
-                        }
-                    }));
-                }
+                task.dashboard = Some(tokio::spawn(dashboard.poll_dashboard(task.cancel.clone())));
+                let cancel = task.cancel.clone();
+                task.releases = Some(tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => (),
+                        () = async {
+                            match time::timeout(Duration::from_secs(45), releases.reconcile_command_menu()).await {
+                                Ok(Ok(())) => (),
+                                Ok(Err(error)) => eprintln!("Discord command menu was not reconciled: {error}"),
+                                Err(_) => eprintln!("Discord command menu reconciliation timed out; inspect discord-commands before retrying"),
+                            }
+                            if releases.releases.has_source() { releases.poll_releases().await; }
+                        } => (),
+                    }
+                }));
                 Ok(task)
             }
             Ok(Ok(Err(error))) => {
@@ -101,6 +109,11 @@ impl Task {
             && releases.await.is_err()
         {
             eprintln!("Discord release check task stopped unexpectedly");
+        }
+        if let Some(dashboard) = self.dashboard.take()
+            && dashboard.await.is_err()
+        {
+            eprintln!("Discord dashboard task stopped unexpectedly");
         }
         // The cancelled producers cannot start another POST. Keep verified
         // receipts that are still being read or recorded across this stop.

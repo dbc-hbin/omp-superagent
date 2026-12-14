@@ -273,11 +273,13 @@ fn validate_restart(db: &Connection, request: &Value) -> Result<Value> {
     Ok(input)
 }
 
+pub(crate) fn js_whitespace(c: char) -> bool {
+    matches!(c,
+        '\u{9}'..='\u{d}' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+            | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+    )
+}
+
 pub(crate) fn js_trim(value: &str) -> &str {
-    value.trim_matches(|c| {
-        matches!(c,
-            '\u{9}'..='\u{d}' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
-                | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
-        )
-    })
+    value.trim_matches(js_whitespace)
 }

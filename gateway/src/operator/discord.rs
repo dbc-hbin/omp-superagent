@@ -18,10 +18,12 @@ const PROFILE_UNRESOLVED: &str = "Profile update is unresolved; it may have reac
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CommandRequest<'a> {
-    apply: bool,
+pub(crate) struct CommandRequest<'a> {
+    pub(crate) apply: bool,
+    #[serde(skip)]
+    pub(crate) startup: bool,
     #[serde(borrow)]
-    allowed_guild_ids: Vec<&'a str>,
+    pub(crate) allowed_guild_ids: Vec<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -202,21 +204,32 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
     {
         return Err(INSPECTION);
     }
+    reconcile_commands(request, id, &api.bot, |request| discord.response(request)).await
+}
+
+pub(crate) async fn reconcile_commands<F, Fut>(
+    request: CommandRequest<'_>, id: &str, token: &str, send: F,
+) -> Result<Value, &'static str>
+where
+    F: Fn(RequestBuilder) -> Fut,
+    Fut: std::future::Future<Output = Option<Value>>,
+{
+    let get = |path: &str| send(RequestBuilder::raw(Method::Get, path.trim_start_matches('/').to_owned()));
     let global_path = format!("/applications/{id}/commands");
-    let current = discord.get(&global_path).await
+    let current = get(&global_path).await
         .and_then(|value| parse_registrations(value, id, None))
         .ok_or(INSPECTION)?;
     let mut guilds = Vec::with_capacity(request.allowed_guild_ids.len());
     let mut shadowed = false;
     for guild in request.allowed_guild_ids {
         let path = format!("/applications/{id}/guilds/{guild}/commands");
-        let rows = discord.get(&path).await
+        let rows = get(&path).await
             .and_then(|value| parse_registrations(value, id, Some(guild)))
             .ok_or(INSPECTION)?;
-        let shadowing: Vec<_> = rows.iter().filter(|row| supported(row)).map(|row| summary(row, &api.bot)).collect();
+        let shadowing: Vec<_> = rows.iter().filter(|row| supported(row)).map(|row| summary(row, token)).collect();
         shadowed |= !shadowing.is_empty();
         guilds.push(json!({
-            "guildId": guild, "registrations": rows.iter().map(|row| summary(row, &api.bot)).collect::<Vec<_>>(),
+            "guildId": guild, "registrations": rows.iter().map(|row| summary(row, token)).collect::<Vec<_>>(),
             "shadowing": shadowing,
         }));
     }
@@ -233,10 +246,14 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
         ("dry-run", "Read-only plan. --apply takes exclusive ownership of this dedicated bot's GLOBAL command list, replacing it with supported Superagent definitions and deleting all other global registrations (including Hermes). Guild registrations are preserved; supported-name guild shadows block apply. No Gateway or native runtime was started.")
     } else if shadowed {
         ("blocked", "Apply refused: allowed-guild registrations shadow supported global commands. No mutation was attempted; all guild registrations are preserved. Resolve guild conflicts explicitly before applying.")
+    } else if request.startup && current.iter().any(|row| !supported(row) && !(row.kind == 1 && row.name == "dashboard")) {
+        ("blocked", "Startup command reconciliation refused: this application has unrelated global commands. No registrations were changed. Inspect discord-commands; explicit --apply is required to replace the dedicated application's entire global list.")
+    } else if exact_definitions(&current) {
+        ("unchanged", "Authoritative GET already matches the supported Superagent command definitions. No mutation was needed; guild registrations were preserved.")
     } else {
-        let request = discord.request(Method::Put, &global_path).json(&planned);
-        discord.response(request).await.ok_or(WRITE)?;
-        let readback = discord.get(&global_path).await
+        let request = RequestBuilder::raw(Method::Put, global_path.trim_start_matches('/').to_owned()).json(&planned);
+        send(request).await.ok_or(WRITE)?;
+        let readback = get(&global_path).await
             .and_then(|value| parse_registrations(value, id, None))
             .ok_or(READBACK)?;
         if !exact_definitions(&readback) {
@@ -247,8 +264,8 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
     Ok(json!({
         "status": status, "applicationId": id, "botId": id, "plannedGlobal": planned,
         "preApplyTextOptionDrift": text_option_drift,
-        "currentGlobal": current.iter().map(|row| summary(row, &api.bot)).collect::<Vec<_>>(),
-        "obsoleteGlobal": current.iter().filter(|row| !supported(row)).map(|row| summary(row, &api.bot)).collect::<Vec<_>>(),
+        "currentGlobal": current.iter().map(|row| summary(row, token)).collect::<Vec<_>>(),
+        "obsoleteGlobal": current.iter().filter(|row| !supported(row)).map(|row| summary(row, token)).collect::<Vec<_>>(),
         "guilds": guilds, "note": note,
     }))
 }

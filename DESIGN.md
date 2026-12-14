@@ -51,11 +51,15 @@ is not another transcript. Their Unix sockets under the canonical `stateDir`
 are instance-owned, not a general RPC proxy. [Management tools](docs/design/execution.md#management-tools)
 belong to their managed roots, never native children or ordinary OMP sessions.
 
-Command registration and confirmed avatar setup use the platform SDK through a
-one-shot native operator with only the required
-credentials; loss of the CLI's private pipe stops further requests, not a
-write already sent. An unreceipted write stays uncertain. Neither operation
-starts a daemon or bot. The packaged native launcher constructs only configured
+Explicit command registration and confirmed avatar setup use the platform SDK
+through a one-shot native operator with only the required credentials; loss of
+the CLI's private pipe stops further requests, not a write already sent. An
+unreceipted write stays uncertain. Neither operator command starts a daemon or
+bot. Discord startup also runs the same registrar once in the background to
+reconcile its owned slash menu, while preserving unrelated global commands and
+guild conflicts. Its private `sa-dashboard` board uses existing lifecycle and
+schedule observations without waking HEAD or dispatching model work.
+The packaged native launcher constructs only configured
 transports. Its short-lived config reader reuses the CLI parser without OMP
 or messenger SDKs; session recovery and preset validation use public OMP APIs.
 

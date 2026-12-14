@@ -16,6 +16,7 @@ mod approvals;
 mod cards;
 mod collaboration;
 pub(crate) mod commands;
+mod dashboard;
 mod dialogs;
 mod dispatch;
 pub(crate) mod embeds;
@@ -112,6 +113,7 @@ struct State {
     purpose_lock: Mutex<()>,
     presence: Presence,
     releases: releases::ReleaseUpdates,
+    dashboard: dashboard::Dashboard,
     stopping: AtomicBool,
 }
 
@@ -154,6 +156,7 @@ impl Discord {
                 purpose_lock: Mutex::new(()),
                 presence: Presence::default(),
                 releases: releases::ReleaseUpdates::new()?,
+                dashboard: dashboard::Dashboard::default(),
                 stopping: AtomicBool::new(false),
             }),
             task: Mutex::new(None),
@@ -163,6 +166,10 @@ impl Discord {
 
 #[async_trait]
 impl Adapter for Discord {
+    fn dashboard(&self, text: &str) -> Effect<()> {
+        self.state.dashboard.update(text)
+    }
+
     async fn start(&self) -> Result<()> {
         let mut task = self.task.lock().await;
         anyhow::ensure!(task.is_none(), "Discord adapter is already started");

@@ -76,6 +76,9 @@ pub trait Adapter: Send + Sync {
     async fn start(&self) -> Result<()>;
     async fn stop(&self) -> Result<()>;
     async fn effect(&self, operation: &str, args: &[Value]) -> Result<Value, EffectError>;
+    fn dashboard(&self, _: &str) -> Result<(), EffectError> {
+        Err(EffectError::rejected("Configured adapter does not support a dashboard"))
+    }
     async fn send_repair(&self, output: &Value) -> Result<Value, EffectError> {
         self.effect("send", std::slice::from_ref(output)).await
     }
@@ -180,6 +183,9 @@ impl Context {
     }
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         self.store.get_meta(key)
+    }
+    pub(crate) fn head_sleeping(&self) -> Result<bool> {
+        self.store.head_sleeping()
     }
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.store.set_meta(key, value)
@@ -497,6 +503,9 @@ impl Hub {
             .find(|(name, _)| Some(*name) == route["platform"].as_str())
             .map(|(_, a)| a.as_ref())
             .ok_or_else(|| EffectError::rejected("Messenger not configured for this route"))
+    }
+    pub(crate) fn dashboard(&self, text: &str) -> Result<(), EffectError> {
+        self.for_route(&json!({"platform": "discord"}))?.dashboard(text)
     }
     async fn activity(&self, message: &Value, state: &str) -> Result<Value, EffectError> {
         let route = &message["route"];

@@ -24,7 +24,7 @@ fn route_scope(route: &Route) -> Option<String> {
 }
 
 fn bot_id(text: &str) -> Option<&str> {
-    let text = text.trim();
+    let text = store::js_trim(text);
     let id = text.strip_prefix("<@").and_then(|mention| mention.strip_suffix('>'))
         .map(|id| id.strip_prefix('!').unwrap_or(id)).unwrap_or(text);
     snowflake(id).then_some(id)
@@ -62,8 +62,10 @@ impl State {
         let Some(scope) = route_scope(route) else {
             return self.rest.ephemeral(interaction, "Use /collab in the Discord channel or thread where the bot will collaborate.").await;
         };
-        let argument = argument.trim();
-        let (allow, input) = argument.strip_prefix("remove ").map_or((true, argument), |input| (false, input));
+        let argument = store::js_trim(argument);
+        let (allow, input) = argument.split_once(store::js_whitespace)
+            .filter(|(verb, _)| *verb == "remove")
+            .map_or((true, argument), |(_, input)| (false, input));
         let Some(bot) = bot_id(input).filter(|id| *id != route.account_id && *id != route.authority_id) else {
             return self.rest.ephemeral(interaction, "Enter another bot’s Discord mention or user ID in /collab text. To revoke access, enter `remove BOT_ID`.").await;
         };

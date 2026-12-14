@@ -374,7 +374,7 @@ export class CronJobs {
     return { id: job.id, status: "created", schedule: describeCronSchedule(schedule), nextAt: new Date(nextAt).toISOString() };
   }
 
-  private timing(job: CronJob, restartHeld = false) {
+  private timing(job: CronJob, restartHeld = Boolean(this.store.getMeta("head:restart-fence"))) {
     const lastRun = job.lastRunId ? this.store.input(job.lastRunId)?.state ?? "missing" : "none";
     const disabled = job.kind !== "pr-intake" && job.shell === true;
     const nextAt = disabled ? null : job.nextAt;
@@ -385,13 +385,13 @@ export class CronJobs {
     return { nextAt, state, lastRun } as const;
   }
 
-  snapshot(route: Route) {
-    const scope = routeKey(route);
+  snapshot(route?: Route) {
+    const scope = route && routeKey(route);
     const restartHeld = Boolean(this.store.getMeta("head:restart-fence"));
     return this.state().jobs.flatMap(job => {
       if (job.kind === "pr-intake" && job.removed) return [];
       const source = this.source(job);
-      return source && routeKey(source.route) === scope ? [{
+      return source && (scope === undefined || routeKey(source.route) === scope) ? [{
         id: job.id, label: job.kind === "pr-intake" ? job.repository : job.prompt,
         schedule: job.schedule, ...this.timing(job, restartHeld),
       }] : [];

@@ -105,7 +105,7 @@ Owner controls in chat (not shell commands):
   Send /help in Discord or Telegram. In Slack messages replace / with ! (e.g. !help, !status);
   registered Slack commands use /superagent-* (e.g. /superagent-status).
   /status, /context, /usage     Inspect HEAD state, context or usage without starting a model turn.
-  /dashboard                    Show HEAD/lane activity, remaining quotas and this conversation's schedules; repeat to refresh.
+  sa-dashboard                 Private Discord channel with automatically updated HEAD/lane status, quotas and schedules.
   /usage-reset (Discord)       List saved reset tickets; choose an account then confirm to spend one.
                                Telegram: /usage reset. Slack: !usage reset or /superagent-usage reset.
   /model [list|provider/id]     Inspect or select the shared HEAD model; changes require an idle HEAD.

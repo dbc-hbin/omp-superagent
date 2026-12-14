@@ -236,8 +236,9 @@ itself. To enable installation from the release card, set
 `discord.releaseUpdates` to `true` in the local config and restart the Gateway
 to load it. Select the exact version in the DM's dropdown. Run `/update` in
 that DM to check again or get a fresh card, for example after a busy refusal.
-Register the new Discord command with `omp-sa discord-commands --config FILE --apply`
-if this bot's commands were registered before `/update` was available.
+The updated Gateway reconciles its Discord command menu once after authentication,
+including `/update`. Use `omp-sa discord-commands --config FILE` to inspect any conflict
+reported in the Gateway log before applying an explicit replacement.
 
 The selection applies only to this Gateway and HEAD. It refuses to interrupt
 busy HEAD work, does not restart independent lanes or workers, and does not
@@ -632,11 +633,18 @@ This Bash example reads the token without exposing it on screen or in shell hist
 Processes run with the current user's permissions and environment. Lanes and worktrees
 are not security sandboxes.
 
-Register Discord autocomplete commands explicitly. Before registration, both the Gateway
-and HEAD must be running the new version. Replacing only the Gateway may reconnect it to
-an old HEAD. Send `/help` in Discord and check that `/usage-reset` and the `/fast`
-menu with Confirm are listed. If not, finish updating HEAD before registering
-commands. Do not kill a busy HEAD.
+Discord's `/` picker lists the registered application commands. On each Gateway startup,
+including a self-update, the authenticated Discord adapter reconciles that menu once in
+the background using the native registrar. Matching definitions cause no write. Missing
+or changed commands are replaced and checked with an authoritative GET; the retired
+`/dashboard` is removed. Network reconnects do not repeat this work, and registration
+failure is logged without delaying ordinary messaging. Update both Gateway and HEAD:
+replacing only Gateway can reconnect it to an old HEAD that does not implement a newly
+listed command. Send `/help` and check `/usage-reset` and the `/fast` confirmation menu.
+Do not kill a busy HEAD.
+
+Use the explicit registration command to inspect the current app or resolve a reported
+conflict after the running service has been updated:
 
 ```sh
 bun --no-env-file src/cli.ts discord-commands --config config.local.json
@@ -647,13 +655,19 @@ The first command previews changes without writing. `--apply` **replaces this bo
 global command list**; use it only with a dedicated Superagent app. It removes Hermes-only
 commands and registers the [shared commands and Discord-specific commands, including `/collab`](../src/messaging/messenger-command-catalog.json).
 If separate guild commands shadow global commands, registration reports the conflict
-rather than silently deleting them. Registration does not start the model or open a
-messenger connection, and is not a side effect of `setup`, `doctor`, or `start`.
+rather than silently deleting them. Automatic startup also refuses to replace unrelated
+global commands; explicit `--apply` retains exclusive ownership of the dedicated app's
+global list. An already matching list returns `unchanged`. The CLI operation does not
+start the model or open a messenger connection. `setup` and `doctor` do not register commands.
 Commands that take arguments use an optional `text` field. For example, enter `preset high`
 in `/model`'s `text` field and `head` in `/stop`'s `text` field. `/status` also works as
 an ordinary message. If the field is missing, check `preApplyTextOptionDrift` in the
-read-only plan for missing or outdated global options, and `guilds[].shadowing` for a
-guild command hiding the global one. When text commands require addressing, mention this
+read-only plan for missing or outdated global options, including description changes,
+and `guilds[].shadowing` for a guild command hiding the global one. Compare `plannedGlobal`
+and `currentGlobal` for missing command names. Text options preserve spaces, quotes and
+multiline prompts; fixed command tokens accept repeated spaces and tabs. Argument
+autocomplete and structured subcommands are not configured: use the text option's hint,
+or run `/model` or `/effort` without text to open its picker. When text commands require addressing, mention this
 bot or reply to one of its messages. A plain name addresses ordinary requests only.
 
 Commands follow the same owner, allowed channel, thread, and 1:1 DM boundaries. After
@@ -1625,8 +1639,8 @@ time on weekdays and send it to this conversation.” HEAD registers the job wit
 is unclear, HEAD asks for clarification. Each request registers one job. Manage jobs
 created in natural language with `/cron` in the same conversation.
 To use registered app commands, put the subcommand in the `text` option of Discord’s
-`/cron` or pass it to Slack’s `/superagent-cron`. Rerun command registration separately
-to refresh existing app command menus; ordinary message commands do not need this step.
+`/cron` or pass it to Slack’s `/superagent-cron`. Discord refreshes its menu once at Gateway
+startup; Slack keeps explicit command registration. Ordinary message commands do not need it.
 
 ```text
 /cron add "in 30m" Remind me to check the build
@@ -1828,7 +1842,6 @@ use `!` instead of `/`.
 | `/help` | Lists the supported commands and their targets. |
 | `/head <request>` | Sends a request explicitly to shared HEAD, regardless of the current topic’s binding. |
 | `/status` | Shows shared HEAD’s execution status, the current topic and connected lane, and pending or unresolved inputs and approvals. |
-| `/dashboard` | Shows a compact HEAD/lane overview, remaining account quotas, one-time reservations and recurring cron jobs. Repeat the command to refresh; no model turn. |
 | `/restart` | Checkpoints a busy HEAD, then replaces the Gateway and HEAD. Confirms acknowledgement in the original conversation and an actual safe shutdown, restores the same session and model, and resumes eligible goals safely. Keeps lanes running and holds uncertain effects. |
 | `/context` | Shows HEAD’s native context usage and limit. Estimates and unknown values are labeled as such. |
 | `/usage` | Shows per-provider account limits, usage, and reset times from stock `omp usage` in the configured profile. This is not session token or cost accounting. |
@@ -1841,17 +1854,27 @@ use `!` instead of `/`.
 | `/resolve --stop <input-id>` | Stops only the exact running HEAD turn named by a live `/resolve` offer in the same conversation. It does not cancel later queued HEAD inputs or other lanes, and a stale offer, another conversation, or an input that is no longer that turn has no effect. |
 | `/resolve --lane <input-id>` | Explicitly cancels **one** exact `uncertain` input for the lane connected to the current conversation. It does not rerun the input, unpause the lane, or restart the Host. |
 
-The dashboard uses an image-free card on Discord and Slack and plain text on
-Telegram and Kakao. Slack also accepts `!dashboard` and the registered
-`/superagent-dashboard`. HEAD activity comes from the runtime's existing native
-lifecycle observations; an idle session does not imply completed work. Lane rows
-cover the current channel's topics, or authorized lanes of the same bot account
-in the owner's DM. Schedules retain `/cron list`'s exact conversation/topic scope.
-Each list shows up to six rows within the card's size budget and reports omissions.
-Remaining quotas keep distinct account windows; use `/usage` for reset times and
-all limits. A failed three-second quota lookup shows an unknown limit while the
-other sections remain available. Dashboard reads do not wake dormant lanes,
-advance schedules or keep HEAD awake through background refresh polling.
+**Persistent dashboard:** In each allowed Discord server, the Gateway maintains
+one image-free `dashboard` message in its own private `sa-dashboard` channel.
+The channel permits the configured owner and bot; Discord server administrators
+retain their normal access. The bot needs Manage Channels to create the channel,
+plus View Channel, Send Messages, Read Message History and Embed Links. An
+unrelated channel with the same name is not adopted. No `/dashboard` command is
+registered on any messenger.
+
+The board shows HEAD, authorized lanes across conversations, remaining account
+quotas, one-time reservations and recurring cron jobs. `/cron list` continues to
+show only the requesting conversation. Each list shows up to six rows within the
+card's size budget and reports omissions. An idle session does not imply completed
+work. After 90 seconds without a fresh snapshot, the next board refresh shows a
+connection check, or "HEAD 절전 대기" when the current durable hibernation record
+positively proves sleep. The board never wakes HEAD. The existing runtime
+maintenance pass publishes a snapshot every 30 seconds without model turns,
+dormant-lane wakeups or schedule advancement. Quota reads use stock OMP at most
+once every five minutes, with a three-second deadline and an explicit unknown
+result on failure; `/usage` retains the detailed view. The Gateway owns channel
+and message receipts, edits the same message when content changes, and reconciles
+uncertain creation before attempting another post.
 
 **Automatic recovery:** Send `/repair` once (`!repair` in ordinary Slack messages).
 The Gateway opens a fresh stock OMP session with the configured login, supplies

@@ -131,6 +131,7 @@ class HostTransport implements RuntimeHost {
 type Handlers = Parameters<Messenger["start"]>[0];
 class MessengerTransport implements Messenger {
   handlers?: Handlers;
+  publishDashboard?: Messenger["publishDashboard"];
   readonly sent: OutputRecord[] = [];
   readonly attempted: OutputRecord[] = [];
   readonly shown = new Map<string, Approval>();
@@ -275,77 +276,85 @@ function laneFixture(id: string, destination: Route) {
   return { ...f, lane: savedLane(f.store, f.config, id, destination) };
 }
 
-test("dashboard reads busy HEAD, dormant lanes and schedules without dispatching work", async () => {
+test("persistent dashboard refreshes without model turns and reuses quota reads", async () => {
   let unavailable = false;
   let reads = 0;
+  let now = Date.now();
+  const time = spyOn(Date, "now").mockImplementation(() => now);
+  try {
+  const boards: string[] = [];
   const f = fixture({ readOmpUsage: async (_config, _environment, options) => {
     expect(options).toEqual({ compact: true, timeoutMs: 3_000 });
     reads++;
     if (unavailable) throw new Error("private provider diagnostic");
     return "Codex: 5시간 80% 남음 / 주간 30% 남음";
   } });
-  await f.runtime.start();
+  f.messenger.publishDashboard = async text => { boards.push(text); };
+  const waitForBoard = async (count: number) => {
+    for (let attempt = 0; boards.length < count && attempt < 200; attempt++) await Bun.sleep(10);
+    expect(boards.length).toBe(count);
+  };
   savedLane(f.store, f.config, "visible-lane", route("11"));
   savedLane(f.store, f.config, "private-dm-lane", route(null, { guildId: null, channelId: "1" }));
-  savedLane(f.store, f.config, "foreign-account-lane", route("12", { accountId: "other" }));
+  savedLane(f.store, f.config, "foreign-owner-lane", route("12", { authorityId: "other" }));
   const cron = new CronJobs(f.store, f.config);
   for (const [id, destination, command] of [
     ["one-time", route(), 'add "in 1h" 확인할 예약'],
     ["recurring", route(), 'add "every 2h" 반복 점검'],
-    ["other-topic", route("11"), 'add "in 1h" private scheduled prompt'],
+    ["other-topic", route("11"), 'add "in 1h" 다른 대화 예약'],
   ] as const) {
     f.store.receive(message(id, destination, "/cron " + command), "main", { [`user-source:${id}`]: "true" });
     f.store.settleCronControl(id, cron.control(f.store.input(id)!, command, Date.now()));
   }
   const saved = f.store.getMeta("cron:jobs");
+  await f.runtime.start();
+  await waitForBoard(1);
   await admit(f.runtime, headMessage("busy-head"));
   await f.main.whenPrompts(1);
-  await admit(f.runtime, message("dashboard", route(), "/dashboard"));
-  await waitForOutput(f.messenger, "dashboard:head-control");
-  const text = f.store.output("dashboard:head-control")!.text;
+  now += 30_001;
+  await waitForBoard(2);
+  const text = boards[1]!;
   const card = JSON.parse(text.slice("```card\n".length, -"\n```".length));
   expect(card.elements.dashboard.props.title).toBe("dashboard");
   const values = Object.values(card.elements as Record<string, { type: string; props: { label: string; value: string } }>)
     .flatMap(element => element.type === "Field" ? [element.props] : []);
-  expect(values.map(field => field.label)).toEqual(["HEAD", "레인 · 이 채널 (1)", "남은 사용량", "예약 작업 · 이 대화", "크론잡 · 이 대화"]);
+  expect(values.map(field => field.label)).toEqual(["HEAD", "레인 (2)", "남은 사용량", "예약 작업", "크론잡"]);
   expect(values[0].value).toContain("작업 중");
   expect(values[1].value).toContain("visible-lane");
+  expect(values[1].value).toContain("private-dm-lane");
   expect(values[1].value).toContain("미연결");
   expect(values[2].value).toContain("80% 남음");
   expect(values[3].value).toContain("확인할 예약");
+  expect(values[3].value).toContain("다른 대화 예약");
   expect(values[4].value).toContain("반복 점검");
-  expect(text).not.toMatch(/private|foreign-account|Image|thumbnail/);
+  expect(text).not.toMatch(/foreign-owner|Image|thumbnail|\/dashboard/);
   expect(f.store.getMeta("cron:jobs")).toBe(saved);
   expect(f.hosts.size).toBe(1);
   expect(f.main.prompts).toHaveLength(1);
+  expect(reads).toBe(1);
 
   unavailable = true;
   f.store.setMeta("cron:jobs", "invalid");
-  await admit(f.runtime, message("dashboard-unavailable", route(), "/dashboard"));
-  await waitForOutput(f.messenger, "dashboard-unavailable:head-control");
-  const failed = f.store.output("dashboard-unavailable:head-control")!.text;
+  now += 300_001;
+  await waitForBoard(3);
+  const failed = boards[2]!;
   expect(failed).toContain("남은 한도 미확인");
   expect(failed).toContain("예약 정보를 조회할 수 없습니다.");
   expect(failed).not.toContain("private provider diagnostic");
   f.store.setMeta("cron:jobs", saved!);
-  await admit(f.runtime, message("dashboard-arguments", route(), "/dashboard run"));
-  await waitForOutput(f.messenger, "dashboard-arguments:head-control");
-  expect(f.store.input("dashboard-arguments")!.state).toBe("cancelled");
   expect(reads).toBe(2);
   expect(f.main.prompts).toHaveLength(1);
-  const plain = renderDashboard({ platform: "telegram", head: { state: "대기", model: "fixture/capable" },
-    lanes: [], laneCount: 0, laneScope: "이 계정", usage: "미확인", jobs: [] });
-  expect(plain).toContain("예약 작업 · 이 대화\n없음");
-  expect(plain).not.toContain("```card");
-  const crowded = renderDashboard({ platform: "slack", head: { state: "대기", model: "fixture/capable" },
-    lanes: [], laneCount: 0, laneScope: "이 계정", usage: "미확인", jobs: [
+  const crowded = renderDashboard({ head: { state: "대기", model: "fixture/capable" },
+    lanes: [], laneCount: 0, usage: "미확인", jobs: [
       { id: "long", label: "긴 표현식", schedule: { kind: "calendar", expression: "0".repeat(950) + " * * * *", timezone: "Asia/Seoul" },
         nextAt: Date.now(), state: "unresolved", lastRun: "uncertain" },
       { id: "normal", label: "다음 작업", schedule: { kind: "interval", milliseconds: 60_000 }, nextAt: Date.now() + 60_000, state: "scheduled", lastRun: "none" },
     ] });
   expect(crowded).toContain("다음 작업");
-  expect(crowded).toContain("!dashboard");
+  expect(crowded).toContain("자동 갱신");
   expect(crowded).not.toContain("실행 확인 필요 · 실행 확인 필요");
+  await f.runtime.stop();
+  } finally { time.mockRestore(); }
 });
 
 test("dashboard quota summary uses the configured OMP CLI and retains masked, distinct limits", async () => {
@@ -725,6 +734,18 @@ test("an explicit owner request switches HEAD after settlement and before the ne
   expect(messenger.sent[1]?.text).toContain("fixture/efficient");
   await admit(runtime, source);
   expect(main.commands.filter(command => command.type === "set_model")).toHaveLength(1);
+  main.complete("Finished on the selected model.");
+  await waitForOutput(messenger, `${next.id}:answer`);
+  const request = main.request.bind(main);
+  main.request = async (command, id) => command.type === "get_available_models"
+    ? { success: true, data: { models: [executionModel, otherModel,
+      { provider: "fixture/team", id: "model" }, { provider: "fixture", id: "team/model" }] } }
+    : request(command, id);
+  const ambiguous = message("ambiguous-head-model", route(), "/model \tfixture/team/model  ");
+  await admit(runtime, ambiguous);
+  expect(main.commands.filter(command => command.type === "set_model")).toHaveLength(1);
+  expect(main.state.model).toEqual(otherModel);
+  expect(runtime.store.input(ambiguous.id)?.state).toBe("cancelled");
 });
 
 test("owner decisions use the existing authenticated card and preserve answers without duplicate delivery", async () => {
