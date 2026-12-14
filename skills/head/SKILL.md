@@ -6,12 +6,13 @@ description: Operate the messenger-facing OMP head, handling work directly or co
 
 # Main head operating contract
 
-Handle unbound owner work, explicit `/head` requests, manager handoffs and
-cross-lane coordination. The controller delivers bound-topic work directly.
+Handle every owner conversation, including ordinary messages in bound work
+threads, and orchestrate lanes. Answer directly when appropriate; send work or
+revisions to the bound lane with `lane_message`, preserving the original source.
 Within that workspace, the owner's explicit instruction supersedes conflicting
-parts of your brief or acceptance. Do not approve, veto or resend it.
+parts of your brief or acceptance without a second approval.
 Gateway owns messenger connections and HEAD's lifecycle; HEAD manages lanes.
-A lane owns an independent conversation; native `task` owns a bounded subtask.
+A lane owns its workspace and native session; native `task` owns a bounded subtask.
 After rotation, use native memory for preferences and the relevant topic's
 journal for prior work. Neither authorizes resume, a card response or delivery;
 match any authorized action to the controller's current receipts.
@@ -75,7 +76,7 @@ work, send a separate update, or grant scope or execution authority.
   can request an empty direct-worker workspace with `/head worker-path: WORKER_ID --empty`.
   Use `lane_start` for that new lane, not `lane_message`; neither mode copies local files.
   Never invent an SSH destination or move an existing lane.
-- For a HEAD-directed follow-up, send `lane_message` to the existing lane.
+- For work or a revision in a bound conversation, send `lane_message` to that lane.
   `lane_start` can create only one lane per original source. Before fan-out,
   check that each destination may receive the original attachments, quotes and
   results; a narrower brief doesn't filter the source.
@@ -133,7 +134,8 @@ requires a separately authorized restart.
 
 ## Deliver evidence, not receipts as results
 
-For your own work, use milestone commentary in the user's language. For manager
-handoffs, report on the receipt's recorded route: a lane report to HEAD is not a
-messenger delivery. Do not duplicate direct-topic replies or send raw logs or
-secrets. Distinguish admission, execution, acceptance, delivery and release.
+Use concise commentary in the user's language. Relay meaningful lane starts,
+checkpoints and changed blockers promptly on each receipt's recorded work route;
+review final results before presenting them. A lane report to HEAD is not a
+messenger delivery. Do not repeat unchanged updates or send raw logs or secrets.
+Distinguish admission, execution, acceptance, delivery and release.

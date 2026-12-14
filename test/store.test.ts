@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Inbound, Route } from "../src/contracts";
+import type { Inbound, Lane, Route } from "../src/contracts";
 import { Store } from "../src/storage/store";
 
 const stores: Store[] = [];
@@ -29,6 +29,16 @@ const route: Route = {
 const inbound = (id: string): Inbound => ({
   id, route, messageId: "message-" + id, text: "request " + id, receivedAt: 100, attachments: [],
 });
+function savedLane(store: Store, remote?: Lane["remote"]) {
+  store.receive(inbound("seed"), null);
+  return store.createLane({
+    id: "lane", route, title: "Work", cwd: "/workspace", repoRoot: null, brief: "Task", acceptance: [],
+    model: { provider: "openai", id: "model" }, modelReason: null, modelPreset: null, modelPresetSnapshot: null,
+    workState: "open", runtimeState: "running", sessionFile: "/workspace/lane.jsonl", sessionId: "session",
+    socketPath: "/workspace/lane.sock", generation: 0, pid: null, createdAt: 100, lastActivityAt: 100, result: null,
+    ...(remote ? { remote } : {}),
+  }, "seed");
+}
 
 test("original admission, authority and ordering survive duplicate intake and reopen", async () => {
   const { store, path } = fixture();
@@ -98,4 +108,84 @@ test("one writer owns the ledger and cancellation cannot become a late answer", 
   expect(reopened.settle("cancelled", "done", { id: "late-answer", text: "Too late" })).toBe(false);
   expect(reopened.input("cancelled")?.state).toBe("cancelled");
   expect(reopened.output("late-answer")).toBeNull();
+});
+
+for (const redirected of [false, true]) test(`topic lane progress and results reach HEAD on the recorded ${redirected ? "child" : "original"} route`, () => {
+  const { store } = fixture();
+  const source = { ...inbound("owner"), route: redirected ? { ...route, threadId: null } : route };
+  const id = "handoff:owner:lane";
+  savedLane(store);
+  store.receive(source, null, { "user-source:owner": "true", "topic-owner:owner": "lane" });
+  store.receive({ ...source, id, route }, "lane", { [`handoff-source:${id}`]: source.id });
+  if (redirected) store.setMeta("head-delivery:owner", JSON.stringify({ source: source.route, destination: route, laneId: "lane" }));
+  store.settle(source.id, "done");
+  store.submit(id, "native-lane", 0);
+  expect(store.progress(id, 1, "session", "stale", "Old generation")).toBe(false);
+  expect(store.progress(id, 0, "session", "start", "Starting the task")).toBe(true);
+  expect(store.progress(id, 0, "session", "checkpoint", "Verified a milestone")).toBe(true);
+  expect(store.progress(id, 0, "session", "checkpoint", "Verified a milestone")).toBe(false);
+  expect(store.input(`progress:${id}:start`)?.state).toBe("cancelled");
+  const progressId = `progress:${id}:checkpoint`;
+  expect(store.input(progressId)).toMatchObject({ target: "main", route, state: "pending" });
+  expect(store.outputs()).toEqual([]);
+  store.setMeta("main:sessionId", "head-session");
+  store.submit(progressId, "native-head-progress", 0);
+  store.settle(progressId, "done", { id: "head-progress", text: "HEAD reviewed the milestone" });
+  expect(store.claimOutput("head-progress")).toBe(true);
+  store.finishOutput("head-progress", "sent", "remote-progress");
+
+  const evidence = [{ kind: "file" as const, ref: "/workspace/result", fingerprint: "a".repeat(64) }];
+  expect(store.recordLaneReport(id, 0, "session", "evidence", { status: "progress", summary: "Changed file", evidence }, 200)).toBe(true);
+  expect(store.recordLaneReport(id, 0, "session", "same-evidence", { status: "progress", summary: "Unchanged file", evidence }, 201)).toBe(false);
+  expect(store.lane("lane")?.observation?.lastEvidenceAt).toBe(200);
+  const waiting = { kind: "tool" as const, id: "native-tool", target: "Verification" };
+  expect(store.recordLaneReport(id, 0, "session", "wait", { status: "waiting", summary: "Verification running", waiting, evidence: [] }, 202)).toBe(true);
+  expect(store.resolveLaneWaiting(id, 0, "session", "tool", waiting.id)).toBe(true);
+  expect(store.lane("lane")?.observation?.waiting).toBeNull();
+  expect(store.outputs()).toEqual([]);
+  const pending = store.inputs("main", "pending");
+  expect(pending).toHaveLength(1);
+  store.settle(id, "done", { id: `${id}:answer`, text: "Raw lane result" });
+  expect(store.input(pending[0]!.id)?.state).toBe("cancelled");
+  expect(store.output(`${id}:answer`)).toBeNull();
+  const reportId = `report:${id}`;
+  expect(store.input(reportId)).toMatchObject({ target: "main", route, state: "pending" });
+  expect(store.ownerSource(reportId)?.id).toBe(source.id);
+  expect(store.input(source.id)?.route).toEqual(source.route);
+  store.submit(reportId, "native-head-result", 0);
+  store.settle(reportId, "done", { id: "head-result", text: "HEAD verified the result" });
+  expect(store.outputs().map(output => [output.id, output.route, output.text])).toEqual([
+    ["head-result", route, "HEAD verified the result"],
+  ]);
+  expect(store.output("head-result")?.replyTo?.messageId).toBe(redirected ? undefined : source.messageId!);
+});
+
+for (const remote of [false, true]) test(`${remote ? "remote" : "local"} manager file returns preserve original and confirmed child boundaries`, () => {
+  const { store } = fixture();
+  const lane = savedLane(store, remote ? { workerId: "worker", stateDir: "/worker/state", repoId: "b".repeat(64), revision: "a".repeat(40), subdir: "" } : undefined);
+  const admit = (messageId: string, destination = route, original = true) => {
+    const source = { ...inbound(`discord:account:${messageId}:original`), route: destination, messageId, text: "attach: result.txt\nSend the result" };
+    store.receive(source, "main", original ? { [`user-source:${source.id}`]: "true" } : {});
+    const id = `handoff:${source.id}:${lane.id}`;
+    store.receive({ ...source, id, route }, lane.id, { [`handoff-source:${id}`]: source.id });
+    return { source, id };
+  };
+  const same = admit("same");
+  expect(store.resultAttachmentDelivery(same.id)).toMatchObject({ source: { id: same.source.id }, route, outputSourceId: same.source.id });
+  expect(store.resultAttachmentDelivery(admit("internal", route, false).id)).toBeNull();
+  expect(store.resultAttachmentDelivery(admit("other-authority", { ...route, authorityId: "another" }).id)).toBeNull();
+  const parent = admit("parent", { ...route, threadId: null });
+  expect(store.resultAttachmentDelivery(parent.id)).toBeNull();
+  store.createLane({ ...lane, model: lane.model! }, parent.id);
+  const kickoff = `${parent.source.id}:kickoff`;
+  store.setMeta(`kickoff-output:${parent.id}`, kickoff);
+  store.queueOutput({ id: kickoff, sourceId: parent.id, route, text: "Starting work" });
+  expect(store.resultAttachmentDelivery(parent.id)).toBeNull();
+  store.claimOutput(kickoff);
+  store.finishOutput(kickoff, "sent", "confirmed-kickoff");
+  expect(store.resultAttachmentDelivery(parent.id)?.route).toEqual(parent.source.route);
+  store.setMeta(`handoff-route-result:${parent.source.id}`, JSON.stringify(route));
+  expect(store.resultAttachmentDelivery(parent.id)).toMatchObject({ route, outputSourceId: parent.id });
+  store.settle(same.source.id, "cancelled");
+  expect(store.resultAttachmentDelivery(same.id)).toBeNull();
 });

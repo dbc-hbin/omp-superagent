@@ -256,7 +256,7 @@ routing, rather than choosing today's apparent target; edits cannot acquire
 priority. Global HEAD stops and
 lane-specific stops snapshot receipt order across both queues. A later resume
 waits for an older deferred stop of that exact lane without being cancelled by
-it; other lanes' work is independent. A pending queued choice, including a Slack
+it; other lanes' work is independent. A legacy pending queued choice, including a Slack
 message with fractional milliseconds, fences the automatic history choice like
 an unreceipted Gateway event. Only a delivered question with actual historical
 candidates starts a timer; an empty or failed lookup does not authorize work. A
@@ -481,12 +481,13 @@ a dialog, or replays a prompt.
 ## Topic routing and controls
 
 - The head **controller** admits authenticated owner inputs and preserves their
-  original source and route. Ordinary messages in a bound topic continue its
-  native session and journal; input for an opening topic stays with that
-  placement. Neither needs a turn in the shared model.
-- Other ordinary unbound inputs go to the shared HEAD model as original,
-  source-bound requests, even if the text names a repository. HEAD answers
-  questions that need no workspace directly. For repository work, it uses scoped
+  original source, route, topic boundary and selected workspace. Every new
+  ordinary request goes to the shared HEAD model, including bound-thread replies,
+  `cwd:` requests and `/new` with a task. A binding supplies context; it does not
+  reserve a new lane or dispatch to one. Only already-persisted placement or
+  confirmation receipts keep their earlier routing for reconciliation.
+- HEAD receives these original, source-bound requests even if the text names a
+  repository. It answers questions that need no workspace directly. For repository work, it uses scoped
   evidence from the owner's request and context to discover and verify a directory
   before dispatch. It asks a focused question only if a material ambiguity remains.
   Neither a default repository nor the last active lane or chat is evidence of
@@ -507,23 +508,27 @@ a dialog, or replays a prompt.
   recall results or journal excerpts. Matches do not dispatch work, authorize
   approvals, or reopen a session. If recall is unavailable, direct journal
   matches can still inform HEAD; a missing hint does not block ordinary chat.
-  Advisory lookup applies to new turns; a follow-up already eligible to steer
-  has a verified destination and does not wait for recall. HEAD verifies useful
-  leads or asks only if material ambiguity remains. Native file and model
+  A bound lane or selected existing cwd already supplies the workspace, so this
+  speculative lookup is skipped. A follow-up eligible to steer HEAD also does
+  not wait for recall. HEAD verifies useful leads or asks only if material
+  ambiguity remains. Native file and model
   references in historical data are inert, unlike references in the current
   owner's task.
 - Explicit `cwd: /absolute/path`, `/new` with a task, an exact reply to a placed
-  original or its delivered message with a verified workspace, and intentional
-  historical lookup use controller placement. Invalid explicit cwd is rejected,
-  not sent to HEAD as ordinary input. In Slack a verified leading mention of
-  this bot can precede `cwd:`, a plain thread split, or a historical continuation.
+  original or its delivered message, and historical references preserve their
+  context for HEAD. Invalid explicit cwd is rejected by code before model work.
+  An existing selected cwd is included in HEAD's input and enforced on both
+  `lane_start` and `lane_message`; it cannot retarget a bound lane. In Slack a
+  verified leading mention of this bot can precede `cwd:`, a plain thread split,
+  or a historical continuation.
   Only placement and lookup omit that address; it does not change the original
   receipt or authorize a written control or workflow selector. A workspace
   header or written choice decodes Slack path entities once. A new topic may
   reuse a workspace, never another topic's transcript. The quote body is not placement evidence; `/new`
-  in a bound thread can reuse that thread's workspace. When explicit placement
-  needs workspace clarification, a known name or absolute path selects just one
-  pending original on its original route. Neither an edited confirmation nor a
+  in a bound thread can reuse that thread's workspace through an explicit HEAD
+  handoff. For a placement question persisted by an earlier version, a known
+  name or absolute path selects just one pending original on its original route.
+  Neither an edited confirmation nor a
   stale answer becomes another task. A Slack channel-root reply uses the sent
   question's root timestamp; a plausible reply or bare `!stop` can wait for
   that exact receipt even when a slash invocation has no message timestamp or
@@ -562,32 +567,32 @@ a dialog, or replays a prompt.
   on the live head. Another enabled backend can satisfy managed startup but is not
   a substitute for this search. The controller calls the head extension's public `ctx.memory.search`,
   which runs the same scoped lookup (`recallResultsScoped`) as OMP's Mnemopi
-  `recall` tool. The head does not run a model turn or save a memory. A memory
+  `recall` tool. This lookup does not itself run a model turn or save a memory. A memory
   hit is a search hint, never a routing decision. Combine corroborated memory
   hits with direct matches on active branches of eligible journals. A successful
   empty recall still permits a direct match; an unavailable lookup does not.
   Neither the outbox nor the destination prompt receives raw memory results.
   If the journal read budget would leave the search incomplete, ask rather than
   select a partial winner. Do not default to the latest lane.
-  Freeze matched lane/session/workspace identities at admission. Multiple plausible
-  tasks require a source-scoped choice, even in the same workspace or journal. Cross-channel
-  continuation starts a destination-owned session, not another writer on the old
-  journal. Recheck the prior identity, work state, entry and pinned evidence
-  digest before native submission, without searching mutable memory again;
+  Matching lane/session/workspace identities are pinned as references for HEAD
+  to inspect before relying on them. They do not automatically choose a lane,
+  resume a session or authorize a prompt. HEAD resolves material ambiguity in
+  the current conversation and explicitly delegates when needed. Earlier pending
+  placement receipts retain their source-scoped choice and evidence checks;
   historical text cannot start workflows or approve effects.
   Outside a bound Discord or Slack work thread, a new request with a different explicit
-  workspace can start a separate topic. `/new` with a request in a thread starts
-  a separate topic instead of changing a lane's cwd. A closed lane or an
+  workspace can select a separate topic boundary. `/new` with a request asks HEAD
+  for a separate topic instead of changing a lane's cwd. A closed lane or an
   uncertain receipt is not reopened by ordinary input.
-- In an already-bound native Discord or Slack work thread, work and replies stay in the
-  current thread. A historical match contributes only verified, pinned evidence
-  to the current lane, not a handoff to a different session or workspace. Ask
-  about ambiguous matches in that same thread and honor a timely choice. For
-  this history-choice question only, after five minutes from confirmed delivery
-  the controller continues in that thread: prefer a verified eligible candidate
+- In an already-bound native Discord or Slack work thread, HEAD keeps the work
+  conversation in that thread and treats a historical match as a reference for
+  inspection. It does not transfer the lane's session or workspace. Only an
+  already-persisted legacy history-choice question retains the five-minute
+  confirmed-delivery timeout: prefer a verified eligible candidate
   from the current session, then a verified candidate in the same cwd by recency.
-  If none remains eligible, continue with the current lane context. This timeout
-  does not approve effects or authorize cross-workspace execution.
+  If none remains eligible, retain that receipt's current lane context. This
+  compatibility rule does not apply to new HEAD requests, approve effects,
+  authorize cross-workspace execution or replay submitted work.
 - A different `cwd:` in a bound Discord or Slack work thread does not change its lane or
   open a sibling automatically. To separate work, send `/new <request>` or a
   direct, one-line split request, e.g. `이건 따로 빼줘: 로그인 점검`,
@@ -624,7 +629,7 @@ a dialog, or replays a prompt.
   allowlisted channel in the same workspace and authenticated account, where the
   bot is a member. The exact verified starter `ts` is the thread identity.
 - `/head <request>` explicitly addresses the shared coordination model (Slack:
-  `!head` or `/superagent-head`). Manager handoffs keep HEAD's review path.
+  `!head` or `/superagent-head`); ordinary owner work already reaches HEAD.
   When HEAD selects an existing native Discord or Slack work thread from its exact
   authorized parent, that thread is the handoff's progress and final
   report route. An opening `lane_start` requires its confirmed kickoff in
@@ -634,13 +639,14 @@ a dialog, or replays a prompt.
   reply. Replays preserve the recorded destination and do not send a parent
   copy. Native approvals during HEAD's review still use the original parent
   route, not the report's destination. Other routes, logical topics and
-  `/resume` retain their existing rules. Bound-topic commentary and final
-  answers instead pass through the controller's source-bound outbox without a
-  synthesis turn. Approval cards stay with their original native session and
-  authorized route.
-- Send an explicit [SOUL reply voice change](execution.md#owner-facing-reply-voice)
-  through `/head` from a bound thread. Ordinary lane requests, reports and
-  quoted text do not become global settings changes.
+  `/resume` retain their existing rules. Commentary, changed `lane_report`
+  evidence/waits and final results from every lane enter the same HEAD report
+  queue. Pending progress is coalesced per input, and HEAD synthesizes useful
+  updates and results on the recorded route. Approval cards stay with their
+  original native session and authorized route.
+- An explicit [SOUL reply voice change](execution.md#owner-facing-reply-voice)
+  reaches HEAD from a bound thread too; `/head` remains available. Reports,
+  quoted text and an ordinary task request do not become global settings changes.
 - Thread-first work sends a short kickoff to the selected topic. The durable
   `sent` receipt gates new lane dispatch and steering for that input. A missing
   or uncertain delivery is not a successful kickoff. A pending Slack kickoff
@@ -653,18 +659,19 @@ a dialog, or replays a prompt.
   input context without altering previous bindings, approvals or work. Topic
   boundaries are durable; redelivery uses the original binding and editing an
   admitted control cannot move its boundary. Ordinary edits are new revisions,
-  not rollback of effects. A DM edit whose original request was placed by HEAD
-  reuses that verified lane, even if a newer topic is now active. If placement
-  is still in progress or cannot be verified, the edit creates no topic.
-- Ordinary follow-ups default to native `steer` when their destination has an
-  eligible active run: unbound requests and ordinary `/head` text go to HEAD;
-  ordinary replies in a bound work thread go to its lane without `lane_message`.
-  This includes a lane on an enrolled SSH worker.
+  not rollback of effects. A DM edit retains its original verified work context
+  for HEAD even if a newer topic is active. If placement is still in progress or
+  cannot be verified, the edit creates no topic.
+- Ordinary owner follow-ups, including bound-thread replies, default to native
+  `steer` on an eligible HEAD run in the same conversation. HEAD explicitly
+  forwards lane instructions with `lane_message`; that handoff can use native
+  steering on an eligible local or enrolled SSH lane.
   If a follow-up arrives before the native start event, that event rechecks
   pending inputs. An idle destination receives a new prompt in the same native
   session after its ownership and readiness are verified.
-  Match the full route including account, authority, thread and topic. A bound
-  reply can join a manager run initiated elsewhere only if its verified delivery
+  Match the full route including account, authority, thread and topic. A HEAD
+  handoff sourced from a bound thread can join a manager run initiated elsewhere
+  only if its verified delivery
   route is this exact thread. When steering another manager handoff into or from
   a parent-origin thread handoff, both source conversations and report routes
   must match. A manager handoff keeps its HEAD review mode, with the verified
@@ -673,12 +680,12 @@ a dialog, or replays a prompt.
   and deliver one result for a jointly handled cohort. History lookup verifies
   a joined reply's topic ownership and its own completed native receipt, not the
   manager's instructions or completion.
-  An authenticated owner's direct, explicit work instruction in the bound topic
-  can [revise the lane's scope or acceptance](execution.md#direct-owner-changes-to-bound-topic-work)
-  within the selected workspace once consumed, including on a steer. This keeps
-  the normal reporting mode and does not grant authority to quoted or forwarded
-  material, or to sibling tasks. Before submitting direct work, including a steer
-  or queued request after restart, verify the original account and route with
+  An authenticated owner's explicit work instruction in the bound topic can
+  [revise the lane's scope or acceptance through HEAD](execution.md#direct-owner-changes-to-bound-topic-work)
+  within the selected workspace. HEAD's handoff preserves reporting and original
+  authority; quoted or forwarded material and sibling tasks acquire none.
+  Before submitting work, including a steer or queued request after restart,
+  verify the original account and route with
   the connected Gateway. If the account cannot be verified, keep it pending.
   An original physically older than an already admitted message in the same
   logical topic is retained but not submitted as a fresh instruction. Normal
@@ -854,13 +861,13 @@ email addresses, raw IDs, or raw responses. Unrecognized meter names use
 numbered labels rather than publishing provider-controlled text.
 Unknown quota is not zero or an estimate of this session's usage. `/compact` uses native
 compaction and requires an idle eligible head; status and priority stop remain
-available while it runs. `/stop` pauses the bound lane. In an unbound topic a
-reply can select the exact pending placement or the running HEAD request on
-that route. A Slack question still being posted elsewhere in the channel
-does not delay a stop for an already bound lane. If the bare command could
-mean either, or the referenced physical message's revisions do not identify
-one target, report the ambiguity on the
-original route instead of cancelling one by guesswork. Use `/stop head` for
+available while it runs. A bare `/stop` first targets an ordinary running or
+pending HEAD request on the same route, before a lane bound there. Otherwise it
+can pause that bound lane. An exact reply can select its original request,
+placement or lane; ambiguous revisions or unresolved references require guidance
+on the original route rather than guessing. A Slack question posted elsewhere
+does not delay a stop for a bound lane when no same-route HEAD request takes
+priority. Use `/stop head` for
 the global control, or name a lane ID to pause it. Once admitted to the
 head, priority controls and approval answers do not wait for an ordinary model
 turn to finish. [Restart](../../DESIGN.md#explicit-restart)
@@ -894,11 +901,9 @@ it does not forward the HTML, submit defaults or wait for a connected head.
 [`decision_ask`](../../src/lane/decision-tool.ts) uses the separate native `askDialog`; it is not a
 parallel approval engine. [Decision records](../../src/lane/decisions.ts) link the
 native tool call, original source and original question/card. `answering` is an
-attempt, not the `answered` state confirmed by native settlement. By default,
-a topic-owned question goes directly to the authorized topic without waking
-the HEAD model, and a manager-handoff question goes to HEAD first. A root lane
-can explicitly set `to: "head"` for an in-scope coordination choice even from
-a bound topic. On admission of the valid source, the controller immediately
+attempt, not the `answered` state confirmed by native settlement. Every root-lane
+`decision_ask`, including one in a bound topic, goes to HEAD first; `to: "head"`
+remains a compatible explicit spelling. On admission of the valid source, the controller immediately
 queues one durable HEAD review tied to the same pending native lane dialog.
 Queueing is not an answer or a guarantee of when HEAD will reply. An unowned
 native dialog after reconnect is held if its original topic cannot be verified.
@@ -912,8 +917,8 @@ the original route gets the card with the unchanged questions and choices
 and the reason for escalation. If HEAD stops during an existing
 review, the controller may escalate that exact pending dialog to the original
 owner. Recommendations are not preselected. This path does not change
-assignment scope, grant tool permission or manufacture user consent. A direct
-bound-topic work instruction can revise the task, but recommendation, silence,
+assignment scope, grant tool permission or manufacture user consent. An owner
+work instruction can revise the task through HEAD, but recommendation, silence,
 normal text, quotes and reports are not replies to a native approval card.
 
 On upgrade, a card that may belong to an interrupted legacy HEAD scope review
@@ -1039,8 +1044,8 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
   `discord.editProgressInPlace` or `slack.editProgressInPlace` (both default `false`). By default, every progress
   update and HEAD lane progress summary posts as an ordinary new message so
   progress history stays visible. When enabled, nonterminal progress
-  for one request—including direct HEAD progress, direct topic progress, and
-  HEAD summaries of non-topic lane progress keyed by the original lane input—uses
+  for one request—including direct HEAD progress and HEAD summaries of all lane
+  progress keyed by the original lane input—uses
   a single `⏳` status message edited in place (`⏳\n` when the body begins
   with a code fence so card fences remain intact). Each update stays its own
   immutable output with `status: true`. On Discord, initial long status messages use the

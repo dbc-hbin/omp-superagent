@@ -149,11 +149,19 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     const reopen = async () => {
       options.betweenGenerations();
       await send(f.extendId, `In this same lane, learn the final project fact. ${f.extend}`);
+      const handoffId = `handoff:${f.extendId}:${lane.id}`;
+      const reportId = `report:${handoffId}`;
       await wait(() => done.get(f.extendId)?.state === "done"
-        && sent().some(output => output.sourceId === f.extendId && output.text === f.laterReport),
-        "The bound remote lane did not deliver the follow-up");
-      expect(sent().filter(output => output.sourceId === f.extendId && output.text === f.laterReport))
+        && done.get(handoffId)?.state === "done"
+        && sent().some(output => output.sourceId === reportId && output.text === f.laterReport),
+        "HEAD did not relay the bound remote lane's follow-up");
+      expect(sent().filter(output => output.sourceId === reportId && output.text === f.laterReport))
         .toEqual([expect.objectContaining({ route })]);
+      const journal = await head!.request({ type: "get_entries" });
+      assert(journal.success && journal.command === "get_entries", "The native HEAD journal is unavailable");
+      expect(nativeJournalDispatches(journal.data.entries).filter(call => call.mode === "execute" && call.name === "lane_message")
+        .map(call => ({ ok: call.ok, sourceId: call.args?.sourceId, lane: call.args?.id })))
+        .toEqual([{ ok: true, sourceId: f.extendId, lane: lane.id }]);
       const resumed = laneForRoute();
       expect(resumed).toMatchObject({
         sessionId: lane.sessionId, sessionFile: lane.sessionFile, generation: lane.generation + 1, remote: lane.remote,

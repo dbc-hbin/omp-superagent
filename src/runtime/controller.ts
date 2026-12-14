@@ -2536,6 +2536,7 @@ export class Superagent {
   }
 
   private prepareHeadRouting(input: InputRecord): boolean {
+    if (this.boundLane(input.route) || this.store.getMeta(`topic-cwd:${input.id}`)) return true;
     const cached = this.routingHints.get(input.id);
     if (cached) return cached.evidence !== undefined;
     if (this.store.getMeta(`head-routing:${input.id}`) !== "true") return true;
@@ -2922,6 +2923,7 @@ export class Superagent {
       metadata = { ...metadata, [`dm:control-edit:${input.id}`]: "command" };
     }
     const workspace = request.cwd === null ? null : existingWorkspace(request.cwd);
+    if (workspace && request.cwd !== null) metadata = { ...metadata, ...topicWorkspaceMetadata(input.id, workspace, request.cwd) };
     const repliedLane = priorRevision || selection || metadata[`dm:control-edit:${input.id}`] ? null : this.repliedParentLane(input);
     if (repliedLane && (request.cwd === null || !request.text.trim() || workspace === repliedLane.cwd)) {
       input = { ...input, route: repliedLane.route };
@@ -2959,7 +2961,6 @@ export class Superagent {
       const unavailableInSlackThread = keepThread && input.route.platform === "slack" && historyUnavailable;
       const consultHistory = history !== null && (!owner || keepThread && history.length > 1 || unavailableInSlackThread);
       metadata = { ...metadata,
-        ...(workspace && request.cwd !== null ? topicWorkspaceMetadata(input.id, workspace, request.cwd) : {}),
         ...(consultHistory ? { [`topic-history:${input.id}`]: JSON.stringify(history) } : {}),
         ...(historyUnavailable && (!owner || unavailableInSlackThread) ? { [`topic-history-unavailable:${input.id}`]: "true" } : {}),
         ...(past && (!owner || keepThread) ? { [`topic-previous:${input.id}`]: JSON.stringify(past),
@@ -3056,8 +3057,8 @@ export class Superagent {
           else if (heldContext) metadata = { ...metadata, [`head-routing-context:${input.id}`]: heldContext.id };
         }
       }
-      // An ordinary unplaced request belongs to the head for a direct answer or
-      // an explicit handoff. Reserving a speculative lane here would block both.
+      // Keep conversation/workspace evidence, but let HEAD own every new task.
+      // Only answers to an already persisted placement question retain its owner.
       if (owner || newTopic || selectedTopic || request.cwd !== null || history !== null
         || metadata[`topic-cwd:${input.id}`] || metadata[`topic-confirm:${input.id}`] !== undefined) {
         if (!priorRevision && this.isDm(input.route) && !input.route.topicId
@@ -3066,10 +3067,8 @@ export class Superagent {
           metadata = { ...metadata, ...this.dmTimeline.topicMetadata(input, topicId) };
           input = { ...input, route: { ...physicalRoute(input.route), topicId } };
         }
-        metadata = { ...metadata, [`topic-owner:${input.id}`]: owner ?? laneIdForInput(`handoff:${input.id}:lane`),
-          ...(priorRevision && priorOwner ? { [`topic-revision:${input.id}`]: priorRevision.id } : {}),
-          ...(!owner ? { [`topic-creator:${input.id}`]: sibling ? "sibling" : "here" } : {}),
-        };
+        if (metadata[`topic-confirm:${input.id}`] !== undefined)
+          metadata = { ...metadata, [`topic-owner:${input.id}`]: owner ?? laneIdForInput(`handoff:${input.id}:lane`) };
       }
     }
     if (commandText === "/resume" && bound && !metadata[`dm:control-edit:${input.id}`]) {
@@ -3085,7 +3084,9 @@ export class Superagent {
       const head = this.live.get("main");
       const current = head?.input;
       const exact = !!input.reply || receipt?.kind === "workspace" || receipt?.kind === "lane" || receipt?.kind === "unverified";
-      const lane = receipt?.kind === "lane" ? receipt.lane : !exact ? bound : null;
+      const headHere = !exact && (current && routeKey(current.route) === routeKey(input.route) && this.ordinaryHeadInput(current)
+        || this.store.inputs("main", "pending").some(prior => routeKey(prior.route) === routeKey(input.route) && this.ordinaryHeadInput(prior)));
+      const lane = receipt?.kind === "lane" ? receipt.lane : !exact && !headHere ? bound : null;
       if (lane && !this.workRoute(lane.route)) throw new DeliveryError("The stop lane is not authorized", "rejected");
       const conflictingHead = receipt?.kind === "lane" && head && current && receipt.unplaced.some(source => source.id === current.id)
         && this.headStopCohort(head, current.id, true).length > 0;
@@ -3101,9 +3102,10 @@ export class Superagent {
         const referenced = receipt?.kind === "sources" ? receipt.sources : question ? [question] : [];
         const referencedRoutes = new Set(exact ? referenced.map(source => routeKey(source.route)) : []);
         const referencedIds = new Set(referenced.map(source => source.id));
-        const pending = this.store.inputs(undefined, "pending").filter(prior => prior.target === null
-          && (sameRoute(prior) || referencedRoutes.has(routeKey(prior.route)))
-          && this.store.getMeta(`topic-owner:${prior.id}`) && this.store.getMeta(`topic-confirm:${prior.id}`) === null);
+        const pending = this.store.inputs(undefined, "pending").filter(prior =>
+          (sameRoute(prior) || referencedRoutes.has(routeKey(prior.route)))
+          && (this.ordinaryHeadInput(prior) || prior.target === null
+            && this.store.getMeta(`topic-owner:${prior.id}`) && this.store.getMeta(`topic-confirm:${prior.id}`) === null));
         const matches = pending.filter(prior => !exact || referencedIds.has(prior.id));
         const owners = new Set(matches.map(prior => this.store.getMeta(`topic-owner:${prior.id}`)));
         const routes = new Set(matches.map(prior => routeKey(prior.route)));
@@ -3331,6 +3333,13 @@ export class Superagent {
       return true;
     }
     if (writtenOwnerControlBlocked(input)) return false;
+    if (this.store.getMeta(`user-source:${input.id}`) === "true"
+      && this.store.getMeta(`topic-confirm:${input.id}`) === null
+      && topicRequest(placementText(input)).cwd !== null && !this.store.getMeta(`topic-cwd:${input.id}`)) {
+      this.store.settle(input.id, "cancelled", { id: `${input.id}:workspace-invalid`,
+        text: "존재하는 디렉터리의 절대 경로가 필요합니다. 작업은 실행하지 않았습니다." });
+      return true;
+    }
     const stopped = this.store.getMeta(`topic-stop:${input.id}`);
     if (stopped) {
       if (this.controls.has(input.id)) return true;
@@ -3416,7 +3425,7 @@ export class Superagent {
 
   async startLane(input: LaneStart): Promise<Lane> {
     this.requireManagerSource(input.sourceId, input.destination);
-    return this.admitLane(input);
+    return this.admitLane(input, this.store.getMeta(`topic-cwd:${input.sourceId}`) ?? undefined);
   }
 
   private isLaneRecoveryReport(id: string): boolean {
@@ -3579,9 +3588,14 @@ export class Superagent {
     const work = original ?? this.store.input(sourceId);
     if (destination && work && nativeWorkThread(work.route)
       && (work.discordPeerBotId !== undefined || original && this.store.getMeta(`head-routing:${original.id}`) === "true")
-      && routeKey(work.route) !== routeKey(destination)) {
+      && routeKey(work.route) !== routeKey(destination)
+      && !(original && /^\/new\s+\S/.test(placementText(original).trimStart())
+        && this.sameConversation(original.route, destination) && destination.threadId === null && destination.topicId === undefined)) {
       throw new Error("Work from this thread stays in the original thread unless the owner explicitly requests a split");
     }
+    if (original && !writtenOwnerControlBlocked(original)
+      && topicRequest(placementText(original)).cwd !== null && !this.store.getMeta(`topic-cwd:${original.id}`))
+      throw new Error("The owner-selected workspace is unavailable; no lane work was admitted");
     this.assertCronDelegationOpen(sourceId);
     return null;
   }
@@ -4087,6 +4101,8 @@ export class Superagent {
     const original = this.store.input(sourceId);
     if (!original) throw new Error("sourceId must name a received authorized request");
     if (original.state === "cancelled") throw new Error("A cancelled request cannot delegate new work");
+    const requestedCwd = this.store.getMeta(`topic-cwd:${sourceId}`);
+    if (requestedCwd && requestedCwd !== lane.cwd) throw new Error("The selected workspace does not match this lane");
     this.authorizeLaneManagerSource(original, recovery);
     this.assertSourceWorkerPlacement(original, lane);
     this.authorized(lane.route, "work");
@@ -8031,10 +8047,11 @@ export class Superagent {
       const nextTopic = this.store.topicDelivery(input.id);
       const activeReply = routeKey(activeTopic?.route ?? this.store.laneReplyRoute(owner, activeSource));
       if (!nextTopic) {
-        if (activeTopic || activeReply !== routeKey(this.store.laneReplyRoute(input, nextSource))) return false;
+        if (activeReply !== routeKey(this.store.laneReplyRoute(input, nextSource))) return false;
         // A parent handoff and a thread-origin handoff can now report to the
         // same thread without belonging to the same manager conversation.
         return routeKey(activeSource.route) === routeKey(nextSource.route)
+          || activeTopic !== null && routeKey(nextSource.route) === activeReply
           || !this.store.parentThreadReply(owner, activeSource) && !this.store.parentThreadReply(input, nextSource);
       }
       // A verified kickoff can originate in the parent conversation, but its
@@ -8117,7 +8134,8 @@ export class Superagent {
     const topicOwned = live.id !== "main" && this.store.getMeta(`topic-owner:${source.id}`) === live.id;
     const topic = live.id !== "main" ? this.store.topicDelivery(input.id) : null;
     const directTopic = !review && topic?.source.id === source.id && this.boundLane(source.route)?.id === live.id;
-    if (directTopic && !messengerEdit(source) && this.store.isLateTopicOriginal(source)) {
+    const boundOwner = live.id === "main" && this.store.getMeta(`user-source:${source.id}`) === "true" && this.boundLane(source.route);
+    if ((directTopic || boundOwner) && !messengerEdit(source) && this.store.isLateTopicOriginal(source)) {
       this.store.settle(input.id, "cancelled", { id: `${input.id}:late`,
         text: "같은 주제에서 더 나중에 보낸 메시지를 먼저 접수해, 뒤늦게 도착한 이 요청은 실행하지 않았습니다. 여전히 필요한 작업이면 새 메시지로 지시해 주세요." });
       return;
@@ -8436,7 +8454,10 @@ export class Superagent {
       `Original authorized conversation: ${routeKey(input.route)}`,
       this.store.getMeta(`lane-recovery-observe-only:${input.id}`) ? "Informational lane failure without a separate verified owner receipt. Report the observed outcome only; do not change or resume work."
       : recoveryTarget ? `Controller recovery for lane ${JSON.stringify(recoveryTarget)}. Inspect the original session and effects. For a verified tool-free failure, choose an eligible fallback within the original permissions and budget if appropriate, then continue the unfinished task on that lane with this receipt ID. Do not repeat uncertain effects, override an explicit model requirement, open a sibling thread, or switch models for quota exhaustion. Avoid repeated failing attempts; give only a brief outcome or necessary owner action.`
-        : "You are the head. Decide whether to answer directly or explicitly delegate with lane_start/lane_message. A binding never automatically dispatches work.",
+        : "You are the head and the owner's conversation partner, including in a lane's thread. Answer directly or orchestrate work with lane_start/lane_message using this original sourceId. Relay meaningful lane progress and verified results here. A binding never automatically dispatches work.",
+      this.store.getMeta(`topic-cwd:${input.id}`) ? `Selected workspace: ${JSON.stringify(this.store.getMeta(`topic-cwd:${input.id}`))}. Keep delegation in this workspace.` : "",
+      ownerSource && /^\/new\s+\S/.test(ownerPlacement.trimStart()) ? "The owner explicitly requested a separate topic. For a native thread, pass its exact parent as lane_start destination; keep the existing lane unchanged." : "",
+      this.store.getMeta(`topic-previous:${input.id}`) ? `Earlier session reference (context only; inspect before relying on it): ${this.store.getMeta(`topic-previous:${input.id}`)}` : "",
       bound ? `Bound lane reference (coordination state, not a transcript): ${JSON.stringify({
         id: bound.id, title: bound.title, cwd: bound.cwd, remote: bound.remote, workState: bound.workState, runtimeState: bound.runtimeState,
         generation: bound.generation, sessionId: bound.sessionId, sessionFile: bound.sessionFile, model: bound.model,
@@ -9429,8 +9450,7 @@ export class Superagent {
     this.store.putApproval(approval, topic || reportApprovalSource ? live.input?.id : undefined);
     if (live.id !== "main" && !live.input) this.background(this.syncLaneThreadTitle(this.requireLane(live.id)));
     const topicSource = this.store.getMeta(`topic-approval:${id}`);
-    const reviewTopic = topicSource && decision?.toHead && topicSource === approval.decision?.sourceId;
-    const laneDecision = live.id !== "main" && (!topicSource || reviewTopic) ? approval.decision : undefined;
+    const laneDecision = live.id !== "main" ? approval.decision : undefined;
     const reviewId = laneDecision ? `${laneDecisionReview}${approval.id}` : null;
     if (reviewId && laneDecision && !approval.remoteId) {
       const source = laneDecision.sourceId && this.store.input(laneDecision.sourceId);
@@ -9442,7 +9462,7 @@ export class Superagent {
           // A directly admitted topic steer can supersede the manager opener.
           // Keep that opener's card identity, not its stale scope. Its admission
           // alone is not evidence of consumption or permission to quote the steer to HEAD.
-          const questionOnly = reviewTopic || !live.input || this.store.getMeta(`steering-topic-reply:${live.input.id}`) !== null;
+          const questionOnly = !!topicSource || !live.input || this.store.getMeta(`steering-topic-reply:${live.input.id}`) !== null;
           this.store.receive({
             id: reviewId, route: approval.route, messageId: source.messageId, receivedAt: source.receivedAt, attachments: [],
             ...(source.interactionId === undefined ? {} : { interactionId: source.interactionId }),

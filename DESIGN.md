@@ -2,10 +2,11 @@
 
 One Gateway serves all configured messengers through one head controller:
 Discord, Telegram, Slack and the optional local KakaoTalk bridge. All owners
-are the **same trusted operator**. The shared HEAD model answers ordinary
-unbound requests or delegates them. Ordinary work in a bound topic goes to
-its own native OMP session (a **lane**) and replies return without a HEAD
-model turn. The owner may [revise that work directly](docs/design/execution.md#direct-owner-changes-to-bound-topic-work)
+are the **same trusted operator**. The shared HEAD model handles ordinary owner
+requests, including messages in a bound lane thread. It answers directly or
+delegates explicitly to an independent native OMP session (a **lane**), reviews
+lane progress and results, and replies in the recorded work conversation.
+The owner may [revise that work through HEAD](docs/design/execution.md#direct-owner-changes-to-bound-topic-work)
 within the selected workspace. [Restricted group rooms](docs/design/messaging.md#restricted-group-rooms)
 have separate, explicit capabilities, not access to the owner's head or lanes.
 This is not a multitenant service or an OS sandbox.
@@ -14,13 +15,16 @@ This is not a multitenant service or an OS sandbox.
   controls, approvals, durable intake, reply delivery and Discord voice.
 - [Execution and coordination](docs/design/execution.md): local and remote lanes,
   Host ownership, models, workflows, monitoring and direct lane coordination.
+- [OMP communication](docs/design/omp-agent-communication.md) and
+  [AGY engines](docs/design/agy-engines.md): SDK findings and proposed integration;
+  neither adds a runtime engine or an IRC transport in the current implementation.
 - [Operations (English)](docs/OPERATIONS.en.md) · [운영 가이드 (한국어)](docs/OPERATIONS.md):
   installation, configuration, controls, updates and recovery.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/architecture.svg">
-  <img src="assets/architecture.svg" width="100%" alt="One Gateway connects the messengers to the head controller, which routes bound topics directly and coordinates independent lanes.">
+  <img src="assets/architecture.svg" width="100%" alt="One Gateway connects the messengers to HEAD, which receives owner requests, coordinates independent lanes, and reports their progress and results.">
 </picture>
 
 ## Ownership and source map
@@ -32,8 +36,8 @@ entry points by path.
 | --- | --- | --- |
 | CLI and setup | Configuration, credentials, doctor, start/status/stop and one-shot macOS registration. | [CLI](src/cli.ts), [config](src/config/config.ts), [setup](src/operator/setup.ts), [credentials](src/config/credentials.ts), [autostart](src/operator/autostart.ts) |
 | Gateway | One Rust process authenticates configured adapters through their SDKs, admits intake durably, proxies scoped messenger effects and supervises exactly one head. Private SDK children carry Slack, Telegram and API voice traffic; they own no durable work or delivery ledger. | [Gateway](gateway/src/main.rs), [server](gateway/src/server.rs), [ingress ledger](gateway/src/store.rs), [client](src/gateway/gateway-client.ts), [adapter hub](gateway/src/adapter.rs), [SDK bridge](gateway/src/sdk.rs) |
-| Head | Its controller owns intake, placement, approval routing and delivery. The shared model handles ordinary unbound requests, explicit `/head` work and manager coordination. It does not review direct bound-topic scope revisions. | [Head lifecycle](src/extension.ts), [tool registration](src/head-tools.ts), [runtime](src/runtime/controller.ts), [coordination store](src/storage/store.ts) |
-| Lane | Runs work in its own native session with its own cwd, model and context. Topic answers go through the controller outbox without a shared-model synthesis turn; manager handoffs report to the head. Neither sends directly to a messenger. | [Lane extension](src/lane-extension.ts), [lane reporting](src/lane/lane-report.ts), [role instructions](skills/lane/SKILL.md) |
+| Head | Its controller owns intake, placement, approval routing and delivery. The shared model receives ordinary owner work on every route, explicitly assigns or steers lanes, and synthesizes their progress and results. | [Head lifecycle](src/extension.ts), [tool registration](src/head-tools.ts), [runtime](src/runtime/controller.ts), [coordination store](src/storage/store.ts) |
+| Lane | Runs work in its own native session with its own cwd, model and context. Commentary, changed evidence/waits, tracked decisions and final reports enter HEAD's existing review path; native permissions retain their original approval scope. The lane does not send to a messenger. | [Lane extension](src/lane-extension.ts), [lane reporting](src/lane/lane-report.ts), [role instructions](skills/lane/SKILL.md) |
 | Host | One installed OMP process owns each managed root session. A detached Rust process owns its stdin/stdout and private reconnectable socket; it does not run inference, tools, or supervision policy. | [Host client](src/omp/host.ts), [RPC owner](host-owner/src/owner.rs), [process lifecycle](host-owner/src/owner/lifecycle.rs), [SDK helper](src/host-sdk-helper.ts), [native extension](src/host-extension.ts) |
 
 Within HEAD, [command parsing](src/runtime/head-commands.ts), [native status formatting](src/runtime/native-status.ts),

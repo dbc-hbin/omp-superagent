@@ -231,28 +231,29 @@ references](../../skills/head/SKILL.md) for operating policy.
 | `thread_inspect`, `lane_thread_update` and the `decision_*` tools | Use the [messaging and authority contract](messaging.md) for scope, original thread/approval identities and readback. |
 
 Send only the original task, relevant evidence, constraints and acceptance
-criteria to a lane; never copy the full head transcript. Controller-created
-topics start with the exact observed head model, while explicit manager
-handoffs use the model or preset selected at `lane_start`. Subsequent work
-uses the topic's own saved model and session. Ordinary bound-topic work replies
-in the operator's language through the controller outbox. Explicit manager
-handoffs and their internal reports use English. No lane gains messenger
+criteria to a lane; never copy the full head transcript. HEAD chooses the model
+or preset at `lane_start`; subsequent assignments use that lane's saved model
+and session. A bound topic or selected cwd does not create or dispatch a lane.
+HEAD uses `lane_start` or `lane_message` explicitly, and both preserve the
+owner-selected workspace. Internal handoffs and reports use English; HEAD
+answers the owner in their language on the recorded route. No lane gains messenger
 credentials. Distinguish dispatch acceptance, actual execution, native
 settlement, verified acceptance criteria, and user delivery.
 
 ### Direct lane coordination
 
-Lanes can work and deliver a final answer without a preliminary workflow read or
+Lanes can work and return a final result without a preliminary workflow read or
 an intermediate status report. The [`lane_report` tool](../../src/lane-extension.ts)
 records selected observations in the native journal. It hashes files in bounded chunks, verifying their identity
 and metadata before accepting the digest, or hashes successful work tool results.
 Tracked decisions and other coordination receipts are not work evidence. Duplicate
 content and repeated waits do not refresh evidence timestamps; ordinary
 commentary is not verification. Resolve only the exact tool/approval/job or
-dependency wait. Direct-topic observations are inspectable and do not notify HEAD.
-Changed manager-handoff evidence or wait transitions are queued for HEAD as
-nonterminal observations. Queueing does not guarantee a new model turn or a
-messenger message.
+dependency wait. Changed evidence and wait transitions from every lane enter
+HEAD's existing report queue as nonterminal observations. Lane commentary uses
+the same path; newer pending progress supersedes older pending progress for that
+input. HEAD relays meaningful updates without blocking lane execution. Queueing
+does not guarantee a new model turn or a messenger message.
 Lane observation reads request only the entries appended
 after the source-bound journal cursor (`get_entries` with `since`). A missing
 cursor fails the observation rather than replaying another request's history.
@@ -264,42 +265,36 @@ runtime exposes observation timestamps and `ownerCurrent`, not a guarantee
 that a reported dependency is still live. Native children cannot use the
 manager, report as the lane, or request tracked decisions.
 
-A manager handoff returns its final result to HEAD for review. State a blocking
+Every lane returns its final result to HEAD for review. State a blocking
 conflict in that result if no authorized work remains. If HEAD needs to choose
 between in-scope options (for example, which lane owns a shared edit),
-use [`decision_ask({to:"head", questions:[…]})`](messaging.md#approvals-and-owner-decisions)
-even from a bound topic. It immediately queues one durable review of the same
-pending native dialog. Omitting `to` keeps the default: a topic-owned question
-goes directly to its authorized topic; a manager-handoff question goes to HEAD.
+use [`decision_ask({questions:[…]})`](messaging.md#approvals-and-owner-decisions).
+All lane questions, including bound-topic questions, queue one durable HEAD
+review of the same pending native dialog. `to: "head"` remains compatible but
+is not required.
 HEAD answers with an original option or escalates the same card on its original
 route via `lane_review_decision`. Do not use a decision to change scope or
-grant native approvals. A direct bound-topic owner instruction can revise
-the assignment without a HEAD decision.
+grant native approvals.
 HEAD uses `lane_message` for a specific authorized follow-up; neither an
 observation nor a decision supplies fresh dispatch authority. Do not poll or
 schedule a model just to check for updates.
 
 ### Direct owner changes to bound-topic work
 
-An authenticated owner's direct, explicit work instruction in a lane's own
-bound topic supersedes conflicting task scope or acceptance in an earlier
-HEAD brief. The lane applies the change inside its selected workspace when the
-native session consumes the input, whether as a new ordinary prompt or as an
-eligible steer. Apply only what the owner changed. A binding by itself does not
-authorize work; quoted or forwarded content, attachments, historical excerpts,
-child reports and sibling assignments do not acquire the owner's authority.
-The original brief and acceptance remain available as prior context even if the
-opening prompt never ran. They are not a veto over the owner's later instruction.
+An authenticated owner's explicit work instruction in a lane's bound topic
+reaches HEAD with the original source, route and lane reference. The instruction
+may supersede conflicting task scope or acceptance in an earlier brief. HEAD
+applies that revision through an explicit `lane_message` in the selected
+workspace, coordinating shared edits and dependencies as needed. OMP owns native
+steering and consumption; admission alone does not prove that the lane read it.
 
-The [ordinary topic routing rules](messaging.md#topic-routing-and-controls)
-still apply. Keep the original source, session and delivery identity; steering
-does not change an existing manager handoff's reporting mode. There is no
-separate HEAD approval, scope-review turn or replayed handoff. HEAD can still
-coordinate shared edit ownership, dependencies and integration, and answer or
-escalate a genuine tracked decision on its original route.
-If a direct instruction joined a manager run, its decision keeps the opener's
-card and destination. HEAD receives the question, not private steer text or a
-claim that the original brief still represents current permission.
+Apply only what the owner changed. A binding, quote, forwarded message,
+attachment, historical excerpt, child report or sibling assignment does not
+acquire owner authority. The original brief remains prior context, not a veto
+over a later authorized instruction. The [routing rules](messaging.md#topic-routing-and-controls)
+preserve each source, native receipt and recorded reporting route. Earlier
+directly admitted lane inputs retain their receipt identity for reconciliation;
+they are not converted into new HEAD work or replayed on upgrade.
 
 The instruction does not move the lane to another workspace or checkout,
 take over sibling work, change operator settings, bypass tool restrictions or
@@ -653,10 +648,11 @@ instance ledger owns the revision and readback. Choosing a concept does not
 change any other setting by implication or establish a new role.
 
 The controller supplies the current voice on new, eligible owner-facing
-HEAD turns (including synthesis from a normal lane report) and on direct
-topic-reply lane turns. It uses the admitted run's delivery scope, not message
-content or the current channel. A steer inherits the opening run's scope:
-joining an active manager handoff does not give the lane the reply voice.
+HEAD turns, including synthesis from lane progress and final reports. Earlier
+lane turns can retain their recorded topic-reply voice for native compatibility,
+but their reports still return through HEAD. Voice uses the admitted run's
+delivery scope, not message content or the current channel. A steer inherits
+the opening run's scope; joining a manager handoff does not change that scope.
 The private owned Host takes only the closed voice profile and renders a
 root-only, temporary system block. An opaque admission token is removed at
 the stock input boundary; neither token nor style enters the user history,

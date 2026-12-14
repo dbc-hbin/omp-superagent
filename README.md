@@ -33,7 +33,7 @@
 
 ## What it does
 
-- **Work directly or split by topic.** HEAD can answer and work in place. A lane keeps its own repository, OMP session, and model; ordinary replies stay in the bound topic.
+- **Work directly or split by topic.** Talk to HEAD in the main conversation or a work thread. HEAD coordinates lanes with their own repository, OMP session, and model, and relays their progress and results in the work topic.
 - **Keep chat connected without keeping a model busy.** The Gateway persists intake and manages HEAD's lifecycle. OMP still owns sessions, tools, authentication, and approvals; no core fork is required.
 - **Run lanes locally or on an [enrolled SSH worker](#add-a-remote-worker)**, reached through a dedicated forced-command key or your ordinary SSH login (such as Tailscale SSH). All configured owners are treated as one trusted operator. This is not a multitenant service or an OS sandbox.
 
@@ -89,7 +89,7 @@ omp-sa status --config ./config.local.json
 | Ask the global HEAD | `/head <request>` |
 | Choose an exact workspace | Put `cwd: /absolute/path` on the first line. |
 | Start a separate topic | `/new <request>` |
-| Inspect or pause a lane | `/status` or `/stop` in its topic. Use `/resume` to continue. |
+| Inspect or pause work | `/status` shows HEAD and the bound lane. `/stop` prioritizes HEAD work on this route; `/stop <lane-id>` pauses that lane. Use `/resume` to continue a paused lane. |
 
 Use `/help` for commands. See the [operations guide](docs/OPERATIONS.en.md#4-commands-and-daily-use) for model selection, usage resets, approvals, scheduling, and safe shutdown. [Discord voice](docs/discord-voice.md) (Korean guide) is optional and off by default.
 

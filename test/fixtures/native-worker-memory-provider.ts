@@ -85,7 +85,9 @@ export function nativeWorkerMemoryTurn(pi: ExtensionAPI, context: Context): Prom
   const request = nativeRequestEnvelope(text);
   const originalStart = `discord:2:${f.startId}:original`;
   const action = role === "head"
-    ? (request?.requestId === f.startId || request?.requestId === originalStart) && text.includes(f.start) ? "start" : undefined
+    ? (request?.requestId === f.startId || request?.requestId === originalStart) && text.includes(f.start) ? "start"
+      : request?.requestId === f.extendId && text.includes(f.extend) ? "forward"
+      : request?.requestId.startsWith(`report:handoff:${f.extendId}:`) && text.includes(f.laterReport) ? "report" : undefined
     : role === "lane"
       ? (request?.sourceId === f.startId || request?.sourceId === originalStart) && text.includes(f.start) ? "write"
         : request?.sourceId === f.extendId && text.includes(f.extend) ? "extend"
@@ -122,6 +124,14 @@ export function nativeWorkerMemoryTurn(pi: ExtensionAPI, context: Context): Prom
       });
       return { content: ["The enrolled lane has been assigned to retain and learn the project facts."] };
     }
+    if (action === "forward") {
+      const bound = JSON.parse(request!.envelope.match(/Bound lane reference \(coordination state, not a transcript\): (\{[^\r\n]+\})/)?.[1] ?? "null");
+      if (typeof bound?.id !== "string") throw new Error("The native HEAD did not receive its bound lane reference");
+      if (!turn.succeeded("lane_message")) return invoke("lane_message", { id: bound.id, sourceId: f.extendId,
+        text: `Learn the final project fact in this same lane. ${f.extend}` });
+      return { content: ["The follow-up was delegated to the existing worker lane."] };
+    }
+    if (action === "report") return { content: [f.laterReport] };
     if (action === "seed") {
       if (!turn.succeeded("retain")) return invoke("retain", { items: [{ content: f.unshared }] });
       return { content: ["Stored the control fact in the ordinary worker profile."] };

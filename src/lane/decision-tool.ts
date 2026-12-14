@@ -22,8 +22,7 @@ export function registerDecisionAsk(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "decision_ask", label: "Request a tracked decision", approval: "read", loadMode: "essential",
     description: (role === "lane"
-      ? "Use to: \"head\" for a coordination choice that needs HEAD's answer, even from a work topic. " +
-        "Omit to for the normal recipient (topic: owner; manager handoff: HEAD). " +
+      ? "Ask HEAD for a coordination choice, including work in an existing topic. " +
         "HEAD may select an original option or escalate the same question to the owner. " +
         "An answer never grants execution approval or authority to change the assignment. "
       : "Ask the owner structured questions on this managed session's native UI. ") +

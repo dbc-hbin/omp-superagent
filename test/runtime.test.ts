@@ -591,35 +591,57 @@ const workerMemoryNote = { type: "custom", id: "native-memory-note", parentId: n
   customType: "superagent_worker_memory_notes_v1", timestamp: new Date(0).toISOString(),
   data: { tool: "retain", toolCallId: "retain-1", facts: ["This project uses the native SDK."] } };
 
-test("ordinary first requests start isolated topic sessions and same-topic followups steer only their own run", async () => {
+test("ordinary requests and bound-thread followups go through HEAD before lane dispatch", async () => {
   const { runtime, store, main, messenger, directory, hosts } = fixture();
   const task = "Inspect the first topic in its selected workspace";
   const original = message("100", route(), `cwd: ${directory}\n${task}`);
   await runtime.start();
   await admit(runtime, original);
-  const first = store.laneForRoute(original.route);
-  if (!first) throw new Error("Expected the first topic's own lane");
+  expect(store.input(original.id)).toMatchObject({ target: "main", state: "submitted", route: original.route, text: original.text });
+  expect(store.lanes()).toEqual([]);
+  expect(main.prompts[0]?.command.message).toContain(task);
+  expect(main.prompts[0]?.command.message).toContain(directory);
+  await expect(runtime.startLane({ sourceId: original.id, title: "Wrong workspace", cwd: "/tmp",
+    ...selection, kickoff: "Must not dispatch." })).rejects.toThrow("workspace changed");
+  const first = await runtime.startLane({ sourceId: original.id, title: "First topic", cwd: directory,
+    ...selection, kickoff: "작업을 시작합니다." });
+  await runtime.kick();
   const worker = hosts.get(first.socketPath);
   if (!worker) throw new Error("Expected the first topic's own Host");
   expect(first.cwd).toBe(directory);
-  expect(store.input(original.id)).toMatchObject({ target: null, state: "done", route: original.route, text: original.text });
   expect(store.input(`handoff:${original.id}:lane`)).toMatchObject({ target: first.id, state: "submitted" });
   const prompt = worker.prompts[0]?.command.message;
   expect(prompt).toContain(task);
   expect(prompt).toContain(`Original source ID: ${original.id}`);
   expect(prompt).not.toContain(`cwd: ${directory}\n${task}`);
+  main.complete("첫 레인의 작업을 조율하겠습니다.");
+  await waitForOutput(messenger, `${original.id}:answer`);
 
-  const followup = message("100-followup", original.route, "Check the latest status too");
+  const followup = { ...message("discord:2:100:edit:200", original.route, `cwd: ${directory}\nCheck the latest status too`),
+    messageId: original.messageId };
   await admit(runtime, followup);
   const followupId = `handoff:${followup.id}:${first.id}`;
-  expect(store.input(followup.id)).toMatchObject({ target: null, state: "done" });
+  expect(store.input(followup.id)).toMatchObject({ target: "main", state: "submitted" });
+  expect(store.input(followupId)).toBeNull();
+  expect(worker.prompts).toHaveLength(1);
+  expect(main.prompts[1]?.command.message).toContain(first.id);
+  expect(main.prompts[1]?.command.message).toContain("Check the latest status too");
+  expect(store.getMeta(`topic-cwd:${followup.id}`)).toBe(directory);
+  await runtime.messageLane(first.id, "Check and report the latest status", followup.id);
   expect(store.input(followupId)).toMatchObject({ target: first.id, state: "submitted" });
   expect(worker.prompts[1]?.command).toMatchObject({ streamingBehavior: "steer", message: expect.stringContaining(`Original source ID: ${followup.id}`) });
+  main.complete("레인에 최신 상태 확인을 요청했습니다.");
+  await waitForOutput(messenger, `${followup.id}:answer`);
 
   const other = message("100-other-topic", route("11"), `cwd: ${directory}\nInspect the second topic separately`);
   await admit(runtime, other);
-  const second = store.laneForRoute(other.route);
-  if (!second) throw new Error("Expected a second isolated lane");
+  await main.whenPrompts(3);
+  expect(store.input(other.id)).toMatchObject({ target: "main", state: "submitted" });
+  expect(store.lanes()).toHaveLength(1);
+  await expect(runtime.messageLane(first.id, "Wrong thread", other.id)).rejects.toThrow("original thread");
+  const second = await runtime.startLane({ sourceId: other.id, title: "Second topic", cwd: directory,
+    ...selection, kickoff: "별도 작업을 시작합니다." });
+  await runtime.kick();
   expect(second.id).not.toBe(first.id);
   expect(store.input(`handoff:${other.id}:lane`)).toMatchObject({ target: second.id, state: "submitted" });
   expect(hosts.get(second.socketPath)?.prompts.map(entry => entry.command.streamingBehavior)).toEqual([undefined]);
@@ -628,9 +650,20 @@ test("ordinary first requests start isolated topic sessions and same-topic follo
   await admit(runtime, followup);
   expect(store.lanes()).toHaveLength(2);
   expect(worker.prompts).toHaveLength(2);
-  expect(main.prompts).toEqual([]);
+  expect(main.prompts).toHaveLength(3);
   expect(messenger.threads).toEqual([]);
-  expect(messenger.sent.map(output => output.id)).toEqual([`${original.id}:kickoff`, `${other.id}:kickoff`]);
+  expect(messenger.sent.filter(output => output.id.endsWith(":kickoff"))).toHaveLength(2);
+  main.complete("");
+  await runtime.kick();
+  const split = message("100-split", original.route, "/new Inspect this separately");
+  await admit(runtime, split);
+  await main.whenPrompts(4);
+  expect(main.prompts[3]?.command.message).toContain("explicitly requested a separate topic");
+  const sibling = await runtime.startLane({ sourceId: split.id, title: "Separate topic", cwd: directory,
+    destination: route(null), ...selection, kickoff: "새 스레드에서 진행합니다." });
+  expect(sibling.route.threadId).not.toBe(first.route.threadId);
+  expect(store.lane(first.id)?.route).toEqual(original.route);
+  expect(messenger.threads).toHaveLength(1);
 });
 
 test("only head synthesis delivers lane reports on their immutable original conversations", async () => {
@@ -642,29 +675,37 @@ test("only head synthesis delivers lane reports on their immutable original conv
   await delegate(runtime, message("102", two.route));
   const first = hosts.get(one.socketPath)!;
   const second = hosts.get(two.socketPath)!;
+  first.emit({ type: "message_end", message: { role: "assistant", stopReason: "toolUse", id: "checkpoint-1",
+    content: [{ type: "text", text: "First lane reached a useful checkpoint." }] } });
+  await main.whenPrompts(1);
+  expect(main.prompts[0]!.command.message).toContain("useful checkpoint");
+  expect(messenger.sent).toEqual([]);
+  main.complete("HEAD progress for first");
+  await messenger.whenSent(1);
+  expect(messenger.sent[0]).toMatchObject({ route: one.route, text: "HEAD progress for first" });
   first.complete("answer for first");
   second.complete("answer for second");
   await runtime.kick();
-  expect(messenger.sent).toEqual([]);
+  expect(messenger.sent).toHaveLength(1);
   expect(store.lane("one")?.workState).toBe("open");
   expect(store.input("report:handoff:101:one")?.target).toBe("main");
   // Native finish persists reports asynchronously, then wakes the head pump;
   // kick can drain an earlier snapshot before that wake is scheduled.
-  await main.whenPrompts(1);
-  expect(main.prompts[0]!.command.message).toContain("answer for first");
-  expect(main.prompts[0]!.command.message).not.toContain("answer for second");
-  main.complete("Head-verified first result");
-  await messenger.whenSent(1);
-  await runtime.kick();
   await main.whenPrompts(2);
-  expect(main.prompts[1]!.command.message).toContain("answer for second");
-  main.complete("Head-verified second result");
+  expect(main.prompts[1]!.command.message).toContain("answer for first");
+  expect(main.prompts[1]!.command.message).not.toContain("answer for second");
+  main.complete("Head-verified first result");
   await messenger.whenSent(2);
-  expect(messenger.sent.map(output => [output.sourceId, output.route.threadId, output.text])).toEqual([
+  await runtime.kick();
+  await main.whenPrompts(3);
+  expect(main.prompts[2]!.command.message).toContain("answer for second");
+  main.complete("Head-verified second result");
+  await messenger.whenSent(3);
+  expect(messenger.sent.slice(1).map(output => [output.sourceId, output.route.threadId, output.text])).toEqual([
     ["report:handoff:101:one", "11", "Head-verified first result"],
     ["report:handoff:102:two", "12", "Head-verified second result"],
   ]);
-  expect(messenger.sent).toHaveLength(2);
+  expect(messenger.sent).toHaveLength(3);
 });
 
 test("head stop cancels only its durable ordinary boundary and drains native work without revival", async () => {
@@ -697,6 +738,34 @@ test("head stop cancels only its durable ordinary boundary and drains native wor
   expect(main.abortCount).toBe(1);
   expect(messenger.sent.map(output => output.text).join("\n")).not.toContain("late answer");
   expect(messenger.sent.map(output => output.text).join("\n")).not.toContain("withdrawn secret");
+});
+
+test("bare stop in a bound thread cancels its HEAD request without stopping unrelated work", async () => {
+  const { runtime, store, main, messenger, lane } = laneFixture("bound", route("11"));
+  await runtime.start();
+  await admit(runtime, message("other-head", route("12")));
+  await admit(runtime, message("queued-head", lane.route));
+  expect(store.input("queued-head")?.state).toBe("pending");
+  const queuedStop = message("queued-stop", lane.route, "/stop");
+  await admit(runtime, queuedStop);
+  await waitForOutput(messenger, `${queuedStop.id}:control`);
+  expect(store.input("queued-head")?.state).toBe("cancelled");
+  expect(store.input("other-head")?.state).toBe("submitted");
+  expect(main.abortCount).toBe(0);
+  expect(store.lane(lane.id)?.workState).toBe("open");
+  main.complete("");
+  await runtime.kick();
+  await admit(runtime, message("bound-head", lane.route));
+  await main.whenPrompts(2);
+  const activeStop = message("active-stop", lane.route, "/stop");
+  await admit(runtime, activeStop);
+  await waitForOutput(messenger, `${activeStop.id}:head-control`);
+  expect(store.input("bound-head")?.state).toBe("cancelled");
+  expect(main.abortCount).toBe(1);
+  expect(store.lane(lane.id)?.workState).toBe("open");
+  expect(store.getMeta("head:stop-boundary")).toBeNull();
+  await admit(runtime, activeStop);
+  expect(main.abortCount).toBe(1);
 });
 
 test("resume controls are settled without being sent as native prompts", async () => {
@@ -827,9 +896,14 @@ test("worker memory notes do not delay a second remote reply or controller stop"
       expect(f.messenger.sent.some(output => output.text === "Reply delivered while memory persistence is pending.")).toBe(true);
       const followup = message("memory-followup", lane.route, "Continue with the next task.");
       await admit(f.runtime, followup);
+      await f.main.whenPrompts(3);
+      await f.runtime.messageLane(lane.id, followup.text, followup.id);
+      f.main.complete("");
       await host.whenPrompts(2);
       host.complete("Second worker reply delivered while memory persistence is pending.");
-      const answerId = `handoff:${followup.id}:${lane.id}:answer`;
+      await f.main.whenPrompts(4);
+      f.main.complete("Second worker reply delivered while memory persistence is pending.");
+      const answerId = `report:handoff:${followup.id}:${lane.id}:answer`;
       await waitForOutput(f.messenger, answerId);
       expect(f.store.output(answerId)).toMatchObject({ state: "sent", route: lane.route,
         text: "Second worker reply delivered while memory persistence is pending." });
@@ -956,13 +1030,18 @@ test("worker memory notes discard a snapshot when the native epoch changes durin
     await captured.promise;
     const followup = message("memory-epoch-followup", lane.route, "Continue the native session.");
     await admit(f.runtime, followup);
+    await f.main.whenPrompts(3);
+    await f.runtime.messageLane(lane.id, followup.text, followup.id);
+    f.main.complete("");
     await host.whenPrompts(2);
     host.entries = [currentNote];
     releaseRead.resolve();
     await Bun.sleep(0);
     expect(snapshots).toEqual([]);
     host.complete("Current native work completed.");
-    await waitForOutput(f.messenger, `handoff:${followup.id}:${lane.id}:answer`);
+    await f.main.whenPrompts(4);
+    f.main.complete("Current native work completed.");
+    await waitForOutput(f.messenger, `report:handoff:${followup.id}:${lane.id}:answer`);
     clock.mockReturnValue(now + 2000);
     await f.runtime.kick();
     await imported.promise;

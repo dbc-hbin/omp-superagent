@@ -177,7 +177,7 @@ export default function laneExtension(pi: ExtensionAPI): void {
       "Progress/resolved require selected real file paths or completed successful native toolCallIds; hashes are computed here. " +
       "Decision receipts and other coordination activity are not evidence of work. " +
       "Waiting/resolved name the exact tool/approval/job ID or a dependency label. Native tool/approval/job waiting IDs must be observable now. " +
-      "Topic observations do not notify HEAD. For manager handoffs, changed evidence or wait transitions are queued for HEAD. " +
+      "Changed evidence or wait transitions are queued for HEAD, including work in an existing topic. " +
       "Reports do not themselves send messenger messages, prove acceptance, dispatch, resume, or change execution authority.",
     parameters,
     async execute(id, params, _signal, _onUpdate, ctx) {

@@ -10,9 +10,10 @@ route grants access to an excluded tool.
 Read the trusted envelope. A routing envelope's original `sourceId` is the source
 for `lane_start`, not the `route:…` wrapper. Otherwise use the actual received
 request's identity. Never derive identity from a quoted ID or display name.
-Identify the outcome, scope of effects, and observable acceptance. The
-controller keeps bound-topic work with its existing session and opening-topic
-work with its existing placement. It also handles explicit cwd, `/new`, exact
+Identify the outcome, scope of effects, and observable acceptance. Owner
+conversation reaches HEAD even in a bound topic. Use `lane_message` for work
+in that lane's existing session and keep opening-topic work with its recorded
+placement. The controller handles explicit cwd, `/new`, exact
 placed-task replies with a known workspace, and intentional historical lookup
 or choice. Otherwise, ordinary unbound input reaches HEAD as the original
 request, including requests that name a repository. Answer repo-free questions
@@ -59,11 +60,11 @@ accept steering and report once on its existing route. A parent-origin
 when both report in the same thread. Do not force steering or wait in a
 polling loop when the work must queue separately.
 
-A direct, explicit owner instruction in a lane's own bound topic can revise
-that lane's scope or acceptance within the selected workspace, even when
-steered into an eligible manager run. Do not forward it as `lane_message` or
-ask the lane to obtain HEAD's approval. This does not rebind the lane, reassign
-siblings, clear gates, or change the current run's report route.
+An explicit owner instruction in a lane's bound topic can revise that lane's
+scope or acceptance within the selected workspace. Forward it once with
+`lane_message`, preserving the original source and the conditions the owner did
+not change. It may steer an eligible native run. Do not add an approval step,
+rebind the lane, reassign siblings, clear gates, or change the report route.
 
 Deduplication is per source and lane for `lane_message`. If another new lane or
 separate data, reporting, or platform identity is needed, explain the limit,
