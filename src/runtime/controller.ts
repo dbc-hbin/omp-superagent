@@ -20,6 +20,7 @@ import type { PresenceAction } from "../contracts";
 import { deferredRecoveryCandidate, HEAD_MODEL_CONTROL, isRetiredScopeInput, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, routingConversation, validDiscordNameMessage, validDiscordPeerMessage, type HeadModelChange, type HeadPicker } from "../contracts";
 import { authorizeRoute, credentialEnvNames, DEFAULT_HEAD_IDLE_MS, type Config, hostPaths, privateDirectory } from "../config/config";
 import { DeliveryError } from "../messaging/delivery";
+import { answerModelLabel } from "../messaging/answer-model";
 import { GroupAccess } from "../group/group-access";
 import { groupRoom } from "../group/group-policy";
 import { presentSlackResultAttachment, ResultAttachmentError, type ResultAttachmentIntent } from "../messaging/result-attachment";
@@ -1672,9 +1673,19 @@ export class Superagent {
     const state = await live.connection.client.getState();
     if (!this.current(live)) throw new Error(`Obsolete host connection: ${live.id}`);
     this.verify(live, state);
-    if (version === live.nativeVersion)
+    if (version === live.nativeVersion) {
       live.observedModel = isLaneModel(state.model) ? { provider: state.model.provider, id: state.model.id } : undefined;
+      live.observedThinkingLevel = state.thinkingLevel;
+      this.saveLaneModelLabel(live);
+    }
     return state;
+  }
+
+  private saveLaneModelLabel(live: Live): void {
+    if (live.id === "main") return;
+    const modelLabel = answerModelLabel("omp", live.observedModel, live.observedThinkingLevel) ?? null;
+    if (this.requireLane(live.id).modelLabel !== modelLabel)
+      this.store.updateLane(live.id, live.generation, { modelLabel });
   }
 
   private async readJournalCursor(live: Live, operation: string): Promise<string | null> {
@@ -1852,6 +1863,8 @@ export class Superagent {
       throw new Error(`Lane ${lane.id} model-change generation/identity raced; durable intent retained for reconciliation`);
     this.modelHolds.delete(lane.id);
     this.blocked.delete(lane.id);
+    const live = this.live.get(lane.id);
+    if (intent.native && live && this.current(live)) this.saveLaneModelLabel(live);
   }
 
   private samePresetSettings(expected: LanePresetSnapshot, actual: LanePresetSnapshot | undefined): boolean {
@@ -1915,6 +1928,7 @@ export class Superagent {
       } else {
         command = { type: "set_lane_model", provider: intent.model.provider, modelId: intent.model.id };
       }
+      this.store.updateLane(live.id, live.generation, { modelLabel: null });
       const response = record(await live.connection.request(command));
       if (response.success === false) {
         // Some native errors are returned after work started. An explicit
@@ -2322,6 +2336,7 @@ export class Superagent {
         ].join("\n") })) this.wakeOutputs(lane.route);
       }
       this.modelHolds.delete(live.id);
+      this.saveLaneModelLabel(live);
       return state;
     } catch (error) {
       if (error instanceof SupersededLaneModelCheck) throw error;
@@ -2481,6 +2496,7 @@ export class Superagent {
       live = {
         id, generation, sessionId: state.sessionId, nativePid: state.hostPid,
         observedModel: isLaneModel(state.model) ? { provider: state.model.provider, id: state.model.id } : undefined,
+        observedThinkingLevel: state.thinkingLevel,
         connection, busy: !state.isSettled,
         lastActivity: Date.now(), text: "", ownedRuns: 0, nativeVersion: 0, modelIdleVersion: 0, modelSelectionVersion: 0,
         admitted: new Map(), running: false, preparing: 0, unsubscribe,
@@ -2543,6 +2559,7 @@ export class Superagent {
       }
       else if (!this.store.updateLane(id, generation, {
         sessionId: state.sessionId, ...(state.hostPid ? { pid: state.hostPid } : {}),
+        modelLabel: answerModelLabel("omp", state.model, state.thinkingLevel) ?? null,
         ...(localOwner && { localOwner }),
         runtimeState: live.busy ? "running" : "idle",
       })) throw new Error(`Host ${id} generation changed during attachment`);
@@ -9388,6 +9405,7 @@ export class Superagent {
     if (frame.type === "thinking_level_changed") live.observedThinkingLevel = typeof frame.resolved === "string"
       ? frame.resolved : typeof frame.thinkingLevel === "string" ? frame.thinkingLevel : undefined;
     if (modelChanged) live.observedModel = undefined;
+    if (modelChanged || frame.type === "thinking_level_changed") this.saveLaneModelLabel(live);
     // The frame stream owns worker admission evidence both before and after
     // the request waiter times out. The waiter never classifies refusals.
     if (frame.type === "response") this.observeWorkerDispatch(live, frame);

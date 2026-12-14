@@ -63,6 +63,10 @@ export class AgyRuntime {
     return live.driver.model ? { provider: "agy", id: live.driver.model } : null;
   }
 
+  private modelLabel(live: AgyLive): string | undefined {
+    return answerModelLabel("agy", this.model(live), this.configuration(live, "thought_level")?.native.currentValue);
+  }
+
   /** The existing pump drains settled receipts without waiting on memory before replying. */
   syncMemory(): Promise<void> | undefined {
     const memory = this.adapters.agyMemory;
@@ -165,7 +169,7 @@ export class AgyRuntime {
       onEvent: event => {
         if (!live || !this.current(live)) return;
         if (event.type === "config") {
-          if (id !== "main") this.store.bindAgySession(id, generation, live.sessionId, this.model(live));
+          if (id !== "main") this.store.bindAgySession(id, generation, live.sessionId, this.model(live), this.modelLabel(live));
           return;
         }
         if (event.type !== "progress" || !live.input || live.cancelling) return;
@@ -187,7 +191,7 @@ export class AgyRuntime {
       this.store.setMeta(`agy:config:${id}:initial:${generation}`, initial);
       this.store.setMeta(configHold(id), initial);
     }
-    if (id !== "main" && !this.store.bindAgySession(id, generation, live.sessionId, this.model(live))) {
+    if (id !== "main" && !this.store.bindAgySession(id, generation, live.sessionId, this.model(live), this.modelLabel(live))) {
       await driver.close(); throw new Error("AGY lane binding changed during startup");
     }
     this.live.set(id, live);
@@ -233,11 +237,13 @@ export class AgyRuntime {
   }
 
   private async applyConfiguration(live: AgyLive, id: string, value: string, intent: string): Promise<void> {
-    if (live.driver.configOptions.find(option => option.id === id)?.currentValue !== value)
+    if (live.driver.configOptions.find(option => option.id === id)?.currentValue !== value) {
+      if (live.id !== "main") this.store.updateLane(live.id, live.generation, { modelLabel: null });
       await live.driver.setConfigOption(id, value);
+    }
     if (!this.current(live) || live.driver.configOptions.find(option => option.id === id)?.currentValue !== value)
       throw new Error("AGY did not confirm the requested configuration");
-    if (live.id !== "main") this.store.bindAgySession(live.id, live.generation, live.sessionId, this.model(live));
+    if (live.id !== "main") this.store.bindAgySession(live.id, live.generation, live.sessionId, this.model(live), this.modelLabel(live));
     if (this.store.getMeta(configHold(live.id)) === intent) this.store.setMeta(configHold(live.id), "");
   }
 

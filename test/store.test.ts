@@ -58,6 +58,9 @@ test("original admission, authority and ordering survive duplicate intake and re
 test("settlement and one source-bound answer commit atomically and remain durable", () => {
   const { store, path } = fixture();
   const answerModel = "omp:openai-codex/gpt-6.3-astra-high";
+  const lane = savedLane(store);
+  const laneModel = "omp:openai-codex/gpt-6.3-astra-minimal";
+  store.updateLane(lane.id, lane.generation, { modelLabel: laneModel });
   const input = inbound("request");
   store.receive(input, "main", { "user-source:request": "true" });
   store.submit(input.id, "native-request", 0);
@@ -71,12 +74,23 @@ test("settlement and one source-bound answer commit atomically and remain durabl
   expect(reopened.input(input.id)).toMatchObject({ state: "done", requestId: "native-request" });
   expect(reopened.outputs().filter(output => output.sourceId === input.id)).toHaveLength(1);
   expect(reopened.output("request:answer")).toMatchObject({
-    state: "pending", sourceId: input.id, route, text: "Answer", answerModel, replyTo: { route, messageId: input.messageId },
+    state: "pending", sourceId: input.id, route, text: "Answer", answerModel, laneModel, replyTo: { route, messageId: input.messageId },
   });
+  reopened.updateLane(lane.id, lane.generation, { modelLabel: "omp:openai-codex/gpt-6.3-astra-high" });
   expect(reopened.queueOutput({ id: "request:answer", sourceId: input.id, route, text: "Answer", answerModel })).toBe(false);
+  expect(reopened.output("request:answer")?.laneModel).toBe(laneModel);
+  expect(() => reopened.queueOutput({ id: "request:answer", sourceId: input.id, route, text: "Answer", answerModel,
+    laneModel: "omp:openai-codex/gpt-6.3-astra-high" })).toThrow("identity conflict");
+  for (const [id, destination] of [["channel", { ...route, threadId: null }],
+    ["unbound-thread", { ...route, threadId: "another" }]] as const) {
+    reopened.receive({ ...inbound(id), route: destination }, "main");
+    reopened.settle(id, "done", { id: id + ":answer", text: "HEAD only", answerModel });
+    expect(reopened.output(id + ":answer")?.laneModel).toBeUndefined();
+  }
   expect(() => reopened.queueOutput({ id: "request:answer", sourceId: input.id, route, text: "Answer",
     answerModel: "agy:gemini-4-neon-high" })).toThrow("identity conflict");
   expect(() => reopened.queueOutput({ id: "request:answer", sourceId: input.id, route, text: "Replacement" })).toThrow();
+  expect(reopened.nextGeneration(lane.id).modelLabel).toBeNull();
   expect(reopened.getMeta("agy:memory:revision")).toBeNull();
   const agy = inbound("agy-record");
   reopened.receive(agy, "main", { [`user-source:${agy.id}`]: "true" });

@@ -29,6 +29,7 @@ pub(super) struct Output {
     route: Route,
     text: String,
     answer_model: Option<String>,
+    lane_model: Option<String>,
     reply_to: Option<MessageReference>,
     /// A durable status message this output replaces in place.
     edit_of: Option<MessageReference>,
@@ -39,14 +40,19 @@ pub(super) struct Output {
 }
 
 impl Output {
-    fn model_label(&self) -> Effect<&str> {
-        let Some(label) = self.answer_model.as_deref() else { return Ok(""); };
-        if !label.split_once(':').is_some_and(|(engine, model)| matches!(engine, "omp" | "agy") && !model.is_empty())
-            || utf16(label) > 256 || label.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-        {
-            return Err(EffectError::rejected("Discord answer model must be a bounded engine:model identifier"));
+    fn model_label(&self) -> Effect<String> {
+        for label in self.answer_model.iter().chain(self.lane_model.iter()) {
+            if !label.split_once(':').is_some_and(|(engine, model)| matches!(engine, "omp" | "agy") && !model.is_empty())
+                || utf16(label) > 256 || label.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(EffectError::rejected("Discord models must be bounded engine:model identifiers"));
+            }
         }
-        Ok(label)
+        let Some(head) = self.answer_model.as_deref() else { return Ok(String::new()); };
+        Ok(match self.lane_model.as_deref() {
+            Some(lane) => format!("head) {head} ▪︎ lane) {lane}"),
+            None => format!("head) {head}"),
+        })
     }
 
     fn validate_reply(&self) -> Effect<()> {
@@ -65,7 +71,7 @@ fn model_subtext(label: &str) -> String {
     if label.is_empty() { return String::new(); }
     let mut footer = String::from("-# ");
     for ch in label.chars() {
-        if "\\`*_~|[]()<>".contains(ch) { footer.push('\\'); }
+        if "\\`*_~|[]<>".contains(ch) { footer.push('\\'); }
         footer.push(ch);
     }
     footer
@@ -255,7 +261,7 @@ impl State {
             attachments: Vec<RemoteAttachment>,
         }
         let size = file.bytes.len();
-        let mut payload = Payload::attachment(&model_subtext(label), file.name.clone(), file.bytes);
+        let mut payload = Payload::attachment(&model_subtext(&label), file.name.clone(), file.bytes);
         payload.create(&nonce(&output.id, &output.route, 0));
         if let Some(reply) = &output.reply_to {
             payload.body["message_reference"] =
@@ -311,7 +317,7 @@ impl State {
             ).await?],
             None => self.output_payloads(
                 &output.route, &output.text, &first_nonce,
-                if output.status { 1 } else { MESSAGE_PARTS }, label, deadline,
+                if output.status { 1 } else { MESSAGE_PARTS }, &label, deadline,
             ).await?,
         };
         let mut sent_ids = Vec::with_capacity(payloads.len());
@@ -408,7 +414,7 @@ impl State {
             .await
             .map_err(|_| not_started())??;
         let mut payload = self.output_payloads(
-            &output.route, &output.text, &nonce(&output.id, &output.route, 0), 1, label, deadline,
+            &output.route, &output.text, &nonce(&output.id, &output.route, 0), 1, &label, deadline,
         ).await?.remove(0);
         payload.edit();
         let request = payload.apply(self.rest.request(

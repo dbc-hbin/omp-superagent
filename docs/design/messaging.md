@@ -940,8 +940,16 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
   with its public answer text; unreported provider fallbacks are not inferred.
   Changing HEAD or its model while an answer is queued cannot relabel it.
   Unknown model or effort data is omitted rather than guessed.
-  Discord renders only this label as `-# omp:provider/model-effort` or
-  `-# agy:model-effort` below the final text part, escaping literal Markdown and
+  Discord channel replies render `-# head) agy:model-effort` (or the OMP
+  provider/model label). In a bound Discord thread, the same outbox transaction
+  snapshots that exact route's last verified native lane selection as optional
+  immutable `laneModel`: `-# head) agy:model-effort ▪︎ lane) omp:provider/model-effort`.
+  The lane's informational `modelLabel` is refreshed from existing native
+  readbacks/configuration events, cleared on unconfirmed selection or session
+  changes, and never used as execution authority. A queued output retains both
+  snapshots across retries, reopen and later model changes. An unbound thread or
+  unknown lane model has only the HEAD label; no other route supplies a fallback.
+  Labels appear below the final text part, escaping literal Markdown and
   reserving space inside the existing UTF-16 budget. A rendered card uses its
   final embed's native footer; text-attachment fallback uses its visible caption
   and leaves the file bytes unchanged. Controls and synthetic status notices

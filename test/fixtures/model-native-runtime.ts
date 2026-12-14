@@ -107,7 +107,8 @@ export async function nativeRuntime(): Promise<void> {
     owned.set(lane.id, { socketPath: firstLane.socketPath, sessionFile: firstLane.sessionFile, pid: firstLane.pid! });
     expect(firstLane.sessionId).not.toBe(firstHead.sessionId);
     expect(firstLane.cwd).toBe(laneCwd);
-    expect(messenger.sent.at(-1)).toMatchObject({ sourceId: "report:handoff:102:lane", route: thread });
+    expect(messenger.sent.at(-1)).toMatchObject({ sourceId: "report:handoff:102:lane", route: thread,
+      answerModel, laneModel: `omp:${laneModel.provider}/${laneModel.id}` });
     expect(await runtime.inspect(lane.id)).toMatchObject({ state: {
       sessionId: firstLane.sessionId, model: laneModel, isSettled: true, settingsScope: "session",
     } });
@@ -126,8 +127,10 @@ export async function nativeRuntime(): Promise<void> {
     await until(() => store.input(followup.id)?.state === "done", "follow-up authorization");
     const handoff = await runtime.messageLane(lane.id, "Continue the topic in this same session.", followup.id);
     await until(() => delivered(`report:${handoff.inputId}`), "changed-model reply");
-    expect(messenger.sent.at(-1)).toMatchObject({ sourceId: `report:${handoff.inputId}`, route: thread, answerModel });
+    expect(messenger.sent.at(-1)).toMatchObject({ sourceId: `report:${handoff.inputId}`, route: thread, answerModel,
+      laneModel: `omp:${changedLane.provider}/${changedLane.id}` });
     expect(store.output(`${ordinary.id}:answer`)).toMatchObject({ answerModel });
+    expect(store.output(`${ordinary.id}:answer`)?.laneModel).toBeUndefined();
     const answers = parseSessionEntries(await fs.readFile(firstLane.sessionFile, "utf8"))
       .flatMap(entry => entry.type === "message" && entry.message.role === "assistant" ? [entry.message] : []);
     expect(answers.map(message => ({ provider: message.provider, id: message.model }))).toEqual([laneModel, changedLane]);

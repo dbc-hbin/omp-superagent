@@ -117,6 +117,7 @@ interface OutputRow {
   picker: string | null;
   result_attachment: string | null;
   answer_model: string | null;
+  lane_model: string | null;
   edit_of: string | null;
   status: number;
   text: string;
@@ -140,6 +141,7 @@ const toOutput = (row: OutputRow): OutputRecord => ({
   ...(row.picker === null ? {} : { picker: JSON.parse(row.picker) as NonNullable<OutputRecord["picker"]> }),
   ...(row.result_attachment === null ? {} : { resultAttachment: JSON.parse(row.result_attachment) as NonNullable<OutputRecord["resultAttachment"]> }),
   ...(row.answer_model == null ? {} : { answerModel: row.answer_model }),
+  ...(row.lane_model == null ? {} : { laneModel: row.lane_model }),
   text: row.text, state: row.state, remoteId: row.remote_id, error: row.error,
 });
 const toApproval = (row: ApprovalRow): Approval => ({
@@ -1433,6 +1435,7 @@ export class Store {
         if (existing.sourceId !== output.sourceId || routeKey(existing.route) !== routeKey(output.route)
           || existing.text !== output.text || Boolean(existing.status) !== Boolean(output.status)
           || existing.answerModel !== output.answerModel
+          || output.laneModel !== undefined && existing.laneModel !== output.laneModel
           || !isDeepStrictEqual(existing.picker, output.picker)
           || !isDeepStrictEqual(existing.resultAttachment, output.resultAttachment)
           || output.replyTo !== undefined && (!existing.replyTo
@@ -1491,10 +1494,12 @@ export class Store {
         || physicalRouteKey(output.replyTo.route) !== physicalRouteKey(replyTo.route))) {
         throw new Error(`Output reply differs from its source: ${output.id}`);
       }
-      return this.db.query("INSERT INTO outputs(id, source_id, route, physical_route, text, reply_to, picker, result_attachment, status, answer_model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      const laneModel = output.answerModel && output.route.platform === "discord" && output.route.threadId
+        ? this.laneForRoute(output.route)?.modelLabel ?? null : null;
+      return this.db.query("INSERT INTO outputs(id, source_id, route, physical_route, text, reply_to, picker, result_attachment, status, answer_model, lane_model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(output.id, output.sourceId, JSON.stringify(output.route), physicalRouteKey(output.route), output.text, replyTo ? JSON.stringify(replyTo) : null,
           output.picker ? JSON.stringify(output.picker) : null, attachment ? JSON.stringify(attachment) : null, output.status ? 1 : 0,
-          output.answerModel ?? null).changes === 1;
+          output.answerModel ?? null, laneModel).changes === 1;
     }).immediate();
   }
 
@@ -1792,7 +1797,7 @@ export class Store {
       if (!existing) {
         this.db.query("INSERT INTO lanes(id, route_key, generation, data, remote) VALUES (?, ?, ?, ?, ?)")
           .run(lane.id, routeKey(lane.route), lane.generation, laneData({
-            ...lane, engine: lane.engine ?? "omp", model: lane.model ? { provider: lane.model.provider, id: lane.model.id } : null,
+            ...lane, engine: lane.engine ?? "omp", model: lane.model ? { provider: lane.model.provider, id: lane.model.id } : null, modelLabel: null,
             modelReason: lane.modelReason?.trim() || null,
           }), lane.remote ? JSON.stringify(lane.remote) : null);
       }
@@ -1807,14 +1812,14 @@ export class Store {
     return row ? toLane(row) : null;
   }
 
-  bindAgySession(id: string, generation: number, sessionId: string, model: LaneModel | null): boolean {
+  bindAgySession(id: string, generation: number, sessionId: string, model: LaneModel | null, modelLabel?: string): boolean {
     if (!sessionId || model && (model.provider !== "agy" || !model.id)) throw new Error("Invalid ACP session identity");
     return this.db.transaction(() => {
       const lane = this.lane(id);
       if (!lane || lane.engine !== "agy" || lane.generation !== generation
         || lane.sessionId !== null && lane.sessionId !== sessionId) return false;
       return this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?")
-        .run(laneData({ ...lane, sessionId, model }), id, generation).changes === 1;
+        .run(laneData({ ...lane, sessionId, model, modelLabel: modelLabel ?? null }), id, generation).changes === 1;
     }).immediate();
   }
 
@@ -1828,13 +1833,14 @@ export class Store {
   }
 
   updateLane(id: string, generation: number, patch: Partial<Pick<Lane,
-    "workState" | "runtimeState" | "sessionId" | "pid" | "lastActivityAt" | "result" | "localOwner"
+    "workState" | "runtimeState" | "sessionId" | "pid" | "lastActivityAt" | "result" | "localOwner" | "modelLabel"
   >>): boolean {
     return this.db.transaction(() => {
       const lane = this.lane(id);
       if (!lane || lane.generation !== generation) return false;
       // Explicitly copy the contract whitelist; runtime callers cannot change identity.
-      for (const key of ["workState", "runtimeState", "sessionId", "pid", "lastActivityAt", "result", "localOwner"] as const) {
+      if (patch.sessionId !== undefined && patch.sessionId !== lane.sessionId) lane.modelLabel = null;
+      for (const key of ["workState", "runtimeState", "sessionId", "pid", "lastActivityAt", "result", "localOwner", "modelLabel"] as const) {
         if (patch[key] !== undefined) Object.assign(lane, { [key]: patch[key] });
       }
       return this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?")
@@ -1910,6 +1916,7 @@ export class Store {
       }
       if (!Number.isSafeInteger(lane.generation + 1)) throw new Error("Generation exhausted");
       lane.generation += 1;
+      lane.modelLabel = null;
       lane.runtimeState = "starting";
       lane.pid = null;
       this.db.query("UPDATE lanes SET generation = ?, data = ? WHERE id = ?")
@@ -1928,6 +1935,7 @@ export class Store {
       if (!lane || lane.generation !== generation || lane.model !== null || lane.modelReason !== null) return false;
       lane.model = { provider: model.provider, id: model.id };
       lane.modelReason = reason;
+      lane.modelLabel = null;
       return this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?")
         .run(laneData(lane), id, generation).changes === 1;
     }).immediate();
@@ -1962,6 +1970,7 @@ export class Store {
       lane.model = { provider: model.provider, id: model.id };
       lane.modelReason = reason;
       lane.modelPreset = preset;
+      lane.modelLabel = null;
       lane.modelPresetSnapshot = snapshot === null ? null : structuredClone(snapshot);
       this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?").run(laneData(lane), id, generation);
       for (const [key, value] of Object.entries(metadata)) this.setMeta(key, value);

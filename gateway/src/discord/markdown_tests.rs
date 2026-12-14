@@ -30,7 +30,7 @@ fn split_closes_and_reopens_a_code_fence_with_its_language() {
         "Intro paragraph.\n\n```rust\n{}\n```\nAfter.",
         code.join("\n")
     );
-    let footer = "\n\n-# agy:gemini-4-neon-high";
+    let footer = "\n\n-# head) agy:gemini-4-neon-high ▪︎ lane) omp:openai-codex/gpt-6.3-astra-high";
     let chunks = super::split(&Rendered::plain(&text), 120, 5, utf16(footer)).unwrap();
     assert!(chunks.len() > 2, "fixture must cross several boundaries");
     assert!(units(&chunks).iter().all(|units| *units <= 120));

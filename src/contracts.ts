@@ -306,6 +306,8 @@ export interface Lane {
   /** Null only for pre-selection records awaiting native-state adoption. */
   model: LaneModel | null;
   modelReason: string | null;
+  /** Last verified native selection, for display only; never execution authority. */
+  modelLabel?: string | null;
   /** Preset label at selection time, never a live link to mutable configuration. */
   modelPreset: ModelPreset | null;
   modelPresetSnapshot: LanePresetSnapshot | null;
@@ -407,6 +409,8 @@ export interface OutputRecord {
   readonly resultAttachment?: StagedResultAttachment;
   /** Engine/model observed for this answer, frozen before messenger delivery. */
   readonly answerModel?: string;
+  /** Bound lane selection frozen at the final Discord thread's outbox admission. */
+  readonly laneModel?: string;
   text: string;
   state: OutputState;
   remoteId: string | null;

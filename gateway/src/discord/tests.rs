@@ -596,10 +596,11 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
 
     let omp_model = "omp:openai-codex/gpt-6.3-astra-high";
     let agy_model = "agy:gemini-4-neon-high";
+    let lane_footer = format!("head) {agy_model} ▪︎ lane) {omp_model}");
     for (index, (text, model, expected)) in [
-        ("Answer", omp_model, format!("Answer\n\n-# {omp_model}")),
-        ("```rust\nlet value = 1;", agy_model, format!("```rust\nlet value = 1;\n```\n\n-# {agy_model}")),
-        ("Answer", "omp:custom/model_[v1]", "Answer\n\n-# omp:custom/model\\_\\[v1\\]".to_owned()),
+        ("Answer", omp_model, format!("Answer\n\n-# head) {omp_model}")),
+        ("```rust\nlet value = 1;", agy_model, format!("```rust\nlet value = 1;\n```\n\n-# head) {agy_model}")),
+        ("Answer", "omp:custom/model_[v1]", "Answer\n\n-# head) omp:custom/model\\_\\[v1\\]".to_owned()),
     ].into_iter().enumerate() {
         assert_eq!(hub.effect("send", &[json!({"id":format!("model-footer-{index}"),"route":route,
             "text":text,"answerModel":model})]).await.unwrap(), "700");
@@ -607,41 +608,52 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
         assert_eq!(body["content"], expected);
         assert_eq!(body["allowed_mentions"], rest::no_mentions());
     }
+    assert_eq!(hub.effect("send", &[json!({"id":"lane-footer","route":thread["input"]["route"],
+        "text":"Lane update","answerModel":agy_model,"laneModel":omp_model})]).await.unwrap(), "701");
+    assert_eq!(received(&mut observed, "/channels/90/messages").await["content"],
+        format!("Lane update\n\n-# {lane_footer}"));
+    assert_eq!(hub.effect("send", &[json!({"id":"unknown-head","route":route,
+        "text":"Answer","laneModel":omp_model})]).await.unwrap(), "700");
+    assert_eq!(received(&mut observed, "/channels/99/messages").await["content"], "Answer");
     let card = |text: &str| format!("```card\n{}\n```", json!({"root":"r","elements":{
         "r":{"type":"Card","props":{"description":text}}
     }}));
     let model = "omp:custom/model_[v1]";
+    let card_footer = format!("head) {model} ▪︎ lane) {agy_model}");
     assert_eq!(hub.effect("send", &[json!({"id":"model-card","route":route,
-        "text":format!("{}\n\n{}", card("First"), card("Second")),"answerModel":model})]).await.unwrap(), "700");
+        "text":format!("{}\n\n{}", card("First"), card("Second")),"answerModel":model,"laneModel":agy_model})]).await.unwrap(), "700");
     let body = received(&mut observed, "/channels/99/messages").await;
     assert_eq!(body["content"], "");
     assert_eq!(body["embeds"].as_array().unwrap().len(), 2);
     assert_eq!(body["embeds"][0]["footer"], Value::Null);
-    assert_eq!(body["embeds"][1]["footer"], json!({"text":model}));
+    assert_eq!(body["embeds"][1]["footer"], json!({"text":card_footer}));
     let full_card = format!("```card\n{}\n```", json!({"root":"r","elements":{
         "r":{"type":"Card","props":{"description":"d".repeat(4_000)},"children":["a","b"]},
         "a":{"type":"Field","props":{"label":"a","value":"x".repeat(999)}},
         "b":{"type":"Field","props":{"label":"b","value":"x".repeat(999)}}
     }}));
     assert_eq!(embeds::extract(&full_card, 0).1.len(), 1);
-    let (literal, cards) = embeds::extract(&full_card, model.encode_utf16().count());
+    let (literal, cards) = embeds::extract(&full_card, card_footer.encode_utf16().count());
     assert!(cards.is_empty(), "the model label counts against Discord's 6,000-unit embed budget");
     assert_eq!(literal, full_card);
     for label in ["other:model".to_owned(), "omp:".to_owned(), "agy:model\nforged".to_owned(),
         format!("omp:{}", "x".repeat(253))] {
         assert_eq!(hub.effect("send", &[json!({"id":"invalid-footer","route":route,
             "text":"Answer","answerModel":label})]).await.unwrap_err().certainty, "rejected");
+        assert_eq!(hub.effect("send", &[json!({"id":"invalid-lane-footer","route":route,
+            "text":"Answer","answerModel":agy_model,"laneModel":label})]).await.unwrap_err().certainty, "rejected");
     }
     assert!(observed.try_recv().is_err(), "invalid metadata must not start a Discord post");
     let edge = format!("segment 9 {}\nsegment 0 {}", "😀".repeat(900), "😀".repeat(80));
     assert!(edge.encode_utf16().count() <= 2_000);
     assert_eq!(hub.effect("send", &[json!({"id":"footer-boundary","route":route,
-        "text":edge,"answerModel":omp_model})]).await.unwrap(), "809");
+        "text":edge,"answerModel":agy_model,"laneModel":omp_model})]).await.unwrap(), "809");
     for part in 0..2 {
         let body = received(&mut observed, "/channels/99/messages").await;
         let content = body["content"].as_str().unwrap();
         assert!(content.encode_utf16().count() <= 2_000);
         assert_eq!(content.contains("-# "), part == 1, "the footer belongs only to the final part");
+        assert_eq!(content.ends_with(&format!("\n\n-# {lane_footer}")), part == 1);
         assert_eq!(content.matches('😀').count(), if part == 0 { 900 } else { 80 });
     }
     assert!(observed.try_recv().is_err());
@@ -654,7 +666,7 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
         .await;
     assert_eq!(send.unwrap_err().certainty, "uncertain");
     assert_eq!(received(&mut observed, "/channels/99/messages").await["content"],
-        format!("ambiguous\n\n-# {omp_model}"));
+        format!("ambiguous\n\n-# head) {omp_model}"));
     assert!(
         observed.try_recv().is_err(),
         "ambiguous REST effect must not be retried in the adapter"
@@ -674,7 +686,7 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
     let split = hub
         .effect(
             "send",
-            &[json!({"id":"split","route":route,"replyTo":reply,"answerModel":omp_model,
+            &[json!({"id":"split","route":route,"replyTo":reply,"answerModel":agy_model,"laneModel":omp_model,
                 "text":paragraphs(&["segment 1", "segment 2", "segment 3", "segment 4"])})],
         )
         .await
@@ -705,7 +717,7 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
         let content = body["content"].as_str().unwrap();
         assert!(content.starts_with(&format!("segment {}", part + 1)));
         assert!(content.encode_utf16().count() <= 2_000);
-        assert_eq!(content.ends_with(&format!("\n\n-# {omp_model}")), part == 3);
+        assert_eq!(content.ends_with(&format!("\n\n-# {lane_footer}")), part == 3);
         assert_eq!(body["nonce"], outputs::nonce("split", &physical, part));
         assert_eq!(body["enforce_nonce"], true);
         assert!(nonces.insert(body["nonce"].as_str().unwrap().to_owned()));
@@ -743,7 +755,7 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
     let partial = hub
         .effect(
             "send",
-            &[json!({"id":"partial","route":route,"answerModel":agy_model,
+            &[json!({"id":"partial","route":route,"answerModel":agy_model,"laneModel":omp_model,
                 "text":paragraphs(&["segment 5", "segment 6", "reject", "segment 7"])})],
         )
         .await
@@ -820,7 +832,7 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
     assert_eq!(
         hub.effect(
             "send",
-            &[json!({"id":"overflow","route":route,"replyTo":reply,"text":paragraphs(&labels),"answerModel":omp_model})],
+            &[json!({"id":"overflow","route":route,"replyTo":reply,"text":paragraphs(&labels),"answerModel":agy_model,"laneModel":omp_model})],
         )
         .await
         .unwrap(),
@@ -836,7 +848,7 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
         .expect("multipart payload_json part");
     assert_eq!(
         payload["content"],
-        format!("Full text is attached (exceeds Discord's message limit).\n\n-# {omp_model}")
+        format!("Full text is attached (exceeds Discord's message limit).\n\n-# {lane_footer}")
     );
     let name = format!("omp-{}.txt", outputs::nonce("overflow", &physical, 0));
     assert_eq!(payload["attachments"][0]["filename"], name);
@@ -845,9 +857,10 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
     assert_eq!(payload["message_reference"]["message_id"], "205");
     assert!(upload.contains(&format!("filename=\"{name}\"")));
     assert_eq!(upload.matches(omp_model).count(), 1, "model metadata does not alter the attached text");
+    assert_eq!(upload.matches(agy_model).count(), 1);
     assert!(observed.try_recv().is_err());
 
-    let result = json!({"id":"result-file","route":route,"replyTo":reply,"text":"","answerModel":agy_model});
+    let result = json!({"id":"result-file","route":route,"replyTo":reply,"text":"","answerModel":agy_model,"laneModel":omp_model});
     let file = |name: &str| crate::result_attachment::VerifiedResultAttachment {
         name: name.to_owned(), bytes: b"\0BC\n".to_vec(),
     };
@@ -859,7 +872,7 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
         .find_map(|line| serde_json::from_str(line).ok())
         .expect("result file payload");
     assert_eq!(payload["attachments"][0]["filename"], "result.bin");
-    assert_eq!(payload["content"], format!("-# {agy_model}"));
+    assert_eq!(payload["content"], format!("-# {lane_footer}"));
     assert_eq!(payload["message_reference"]["message_id"], "205");
     assert!(multipart.contains("filename=\"result.bin\"\r\n\r\n\0BC\n"));
     assert_eq!(

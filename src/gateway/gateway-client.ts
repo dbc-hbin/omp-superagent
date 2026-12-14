@@ -257,7 +257,7 @@ class GatewayMessenger implements GatewayHeadMessenger {
     // itself so its original attempt fingerprint can still be reconciled.
     const { payload } = resultAttachment;
     return this.effect("send", [{
-      id: output.id, route: output.route, text: output.text, replyTo: output.replyTo, answerModel: output.answerModel,
+      id: output.id, route: output.route, text: output.text, replyTo: output.replyTo, answerModel: output.answerModel, laneModel: output.laneModel,
       resultAttachment: "data" in payload ? { name: payload.name, legacy: true } : payload,
     }], id);
   }

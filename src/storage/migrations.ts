@@ -36,7 +36,7 @@ const SCHEMA = `
     source_id TEXT NOT NULL, route TEXT NOT NULL, physical_route TEXT, text TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending'
       CHECK(state IN ('pending','sending','sent','uncertain','failed')),
-    remote_id TEXT, error TEXT, reply_to TEXT, picker TEXT, result_attachment TEXT, edit_of TEXT, answer_model TEXT,
+    remote_id TEXT, error TEXT, reply_to TEXT, picker TEXT, result_attachment TEXT, edit_of TEXT, answer_model TEXT, lane_model TEXT,
     status INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS outputs_queue ON outputs(state, sequence);
@@ -60,7 +60,7 @@ export function initializeDatabase(db: Database): void {
   db.run(SCHEMA);
   for (const [table, additions] of Object.entries({
     lanes: { remote: "TEXT" },
-    outputs: { reply_to: "TEXT", picker: "TEXT", result_attachment: "TEXT", edit_of: "TEXT", status: "INTEGER NOT NULL DEFAULT 0", physical_route: "TEXT", answer_model: "TEXT" },
+    outputs: { reply_to: "TEXT", picker: "TEXT", result_attachment: "TEXT", edit_of: "TEXT", status: "INTEGER NOT NULL DEFAULT 0", physical_route: "TEXT", answer_model: "TEXT", lane_model: "TEXT" },
   })) {
     const columns = new Set(db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(column => column.name));
     for (const [name, type] of Object.entries(additions))

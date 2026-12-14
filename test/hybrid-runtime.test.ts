@@ -271,6 +271,8 @@ test("four HEAD/lane engine combinations keep owner intake and lane results with
     await until(() => f.store.input("followup-" + headEngine + laneEngine)?.state === "done", "Follow-up settlement");
     expect(f.store.output("followup-" + headEngine + laneEngine + ":answer")?.answerModel).toBe(headEngine === "agy"
       ? "agy:fixture-agy" : `omp:${executionModel.provider}/${executionModel.id}-high`);
+    expect(f.store.output("followup-" + headEngine + laneEngine + ":answer")?.laneModel).toBe(laneEngine === "agy"
+      ? "agy:fixture-agy" : `omp:${executionModel.provider}/${executionModel.id}-high`);
     expect(f.errors).toEqual([]);
   }
 }, 15_000);
