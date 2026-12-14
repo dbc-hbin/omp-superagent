@@ -5,6 +5,11 @@ Worktree: `/Users/hanbinnoh/Documents/omp-superagent-debloat`
 Branch: `debloat/moonshot-20261213`
 Implementation baseline: `70848579f119943b255ceb55d5bad56d9aa2c2b8`
 
+This is the historical hybrid implementation record. The later
+[AGY memory review](review-agy-memory-2026-12-14.md) supersedes its free-form
+`/head` behavior and AGY memory limitation; the current design is
+[AGY engines](design/agy-engines.md).
+
 ## Delivered behavior
 
 The Gateway owns one coordinator independently of the native HEAD process.

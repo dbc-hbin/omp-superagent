@@ -56,7 +56,7 @@ const shellEscape = /(?<!\\)(?:\\\\)*\\[ \t]*$/u;
 const shellHereDoc = /^<<(-?)[ \t]*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|\\?([\w.-]+))(?=\s|[;&|<>]|$)/u;
 const shellPrompt = /^[ \t]*[$%❯][ \t]+/u;
 const shellSecondaryPrompt = /^ {0,3}>[ \t]/u;
-const routingHeader = /^\s*\/(?:new|head)(?:[ \t]+|$)/u;
+const routingHeader = /^\s*\/new(?:[ \t]+|$)/u;
 const lineWhitespace = /[\s\p{Cc}\p{Cf}]+/gu;
 const aliases = new Map([
   ["로그인", "login"], ["signin", "login"], ["로그아웃", "logout"], ["인증", "authentication"], ["auth", "authentication"],
@@ -126,7 +126,7 @@ function filterOwnerProse(text: string, syntax: string, preserveHeader: boolean)
     if (/^ {0,3}>>>(?:\s|$)/u.test(line)) break;
     const visible = projected[index] ?? "";
     // Preserve the placement grammar for the controller, but still scan for
-    // shell pasted after an intact /new or /head prefix on this line.
+    // shell pasted after an intact /new prefix on this line.
     const header = preserveHeader && !shellContinued ? routingHeader.exec(visible)?.[0] : undefined;
     if (preserveHeader && !shellContinued && /^\s*cwd:/u.test(visible)) {
       lines.push(visible);

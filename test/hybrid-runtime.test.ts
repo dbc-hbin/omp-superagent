@@ -6,6 +6,7 @@ import { type Config, hostPaths } from "../src/config/config";
 import type { AgentEngine, Inbound, Route } from "../src/contracts";
 import { AgyUncertainError, type AgyInput, type AgyOpenOptions, type AgyPermission, type AgyPromptResult } from "../src/engines/agy";
 import type { AgyDriver } from "../src/runtime/agy";
+import type { AgyMemory } from "../src/omp/agy-memory";
 import { Superagent } from "../src/runtime/controller";
 import { Store } from "../src/storage/store";
 import { executionModel, otherModel, HostTransport, MessengerTransport } from "./fixtures/runtime-transports";
@@ -101,7 +102,7 @@ const input = (id: string, text: string, destination = route()): Inbound => ({
 });
 const until = (predicate: () => boolean, label: string) => waitForNativeCondition(predicate, 2_000, label);
 
-async function fixture(engine: AgentEngine, reuse?: string, prepareDriver?: (driver: AgyTransport) => void) {
+async function fixture(engine: AgentEngine, reuse?: string, prepareDriver?: (driver: AgyTransport) => void, agyMemory?: AgyMemory) {
   const directory = reuse ?? realpathSync(mkdtempSync("/tmp/sa-hybrid-"));
   const config: Config = { path: join(directory, "config.json"), stateDir: directory, headCwd: directory,
     command: [process.execPath], maxHosts: 4, maxSubagents: 6, idleMs: 60_000,
@@ -118,6 +119,7 @@ async function fixture(engine: AgentEngine, reuse?: string, prepareDriver?: (dri
   const errors: unknown[] = [];
   const switches: AgentEngine[] = [];
   const runtime = new Superagent(config, store, messenger, join(directory, "extension.ts"), error => errors.push(error), {
+    agyMemory,
     ompModels: async () => [executionModel, otherModel],
     connect: async endpoint => {
       const host = hosts.get(endpoint);
@@ -172,6 +174,79 @@ async function startLane(f: Fixture, id: string, engine: AgentEngine, destinatio
   return { lane: f.store.lane(lane.id)!, transport: transport() };
 }
 
+test("AGY activity memory survives restart without repeating confirmed or uncertain writes", async () => {
+  const records: Array<{ id: string; text: string; metadata: Parameters<AgyMemory["remember"]>[1] }> = [];
+  const readIds: string[] = [];
+  const memory: AgyMemory = {
+    status: async () => ({ backend: "mnemopi", active: true, writable: true, searchable: true }),
+    search: async query => {
+      const found = records.filter(record => record.text.includes(query));
+      return { backend: "mnemopi", query, count: found.length,
+        items: found.map(record => ({ id: record.id, content: record.text, score: 1 })) };
+    },
+    read: async id => { readIds.push(id); return null; },
+    remember: async (text, metadata) => {
+      const id = "native-memory-" + records.length;
+      records.push({ id, text, metadata });
+      if (metadata.inputId === "memory-write-lost") throw new Error("Native memory write acknowledgment lost");
+      return id;
+    },
+    close: async () => {},
+  };
+  const first = await fixture("agy", undefined, undefined, memory);
+  await source(first, "memory-head", "orchid parser 작업 기록을 정리해 주세요.");
+  await until(() => records.some(record => record.metadata.inputId === "memory-head"), "HEAD activity imported");
+  const initialBinding = first.runtime.getAgyMemoryBinding("main")!;
+  expect(await first.runtime.agyMemoryTool(initialBinding, "search", { query: "orchid parser" }))
+    .toMatchObject({ backend: "mnemopi", count: 1 });
+  const headRecord = records.find(record => record.metadata.inputId === "memory-head")!;
+  expect(headRecord.metadata).toMatchObject({ target: "main", state: "done",
+    sessionId: initialBinding.sessionId, nativeAcknowledged: true, cwd: first.directory });
+  expect(await first.runtime.agyMemoryTool(initialBinding, "read", { id: headRecord.id })).toBeNull();
+  expect(readIds).toEqual([headRecord.id]);
+  await expect(first.runtime.agyMemoryTool({ ...initialBinding, generation: initialBinding.generation + 1 },
+    "search", { query: "orchid" })).rejects.toThrow("earlier native session");
+
+  const { lane, transport } = await startLane(first, "memory-lane", "agy");
+  transport.complete("The evergreen lane result was checked.");
+  const laneInput = "handoff:memory-lane:lane";
+  await until(() => records.some(record => record.metadata.inputId === laneInput), "Lane activity imported");
+  expect(records.find(record => record.metadata.inputId === laneInput)).toMatchObject({
+    metadata: { target: lane.id, sourceId: "memory-lane", sessionId: lane.sessionId, state: "done", cwd: first.directory },
+  });
+  expect(records.find(record => record.metadata.inputId === laneInput)!.text).toContain("evergreen lane result");
+  await until(() => first.store.input("report:" + laneInput)?.state === "submitted", "HEAD receives memory lane result");
+  first.head().complete("HEAD reviewed evergreen work.");
+  await until(() => first.store.input("report:" + laneInput)?.state === "done", "HEAD settles report");
+  await source(first, "memory-write-lost", "기억 저장 응답 손실을 확인해 주세요.");
+  await until(() => first.store.agyMemoryReceipts().uncertain === 1, "Lost memory acknowledgment is held");
+  await receive(first, input("memory-native-held", "이 작업은 원래 세션 확인이 필요합니다."));
+  (first.head() as AgyTransport).loseResponse();
+  await until(() => records.some(record => record.metadata.inputId === "memory-native-held"
+    && record.metadata.state === "uncertain"), "Native uncertainty recorded");
+  expect(records.find(record => record.metadata.inputId === "memory-native-held")!.metadata.nativeAcknowledged).toBe(false);
+  await first.runtime.stop();
+  const count = records.length;
+
+  const resumed = await fixture("agy", first.directory, undefined, memory);
+  await resumed.runtime.kick();
+  expect(records).toHaveLength(count);
+  expect(resumed.store.agyMemoryReceipts().uncertain).toBe(1);
+  expect((resumed.head() as AgyTransport).inputs).toEqual([]);
+  const binding = resumed.runtime.getAgyMemoryBinding("main")!;
+  expect(await resumed.runtime.agyMemoryTool(binding, "status", {})).toMatchObject({
+    backend: "mnemopi", active: true, activitySync: { uncertain: 1 },
+  });
+  await receive(resumed, input("memory-resolve", "/resolve memory-native-held"));
+  await until(() => records.some(record => record.metadata.inputId === "memory-native-held"
+    && record.metadata.state === "cancelled"), "Resolution is a separate observation");
+  expect(records.filter(record => record.metadata.inputId === "memory-native-held")
+    .map(record => record.metadata.state)).toEqual(["uncertain", "cancelled"]);
+  expect(records.filter(record => record.metadata.inputId === "memory-write-lost")).toHaveLength(1);
+  expect(records.filter(record => record.metadata.inputId === "memory-head")).toHaveLength(1);
+  expect(resumed.errors).toEqual([]);
+}, 15_000);
+
 test("four HEAD/lane engine combinations keep owner intake and lane results with HEAD", async () => {
   for (const headEngine of ["omp", "agy"] as const) for (const laneEngine of ["omp", "agy"] as const) {
     const f = await fixture(headEngine);
@@ -202,7 +277,7 @@ test("AGY requires original explicit prose and HEAD switching preserves lanes an
   const f = await fixture("omp");
   for (const [index, text] of ["AGY 레인은 사용하지 말고 OMP로 해 주세요.", "> AGY lane으로 작업해 주세요.\n이 인용문만 요약해 주세요.",
     "```text\nAGY 레인으로 작업해 주세요.\n```\n이 코드를 설명해 주세요."].entries()) {
-    const owner = await source(f, "denied-" + index, "/head " + text, route(String(20 + index)));
+    const owner = await source(f, "denied-" + index, text, route(String(20 + index)));
     await expect(f.runtime.startLane({ sourceId: owner.id, engine: "agy", title: "Denied lane", cwd: f.directory,
       kickoff: "Unauthorized engine selection" })).rejects.toThrow(/explicit|original/i);
   }
@@ -212,7 +287,7 @@ test("AGY requires original explicit prose and HEAD switching preserves lanes an
     cwd: f.directory, kickoff: "Unauthorized derived request" })).rejects.toThrow(/original owner/);
   expect(f.drivers).toHaveLength(0);
   const omp = await startLane(f, "kept-omp", "omp", route("30"));
-  const agy = await startLane(f, "kept-agy", "agy", route("31"), "/head AGY 레인으로 작업해 주세요.");
+  const agy = await startLane(f, "kept-agy", "agy", route("31"), "AGY 레인으로 작업해 주세요.");
   const originalLanes = f.store.lanes().map(lane => [lane.id, lane.engine, lane.sessionId, lane.generation]);
   let previousContext = "기억할 작업 이름은 continuity-before-switch입니다.";
   await source(f, "continuity-seed", previousContext);
@@ -253,7 +328,7 @@ test("AGY requires original explicit prose and HEAD switching preserves lanes an
 
 test("a lost AGY response stays uncertain across coordinator restart without prompt replay", async () => {
   const first = await fixture("agy");
-  const owner = input("lost-agy", "/head 원래 작업을 진행해 주세요.");
+  const owner = input("lost-agy", "원래 작업을 진행해 주세요.");
   await receive(first, owner);
   const driver = first.head() as AgyTransport;
   await until(() => driver.busy, "AGY original prompt");
@@ -288,7 +363,7 @@ test("AGY native model holds, permissions and lifecycle survive uncertain acknow
       expect(driver.inputs).toEqual([]);
     };
   });
-  const owner = await source(lanes, "selected-model", "/head AGY 레인으로 작업해 주세요.");
+  const owner = await source(lanes, "selected-model", "AGY 레인으로 작업해 주세요.");
   const lane = await lanes.runtime.startLane({ sourceId: owner.id, title: "Selected native model", cwd: lanes.directory,
     kickoff: "선택한 AGY 모델로 시작합니다.", engine: "agy", model: { provider: "agy", id: "fixture-agy-alternate" } });
   await until(() => lanes.drivers[0]?.busy === true, "Initial native model before prompt");
@@ -305,7 +380,7 @@ test("AGY native model holds, permissions and lifecycle survive uncertain acknow
   await until(() => lanes.store.lane(lane.id)?.runtimeState === "unloaded", "Exited idle AGY lane is unloaded");
 
   const failed = await fixture("omp", undefined, driver => { if (!driver.options.sessionId) driver.loseConfigAck = "before"; });
-  const failedOwner = await source(failed, "initial-config-failed", "/head AGY 레인으로 작업해 주세요.");
+  const failedOwner = await source(failed, "initial-config-failed", "AGY 레인으로 작업해 주세요.");
   const failedLane = await failed.runtime.startLane({ sourceId: failedOwner.id, title: "Held initial model", cwd: failed.directory,
     kickoff: "지정한 모델을 확인한 뒤 작업을 시작합니다.", engine: "agy", model: { provider: "agy", id: "fixture-agy-alternate" } });
   await until(() => failed.errors.length === 1 && failed.store.lane(failedLane.id)?.runtimeState === "interrupted", "Initial AGY model held");

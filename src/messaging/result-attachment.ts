@@ -72,7 +72,7 @@ export function readResultAttachmentDirective(input: Inbound, destination: "loca
   const kind = workerPlacementDirectiveKind(text);
   const placement = kind ? readWorkerPlacementDirective(input) : null;
   if (kind && !placement) return null;
-  const request = placement ? text.slice(placement.end) : text.trimStart().replace(/^\/(?:head|new)(?:\s+|$)/, "");
+  const request = placement ? text.slice(placement.end) : text.trimStart().replace(/^\/new(?:\s+|$)/, "");
   const body = placement ? request : request.replace(/^cwd:[ \t]*[^\r\n]*\r?\n/i, "");
   const match = /^([ \t]*attach:[ \t]+)([^\r\n]+)\r?(?:\n|$)/i.exec(body);
   if (!match) return null;
@@ -183,8 +183,8 @@ export function pruneResultAttachments(stateDir: string): void {
 export const resultAttachToolDefinition = {
     name: RESULT_ATTACH_TOOL, label: "Attach a requested result file", approval: "exec" as const, loadMode: "essential" as const,
     description: "Queue one native file attachment only when the current original owner message has a leading "
-      + "`attach: workspace/relative-path.ext` line (after optional `/head`, `/new` or `cwd:` addressing). "
-      + "For `/head worker-current: WORKER_ID REPO_ID [SUBDIR]`, the owner can add that `attach:` line immediately below "
+      + "`attach: workspace/relative-path.ext` line (after optional `/new` or `cwd:` addressing). "
+      + "For `worker-current: WORKER_ID REPO_ID [SUBDIR]`, the owner can add that `attach:` line immediately below "
       + "the header in the same message; only the selected worker lane can attach that file. "
       + "Use the Original source ID and exact relative path after the file exists. Call result_attach directly so the lane's "
       + "execution can be verified; do not wrap it in eval, bash or write. Never use an edit, application invocation without "

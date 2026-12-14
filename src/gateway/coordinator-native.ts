@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import type { Config } from "../config/config";
 import type { LaneModel, StorePort } from "../contracts";
@@ -6,6 +7,7 @@ import type { HeadServiceOperation } from "../omp/head-services";
 import { parseNativeLaunch } from "../omp/native-launch-profile";
 import type { NativeModel, NativePresetChoices, NativePresetManager } from "../omp/native-presets";
 import type { createWorkerMemorySync } from "../omp/worker-memory-notes";
+import type { AgyMemory } from "../omp/agy-memory";
 
 export interface CoordinatorNativeHead {
   readonly sessionId: string;
@@ -19,12 +21,13 @@ export interface CoordinatorNativeOptions {
 
 export interface CoordinatorNative {
   readonly presets: NativePresetManager;
+  readonly agyMemory: AgyMemory;
   availableModels(): Promise<NativeModel[]>;
   inspectModels(selectors?: readonly string[]): Promise<unknown>;
   initializePresets(choices: NativePresetChoices): ReturnType<NativePresetManager["initialize"]>;
   readonly syncWorkerMemory: ReturnType<typeof createWorkerMemorySync>;
   refreshModels(): Promise<void>;
-  close(): void;
+  close(): Promise<void>;
 }
 
 interface NativeHeadModels {
@@ -42,12 +45,12 @@ export async function createCoordinatorNative(config: Config, store: Pick<StoreP
   // Native profile selection must precede settings/discovery imports that load dotenv.
   const launch = await parseNativeLaunch([...config.command.slice(1), "--cwd", config.headCwd]);
   const [{ Settings }, { ModelRegistry }, { discoverSessionAuthStorage }, resolver,
-    { NativePresetManager }, { createWorkerMemorySync }] = await Promise.all([
+    { NativePresetManager }, { createWorkerMemorySync }, { createAgyMemory }] = await Promise.all([
     import("@oh-my-pi/pi-coding-agent/config/settings"),
     import("@oh-my-pi/pi-coding-agent/config/model-registry"),
     import("@oh-my-pi/pi-coding-agent/session/auth-broker-config"),
     import("@oh-my-pi/pi-coding-agent/config/model-resolver"),
-    import("../omp/native-presets"), import("../omp/worker-memory-notes"),
+    import("../omp/native-presets"), import("../omp/worker-memory-notes"), import("../omp/agy-memory"),
   ]);
   const settings = await Settings.loadReadOnly({ cwd: config.headCwd, agentDir: launch.launchAgentDir, configFiles: launch.config });
   const auth = await discoverSessionAuthStorage(launch.launchAgentDir, { settings, cwd: config.headCwd });
@@ -59,6 +62,9 @@ export async function createCoordinatorNative(config: Config, store: Pick<StoreP
   };
   try {
     const registry = new ModelRegistry(auth, join(launch.launchAgentDir, "models.yml"), { settings });
+    const memorySession = "superagent-memory-" + createHash("sha256").update(config.stateDir).digest("hex").slice(0, 24);
+    const agyMemory = createAgyMemory(settings, launch.launchAgentDir, () => registry.hasConcreteAuth("openrouter")
+      ? registry.resolver("openrouter", { sessionId: memorySession }) : undefined);
     const refreshModels = async () => {
       assertOpen();
       await settings.reloadFromDisk();
@@ -133,9 +139,12 @@ export async function createCoordinatorNative(config: Config, store: Pick<StoreP
       };
     });
     return {
-      presets, availableModels, inspectModels, refreshModels, syncWorkerMemory,
+      presets, agyMemory, availableModels, inspectModels, refreshModels, syncWorkerMemory,
       initializePresets: choices => { assertOpen(); return presets.initialize(choices, store); },
-      close() { if (!closed) { closed = true; auth.close(); } },
+      async close() {
+        closed = true;
+        try { await agyMemory.close(); } finally { auth.close(); }
+      },
     };
   } catch (error) { auth.close(); throw error; }
 }

@@ -80,6 +80,7 @@ import { applySoulUpdate, replyVoiceProfile, soulSourceId, soulUpdateIntent } fr
 import type { AgentEngine } from "../contracts";
 import { ownerRoutingProse } from "../routing/topic-history";
 import { AgyRuntime, type AgyLive, type AgyRuntimeAdapters } from "./agy";
+import type { AgyMemoryArguments, AgyMemoryBinding, AgyMemoryOperation } from "../gateway/coordinator-tools";
 
 const key = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 24);
 const restoreModelKey = (id: string) => `lane-model:${id}:restore-boundary`;
@@ -447,7 +448,7 @@ interface HeadRoutingHint {
   evidence?: string | null;
 }
 
-/** One controller for durable coordination; OMP remains the execution/transcript owner. */
+/** One controller for durable coordination; each engine owns its native execution and transcript. */
 export class Superagent {
   private readonly agy: AgyRuntime;
   private engineSwitch?: Promise<void>;
@@ -598,6 +599,35 @@ export class Superagent {
       epoch: head.generation, ...("nativePid" in head && head.nativePid ? { pid: head.nativePid } : {}) } : null;
   }
 
+  getAgyMemoryBinding(target: string): AgyMemoryBinding | null {
+    const live = this.agy.live.get(target);
+    return !this.stopped && live && this.agy.current(live)
+      ? { target, generation: live.generation, sessionId: live.sessionId } : null;
+  }
+
+  async agyMemoryTool(binding: AgyMemoryBinding, operation: AgyMemoryOperation, params: AgyMemoryArguments): Promise<unknown> {
+    const current = this.getAgyMemoryBinding(binding.target);
+    if (!current || current.sessionId !== binding.sessionId || current.generation !== binding.generation)
+      throw new Error("AGY memory access belongs to an earlier native session");
+    const memory = this.adapters.agyMemory;
+    if (!memory) throw new Error("Configured Mnemopi memory is unavailable");
+    switch (operation) {
+      case "status": {
+        const status = await memory.status();
+        if (this.stopped) throw new Error("Coordinator stopped while reading memory status");
+        const saved = this.store.getMeta("agy:memory:status");
+        const activitySync = saved ? JSON.parse(saved) : null;
+        if (activitySync && activitySync.revision !== (this.store.getMeta("agy:memory:revision") ?? "0")) {
+          activitySync.pending = true;
+          if (activitySync.status === "synced") activitySync.status = "pending";
+        }
+        return { ...status, activitySync };
+      }
+      case "search": return memory.search(params.query!, { signal: this.stopSignal.signal });
+      case "read": return memory.read(params.id!);
+    }
+  }
+
   async nativeHeadService(operation: string, args: unknown = {}): Promise<unknown> {
     const head = this.live.get("main");
     if (this.headEngine() !== "omp" || !head || !this.current(head)) throw new Error("Native OMP HEAD service is unavailable");
@@ -730,7 +760,7 @@ export class Superagent {
     const source = this.store.input(sourceId);
     if (!source || this.store.getMeta(`user-source:${sourceId}`) !== "true" || writtenOwnerControlBlocked(source))
       throw new Error("An AGY lane requires an explicit original owner request");
-    const prose = ownerRoutingProse(transportRoutingProse(source).replace(/^\s*\/head(?:\s+|$)/u, ""));
+    const prose = ownerRoutingProse(transportRoutingProse(source));
     const selected = prose.split(/\r?\n/).some(line =>
       /(?:\bagy\b|\bantigravity\b|안티그래비티)\s*(?:엔진\s*)?(?:레인|워커|lane\b|worker\b)/iu.test(line)
       && !/(?:쓰지|사용하지|열지|보내지|만들지|금지|하지\s*마|\b(?:do not|don't|never)\b)/iu.test(line));
@@ -3108,7 +3138,7 @@ export class Superagent {
     const observation = !commandBlocked && !editEvent && !selection && !input.text.trimStart().startsWith("/")
       && isObservationRequest(transportRoutingProse(input));
     const headAddressed = observation || !commandBlocked
-      && (prModeArgument(input.text) !== null || /^\/head(?:\s|$)/.test(input.text.trimStart()));
+      && (prModeArgument(input.text) !== null || workerPlacementDirectiveKind(input.text) !== null);
     const request = topicRequest(placement);
     const historyText = commandBlocked ? "" : this.routingRequestText(input);
     const slackChoice = input.route.platform === "slack" && /^!choose(?:\s|$)/u.test(input.text.trim());
@@ -3117,7 +3147,7 @@ export class Superagent {
     const discordEdit = input.route.platform === "discord" && editEvent;
     const slackEdit = input.route.platform === "slack" && editEvent;
     const query = !selection && !discordEdit && !slackEdit && !headAddressed && !codeHandledControl(input.text, input.route.platform)
-      && candidate && !this.store.input(input.id)
+      && candidate && !this.boundLane(input.route) && !this.store.input(input.id)
       && !(input.messageId && this.store.firstAdmittedMessage(input.route, input.messageId))
       && !(input.reply && this.store.repliedTopicWorkspace(input.route, input.reply.messageId))
       && !(replyId && this.store.sentOutputForMessage(replyRoute, replyId)?.id.endsWith(":workspace")) ? candidate : null;
@@ -3611,7 +3641,6 @@ export class Superagent {
   private requestText(input: Inbound, ownerPlacement?: string): string {
     if (input.discordPeerBotId !== undefined || writtenOwnerControlBlocked(input)) return input.text;
     const placement = ownerPlacement ?? (this.store.getMeta(`user-source:${input.id}`) === "true" ? placementText(input) : input.text);
-    if (/^\/head(?:\s|$)/.test(placement.trimStart())) return placement.trimStart().replace(/^\/head(?:\s|$)/, "");
     return topicRequest(placement).text;
   }
 
@@ -3697,10 +3726,6 @@ export class Superagent {
     if (extra && this.store.getMeta(`user-source:${input.id}`) === "true") {
       this.store.settle(input.id, "cancelled", { id: `${input.id}:control`,
         text: `${input.route.platform === "slack" ? "!" : "/"}${extra[1]} 명령은 인자 없이 사용해 주세요. 아무 작업도 변경하지 않았습니다.` });
-      return true;
-    }
-    if (command === "/head") {
-      this.store.settle(input.id, "done", { id: `${input.id}:control`, text: "/head 요청 내용 — 주제 간 조정이나 전역 헤드의 직접 작업을 요청합니다." });
       return true;
     }
     if (command === "/resume" && this.store.getMeta(`user-source:${input.id}`) === "true"
@@ -3956,8 +3981,8 @@ export class Superagent {
       || (requestedDirectory !== undefined && (!("workerDirectory" in directive) || requestedDirectory !== directive.workerDirectory))
       || (requestedCurrent && (!("repoId" in directive) || requestedCurrent.repoId !== directive.repoId || requestedCurrent.subdir !== directive.subdir))) {
       if (kind === "worker-path" || requestedDirectory !== undefined)
-        throw new Error("Worker-path placement requires the matching original owner directive: /head worker-path: WORKER_ID <absolute or home-relative path, or --empty>");
-      throw new Error("Worker-current placement requires the matching original owner directive: /head worker-current: WORKER_ID REPO_ID [SUBDIR]");
+        throw new Error("Worker-path placement requires the matching original owner directive: worker-path: WORKER_ID <absolute or home-relative path, or --empty>");
+      throw new Error("Worker-current placement requires the matching original owner directive: worker-current: WORKER_ID REPO_ID [SUBDIR]");
     }
     return directive;
   }
@@ -7120,9 +7145,13 @@ export class Superagent {
 
   private async applyHeadControl(input: InputRecord, command: HeadCommand, earlierMain: boolean, stopTarget?: string): Promise<void> {
     if (command.name === "head") {
+      if (command.argument !== "omp" && command.argument !== "agy") {
+        this.controlReply(input, "/head omp 또는 /head agy로 HEAD 엔진을 선택해 주세요. 일반 요청은 명령어 없이 메시지로 보내면 됩니다.", "cancelled");
+        return;
+      }
       if (this.engineSwitch) return;
       if (!this.headEngineIdle()) return;
-      this.engineSwitch = this.switchEngine(input, command.argument as AgentEngine).finally(() => { this.engineSwitch = undefined; });
+      this.engineSwitch = this.switchEngine(input, command.argument).finally(() => { this.engineSwitch = undefined; });
       await this.engineSwitch;
       return;
     }
@@ -7841,7 +7870,9 @@ export class Superagent {
   }
 
   async kick(): Promise<void> {
-    if (!this.ready || this.stopped || this.headRotationHeld()) return;
+    if (!this.ready || this.stopped) return;
+    this.agy.syncMemory();
+    if (this.headRotationHeld()) return;
     await this.reconcileRestart();
     await this.priorityTail.catch(this.report);
     await this.headStopCompletion.catch(this.report);

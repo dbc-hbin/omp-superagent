@@ -20,7 +20,7 @@ let unownedStore: CoordinatorStore | undefined;
 let runtimeStopping: Promise<void> | undefined;
 let stopping: Promise<void> | undefined;
 let closeTools: (() => Promise<void>) | undefined;
-let closeNative: (() => void) | undefined;
+let closeNative: (() => Promise<void>) | undefined;
 const report = (error: unknown) => console.error("Coordinator:", error instanceof Error ? error.message : String(error));
 const stopRuntime = () => runtime ? runtimeStopping ??= runtime.stop() : Promise.resolve();
 const stop = () => stopping ??= (async () => {
@@ -68,6 +68,8 @@ try {
   const bridge = await startCoordinatorTools(config, {
     runtime: () => runtime,
     currentHead: () => runtime?.getHeadBinding() ?? null,
+    currentAgy: target => runtime?.getAgyMemoryBinding(target) ?? null,
+    memory: (binding, operation, params) => runtime!.agyMemoryTool(binding, operation, params),
     nativeServices: binding => ({
       sessionId: binding.sessionId,
       inspectModels: (selectors, engine) => engine === "agy" ? Promise.resolve(runtime!.inspectAgyModels()) : native.inspectModels(selectors),
@@ -89,7 +91,6 @@ try {
   closeTools = bridge.close;
   shutdown.signal.throwIfAborted();
   let initialAttachment = true;
-  let agyEpoch: number | undefined;
   runtime = new Superagent(config, store, messenger, fileURLToPath(new URL("./lane-extension.ts", import.meta.url)), report, {
     connect: async path => {
       const initialHead = initialAttachment && path === hostPaths(config, "main").socketPath;
@@ -112,10 +113,8 @@ try {
       for (const name of Object.keys(env)) if (name.startsWith("OMP_SUPERAGENT_")) delete env[name];
       const command = Bun.which("agy");
       if (!command) throw new Error("Install and authenticate the native AGY CLI before selecting it");
-      if (id !== "main") return { command: [command, "acp", "--process-per-session"], env };
-      if (agyEpoch !== undefined) bridge.revokeAgyHeadMcp(agyEpoch);
-      agyEpoch = epoch;
-      return { command: [command, "acp", "--process-per-session"], env, mcpServers: [bridge.agyHeadMcp(epoch)] };
+      bridge.revokeAgyMcp(id);
+      return { command: [command, "acp", "--process-per-session"], env, mcpServers: [bridge.agyMcp(id, epoch)] };
     },
     switchHeadEngine: engine => messenger.switchHeadEngine(engine),
     headReady: () => messenger.reannounceReady(),
@@ -127,9 +126,12 @@ try {
     presetRolePaths: () => native.presets.watchedPaths(),
     persistPreset: selection => native.presets.persistSelection(selection),
     syncWorkerMemory: native.syncWorkerMemory,
+    agyMemory: native.agyMemory,
     topicMemory: {
-      status: async () => await runtime!.nativeHeadService("memory_status") as Awaited<ReturnType<MemoryRuntimeContext["status"]>>,
-      search: async query => await runtime!.nativeHeadService("memory_search", { query }) as Awaited<ReturnType<MemoryRuntimeContext["search"]>>,
+      status: async () => runtime!.headEngine() === "agy" ? native.agyMemory.status()
+        : await runtime!.nativeHeadService("memory_status") as Awaited<ReturnType<MemoryRuntimeContext["status"]>>,
+      search: async query => runtime!.headEngine() === "agy" ? native.agyMemory.search(query)
+        : await runtime!.nativeHeadService("memory_search", { query }) as Awaited<ReturnType<MemoryRuntimeContext["search"]>>,
     },
     readHeadQuota: async (failure, sessionId, signal) => {
       signal.throwIfAborted();

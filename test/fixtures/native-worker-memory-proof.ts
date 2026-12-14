@@ -109,7 +109,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     );
     expect(imported.all()).toEqual([]);
 
-    await send(f.startId, `/head worker-path: ${workerId} ${options.directory}\nStore the project fixture facts. ${f.start}`);
+    await send(f.startId, `worker-path: ${workerId} ${options.directory}\nStore the project fixture facts. ${f.start}`);
     const entered = join(workerMarker, f.entered);
     await wait(() => {
       const launch = done.get(startId)?.state;

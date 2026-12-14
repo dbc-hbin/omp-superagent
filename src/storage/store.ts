@@ -306,6 +306,54 @@ export class Store {
       route.guildId, route.channelId, route.threadId, route.topicId ?? null, physicalRouteKey(route), route.topicId ?? null).reverse();
   }
 
+  /** Existing AGY receipts are the backlog; memory never owns or replays execution. */
+  pendingAgyMemory(limit = 32) {
+    const rows = this.db.query<InputRow & { memory_key: string; session_id: string; cwd: string | null; model: string | null;
+      stop_reason: string | null; turn_id: string | null; completed_at: number | null; result_text: string | null; result_state: string | null }, [number]>(`
+      SELECT inputs.*, 'agy:memory:receipt:' || json_array(inputs.id, inputs.request_id, inputs.generation, inputs.state) AS memory_key,
+        json_extract(native.value, '$.sessionId') AS session_id, json_extract(native.value, '$.cwd') AS cwd,
+        CASE WHEN json_type(native.value, '$.model') = 'object' THEN json_extract(native.value, '$.model') END AS model,
+        json_extract(terminal.value, '$.stopReason') AS stop_reason,
+        json_extract(terminal.value, '$.turnId') AS turn_id, json_extract(terminal.value, '$.at') AS completed_at,
+        coalesce(answer.text, json_extract(resolved.data, '$.text'), json_extract(report.data, '$.text')) AS result_text,
+        CASE WHEN answer.id IS NOT NULL THEN answer.state
+          WHEN resolved.id IS NOT NULL OR report.id IS NOT NULL THEN 'internal-report' END AS result_state
+      FROM inputs JOIN metadata AS native ON native.key = 'agy:request:' || inputs.id AND json_valid(native.value)
+      LEFT JOIN metadata AS receipt ON receipt.key = 'agy:memory:receipt:' || json_array(inputs.id, inputs.request_id, inputs.generation, inputs.state)
+      LEFT JOIN metadata AS terminal ON terminal.key = 'agy:request:' || inputs.id || ':terminal' AND json_valid(terminal.value)
+        AND json_extract(terminal.value, '$.sessionId') = json_extract(native.value, '$.sessionId')
+        AND json_type(terminal.value, '$.stopReason') = 'text' AND length(json_extract(terminal.value, '$.stopReason')) > 0
+      LEFT JOIN outputs AS answer ON answer.id = inputs.id || ':answer' AND answer.source_id = inputs.id
+        AND answer.status = 0 AND answer.picker IS NULL AND answer.result_attachment IS NULL
+      LEFT JOIN inputs AS resolved ON resolved.id = 'report:' || inputs.id || ':' || inputs.state
+      LEFT JOIN inputs AS report ON report.id = 'report:' || inputs.id
+      WHERE inputs.state IN ('done', 'cancelled', 'uncertain') AND inputs.target IS NOT NULL
+        AND inputs.request_id IS NOT NULL AND inputs.generation IS NOT NULL AND receipt.key IS NULL
+        AND json_type(native.value, '$.sessionId') = 'text' AND length(json_extract(native.value, '$.sessionId')) > 0
+        AND json_type(native.value, '$.requestId') = 'text' AND length(inputs.request_id) > 0
+        AND json_type(native.value, '$.generation') = 'integer' AND inputs.generation >= 0
+        AND json_extract(native.value, '$.requestId') = inputs.request_id
+        AND json_extract(native.value, '$.generation') = inputs.generation
+      ORDER BY inputs.sequence LIMIT ?`).all(limit);
+    return rows.map(row => {
+      const input = toInput(row);
+      const model: unknown = row.model === null ? null : JSON.parse(row.model);
+      return { key: row.memory_key, input, source: this.ownerSource(input.id), sessionId: row.session_id,
+        cwd: typeof row.cwd === "string" ? row.cwd : null, model: isLaneModel(model) ? model : null,
+        nativeStopReason: row.stop_reason, nativeTurnId: typeof row.turn_id === "string" ? row.turn_id : null,
+        nativeCompletedAt: typeof row.completed_at === "number" ? row.completed_at : null,
+        result: row.result_text, resultState: row.result_state };
+    });
+  }
+
+  agyMemoryReceipts(): { stored: number; uncertain: number } {
+    const counts = this.db.query<{ attempted: number; stored: number }, []>(`SELECT count(*) AS attempted,
+      coalesce(sum(CASE WHEN json_valid(value) THEN json_extract(value, '$.state') = 'stored'
+        AND json_type(value, '$.memoryId') = 'text' AND length(json_extract(value, '$.memoryId')) > 0 ELSE 0 END), 0) AS stored
+      FROM metadata WHERE key GLOB 'agy:memory:receipt:*'`).get()!;
+    return { stored: counts.stored, uncertain: counts.attempted - counts.stored };
+  }
+
   ownerSource(id: string): InputRecord | null {
     let source = this.input(id);
     while (source && !isRetiredScopeInput(source.id)) {
@@ -1235,6 +1283,10 @@ export class Store {
         }
       }
       this.db.query("UPDATE inputs SET state = ? WHERE id = ?").run(state, id);
+      this.db.query(`INSERT INTO metadata(key, value) SELECT 'agy:memory:revision', '1'
+        WHERE EXISTS (SELECT 1 FROM metadata WHERE key = ?)
+        ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(metadata.value AS INTEGER) + 1 AS TEXT)`)
+        .run(`agy:request:${id}`);
       if (headModel && state === "done" && input.state === "submitted" && input.target === "main") {
         const source = this.requireInput(headModel.sourceId);
         if (source.state !== "done" || this.getMeta(`user-source:${source.id}`) !== "true"

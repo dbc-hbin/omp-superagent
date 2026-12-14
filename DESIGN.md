@@ -58,9 +58,10 @@ belong to their managed roots, never native children or ordinary OMP sessions.
 AGY result attachments use the existing staging/delivery path with exact ACP
 session/source receipts. Restricted AGY PR/failure observations use deterministic
 reports, and internal lane questions retain their original owner card; these
-sources cannot authorize an unrestricted native turn. The packaged native memory
-service remains OMP-owned and is unavailable under AGY HEAD, without launching
-another HEAD. See [engine limits and verification](docs/design/agy-engines.md).
+sources cannot authorize an unrestricted native turn. AGY activity is retained in
+the configured HEAD Mnemopi banks through the public OMP memory SDK. AGY HEAD and
+lanes can search and read those banks through session-bound MCP tools; storage,
+indexing and secret redaction stay native. See [engine limits and verification](docs/design/agy-engines.md).
 
 Explicit command registration and confirmed avatar setup use the platform SDK
 through a one-shot native operator with only the required credentials; loss of
@@ -123,9 +124,9 @@ HEAD was positively sleeping. The runbook covers the 0.1.10 helper boundary.
 
 ### HEAD engine selection
 
-`/head omp` and `/head agy` queue an idle HEAD engine change; `/head <request>`
-remains ordinary work. Discord suggests the two engines through the existing
-free-form text option's autocomplete. New lanes default to OMP; AGY requires the
+`/head omp` and `/head agy` queue an idle HEAD engine change. `/head` accepts only
+an engine; ordinary messages already reach HEAD. Discord registers a required
+engine option with native OMP/AGY choices. New lanes default to OMP; AGY requires the
 original owner's explicit selection. Existing lanes retain their engine, session
 and workspace. AGY uses native ACP model/thinking options; OMP presets, fast tier
 and manual compaction remain OMP controls. See [engine implementation](docs/design/agy-engines.md).

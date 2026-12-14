@@ -11,7 +11,7 @@ async fn slack_worker_current_prefix_requires_actual_written_text_but_allows_sep
     started?;
     fixture.hub.ready.send_replace(true);
 
-    let header = format!("/head worker-current: lab {} R&D/&lt;\n", "b".repeat(64));
+    let header = format!("worker-current: lab {} R&D/&lt;\n", "b".repeat(64));
     let body = "attach: safe/😀.txt\n";
     let written = format!("{header}{body}");
     let raw = written.replace('&', "&amp;");

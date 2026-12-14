@@ -41,7 +41,7 @@ export function hasWrittenDirectivePrefix(input: Inbound, prefix: string, allowL
     && input.routingText?.startsWith(prefix) === true;
 }
 
-const workerPlacementHeader = /^(?:[ \t]*\/head[ \t]+(?<path>worker-path)|\s*\/head[ \t\r\n]+worker-current):/u;
+const workerPlacementHeader = /^(?:[ \t]*(?<path>worker-path)|\s*worker-current):/u;
 
 export function workerPlacementDirectiveKind(text: string): "worker-current" | "worker-path" | null {
   const header = workerPlacementHeader.exec(text);

@@ -54,7 +54,7 @@ in ordinary OMP.
 
 If the target is unclear, provide a lane name or PR URL. HEAD handles unambiguous watch
 requests even in a bound conversation; ordinary work and quoted text are treated as before.
-Use `/head` if you need to route the request explicitly. Registrations do not automatically
+Registrations do not automatically
 move to another conversation. The existing Gateway and HEAD must be running; no extra bot or
 token is needed. A configured status without an actual connection does not mean the bot
 appears online in the messenger.
@@ -102,9 +102,9 @@ commands. Pass `jevify` or one of the five names above and a nonempty reason in 
 `workflow: {name, reason}` argument to `lane_start` or `lane_message`. Retired ULW and
 `super-loop` names are not workflow selectors, including in an original user request.
 
-Send `/head /superstack <task>` as message text to enable Superstack for the
+Send `/superstack <task>` as message text to enable Superstack for the
 shared HEAD's current branch and route the task using the managed skill.
-`/head /superstack` and `/head /superstack off` wait for that Host to become fully
+`/superstack` and `/superstack off` wait for that Host to become fully
 idle, then enable or disable the mode without starting work.
 It is not a lane workflow or a registered messenger command. An older running
 Host may not have the command; it keeps its launch-time Superkit revision until replaced.
@@ -1404,13 +1404,12 @@ lane must match the selected directory. `/new`, exact replies and past-work refe
 their conversation context without creating a lane automatically. Reusing a path does not
 import the previous conversation. A workspace question already pending from an earlier
 version can still be answered for its original request, without replay. Lanes do not have
-messenger credentials. To compare multiple topics or
-explicitly address the shared HEAD, use `/head <request>` (Slack: `!head <request>`).
+messenger credentials. Send an ordinary message to HEAD to compare multiple topics.
 
 **Change the shared reply voice (SOUL)** by telling HEAD in a fresh message:
 “From now on, answer like an editor, formally and briefly, with the answer first.”
-There is no required SOUL keyword. Ordinary messages in a bound work thread also reach HEAD;
-the `/head` prefix (Slack: `!head`) remains available. “Reset your reply style” restores the default. Check the tool's saved
+There is no required SOUL keyword. Ordinary messages in a bound work thread also reach HEAD.
+“Reset your reply style” restores the default. Check the tool's saved
 revision in HEAD's confirmation. The setting survives restart and applies to
 new HEAD replies and lane-result summaries, not messages already being written, internal
 reports, or code-generated status/approval messages. One-off requests are not stored.
@@ -1510,7 +1509,7 @@ slash commands the same way. On Slack, use `!new` and `!main`, or the registered
 | `/new <request text>` | Records a separate topic boundary and gives the request to HEAD. HEAD uses `lane_start` when a lane is needed, preferring a supported native topic; unsupported DMs use logical topics. |
 | `/new` | Activates only an empty topic and sends one fixed prompt asking for the request. By itself, it does not call a model or start a lane. |
 | Ordinary message | Reaches HEAD with the selected topic and bound-lane context; it steers an eligible HEAD run or starts a new one. HEAD explicitly assigns any lane work. |
-| `/main` | Routes future DM input back to the main conversation address. Preserves earlier topics and lanes. Use `/head <request>` to explicitly target the shared HEAD. |
+| `/main` | Routes future DM input back to the main conversation address. Preserves earlier topics and lanes. |
 
 The head can use `lane_start` to hand off even an ordinary DM task it has already accepted to an
 independent topic. It keeps ownership of the original head request and creates a separate
@@ -1596,7 +1595,7 @@ is not `off`. If the current model advertises `auto`, select it in the menu or e
 applies. The option is not shown on older Hosts that do not advertise `auto`, and no fixed
 effort is applied in its place.
 
-You can also ask explicitly, for example `/head Change the head model to 6.2 Astra`. The head
+You can also ask in an ordinary message, for example `Change the head model to 6.2 Astra`. The head
 checks the available models and applies the change only to the shared head after the current
 turn finishes successfully. A response that schedules the change is not confirmation that it
 has been applied. The runtime replies to the original message with the actual result. It does
@@ -1842,7 +1841,7 @@ use `!` instead of `/`.
 | Command | What it does |
 | --- | --- |
 | `/help` | Lists the supported commands and their targets. |
-| `/head <request>` | Sends a request explicitly to shared HEAD, regardless of the current topic’s binding. |
+| `/head omp` or `/head agy` | Switches only the HEAD engine at an idle, unambiguous boundary. Existing lanes keep their engine and work. Send task requests as ordinary messages. |
 | `/status` | Shows shared HEAD’s execution status, the current topic and connected lane, and pending or unresolved inputs and approvals. |
 | `/restart` | Checkpoints a busy HEAD, then replaces the Gateway and HEAD. Confirms acknowledgement in the original conversation and an actual safe shutdown, restores the same session and model, and resumes eligible goals safely. Keeps lanes running and holds uncertain effects. |
 | `/context` | Shows HEAD’s native context usage and limit. Estimates and unknown values are labeled as such. |
@@ -2464,7 +2463,7 @@ send the following to HEAD. Copy the worker ID and repository ID from `worker li
 append the relative subdirectory to the first line only if not working at the root.
 
 ```text
-/head worker-current: WORKER_ID REPO_ID
+worker-current: WORKER_ID REPO_ID
 attach: reports/test-results.txt
 Run the tests against the worker's uncommitted changes and send me the report.
 ```
@@ -2584,7 +2583,7 @@ an existing exact-only enrollment. If SSH drops after initialization, plain
 
 This opt-in permits the account's eligible directories, not just `--repo`
 checkouts. As the owner, send
-`/head worker-path: WORKER_ID ~/path with spaces` on the first line of a new
+`worker-path: WORKER_ID ~/path with spaces` on the first line of a new
 message, with the task on the following lines. Use an absolute worker path or
 `~/`, not a local path or a symlink. The worker refuses paths that overlap its
 private storage or another active lane, including through Linux mount aliases.
@@ -2595,7 +2594,7 @@ To start a new lane without preparing any directory, replace the path with
 `--empty` in the original owner message:
 
 ```text
-/head worker-path: WORKER_ID --empty
+worker-path: WORKER_ID --empty
 Create the prototype here.
 ```
 
@@ -2614,7 +2613,7 @@ profile, init a **new** direct worker with
 `omp-sa worker init --direct --allow-paths --native-profile`. The flag is part of the
 immutable policy: it requires `--allow-paths`, and re-running init cannot add it to or
 remove it from an existing enrollment. It affects only lanes opened with
-`/head worker-path:` (even inside an enrolled checkout), not exact-checkout lanes or
+`worker-path:` (even inside an enrolled checkout), not exact-checkout lanes or
 restricted workers. Stock OMP loads the account's existing settings and locally
 stored auth, as well as the project's OMP extensions and `.env`. Trust this code
 as you would running OMP yourself on the worker. Project dotenv may supply

@@ -45,7 +45,7 @@ export function ownerWorkflowRequest(input: Inbound, task: string, unverifiedSla
     return { name: leadingWorkflow(task) };
 
   // Remove only the wrapper parsed from the genuine request. Parsing a new
-  // /head, /new or cwd header exposed by redaction could also expose a selector.
+  // /new or cwd header exposed by redaction could also expose a selector.
   const written = leadingInvocation(task);
   const prefix = input.text.slice(0, input.text.length - task.length);
   const view = input.routingText ?? "";

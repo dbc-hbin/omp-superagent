@@ -74,6 +74,48 @@ test("settlement and one source-bound answer commit atomically and remain durabl
   });
   expect(reopened.queueOutput({ id: "request:answer", sourceId: input.id, route, text: "Answer" })).toBe(false);
   expect(() => reopened.queueOutput({ id: "request:answer", sourceId: input.id, route, text: "Replacement" })).toThrow();
+  expect(reopened.getMeta("agy:memory:revision")).toBeNull();
+  const agy = inbound("agy-record");
+  reopened.receive(agy, "main", { [`user-source:${agy.id}`]: "true" });
+  reopened.submit(agy.id, "acp-request", 2);
+  const admission = { sessionId: "agy-native", requestId: "acp-request", generation: 2, cwd: "/source/workspace",
+    model: { provider: "agy", id: "native-model" } };
+  reopened.setMeta(`agy:request:${agy.id}`, JSON.stringify(admission));
+  expect(reopened.pendingAgyMemory()).toEqual([]);
+  reopened.settle(agy.id, "done", { id: `${agy.id}:answer`, text: "AGY observed result" });
+  expect(reopened.getMeta("agy:memory:revision")).toBe("1");
+  expect(reopened.settle(agy.id, "done")).toBe(false);
+  expect(reopened.getMeta("agy:memory:revision")).toBe("1");
+  reopened.setMeta(`agy:request:${agy.id}:terminal`, JSON.stringify({ sessionId: "other-session", stopReason: "end_turn" }));
+  expect(reopened.pendingAgyMemory()[0]?.nativeStopReason).toBeNull();
+  reopened.setMeta(`agy:request:${agy.id}:terminal`, JSON.stringify({ sessionId: admission.sessionId, stopReason: "end_turn", turnId: "turn", at: 200 }));
+  const record = reopened.pendingAgyMemory()[0]!;
+  expect(record).toMatchObject({ input: { id: agy.id, state: "done" }, source: { id: agy.id, state: "done" },
+    sessionId: admission.sessionId, cwd: admission.cwd, model: admission.model,
+    result: "AGY observed result", resultState: "pending", nativeStopReason: "end_turn", nativeTurnId: "turn", nativeCompletedAt: 200 });
+  reopened.setMeta(record.key, JSON.stringify({ state: "attempted" }));
+  reopened.close();
+  const restored = open(path);
+  expect(restored.pendingAgyMemory()).toEqual([]);
+  expect(restored.agyMemoryReceipts()).toEqual({ stored: 0, uncertain: 1 });
+  restored.setMeta(record.key, JSON.stringify({ state: "stored", memoryId: "native-memory" }));
+  expect(restored.agyMemoryReceipts()).toEqual({ stored: 1, uncertain: 0 });
+  const held = inbound("agy-held");
+  restored.receive(held, "main", { [`user-source:${held.id}`]: "true" });
+  restored.submit(held.id, "acp-held", 3);
+  restored.setMeta(`agy:request:${held.id}`, JSON.stringify({ sessionId: "agy-native", requestId: "wrong-request", generation: 3 }));
+  restored.settle(held.id, "uncertain");
+  expect(restored.pendingAgyMemory()).toEqual([]);
+  restored.setMeta(`agy:request:${held.id}`, JSON.stringify({ sessionId: "agy-native", requestId: "acp-held", generation: 3 }));
+  const uncertain = restored.pendingAgyMemory()[0]!;
+  expect(uncertain).toMatchObject({ input: { state: "uncertain" }, nativeStopReason: null, result: null, cwd: null });
+  restored.setMeta(uncertain.key, JSON.stringify({ state: "uncertain" }));
+  restored.settle(held.id, "cancelled");
+  const resolved = restored.pendingAgyMemory()[0]!;
+  expect(resolved.input.state).toBe("cancelled");
+  expect(resolved.key).not.toBe(uncertain.key);
+  expect(restored.getMeta("agy:memory:revision")).toBe("3");
+  expect(restored.agyMemoryReceipts()).toEqual({ stored: 1, uncertain: 1 });
 });
 
 test("HEAD continuity reuses bounded visible owner exchanges without crossing routes or reviving work", () => {

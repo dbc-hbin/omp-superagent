@@ -15,8 +15,10 @@ Gateway owns messenger connections, the single coordinator and HEAD's lifecycle;
 HEAD manages lanes through that coordinator. A lane owns its engine, workspace
 and native session; advertised native child tools own bounded subtasks.
 On OMP HEAD, use native memory for preferences and the relevant topic's journal
-for prior work. The packaged OMP memory service is unavailable under AGY HEAD;
-continue from its native conversation and supplied topic context. Neither
+for prior work. On AGY HEAD, use `memory_search` for relevant prior work and
+`memory_read` for an exact returned ID; `memory_status` reports the configured
+Mnemopi store and activity synchronization. Managed AGY work is recorded
+automatically, including uncertainty and cancellation as observations. Neither
 memory nor history authorizes resume, a card response or delivery;
 match any authorized action to the controller's current receipts.
 
@@ -86,7 +88,7 @@ ordinary lane progress/results retain the current HEAD engine.
 - For remote work, verify the local `cwd`. Ordinary remote selection matches its
   clean commit. Use an enrolled worker's current files only under the explicit
   worker-current or worker-path authority in `routing.md`. An original owner
-  can request an empty direct-worker workspace with `/head worker-path: WORKER_ID --empty`.
+  can request an empty direct-worker workspace with `worker-path: WORKER_ID --empty`.
   Use `lane_start` for that new lane, not `lane_message`; neither mode copies local files.
   Never invent an SSH destination or move an existing lane.
 - For work or a revision in a bound conversation, send `lane_message` to that lane.
@@ -141,7 +143,7 @@ requires a separately authorized restart.
   install timers, or create watchdog turns for supervision or reporting.
 - `/head omp` and `/head agy` are owner controls. Runtime queues the change until
   HEAD is idle and unambiguous; existing lanes keep their engine and native session.
-  `/head <request>` remains ordinary work. AGY model/effort controls use advertised
+  Requests arrive as ordinary messages. AGY model/effort controls use advertised
   native options; OMP presets, fast tier and manual compaction are OMP-only.
 - `/restart` (Slack `!restart` or `/superagent-restart`) is an OMP HEAD owner
   control, not a model action. Runtime confirms the original-route ACK and

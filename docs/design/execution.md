@@ -134,7 +134,7 @@ The policy has one slot unless the operator specifies `--capacity`. After HEAD h
 verified the enrollment, the same command only reads its policy. An uncertain SSH exit
 does not add the worker to HEAD's inventory or automatically repeat init.
 The original authenticated owner names a specific worker and path in
-`/head worker-path: WORKER_ID PATH` on the first physical line. Model arguments,
+`worker-path: WORKER_ID PATH` on the first physical line. Model arguments,
 edits and derived inputs do not authorize this mode. The worker attests the
 owned canonical directory's device and inode before launch, on attach and reopen,
 and at the first native prompt or goal resume. Git directories keep their
@@ -211,6 +211,11 @@ a stopped worker Host reopens. The worker preserves those banks and their
 identity checks; synchronization neither opens them as a second client nor copies existing rows.
 New lanes follow ordinary native profile and managed-memory launch checks.
 Only newly observed successful tool results participate in the optional import.
+
+AGY activity uses the same configured HEAD Mnemopi banks through the public SDK,
+independently of whether HEAD currently runs OMP. Its automatic observations and
+session-bound read tools are described in [shared Mnemopi memory](agy-engines.md#shared-mnemopi-memory).
+This does not scan or mirror existing remote worker banks.
 
 ### Management tools
 

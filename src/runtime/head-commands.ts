@@ -18,11 +18,9 @@ export function usageResetHint(platform: Route["platform"]): string {
   return platform === "discord" ? "/usage-reset" : platform === "slack" ? "!usage reset" : "/usage reset";
 }
 
-const headControlPattern = /^\/(help|status|stop|restart|context|compact|usage|usage-reset|model|effort|fast|resolve|cron)(?:\s+([\s\S]*))?$/;
+const headControlPattern = /^\/(help|status|stop|restart|context|compact|usage|usage-reset|model|effort|fast|resolve|cron|head)(?:\s+([\s\S]*))?$/;
 
 export function matchHeadControl(text: string, platform: Route["platform"]): HeadCommand | null {
-  const engine = /^\/head\s+(omp|agy)$/u.exec(text.trim());
-  if (engine) return { name: "head", argument: engine[1]! };
   const match = headControlPattern.exec(text.trim());
   if (!match || match[1] === "usage-reset" && platform !== "discord" && platform !== "slack") return null;
   const name = match[1] as HeadCommand["name"];
@@ -56,6 +54,7 @@ export function readOnlyHeadCommand(command: HeadCommand): boolean {
   // Resolve must remain reachable while busy. Only an explicit scoped stop
   // confirmation may interrupt native work; that path checks its own fences.
   return command.name === "resolve" || ["help", "status", "context"].includes(command.name)
+    || command.name === "head" && command.argument !== "omp" && command.argument !== "agy"
     || (command.name === "usage" || command.name === "usage-reset") && !command.picker
     || command.name === "effort" && !command.argument
     || command.name === "fast" && !command.picker
@@ -92,7 +91,7 @@ export function headHelp(platform: Route["platform"]): string {
     "/resolve <input-id> — check a submitted HEAD request in its original conversation. Recover a verified terminal receipt or offer to interrupt only that request. For an already-uncertain input, /resolve [input-id] closes it as cancelled without replay; name the exact one if several are held.",
     "/resolve --lane <input-id> — close one exact uncertain input in this conversation's bound lane. Does not replay it, resume a paused lane, or bypass native readiness.",
     "/resume — resume this conversation's bound lane only (no head resume mode).",
-    "/head omp; /head agy — switch the HEAD engine at a verified idle boundary; lanes keep their engine. /head <request> remains a normal request to HEAD. All ordinary messages, including lane threads, reach HEAD.",
+    "/head omp; /head agy — switch only the HEAD engine at a verified idle boundary; lanes keep their engine. Send requests as ordinary messages, including in lane threads.",
     "/new [request]; /main — select a logical DM topic. /new with a request in a work thread selects a sibling. Start a workspace request with cwd: /absolute/path on its own line, or answer the workspace question.",
   ].join("\n");
 }

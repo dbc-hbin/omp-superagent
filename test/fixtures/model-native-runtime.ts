@@ -75,7 +75,7 @@ export async function nativeRuntime(): Promise<void> {
   const thread = { ...route, threadId: "50" };
   messenger.setThread({ route: thread, title: "Independent topic", archived: false, requiresTag: false, appliedTags: [], availableTags: [] });
   const input = (id: string, destination: Route, task: string): Inbound => ({
-    id, messageId: id, route: destination, text: `/head ${task}`, receivedAt: Date.now(), attachments: [],
+    id, messageId: id, route: destination, text: task, receivedAt: Date.now(), attachments: [],
   });
   const ordinary = input("101", route, "Answer the original owner once.");
   const topic = input("102", thread, "Handle this topic in its own workspace.");
@@ -183,7 +183,8 @@ export async function nativeRuntime(): Promise<void> {
     expect(errors).toEqual([]);
     succeeded = true;
   } catch (cause) {
-    throw new Error(`Native runtime proof failed; retained ${root}: ${String(cause)}`, { cause });
+    const detail = cause instanceof AggregateError ? cause.errors.map(String).join("; ") : String(cause);
+    throw new Error(`Native runtime proof failed; retained ${root}: ${detail}`, { cause });
   } finally {
     await fs.writeFile(release, "", { mode: 0o600 });
     await runtime.stop();

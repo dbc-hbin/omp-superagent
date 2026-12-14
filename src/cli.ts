@@ -96,7 +96,7 @@ Remote workers are opt-in:
   CMD is the worker's omp-sa command line (default omp-sa, e.g. ~/.bun/bin/omp-sa when the non-interactive
   SSH PATH lacks it). For a new path-only direct worker, add --init-paths to initialize and register it
   from HEAD in one command, with no Git checkout on either end. --capacity N allows N disjoint directory
-  lanes on a new path policy (default 1). Owner /head worker-path requests select the worker directory.
+  lanes on a new path policy (default 1). Owner worker-path directives select the worker directory.
   Existing enrollments are not changed by initialization.
   --native-profile is an immutable opt-in on a new --allow-paths enrollment: only explicit worker-path lanes
   then run the stock child with the account's own OMP config, credentials, project extensions and .env.

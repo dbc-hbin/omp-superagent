@@ -33,10 +33,10 @@ async fn telegram_poll_removes_only_a_confirmed_leading_bot_suffix_and_keeps_arg
     let argument = "\n😀  cwd: \"/tmp/work space\"\nKeep @other_bot as text.";
     let addressed_text = format!("{prefix}{token}{argument}");
     let plain = "/model\t  --lane provider/model";
-    let qualified_dm = "/head@room_bot";
+    let qualified_dm = "/compact@room_bot";
     let dm_argument = "\u{a0}Keep this  text.\nSecond line.";
     let dm_text = format!("{qualified_dm}{dm_argument}");
-    let expected_dm = format!("/head{dm_argument}");
+    let expected_dm = format!("/compact{dm_argument}");
     let not_ours = "/stop@other_bot";
     let foreign_text = format!("{prefix}{not_ours}\nhead");
     let quoted_token = "/restart@room_bot";

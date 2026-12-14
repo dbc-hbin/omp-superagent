@@ -32,7 +32,7 @@ const message = (id: string, destination = route(), text = "task " + id): Inboun
   id, route: destination, messageId: id, text, receivedAt: 100, attachments: [],
 });
 const headMessage = (id: string, destination = route(), task = "task " + id): Inbound & MessageReference =>
-  message(id, destination, "/head " + task);
+  message(id, destination, task);
 
 async function admit(runtime: Superagent, input: Inbound): Promise<void> {
   await runtime.receive(input);
@@ -304,23 +304,38 @@ async function startRemoteLane(
   return lane;
 }
 
-test("HEAD answers its original conversation once and rejects foreign authority", async () => {
+test("HEAD answers ordinary messages once and accepts only engine selection through /head", async () => {
   const { runtime, main, messenger, store } = await startedFixture();
-  const original = headMessage("original-head", route("original-thread"), "Answer this request.");
+  const original = headMessage("original-head", route("original-thread"), "지금  상황 정리해\n  남은 일도 알려줘.");
   const foreign = headMessage("foreign-head", route("other-thread", { authorityId: "7" }), "Use another owner's authority.");
   await expect(runtime.receive(foreign)).rejects.toThrow("Unauthorized");
   expect(store.input(foreign.id)).toBeNull();
   await admit(runtime, original);
   await admit(runtime, original);
   expect(main.prompts).toHaveLength(1);
+  expect(String(main.prompts[0]!.command.message)).toContain(original.text);
+  for (const [index, text] of ["/head", "/head 지금 상황 정리해", "/head agy extra"].entries()) {
+    const id = "invalid-head-" + index;
+    await admit(runtime, message(id, original.route, text));
+    await waitForOutput(messenger, id + ":head-control");
+    expect(store.input(id)?.state).toBe("cancelled");
+    expect(messenger.sent.find(output => output.id === id + ":head-control")?.text).toContain("/head omp");
+  }
+  expect(store.input(original.id)?.state).toBe("submitted");
   main.complete("The original answer.");
   await waitForOutput(messenger, original.id + ":answer");
   await admit(runtime, original);
   main.complete("Duplicate terminal event.");
   await runtime.kick();
   expect(main.prompts).toHaveLength(1);
-  expect(messenger.sent).toMatchObject([{ sourceId: original.id, route: original.route, text: "The original answer." }]);
+  expect(messenger.sent.filter(output => output.id.endsWith(":answer"))).toMatchObject([
+    { sourceId: original.id, route: original.route, text: "The original answer." },
+  ]);
   expect(store.input(original.id)?.state).toBe("done");
+  await admit(runtime, message("same-engine", original.route, "/head omp"));
+  await waitForOutput(messenger, "same-engine:head-control");
+  expect(store.input("same-engine")?.state).toBe("done");
+  expect(main.prompts).toHaveLength(1);
 });
 
 test("uncertain native admission holds later work until explicit resolution without replay", async () => {
@@ -430,7 +445,11 @@ const workerMemoryNote = { type: "custom", id: "native-memory-note", parentId: n
   data: { tool: "retain", toolCallId: "retain-1", facts: ["This project uses the native SDK."] } };
 
 test("ordinary requests and bound-thread followups go through HEAD before lane dispatch", async () => {
-  const { runtime, store, main, messenger, directory, hosts } = fixture();
+  let recalls = 0;
+  const { runtime, store, main, messenger, directory, hosts, errors } = fixture({ topicMemory: {
+    status: async () => { recalls++; throw new Error("Memory unavailable in this fixture"); },
+    search: async () => { throw new Error("Memory unavailable in this fixture"); },
+  } });
   const task = "Inspect the first topic in its selected workspace";
   const original = message("100", route(), `cwd: ${directory}\n${task}`);
   await runtime.start();
@@ -502,6 +521,20 @@ test("ordinary requests and bound-thread followups go through HEAD before lane d
   expect(sibling.route.threadId).not.toBe(first.route.threadId);
   expect(store.lane(first.id)?.route).toEqual(original.route);
   expect(messenger.threads).toHaveLength(1);
+  main.complete("");
+  await runtime.kick();
+  const continued = message("100-continued", original.route, "Continue the same lane after its explicit model change.");
+  await admit(runtime, continued);
+  await main.whenPrompts(5);
+  expect(store.input(continued.id)).toMatchObject({ target: "main", state: "submitted", route: original.route });
+  expect(main.prompts[4]?.command.message).toContain(first.id);
+  expect(main.prompts[4]?.command.message).toContain(continued.text);
+  expect(worker.prompts).toHaveLength(2);
+  expect(recalls).toBe(0);
+  expect(errors).toEqual([]);
+  await admit(runtime, message("100-unbound-history", route("99"), continued.text));
+  expect(recalls).toBe(1);
+  expect(errors.map(String)).toEqual(["Error: Historical lookup unavailable; no previous task was selected."]);
 });
 
 test("only head synthesis delivers lane reports on their immutable original conversations", async () => {

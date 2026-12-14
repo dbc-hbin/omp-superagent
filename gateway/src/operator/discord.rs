@@ -78,9 +78,10 @@ fn summary(row: &Registration, token: &str) -> Value {
     json!({ "id": row.id, "type": row.kind, "name": redact(&row.name, &[token], false) })
 }
 
-fn text_option(description: &str, autocomplete: bool) -> Value {
-    let mut option = json!({ "type": 3, "name": "text", "description": description, "required": false });
-    if autocomplete { option["autocomplete"] = json!(true); }
+fn command_option(description: &str, engine: bool) -> Value {
+    let mut option = json!({ "type": 3, "name": if engine { "engine" } else { "text" },
+        "description": description, "required": engine });
+    if engine { option["choices"] = json!([{ "name": "OMP", "value": "omp" }, { "name": "AGY", "value": "agy" }]); }
     option
 }
 
@@ -93,7 +94,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                 "contexts": [0, 1], "integration_types": [0],
             });
             if let Some(text) = command.text {
-                row["options"] = json!([text_option(text, command.name == "head")]);
+                row["options"] = json!([command_option(text, command.name == "head")]);
             }
             row
         })
@@ -104,20 +105,34 @@ fn empty_localizations(value: &Value) -> bool {
     value.is_null() || value.as_object().is_some_and(Map::is_empty)
 }
 
-fn exact_text_option(value: &Value, description: &str, autocomplete: bool) -> bool {
+fn exact_engine_choices(value: &Value) -> bool {
+    value.as_array().is_some_and(|choices| choices.len() == 2
+        && choices.iter().zip([("OMP", "omp"), ("AGY", "agy")]).all(|(choice, (name, engine))| {
+            choice.as_object().is_some_and(|row| row.get("name").and_then(Value::as_str) == Some(name)
+                && row.get("value").and_then(Value::as_str) == Some(engine)
+                && row.iter().all(|(key, value)| match key.as_str() {
+                    "name" | "value" => true,
+                    "name_localizations" => empty_localizations(value),
+                    _ => false,
+                }))
+        }))
+}
+
+fn exact_command_option(value: &Value, description: &str, engine: bool) -> bool {
     let Some(row) = value.as_object() else {
         return false;
     };
     row.get("type").and_then(Value::as_u64) == Some(3)
-        && row.get("name").and_then(Value::as_str) == Some("text")
+        && row.get("name").and_then(Value::as_str) == Some(if engine { "engine" } else { "text" })
         && row.get("description").and_then(Value::as_str) == Some(description)
-        && row.get("autocomplete").map_or(!autocomplete, |value| value.as_bool() == Some(autocomplete))
+        && row.get("required").map_or(!engine, |value| value.as_bool() == Some(engine))
+        && row.get("choices").map_or(!engine, |value| if engine { exact_engine_choices(value) }
+            else { value.as_array().is_some_and(Vec::is_empty) })
         && row.iter().all(|(key, value)| match key.as_str() {
-            "type" | "name" | "description" => true,
-            "required" => value.as_bool() == Some(false),
-            "autocomplete" => value.as_bool() == Some(autocomplete),
+            "type" | "name" | "description" | "required" | "choices" => true,
+            "autocomplete" => value.as_bool() == Some(false),
             "name_localizations" | "description_localizations" => empty_localizations(value),
-            "options" | "choices" | "channel_types" => value.as_array().is_some_and(Vec::is_empty),
+            "options" | "channel_types" => value.as_array().is_some_and(Vec::is_empty),
             _ => false,
         })
 }
@@ -136,7 +151,7 @@ fn exact_definitions(rows: &[Registration]) -> bool {
                 && match command.text {
                     None => options.is_none_or(Vec::is_empty),
                     Some(description) => options.is_some_and(|items| {
-                        matches!(items.as_slice(), [option] if exact_text_option(option, description, command.name == "head"))
+                        matches!(items.as_slice(), [option] if exact_command_option(option, description, command.name == "head"))
                     }),
                 }
                 && fields.get("contexts").and_then(Value::as_array).is_some_and(|items| {
@@ -243,7 +258,7 @@ where
         let description = command.text?;
         let options = current.iter().find(|row| row.kind == 1 && row.name == command.name)
             .and_then(|row| row.fields.get("options")?.as_array());
-        (!options.is_some_and(|items| matches!(items.as_slice(), [item] if exact_text_option(item, description, command.name == "head"))))
+        (!options.is_some_and(|items| matches!(items.as_slice(), [item] if exact_command_option(item, description, command.name == "head"))))
             .then_some(command.name)
     }).collect();
     let (status, note) = if !request.apply {

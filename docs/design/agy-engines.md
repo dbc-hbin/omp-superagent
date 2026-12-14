@@ -35,14 +35,15 @@ an OMP facility; cross-engine reports and steering use the shared coordinator.
 | Owner action | Behavior |
 | --- | --- |
 | `/head omp` or `/head agy` | Queue a HEAD engine change until the current HEAD is idle and its work is unambiguous |
-| `/head <request>` | Send ordinary work to HEAD; the free-form request remains supported |
+| Ordinary owner message | Send work to HEAD with its original whitespace; no `/head` prefix |
 | Ordinary message in a lane thread | Reach HEAD, which can steer the bound lane and report its progress |
 | New lane with no engine selection | Use OMP, whichever engine HEAD uses |
 | Explicit original-owner AGY lane request | Permit `lane_start` with `engine: "agy"` |
 | Existing lane follow-up | Keep that lane's engine, native session, workspace and original source binding |
 
-Discord keeps the existing optional `text` option and suggests `omp` and `agy`
-through autocomplete. Free-form requests and their whitespace remain valid.
+Discord registers a required `engine` option with native `omp` and `agy`
+choices. Bare `/head`, arbitrary arguments and obsolete `text` payloads are
+rejected without a model turn. Ordinary request whitespace remains intact.
 Slack uses its existing `!` command spelling. See
 [command parsing](../../src/runtime/head-commands.ts) and
 [Discord registration](../../gateway/src/discord/commands.rs).
@@ -89,12 +90,14 @@ OMP `sessionFile`.
 ## Management authority and permissions
 
 OMP calls the private coordinator socket using the exact native root PID,
-session ID and current HEAD epoch. AGY HEAD receives a separate, revocable MCP
-capability for its epoch. AGY lanes receive no HEAD management MCP capability.
+session ID and current HEAD epoch. Each AGY root receives a separate, revocable
+MCP capability bound to its target and generation. HEAD receives management and
+memory tools; lanes receive only `memory_status`, `memory_search`, and
+`memory_read`, with no HEAD management role.
 
-AGY's MCP request metadata must satisfy both:
+AGY's MCP request metadata must satisfy both for its bound HEAD or lane:
 
-- `_meta["antigravity.google/conversation_id"]` equals the active ACP HEAD session.
+- `_meta["antigravity.google/conversation_id"]` equals the bound active ACP session.
 - `_meta["antigravity.google/root_conversation_id"]` equals that same session.
 
 The bridge reads these values from protocol metadata outside tool arguments.
@@ -157,6 +160,43 @@ reopens the saved AGY session. Losing a parent pipe closes coordinator-owned AGY
 processes and leaves unconfirmed admissions uncertain. Independent OMP lane
 Hosts retain their own process custody.
 
+## Shared Mnemopi memory
+
+The coordinator opens the configured HEAD profile's native Mnemopi banks through
+the public [OMP SDK adapter](../../src/omp/agy-memory.ts). `loadMnemopiConfig` owns
+database paths and retain/recall scoping; `openBank` owns storage and indexing.
+No OMP AgentSession, additional HEAD, memory database schema or auth owner is
+created. AGY lane cwd and native session remain source provenance, not a way to
+select another database or widen the configured bank scope.
+
+Managed AGY HEAD and lanes receive `memory_status`, `memory_search(query)`, and
+`memory_read(id)` through the existing private MCP bridge. Lane capabilities
+contain only these read tools. Both native conversation IDs must match the
+current target/generation, and ownership is checked again after an async read.
+OMP continues to use its native memory tools against the same configured banks.
+
+The existing coordination receipts supply automatic AGY activity observations:
+the admitted request, target/workspace/session/model, observed input outcome and
+recorded public answer or untrusted lane report. Missing native terminal proof
+is explicit; native turn end is not verified acceptance or messenger delivery.
+Long request/result text is bounded and marked when truncated. Cancelled and
+uncertain work stays labelled as such.
+
+The [AGY runtime](../../src/runtime/agy.ts) drains this history in the background
+using the existing pump. A receipt identifies the original input, request,
+generation and observed state; resolving an earlier uncertainty can therefore
+produce a separate truthful observation. A native write is reserved before
+dispatch and confirmed with its returned memory ID. Unconfirmed writes remain
+uncertain and are never automatically replayed; startup can recover records
+that had not yet attempted a write. A changed-record revision avoids repeatedly
+scanning settled history on idle ticks.
+
+The SDK writes `IMPORTED` episodic observations with unknown veracity and
+redacts secrets in both text and metadata. It owns native age promotion before
+the first write. Recall bypasses its per-client cache so concurrent OMP writes
+remain visible. Disabled/non-Mnemopi settings stay unavailable, and shutdown
+drains admitted memory operations before closing SDK handles.
+
 ## Model controls and current limits
 
 | Surface | OMP | AGY |
@@ -166,7 +206,7 @@ Hosts retain their own process custody.
 | Presets, `/fast`, manual `/compact` | Existing OMP controls | Not exposed by this integration |
 | Messenger `/restart` | Gateway and OMP HEAD replacement with lifecycle checks | Use operator stop/start |
 | Managed remote lanes | SSH OMP workers | Local lanes only |
-| Packaged native memory service | OMP-owned memory APIs | Unavailable without an OMP HEAD; no hidden HEAD is launched |
+| Mnemopi memory | Native OMP memory tools | Shared native SDK banks, automatic activity records and scoped MCP search/read |
 
 Model and effort changes require idle, unambiguous state and confirmation of an
 advertised option. AGY's native default is preserved when no AGY model is
@@ -186,12 +226,13 @@ Implementation boundary coverage lives in
 [ACP driver tests](../../test/agy-engine.test.ts),
 [hybrid runtime tests](../../test/hybrid-runtime.test.ts),
 [management authority tests](../../test/coordinator-tools.test.ts),
+[native shared-memory tests](../../test/agy-memory.test.ts),
 [Gateway client tests](../../test/gateway-client.test.ts), and the existing
 [native Gateway fixture](../../test/native-rust-gateway.test.ts).
 These source references describe coverage, not a claim that the final integrated
 suite has exercised every live account's four combinations.
 
-The recorded 2026-12-14 compatibility run used matching OMP 19.6.1 CLI/SDK packages
+The initial 2026-12-14 hybrid compatibility run used matching OMP 19.6.1 CLI/SDK packages
 and Superkit 0.7.1: 22 Host tests, 138 Gateway tests and 76 Bun tests passed.
 The stock native Gateway scenario also verified busy-stop refusal and restart
 of the exact original OMP session with a separate coordinator PID and confirmed
@@ -201,6 +242,10 @@ real OMP → AGY → OMP proof kept the Gateway/coordinator processes, reused th
 original OMP session, and confirmed native child exit without model prompts.
 See the [implementation review](../review-gateway-agy-2026-12-14.md) for exact
 versions, verification, corrected defects and deployment scope.
+
+The subsequent engine-only command and shared Mnemopi change is recorded in the
+[AGY memory review](../review-agy-memory-2026-12-14.md), including the updated
+integrated suite and actual native-memory/stdio-MCP recovery checks.
 
 [acp-cli]: https://antigravity.google/docs/cli/acp/
 [acp-sdk]: https://agentclientprotocol.com/libraries/typescript

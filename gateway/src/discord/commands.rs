@@ -26,14 +26,19 @@ struct OptionValue {
     #[serde(rename = "type")]
     kind: u8,
     value: String,
-    #[serde(default)]
-    focused: bool,
 }
 
 pub(crate) fn command(data: &Value) -> Option<String> {
     let command = ChatCommand::deserialize(data).ok()?;
-    if command.kind != 1 || command.options.iter().any(|option| option.focused) {
+    if command.kind != 1 {
         return None;
+    }
+    if command.name == "head" {
+        return match command.options.as_slice() {
+            [option] if option.kind == 3 && option.name == "engine"
+                && matches!(option.value.as_str(), "omp" | "agy") => Some(format!("/head {}", option.value)),
+            _ => None,
+        };
     }
     let accepts_argument = discord_accepts_text(&command.name)?;
     match command.options.as_slice() {
@@ -53,27 +58,7 @@ pub(crate) fn command(data: &Value) -> Option<String> {
     }
 }
 
-fn head_choices(data: &Value) -> Vec<Value> {
-    let Ok(command) = ChatCommand::deserialize(data) else { return Vec::new() };
-    let [option] = command.options.as_slice() else { return Vec::new() };
-    if command.kind != 1 || command.name != "head" || option.kind != 3
-        || option.name != "text" || !option.focused
-    { return Vec::new(); }
-    let prefix = crate::store::js_trim(&option.value).to_ascii_lowercase();
-    ["omp", "agy"].into_iter().filter(|engine| engine.starts_with(&prefix))
-        .map(|engine| json!({"name": engine.to_ascii_uppercase(), "value": engine})).collect()
-}
-
 impl State {
-    pub(super) async fn command_autocomplete(&self, interaction: &Interaction, fresh: bool) -> Effect<()> {
-        if !fresh || !self.identity.get().is_some_and(|identity| identity.application == interaction.application_id)
-            || interaction.user().is_none_or(|user| user.id != self.config.owner_id || user.bot)
-            || !self.allowed_guild(interaction.guild_id.as_deref())
-        { return Ok(()); }
-        let choices = interaction.data.as_ref().map(head_choices).unwrap_or_default();
-        self.rest.callback(interaction, json!({"type": 8, "data": {"choices": choices}})).await
-    }
-
     pub(super) async fn reconcile_command_menu(&self) -> Result<(), String> {
         let identity = self.identity.get().ok_or("Discord command identity is unavailable")?;
         let report = crate::operator::discord::reconcile_commands(

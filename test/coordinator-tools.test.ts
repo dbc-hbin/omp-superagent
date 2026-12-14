@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { Config } from "../src/config/config";
 import type { Inbound } from "../src/contracts";
-import { coordinatorHeadClient, startCoordinatorTools, type HeadBinding } from "../src/gateway/coordinator-tools";
+import { coordinatorHeadClient, startCoordinatorTools, type AgyMemoryBinding, type HeadBinding } from "../src/gateway/coordinator-tools";
 import { gatewayCall } from "../src/gateway/gateway-protocol";
 import { Superagent } from "../src/runtime/controller";
 import { ResultAttachments } from "../src/runtime/result-attachments";
@@ -48,7 +48,7 @@ test("one coordinator serves native and MCP tools while rejecting child and stal
     await native.call("authorize", {}, "read", "subagent");
     expect(authorized.at(-1)).toEqual({ name: "read", sessionId: "omp-head-a", agentKind: "subagent" });
 
-    const mcpConfig = server.agyHeadMcp(2);
+    const mcpConfig = server.agyMcp("main", 2);
     const capability = mcpConfig.env.find(variable => variable.name === "OMP_SUPERAGENT_COORDINATOR_CAPABILITY")!.value;
     expect(capability).not.toBe(token);
     await expect(gatewayCall(server.socketPath, "/shutdown", {}, { token: capability })).rejects.toThrow("endpoint");
@@ -77,6 +77,9 @@ test("one coordinator serves native and MCP tools while rejecting child and stal
     expect(result.isError).not.toBe(true);
     expect(JSON.stringify(result.content)).toContain("AGY model");
     expect(authorized.at(-1)?.sessionId).toBe("agy-native-b");
+    const unavailable = await mcp.callTool({ name: "memory_status", arguments: {}, _meta: rootMeta });
+    expect(unavailable.isError).toBe(true);
+    expect(JSON.stringify(unavailable.content)).toContain("memory service is unavailable");
     const count = authorized.length;
     await expect(native.call("tool", {}, "decision_list")).rejects.toThrow("ownership changed");
     expect(authorized).toHaveLength(count);
@@ -84,13 +87,108 @@ test("one coordinator serves native and MCP tools while rejecting child and stal
     const stale = await mcp.callTool({ name: "decision_list", arguments: {}, _meta: rootMeta });
     expect(stale.isError).toBe(true);
     expect(authorized).toHaveLength(count);
-    server.revokeAgyHeadMcp(2);
+    server.revokeAgyMcp("main");
     const revoked = await mcp.callTool({ name: "decision_list", arguments: {} });
     expect(JSON.stringify(revoked.content)).toContain("authentication");
   } finally {
     await mcp?.close();
     await server.close();
     await runtime.stop();
+    if (priorToken === undefined) delete process.env.OMP_SUPERAGENT_GATEWAY_TOKEN;
+    else process.env.OMP_SUPERAGENT_GATEWAY_TOKEN = priorToken;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("AGY HEAD and lane memory use the same scoped MCP while lanes cannot acquire manager authority", async () => {
+  const directory = await mkdtemp("/tmp/sa-agy-memory-tools-");
+  const priorToken = process.env.OMP_SUPERAGENT_GATEWAY_TOKEN;
+  process.env.OMP_SUPERAGENT_GATEWAY_TOKEN = crypto.randomUUID();
+  const bindings = new Map<string, AgyMemoryBinding>([
+    ["main", { target: "main", generation: 2, sessionId: "agy-head" }],
+    ["lane-a", { target: "lane-a", generation: 7, sessionId: "agy-lane" }],
+  ]);
+  const reads: { target: string; operation: string; query?: string; id?: string }[] = [];
+  const authorized: string[] = [];
+  const entered = Promise.withResolvers<void>(), delayed = Promise.withResolvers<unknown>();
+  const server = await startCoordinatorTools({ stateDir: directory }, {
+    runtime: () => undefined,
+    currentHead: () => {
+      const head = bindings.get("main");
+      return head ? { engine: "agy", sessionId: head.sessionId, epoch: head.generation } : null;
+    },
+    currentAgy: target => bindings.get(target) ?? null,
+    memory: async (binding, operation, params) => {
+      const result = { target: binding.target, operation, ...params };
+      reads.push(result);
+      if (params.query === "delayed") { entered.resolve(); return delayed.promise; }
+      return result;
+    },
+    nativeServices: () => { throw new Error("Memory must not start or call an OMP HEAD"); },
+    authorize: name => { authorized.push(name); },
+    health: () => ({ ready: true, engine: "agy", busy: false }), shutdown: async () => {},
+  });
+  const head = new Client({ name: "agy-head-memory-proof", version: "1" });
+  const lane = new Client({ name: "agy-lane-memory-proof", version: "1" });
+  const metadata = (id: string) => ({ "antigravity.google/conversation_id": id, "antigravity.google/root_conversation_id": id });
+  const connect = async (client: Client, target: string, generation: number) => {
+    const config = server.agyMcp(target, generation);
+    await client.connect(new StdioClientTransport({ command: config.command, args: config.args,
+      env: Object.fromEntries(config.env.map(variable => [variable.name, variable.value])), stderr: "pipe" }));
+  };
+  try {
+    await connect(head, "main", 2);
+    await connect(lane, "lane-a", 7);
+    const memoryNames = ["memory_status", "memory_search", "memory_read"];
+    expect((await lane.listTools()).tools.map(tool => tool.name)).toEqual(memoryNames);
+    const headNames = (await head.listTools()).tools.map(tool => tool.name);
+    for (const name of [...memoryNames, "lane_start", "result_attach"]) expect(headNames).toContain(name);
+    const status = await head.callTool({ name: "memory_status", arguments: {}, _meta: metadata("agy-head") });
+    expect(status.isError).not.toBe(true);
+    expect(authorized).toEqual(["memory_status"]);
+    const query = "AGY 작업 기록\nspaces remain intact";
+    const search = await lane.callTool({ name: "memory_search", arguments: { query }, _meta: metadata("agy-lane") });
+    expect(search.isError).not.toBe(true);
+    expect(reads.at(-1)).toEqual({ target: "lane-a", operation: "search", query });
+    const read = await lane.callTool({ name: "memory_read", arguments: { id: "memory-id" }, _meta: metadata("agy-lane") });
+    expect(read.isError).not.toBe(true);
+    expect(reads.at(-1)).toEqual({ target: "lane-a", operation: "read", id: "memory-id" });
+    expect(authorized).toEqual(["memory_status"]);
+    const count = reads.length;
+    for (const _meta of [undefined, metadata("agy-head"), { ...metadata("agy-lane"), "antigravity.google/conversation_id": "child" }]) {
+      const result = await lane.callTool({ name: "memory_search", arguments: { query: "forged", native: metadata("agy-lane") }, ...(_meta ? { _meta } : {}) });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain("native root");
+    }
+    for (const [name, args] of [["memory_search", { query: "   " }], ["memory_search", { query: "x".repeat(4097) }],
+      ["memory_read", { id: "x".repeat(257) }], ["memory_status", { target: "main" }]] as const) {
+      const result = await lane.callTool({ name, arguments: args, _meta: metadata("agy-lane") });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain("Invalid arguments");
+    }
+    const manager = await lane.callTool({ name: "lane_start", arguments: {}, _meta: metadata("agy-lane") });
+    expect(manager.isError).toBe(true);
+    expect(JSON.stringify(manager.content)).toContain("only access memory");
+    expect(reads).toHaveLength(count);
+    const originalHead = bindings.get("main")!;
+    bindings.delete("main");
+    expect((await lane.callTool({ name: "memory_status", arguments: {}, _meta: metadata("agy-lane") })).isError).not.toBe(true);
+    bindings.set("main", originalHead);
+    const pending = lane.callTool({ name: "memory_search", arguments: { query: "delayed" }, _meta: metadata("agy-lane") });
+    await entered.promise;
+    bindings.set("lane-a", { target: "lane-a", generation: 8, sessionId: "next-agy-lane" });
+    delayed.resolve({ content: "must-not-leak-after-session-change" });
+    const stale = await pending;
+    expect(stale.isError).toBe(true);
+    expect(JSON.stringify(stale.content)).not.toContain("must-not-leak-after-session-change");
+    server.revokeAgyMcp("lane-a");
+    const revoked = await lane.callTool({ name: "memory_status", arguments: {}, _meta: metadata("agy-lane") });
+    expect(JSON.stringify(revoked.content)).toContain("authentication");
+    expect((await head.callTool({ name: "memory_status", arguments: {}, _meta: metadata("agy-head") })).isError).not.toBe(true);
+  } finally {
+    delayed.resolve(null);
+    await Promise.allSettled([head.close(), lane.close()]);
+    await server.close();
     if (priorToken === undefined) delete process.env.OMP_SUPERAGENT_GATEWAY_TOKEN;
     else process.env.OMP_SUPERAGENT_GATEWAY_TOKEN = priorToken;
     await rm(directory, { recursive: true, force: true });

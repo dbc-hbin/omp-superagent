@@ -33,7 +33,7 @@ export function input(id: string, text: string, destination = route): Inbound {
   return { id, messageId: id, route: destination, text, receivedAt: Date.now(), attachments: [] };
 }
 
-export const headInput = (id: string) => input(id, `/head Native lifecycle request ${id}`);
+export const headInput = (id: string) => input(id, `Native lifecycle request ${id}`);
 
 export function ledger<T>(fixture: NativeRustGateway, inspect: (db: Database) => T): T {
   const db = new Database(join(fixture.root, "coordination.sqlite"), { readonly: true, strict: true });

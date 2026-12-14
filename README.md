@@ -87,8 +87,7 @@ omp-sa status --config ./config.local.json
 
 | What you want | What to send |
 | --- | --- |
-| Start or continue work | Send a request in chat; follow up in the same work topic. |
-| Ask the global HEAD | `/head <request>` |
+| Start or continue work | Send an ordinary message to HEAD; follow up in the same work topic. |
 | Switch HEAD engine | `/head omp` or `/head agy` — queued until HEAD reaches an idle, unambiguous boundary. |
 | Request an AGY lane | Explicitly ask for an “AGY lane” in the original request. New lanes otherwise default to OMP. |
 | Choose an exact workspace | Put `cwd: /absolute/path` on the first line. |
@@ -99,7 +98,9 @@ Use `/help` for commands. See the [operations guide](docs/OPERATIONS.en.md#4-com
 
 AGY `/model` and `/effort` use the options advertised by its native session. OMP presets, `/fast`, manual `/compact`, and messenger `/restart` are OMP-only. With AGY HEAD, use operator `stop` and `start` after work settles to reopen its saved session. Reconnection or engine switching never automatically repeats an uncertain request.
 
-AGY can return result files using the original owner's attachment directive. The packaged OMP memory service is unavailable under AGY HEAD; it does not launch another OMP HEAD for memory. Restricted internal PR/failure notices use the existing report path, and internal lane questions reach the owner on their original choice card.
+AGY HEAD and lanes automatically retain settled work observations in the configured Mnemopi banks and can search/read those memories through `memory_search` and `memory_read`. `memory_status` reports availability and synchronization. This uses the public OMP memory SDK without another HEAD; native profile settings and bank boundaries remain effective. A missing write acknowledgment is held for inspection, never automatically repeated.
+
+AGY can return result files using the original owner's attachment directive. Restricted internal PR/failure notices use the existing report path, and internal lane questions reach the owner on their original choice card.
 
 ## Add a remote worker
 

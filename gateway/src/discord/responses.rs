@@ -206,9 +206,6 @@ impl State {
                 return Ok(());
             }
         }
-        if interaction.kind == 4 {
-            return self.command_autocomplete(&interaction, fresh).await;
-        }
         if interaction.kind == 2 {
             if interaction
                 .data

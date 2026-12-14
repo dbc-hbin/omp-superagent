@@ -564,10 +564,11 @@ a dialog, or replays a prompt.
   group rooms, HEAD, other bot accounts and unrelated local OMP sessions are not candidates. Natural
   language dates refer to the original request timestamp, using UTC calendar boundaries.
   Unlike ordinary advisory routing, this path requires active, searchable Mnemopi
-  on the live head. Another enabled backend can satisfy managed startup but is not
-  a substitute for this search. The controller calls the head extension's public `ctx.memory.search`,
+  for the selected HEAD profile. Another enabled backend can satisfy managed startup but is not
+  a substitute for this search. OMP HEAD uses the extension's public `ctx.memory.search`,
   which runs the same scoped lookup (`recallResultsScoped`) as OMP's Mnemopi
-  `recall` tool. This lookup does not itself run a model turn or save a memory. A memory
+  `recall` tool. AGY HEAD uses the public SDK against those configured banks.
+  This lookup does not itself run a model turn or save an observation. A memory
   hit is a search hint, never a routing decision. Combine corroborated memory
   hits with direct matches on active branches of eligible journals. A successful
   empty recall still permits a direct match; an unavailable lookup does not.
@@ -628,8 +629,7 @@ a dialog, or replays a prompt.
   Slack's separate `allowCrossChannelThreads` opt-in only permits another
   allowlisted channel in the same workspace and authenticated account, where the
   bot is a member. The exact verified starter `ts` is the thread identity.
-- `/head <request>` explicitly addresses the shared coordination model (Slack:
-  `!head` or `/superagent-head`); ordinary owner work already reaches HEAD.
+- Ordinary owner messages address the shared HEAD, including in bound work threads.
   When HEAD selects an existing native Discord or Slack work thread from its exact
   authorized parent, that thread is the handoff's progress and final
   report route. An opening `lane_start` requires its confirmed kickoff in
@@ -645,7 +645,7 @@ a dialog, or replays a prompt.
   updates and results on the recorded route. Approval cards stay with their
   original native session and authorized route.
 - An explicit [SOUL reply voice change](execution.md#owner-facing-reply-voice)
-  reaches HEAD from a bound thread too; `/head` remains available. Reports,
+  reaches HEAD from a bound thread too. Reports,
   quoted text and an ordinary task request do not become global settings changes.
 - Thread-first work sends a short kickoff to the selected topic. The durable
   `sent` receipt gates new lane dispatch and steering for that input. A missing
@@ -716,7 +716,9 @@ Registration failure is logged without blocking messenger startup or ordinary in
 registration. Command intake must not wait for a model; Discord's ephemeral admission
 reply and Slack's Socket Mode acknowledgement are not the actual command result.
 
-Discord application commands take arguments in the registered `text` option.
+`/head omp` and `/head agy` select only the HEAD engine. Discord registers a required
+`engine` option with those two choices; ordinary tasks go directly to HEAD as messages.
+Other Discord application commands take arguments in the registered `text` option.
 For commands with fixed tokens, repeated spaces and tabs are separators, not
 part of an identifier. Prompt bodies and multiline compaction instructions are
 not split into words. Ordinary Slack command arguments decode Slack's three
