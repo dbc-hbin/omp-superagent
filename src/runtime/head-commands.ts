@@ -3,7 +3,7 @@ import { prAction } from "../pr/pr-intake-review";
 import { prModeArgument } from "../pr/pr-intake-mode";
 
 export interface HeadCommand {
-  name: "help" | "status" | "stop" | "restart" | "context" | "compact" | "usage" | "usage-reset" | "model" | "effort" | "fast" | "resolve" | "cron";
+  name: "help" | "status" | "dashboard" | "stop" | "restart" | "context" | "compact" | "usage" | "usage-reset" | "model" | "effort" | "fast" | "resolve" | "cron";
   argument: string;
   readonly picker?: true;
 }
@@ -18,7 +18,7 @@ export function usageResetHint(platform: Route["platform"]): string {
   return platform === "discord" ? "/usage-reset" : platform === "slack" ? "!usage reset" : "/usage reset";
 }
 
-const headControlPattern = /^\/(help|status|stop|restart|context|compact|usage|usage-reset|model|effort|fast|resolve|cron)(?:\s+([\s\S]*))?$/;
+const headControlPattern = /^\/(help|status|dashboard|stop|restart|context|compact|usage|usage-reset|model|effort|fast|resolve|cron)(?:\s+([\s\S]*))?$/;
 
 export function matchHeadControl(text: string, platform: Route["platform"]): HeadCommand | null {
   const match = headControlPattern.exec(text.trim());
@@ -53,7 +53,7 @@ export function readOnlyHeadCommand(command: HeadCommand): boolean {
   const preset = headPresetCommand(command);
   // Resolve must remain reachable while busy. Only an explicit scoped stop
   // confirmation may interrupt native work; that path checks its own fences.
-  return command.name === "resolve" || ["help", "status", "context"].includes(command.name)
+  return command.name === "resolve" || ["help", "status", "dashboard", "context"].includes(command.name)
     || (command.name === "usage" || command.name === "usage-reset") && !command.picker
     || command.name === "effort" && !command.argument
     || command.name === "fast" && !command.picker
@@ -72,6 +72,7 @@ export function headHelp(platform: Route["platform"]): string {
   return [
     "Supported owner commands (Slack uses ! instead of /, e.g. !status):",
     "/help; /status; /context — read current shared HEAD, even while busy; no model turn.",
+    "/dashboard — compact HEAD/lane activity, remaining quotas, and this conversation's one-time/recurring schedules. Run again to refresh; no model turn.",
     "/repair — Diagnose and report here. A missing private runtime logs directory can be restored and verified; other faults stay held. The session closes automatically. Use /repair answer <ticket> <value> only if prompted, or /repair close to interrupt. In ordinary Slack messages use !repair.",
     "/usage — view account quotas and reset times from the configured OMP profile; no model turn.",
     `${usageResetHint(platform)}${platform === "slack" ? ", !usage-reset or /superagent-usage-reset" : ""} — list usable saved reset tickets. Choose an account and use Confirm to spend one ticket on it.`,

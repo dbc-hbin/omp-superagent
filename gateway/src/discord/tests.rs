@@ -584,7 +584,57 @@ async fn websocket_ingress_and_rest_cards_keep_original_discord_identity() {
     assert_eq!(answer["response"], json!({"confirmed": true}));
     received(&mut observed, "/channels/99/messages/700").await;
 
-    let last_sequence = 12;
+    dispatch(&mut socket, 13, "INTERACTION_CREATE",
+        interaction("505", 2, json!({"type":1,"name":"dashboard"}))).await;
+    received(&mut observed, "/interactions/505/offline-interaction/callback").await;
+    let dashboard = event(&hub, &store).await;
+    assert_eq!(dashboard["input"]["text"], "/dashboard");
+    assert_eq!(dashboard["input"]["interactionId"], "505");
+    assert_eq!(dashboard["input"]["route"], dm["input"]["route"]);
+    let rendered = std::process::Command::new("bun")
+        .args(["--no-env-file", "-e", r#"
+            import { renderDashboard } from './src/runtime/dashboard.ts';
+            const now = Date.UTC(2026, 11, 14, 3);
+            console.log(renderDashboard({
+                platform: 'discord', now,
+                head: { state: '작업 중', model: 'provider/head-model' },
+                lanes: [{ title: '검증 🔧 <@42>', state: '대기', model: 'provider/lane-model' }],
+                laneCount: 1, laneScope: '이 대화', usage: 'provider — 82% 남음',
+                jobs: [
+                    { id: 'once', label: '예약 확인', state: 'scheduled', lastRun: 'none',
+                        schedule: { kind: 'once', at: now + 60000 }, nextAt: now + 60000 },
+                    { id: 'cron', label: '정기 확인', state: 'scheduled', lastRun: 'none',
+                        schedule: { kind: 'calendar', expression: '0 * * * *', timezone: 'Asia/Seoul' },
+                        nextAt: now + 3600000 },
+                ],
+            }));
+        "#])
+        .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
+        .output().expect("run the actual dashboard renderer");
+    assert!(rendered.status.success(), "{}", String::from_utf8_lossy(&rendered.stderr));
+    let rendered = String::from_utf8(rendered.stdout).unwrap();
+    assert_eq!(hub.effect("send", &[json!({"id":"dashboard-output",
+        "route":dashboard["input"]["route"], "text":rendered})]).await.unwrap(), "700");
+    let posted = received(&mut observed, "/channels/99/messages").await;
+    let embeds = posted["embeds"].as_array().expect("dashboard became a native embed");
+    assert_eq!(embeds.len(), 1);
+    assert_eq!(embeds[0]["title"], "dashboard");
+    let fields = embeds[0]["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 5);
+    for (field, name) in fields.iter().zip([
+        "HEAD", "레인 · 이 대화 (1)", "남은 사용량", "예약 작업 · 이 대화", "크론잡 · 이 대화",
+    ]) { assert_eq!(field["name"], name); }
+    assert!(fields[3]["value"].as_str().unwrap().contains("예약 확인"));
+    assert!(fields[4]["value"].as_str().unwrap().contains("TZ=Asia/Seoul 0 * * * *"));
+    assert!(embeds[0].get("image").is_none() && embeds[0].get("thumbnail").is_none());
+    assert!(posted.get("components").is_none());
+    assert_eq!(posted["content"], "");
+    assert_eq!(posted["allowed_mentions"], rest::no_mentions());
+    let source: model::Route = serde_json::from_value(dashboard["input"]["route"].clone()).unwrap();
+    assert_eq!(posted["nonce"], outputs::nonce("dashboard-output", &source, 0));
+    assert!(observed.try_recv().is_err());
+
+    let last_sequence = 13;
 
     let send = hub
         .effect(

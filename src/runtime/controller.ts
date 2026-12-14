@@ -15,6 +15,7 @@ import { MessengerHistory } from "./messenger-history";
 import { codeHandledControl, headAdmissionCountsAsActivity, headHelp, headPresetCommand, matchHeadControl, matchesUsageReset,
   readOnlyHeadCommand, usageResetHint, type HeadCommand } from "./head-commands";
 import { contextStatus, fastModes, fastModeStatus, headStatus, isEffortLevel, nativeStatus, selectableEfforts } from "./native-status";
+import { renderDashboard } from "./dashboard";
 import type { PresenceAction } from "../contracts";
 import { deferredRecoveryCandidate, HEAD_MODEL_CONTROL, isRetiredScopeInput, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, routingConversation, validDiscordNameMessage, validDiscordPeerMessage, type HeadModelChange, type HeadPicker } from "../contracts";
 import { authorizeRoute, credentialEnvNames, DEFAULT_HEAD_IDLE_MS, type Config, hostPaths, privateDirectory } from "../config/config";
@@ -5933,6 +5934,48 @@ export class Superagent {
     this.store.settle(input.id, outcome, { id: `${input.id}:head-control`, text });
   }
 
+  private async dashboardControl(input: InputRecord, command: HeadCommand): Promise<void> {
+    if (command.argument) {
+      this.controlReply(input, `Use ${input.route.platform === "slack" ? "!" : "/"}dashboard with no arguments.`, "cancelled");
+      return;
+    }
+    const usage = await this.adapters.readOmpUsage(this.config, undefined, { compact: true, timeoutMs: 3_000 })
+      .catch(() => "남은 한도 미확인 · 사용량 조회를 완료하지 못했습니다.");
+    const activity = (id: string, lane?: Lane) => {
+      const candidate = this.live.get(id);
+      const live = candidate && this.current(candidate) ? candidate : undefined;
+      const queue = this.store.queueStates(id).filter(row => row.id !== input.id);
+      const pending = queue.filter(row => row.state === "pending").length;
+      const submitted = queue.some(row => row.state === "submitted");
+      const uncertain = queue.filter(row => row.state === "uncertain").length;
+      const approvals = this.store.approvals(id).length;
+      const holds = lane ? this.laneQueueHolds(id) : null;
+      const working = live && (live.busy || live.running || live.preparing || live.input || live.admitted.size || live.finishing || live.headJobOwners?.size);
+      const state = uncertain || this.blocked.has(id) || holds?.runtimeBlocked || this.modelHolds.has(id) ? "확인 필요"
+        : holds?.quota ? "한도 소진으로 보류" : approvals ? `승인 대기 ${approvals}`
+        : !lane && this.restartFence() ? "재시작 대기" : !lane && this.headStopping ? "정지 처리 중"
+        : !lane && this.headCompaction ? "컨텍스트 정리 중" : !lane && this.initializationHoldsHead() ? "초기화 대기"
+        : working ? "작업 중" : submitted ? "응답 확인 중" : live ? "대기"
+        : lane?.runtimeState === "unloaded" ? "미연결" : "연결 확인 필요";
+      const work = lane?.workState === "paused" ? "일시정지" : lane?.workState === "completed" ? "완료"
+        : lane?.workState === "cancelled" ? "취소" : "";
+      const model = live ? this.modelChanges.has(id) || this.modelHolds.has(id) ? null : live.observedModel : lane?.model;
+      return { state: [work, state, pending ? `대기열 ${pending}` : "", uncertain ? `미확인 ${uncertain}` : ""].filter(Boolean).join(" · "),
+        model: model ? `${live ? "" : "설정: "}${laneModelArgument(model)}` : "모델 미확인" };
+    };
+    const dm = this.isDm(input.route);
+    const lanes = this.store.lanes().filter(lane => this.workRoute(lane.route)
+      && (dm ? lane.route.platform === input.route.platform && lane.route.accountId === input.route.accountId
+        && lane.route.authorityId === input.route.authorityId : this.sameConversation(lane.route, input.route)))
+      .sort((a, b) => Number(a.workState === "completed" || a.workState === "cancelled")
+        - Number(b.workState === "completed" || b.workState === "cancelled") || b.lastActivityAt - a.lastActivityAt);
+    let jobs: ReturnType<CronJobs["snapshot"]> | null = null;
+    try { jobs = this.cronJobs.snapshot(input.route); } catch { /* Other sections remain readable. */ }
+    this.controlReply(input, renderDashboard({ platform: input.route.platform, head: activity("main"),
+      lanes: lanes.slice(0, 6).map(lane => ({ title: lane.title, ...activity(lane.id, lane) })),
+      laneCount: lanes.length, laneScope: dm ? "이 계정" : "이 채널", usage, jobs }));
+  }
+
   private submittedHeadHint(input: InputRecord): string {
     const prefix = input.route.platform === "slack" ? "!" : "/";
     const source = this.live.get("main")?.input;
@@ -6581,6 +6624,7 @@ export class Superagent {
     }
     if (command.name === "cron") { this.cronControl(input.id, command.argument); return; }
     if (command.name === "usage" || command.name === "usage-reset") { await this.usageControl(input, command); return; }
+    if (command.name === "dashboard") { await this.dashboardControl(input, command); return; }
     if (command.name === "restart") {
       if (this.restartActive === input.id || this.admitRestart(input, command)) await this.runHeadRestart(input);
       return;

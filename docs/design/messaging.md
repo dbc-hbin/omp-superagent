@@ -815,7 +815,16 @@ updates and automatic `⏳`/`✅` changes edit that starter using `chat.update`,
 an owner message or the Slack channel's name. Slack has no per-thread archive,
 reopen, or forum tag API; those fields are not simulated.
 
-`/help`, `/status`, `/context` and `/usage` are code-handled reads with no model turn.
+`/help`, `/status`, `/dashboard`, `/context` and `/usage` are code-handled reads with no model turn.
+[`/dashboard`](../../src/runtime/dashboard.ts) projects existing native lifecycle
+observations, body-free active queue states, masked quota summaries and the existing
+`CronJobs.snapshot` into one bounded card. It adds no state cache, scheduler or
+Host probes. The command stays readable while HEAD is busy, and explicit repeats
+refresh it. Owner DMs show authorized lanes from the same platform/bot account;
+other destinations show the current channel's lanes. Schedule lists preserve the
+original source's exact full route. Unknown quota or schedule reads stay unknown.
+The text-section layout follows [Cataly's ops panel at ebccd489](https://github.com/vntrevx/Cataly/blob/ebccd489596f56b140651d5f617aaf780c737f9c/src/jobs/ops/render.rs),
+independently implemented with this project's existing card renderer.
 [`/usage`](../../src/omp/omp-usage.ts) invokes the configured executable and
 profile with `usage --json --redact`, so OMP discovers built-in and extension-provided
 usage sources. Both usage and reset preserve explicit `--no-extensions`,

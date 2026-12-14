@@ -35,13 +35,13 @@ const publicMeters = new Map([
   ["Claude 7 Day (Opus)", "Opus"], ["Claude 7 Day (Sonnet)", "Sonnet"], ["Claude 7 Day (Fable)", "Fable"],
 ]);
 
-function limitLine(limit: UsageLimit, today: string, index: number, usedFraction: number | undefined): string {
+function limitLine(limit: UsageLimit, today: string, index: number, usedFraction: number | undefined, compact = false): string {
   const { amount, label, window } = limit;
   // Native redaction does not cover provider-controlled display labels. Render
   // only known meter categories or a numbered bucket, never provider free text.
   const period = window && quotaWindows.get(window.id);
   const meter = publicMeters.get(label);
-  const name = period && meter ? `${period} (${meter})` : period ?? meter ?? `사용량 항목 ${index + 1}`;
+  const name = period && meter ? `${period} (${meter})` : period ?? meter ?? `${compact ? "항목" : "사용량 항목"} ${index + 1}`;
   const remaining = amount.remaining ?? (amount.limit !== undefined && amount.used !== undefined
     ? Math.max(0, amount.limit - amount.used) : undefined);
   let fraction = usedFraction === undefined ? undefined : 1 - usedFraction;
@@ -50,12 +50,17 @@ function limitLine(limit: UsageLimit, today: string, index: number, usedFraction
     else if (amount.unit === "percent" && remaining !== undefined) fraction = remaining / 100;
   }
   const parts: string[] = [];
-  if (fraction !== undefined && Number.isFinite(fraction)) parts.push(`${number.format(Math.max(0, fraction) * 100)}% 남음`);
-  if (remaining !== undefined && quotaUnits.has(amount.unit)) {
-    parts.push(`${number.format(remaining)} ${amount.unit} 남음`);
+  const format = (value: number) => compact && Math.abs(value) >= 1_000_000 ? value.toExponential(1) : number.format(value);
+  if (fraction !== undefined && Number.isFinite(fraction)) {
+    const percent = Math.max(0, fraction) * 100;
+    if (!compact || Number.isFinite(percent)) parts.push(`${format(percent)}% 남음`);
+  }
+  if (remaining !== undefined && quotaUnits.has(amount.unit) && (!compact || !parts.length && Number.isFinite(remaining))) {
+    parts.push(`${format(remaining)} ${amount.unit} 남음`);
   }
   if (limit.status === "exhausted") parts.push("한도 도달");
   if (!parts.length) parts.push("남은 한도 미확인");
+  if (compact) return `${name} ${parts.join(" · ")}`;
   const reset = window?.resetsAt === undefined ? undefined : new Date(window.resetsAt);
   if (reset && Number.isFinite(reset.getTime())) {
     const day = reset.toDateString() === today ? "오늘" : resetDay.format(reset);
@@ -119,9 +124,13 @@ function usageAccountLabel(
 }
 
 /** Use the configured stock OMP's profile and publish only the quota projection. */
-export async function readOmpUsage(config: Config, environment: NodeJS.ProcessEnv = process.env): Promise<string> {
+export async function readOmpUsage(
+  config: Config,
+  environment: NodeJS.ProcessEnv = process.env,
+  options: { readonly compact?: boolean; readonly timeoutMs?: number } = {},
+): Promise<string> {
   const { usageReportSchema, resolveUsedFraction } = await import("@oh-my-pi/pi-ai");
-  const { stdout, code } = await runUsageCli(config, { args: ["--json", "--redact"] }, environment);
+  const { stdout, code } = await runUsageCli(config, { args: ["--json", "--redact"], timeout: options.timeoutMs }, environment);
   if (code !== 0) throw new Error(`OMP usage exited with code ${code}`);
   const response = usageJson(stdout);
   if (!Value.Check(responseSchema, response)) throw new Error("Unsupported OMP usage response");
@@ -136,22 +145,35 @@ export async function readOmpUsage(config: Config, environment: NodeJS.ProcessEn
     accounts.set(provider, entries);
   };
   for (const report of response.reports) {
-    addAccount(report.provider, usageAccountLabel(report.metadata, report.limits), report.limits.length
-      ? report.limits.map((limit, index) => limitLine(limit, today, index, resolveUsedFraction(limit))) : ["• 남은 한도 미확인"]);
+    const limits = options.compact ? report.limits.slice(0, 2) : report.limits;
+    const lines = limits.length
+      ? limits.map((limit, index) => limitLine(limit, today, index, resolveUsedFraction(limit), options.compact))
+      : [options.compact ? "남은 한도 미확인" : "• 남은 한도 미확인"];
+    if (limits.length < report.limits.length) lines.push(`외 ${report.limits.length - limits.length}개 한도`);
+    addAccount(report.provider, usageAccountLabel(report.metadata, report.limits), lines);
   }
   for (const account of response.accountsWithoutUsage ?? []) {
-    addAccount(account.provider, usageAccountLabel(account), ["• 남은 한도 미확인"]);
+    addAccount(account.provider, usageAccountLabel(account), [options.compact ? "남은 한도 미확인" : "• 남은 한도 미확인"]);
   }
   for (const account of response.disabledCredentials ?? []) {
-    addAccount(account.provider, usageAccountLabel(account), ["• 계정 비활성화됨"]);
+    addAccount(account.provider, usageAccountLabel(account), [options.compact ? "계정 비활성화됨" : "• 계정 비활성화됨"]);
   }
-  if (!accounts.size) return "OMP 사용량\n\n설정된 OMP 프로필에서 보고된 계정 한도가 없습니다.";
+  if (!accounts.size) return options.compact ? "보고된 계정 한도가 없습니다." : "OMP 사용량\n\n설정된 OMP 프로필에서 보고된 계정 한도가 없습니다.";
   const sections = [...accounts].flatMap(([provider, entries], providerIndex) => {
     const name = provider === "openai-codex" ? "Codex" : provider === "anthropic" ? "Claude"
       : /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(provider) ? provider : `OMP 제공자 ${providerIndex + 1}`;
-    return entries.map(({ label, lines }, index) =>
-      [[name, entries.length > 1 ? `계정 ${index + 1}` : "", label].filter(Boolean).join(" · "), ...lines].join("\n"));
+    return entries.map(({ label, lines }, index) => {
+      const title = [name, entries.length > 1 ? `계정 ${index + 1}` : "", label].filter(Boolean).join(" · ");
+      return options.compact ? `${title}: ${lines.join(" / ")}` : [title, ...lines].join("\n");
+    });
   });
+  if (options.compact) {
+    const visible = sections.slice(0, 6);
+    while (visible.join("\n").length > 850) visible.pop();
+    const omitted = sections.length - visible.length;
+    if (omitted) visible.push(`외 ${omitted}개 계정`);
+    return visible.join("\n");
+  }
   return `OMP 사용량 · ${resetTime.resolvedOptions().timeZone}\n\n${sections.join("\n\n")}`;
 }
 

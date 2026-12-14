@@ -1828,6 +1828,7 @@ use `!` instead of `/`.
 | `/help` | Lists the supported commands and their targets. |
 | `/head <request>` | Sends a request explicitly to shared HEAD, regardless of the current topic’s binding. |
 | `/status` | Shows shared HEAD’s execution status, the current topic and connected lane, and pending or unresolved inputs and approvals. |
+| `/dashboard` | Shows a compact HEAD/lane overview, remaining account quotas, one-time reservations and recurring cron jobs. Repeat the command to refresh; no model turn. |
 | `/restart` | Checkpoints a busy HEAD, then replaces the Gateway and HEAD. Confirms acknowledgement in the original conversation and an actual safe shutdown, restores the same session and model, and resumes eligible goals safely. Keeps lanes running and holds uncertain effects. |
 | `/context` | Shows HEAD’s native context usage and limit. Estimates and unknown values are labeled as such. |
 | `/usage` | Shows per-provider account limits, usage, and reset times from stock `omp usage` in the configured profile. This is not session token or cost accounting. |
@@ -1839,6 +1840,18 @@ use `!` instead of `/`.
 | `/resolve [input-id]` | For a `submitted` HEAD input, verifies the exact original native-session evidence and settles it through the normal result path without replay if that evidence is conclusive; otherwise the input stays held. For an already `uncertain` input, explicitly cancels **one** so later HEAD work can proceed without claiming the original outcome. It never reruns the original task. |
 | `/resolve --stop <input-id>` | Stops only the exact running HEAD turn named by a live `/resolve` offer in the same conversation. It does not cancel later queued HEAD inputs or other lanes, and a stale offer, another conversation, or an input that is no longer that turn has no effect. |
 | `/resolve --lane <input-id>` | Explicitly cancels **one** exact `uncertain` input for the lane connected to the current conversation. It does not rerun the input, unpause the lane, or restart the Host. |
+
+The dashboard uses an image-free card on Discord and Slack and plain text on
+Telegram and Kakao. Slack also accepts `!dashboard` and the registered
+`/superagent-dashboard`. HEAD activity comes from the runtime's existing native
+lifecycle observations; an idle session does not imply completed work. Lane rows
+cover the current channel's topics, or authorized lanes of the same bot account
+in the owner's DM. Schedules retain `/cron list`'s exact conversation/topic scope.
+Each list shows up to six rows within the card's size budget and reports omissions.
+Remaining quotas keep distinct account windows; use `/usage` for reset times and
+all limits. A failed three-second quota lookup shows an unknown limit while the
+other sections remain available. Dashboard reads do not wake dormant lanes,
+advance schedules or keep HEAD awake through background refresh polling.
 
 **Automatic recovery:** Send `/repair` once (`!repair` in ordinary Slack messages).
 The Gateway opens a fresh stock OMP session with the configured login, supplies

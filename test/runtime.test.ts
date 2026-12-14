@@ -10,6 +10,9 @@ import { decisionId } from "../src/lane/decisions";
 import { Superagent, type RuntimeAdapters } from "../src/runtime/controller";
 import { record, type RuntimeHost, type RuntimeState } from "../src/runtime/native-frames";
 import { Store } from "../src/storage/store";
+import { CronJobs } from "../src/cron/cron-jobs";
+import { readOmpUsage } from "../src/omp/omp-usage";
+import { renderDashboard } from "../src/runtime/dashboard";
 import { remoteLanePaths, type RemotePlacement, type WorkerLaneRef, type WorkerRegistration } from "../src/worker/worker-wire";
 
 const executionModel: LaneModel = { provider: "fixture", id: "capable" };
@@ -271,6 +274,109 @@ function laneFixture(id: string, destination: Route) {
   const f = fixture();
   return { ...f, lane: savedLane(f.store, f.config, id, destination) };
 }
+
+test("dashboard reads busy HEAD, dormant lanes and schedules without dispatching work", async () => {
+  let unavailable = false;
+  let reads = 0;
+  const f = fixture({ readOmpUsage: async (_config, _environment, options) => {
+    expect(options).toEqual({ compact: true, timeoutMs: 3_000 });
+    reads++;
+    if (unavailable) throw new Error("private provider diagnostic");
+    return "Codex: 5시간 80% 남음 / 주간 30% 남음";
+  } });
+  await f.runtime.start();
+  savedLane(f.store, f.config, "visible-lane", route("11"));
+  savedLane(f.store, f.config, "private-dm-lane", route(null, { guildId: null, channelId: "1" }));
+  savedLane(f.store, f.config, "foreign-account-lane", route("12", { accountId: "other" }));
+  const cron = new CronJobs(f.store, f.config);
+  for (const [id, destination, command] of [
+    ["one-time", route(), 'add "in 1h" 확인할 예약'],
+    ["recurring", route(), 'add "every 2h" 반복 점검'],
+    ["other-topic", route("11"), 'add "in 1h" private scheduled prompt'],
+  ] as const) {
+    f.store.receive(message(id, destination, "/cron " + command), "main", { [`user-source:${id}`]: "true" });
+    f.store.settleCronControl(id, cron.control(f.store.input(id)!, command, Date.now()));
+  }
+  const saved = f.store.getMeta("cron:jobs");
+  await admit(f.runtime, headMessage("busy-head"));
+  await f.main.whenPrompts(1);
+  await admit(f.runtime, message("dashboard", route(), "/dashboard"));
+  await waitForOutput(f.messenger, "dashboard:head-control");
+  const text = f.store.output("dashboard:head-control")!.text;
+  const card = JSON.parse(text.slice("```card\n".length, -"\n```".length));
+  expect(card.elements.dashboard.props.title).toBe("dashboard");
+  const values = Object.values(card.elements as Record<string, { type: string; props: { label: string; value: string } }>)
+    .flatMap(element => element.type === "Field" ? [element.props] : []);
+  expect(values.map(field => field.label)).toEqual(["HEAD", "레인 · 이 채널 (1)", "남은 사용량", "예약 작업 · 이 대화", "크론잡 · 이 대화"]);
+  expect(values[0].value).toContain("작업 중");
+  expect(values[1].value).toContain("visible-lane");
+  expect(values[1].value).toContain("미연결");
+  expect(values[2].value).toContain("80% 남음");
+  expect(values[3].value).toContain("확인할 예약");
+  expect(values[4].value).toContain("반복 점검");
+  expect(text).not.toMatch(/private|foreign-account|Image|thumbnail/);
+  expect(f.store.getMeta("cron:jobs")).toBe(saved);
+  expect(f.hosts.size).toBe(1);
+  expect(f.main.prompts).toHaveLength(1);
+
+  unavailable = true;
+  f.store.setMeta("cron:jobs", "invalid");
+  await admit(f.runtime, message("dashboard-unavailable", route(), "/dashboard"));
+  await waitForOutput(f.messenger, "dashboard-unavailable:head-control");
+  const failed = f.store.output("dashboard-unavailable:head-control")!.text;
+  expect(failed).toContain("남은 한도 미확인");
+  expect(failed).toContain("예약 정보를 조회할 수 없습니다.");
+  expect(failed).not.toContain("private provider diagnostic");
+  f.store.setMeta("cron:jobs", saved!);
+  await admit(f.runtime, message("dashboard-arguments", route(), "/dashboard run"));
+  await waitForOutput(f.messenger, "dashboard-arguments:head-control");
+  expect(f.store.input("dashboard-arguments")!.state).toBe("cancelled");
+  expect(reads).toBe(2);
+  expect(f.main.prompts).toHaveLength(1);
+  const plain = renderDashboard({ platform: "telegram", head: { state: "대기", model: "fixture/capable" },
+    lanes: [], laneCount: 0, laneScope: "이 계정", usage: "미확인", jobs: [] });
+  expect(plain).toContain("예약 작업 · 이 대화\n없음");
+  expect(plain).not.toContain("```card");
+  const crowded = renderDashboard({ platform: "slack", head: { state: "대기", model: "fixture/capable" },
+    lanes: [], laneCount: 0, laneScope: "이 계정", usage: "미확인", jobs: [
+      { id: "long", label: "긴 표현식", schedule: { kind: "calendar", expression: "0".repeat(950) + " * * * *", timezone: "Asia/Seoul" },
+        nextAt: Date.now(), state: "unresolved", lastRun: "uncertain" },
+      { id: "normal", label: "다음 작업", schedule: { kind: "interval", milliseconds: 60_000 }, nextAt: Date.now() + 60_000, state: "scheduled", lastRun: "none" },
+    ] });
+  expect(crowded).toContain("다음 작업");
+  expect(crowded).toContain("!dashboard");
+  expect(crowded).not.toContain("실행 확인 필요 · 실행 확인 필요");
+});
+
+test("dashboard quota summary uses the configured OMP CLI and retains masked, distinct limits", async () => {
+  const f = fixture();
+  const executable = join(f.directory, "quota-cli");
+  const report = {
+    generatedAt: 123, reports: [{ provider: "openai-codex", fetchedAt: 123, metadata: { email: "han*" }, limits: [
+      { id: "five", label: "All models", scope: { provider: "openai-codex" }, window: { id: "5h", label: "5h" }, amount: { unit: "percent", used: 20 } },
+      { id: "week", label: "All models", scope: { provider: "openai-codex" }, window: { id: "7d", label: "7d" }, amount: { unit: "percent", used: 70 } },
+      { id: "extra", label: "private@example.com", scope: { provider: "openai-codex" }, amount: { unit: "requests", remaining: 10 } },
+    ] }], accountsWithoutUsage: [{ provider: "kiro-native", email: "private@example.com" }],
+    disabledCredentials: [{ provider: "anthropic", email: "cl*" }],
+  };
+  const write = () => writeFileSync(executable, "#!/bin/sh\n[ \"$1 $2 $3\" = 'usage --json --redact' ] || exit 2\nprintf '%s' '"
+    + JSON.stringify(report).replaceAll("'", "'\\''") + "'\n", { mode: 0o700 });
+  write();
+  const config = { ...f.config, command: [executable] };
+  const compact = await readOmpUsage(config, {}, { compact: true, timeoutMs: 3_000 });
+  expect(compact).toContain("Codex · han…: 5시간 (All models) 80% 남음 / 주간 (All models) 30% 남음 / 외 1개 한도");
+  expect(compact).toContain("남은 한도 미확인");
+  expect(compact).toContain("계정 비활성화됨");
+  expect(compact).not.toContain("private@example.com");
+  expect(await readOmpUsage(config, {})).toContain("사용량 항목 3  10 requests 남음");
+  report.reports = Array.from({ length: 12 }, () => report.reports[0]!);
+  write();
+  const bounded = await readOmpUsage(config, {}, { compact: true });
+  expect(bounded.length).toBeLessThan(900);
+  expect(bounded).toMatch(/외 \d+개 계정/);
+  writeFileSync(executable, "#!/bin/sh\nexec /bin/sleep 5\n");
+  await expect(readOmpUsage(config, {}, { compact: true, timeoutMs: 50 })).rejects.toThrow("OMP usage exited");
+});
 
 function remoteFixture(options: { syncWorkerMemory?: RuntimeAdapters["syncWorkerMemory"] } = {}) {
   let placement: RemotePlacement | undefined;

@@ -6,6 +6,15 @@ copyright notices. Separately installed dependencies, OMP, and omp-superkit
 are not bundled in Superagent's npm tarball; preserve their own notices if you
 redistribute them.
 
+## Cataly dashboard design reference
+
+The text-section layout of `src/runtime/dashboard.ts` was informed by
+[Cataly's ops panel](https://github.com/vntrevx/Cataly/blob/ebccd489596f56b140651d5f617aaf780c737f9c/src/jobs/ops/render.rs)
+at `ebccd489596f56b140651d5f617aaf780c737f9c`.
+Cataly is [MIT licensed](https://github.com/vntrevx/Cataly/blob/ebccd489596f56b140651d5f617aaf780c737f9c/LICENSE),
+Copyright (c) 2026 vntrevx and the Cataly contributors. The dashboard is an
+independent implementation; no Cataly code or assets are included.
+
 ## Native Host owner and Gateway
 
 The npm package ships `omp-host-owner` and `omp-gateway` for macOS and Linux

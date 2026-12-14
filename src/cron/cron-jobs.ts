@@ -374,17 +374,37 @@ export class CronJobs {
     return { id: job.id, status: "created", schedule: describeCronSchedule(schedule), nextAt: new Date(nextAt).toISOString() };
   }
 
-  private status(job: CronJob, proposedMode?: PrIntakeMode): string {
-    const last = job.lastRunId ? this.store.input(job.lastRunId)?.state ?? "missing" : "none";
+  private timing(job: CronJob, restartHeld = false) {
+    const lastRun = job.lastRunId ? this.store.input(job.lastRunId)?.state ?? "missing" : "none";
     const disabled = job.kind !== "pr-intake" && job.shell === true;
     const nextAt = disabled ? null : job.nextAt;
-    const state = disabled ? "shell disabled" : job.kind === "pr-intake" && job.removed ? "removed"
-      : last === "uncertain" || last === "missing" ? "held (reconcile the original HEAD input)"
-      : job.paused ? "paused" : job.stopBoundary !== this.store.getMeta("head:stop-boundary") ? "held by HEAD stop"
-      : job.nextAt === null ? "no next run" : "scheduled";
+    const state = disabled ? "disabled" : job.kind === "pr-intake" && job.removed ? "removed"
+      : lastRun === "uncertain" || lastRun === "missing" ? "unresolved"
+      : job.paused ? "paused" : job.stopBoundary !== this.store.getMeta("head:stop-boundary") ? "head-stopped"
+      : job.nextAt === null ? "finished" : restartHeld ? "restart-held" : "scheduled";
+    return { nextAt, state, lastRun } as const;
+  }
+
+  snapshot(route: Route) {
+    const scope = routeKey(route);
+    const restartHeld = Boolean(this.store.getMeta("head:restart-fence"));
+    return this.state().jobs.flatMap(job => {
+      if (job.kind === "pr-intake" && job.removed) return [];
+      const source = this.source(job);
+      return source && routeKey(source.route) === scope ? [{
+        id: job.id, label: job.kind === "pr-intake" ? job.repository : job.prompt,
+        schedule: job.schedule, ...this.timing(job, restartHeld),
+      }] : [];
+    });
+  }
+
+  private status(job: CronJob, proposedMode?: PrIntakeMode): string {
+    const { nextAt, state, lastRun: last } = this.timing(job);
+    const label = { disabled: "shell disabled", removed: "removed", unresolved: "held (reconcile the original HEAD input)",
+      paused: "paused", "head-stopped": "held by HEAD stop", "restart-held": "held by HEAD restart", finished: "no next run", scheduled: "scheduled" }[state];
     const intake = job.kind === "pr-intake" ? `; PR intake ${job.repository}` : "";
     const policy = job.kind === "pr-intake" ? `\n${this.prModeStatus(job, proposedMode)}` : "";
-    return `${job.id} — ${state}${intake}; ${describeCronSchedule(job.schedule)}; next: ${nextAt === null ? "none" : new Date(nextAt).toISOString()}; last: ${last}${job.lastRunId ? ` (${job.lastRunId})` : ""}${policy}`;
+    return `${job.id} — ${label}${intake}; ${describeCronSchedule(job.schedule)}; next: ${nextAt === null ? "none" : new Date(nextAt).toISOString()}; last: ${last}${job.lastRunId ? ` (${job.lastRunId})` : ""}${policy}`;
   }
 
   private prModeStatus(job: CronPrJob, proposedMode?: PrIntakeMode): string {
