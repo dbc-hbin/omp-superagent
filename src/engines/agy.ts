@@ -10,6 +10,7 @@ import {
   type RequestPermissionResponse, type SessionConfigOption, type SessionNotification,
   type StopReason,
 } from "@agentclientprotocol/sdk";
+import { version as bundledVersion } from "../../package.json" with { type: "json" };
 
 export type AgyInput = { sourceId: string; text: string } | { sourceId: string; content: ContentBlock[] };
 export interface AgyPermission {
@@ -139,7 +140,7 @@ export class AgySession {
     const agent = this.#connection.agent;
     const initialized = await agent.request(methods.agent.initialize, {
       protocolVersion: PROTOCOL_VERSION,
-      clientInfo: { name: "omp-superagent", version: "0.2.2" },
+      clientInfo: { name: "omp-superagent", version: bundledVersion },
       clientCapabilities: {},
     });
     if (initialized.protocolVersion !== PROTOCOL_VERSION) throw new Error("AGY does not support ACP v1");
