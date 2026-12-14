@@ -147,6 +147,11 @@ test("persistent dashboard refreshes without model turns and reuses quota reads"
   const saved = f.store.getMeta("cron:jobs");
   await f.runtime.start();
   await waitForBoard(1);
+  expect(boards[0]).toContain("레인 (0)");
+  expect(boards[0]).not.toContain("visible-lane");
+  f.store.updateLane("visible-lane", 0, { runtimeState: "starting" });
+  f.store.setMeta("lane-quota-hold:private-dm-lane", "exhausted");
+  f.store.setMeta("lane-quota-hold:foreign-owner-lane", "exhausted");
   await admit(f.runtime, headMessage("busy-head"));
   await f.main.whenPrompts(1);
   now += 30_001;
@@ -160,7 +165,8 @@ test("persistent dashboard refreshes without model turns and reuses quota reads"
   expect(values[0].value).toContain("작업 중");
   expect(values[1].value).toContain("visible-lane");
   expect(values[1].value).toContain("private-dm-lane");
-  expect(values[1].value).toContain("미연결");
+  expect(values[1].value).toContain("시작 중");
+  expect(values[1].value).toContain("한도 소진으로 보류");
   expect(values[2].value).toContain("80% 남음");
   expect(values[3].value).toContain("확인할 예약");
   expect(values[3].value).toContain("다른 대화 예약");

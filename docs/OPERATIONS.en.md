@@ -1863,8 +1863,10 @@ plus View Channel, Send Messages, Read Message History and Embed Links. An
 unrelated channel with the same name is not adopted. No `/dashboard` command is
 registered on any messenger.
 
-The board shows HEAD, authorized lanes across conversations, remaining account
-quotas, one-time reservations and recurring cron jobs. `/cron list` continues to
+The board shows HEAD, remaining account quotas, one-time reservations and
+recurring cron jobs. It counts and lists only authorized lanes with work in
+progress or an issue that needs attention. Idle lanes do not count toward the
+six displayed rows. `/cron list` continues to
 show only the requesting conversation. Each list shows up to six rows within the
 card's size budget and reports omissions. An idle session does not imply completed
 work. After 90 seconds without a fresh snapshot, the next board refresh shows a

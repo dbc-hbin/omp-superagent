@@ -5421,10 +5421,10 @@ export class Superagent {
     };
   }
 
-  private laneQueueHolds(id: string, beforeInputId?: string) {
+  private laneQueueHolds(id: string, beforeInputId?: string, inputs = this.store.queueStates(id)) {
     const uncertainInputIds: string[] = [];
-    const inputs = this.store.queueStates(id);
-    const live = this.store.lane(id)?.engine === "agy" ? this.agy.live.get(id) : this.live.get(id);
+    const lane = this.store.lane(id);
+    const live = lane?.engine === "agy" ? this.agy.live.get(id) : this.live.get(id);
     const active = live && ("driver" in live ? this.agy.current(live) : this.current(live))
       ? new Set(Array.from(live.admitted.values(), receipt => receipt.input.id)) : null;
     let earlier = true;
@@ -5433,7 +5433,6 @@ export class Superagent {
       if (input.state === "uncertain" && (earlier || active?.has(input.id))) uncertainInputIds.push(input.id);
     }
     const kickoff = this.store.kickoffHold(id);
-    const lane = this.store.lane(id);
     const remoteShutdown = lane !== null && this.remoteShutdownPending(lane);
     const remoteOpen = lane !== null && this.remoteOpenPending(lane);
     const quota = this.store.getMeta(`lane-quota-hold:${id}`);
@@ -6439,14 +6438,21 @@ export class Superagent {
       const submitted = queue.some(row => row.state === "submitted");
       const uncertain = queue.filter(row => row.state === "uncertain").length;
       const approvals = this.store.approvals(id).length;
-      const holds = lane ? this.laneQueueHolds(id) : null;
+      const holds = lane ? this.laneQueueHolds(id, undefined, queue) : null;
       const working = agy ? agy.driver.busy || agy.input : live && (live.busy || live.running || live.preparing || live.input || live.admitted.size || live.finishing || live.headJobOwners?.size);
-      const state = uncertain || this.blocked.has(id) || holds?.runtimeBlocked || this.modelHolds.has(id) ? "확인 필요"
+      const state = uncertain || this.blocked.has(id) || holds?.runtimeBlocked || this.modelHolds.has(id)
+        || lane?.engine === "agy" && this.store.getMeta("agy:config-hold:" + id) ? "확인 필요"
         : holds?.quota ? "한도 소진으로 보류" : approvals ? `승인 대기 ${approvals}`
+        : holds?.kickoff ? "시작 알림 확인 필요" : holds?.capacity ? "실행 슬롯 대기"
         : !lane && this.restartFence() ? "재시작 대기" : !lane && this.headStopping ? "정지 처리 중"
         : !lane && this.headCompaction ? "컨텍스트 정리 중" : !lane && this.initializationHoldsHead() ? "초기화 대기"
-        : working ? "작업 중" : submitted ? "응답 확인 중" : live || agy ? "대기"
-        : lane?.runtimeState === "unloaded" ? "미연결" : "연결 확인 필요";
+        : working ? "작업 중" : submitted ? "응답 확인 중"
+        : !lane ? live || agy ? "대기" : "연결 확인 필요"
+        : lane.runtimeState === "interrupted" ? "연결 확인 필요"
+        : lane.runtimeState === "starting" ? "시작 중" : lane.runtimeState === "running" ? "실행 확인 중"
+        : this.store.hasPendingLaneResult(id) ? "결과 전달 확인 중"
+        : this.store.hasPendingLanePlacement(id) ? "작업 배정 확인 중" : null;
+      if (!state) return null;
       const work = lane?.workState === "paused" ? "일시정지" : lane?.workState === "completed" ? "완료"
         : lane?.workState === "cancelled" ? "취소" : "";
       const model = agy ? this.agy.model(agy) : live ? this.modelChanges.has(id) || this.modelHolds.has(id) ? null : live.observedModel : lane?.model;
@@ -6456,11 +6462,15 @@ export class Superagent {
     const lanes = this.store.lanes().filter(lane => this.workRoute(lane.route))
       .sort((a, b) => Number(a.workState === "completed" || a.workState === "cancelled")
         - Number(b.workState === "completed" || b.workState === "cancelled") || b.lastActivityAt - a.lastActivityAt);
+    const visible = lanes.flatMap(lane => {
+      const status = activity(lane.id, lane);
+      return status ? [{ title: lane.title, ...status }] : [];
+    });
     let jobs: ReturnType<CronJobs["snapshot"]> | null = null;
     try { jobs = this.cronJobs.snapshot(); } catch { /* Other sections remain readable. */ }
-    return renderDashboard({ head: activity("main"),
-      lanes: lanes.slice(0, 6).map(lane => ({ title: lane.title, ...activity(lane.id, lane) })),
-      laneCount: lanes.length, usage: usage + (this.headEngine() === "agy" || lanes.some(lane => lane.engine === "agy")
+    return renderDashboard({ head: activity("main")!,
+      lanes: visible.slice(0, 6),
+      laneCount: visible.length, usage: usage + (this.headEngine() === "agy" || lanes.some(lane => lane.engine === "agy")
         ? "\nAGY 남은 한도 미확인 · ACP에서 제공하지 않음" : ""), jobs });
   }
 

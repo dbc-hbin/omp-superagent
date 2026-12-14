@@ -60,7 +60,7 @@ export function renderDashboard(input: {
     { label: "예약 작업", value: scheduled(input.jobs, true) },
     { label: "크론잡", value: scheduled(input.jobs, false) },
   ];
-  const description = "자동 갱신 · 허용된 작업 전체 · 사용량은 5분 간격으로 조회";
+  const description = "자동 갱신 · 진행 중이거나 확인이 필요한 레인만 표시 · 사용량은 5분 간격으로 조회";
   const children = fields.map((_, index) => `field${index}`);
   return "```card\n" + JSON.stringify({ root: "dashboard", elements: {
     dashboard: { type: "Card", props: { title: "dashboard", description, color: "#5865F2" }, children },
