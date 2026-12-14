@@ -35,7 +35,7 @@ binary: `host-owner/bin/notices/<platform>-<arch>/` or
   dependencies, declared licenses, and versioned sources. `crates/` preserves
   upstream notices, including the bundled Opus codec's `opus/COPYING` and the
   public-domain dedication for the SQLite amalgamation bundled on Linux.
-- For the Gateway's [MPL-2.0](https://www.mozilla.org/MPL/2.0/)-covered hpke-rs
+- For the Gateway's [MPL-2.0](https://www.mozilla.org/MPL/2.0/)-covered hpke-rs and Symphonia
   components, the corresponding source is available at the locked crate URLs
   in `Cargo-SOURCES.txt`.
 - `rust/COPYRIGHT-library.html` and `rust/licenses/` preserve the Rust standard

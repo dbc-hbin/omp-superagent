@@ -30,6 +30,15 @@ interface PackageToolchain {
 const noticeName = /^(licen[cs]e|copyright|copying|notice|unlicense)([._-]|$)/i;
 
 const upstreamNoticeFiles: ReadonlyMap<string, readonly string[]> = new Map([
+  ["dropbox/rust-alloc-no-stdlib", ["LICENSE"]],
+  ["Erk-/rsget", ["LICENSE"]],
+  ["FelixMcFelix/streamcatcher", ["LICENSE-APACHE", "LICENSE-MIT"]],
+  ["Luro02/shorthand", ["LICENSE-APACHE", "LICENSE-MIT"]],
+  ["pdeljanov/Symphonia", ["LICENSE"]],
+  ["rutrum/convert-case", ["LICENSE"]],
+  ["serenity-rs/serenity", ["LICENSE.md"]],
+  ["serenity-rs/songbird", ["LICENSE.md"]],
+  ["twilight-rs/twilight", ["LICENSE.md"]],
   ["Snazzah/davey", ["LICENSE"]],
   ["openmls/openmls", ["LICENSE"]],
   ["cryspen/libcrux", ["LICENSE", "LICENSE-MIT"]],
@@ -47,6 +56,12 @@ const precisUnicodeVersions: ReadonlyMap<string, string> = new Map([
 // Their recorded revisions are unavailable upstream. Both archives offer MIT;
 // the released sibling precis-tools preserves the workspace's MIT text.
 const precisNoticeRevision = "5e9fb2b1a33246bceb3edb1018fb20fcd46dc316";
+const noticeRevisions: ReadonlyMap<string, string> = new Map([
+  // The author added the declared MIT text one week after publishing 0.4.0.
+  ["convert_case-0.4.0", "f72ca63c9d579fbab22e361c76e39d31d1e86a2e"],
+  // The split voice-model repo omits the ISC text from its declared Serenity workspace.
+  ["serenity-voice-model-0.3.0", "1809beb0fc24f3942c500058ad4fa47e6a97d3f9"],
+]);
 const unicodeTextUrl = "https://raw.githubusercontent.com/unicode-org/unicodetools/ecd26be2e82be37609090942c14e518e57e905d8/LICENSE";
 const mplTextUrl = "https://www.mozilla.org/media/MPL/2.0/index.48a3fe23ed13.txt";
 
@@ -114,7 +129,7 @@ async function stageNotices(directory: string, manifest: string, { cargo, target
         const unicodeVersion = repository === "sancane/precis" ? precisUnicodeVersions.get(identifier) : undefined;
         const revision = unicodeVersion
           ? precisNoticeRevision
-          : licenseRevision(await Bun.file(join(crateDir, ".cargo_vcs_info.json")).json());
+          : noticeRevisions.get(identifier) ?? licenseRevision(await Bun.file(join(crateDir, ".cargo_vcs_info.json")).json());
         for (const file of upstreamFiles) {
           notices.push({ file, url: `https://raw.githubusercontent.com/${repository}/${revision}/${file}` });
         }
