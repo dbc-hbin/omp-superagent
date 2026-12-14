@@ -41,6 +41,8 @@ test("AGY SDK reports public checkpoints, native configuration and a settled ste
   const first = session.prompt({ sourceId: "owner:1", text: "begin" });
   await progressed.promise;
   expect(session.busy).toBe(true);
+  expect(session.model).toBe("agy-a");
+  await session.setConfigOption("thought_level", "high");
   expect(() => session.steer({ sourceId: "owner:1", text: "duplicate" })).toThrow("already submitted");
   const second = session.steer({ sourceId: "owner:2", text: "follow" });
   const [result, followup] = await Promise.all([first, second]);
@@ -48,8 +50,15 @@ test("AGY SDK reports public checkpoints, native configuration and a settled ste
   expect(result.acceptedSourceIds).toEqual(["owner:1", "owner:2"]);
   expect(result.stopReason).toBe("end_turn");
   expect(result.text).toBe("Finished both requests.");
+  expect([result.model, result.thoughtLevel]).toEqual(["agy-a", "high"]);
+  expect(session.thoughtLevel).toBe("low");
+  await session.setConfigOption("model", "agy-b");
+  await session.setConfigOption("thought_level", "low");
+  expect(session.model).toBe("agy-b");
+  expect([result.model, result.thoughtLevel]).toEqual(["agy-a", "high"]);
   expect(session.busy).toBe(false);
-  expect(events.flatMap(event => event.type === "progress" ? [event.text] : [])).toEqual(["Starting investigation."]);
+  expect(events.flatMap(event => event.type === "progress" ? [event.text] : [])).toEqual(["Starting investigation.", "Finished both requests."]);
+  expect(events.flatMap(event => event.type === "progress" ? [[event.model, event.thoughtLevel]] : [])).toEqual([["agy-b", "low"], ["agy-a", "high"]]);
   expect(JSON.stringify(events)).not.toContain("PRIVATE REASONING");
   const requests = await log();
   expect(requests.filter(request => request.method === "prompt")).toHaveLength(2);

@@ -26,12 +26,17 @@ test("one coordinator serves native and MCP tools while rejecting child and stal
   process.env.OMP_SUPERAGENT_GATEWAY_TOKEN = token;
   let binding: HeadBinding | null = { engine: "omp", sessionId: "omp-head-a", epoch: 1, pid: process.pid };
   const authorized: { name: string; sessionId: string; agentKind?: string }[] = [];
+  const authorizing = Promise.withResolvers<void>(), releaseAuthorization = Promise.withResolvers<void>();
+  let pauseAuthorization = false, nativeServicesCalls = 0;
   const server = await startCoordinatorTools(config, {
     runtime: () => runtime, currentHead: () => binding,
-    nativeServices: selected => ({ sessionId: selected.sessionId,
+    nativeServices: selected => { nativeServicesCalls++; return { sessionId: selected.sessionId,
       inspectModels: async (selectors, engine) => ({ selectors, engine, current: selected.engine }),
-      initializePresets: async () => { throw new Error("Unexpected preset mutation"); } }),
-    authorize: (name, _input, sessionId, agentKind) => { authorized.push({ name, sessionId, agentKind }); },
+      initializePresets: async () => { throw new Error("Unexpected preset mutation"); } }; },
+    authorize: async (name, _input, sessionId, agentKind) => {
+      authorized.push({ name, sessionId, agentKind });
+      if (pauseAuthorization) { authorizing.resolve(); await releaseAuthorization.promise; }
+    },
     health: () => ({ ready: binding !== null, engine: binding?.engine ?? "omp", sessionId: binding?.sessionId, busy: false }),
     shutdown: async () => {},
   });
@@ -87,10 +92,21 @@ test("one coordinator serves native and MCP tools while rejecting child and stal
     const stale = await mcp.callTool({ name: "decision_list", arguments: {}, _meta: rootMeta });
     expect(stale.isError).toBe(true);
     expect(authorized).toHaveLength(count);
+    binding = { engine: "agy", sessionId: "agy-native-b", epoch: 2 };
+    pauseAuthorization = true;
+    const beforeRevoke = nativeServicesCalls;
+    const queued = mcp.callTool({ name: "lane_models", arguments: {}, _meta: rootMeta });
+    await authorizing.promise;
     server.revokeAgyMcp("main");
+    releaseAuthorization.resolve();
+    const queuedResult = await queued;
+    expect(queuedResult.isError).toBe(true);
+    expect(JSON.stringify(queuedResult.content)).toContain("capability was revoked");
+    expect(nativeServicesCalls).toBe(beforeRevoke);
     const revoked = await mcp.callTool({ name: "decision_list", arguments: {} });
     expect(JSON.stringify(revoked.content)).toContain("authentication");
   } finally {
+    releaseAuthorization.resolve();
     await mcp?.close();
     await server.close();
     await runtime.stop();

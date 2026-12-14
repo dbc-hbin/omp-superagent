@@ -3,6 +3,7 @@ import type { FastModeState } from "../omp/host-protocol";
 import { parseTextSignature } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
+import { answerModelLabel } from "../messaging/answer-model";
 import { nativeRequestScope, nativeTerminalOutcome, writtenRequest, type NativeRequestOwner } from "../omp/native-outcome";
 import { headRecoveryEvidence, laneQuotaExhausted, type RecoveryJournalOwner } from "./head-recovery";
 
@@ -104,19 +105,40 @@ export function assistantText(value: unknown): string | null {
   return text.trim() ? text : null;
 }
 
+export function assistantAnswerModel(value: unknown, thinkingLevel?: string): string | undefined {
+  const message = record(value);
+  const model = message.upstreamModel ?? message.model;
+  if (message.role !== "assistant" || typeof message.provider !== "string" || typeof model !== "string") return;
+  return answerModelLabel("omp", { provider: message.provider, id: model }, thinkingLevel);
+}
+
+/** Read the effective effort at this journal prefix; a native clear replaces the seed. */
+export function nativeThinkingLevel(entries: readonly SessionEntry[], initial?: string): string | undefined {
+  const change = entries.findLast(entry => entry.type === "thinking_level_change");
+  return change ? typeof change.thinkingLevel === "string" ? change.thinkingLevel : undefined : initial;
+}
+
 /** Carry the latest reply through native TODO/thinking tails, never across a request or failed turn. */
-export function nativeReplyText(entries: readonly SessionEntry[]): string | null {
-  let text: string | null = null;
+export function nativeReply(entries: readonly SessionEntry[], thinkingLevel?: string): { text: string; answerModel?: string } | null {
+  let reply: ReturnType<typeof nativeReply> = null;
   for (const entry of entries) {
+    if (entry.type === "thinking_level_change") {
+      thinkingLevel = typeof entry.thinkingLevel === "string" ? entry.thinkingLevel : undefined;
+      continue;
+    }
     if (writtenRequest(entry) || entry.type === "custom" && entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE) {
-      text = null;
+      reply = null;
       continue;
     }
     if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-    text = entry.message.stopReason === "error" || entry.message.stopReason === "aborted"
-      ? null : assistantText(entry.message) ?? text;
+    if (entry.message.stopReason === "error" || entry.message.stopReason === "aborted") {
+      reply = null;
+      continue;
+    }
+    const text = assistantText(entry.message);
+    if (text !== null) reply = { text, answerModel: assistantAnswerModel(entry.message, thinkingLevel) };
   }
-  return text;
+  return reply;
 }
 
 export function assistantProgress(value: unknown): { text: string; identity: string } | null {

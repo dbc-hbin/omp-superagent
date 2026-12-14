@@ -933,6 +933,19 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
 
 ## Content and delivery
 
+- HEAD answers carry an optional immutable `answerModel` beside their original
+  text in the existing output ledger. OMP uses the native assistant's provider
+  and upstream model, with effort observed for that message or recovered from
+  its journal prefix. AGY snapshots the public session's model and thought level
+  with its public answer text; unreported provider fallbacks are not inferred.
+  Changing HEAD or its model while an answer is queued cannot relabel it.
+  Unknown model or effort data is omitted rather than guessed.
+  Discord renders only this label as `-# omp:provider/model-effort` or
+  `-# agy:model-effort` below the final text part, escaping literal Markdown and
+  reserving space inside the existing UTF-16 budget. A rendered card uses its
+  final embed's native footer; text-attachment fallback uses its visible caption
+  and leaves the file bytes unchanged. Controls and synthetic status notices
+  without native answer metadata keep their existing presentation.
 - The head, not a lane, chooses delivery. Preserve the originating route,
   immutable output ID and remote receipt. Never look for the last active chat.
   Discord replies use a real original message only in the same physical
@@ -1074,9 +1087,8 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
   as non-interactive Block Kit with HTTPS-only images and its own block bounds;
   unsupported content stays literal. Telegram keeps the original text.
   The [Rust renderer](../../gateway/src/discord/embeds.rs) is exercised by the
-  [shared rendering corpus](../../test/discord-markdown.test.ts) through the
-  [native test driver](../../test/fixtures/discord-format.ts), using one
-  [fixture](../../test/fixtures/discord-cards.json).
+  [Discord REST fixtures](../../gateway/src/discord/tests.rs) and
+  [Markdown boundary tests](../../gateway/src/discord/markdown_tests.rs).
   Pulldown-cmark owns GFM table and code-fence recognition. Tables use standard
   escaped pipes, including inside inline code, and a blank line before following
   prose or indented code. Extra-column rows stay verbatim so GFM's discarded

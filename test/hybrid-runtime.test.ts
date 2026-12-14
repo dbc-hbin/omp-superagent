@@ -50,7 +50,7 @@ class AgyTransport implements AgyDriver {
     if (!turn) throw new Error("No admitted AGY request");
     const sourceId = turn.inputs[0]!.sourceId;
     const result = { sessionId: this.sessionId, turnId: sourceId, sourceId,
-      acceptedSourceIds: turn.inputs.map(input => input.sourceId), text, stopReason };
+      acceptedSourceIds: turn.inputs.map(input => input.sourceId), text, stopReason, model: this.model };
     this.turn = undefined; turn.resolve(result); return result;
   }
   loseResponse(): void {
@@ -102,7 +102,7 @@ const input = (id: string, text: string, destination = route()): Inbound => ({
 });
 const until = (predicate: () => boolean, label: string) => waitForNativeCondition(predicate, 2_000, label);
 
-async function fixture(engine: AgentEngine, reuse?: string, prepareDriver?: (driver: AgyTransport) => void, agyMemory?: AgyMemory) {
+async function fixture(engine: AgentEngine, reuse?: string, prepareDriver?: (driver: AgyTransport) => void | Promise<void>, agyMemory?: AgyMemory) {
   const directory = reuse ?? realpathSync(mkdtempSync("/tmp/sa-hybrid-"));
   const config: Config = { path: join(directory, "config.json"), stateDir: directory, headCwd: directory,
     command: [process.execPath], maxHosts: 4, maxSubagents: 6, idleMs: 60_000,
@@ -134,7 +134,7 @@ async function fixture(engine: AgentEngine, reuse?: string, prepareDriver?: (dri
       return { pid: process.pid };
     },
     agyOptions: async id => ({ env: { FIXTURE_AGY_ID: id } }),
-    openAgy: async options => { const driver = new AgyTransport(options); prepareDriver?.(driver); drivers.push(driver); return driver; },
+    openAgy: async options => { const driver = new AgyTransport(options); await prepareDriver?.(driver); drivers.push(driver); return driver; },
     switchHeadEngine: async selected => {
       switches.push(selected);
       if (selected === "omp") hosts.set(mainPaths.socketPath, new HostTransport(mainPaths.sessionFile, "omp-head-session"));
@@ -269,6 +269,8 @@ test("four HEAD/lane engine combinations keep owner intake and lane results with
     expect(transport instanceof AgyTransport ? transport.inputs.length : transport.prompts.length).toBe(workerPrompts);
     f.head().complete("HEAD reports current progress");
     await until(() => f.store.input("followup-" + headEngine + laneEngine)?.state === "done", "Follow-up settlement");
+    expect(f.store.output("followup-" + headEngine + laneEngine + ":answer")?.answerModel).toBe(headEngine === "agy"
+      ? "agy:fixture-agy" : `omp:${executionModel.provider}/${executionModel.id}-high`);
     expect(f.errors).toEqual([]);
   }
 }, 15_000);
@@ -469,4 +471,66 @@ test("AGY native model holds, permissions and lifecycle survive uncertain acknow
   expect(f.store.approval(approval.id)?.state).toBe("cancelled");
   await expect(f.messenger.handlers!.answer(approval.id, { value: (approval.request.options as string[])[0]! }, route())).rejects.toThrow();
   expect(f.store.input("permission-source")?.state).toBe("cancelled");
+
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
+  const imagePath = join(f.directory, "native-image.png");
+  writeFileSync(imagePath, png, { mode: 0o600 });
+  f.messenger.openAttachment = async batch => ({ receipt: batch.inputId, files: [{ path: imagePath,
+    size: png.length, mimeType: "image/png", sha256: new Bun.CryptoHasher("sha256").update(png).digest("hex") }] });
+  const beforeImage = restored.inputs.length;
+  await receive(f, { ...input("unsupported-agy-image", "이 이미지를 확인해 주세요."), attachments: [{
+    id: "fixture-image", name: "fixture.png", url: "attachment:fixture-image", size: png.length, contentType: "image/png",
+  }] });
+  await until(() => f.store.input("unsupported-agy-image")?.state === "cancelled", "Unsupported image rejected before native admission");
+  expect(restored.inputs).toHaveLength(beforeImage);
+  expect(f.store.getMeta("agy:request:unsupported-agy-image")).toBeNull();
+  await source(f, "after-unsupported-image", "텍스트로 계속 진행해 주세요.");
+  expect(restored.inputs.at(-1)?.sourceId).toBe("after-unsupported-image");
+
+  const releaseStart = Promise.withResolvers<void>();
+  let started = false, childExited = false;
+  const closing = await fixture("omp", undefined, async driver => {
+    void driver.exited.then(() => { childExited = true; });
+    started = true; await releaseStart.promise;
+  });
+  const closeOwner = await source(closing, "close-opening-lane", "AGY 레인으로 작업해 주세요.");
+  const start = closing.runtime.startLane({ sourceId: closeOwner.id, title: "Close opening lane", cwd: closing.directory,
+    kickoff: "Start after native admission", engine: "agy" });
+  try {
+    await until(() => started, "Native lane startup held before binding");
+    const openingLane = closing.store.lanes()[0]!;
+    await expect(closing.runtime.closeLane(openingLane.id, "completed", "Not actually completed")).rejects.toThrow();
+    let closed = false;
+    const close = closing.runtime.closeLane(openingLane.id, "cancelled", "Owner cancelled before admission").then(() => { closed = true; });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(closed).toBe(false);
+    releaseStart.resolve();
+    await Promise.all([start, close]);
+    expect(childExited).toBe(true);
+    expect(closing.store.lane(openingLane.id)).toMatchObject({ workState: "cancelled", runtimeState: "unloaded" });
+    expect(closing.store.input("handoff:close-opening-lane:lane")?.state).toBe("cancelled");
+    expect(closing.drivers.flatMap(driver => driver.inputs)).toEqual([]);
+  } finally { releaseStart.resolve(); }
+
+  const releaseResume = Promise.withResolvers<void>();
+  let delayResume = false, resumeEntered = false;
+  const paused = await fixture("omp", undefined, async () => {
+    if (delayResume) { resumeEntered = true; await releaseResume.promise; }
+  });
+  const pausedLane = await startLane(paused, "pause-opening-lane", "agy");
+  (pausedLane.transport as AgyTransport).complete("Initial work completed");
+  await until(() => paused.store.input("handoff:pause-opening-lane:lane")?.state === "done", "Resume guard initial settlement");
+  (pausedLane.transport as AgyTransport).exit();
+  await until(() => paused.store.lane(pausedLane.lane.id)?.runtimeState === "unloaded", "Resume guard child exited");
+  await paused.runtime.pause(pausedLane.lane.id);
+  delayResume = true;
+  const resume = paused.runtime.resume(pausedLane.lane.id).then(() => "resumed", () => "superseded");
+  try {
+    await until(() => resumeEntered, "Native lane reopen held before binding");
+    await paused.runtime.pause(pausedLane.lane.id);
+    releaseResume.resolve();
+    expect(await resume).toBe("superseded");
+    expect(paused.store.lane(pausedLane.lane.id)?.workState).toBe("paused");
+    expect(paused.drivers.at(-1)?.inputs).toEqual([]);
+  } finally { releaseResume.resolve(); }
 }, 15_000);

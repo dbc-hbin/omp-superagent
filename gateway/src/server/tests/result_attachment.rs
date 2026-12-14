@@ -11,7 +11,7 @@ fn outbox(root: &SocketDir) -> Result<Connection> {
     db.execute_batch(
         "CREATE TABLE inputs(id TEXT PRIMARY KEY);
          CREATE TABLE outputs(id TEXT PRIMARY KEY, source_id TEXT, route TEXT, reply_to TEXT,
-           text TEXT, result_attachment TEXT, state TEXT, picker TEXT, edit_of TEXT, status INTEGER);",
+           text TEXT, result_attachment TEXT, state TEXT, picker TEXT, edit_of TEXT, status INTEGER, answer_model TEXT);",
     )?;
     Ok(db)
 }
@@ -60,8 +60,19 @@ async fn result_attachment_attempt_ledger_retains_only_fingerprint_and_rejects_c
     fs::write(workspace.0.join(name), "modified after staging")?;
     let first = fixture.call("/effect", &request).await?;
     assert_eq!(first["value"], "fixture-file-receipt", "{first}");
+    let mut labeled = claim(&db, "labeled-attachment", &payload)?;
+    let model = "omp:openai-codex/gpt-6.3-astra-high";
+    db.execute("UPDATE outputs SET answer_model = ? WHERE id = ?",
+        params![model, labeled["args"][0]["id"].as_str().context("labeled output ID")?])?;
+    labeled["args"][0]["answerModel"] = json!(model);
+    let mut wrong_model = labeled.clone();
+    wrong_model["args"][0]["answerModel"] = json!("agy:gemini-4-neon-high");
+    assert_eq!(fixture.call("/effect", &wrong_model).await?["certainty"], "rejected");
+    let labeled_receipt = fixture.call("/effect", &labeled).await?;
+    assert_eq!(labeled_receipt["value"], "fixture-file-receipt", "{labeled_receipt}");
     fs::remove_file(blob(&root, &payload)?)?;
     assert_eq!(fixture.call("/effect", &request).await?, first, "a replay must not open the snapshot again");
+    assert_eq!(fixture.call("/effect", &labeled).await?, labeled_receipt);
     let replacement = snapshot(&root, &workspace, name)?;
     let changed = claim(&db, "attachment-effect", &replacement)?;
     assert_eq!(fixture.call("/effect", &changed).await?["certainty"], "uncertain", "no second attempt with a different snapshot");

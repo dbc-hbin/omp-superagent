@@ -322,14 +322,27 @@ test("HEAD answers ordinary messages once and accepts only engine selection thro
     expect(messenger.sent.find(output => output.id === id + ":head-control")?.text).toContain("/head omp");
   }
   expect(store.input(original.id)?.state).toBe("submitted");
-  main.complete("The original answer.");
+  const nativeAnswer = { role: "assistant", provider: executionModel.provider, model: "native-alias",
+    upstreamModel: executionModel.id, stopReason: "stop", content: [{ type: "text", text: "The original answer." }] };
+  main.emit({ type: "thinking_level_changed", thinkingLevel: "high", configured: "auto", resolved: "high" });
+  main.emit({ type: "message_end", message: nativeAnswer });
+  main.state.model = otherModel;
+  main.state.thinkingLevel = "minimal";
+  main.emit({ type: "thinking_level_changed", thinkingLevel: "minimal" });
+  const tail = { role: "assistant", provider: otherModel.provider, model: otherModel.id, stopReason: "stop", content: [] };
+  main.emit({ type: "message_end", message: tail });
+  main.emit({ type: "agent_end", isTerminal: true, messages: [nativeAnswer, tail] });
+  Object.assign(main.state, { isStreaming: false, isSettled: true });
+  main.emit({ type: "prompt_result", id: main.prompts[0]!.id, agentInvoked: true, status: "completed", sessionSettled: true });
+  main.emit({ type: "session_settled" });
   await waitForOutput(messenger, original.id + ":answer");
   await admit(runtime, original);
   main.complete("Duplicate terminal event.");
   await runtime.kick();
   expect(main.prompts).toHaveLength(1);
   expect(messenger.sent.filter(output => output.id.endsWith(":answer"))).toMatchObject([
-    { sourceId: original.id, route: original.route, text: "The original answer." },
+    { sourceId: original.id, route: original.route, text: "The original answer.",
+      answerModel: `omp:${executionModel.provider}/${executionModel.id}-high` },
   ]);
   expect(store.input(original.id)?.state).toBe("done");
   await admit(runtime, message("same-engine", original.route, "/head omp"));

@@ -103,7 +103,8 @@ export class HostTransport implements RuntimeHost {
   complete(text: string, index = this.prompts.length - 1): void {
     const prompt = this.prompts[index]!;
     Object.assign(this.state, { isStreaming: false, isSettled: true });
-    this.emit({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] } });
+    this.emit({ type: "message_end", message: { role: "assistant", provider: this.state.model?.provider,
+      model: this.state.model?.id, stopReason: "stop", content: [{ type: "text", text }] } });
     this.emit({ type: "prompt_result", id: prompt.id, agentInvoked: true, status: "completed", sessionSettled: true });
     this.emit({ type: "session_settled" });
   }

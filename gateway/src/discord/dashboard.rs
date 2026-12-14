@@ -21,7 +21,7 @@ pub(super) struct Dashboard(Mutex<Option<(Instant, Value)>>);
 impl Dashboard {
     pub(super) fn update(&self, text: &str) -> Effect<()> {
         if text.len() > 16 * 1024 { return Err(EffectError::rejected("Dashboard is too large")); }
-        let (remaining, mut cards) = embeds::extract(text);
+        let (remaining, mut cards) = embeds::extract(text, 0);
         if !remaining.trim().is_empty() || cards.len() != 1 || cards[0]["title"] != "dashboard"
             || cards[0].get("image").is_some() || cards[0].get("thumbnail").is_some()
         {

@@ -57,22 +57,25 @@ test("original admission, authority and ordering survive duplicate intake and re
 
 test("settlement and one source-bound answer commit atomically and remain durable", () => {
   const { store, path } = fixture();
+  const answerModel = "omp:openai-codex/gpt-6.3-astra-high";
   const input = inbound("request");
   store.receive(input, "main", { "user-source:request": "true" });
   store.submit(input.id, "native-request", 0);
   store.queueOutput({ id: "occupied", sourceId: "another", route, text: "Another output" });
   expect(() => store.settle(input.id, "done", { id: "occupied", text: "Answer" })).toThrow("identity conflict");
   expect(store.input(input.id)?.state).toBe("submitted");
-  expect(store.settle(input.id, "done", { id: "request:answer", text: "Answer" })).toBe(true);
+  expect(store.settle(input.id, "done", { id: "request:answer", text: "Answer", answerModel })).toBe(true);
   expect(store.settle(input.id, "done", { id: "extra", text: "Duplicate" })).toBe(false);
   store.close();
   const reopened = open(path);
   expect(reopened.input(input.id)).toMatchObject({ state: "done", requestId: "native-request" });
   expect(reopened.outputs().filter(output => output.sourceId === input.id)).toHaveLength(1);
   expect(reopened.output("request:answer")).toMatchObject({
-    state: "pending", sourceId: input.id, route, text: "Answer", replyTo: { route, messageId: input.messageId },
+    state: "pending", sourceId: input.id, route, text: "Answer", answerModel, replyTo: { route, messageId: input.messageId },
   });
-  expect(reopened.queueOutput({ id: "request:answer", sourceId: input.id, route, text: "Answer" })).toBe(false);
+  expect(reopened.queueOutput({ id: "request:answer", sourceId: input.id, route, text: "Answer", answerModel })).toBe(false);
+  expect(() => reopened.queueOutput({ id: "request:answer", sourceId: input.id, route, text: "Answer",
+    answerModel: "agy:gemini-4-neon-high" })).toThrow("identity conflict");
   expect(() => reopened.queueOutput({ id: "request:answer", sourceId: input.id, route, text: "Replacement" })).toThrow();
   expect(reopened.getMeta("agy:memory:revision")).toBeNull();
   const agy = inbound("agy-record");

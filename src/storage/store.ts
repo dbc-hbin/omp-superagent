@@ -116,6 +116,7 @@ interface OutputRow {
   reply_to: string | null;
   picker: string | null;
   result_attachment: string | null;
+  answer_model: string | null;
   edit_of: string | null;
   status: number;
   text: string;
@@ -138,6 +139,7 @@ const toOutput = (row: OutputRow): OutputRecord => ({
   ...(row.status ? { status: true } : {}),
   ...(row.picker === null ? {} : { picker: JSON.parse(row.picker) as NonNullable<OutputRecord["picker"]> }),
   ...(row.result_attachment === null ? {} : { resultAttachment: JSON.parse(row.result_attachment) as NonNullable<OutputRecord["resultAttachment"]> }),
+  ...(row.answer_model == null ? {} : { answerModel: row.answer_model }),
   text: row.text, state: row.state, remoteId: row.remote_id, error: row.error,
 });
 const toApproval = (row: ApprovalRow): Approval => ({
@@ -1046,7 +1048,7 @@ export class Store {
    * on other platforms), every update posts as an ordinary new message.
    */
   private queueStatus(
-    output: Pick<OutputRecord, "id" | "sourceId" | "route" | "text">,
+    output: Pick<OutputRecord, "id" | "sourceId" | "route" | "text" | "answerModel">,
     stream: string,
     editInPlace = false,
   ): boolean {
@@ -1060,7 +1062,7 @@ export class Store {
   }
 
   /** Nonterminal native assistant observation; never settles or dispatches its owner. */
-  progress(id: string, generation: number, sessionId: string, eventId: string, text: string, editInPlace = false): boolean {
+  progress(id: string, generation: number, sessionId: string, eventId: string, text: string, editInPlace = false, answerModel?: string): boolean {
     if (!text.trim()) return false;
     return this.db.transaction(() => {
       const context = { inputId: id, generation, sessionId };
@@ -1073,7 +1075,7 @@ export class Store {
       this.setMeta(seen, "true");
       if (input.target === "main") {
         this.setMeta(`progress-output:${receiptId}`, JSON.stringify(context));
-        return this.queueStatus({ id: receiptId, sourceId: id, route: input.route, text }, this.progressStream(id), editInPlace);
+        return this.queueStatus({ id: receiptId, sourceId: id, route: input.route, text, answerModel }, this.progressStream(id), editInPlace);
       }
       const topic = this.topicDelivery(id);
       const lane = this.requireLane(input.target!);
@@ -1195,7 +1197,7 @@ export class Store {
       }
       const progress = this.getMeta(`progress-source:${id}`);
       const output = settlement && (!progress || this.progressOpen(JSON.parse(progress))) && !this.laneRecoveryObsolete(id)
-        ? { id: settlement.id, text: settlement.text, picker: settlement.picker } : undefined;
+        ? { id: settlement.id, text: settlement.text, picker: settlement.picker, answerModel: settlement.answerModel } : undefined;
       const reviewSource = unattendedSource(this, input);
       const laneFailure = input.target && input.target !== "main" && output && !reviewSource ? settlement?.laneFailure : undefined;
       const quotaKey = `lane-quota:${id}`;
@@ -1430,6 +1432,7 @@ export class Store {
       if (existing) {
         if (existing.sourceId !== output.sourceId || routeKey(existing.route) !== routeKey(output.route)
           || existing.text !== output.text || Boolean(existing.status) !== Boolean(output.status)
+          || existing.answerModel !== output.answerModel
           || !isDeepStrictEqual(existing.picker, output.picker)
           || !isDeepStrictEqual(existing.resultAttachment, output.resultAttachment)
           || output.replyTo !== undefined && (!existing.replyTo
@@ -1488,9 +1491,10 @@ export class Store {
         || physicalRouteKey(output.replyTo.route) !== physicalRouteKey(replyTo.route))) {
         throw new Error(`Output reply differs from its source: ${output.id}`);
       }
-      return this.db.query("INSERT INTO outputs(id, source_id, route, physical_route, text, reply_to, picker, result_attachment, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      return this.db.query("INSERT INTO outputs(id, source_id, route, physical_route, text, reply_to, picker, result_attachment, status, answer_model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(output.id, output.sourceId, JSON.stringify(output.route), physicalRouteKey(output.route), output.text, replyTo ? JSON.stringify(replyTo) : null,
-          output.picker ? JSON.stringify(output.picker) : null, attachment ? JSON.stringify(attachment) : null, output.status ? 1 : 0).changes === 1;
+          output.picker ? JSON.stringify(output.picker) : null, attachment ? JSON.stringify(attachment) : null, output.status ? 1 : 0,
+          output.answerModel ?? null).changes === 1;
     }).immediate();
   }
 

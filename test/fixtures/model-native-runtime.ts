@@ -2,11 +2,12 @@ import { expect } from "bun:test";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { parseSessionEntries } from "@oh-my-pi/pi-coding-agent";
+import { parseSessionEntries, SessionManager } from "@oh-my-pi/pi-coding-agent";
 import { type Config, hostPaths, privateDirectory } from "../../src/config/config";
 import { physicalRouteKey, type Inbound, type Route, type ThreadInfo, type ThreadUpdate } from "../../src/contracts";
 import { HostConnection, startHost, type HostOptions } from "../../src/omp/host";
 import { Superagent } from "../../src/runtime/controller";
+import { nativeReply, nativeThinkingLevel } from "../../src/runtime/native-frames";
 import { Store } from "../../src/storage/store";
 import { nativeDisabledProviders } from "./native-extension";
 import { modelFixtureModels } from "./model-selection-extension";
@@ -40,6 +41,7 @@ export async function nativeRuntime(): Promise<void> {
   const headCwd = path.join(root, "head"), laneCwd = path.join(root, "topic");
   for (const directory of [headCwd, laneCwd]) privateDirectory(directory);
   const { head: mainModel, lane: laneModel, changedLane } = modelFixtureModels;
+  const answerModel = `omp:${mainModel.provider}/${mainModel.id}`;
   const settings = JSON.stringify({ ...offlineMnemopi, disabledProviders: nativeDisabledProviders,
     modelRoles: { default: `${mainModel.provider}/${mainModel.id}` } });
   await writeNativeSettings(agent, settings, "providers: {}\n");
@@ -92,8 +94,8 @@ export async function nativeRuntime(): Promise<void> {
     await until(() => delivered(ordinary.id), "original reply");
     await messenger.deliver(ordinary);
     await runtime.kick();
-    expect(messenger.sent.map(({ sourceId, route: target, text }) => ({ sourceId, route: target, text })))
-      .toEqual([{ sourceId: ordinary.id, route, text: "Socket host smoke response" }]);
+    expect(messenger.sent.map(({ sourceId, route: target, text, answerModel }) => ({ sourceId, route: target, text, answerModel })))
+      .toEqual([{ sourceId: ordinary.id, route, text: "Socket host smoke response", answerModel }]);
 
     await messenger.deliver(topic);
     await until(() => store.input(topic.id)?.state === "done", "topic authorization");
@@ -124,7 +126,8 @@ export async function nativeRuntime(): Promise<void> {
     await until(() => store.input(followup.id)?.state === "done", "follow-up authorization");
     const handoff = await runtime.messageLane(lane.id, "Continue the topic in this same session.", followup.id);
     await until(() => delivered(`report:${handoff.inputId}`), "changed-model reply");
-    expect(messenger.sent.at(-1)).toMatchObject({ sourceId: `report:${handoff.inputId}`, route: thread });
+    expect(messenger.sent.at(-1)).toMatchObject({ sourceId: `report:${handoff.inputId}`, route: thread, answerModel });
+    expect(store.output(`${ordinary.id}:answer`)).toMatchObject({ answerModel });
     const answers = parseSessionEntries(await fs.readFile(firstLane.sessionFile, "utf8"))
       .flatMap(entry => entry.type === "message" && entry.message.role === "assistant" ? [entry.message] : []);
     expect(answers.map(message => ({ provider: message.provider, id: message.model }))).toEqual([laneModel, changedLane]);
@@ -141,6 +144,7 @@ export async function nativeRuntime(): Promise<void> {
     expect(messenger.sent.slice(detachedOutputStart)).toEqual([]);
     store = new Store(path.join(root, "coordination.sqlite"));
     expect(store.input(detached.id)?.state).toBe("submitted");
+    expect(store.output(`${ordinary.id}:answer`)).toMatchObject({ answerModel });
     runtime = makeRuntime();
     await runtime.start();
     await until(() => store.input(detached.id)?.state === "done"
@@ -152,6 +156,7 @@ export async function nativeRuntime(): Promise<void> {
       { id: "106:answer", sourceId: detached.id, route, replyTo: { route, messageId: "106" },
         text: "Recovered while the controller was detached" },
     ]);
+    expect(messenger.sent.find(output => output.id === "106:answer")).toMatchObject({ answerModel });
     const deliveredBefore = messenger.sent.length;
     await messenger.deliver(ordinary);
     await messenger.deliver(followup);
@@ -163,8 +168,23 @@ export async function nativeRuntime(): Promise<void> {
     await until(() => delivered(resumed.id), "reply after controller reconnect");
     expect(await head.client.getState()).toMatchObject({ hostPid: child.pid, sessionId: firstHead.sessionId, model: mainModel });
     expect(await runtime.inspect(lane.id)).toMatchObject({ state: { hostPid: firstLane.pid, sessionId: firstLane.sessionId, model: changedLane } });
-    const headRequests = requestIds(parseSessionEntries(await fs.readFile(mainPaths.sessionFile, "utf8")));
+    const headEntries = parseSessionEntries(await fs.readFile(mainPaths.sessionFile, "utf8"));
+    const headRequests = requestIds(headEntries);
     expect(headRequests).toEqual(["101", "102", "report:handoff:102:lane", "104", "105", `report:${handoff.inputId}`, "106", "107"]);
+    const answer = headEntries.find(entry => entry.type === "message" && entry.message.role === "assistant");
+    if (answer?.type !== "message" || answer.message.role !== "assistant") throw new Error("Delivered answer missing from native journal");
+    const journal = SessionManager.inMemory(headCwd);
+    journal.appendThinkingLevelChange("high", "auto");
+    const prefix = journal.getBranch();
+    journal.appendMessage(answer.message);
+    journal.appendThinkingLevelChange("minimal");
+    journal.appendMessage({ ...answer.message, content: [] });
+    expect(nativeReply(journal.getBranch().slice(prefix.length), nativeThinkingLevel(prefix)))
+      .toEqual({ text: "Socket host smoke response", answerModel: answerModel + "-high" });
+    journal.appendThinkingLevelChange();
+    journal.appendMessage(answer.message);
+    expect(nativeThinkingLevel(journal.getBranch(), "high")).toBeUndefined();
+    expect(nativeReply(journal.getBranch(), "high")).toEqual({ text: "Socket host smoke response", answerModel });
     expect(requestIds(parseSessionEntries(await fs.readFile(firstLane.sessionFile, "utf8"))))
       .toEqual(["handoff:102:lane", handoff.inputId]);
     await runtime.stop();

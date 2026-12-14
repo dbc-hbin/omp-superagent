@@ -11,6 +11,9 @@ const configOptions: SessionConfigOption[] = [{
   id: "model", name: "Model", category: "model", type: "select", currentValue: "agy-a",
   options: [{ group: "fixture", name: "Fixture models",
     options: [{ value: "agy-a", name: "A" }, { value: "agy-b", name: "B" }] }],
+}, {
+  id: "thought_level", name: "Thinking", category: "thought_level", type: "select", currentValue: "low",
+  options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }],
 }];
 const log = (method: string, params: unknown) => appendFile(logPath, JSON.stringify({ method, params }) + "\n");
 let original: ReturnType<typeof Promise.withResolvers<PromptResponse>> | undefined;
@@ -49,8 +52,9 @@ const app = agent()
       setTimeout(() => process.exit(17), 0);
       return await new Promise<{ configOptions: SessionConfigOption[] }>(() => {});
     }
-    if (params.configId !== "model" || typeof params.value !== "string") throw RequestError.invalidParams();
-    configOptions[0] = { ...configOptions[0], currentValue: params.value } as SessionConfigOption;
+    const index = configOptions.findIndex(option => option.id === params.configId);
+    if (index < 0 || typeof params.value !== "string") throw RequestError.invalidParams();
+    configOptions[index] = { ...configOptions[index], currentValue: params.value } as SessionConfigOption;
     return options();
   })
   .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
@@ -83,6 +87,10 @@ const app = agent()
       } });
       await update("Starting ", "before-tool");
       await update("investigation.", "before-tool");
+      configOptions[0]!.currentValue = "agy-a";
+      await client.notify(methods.client.session.update, { sessionId, update: {
+        sessionUpdate: "config_option_update", configOptions,
+      } });
       await client.notify(methods.client.session.update, { sessionId, update: {
         sessionUpdate: "tool_call", toolCallId: "read-tool", title: "Read workspace", status: "in_progress",
       } });
@@ -90,6 +98,13 @@ const app = agent()
     }
     if (text === "follow" && original) {
       await update("Finished both requests.", "final");
+      await client.notify(methods.client.session.update, { sessionId, update: {
+        sessionUpdate: "tool_call_update", toolCallId: "read-tool", status: "completed",
+      } });
+      configOptions[1]!.currentValue = "low";
+      await client.notify(methods.client.session.update, { sessionId, update: {
+        sessionUpdate: "config_option_update", configOptions,
+      } });
       original.resolve({ stopReason: "end_turn" });
       original = undefined;
       return { stopReason: "end_turn" };

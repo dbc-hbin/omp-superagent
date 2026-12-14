@@ -318,14 +318,15 @@ pub(crate) fn card_fences(text: &str) -> impl Iterator<Item = (Range<usize>, &st
 }
 
 /// Moves valid ```card fences out of `text` into embed objects. Fences nested
-/// in another code block are content, not cards.
-pub(super) fn extract(text: &str) -> (Cow<'_, str>, Vec<Value>) {
+/// in another code block are content, not cards. Reserve `footer` UTF-16 units
+/// within the combined embed budget for the answer's model label.
+pub(super) fn extract(text: &str, footer: usize) -> (Cow<'_, str>, Vec<Value>) {
     if !text.contains("card") {
         return (Cow::Borrowed(text), Vec::new());
     }
     let mut out = String::new();
     let mut embeds = Vec::new();
-    let mut total = 0;
+    let mut total = footer;
     let mut from = 0;
     for (range, source) in card_fences(text) {
         if let Ok(embed) = card(source)

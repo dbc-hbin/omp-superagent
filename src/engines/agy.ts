@@ -21,7 +21,8 @@ export interface AgyPermission {
   signal: AbortSignal;
 }
 export type AgyEvent =
-  | { type: "progress" | "activity"; sessionId: string; sourceId: string; turnId: string; text: string }
+  | { type: "progress" | "activity"; sessionId: string; sourceId: string; turnId: string; text: string;
+    model?: string | null; thoughtLevel?: string | null }
   | { type: "config"; sessionId: string; configOptions: SessionConfigOption[] };
 export interface AgyOpenOptions {
   cwd: string;
@@ -41,6 +42,9 @@ export interface AgyPromptResult {
   acceptedSourceIds: string[];
   stopReason: StopReason;
   text: string;
+  /** Native selection readback recorded with the selected public response text. */
+  model?: string | null;
+  thoughtLevel?: string | null;
 }
 
 export class AgyUncertainError extends Error {
@@ -59,6 +63,8 @@ interface Turn {
   pending: number;
   text: string;
   lastText: string;
+  textModel?: Pick<AgyPromptResult, "model" | "thoughtLevel">;
+  lastTextModel?: Pick<AgyPromptResult, "model" | "thoughtLevel">;
   messageId?: string;
   lastActivity: string;
   tools: Map<string, { title: string; status?: string }>;
@@ -118,6 +124,10 @@ export class AgySession {
   get busy(): boolean { return this.#turn !== undefined; }
   get model(): string | null {
     const option = this.#configOptions.find(option => option.id === "model" || option.category === "model");
+    return option?.type === "select" ? option.currentValue : null;
+  }
+  get thoughtLevel(): string | null {
+    const option = this.#configOptions.find(option => option.id === "thought_level" || option.category === "thought_level");
     return option?.type === "select" ? option.currentValue : null;
   }
 
@@ -223,11 +233,13 @@ export class AgySession {
       return;
     }
     const responses = turn.sources.map(source => turn.responses.get(source)!);
+    const text = turn.text.trim();
     turn.done.resolve({
       sessionId: this.sessionId, turnId: turn.id, sourceId: turn.sourceId,
       acceptedSourceIds: [...turn.sources],
       stopReason: responses.findLast(response => response.stopReason !== "end_turn")?.stopReason ?? "end_turn",
-      text: (turn.text || turn.lastText).trim(),
+      text: text || turn.lastText,
+      ...(text ? turn.textModel : turn.lastTextModel),
     });
   }
 
@@ -292,10 +304,14 @@ export class AgySession {
 
   #progress(turn: Turn): void {
     const text = turn.text.trim();
+    const selection = turn.textModel;
     turn.text = "";
+    turn.textModel = undefined;
     if (!text) return;
     turn.lastText = text;
-    this.options.onEvent?.({ type: "progress", sessionId: this.sessionId, sourceId: turn.sourceId, turnId: turn.id, text });
+    turn.lastTextModel = selection;
+    this.options.onEvent?.({ type: "progress", sessionId: this.sessionId, sourceId: turn.sourceId, turnId: turn.id, text,
+      ...selection });
   }
 
   #activity(turn: Turn, text: string): void {
@@ -318,6 +334,7 @@ export class AgySession {
         if (update.content.type !== "text") return;
         if (update.messageId && turn.messageId && update.messageId !== turn.messageId) this.#progress(turn);
         turn.messageId = update.messageId ?? turn.messageId;
+        if (update.content.text.trim()) turn.textModel ??= { model: this.model, thoughtLevel: this.thoughtLevel };
         turn.text += update.content.text;
         break;
       case "tool_call": case "tool_call_update": {

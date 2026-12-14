@@ -1,7 +1,7 @@
 use super::*;
 
 fn split(text: &str, limit: usize, parts: usize) -> Option<Vec<String>> {
-    super::split(&Rendered::plain(text), limit, parts)
+    super::split(&Rendered::plain(text), limit, parts, 0)
 }
 
 fn units(chunks: &[String]) -> Vec<usize> {
@@ -15,6 +15,10 @@ fn split_measures_utf16_units_and_never_cuts_a_surrogate_pair() {
     let chunks = split(&text, 41, 5).unwrap();
     assert_eq!(units(&chunks), [40, 2]);
     assert_eq!(chunks.concat(), text);
+    let text = "\u{1F600}".repeat(20);
+    let chunks = super::split(&Rendered::plain(&text), 41, 5, 5).unwrap();
+    assert_eq!(units(&chunks), [36, 4]);
+    assert_eq!(chunks.concat(), text);
 }
 
 #[test]
@@ -26,7 +30,8 @@ fn split_closes_and_reopens_a_code_fence_with_its_language() {
         "Intro paragraph.\n\n```rust\n{}\n```\nAfter.",
         code.join("\n")
     );
-    let chunks = split(&text, 120, 5).unwrap();
+    let footer = "\n\n-# agy:gemini-4-neon-high";
+    let chunks = super::split(&Rendered::plain(&text), 120, 5, utf16(footer)).unwrap();
     assert!(chunks.len() > 2, "fixture must cross several boundaries");
     assert!(units(&chunks).iter().all(|units| *units <= 120));
     for (index, chunk) in chunks.iter().enumerate() {
@@ -44,6 +49,7 @@ fn split_closes_and_reopens_a_code_fence_with_its_language() {
     assert!(chunks[1].starts_with("```rust\nlet value_0 = 0;\n"));
     assert!(chunks[2].starts_with("```rust\nlet value_"), "{chunks:#?}");
     assert_eq!(chunks.last().unwrap(), "After.");
+    assert!(utf16(chunks.last().unwrap()) + utf16(footer) <= 120);
     // No code line is lost, duplicated or reordered across the parts.
     let lines = chunks
         .iter()

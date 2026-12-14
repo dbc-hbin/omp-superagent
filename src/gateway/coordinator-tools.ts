@@ -108,14 +108,6 @@ export async function startCoordinatorTools(config: Pick<Config, "stateDir">, ow
     throw new Error("Coordinator directory must be private and owned by this user");
   await removeStaleSocket(socketPath);
   const agyTokens = new Map<string, { target: string; generation: number }>();
-  const exact = (binding: unknown): HeadBinding => {
-    const expected = owner.currentHead();
-    const actual = object(binding);
-    if (!expected || expected.engine !== actual.engine || expected.sessionId !== actual.sessionId
-      || expected.epoch !== actual.epoch || expected.pid !== actual.pid)
-      throw new DeliveryError("HEAD ownership changed; this tool belongs to an earlier binding", "rejected");
-    return expected;
-  };
   const server = createServer((request, response) => {
     let dispatched = false;
     void (async () => {
@@ -123,6 +115,16 @@ export async function startCoordinatorTools(config: Pick<Config, "stateDir">, ow
       const administrative = sameToken(supplied, token);
       const agyCapability = administrative ? undefined : agyTokens.get(supplied);
       if (!administrative && !agyCapability) throw new DeliveryError("Coordinator authentication failed", "rejected");
+      const exact = (binding: unknown): HeadBinding => {
+        if (!administrative && agyTokens.get(supplied) !== agyCapability)
+          throw new DeliveryError("AGY management capability was revoked", "rejected");
+        const expected = owner.currentHead();
+        const actual = object(binding);
+        if (!expected || expected.engine !== actual.engine || expected.sessionId !== actual.sessionId
+          || expected.epoch !== actual.epoch || expected.pid !== actual.pid)
+          throw new DeliveryError("HEAD ownership changed; this tool belongs to an earlier binding", "rejected");
+        return expected;
+      };
       if (administrative && request.method === "GET" && request.url === "/health")
         return { ...await owner.health(), coordinatorPid: process.pid };
       if (administrative && request.method === "POST" && request.url === "/shutdown") {
@@ -172,7 +174,7 @@ export async function startCoordinatorTools(config: Pick<Config, "stateDir">, ow
         if (!current || current.engine !== "agy" || current.epoch !== agyCapability.generation)
           throw new DeliveryError("AGY management tools are not bound to the active HEAD", "rejected");
         nativeRoot(body.native, current.sessionId);
-        binding = current;
+        binding = exact(current);
       }
       const runtime = owner.runtime();
       if (!runtime) throw new DeliveryError("The coordinator is not ready", "rejected");

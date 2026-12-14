@@ -405,13 +405,15 @@ export interface OutputRecord {
   readonly status?: boolean;
   readonly picker?: HeadPicker;
   readonly resultAttachment?: StagedResultAttachment;
+  /** Engine/model observed for this answer, frozen before messenger delivery. */
+  readonly answerModel?: string;
   text: string;
   state: OutputState;
   remoteId: string | null;
   error: string | null;
 }
 
-export type SettlementOutput = Pick<OutputRecord, "id" | "text" | "picker"> & {
+export type SettlementOutput = Pick<OutputRecord, "id" | "text" | "picker" | "answerModel"> & {
   /** Physically distinct HEAD steers proved to precede this shared answer. */
   readonly headFollowups?: readonly string[];
   /** Controller-only lane failure routing, never derived from output text. */

@@ -4,6 +4,7 @@ import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import { AgySession, type AgyOpenOptions, type AgyPermission, type AgyPromptResult } from "../engines/agy";
 import { routeKey, type Approval, type DialogResponse, type HeadModelChange, type InputRecord, type LaneModel, type Messenger, type Route, type RuntimeState, type StorePort } from "../contracts";
 import type { AgyMemory } from "../omp/agy-memory";
+import { answerModelLabel } from "../messaging/answer-model";
 
 export type AgyDriver = Pick<AgySession, "sessionId" | "model" | "configOptions" | "capabilities" | "busy" | "exited"
   | "prompt" | "steer" | "cancel" | "setConfigOption" | "close">;
@@ -169,7 +170,8 @@ export class AgyRuntime {
         }
         if (event.type !== "progress" || !live.input || live.cancelling) return;
         const input = [...live.admitted.values()].find(entry => entry.input.id === event.sourceId)?.input;
-        if (input && this.activeSource(input) && this.store.progress(input.id, generation, live.sessionId, digest(`${event.turnId}:${event.text}`), event.text)) this.changed();
+        if (input && this.activeSource(input) && this.store.progress(input.id, generation, live.sessionId, digest(`${event.turnId}:${event.text}`), event.text,
+          false, id === "main" ? answerModelLabel("agy", event.model ? { provider: "agy", id: event.model } : null, event.thoughtLevel) : undefined)) this.changed();
       },
       onPermission: permission => live ? this.permission(live, permission) : Promise.resolve(null),
     });
@@ -327,6 +329,8 @@ export class AgyRuntime {
       const withdrawn = cancelled || this.store.input(input.id)?.state === "cancelled" || this.store.ownerSource(input.id)?.state === "cancelled";
       this.store.settle(input.id, withdrawn ? "cancelled" : "done", !withdrawn && input.id === owner.id ? {
         id: `${input.id}:answer`, text: result.text || "AGY 작업이 종료되었습니다. 공개 답변 내용은 없습니다.",
+        ...(live.id === "main" ? { answerModel: answerModelLabel("agy", result.model ? { provider: "agy", id: result.model } : null,
+          result.thoughtLevel) } : {}),
       } : undefined, input.id === owner.id && !withdrawn ? headModel : undefined);
       this.store.setMeta(`agy:request:${input.id}:terminal`, JSON.stringify({ sessionId: live.sessionId,
         stopReason: result.stopReason, turnId: result.turnId, at: Date.now() }));
@@ -422,6 +426,8 @@ export class AgyRuntime {
   }
 
   async close(id: string): Promise<void> {
+    const opening = this.opening.get(id);
+    if (opening) await opening.catch(() => {}); // Failed configuration can still leave an owned process.
     const live = this.live.get(id);
     if (!live) return;
     let failure: unknown;

@@ -236,8 +236,9 @@ fn cut(text: &str, budget: usize) -> (&str, &str) {
 /// Splits rendered Markdown into at most `parts` messages of at most `limit`
 /// UTF-16 units. A code fence crossing a boundary is closed at the end of one
 /// part and reopened with its original opening line (and language) in the next.
+/// Reserve `footer` UTF-16 units on the final part for a separately rendered footer.
 /// Returns `None` when the text needs more parts or cannot be split cleanly.
-pub(super) fn split(rendered: &Rendered<'_>, limit: usize, parts: usize) -> Option<Vec<String>> {
+pub(super) fn split(rendered: &Rendered<'_>, limit: usize, parts: usize, footer: usize) -> Option<Vec<String>> {
     let text = rendered.text.as_ref();
     let mut chunks = Vec::new();
     let mut rest = text;
@@ -285,7 +286,8 @@ pub(super) fn split(rendered: &Rendered<'_>, limit: usize, parts: usize) -> Opti
                 }
             }
             let state = open_fence(body, open);
-            let closer = state.map_or(0, |(_, length, _)| length + 1);
+            let closer = state.map_or(0, |(_, length, _)| length + 1)
+                + if next.trim().is_empty() { footer } else { 0 };
             if closer <= reserve {
                 break (body, next, state);
             }
