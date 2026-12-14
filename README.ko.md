@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Discord·Telegram·Slack에서 <a href="https://github.com/can1357/oh-my-pi">oh-my-pi</a>로 코딩과 프로젝트 작업을 합니다.
+  Discord·Telegram·Slack에서 <a href="https://github.com/can1357/oh-my-pi">oh-my-pi</a>나 <a href="#superagy">Google Antigravity</a>로 코딩과 프로젝트 작업을 합니다.
 </p>
 
 <p align="center">
@@ -21,6 +21,7 @@
 
 <p align="center">
   <a href="#빠른-시작"><strong>빠른 시작</strong></a> ·
+  <a href="#superagy"><strong>superagy</strong></a> ·
   <a href="DESIGN.md"><strong>설계</strong></a> ·
   <a href="docs/OPERATIONS.md"><strong>운영</strong></a> ·
   <a href="config.example.json"><strong>설정 예제</strong></a>
@@ -50,8 +51,6 @@
 **이미 설치했다면** [업데이트 절차](docs/OPERATIONS.md#기존-설치-업데이트)를 따르세요. 실제 소유 정보를 기록하고 해당 프로세스의 정상 종료를 확인한 뒤 파일을 교체하세요. 새 CLI로 업데이트 전 실행 중이던 Gateway만 다시 시작하세요. 종료 요청의 수락 응답만으로는 충분하지 않습니다.
 
 macOS 또는 Linux(arm64·x64)와 [Bun 1.4.4 이상](https://bun.sh)이 필요합니다. Superagent는 `PATH`에 이미 있는 [순정 `omp`](https://github.com/can1357/oh-my-pi#install)를 사용하며, OMP CLI를 따로 설치하거나 버전을 고정하지 않습니다. 모델 제공자 인증은 OMP에서 설정하세요.
-
-AGY를 선택하려면 같은 실행 환경의 `PATH`에 `agy`가 있어야 하며, AGY CLI에서 먼저 인증해야 합니다. 연결은 [공개 ACP 인터페이스](https://antigravity.google/docs/cli/acp/)를 사용합니다. 지원 범위와 복구 계약은 [OMP·AGY 구현 문서](docs/design/agy-engines.md)를 참고하세요.
 
 ```sh
 bun add --global --trust omp-superagent
@@ -87,19 +86,38 @@ omp-sa status --config ./config.local.json
 | 할 일 | 채팅에 보낼 내용 |
 | --- | --- |
 | 작업 시작 또는 이어가기 | 헤드에게 요청을 일반 메시지로 보내고 같은 작업 주제에서 이어갑니다. |
-| 헤드 엔진 전환 | `/head omp` 또는 `/head agy` — 현재 작업이 정리된 유휴 경계에서 전환합니다. |
-| AGY 레인 지정 | 원래 요청에 “AGY 레인으로 작업해줘”처럼 명시합니다. 명시하지 않으면 OMP 레인입니다. |
 | 작업 경로 지정 | 첫 줄에 `cwd: /절대/경로`를 적습니다. |
 | 새 주제로 시작 | `/new <요청>` |
 | 레인 상태 확인 또는 일시정지 | 작업 주제에서 `/status` 또는 `/stop`을 보냅니다. 재개는 `/resume`입니다. |
 
 명령 목록은 `/help`에서 확인하세요. 모델 선택, 사용량 리셋, 승인, 예약 작업, 안전한 종료는 [운영 가이드](docs/OPERATIONS.md#4-명령과-일상-사용)에 정리되어 있습니다. Discord [음성채팅](docs/discord-voice.md)은 기본적으로 꺼져 있습니다.
 
+## <img src="assets/antigravity-logo.png" width="32" align="absmiddle" alt="">superagy
+
+<p align="center">
+  <img src="assets/superagy.webp" width="640" alt="같은 궤도에 떠 있는 Google Antigravity 로고와 Superagent의 보라색 π 마스코트">
+</p>
+
+Google Antigravity(AGY)를 헤드로 쓰거나 로컬 레인 하나에만 작업을 맡길 수 있습니다.
+
+1. [Antigravity CLI](https://antigravity.google/download#antigravity-cli)를 설치하고 Superagent의 `PATH`에 `agy`를 추가하세요. Superagent를 실행하는 계정으로 `agy login`을 실행하세요.
+2. 채팅에 `/head agy`를 보내세요. Slack에서는 `!head agy`를 씁니다. 헤드가 현재 작업을 마치고 전환을 알리면 평소처럼 요청을 보내세요.
+3. OMP로 돌아가려면 `/head omp`를 보내세요. Slack에서는 `!head omp`를 씁니다. 기존 레인의 엔진은 바뀌지 않습니다.
+
+한 작업만 맡기려면 첫 메시지에 “AGY 레인으로 이 PR을 검토해 줘”라고 요청하세요. 헤드가 AGY여도 새 레인의 기본 엔진은 OMP입니다.
+
+<details>
+<summary>AGY 명령어, 메모리와 세션 복구</summary>
+
+Superagent는 [ACP](https://antigravity.google/docs/cli/acp/)로 연결합니다. 지원 범위와 복구 조건은 [OMP·AGY 구현 문서](docs/design/agy-engines.md)를 참고하세요.
+
 AGY의 `/model`·`/effort`는 해당 세션이 제공하는 모델·사고 수준을 사용합니다. OMP 프리셋, `/fast`, 수동 `/compact`, 메신저 `/restart`는 OMP 전용입니다. AGY 헤드는 작업이 정리된 뒤 운영 CLI의 `stop`·`start`로 같은 네이티브 세션에 다시 연결합니다. 결과가 불확실한 요청은 재연결이나 엔진 전환으로 자동 반복하지 않습니다.
 
 AGY 헤드와 레인의 작업 기록은 설정된 Mnemopi 저장소에 자동으로 남으며, AGY도 `memory_search`·`memory_read`로 검색하고 읽을 수 있습니다. `memory_status`로 저장소와 동기화 상태를 확인합니다. 별도 헤드 없이 OMP의 공개 기억 SDK를 사용하며, 기존 프로필 설정과 bank 범위를 따릅니다. 저장 응답을 잃으면 확인이 필요한 상태로 남기고 자동으로 중복 저장하지 않습니다.
 
 AGY에서도 원래 요청의 첨부 지시를 확인해 결과 파일을 보낼 수 있습니다. 내부 PR·실패 알림은 기존 보고 경로로 전달하고, 판단이 필요한 내부 질문은 원래 선택지 카드로 사용자에게 보여줍니다.
+
+</details>
 
 ## 원격 워커 추가
 

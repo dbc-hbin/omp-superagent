@@ -6,6 +6,13 @@ copyright notices. Separately installed dependencies, OMP, and omp-superkit
 are not bundled in Superagent's npm tarball; preserve their own notices if you
 redistribute them.
 
+## Google Antigravity logo
+
+[`assets/antigravity-logo.png`](assets/antigravity-logo.png) is the
+[Google Antigravity logo](https://antigravity.google/assets/image/antigravity-logo.png).
+The README and [`assets/superagy.webp`](assets/superagy.webp) use it to identify
+the supported CLI. Google retains the rights to its logo.
+
 ## Cataly dashboard design reference
 
 The text-section layout of `src/runtime/dashboard.ts` and persistent-board design
