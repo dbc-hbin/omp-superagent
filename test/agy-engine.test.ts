@@ -31,6 +31,10 @@ test("AGY SDK reports public checkpoints, native configuration and a settled ste
   });
   expect(session.sessionId).toBe("native-agy-fixture");
   expect(session.model).toBe("agy-a");
+  expect(session.availableCommands.map(command => command.name)).toEqual(["super-plan"]);
+  const observed = session.availableCommands;
+  observed.splice(0);
+  expect(session.availableCommands).toHaveLength(1);
   await session.setConfigOption("model", "agy-b");
   expect(session.model).toBe("agy-b");
   await expect(session.setConfigOption("model", "not-offered")).rejects.toThrow("not advertised");
@@ -41,6 +45,7 @@ test("AGY SDK reports public checkpoints, native configuration and a settled ste
   const first = session.prompt({ sourceId: "owner:1", text: "begin" });
   await progressed.promise;
   expect(session.busy).toBe(true);
+  expect(session.availableCommands).toEqual([]);
   expect(session.model).toBe("agy-a");
   await session.setConfigOption("thought_level", "high");
   expect(() => session.steer({ sourceId: "owner:1", text: "duplicate" })).toThrow("already submitted");
@@ -96,6 +101,7 @@ test("AGY reopens only the recorded native session and suppresses replayed histo
     const { session, log } = await open({ sessionId: "native-agy-fixture", onEvent: event => events.push(event) }, recovery);
     expect((await log()).map(request => request.method)).toEqual(["initialize", recovery]);
     expect((await log()).find(request => request.method === recovery)?.params.sessionId).toBe("native-agy-fixture");
+    expect(session.availableCommands.map(command => command.name)).toEqual(["super-run"]);
     expect(events.filter(event => event.type !== "config")).toEqual([]);
     const answer = await session.prompt({ sourceId: "owner:reopen", text: "fresh" });
     expect(answer.text).toBe("A fresh answer.");
@@ -115,7 +121,7 @@ test("a lost AGY prompt response remains uncertain and is never retried", async 
   await session.exited;
   expect((await log()).filter(request => request.method === "prompt")).toHaveLength(1);
   const changed = await open({}, "config-disconnect");
-  await expect(changed.session.setConfigOption("model", "agy-b")).rejects.toBeInstanceOf(AgyUncertainError);
+  expect(await changed.session.setConfigOption("model", "agy-b").catch(error => error)).toBeInstanceOf(AgyUncertainError);
   expect(() => changed.session.prompt({ sourceId: "owner:after-unconfirmed-model", text: "fresh" })).toThrow(AgyUncertainError);
   await changed.session.exited;
   expect((await changed.log()).filter(request => request.method === "prompt")).toHaveLength(0);

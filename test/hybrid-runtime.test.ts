@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import type { AgentCapabilities, SessionConfigOption } from "@agentclientprotocol/sdk";
+import type { AgentCapabilities, AvailableCommand, SessionConfigOption } from "@agentclientprotocol/sdk";
 import { type Config, hostPaths } from "../src/config/config";
 import type { AgentEngine, Inbound, Route } from "../src/contracts";
 import { AgyUncertainError, type AgyInput, type AgyOpenOptions, type AgyPermission, type AgyPromptResult } from "../src/engines/agy";
@@ -17,6 +17,8 @@ class AgyTransport implements AgyDriver {
   readonly sessionId: string;
   readonly configOptions: SessionConfigOption[];
   readonly capabilities: AgentCapabilities = { loadSession: true };
+  availableCommands: AvailableCommand[] = ["super", "super-plan", "super-run", "super-graph", "super-research", "superstack", "moonshot", "code-mode"]
+    .map(name => ({ name, description: "Fixture native skill" }));
   readonly inputs: AgyInput[] = [];
   readonly configWrites: Array<{ id: string; value: string }> = [];
   beforeConfig?: () => void;
@@ -327,6 +329,33 @@ test("AGY requires original explicit prose and HEAD switching preserves lanes an
   expect(heads[1]!.options.sessionId).toBe(heads[0]!.sessionId);
   expect(f.store.getMeta("head:omp:sessionId")).toBe("omp-head-session");
   expect(f.switches).toEqual(["agy", "omp", "agy"]);
+  const head = f.head() as AgyTransport;
+  for (const name of head.availableCommands.map(command => command.name)) {
+    const id = "native-skill-" + name;
+    const text = `/${name}   first argument\nsecond  argument`;
+    await source(f, id, text);
+    const admitted = head.inputs.find(item => item.sourceId === id)!;
+    expect("content" in admitted && admitted.content[0]).toEqual({ type: "text", text });
+    expect("content" in admitted && admitted.content[1]).toMatchObject({ type: "text" });
+    expect("content" in admitted && JSON.stringify(admitted.content[1])).toContain("Original source ID: " + id);
+  }
+  for (const [index, text] of ["/not-a-plugin-command argument", "> /moonshot quoted command\nSummarize this quote.",
+    "```text\n/super-plan quoted command\n```\nExplain the example."].entries()) {
+    const id = "inert-native-skill-" + index;
+    await source(f, id, text);
+    const admitted = head.inputs.find(item => item.sourceId === id)!;
+    expect("content" in admitted && admitted.content[0]?.type === "text" && admitted.content[0].text.startsWith("Request ID:")).toBe(true);
+  }
+  const before = head.inputs.length;
+  head.availableCommands = head.availableCommands.filter(command => command.name !== "super-plan");
+  await receive(f, input("unavailable-native-skill", "/super-plan task"));
+  await until(() => f.store.input("unavailable-native-skill")?.state === "cancelled", "Unavailable native skill rejected");
+  f.store.receive(input("derived-native-skill", "/super-run task"), "main", { "handoff-source:derived-native-skill": "steady-engine" }, {
+    name: "super-run", reason: "Derived fixture cannot grant original authority", sourceId: "steady-engine", provenance: "head",
+  });
+  await f.runtime.kick();
+  await until(() => f.store.input("derived-native-skill")?.state === "cancelled", "Derived native skill rejected");
+  expect(head.inputs).toHaveLength(before);
   expect(f.errors).toEqual([]);
 }, 15_000);
 

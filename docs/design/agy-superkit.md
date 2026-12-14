@@ -1,7 +1,17 @@
 # AGY Superkit extraction design
 
-Status: **proposal; no fork, plugin installation or AGY implementation has been made**.
+Status: **historical extraction proposal; superseded by the native plugin implementation**.
 Evidence date: 2026-12-14 (Asia/Seoul).
+
+The implementation is now in `/Users/hanbinnoh/Documents/agy-superkit`.
+The operator's subsequent correction excludes the Moonshot agent completely:
+Moonshot coordinates a managed OMP lane, with no standalone AGY fallback.
+The plugin ships the 55 adapted skills plus native code-mode, stable rules and
+portable script support. Native rules/goals cover the required hook behavior;
+no redundant hook runner is installed. Superagent now admits eight original-owner
+written commands only when the current native session advertises them, preserving
+argument bytes and source context separately. This proposal's migration table
+and unimplemented-command description below record the earlier design baseline.
 
 Build `agy-superkit` as a native AGY plugin carrying Superkit's general skills,
 references, verification scripts and bounded agent instructions. Use native AGY

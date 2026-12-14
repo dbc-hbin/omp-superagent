@@ -26,18 +26,27 @@ const app = agent()
       agentCapabilities: { loadSession: true, mcpCapabilities: { http: true },
         sessionCapabilities: { ...(recovery === "resume" ? { resume: {} } : {}), close: {} } } };
   })
-  .onRequest(methods.agent.session.new, async ({ params }) => {
+  .onRequest(methods.agent.session.new, async ({ params, client }) => {
     await log("new", params);
+    await client.notify(methods.client.session.update, { sessionId, update: {
+      sessionUpdate: "available_commands_update", availableCommands: [{ name: "super-plan", description: "Fixture plan skill" }],
+    } });
     return { sessionId, ...options() };
   })
   .onRequest(methods.agent.session.resume, async ({ params, client }) => {
     await log("resume", params);
     if (params.sessionId !== sessionId) throw RequestError.sessionNotFound(params.sessionId);
+    await client.notify(methods.client.session.update, { sessionId, update: {
+      sessionUpdate: "available_commands_update", availableCommands: [{ name: "super-run", description: "Fixture resumed skill" }],
+    } });
     return options();
   })
   .onRequest(methods.agent.session.load, async ({ params, client }) => {
     await log("load", params);
     if (params.sessionId !== sessionId) throw RequestError.sessionNotFound(params.sessionId);
+    await client.notify(methods.client.session.update, { sessionId, update: {
+      sessionUpdate: "available_commands_update", availableCommands: [{ name: "super-run", description: "Fixture resumed skill" }],
+    } });
     await client.notify(methods.client.session.update, { sessionId, update: {
       sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OLD REPLAY MUST NOT BE DELIVERED" },
     } });
@@ -82,6 +91,9 @@ const app = agent()
     }
     if (text === "begin") {
       original = Promise.withResolvers<PromptResponse>();
+      await client.notify(methods.client.session.update, { sessionId, update: {
+        sessionUpdate: "available_commands_update", availableCommands: [],
+      } });
       await client.notify(methods.client.session.update, { sessionId, update: {
         sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "PRIVATE REASONING MUST NOT ESCAPE" },
       } });

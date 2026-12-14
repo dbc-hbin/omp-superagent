@@ -5,7 +5,7 @@ import { Readable, Writable } from "node:stream";
 import { withTimeout as bounded } from "@oh-my-pi/pi-utils/async";
 import {
   client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError,
-  type AgentCapabilities, type ClientConnection, type ContentBlock, type McpServer, type NewSessionRequest,
+  type AgentCapabilities, type AvailableCommand, type ClientConnection, type ContentBlock, type McpServer, type NewSessionRequest,
   type PermissionOption, type PromptResponse, type RequestPermissionRequest,
   type RequestPermissionResponse, type SessionConfigOption, type SessionNotification,
   type StopReason,
@@ -82,6 +82,7 @@ export class AgySession {
   #sessionId = "";
   #capabilities: AgentCapabilities = {};
   #configOptions: SessionConfigOption[] = [];
+  #commands?: { sessionId: string; available: AvailableCommand[] };
   #opening = true;
   #turn?: Turn;
   #fault?: AgyUncertainError;
@@ -121,6 +122,9 @@ export class AgySession {
   get sessionId(): string { return this.#sessionId; }
   get capabilities(): AgentCapabilities { return structuredClone(this.#capabilities); }
   get configOptions(): SessionConfigOption[] { return structuredClone(this.#configOptions); }
+  get availableCommands(): AvailableCommand[] {
+    return structuredClone(this.#commands?.sessionId === this.#sessionId ? this.#commands.available : []);
+  }
   get busy(): boolean { return this.#turn !== undefined; }
   get model(): string | null {
     const option = this.#configOptions.find(option => option.id === "model" || option.category === "model");
@@ -321,8 +325,14 @@ export class AgySession {
   }
 
   #update(notification: SessionNotification): void {
-    if (notification.sessionId !== this.sessionId) return;
     const update = notification.update;
+    if (update.sessionUpdate === "available_commands_update") {
+      // session/new can advertise before its response supplies the session id.
+      if (notification.sessionId === this.sessionId || this.#opening && !this.sessionId)
+        this.#commands = { sessionId: notification.sessionId, available: update.availableCommands };
+      return;
+    }
+    if (notification.sessionId !== this.sessionId) return;
     if (update.sessionUpdate === "config_option_update") {
       this.#configOptions = update.configOptions;
       if (!this.#opening) this.options.onEvent?.({ type: "config", sessionId: this.sessionId, configOptions: this.configOptions });

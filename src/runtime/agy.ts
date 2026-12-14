@@ -6,7 +6,7 @@ import { routeKey, type Approval, type DialogResponse, type HeadModelChange, typ
 import type { AgyMemory } from "../omp/agy-memory";
 import { answerModelLabel } from "../messaging/answer-model";
 
-export type AgyDriver = Pick<AgySession, "sessionId" | "model" | "configOptions" | "capabilities" | "busy" | "exited"
+export type AgyDriver = Pick<AgySession, "sessionId" | "model" | "configOptions" | "availableCommands" | "capabilities" | "busy" | "exited"
   | "prompt" | "steer" | "cancel" | "setConfigOption" | "close">;
 export interface AgyLive {
   readonly id: string;

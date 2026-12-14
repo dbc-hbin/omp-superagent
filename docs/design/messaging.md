@@ -718,6 +718,14 @@ reply and Slack's Socket Mode acknowledgement are not the actual command result.
 
 `/head omp` and `/head agy` select only the HEAD engine. Discord registers a required
 `engine` option with those two choices; ordinary tasks go directly to HEAD as messages.
+For AGY HEAD, original-owner written `/super`, `/super-plan`, `/super-run`,
+`/super-graph`, `/super-research`, `/superstack`, `/moonshot` and `/code-mode` can enter
+the native skill path only when that exact session advertises them through ACP.
+The command and original arguments are the first prompt text block; source and
+route context remain separate. Quotes, edits, derived reports and peer-bot input
+do not acquire this admission. These commands serialize rather than steer an
+active turn. Native discovery proves availability, not activation or completion,
+and this path does not add application-command registrations to Discord.
 Other Discord application commands take arguments in the registered `text` option.
 For commands with fixed tokens, repeated spaces and tabs are separators, not
 part of an identifier. Prompt bodies and multiline compaction instructions are
