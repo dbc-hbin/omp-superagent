@@ -233,6 +233,11 @@ eligible control, without reading ordinary message bodies. Ordinary intake
 keeps its order. After the first approval barrier, a head outage
 does not close Gateway admission. Reconnecting does not replay already submitted work.
 
+[Messenger history](../../src/runtime/messenger-history.ts) resumes only the exact
+Gateway-ordered gap, keeping each physical route's oldest cursor pinned before I/O.
+A failed read retains its sequence and unfinished routes; Gateway delivery owns
+serialization and retries. An approval-only reconnect does not sweep history.
+
 The head receipt does not wait for a [historical topic search](#topic-routing-and-controls),
 which may read large native journals. An input that needs one is appended to a
 durable deferred-routing queue in the coordination store (one ordered row per input),

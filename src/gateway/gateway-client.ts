@@ -36,7 +36,6 @@ function stableEffectId(parts: readonly string[]): string {
 
 /** Transport-only head adapter. Detaching never logs out the actual accounts. */
 class GatewayMessenger implements GatewayHeadMessenger {
-  readonly managesStartupHistory = true;
   private readonly clientId = crypto.randomUUID();
   private readonly socketPath: string;
   private readonly token: string;

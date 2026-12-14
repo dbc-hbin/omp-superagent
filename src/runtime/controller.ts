@@ -7,10 +7,14 @@ import { Value } from "@sinclair/typebox/value";
 import { readSessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { Serial, untilAborted } from "@oh-my-pi/pi-utils";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend";
-import type { Approval, ApprovalResolution, DialogResponse, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, GatewayRestartNotice, GatewayRestartRecord, GatewayRestartRequest, HistoryPlatform, Inbound, InboundAttachmentReceipt, InputRecord, Lane, LaneModel, LaneModelChoice, LanePresetSnapshot, LocalHostIdentity, ResolvedLanePreset, ModelPreset, Messenger, OutputRecord, Route, SlackContext, SlackPurposeNote, StorePort, ThreadInfo, ThreadUpdate, WorkflowChoice } from "../contracts";
+import type { Approval, ApprovalResolution, DialogResponse, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, GatewayRestartNotice, GatewayRestartRecord, GatewayRestartRequest, Inbound, InboundAttachmentReceipt, InputRecord, Lane, LaneModel, LaneModelChoice, LanePresetSnapshot, LocalHostIdentity, ResolvedLanePreset, ModelPreset, Messenger, OutputRecord, Route, SlackContext, SlackPurposeNote, StorePort, ThreadInfo, ThreadUpdate, WorkflowChoice } from "../contracts";
 import { authorizeDiscordPurpose, discordPurposeRequest } from "../messaging/discord-context";
 import { discordWorkThreadKey, discordWorkThreadOwnerKey, discordWorkThreadSource, guildThreadParent } from "../messaging/discord-work-thread";
 import { isObservationRequest } from "./observation-request";
+import { MessengerHistory } from "./messenger-history";
+import { codeHandledControl, headAdmissionCountsAsActivity, headHelp, headPresetCommand, matchHeadControl, matchesUsageReset,
+  readOnlyHeadCommand, usageResetHint, type HeadCommand } from "./head-commands";
+import { contextStatus, fastModes, fastModeStatus, headStatus, isEffortLevel, nativeStatus, selectableEfforts } from "./native-status";
 import type { PresenceAction } from "../contracts";
 import { deferredRecoveryCandidate, HEAD_MODEL_CONTROL, headRecoveryEffectsSettled, isRetiredScopeInput, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, routingConversation, validDiscordNameMessage, validDiscordPeerMessage, type HeadModelChange, type HeadPicker } from "../contracts";
 import { authorizeRoute, credentialEnvNames, DEFAULT_HEAD_IDLE_MS, type Config, hostPaths, privateDirectory } from "../config/config";
@@ -25,7 +29,7 @@ import { assistantProgress, assistantText, headJobResults, nativePromptResult, n
   type NativePromptResult, type RuntimeHost, type RuntimeState } from "./native-frames";
 import { HostConnection, type HostOptions, PR_REVIEW_INPUT_PREFIX, startHost } from "../omp/host";
 import { inspectLocalOrphan, quarantinedSlotFree } from "./local-host-fence";
-import { workerDispatchRefusal, type FastModeState, type WorkerDispatchRefusal } from "../omp/host-protocol";
+import { workerDispatchRefusal, type WorkerDispatchRefusal } from "../omp/host-protocol";
 import { nativeDefaultModelEvidence, readModelJournal } from "./model-journal";
 import { DmTimeline, eventOrderId, newLogicalTopicId } from "./dm-timeline";
 import { compareMessageIds, slackWorkspaceQuestionTimestamp } from "../routing/message-order";
@@ -85,31 +89,11 @@ const headPickerLifetimeMs = 5 * 60_000;
 /** Time without observed native HEAD progress before checking an unsettled turn. */
 export const HEAD_STALL_MS = 15 * 60_000;
 const HEAD_STALL_CHECK_INTERVAL_MS = 60_000;
-const headControlPattern = /^\/(help|status|stop|restart|context|compact|usage|usage-reset|model|effort|fast|resolve|cron)(?:\s+([\s\S]*))?$/;
 const dialogs = new Set(["select", "confirm", "input", "editor", "ask"]);
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 40 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const remoteReconnectIntervalMs = 10_000;
-const discordCatchupInitialDelayMs = 2_000;
-const discordCatchupMaxDelayMs = 60_000;
-const discordCatchupMissing = "missing";
-const orderedHistoryKey = "messenger:ordered-history";
-
-interface HistoryCursor {
-  readonly route: Route;
-  readonly cursor: string;
-}
-
-interface OrderedHistoryPlan {
-  readonly sequence: number;
-  readonly remaining: readonly HistoryCursor[];
-}
-
-interface DiscordCatchupRetry extends HistoryCursor {
-  readonly after: number;
-  readonly delayMs: number;
-}
 
 interface PastTopicRef {
   readonly laneId: string;
@@ -138,11 +122,6 @@ function routingReply(input: Inbound) {
     replyId: input.reply?.messageId ?? slackRoot,
     replyRoute: slackRoot ? { ...physicalRoute(input.route), threadId: null } : input.route,
   };
-}
-
-function catchupBoundaryKey(route: Route): string | null {
-  return route.platform === "discord" || route.platform === "slack"
-    ? `${route.platform}:catchup-boundary:${physicalRouteKey(route)}` : null;
 }
 
 /** Keep serialized evidence inert in stock OMP, which expands references even inside Markdown fences. */
@@ -201,28 +180,6 @@ function messengerEdit(input: Inbound): boolean {
   const { platform, accountId, channelId } = input.route;
   const scope = platform === "discord" ? accountId : `${accountId}:${channelId}`;
   return input.id.startsWith(`${platform}:${scope}:${input.messageId}:edit:`);
-}
-
-function matchHeadControl(text: string, platform: Route["platform"]): HeadCommand | null {
-  const match = headControlPattern.exec(text.trim());
-  if (!match || match[1] === "usage-reset" && platform !== "discord" && platform !== "slack") return null;
-  const name = match[1] as HeadCommand["name"];
-  const argument = (match[2] ?? "").trim();
-  // PR actions contain only identifiers. Use the same tokens for admission receipts,
-  // locking and execution. Never normalize prompt bodies, quoted schedules or newlines.
-  return { name, argument: name === "cron" && prAction.test(argument)
-    ? argument.replace(/[^\S\r\n\u2028\u2029]+/gu, " ") : argument };
-}
-
-function codeHandledControl(text: string, platform: Route["platform"]): boolean {
-  const command = text.trim();
-  return /^\/(?:resume|main)(?:\s|$)/.test(command) || matchHeadControl(command, platform) !== null || prModeArgument(command) !== null;
-}
-
-const fastModes = ["off", "on", "ultra"] as const satisfies readonly FastModeState["mode"][];
-
-function fastModeStatus({ mode, active }: FastModeState): string {
-  return `Fast mode: ${mode}; native fast tier ${active ? "active" : "inactive"} for the current model.`;
 }
 
 interface CapacityHold {
@@ -349,21 +306,6 @@ interface WorkerInboundPreparation {
   readonly done: Promise<void>;
 }
 const laneDecisionReview = "lane-decision-review:";
-interface HeadCommand {
-  name: "help" | "status" | "stop" | "restart" | "context" | "compact" | "usage" | "usage-reset" | "model" | "effort" | "fast" | "resolve" | "cron";
-  argument: string;
-  readonly picker?: true;
-}
-
-function matchesUsageReset(command: HeadCommand, platform: Route["platform"]): boolean {
-  return command.name === "usage-reset"
-    ? (platform === "discord" || platform === "slack") && !command.argument
-    : platform !== "discord" && command.name === "usage" && command.argument === "reset";
-}
-
-function usageResetHint(platform: Route["platform"]): string {
-  return platform === "discord" ? "/usage-reset" : platform === "slack" ? "!usage reset" : "/usage reset";
-}
 
 interface HeadRestart extends GatewayRestartRequest {
   ownerPid: number;
@@ -541,9 +483,7 @@ export class Superagent {
   private readonly adapters: RuntimeAdapters;
   private pumping?: Promise<void>;
   private readonly routeOutbounds = new Map<string, Promise<void>>();
-  private catchupTask?: Promise<void>;
-  private catchupRevision = 0;
-  private readonly discordCatchupRetries = new Map<string, DiscordCatchupRetry>();
+  private readonly history: MessengerHistory;
   private repeat = false;
   private stopped = false;
   private ready = false;
@@ -582,6 +522,9 @@ export class Superagent {
     adapters: Partial<RuntimeAdapters> = {},
   ) {
     this.activeLaneReviewId = store.getMeta("main:active-lane-recovery") || undefined;
+    this.history = new MessengerHistory(config, store, (route, cursor, sequence) => messenger.fetchAfter(route, cursor, sequence),
+      input => input.discordPeerBotId !== undefined ? this.receiveDiscordPeer(input) : this.receive(input),
+      this.stopSignal.signal, report);
     this.routingDrain = new DeferredRoutingDrain(store.deferredRouting, {
       stopped: () => this.stopped,
       fenced: () => this.restartFence() !== null || this.headRotationHeld("hibernate"),
@@ -625,9 +568,6 @@ export class Superagent {
       if (this.config.groupRooms?.length) this.groups = new GroupAccess(this.config, this.messenger);
       this.store.recoverDeliveries();
       this.resultAttachments.prune();
-      // Real Gateway startup recovery is a durable frame, ordered after
-      // previously queued input. Standalone adapters sweep on local startup.
-      const cursors = this.messenger.managesStartupHistory ? undefined : this.reserveCatchupCursors();
       // Deferred routing waits for intake readiness, then admits in its saved order.
       this.routingDrain.restore();
       await this.messenger.start({
@@ -643,18 +583,13 @@ export class Superagent {
         answer: (id, response, route) => this.intake(() => this.answer(id, response, route)),
         reconcileAnswer: (id, route) => this.intake(() => this.reconcileAnswer(id, route)),
         restart: notice => this.intake(() => this.restartNotice(notice)),
-        reserveStartupHistory: () => { if (!this.stopped) this.reserveCatchupCursors(); },
-        reconnect: (history, platform) => this.intake(() => {
+        reserveStartupHistory: () => { if (!this.stopped) this.history.reserve(); },
+        reconnect: (history, platform) => this.intake(async () => {
           if (this.stopped) throw new Error("Controller is stopped");
-          if (typeof history === "number") return this.recoverOrderedHistory(history, platform);
-          const reconcile = async () => {
-            // Gateway transports may restart independently and lose their local
-            // card caches. Re-register only verified native pending dialogs using
-            // their durable original identity/receipt before recovering intake.
-            for (const live of this.live.values()) if (this.current(live)) await this.reconcileUi(live);
-          };
-          if (history === false) return reconcile();
-          return this.catchup(undefined, reconcile);
+          if (typeof history === "number") return this.history.recover(history, platform);
+          // A transport reconnect may lose card caches. Re-register only native
+          // pending dialogs with their durable original identity and receipt.
+          for (const live of this.live.values()) if (this.current(live)) await this.reconcileUi(live);
         }),
       });
       if (this.stopped) throw new Error("Controller stopped during messenger startup");
@@ -788,7 +723,6 @@ export class Superagent {
       }
       this.ready = true;
       this.intakeReady.resolve();
-      if (cursors) await this.catchup(cursors);
       if (this.stopped) return;
       if (this.adapters.inspectPresets) await this.initializeHead(previousInitialization, replaced || waking);
       await this.reconcileRestart();
@@ -797,7 +731,6 @@ export class Superagent {
       for (const live of this.live.values()) if (live.input || !live.busy && live.headJobOwners?.size) await this.finish(live);
       this.timer = setInterval(() => {
         this.reconnectRemoteLane();
-        this.retryDiscordCatchup();
         this.resumeRouting();
         void this.kick().catch(this.report);
         this.observePrs();
@@ -863,7 +796,7 @@ export class Superagent {
     if (this.live.size !== 1 || this.blocked.size || this.modelHolds.size || this.activeLaneReviewId
       || head.headJobOwners?.size || head.headJobBatch || head.settlementReadPending
       || this.remoteReconnect.size || this.remoteAttaching.size || this.placingWorkers.size
-      || this.discoveryReads.size || this.laneWatchObservation || this.discordCatchupRetries.size
+      || this.discoveryReads.size || this.laneWatchObservation
       || this.threadTitleRetries.size || this.nextHeadQuotaCheck !== undefined || this.presetRoles.pendingWork
       || this.store.hasHeadSleepWork() || this.groups?.hasWork
       || this.cronJobs.hasScheduledWork() || this.prWatcher.hasScheduledWork() || this.laneWatcher.hasScheduledWork()
@@ -890,7 +823,7 @@ export class Superagent {
       || this.blocked.has("main") || this.headStopping || this.headCompaction || this.bootstrapActive
       || this.initializationHoldsHead() || this.restartFence() || this.restartActive || this.restartReconciliation
       || this.recoveryReconciliation || this.restartControllerBusy()
-      || this.controls.size || this.tasks.size || this.pumping || this.catchupTask || this.routeOutbounds.size || this.prObservation
+      || this.controls.size || this.tasks.size || this.pumping || this.routeOutbounds.size || this.prObservation
       || this.presetRoles.pending || this.reactionQueues.size || this.threadEditQueues.size || this.groups?.busy) return undefined;
     if (mode === "hibernate") {
       if (head.generation !== Number(this.store.getMeta("main:generation") ?? "0") || this.sleepWorkHeld(head)) return undefined;
@@ -2716,7 +2649,7 @@ export class Superagent {
     }
     queue.enqueue(input);
     this.routingDrain.available(conversation);
-    this.remember(input);
+    this.history.remember(input);
   }
 
   private awaitingSlackChoiceReceipt(input: Inbound): boolean {
@@ -2894,7 +2827,7 @@ export class Superagent {
       const fresh = this.store.receive(input, "main");
       if (this.deferredStoppedByBoundary(input.id) && this.store.input(input.id)?.state === "pending")
         this.store.settle(input.id, "cancelled");
-      this.remember(input);
+      this.history.remember(input);
       if (fresh) {
         this.headCoordinationActivityAt = performance.now();
         this.background(this.kick());
@@ -2943,7 +2876,7 @@ export class Superagent {
           || this.deferredLaneResumeStopped(existing))) {
         this.store.settle(existing.id, "cancelled");
       }
-      this.remember(replay);
+      this.history.remember(replay);
       return;
     }
     let metadata: Readonly<Record<string, string>> = {};
@@ -3207,15 +3140,15 @@ export class Superagent {
       name: workflow, reason: "Original authorized user's leading workflow invocation", sourceId: input.id, provenance: "user",
     } : null)) return;
     const admitted = this.store.input(input.id);
-    if (admitted?.target === "main" && this.headAdmissionCountsAsActivity(this.headCommand(admitted)))
+    if (admitted?.target === "main" && headAdmissionCountsAsActivity(this.headCommand(admitted)))
       this.headCoordinationActivityAt = performance.now();
     if (admitted && (this.deferredStoppedByBoundary(admitted.id) && this.shouldCancelDeferredHead(admitted)
       || this.deferredLaneResumeStopped(admitted))) {
       this.store.settle(admitted.id, "cancelled");
-      this.remember(input);
+      this.history.remember(input);
       return;
     }
-    this.remember(input);
+    this.history.remember(input);
     if (this.settleTopicControl(input, bound)) {
       this.wakeOutputs(input.route);
       this.background(this.kick());
@@ -3229,7 +3162,7 @@ export class Superagent {
       this.background(this.kick());
       return;
     }
-    if (control && (control.name === "stop" || control.name === "restart" || this.readOnlyHeadCommand(control))) {
+    if (control && (control.name === "stop" || control.name === "restart" || readOnlyHeadCommand(control))) {
       if (control.name === "restart" && !this.admitRestart(this.store.input(input.id)!, control)) {
         this.wakeOutputs(input.route);
         return;
@@ -3351,7 +3284,7 @@ export class Superagent {
   }
 
   private rememberThread(route: Route): void {
-    const identity = this.rememberRoute(route);
+    const identity = this.history.rememberRoute(route);
     // These platforms use the actual starter's identity as a history boundary.
     // Telegram history is adapter-owned; a topic ID is not a history cursor.
     if ((route.platform === "slack" || route.platform === "discord") && route.threadId
@@ -3467,202 +3400,6 @@ export class Superagent {
       : "메인 대화로 돌아왔습니다. 이전 주제와 레인은 그대로 보존됩니다.";
     this.store.settle(input.id, "done", { id: `${input.id}:topic`, text });
     return true;
-  }
-
-  private remember(input: Inbound): void {
-    const identity = this.rememberRoute(input.route);
-    if (input.messageId === null) return;
-    const cursor = `cursor:${identity}`;
-    const previous = this.store.getMeta(cursor);
-    const order = compareMessageIds(input.route.platform, input.messageId, previous ?? input.messageId);
-    if (order !== null && (!previous || order > 0)) this.store.setMeta(cursor, input.messageId);
-  }
-
-  private rememberRoute(route: Route): string {
-    const physical = physicalRoute(route);
-    const identity = routeKey(physical);
-    const routes = this.knownRoutes();
-    if (!routes.some(known => physicalRouteKey(known) === identity)) {
-      routes.push(physical);
-      this.store.setMeta("messenger:routes", JSON.stringify(routes));
-    }
-    return identity;
-  }
-
-  private knownRoutes(): Route[] {
-    const stored = this.store.getMeta("messenger:routes");
-    if (stored !== null) return JSON.parse(stored) as Route[];
-    // Existing Discord ledgers retain their exact physical keys and cursors.
-    const routes = JSON.parse(this.store.getMeta("discord:routes") ?? "[]") as Route[];
-    for (const route of routes) {
-      if (route.platform !== "discord") throw new Error("Invalid legacy Discord route metadata");
-    }
-    this.store.setMeta("messenger:routes", JSON.stringify(routes));
-    return routes;
-  }
-
-  private reserveCatchupCursors(platform?: HistoryPlatform): HistoryCursor[] {
-    return this.knownRoutes().flatMap(route => {
-      if (platform !== undefined && route.platform !== platform) return [];
-      const boundaryKey = catchupBoundaryKey(route);
-      const boundary = boundaryKey ? this.store.getMeta(boundaryKey) || null : null;
-      if (boundary === discordCatchupMissing) return [];
-      try { this.authorized(route); }
-      catch { this.report(new Error("Skipping a stored messenger cursor whose authorization was revoked")); return []; }
-      const latest = this.store.getMeta(`cursor:${physicalRouteKey(route)}`) || null;
-      const cursor = boundary ?? latest;
-      if (cursor === null) return [];
-      const order = latest === null ? null : compareMessageIds(route.platform, cursor, latest);
-      if (order === null || order > 0) {
-        this.report(new Error("Skipping an unsupported or inconsistent stored messenger cursor"));
-        return [];
-      }
-      // Pin the oldest boundary before I/O, independently of advances by
-      // ordered Gateway replay, live intake, or an overlapping scan.
-      if (boundaryKey && boundary === null) this.store.setMeta(boundaryKey, cursor);
-      return [{ route: physicalRoute(route), cursor }];
-    });
-  }
-
-  private retryDiscordCatchup(): void {
-    if (!this.discordCatchupRetries.size || !this.ready || this.stopped || this.catchupTask
-      || this.restartFence() || this.headRotationHeld()) return;
-    const now = Date.now();
-    for (const [boundaryKey, retry] of this.discordCatchupRetries) {
-      if (retry.after > now) continue;
-      if (this.store.getMeta(boundaryKey) !== retry.cursor || !authorizeRoute(this.config, retry.route)) {
-        this.discordCatchupRetries.delete(boundaryKey);
-        continue;
-      }
-      // Only retry the pinned read. A healthy route, or one without an original
-      // cursor, never acquires a new recovery scan from background maintenance.
-      this.background(this.catchup([retry]));
-      return;
-    }
-  }
-
-  private async readCatchupRoute({ route, cursor }: HistoryCursor, sequence?: number): Promise<boolean> {
-    const boundaryKey = catchupBoundaryKey(route);
-    const latestKey = `cursor:${physicalRouteKey(route)}`;
-    const latestBeforeScan = boundaryKey ? this.store.getMeta(latestKey) : null;
-    const history = await untilAborted(this.stopSignal.signal, () => this.messenger.fetchAfter(route, cursor, sequence));
-    this.stopSignal.signal.throwIfAborted();
-    if (history === null) {
-      // A missing Discord destination cannot be reused. Other platforms
-      // returning null own recovery in their streaming adapter.
-      if (route.platform === "discord" && boundaryKey && this.store.getMeta(boundaryKey) === cursor) {
-        this.store.setMeta(boundaryKey, discordCatchupMissing);
-      }
-      return false;
-    }
-    const ordered = history.map(input => {
-      if (physicalRouteKey(input.route) !== physicalRouteKey(route)) throw new Error("Catchup crossed conversation routes");
-      if (input.messageId === null) throw new Error("Catchup returned an event without a real message ID");
-      const order = compareMessageIds(route.platform, input.messageId, cursor);
-      if (order === null) throw new Error("Catchup returned an unsupported platform message ID");
-      return { input, messageId: input.messageId, order };
-    }).filter(item => item.order > 0).sort((left, right) => {
-      const order = compareMessageIds(route.platform, left.messageId, right.messageId);
-      if (order === null) throw new Error("Catchup cannot order unsupported platform message IDs");
-      return order;
-    });
-    for (const { input } of ordered) {
-      this.stopSignal.signal.throwIfAborted();
-      if (input.discordPeerBotId !== undefined) await this.receiveDiscordPeer(input);
-      else await this.receive(input);
-    }
-    const latest = boundaryKey ? this.store.getMeta(latestKey) : null;
-    // Standalone startup may race live intake. Retain the oldest pin if
-    // a live message advanced beyond what the bounded read accounted for.
-    return latest !== null && (latest === latestBeforeScan || latest === ordered.at(-1)?.messageId);
-  }
-
-  private recoverOrderedHistory(sequence: number, platform?: HistoryPlatform): Promise<void> {
-    return this.runCatchup(async () => {
-      this.stopSignal.signal.throwIfAborted();
-      const saved = this.store.getMeta(orderedHistoryKey);
-      const previous = saved === null ? null : JSON.parse(saved) as OrderedHistoryPlan;
-      const plan: OrderedHistoryPlan = previous?.sequence === sequence ? previous
-        : { sequence, remaining: this.reserveCatchupCursors(platform) };
-      const remaining = [...plan.remaining];
-      const persist = () => this.store.setMeta(orderedHistoryKey, JSON.stringify({ sequence, remaining }));
-      persist();
-      let failed = false;
-      let retryAfterMs = 0;
-      for (const entry of plan.remaining) {
-        this.stopSignal.signal.throwIfAborted();
-        try {
-          if (authorizeRoute(this.config, entry.route)) {
-            const complete = await this.readCatchupRoute(entry, sequence);
-            const boundaryKey = catchupBoundaryKey(entry.route);
-            if (complete && boundaryKey) this.store.completeHistoryBoundary(boundaryKey, entry.cursor, String(sequence));
-          }
-        } catch (error) {
-          this.stopSignal.signal.throwIfAborted();
-          failed = true;
-          if (error instanceof DeliveryError && error.retryAfterMs !== undefined && Number.isFinite(error.retryAfterMs)) {
-            retryAfterMs = Math.max(retryAfterMs, error.retryAfterMs);
-          }
-          this.report(error instanceof Error ? error : new Error("Messenger history recovery failed", { cause: error }));
-          continue;
-        }
-        remaining.splice(remaining.indexOf(entry), 1);
-        persist();
-      }
-      // An unresolved receipt keeps this gap in its original inbox position.
-      // A replacement HEAD can only resume this plan, not sweep healthy routes.
-      if (failed) throw new DeliveryError("Ordered messenger history is unfinished", "uncertain", retryAfterMs);
-    });
-  }
-
-  /** Standalone startup and reconnect sweep known cursors; maintenance retries one pinned Discord route. */
-  async catchup(cursors?: readonly HistoryCursor[], before?: () => Promise<void>): Promise<void> {
-    if (this.stopped) return;
-    const revision = ++this.catchupRevision;
-    await this.runCatchup(async () => {
-      if (this.stopped) return;
-      await before?.();
-      if (this.stopped) return;
-      // Reserve at the start of this sweep, not the start of a scan it waited
-      // for, so newly learned routes are included as well as pinned ones.
-      for (const entry of cursors ?? this.reserveCatchupCursors()) {
-        if (this.stopped) return;
-        const { route, cursor } = entry;
-        this.authorized(route);
-        const boundaryKey = catchupBoundaryKey(route);
-        const discordBoundary = route.platform === "discord" ? boundaryKey : null;
-        let retryAfterMs = 0;
-        try {
-          const complete = await this.readCatchupRoute(entry);
-          if (complete && !this.stopped && boundaryKey && revision === this.catchupRevision) {
-            this.store.completeHistoryBoundary(boundaryKey, cursor, null);
-          }
-        } catch (error) {
-          if (this.stopped) return;
-          if (error instanceof DeliveryError && error.retryAfterMs !== undefined && Number.isFinite(error.retryAfterMs)) {
-            retryAfterMs = error.retryAfterMs;
-          }
-          this.report(error instanceof Error ? error : new Error("Messenger history recovery failed", { cause: error }));
-        } finally {
-          if (discordBoundary && !this.stopped) {
-            const previous = this.discordCatchupRetries.get(discordBoundary);
-            this.discordCatchupRetries.delete(discordBoundary);
-            if (this.store.getMeta(discordBoundary) === cursor) {
-              const delayMs = previous?.cursor === cursor ? Math.min(previous.delayMs * 2, discordCatchupMaxDelayMs) : discordCatchupInitialDelayMs;
-              // Reinsert at the end so another already-due route can run first.
-              this.discordCatchupRetries.set(discordBoundary, { route, cursor, delayMs, after: Date.now() + Math.max(delayMs, retryAfterMs) });
-            }
-          }
-        }
-      }
-    });
-  }
-
-  private async runCatchup(scan: () => Promise<void>): Promise<void> {
-    const previousScan = this.catchupTask;
-    const task = previousScan ? previousScan.then(scan, scan) : scan();
-    this.catchupTask = task;
-    try { await task; } finally { if (this.catchupTask === task) this.catchupTask = undefined; }
   }
 
   private assertCronDelegationOpen(sourceId: string): void {
@@ -5842,7 +5579,7 @@ export class Superagent {
         this.assertRestartCurrent(restart);
         if (!idle) {
           const head = this.live.get("main");
-          const actual = head ? this.nativeStatus(await this.state(head)) : "original HEAD is unavailable";
+          const actual = head ? nativeStatus(await this.state(head)) : "original HEAD is unavailable";
           this.assertRestartCurrent(restart);
           this.saveRestart({ ...restart, state: "checkpoint-blocked" });
           this.restartResult(restart, `Restart checkpoint is held: ${actual}. No shutdown was requested. After the remaining native work or controller mutation settles, send a new /restart. Queued intake and uncertain effects remain preserved.`);
@@ -6192,54 +5929,8 @@ export class Superagent {
     await this.restartReconciliation;
   }
 
-  private headPresetCommand(command: HeadCommand): { name?: string; global: boolean; error?: string } | undefined {
-    if (command.picker || command.name !== "model" || !/^preset(?:\s|$)/.test(command.argument)) return undefined;
-    const arguments_ = command.argument.split(/\s+/).slice(1);
-    const flags = arguments_.filter(argument => argument.startsWith("-"));
-    const names = arguments_.filter(argument => !argument.startsWith("-"));
-    const global = flags.includes("--global");
-    if (flags.some(flag => flag !== "--global") || flags.length > 1 || names.length > 1
-      || global && (!names.length || names[0] === "list")) {
-      return { global, error: "Invalid preset syntax. Use /model preset, /model preset list, or /model preset <exact-name> [--global]. Only one --global flag is allowed, with a preset name; other flags are not supported." };
-    }
-    return { global, ...(names.length && names[0] !== "list" ? { name: names[0] } : {}) };
-  }
-
-  private readOnlyHeadCommand(command: HeadCommand): boolean {
-    const preset = this.headPresetCommand(command);
-    // Resolve must remain reachable while busy. Only an explicit scoped stop
-    // confirmation may interrupt native work; that path checks its own fences.
-    return command.name === "resolve" || ["help", "status", "context"].includes(command.name)
-      || (command.name === "usage" || command.name === "usage-reset") && !command.picker
-      || command.name === "effort" && !command.argument
-      || command.name === "fast" && !command.picker
-      || !!preset && (!!preset.error || !preset.name)
-      || command.name === "model" && ["", "list"].includes(command.argument);
-  }
-
-  private headAdmissionCountsAsActivity(command: HeadCommand | null): boolean {
-    if (!command || command.name === "resolve") return true;
-    if (command.name === "cron")
-      return !!command.argument && !/^(?:help|list|show|pr-status)(?:\s|$)/.test(command.argument);
-    return !this.readOnlyHeadCommand(command);
-  }
-
   private controlReply(input: InputRecord, text: string, outcome: "done" | "cancelled" | "uncertain" = "done"): void {
     this.store.settle(input.id, outcome, { id: `${input.id}:head-control`, text });
-  }
-
-  private contextStatus(state: RuntimeState): string {
-    const usage = state.contextUsage;
-    return `Native context: tokens ${this.metric(usage?.tokens)} / window ${this.metric(usage?.contextWindow)}; used ${this.metric(usage?.percent)}%.`;
-  }
-
-  private metric(value: unknown): string {
-    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? String(value) : "unknown";
-  }
-
-  private nativeStatus(state: RuntimeState): string {
-    const flag = (value: boolean | undefined) => value === undefined ? "unknown" : String(value);
-    return `${this.headStatus(state)}; settled: ${flag(state.isSettled)}; streaming: ${flag(state.isStreaming)}; compacting: ${flag(state.isCompacting)}; native queued: ${this.metric(state.queuedMessageCount)}; pending async: ${flag(state.hasPendingAsyncWork)}; owned running work: ${flag(state.hasOwnedRunningWork)}; goal enabled: ${state.goal === null ? "false" : flag(state.goal?.enabled)}; native approvals: ${Array.isArray(state.pendingUiRequests) ? state.pendingUiRequests.length : "unknown"}`;
   }
 
   private submittedHeadHint(input: InputRecord): string {
@@ -6260,7 +5951,7 @@ export class Superagent {
       let actual = "native state unavailable/unloaded";
       let native: RuntimeState | null = null;
       if (laneLive) {
-        try { native = await this.state(laneLive); actual = this.nativeStatus(native); } catch { actual = "native state unverified"; }
+        try { native = await this.state(laneLive); actual = nativeStatus(native); } catch { actual = "native state unverified"; }
       }
       const current = this.requireLane(bound.id);
       const holds = this.laneQueueHolds(bound.id);
@@ -6273,7 +5964,7 @@ export class Superagent {
     const submitted = inputs.some(candidate => candidate.state === "submitted")
       ? `\n${this.submittedHeadHint(input)}${this.live.has("main") ? ` Time since HEAD attachment or last observed native event: ${Math.floor((performance.now() - this.headActivityAt) / 1000)}s. Silence does not prove failure.` : ""}`
       : "";
-    return `Native HEAD: ${state ? this.nativeStatus(state) : "unavailable or unverified"}.\nPreset initialization: ${this.initialization ? `${this.initialization.state}; ${this.initialization.detail}` : "not managed by this runtime"}.\nLogical topic: ${JSON.stringify(input.route.topicId ?? input.route.threadId ?? "main")}; shared HEAD session: ${state ? JSON.stringify(state.sessionId) : "unverified"}.\nHEAD inputs: ${counts(inputs)}; durable approvals: ${this.store.approvals("main").length}; stop pending: ${this.headStopping > 0}; managed compaction pending: ${!!this.headCompaction}.${submitted}${uncertain}\nBound lane: ${laneStatus}.\nIdle/settled is not proof of task completion; uncertain effects are never automatically repeated.`;
+    return `Native HEAD: ${state ? nativeStatus(state) : "unavailable or unverified"}.\nPreset initialization: ${this.initialization ? `${this.initialization.state}; ${this.initialization.detail}` : "not managed by this runtime"}.\nLogical topic: ${JSON.stringify(input.route.topicId ?? input.route.threadId ?? "main")}; shared HEAD session: ${state ? JSON.stringify(state.sessionId) : "unverified"}.\nHEAD inputs: ${counts(inputs)}; durable approvals: ${this.store.approvals("main").length}; stop pending: ${this.headStopping > 0}; managed compaction pending: ${!!this.headCompaction}.${submitted}${uncertain}\nBound lane: ${laneStatus}.\nIdle/settled is not proof of task completion; uncertain effects are never automatically repeated.`;
   }
 
   private async queryHead(input: InputRecord, command: HeadCommand, live: Live, state: RuntimeState): Promise<boolean> {
@@ -6283,32 +5974,10 @@ export class Superagent {
       reply(`Invalid syntax. Use /${command.name} with no arguments.`, "cancelled"); return true;
     }
     if (command.name === "help") {
-      reply([
-        "Supported owner commands (Slack uses ! instead of /, e.g. !status):",
-        "/help; /status; /context — read current shared HEAD, even while busy; no model turn.",
-        "/repair — Diagnose and report here. A missing private runtime logs directory can be restored and verified; other faults stay held. The session closes automatically. Use /repair answer <ticket> <value> only if prompted, or /repair close to interrupt. In ordinary Slack messages use !repair.",
-        "/usage — view account quotas and reset times from the configured OMP profile; no model turn.",
-        `${usageResetHint(input.route.platform)}${input.route.platform === "slack" ? ", !usage-reset or /superagent-usage-reset" : ""} — list usable saved reset tickets. Choose an account and use Confirm to spend one ticket on it.`,
-        ...(input.route.platform === "slack" ? ["!model — choose HEAD or the current lane, then choose a provider and model."]
-          : input.route.platform === "discord" ? ["/model — choose HEAD or the current lane, then choose a provider and model."] : []),
-        "/model and /effort open selection menus. HEAD text commands: /model list; /model <exact provider/id>; /model preset; /model preset list; /model preset <exact-name>; /effort <advertised-level>. HEAD changes require idle, unambiguous state.",
-        `${input.route.platform === "slack" ? "!fast or /superagent-fast" : "/fast"} — show the current HEAD fast tier and open the menu. Select off, on or ultra, then press Confirm. Changes require idle HEAD; faster tiers may cost more.`,
-        "/model --lane <exact provider/id> — select the bound lane's model, not the HEAD model. Requires an idle lane and never replays a failed prompt.",
-        "/model preset <exact-name> --global — first apply and verify the shared HEAD session, then save those exact roles/thinking as future/default settings. Existing lanes remain unchanged. --global is only supported for named preset selection, not queries/lists, direct models or effort; duplicate/unknown flags are rejected. A failed/unconfirmed global save does not undo the session change and is never automatically replayed.",
-        "/compact [instructions] — native shared HEAD compaction; multiline instructions allowed; requires idle, unambiguous state.",
-        "/cron [help] — schedule and manage one-time or recurring jobs in this conversation.",
-        `${input.route.platform === "slack" ? '!cron' : '/cron'} pr-add "every 5m" OWNER/REPO — 외부 PR 자동 리뷰와 GitHub 코멘트를 시작합니다. 등록한 부모 채널에서 단계(review, fix, merge)를 선택하세요.`,
-        "/stop [head|lane-id] — pause the bound lane or reply to the original request or placement question. Ambiguous targets are not stopped. Use /stop head for the global HEAD stop, or /stop <lane-id> for one managed lane.",
-        "/restart — durably fence intake, confirm the original-route ACK, checkpoint/interrupt busy HEAD and cancel its original approval cards, then safely replace BOTH Gateway AND HEAD. Restore the same native session/model/effort and resume eligible previously active goals without prompt replay. Independent lanes stay running. Uncertain effects or unreconciled owned resources remain held; no forced kill. ACK/acceptance is not completion; explicit stop wins.",
-        "/resolve <input-id> — check a submitted HEAD request in its original conversation. Recover a verified terminal receipt or offer to interrupt only that request. For an already-uncertain input, /resolve [input-id] closes it as cancelled without replay; name the exact one if several are held.",
-        "/resolve --lane <input-id> — close one exact uncertain input in this conversation's bound lane. Does not replay it, resume a paused lane, or bypass native readiness.",
-        "/resume — resume this conversation's bound lane only (no head resume mode).",
-        "/head <request> — address the shared coordination model. Ordinary requests and replies stay in the topic's own native session.",
-        "/new [request]; /main — select a logical DM topic. /new with a request in a work thread selects a sibling. Start a workspace request with cwd: /absolute/path on its own line, or answer the workspace question.",
-      ].join("\n")); return true;
+      reply(headHelp(input.route.platform)); return true;
     }
-    if (command.name === "context") { reply(this.contextStatus(state)); return true; }
-    const presetCommand = this.headPresetCommand(command);
+    if (command.name === "context") { reply(contextStatus(state)); return true; }
+    const presetCommand = headPresetCommand(command);
     if (presetCommand && !presetCommand.name && !presetCommand.error) {
       if (!this.adapters.inspectPresets) throw new Error("Native preset inspection is unavailable");
       const inspection = await this.adapters.inspectPresets();
@@ -6318,27 +5987,6 @@ export class Superagent {
       return true;
     }
     return false;
-  }
-
-  private headStatus(state: RuntimeState): string {
-    const model = isLaneModel(state.model) ? JSON.stringify(laneModelArgument(state.model)) : "unavailable";
-    const effective = this.isEffortLevel(state.thinkingLevel)
-      ? state.thinkingLevel : state.thinkingLevel === undefined ? "model default" : "unavailable";
-    const configured = state.configuredThinkingLevel;
-    const effort = configured == null || configured === state.thinkingLevel ? effective
-      : `${this.isEffortLevel(configured) ? configured : "unavailable"} (effective: ${effective})`;
-    return `model: ${model}; effort: ${effort}`;
-  }
-
-  private isEffortLevel(level: unknown): level is string {
-    return typeof level === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(level);
-  }
-
-  private selectableEfforts(levels: unknown): string[] {
-    if (!Array.isArray(levels) || !levels.every(this.isEffortLevel)) {
-      throw new Error("Native selectable effort levels are unavailable");
-    }
-    return [...new Set(levels)];
   }
 
   private stopTarget(input: Inbound, command: HeadCommand, bound?: Lane | null): string | null {
@@ -6407,7 +6055,7 @@ export class Superagent {
   private shouldCancelDeferredHead(input: InputRecord): boolean {
     if (input.target !== "main" || this.laneResumeOwner(input)) return false;
     const cmd = this.headCommand(input);
-    return !(cmd && (this.readOnlyHeadCommand(cmd) || cmd.name === "stop" || cmd.name === "restart"));
+    return !(cmd && (readOnlyHeadCommand(cmd) || cmd.name === "stop" || cmd.name === "restart"));
   }
 
   private deferredStoppedByBoundary(id: string): boolean {
@@ -6466,7 +6114,7 @@ export class Superagent {
         const earlierCommand = this.headCommand(candidate);
         if (candidate.state === "uncertain" || this.controls.has(candidate.id) || this.laneResumeOwner(candidate)
           || candidate.state === "submitted" && this.cronJobs.isDisabledShellRun(candidate.id)
-          || earlierCommand && (this.readOnlyHeadCommand(earlierCommand) || earlierCommand.name === "stop" || candidate.state !== "pending")) continue;
+          || earlierCommand && (readOnlyHeadCommand(earlierCommand) || earlierCommand.name === "stop" || candidate.state !== "pending")) continue;
         cancelledInputIds.push(candidate.id);
       }
       if (this.headCompaction && this.store.input(this.headCompaction.id)?.state === "submitted") {
@@ -6568,7 +6216,7 @@ export class Superagent {
         } else if (actual.isStreaming || !actual.isSettled || actual.isCompacting || actual.queuedMessageCount !== 0
           || actual.hasPendingAsyncWork !== false || actual.hasOwnedRunningWork !== false
           || actual.goal?.enabled || actual.pendingUiRequests?.length || failures.length) {
-          this.controlReply(input, `HEAD stop boundary is durable, but native cleanup is not fully confirmed. ${this.nativeStatus(actual)}. Services/async work may remain; no task completion or historical-effect rollback is claimed.`, "uncertain");
+          this.controlReply(input, `HEAD stop boundary is durable, but native cleanup is not fully confirmed. ${nativeStatus(actual)}. Services/async work may remain; no task completion or historical-effect rollback is claimed.`, "uncertain");
         } else {
           this.markActiveLaneReview(undefined);
           this.controlReply(input, "HEAD stop confirmed: admitted ordinary work and pending changes through this stop boundary are cancelled, native queue drained, goal paused, native subagent cancellation requests and approval cancellations acknowledged. Already-submitted setting effects are not rolled back. No task completion or rollback is claimed. Gateway and unrelated lanes remain running; later new requests may run. Existing cron schedules are held until individually resumed.", "cancelled");
@@ -6913,7 +6561,7 @@ export class Superagent {
     try {
       await this.applyHeadControl(input, command, earlierMain, stopTarget);
     } finally {
-      if (this.headAdmissionCountsAsActivity(command) && this.store.input(input.id)?.state !== input.state)
+      if (headAdmissionCountsAsActivity(command) && this.store.input(input.id)?.state !== input.state)
         this.headCoordinationActivityAt = performance.now();
     }
   }
@@ -6923,7 +6571,7 @@ export class Superagent {
       if (!earlierMain && !this.prControlActive && !this.headStopping && !this.initializationHoldsHead()) {
         this.controls.add(input.id);
         this.background(this.prReviewControl(input, command.argument).finally(() => {
-          if (this.headAdmissionCountsAsActivity(command) && this.store.input(input.id)?.state !== input.state)
+          if (headAdmissionCountsAsActivity(command) && this.store.input(input.id)?.state !== input.state)
             this.headCoordinationActivityAt = performance.now();
           this.controls.delete(input.id);
           if (!this.stopped) this.background(this.kick());
@@ -6937,11 +6585,11 @@ export class Superagent {
       if (this.restartActive === input.id || this.admitRestart(input, command)) await this.runHeadRestart(input);
       return;
     }
-    if (!this.readOnlyHeadCommand(command) && this.restartFence()) {
+    if (!readOnlyHeadCommand(command) && this.restartFence()) {
       this.controlReply(input, "Gateway AND HEAD restart is pending or held; no native/lane mutation was performed.", "cancelled");
       return;
     }
-    const presetCommand = this.headPresetCommand(command);
+    const presetCommand = headPresetCommand(command);
     const scopedOpening = (input.route.platform === "discord" || input.route.platform === "slack")
       && command.name === "model" && !command.argument && !command.picker;
     const reply = (text: string, outcome: "done" | "cancelled" | "uncertain" = "done", picker?: HeadPicker) => {
@@ -6956,7 +6604,7 @@ export class Superagent {
       return;
     }
     if (presetCommand?.error) { reply(presetCommand.error, "cancelled"); return; }
-    const mutation = !this.readOnlyHeadCommand(command);
+    const mutation = !readOnlyHeadCommand(command);
     const prefix = input.route.platform === "slack" ? "!" : "/";
     const fast = command.name === "fast" && command.picker ? fastModes.find(mode => mode === command.argument) : undefined;
     const fastCommand = input.route.platform === "slack" ? "!fast or /superagent-fast" : "/fast";
@@ -7000,14 +6648,14 @@ export class Superagent {
           await this.state(live);
           reply(models.length ? `Available chat models:\n${models.map(model => JSON.stringify(laneModelArgument(model))).join("\n")}` : "No available native chat models.");
         } else if (command.name === "effort") {
-          const levels = this.selectableEfforts(state.thinkingLevels);
+          const levels = selectableEfforts(state.thinkingLevels);
           const { model, configuredThinkingLevel, thinkingLevel } = state;
           const current = configuredThinkingLevel === undefined ? thinkingLevel : configuredThinkingLevel;
-          reply(`${this.headStatus(state)}. Selectable effort levels: ${levels.join(", ") || "none"}.`, "done",
+          reply(`${headStatus(state)}. Selectable effort levels: ${levels.join(", ") || "none"}.`, "done",
             levels.length && isLaneModel(model) ? {
               kind: "effort", forModel: { provider: model.provider, id: model.id }, sessionId: state.sessionId,
               generation: live.generation, expiresAt: Date.now() + headPickerLifetimeMs,
-              ...(this.isEffortLevel(current) && levels.includes(current) ? { current } : {}),
+              ...(isEffortLevel(current) && levels.includes(current) ? { current } : {}),
               groups: [{ label: "Effort", options: levels }],
             } : undefined);
         } else if (command.name === "model") {
@@ -7018,7 +6666,7 @@ export class Superagent {
           const catalog = await this.nativeModelCatalog().catch(() => null);
           state = await this.state(live);
           if (!catalog) {
-            reply(`${this.headStatus(state)}. The native model catalogue is unavailable; no menu was opened.`);
+            reply(`${headStatus(state)}. The native model catalogue is unavailable; no menu was opened.`);
             return;
           }
           const providers = new Map<string, LaneModelCandidate[]>();
@@ -7037,9 +6685,9 @@ export class Superagent {
               (reviewModels ? reviewModels.has(JSON.stringify([model.provider, model.id]))
                 : acceptsRestrictedModelSelector(model)) ? [index] : [])),
           } : eligibleLane?.target;
-          const summary = scopedOpening ? `HEAD ${this.headStatus(state)}.${providers.size ? lane
+          const summary = scopedOpening ? `HEAD ${headStatus(state)}.${providers.size ? lane
             ? " Choose a destination, then a provider and model."
-            : " Choose a provider and model for HEAD." : ""}` : `${this.headStatus(state)}.`;
+            : " Choose a provider and model for HEAD." : ""}` : `${headStatus(state)}.`;
           reply(`${summary} Use ${prefix}model list to view exact model IDs.`, "done", providers.size ? {
             kind: "model", sessionId: state.sessionId, generation: live.generation, expiresAt: Date.now() + headPickerLifetimeMs,
             ...(isLaneModel(state.model) ? { current: laneModelArgument(state.model), currentProvider: state.model.provider } : {}),
@@ -7130,7 +6778,7 @@ export class Superagent {
         if (!sameLaneModel(capabilityModel, beforeModel)) {
           reply("Native model changed while reading selectable effort levels; no change was made. Query /effort again.", "cancelled"); return;
         }
-        const levels = this.selectableEfforts(state.thinkingLevels);
+        const levels = selectableEfforts(state.thinkingLevels);
         if (!levels.includes(command.argument)) {
           reply(`Unsupported effort. Selectable effort levels: ${levels.join(", ") || "none"}. Use /effort <level> exactly.`, "cancelled");
           return;
@@ -7177,7 +6825,7 @@ export class Superagent {
               || !result.firstKeptEntryId || typeof result.summary !== "string") {
               throw new Error("Native compaction completion could not be verified");
             }
-            if (!compaction.cancelled && this.store.input(input.id)?.state === "submitted") reply(`Native compaction completed. ${this.contextStatus(actual)}`);
+            if (!compaction.cancelled && this.store.input(input.id)?.state === "submitted") reply(`Native compaction completed. ${contextStatus(actual)}`);
           } catch {
             if (!compaction.cancelled) reply("Native compaction outcome is uncertain. It was not repeated; later HEAD work is held. Use /status and /context to inspect and reconcile the original request.", "uncertain");
           } finally {
@@ -7211,22 +6859,22 @@ export class Superagent {
         this.store.setMeta(settingsKey, JSON.stringify({ settings: actual.modelSettings, clearedRoles }));
       }
       if (command.name === "effort") {
-        const levels = this.selectableEfforts(actual.thinkingLevels);
+        const levels = selectableEfforts(actual.thinkingLevels);
         const effective = actual.thinkingLevel;
         const configured = actual.configuredThinkingLevel;
         const automatic = command.argument === "auto";
-        const advertisedEffective = this.isEffortLevel(effective) && effective !== "auto" && levels.includes(effective);
+        const advertisedEffective = isEffortLevel(effective) && effective !== "auto" && levels.includes(effective);
         if (automatic
           ? configured !== "auto" || !levels.includes("auto") || effective !== undefined && !advertisedEffective
           : !advertisedEffective || configured !== effective) {
           throw new Error("Native effort readback did not verify the requested selector");
         }
         const difference = !automatic && effective !== command.argument ? " (native effective effort differs from the requested level)" : "";
-        reply(`Changed effort; ${this.headStatus(actual)}${difference}.`);
+        reply(`Changed effort; ${headStatus(actual)}${difference}.`);
         return;
       }
       if (preset) {
-        const change = `Preset ${JSON.stringify(preset.preset)}: previous ${this.headStatus(state)} -> actual ${this.headStatus(actual)}.`;
+        const change = `Preset ${JSON.stringify(preset.preset)}: previous ${headStatus(state)} -> actual ${headStatus(actual)}.`;
         if (presetCommand?.global) {
           // Keep an independent readback snapshot: persistence must not re-resolve
           // the name or mutate our evidence before its complete map is compared.
@@ -7245,7 +6893,7 @@ export class Superagent {
         } else reply(`${change} Session applied; session-only (global defaults not saved). Existing lanes unchanged.`);
         return;
       }
-      reply(`Changed ${command.name}; ${this.headStatus(actual)}.`);
+      reply(`Changed ${command.name}; ${headStatus(actual)}.`);
     } catch {
       reply(submitted
         ? `The native change outcome is uncertain. It was not repeated; later HEAD work is held. Use ${fast ? fastCommand : "/model or /effort"} to inspect the actual state and reconcile the original request.`
@@ -7438,7 +7086,7 @@ export class Superagent {
     if (input?.state !== "pending" || this.headCommand(input)?.name !== "cron") return;
     if (prAction.test(argument)) return; // Ordered controller work, never a scheduled model prompt.
     if (this.store.settleCronControl(id, this.cronJobs.control(input, argument, Date.now()))
-      && this.headAdmissionCountsAsActivity({ name: "cron", argument })) this.headCoordinationActivityAt = performance.now();
+      && headAdmissionCountsAsActivity({ name: "cron", argument })) this.headCoordinationActivityAt = performance.now();
     this.cronPrIntake.cancelInactive();
   }
 
@@ -10107,12 +9755,11 @@ export class Superagent {
     for (const retry of this.threadTitleRetries.values()) clearTimeout(retry);
     this.threadTitleRetries.clear();
     this.presetRoles.stop();
-    this.discordCatchupRetries.clear();
     this.stopSignal.abort();
     for (const live of this.live.values()) {
       for (const { input } of live.admitted.values()) this.activity(input, false);
     }
-    await Promise.allSettled([this.groups?.stop(), this.prObservation, this.laneWatchObservation, this.presetRoles.pending, this.pumping, ...this.routeOutbounds.values(), this.catchupTask, ...this.tasks, ...this.operations.values()]);
+    await Promise.allSettled([this.groups?.stop(), this.prObservation, this.laneWatchObservation, this.presetRoles.pending, this.pumping, ...this.routeOutbounds.values(), ...this.tasks, ...this.operations.values()]);
     await this.messenger.stop();
     await Promise.allSettled([...this.live.values()].map(async live => { live.unsubscribe(); await live.connection.close(); }));
     this.live.clear();

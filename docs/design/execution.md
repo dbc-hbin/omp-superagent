@@ -215,7 +215,8 @@ Only newly observed successful tool results participate in the optional import.
 ### Management tools
 
 The [head extension](../../src/extension.ts) restricts manager tools to
-the managed root. Use live tool schemas for arguments and [head role
+the managed root; [tool registration](../../src/head-tools.ts) owns their SDK schemas and handlers.
+Use live tool schemas for arguments and [head role
 references](../../skills/head/SKILL.md) for operating policy.
 
 | Tools | Authority and outcome |
@@ -882,7 +883,7 @@ discarding custom commands or enabling disabled extensions.
   session on a supported native provider before the controller submits patch
   data. The stock launch explicitly selects an empty built-in tool list
   (`--tools=`) and loads only the trusted lifecycle extension. Activation then
-  checks the native tool sets before admission. No manager, coordination,
+  checks the native tool sets through the [static review guard](../../src/pr/native-review.ts) before admission. No manager, coordination,
   shell or editing tools are available. Fix
   proposals and merge verdicts are data, not standing write authority. Each
   effect checks the enrolled repository, original route and policy revision;

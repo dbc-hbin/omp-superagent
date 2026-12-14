@@ -6,7 +6,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use super::Hub;
 use crate::{
-    lifecycle::repair_session::{DIALOG_TIMEOUT, RepairEvent, RepairSession, UnreapedRepair},
+    lifecycle::repair_session::{DIALOG_TIMEOUT, RepairEvent, RepairSession, RepairStartupError, UnreapedRepair},
     store::Store,
 };
 
@@ -226,13 +226,15 @@ impl Hub {
                                 });
                                 format!("새 OMP 복구 세션을 열지 못했습니다. {OWNERSHIP_HELD} `{cmd} close`로 종료를 확인하세요.")
                             }
-                            Err(error) if error.is::<crate::lifecycle::repair_session::UnsafeProjectConfig>() =>
-                                "작업 폴더의 .omp/config.yml을 안전하게 읽을 수 없어 복구 세션을 시작하지 않았습니다. 설정 원본은 변경하지 않았습니다.".into(),
-                            Err(error) if error.is::<crate::lifecycle::repair_session::UnsafeOwnerProfileConfig>() =>
-                                "선택한 OMP 프로필 설정을 안전하게 사용할 수 없어 복구 세션을 시작하지 않았습니다. 설정 원본은 변경하지 않았습니다.".into(),
-                            Err(error) if error.is::<crate::lifecycle::repair_session::OwnerProfileNeedsMigration>() =>
-                                "선택한 OMP 프로필에는 이전 형식의 저장소가 있지만 현재 설정 YAML이 없습니다. 기존 권한을 무시하지 않도록 중단했습니다. 같은 프로필로 순정 OMP의 설정 이전을 완료한 뒤 다시 시도하세요.".into(),
-                            Err(_) => "새 OMP 복구 세션을 열지 못했습니다. 게이트웨이의 OMP 실행 설정과 작업 폴더를 확인하세요.".into(),
+                            Err(error) => match error.downcast::<RepairStartupError>() {
+                                Ok(RepairStartupError::ProjectConfig) =>
+                                    "작업 폴더의 .omp/config.yml을 안전하게 읽을 수 없어 복구 세션을 시작하지 않았습니다. 설정 원본은 변경하지 않았습니다.".into(),
+                                Ok(RepairStartupError::OwnerProfileConfig) =>
+                                    "선택한 OMP 프로필 설정을 안전하게 사용할 수 없어 복구 세션을 시작하지 않았습니다. 설정 원본은 변경하지 않았습니다.".into(),
+                                Ok(RepairStartupError::OwnerProfileNeedsMigration) =>
+                                    "선택한 OMP 프로필에는 이전 형식의 저장소가 있지만 현재 설정 YAML이 없습니다. 기존 권한을 무시하지 않도록 중단했습니다. 같은 프로필로 순정 OMP의 설정 이전을 완료한 뒤 다시 시도하세요.".into(),
+                                Err(_) => "새 OMP 복구 세션을 열지 못했습니다. 게이트웨이의 OMP 실행 설정과 작업 폴더를 확인하세요.".into(),
+                            },
                         };
                         if !stopping {
                             tokio::select! {

@@ -1,5 +1,8 @@
 use super::*;
+use super::super::lifecycle::exit;
 use crate::worker_checkout::{DirectoryGitProof, GitCheckoutProof};
+use std::{os::unix::process::ExitStatusExt, process::{ExitCode, ExitStatus}};
+use tokio::fs;
 
 fn worker_identity() -> OnceLock<Identity> {
     ordinary_identity(true)

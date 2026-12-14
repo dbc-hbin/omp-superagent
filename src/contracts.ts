@@ -527,8 +527,6 @@ export interface InboundAttachmentReceipt {
 }
 
 export interface Messenger {
-  /** Startup history, when needed, is ordered by the authenticated transport. */
-  readonly managesStartupHistory?: true;
   start(handlers: {
     /** Authenticate first; do not consume inbound events until native approvals are reconciled. */
     ready?: Promise<void>;
@@ -541,7 +539,7 @@ export interface Messenger {
     /** Pin existing cursors before a fresh Gateway opens ordered intake. */
     reserveStartupHistory?(): void;
     /** A sequence identifies an ordered Gateway gap; false reconciles approvals only. */
-    reconnect?(history?: number | false, platform?: HistoryPlatform): Promise<void>;
+    reconnect?(history: number | false, platform?: HistoryPlatform): Promise<void>;
     /** Owned Gateway lifecycle outcome; never a user instruction or model turn. */
     restart?(notice: GatewayRestartNotice): Promise<void>;
   }): Promise<void>;

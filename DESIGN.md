@@ -32,9 +32,17 @@ entry points by path.
 | --- | --- | --- |
 | CLI and setup | Configuration, credentials, doctor, start/status/stop and one-shot macOS registration. | [CLI](src/cli.ts), [config](src/config/config.ts), [setup](src/operator/setup.ts), [credentials](src/config/credentials.ts), [autostart](src/operator/autostart.ts) |
 | Gateway | One Rust process authenticates configured adapters through their SDKs, admits intake durably, proxies scoped messenger effects and supervises exactly one head. Private SDK children carry Slack, Telegram and API voice traffic; they own no durable work or delivery ledger. | [Gateway](gateway/src/main.rs), [server](gateway/src/server.rs), [ingress ledger](gateway/src/store.rs), [client](src/gateway/gateway-client.ts), [adapter hub](gateway/src/adapter.rs), [SDK bridge](gateway/src/sdk.rs) |
-| Head | Its controller owns intake, placement, approval routing and delivery. The shared model handles ordinary unbound requests, explicit `/head` work and manager coordination. It does not review direct bound-topic scope revisions. | [Head extension](src/extension.ts), [runtime](src/runtime/controller.ts), [coordination store](src/storage/store.ts) |
+| Head | Its controller owns intake, placement, approval routing and delivery. The shared model handles ordinary unbound requests, explicit `/head` work and manager coordination. It does not review direct bound-topic scope revisions. | [Head lifecycle](src/extension.ts), [tool registration](src/head-tools.ts), [runtime](src/runtime/controller.ts), [coordination store](src/storage/store.ts) |
 | Lane | Runs work in its own native session with its own cwd, model and context. Topic answers go through the controller outbox without a shared-model synthesis turn; manager handoffs report to the head. Neither sends directly to a messenger. | [Lane extension](src/lane-extension.ts), [lane reporting](src/lane/lane-report.ts), [role instructions](skills/lane/SKILL.md) |
-| Host | One installed OMP process owns each managed root session. A detached Rust process owns its stdin/stdout and private reconnectable socket; it does not run inference, tools, or supervision policy. | [Host client](src/omp/host.ts), [stdio owner](host-owner/src/main.rs), [SDK helper](src/host-sdk-helper.ts), [native lifecycle extension](src/host-extension.ts) |
+| Host | One installed OMP process owns each managed root session. A detached Rust process owns its stdin/stdout and private reconnectable socket; it does not run inference, tools, or supervision policy. | [Host client](src/omp/host.ts), [RPC owner](host-owner/src/owner.rs), [process lifecycle](host-owner/src/owner/lifecycle.rs), [SDK helper](src/host-sdk-helper.ts), [native extension](src/host-extension.ts) |
+
+Within HEAD, [command parsing](src/runtime/head-commands.ts), [native status formatting](src/runtime/native-status.ts),
+and [Gateway-ordered history](src/runtime/messenger-history.ts) have separate modules; execution custody stays in the controller.
+The store shares [immutable inbound rules](src/storage/inbound.ts) with its deferred queue and keeps
+[schema and compatibility migrations](src/storage/migrations.ts) separate from ordinary ledger operations.
+[Static PR isolation](src/pr/native-review.ts) remains a native-session guard.
+[Repair preparation](gateway/src/lifecycle/repair_launch.rs) owns private profiles and startup errors;
+[repair sessions](gateway/src/lifecycle/repair_session.rs) own authenticated conversation and process custody.
 
 OMP owns transcripts, tools, goals, children, provider auth and execution
 records. Gateway and head independently connect to `coordination.sqlite` for

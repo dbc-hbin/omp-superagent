@@ -3,6 +3,7 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { Approval, DialogResponse, Inbound, Lane, LaneModel, MessageReference, Messenger, OutputRecord, Route } from "../src/contracts";
+import { physicalRouteKey } from "../src/contracts";
 import { type Config, hostPaths } from "../src/config/config";
 import { DeliveryError } from "../src/messaging/delivery";
 import { decisionId } from "../src/lane/decisions";
@@ -159,7 +160,7 @@ class MessengerTransport implements Messenger {
     this.threads.push(created);
     return created;
   }
-  async fetchAfter(): Promise<Inbound[]> { return []; }
+  fetchAfter: Messenger["fetchAfter"] = async () => [];
   async stop(): Promise<void> { this.handlers = undefined; }
   whenSent(count: number): Promise<void> {
     if (this.sent.length >= count) return Promise.resolve();
@@ -407,6 +408,55 @@ test("an uncertain messenger delivery is never resent by an idle wake or duplica
   expect(main.prompts).toHaveLength(1);
 });
 
+test("ordered Gateway history resumes only unfinished pinned routes and admits each message once", async () => {
+  const { runtime, store, messenger, main, errors } = fixture();
+  const first = route("10");
+  const second = route("20");
+  const boundary = (source: Route) => `discord:catchup-boundary:${physicalRouteKey(source)}`;
+  store.setMeta("messenger:routes", JSON.stringify([first, second]));
+  store.setMeta(`cursor:${physicalRouteKey(first)}`, "10");
+  store.setMeta(`cursor:${physicalRouteKey(second)}`, "20");
+  store.setMeta("gateway:history-sequence", "77");
+  const reads: Array<[string | null, string, number | undefined]> = [];
+  let unavailable = true;
+  messenger.fetchAfter = async (destination, cursor, sequence) => {
+    reads.push([destination.threadId, cursor, sequence]);
+    if (destination.threadId === first.threadId)
+      return ["12", "10", "11"].map(id => message(id, first, "/status"));
+    if (unavailable) throw new DeliveryError("History temporarily unavailable", "rejected", 25);
+    return [message("21", second, "/status")];
+  };
+  const admissions = spyOn(runtime, "receive");
+  await runtime.start();
+  expect(reads).toEqual([]);
+  messenger.handlers!.reserveStartupHistory!();
+  await expect(messenger.handlers!.reconnect!(77, "discord")).rejects.toMatchObject({
+    certainty: "uncertain", retryAfterMs: 25,
+  });
+  expect(reads).toEqual([["10", "10", 77], ["20", "20", 77]]);
+  expect(admissions.mock.calls.map(([input]) => input.id)).toEqual(["11", "12"]);
+  expect(store.getMeta(boundary(first))).toBe("");
+  expect(store.getMeta(boundary(second))).toBe("20");
+  expect(JSON.parse(store.getMeta("messenger:ordered-history")!)).toEqual({
+    sequence: 77, remaining: [{ route: second, cursor: "20" }],
+  });
+  expect(errors).toHaveLength(1);
+  unavailable = false;
+  await messenger.handlers!.reconnect!(77, "discord");
+  await messenger.handlers!.reconnect!(77, "discord");
+  await messenger.handlers!.reconnect!(false);
+  expect(reads).toEqual([["10", "10", 77], ["20", "20", 77], ["20", "20", 77]]);
+  expect(admissions.mock.calls.map(([input]) => input.id)).toEqual(["11", "12", "21"]);
+  expect(store.getMeta(boundary(second))).toBe("");
+  expect(JSON.parse(store.getMeta("messenger:ordered-history")!)).toEqual({ sequence: 77, remaining: [] });
+  for (const id of ["11", "12", "21"]) await waitForOutput(messenger, `${id}:head-control`);
+  expect(messenger.sent.map(output => ({ id: output.id, route: output.route }))).toEqual([
+    { id: "11:head-control", route: first }, { id: "12:head-control", route: first },
+    { id: "21:head-control", route: second },
+  ]);
+  expect(main.prompts).toHaveLength(0);
+});
+
 async function ownerDecision() {
   const f = fixture();
   await f.runtime.start();
@@ -417,7 +467,7 @@ async function ownerDecision() {
   f.main.state.pendingUiRequests = [frame];
   f.main.emit(frame);
   await f.messenger.whenApproval();
-  await f.messenger.handlers!.reconnect!();
+  await f.messenger.handlers!.reconnect!(false);
   const approval = [...f.messenger.shown.values()][0]!;
   return { ...f, id, frame, approval, response: { answers: [{ id: `${id}:0`, selectedOptions: ["Redis"] }] } };
 }
@@ -585,7 +635,7 @@ test("owner decisions use the existing authenticated card and preserve answers w
   expect(main.responses).toEqual([{ id: frame.id, response }]);
   await expect(messenger.handlers!.answer(approval.id, response, route())).rejects.toMatchObject({ certainty: "rejected" });
   main.emit(frame);
-  await messenger.handlers!.reconnect!();
+  await messenger.handlers!.reconnect!(false);
   expect(main.responses).toHaveLength(1);
   expect(messenger.shown.size).toBe(1);
   expect(store.outputs()).toEqual([]);

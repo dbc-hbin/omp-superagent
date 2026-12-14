@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { reconcileInboundRedelivery } from "./inbound";
 import { deferredRecoveryCandidate, physicalRouteKey, routingConversation, type Inbound, type Lane } from "../contracts";
 
 const LEGACY_QUEUE = "intake:deferred-routing";
@@ -44,8 +45,7 @@ export interface DeferredChoiceRow {
 }
 
 export class DeferredRoutingQueue {
-  constructor(private readonly db: Database,
-    private readonly reconcileInbound: (existing: Inbound, incoming: Inbound) => Inbound | null) {
+  constructor(private readonly db: Database) {
     this.db.transaction(() => {
       this.db.run(SCHEMA);
       if (!this.db.query("SELECT 1 FROM metadata WHERE key = ?").get(SLACK_CHOICE_CLOCK)) {
@@ -88,7 +88,7 @@ export class DeferredRoutingQueue {
   reconcile(incoming: Inbound): boolean {
     const existing = this.input(incoming.id);
     if (!existing) return false;
-    const refreshed = this.reconcileInbound(existing, incoming);
+    const refreshed = reconcileInboundRedelivery(existing, incoming);
     if (refreshed) this.db.query("UPDATE deferred_routing SET data = ? WHERE id = ?").run(JSON.stringify(refreshed), incoming.id);
     return true;
   }

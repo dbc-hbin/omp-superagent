@@ -1,4 +1,4 @@
-use std::future::ready;
+use std::{future::ready, time::Duration};
 
 use super::*;
 use tokio::io::{BufReader, ReadHalf, WriteHalf, split};

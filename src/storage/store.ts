@@ -45,8 +45,9 @@ import { unattendedSource, hasIntakeReplyRoute, intakeThreadKey, intakeWorkId } 
 import { isPrReviewLane, type ReviewRound } from "../pr/pr-intake-review";
 import { matchesWorkerPlacementIntent } from "../worker/worker-placement-intent";
 import { DeferredRoutingQueue, type DeferredChoiceRow } from "./deferred-routing";
+import { inboundData, reconcileInboundRedelivery } from "./inbound";
+import { ACTIVE_INPUTS, hasTable, initializeDatabase, isSettledLegacyScopeAnswer, migrateStoredWork, retiredScopeId } from "./migrations";
 
-const ACTIVE_INPUTS = "state IN ('pending','submitted','uncertain')";
 const SLACK_JOINED_RETRY = "slack:joined-retry:";
 const SLACK_JOINED_REJECTED_AT = "gateway:slack-joined-rejected-at:";
 const SLACK_JOINED_RETRY_LIMIT = 2;
@@ -91,53 +92,6 @@ function gatewaySendRejection(result: unknown): { readonly retryAfterMs?: number
   // not turn definitive non-delivery into an uncertain remote effect.
   return retryAfterMs <= BigInt(Number.MAX_SAFE_INTEGER) ? { retryAfterMs: Number(retryAfterMs) } : {};
 }
-const retiredScopeId = (column: "id" | "source_id" | "retired.id" | "newer.id") =>
-  `(${column} GLOB 'scope-review:*' OR ${column} GLOB 'handoff:scope-review:*')`;
-
-const SCHEMA = `
-  CREATE TABLE IF NOT EXISTS lanes (
-    id TEXT PRIMARY KEY, route_key TEXT NOT NULL UNIQUE, generation INTEGER NOT NULL,
-    data TEXT NOT NULL, remote TEXT
-  );
-  CREATE TABLE IF NOT EXISTS inputs (
-    sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
-    data TEXT NOT NULL, target TEXT, state TEXT NOT NULL DEFAULT 'pending'
-      CHECK(state IN ('pending','submitted','done','uncertain','cancelled')),
-    request_id TEXT, generation INTEGER,
-    UNIQUE(target, generation, request_id)
-  );
-  CREATE INDEX IF NOT EXISTS inputs_queue ON inputs(target, state, sequence);
-  CREATE INDEX IF NOT EXISTS inputs_active_order ON inputs(sequence) WHERE ${ACTIVE_INPUTS};
-  CREATE INDEX IF NOT EXISTS inputs_target_active_order ON inputs(target, sequence) WHERE ${ACTIVE_INPUTS};
-  CREATE INDEX IF NOT EXISTS inputs_state_active_order ON inputs(state, sequence) WHERE ${ACTIVE_INPUTS};
-  CREATE INDEX IF NOT EXISTS inputs_lane_run_order ON inputs(target, sequence)
-    WHERE request_id IS NOT NULL AND target <> 'main';
-  CREATE INDEX IF NOT EXISTS inputs_message_id ON inputs(json_extract(data, '$.messageId'))
-    WHERE json_type(data, '$.messageId') = 'text';
-  CREATE TABLE IF NOT EXISTS lane_sources (
-    source_id TEXT PRIMARY KEY REFERENCES inputs(id),
-    lane_id TEXT NOT NULL REFERENCES lanes(id)
-  );
-  CREATE TABLE IF NOT EXISTS outputs (
-    sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
-    source_id TEXT NOT NULL, route TEXT NOT NULL, physical_route TEXT, text TEXT NOT NULL,
-    state TEXT NOT NULL DEFAULT 'pending'
-      CHECK(state IN ('pending','sending','sent','uncertain','failed')),
-    remote_id TEXT, error TEXT, reply_to TEXT, picker TEXT, result_attachment TEXT, edit_of TEXT,
-    status INTEGER NOT NULL DEFAULT 0
-  );
-  CREATE INDEX IF NOT EXISTS outputs_queue ON outputs(state, sequence);
-  CREATE INDEX IF NOT EXISTS outputs_sent_message ON outputs(remote_id) WHERE state = 'sent' AND remote_id IS NOT NULL;
-  CREATE TABLE IF NOT EXISTS approvals (
-    sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
-    target TEXT NOT NULL, generation INTEGER NOT NULL, request_id TEXT NOT NULL, data TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('pending','answered','cancelled')),
-    remote_id TEXT, UNIQUE(target, generation, request_id)
-  );
-  CREATE INDEX IF NOT EXISTS approvals_pending ON approvals(state) WHERE state='pending';
-  CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-`;
-
 const ADMITTED_MESSAGE_SCOPE = `FROM inputs
   JOIN metadata ON metadata.key = 'user-source:' || inputs.id AND metadata.value = 'true'
   WHERE json_type(inputs.data, '$.messageId') = 'text'
@@ -189,69 +143,6 @@ const toOutput = (row: OutputRow): OutputRecord => ({
 const toApproval = (row: ApprovalRow): Approval => ({
   ...JSON.parse(row.data) as Approval, state: row.state, remoteId: row.remote_id,
 });
-const inboundOptionalFields = [
-  "discordPeerBotId", "discordNameAddressed", "discordOriginalText", "routingText", "slackVerifiedRoutingBody",
-  "telegramProtectedCommand", "telegramOriginalText", "ownerWrittenPrefix", "interactionId", "releaseUpdate",
-  "invocationId", "pickerSelection", "reply", "unresolvedReply", "discordContext",
-] as const satisfies readonly (keyof Inbound)[];
-const inboundData = (input: Inbound): Inbound => ({
-  id: input.id, route: input.route, messageId: input.messageId, text: input.text,
-  ...Object.fromEntries(inboundOptionalFields
-    .filter(key => key === "slackVerifiedRoutingBody" ? input[key] === true : input[key] !== undefined)
-    .map(key => [key, input[key]])),
-  receivedAt: input.receivedAt, attachments: input.attachments,
-});
-function inboundIdentity(input: Inbound) {
-  // Derived routing text and independently edited references do not change the
-  // event identity. Keep the first snapshot, including on pre-upgrade replay.
-  const { reply: _reply, unresolvedReply: _unresolvedReply, discordContext: _context, routingText: _routingText,
-    slackVerifiedRoutingBody: _slackVerifiedRoutingBody, ownerWrittenPrefix: _ownerWrittenPrefix, ...data } = inboundData(input);
-  return {
-    ...data,
-    // Slack supplies no command timestamp. A transport redelivery has a fresh
-    // local receipt time, but still names the exact same opaque invocation.
-    ...(input.route.platform === "slack" && input.invocationId ? { receivedAt: 0 } : {}),
-    attachments: input.attachments.map(file => {
-      let location = file.url;
-      try {
-        const url = new URL(file.url);
-        // Discord refreshes these credentials without changing the attachment.
-        // Retain the origin, path, and all unrelated query/fragment information:
-        // replay must not authorize a different download destination.
-        if (input.route.platform === "discord" && url.protocol === "https:" && !url.username && !url.password && (!url.port || url.port === "443") &&
-          (url.hostname === "cdn.discordapp.com" || url.hostname === "media.discordapp.net")) {
-          for (const key of ["ex", "is", "hm"]) url.searchParams.delete(key);
-          url.searchParams.sort();
-          location = url.href;
-        }
-      } catch { /* Non-URL attachment locations remain exact identity data. */ }
-      return { id: file.id, name: file.name, size: file.size, contentType: file.contentType, location };
-    }).sort((left, right) => left.id.localeCompare(right.id)),
-  };
-}
-
-/** Verify immutable inbound identity and return updated attachment URLs if refreshed, or null when unchanged. */
-function reconcileInboundRedelivery(existing: Inbound, incoming: Inbound): Inbound | null {
-  if (isDeepStrictEqual(inboundData(existing), inboundData(incoming))) return null;
-  const candidate = inboundIdentity(incoming);
-  // Before the Telegram verdict field existed, unchanged, unmasked prose
-  // had the same receipt. Compare that representation; never update the original.
-  if (existing.route.platform === "telegram" && existing.telegramProtectedCommand === undefined
-    && candidate.telegramProtectedCommand === false && incoming.routingText === incoming.text
-    && (existing.routingText === undefined || existing.routingText === incoming.routingText)) {
-    delete candidate.telegramProtectedCommand;
-  }
-  if (!isDeepStrictEqual(inboundIdentity(existing), candidate)) {
-    throw new Error(`Inbound identity conflict: ${incoming.id}`);
-  }
-  const urls = new Map(incoming.attachments.map(file => [file.id, file.url]));
-  const attachments = existing.attachments.map(file => {
-    const url = urls.get(file.id)!;
-    return file.url === url ? file : { ...file, url };
-  });
-  if (!attachments.some((file, index) => file !== existing.attachments[index])) return null;
-  return { ...existing, attachments };
-}
 const approvalIdentity = (approval: Approval) => ({
   id: approval.id, target: approval.target, generation: approval.generation,
   requestId: approval.requestId, route: approval.route, request: approval.request,
@@ -281,136 +172,16 @@ export class Store {
         lock.run("BEGIN EXCLUSIVE");
       }
       db = new Database(path, { create: true, strict: true });
-      db.run("PRAGMA busy_timeout = 5000");
-      db.run("PRAGMA journal_mode = WAL");
-      db.run("PRAGMA synchronous = FULL");
-      db.run("PRAGMA foreign_keys = ON");
-      db.run(SCHEMA);
-      for (const [table, additions] of Object.entries({
-        lanes: { remote: "TEXT" },
-        outputs: { reply_to: "TEXT", picker: "TEXT", result_attachment: "TEXT", edit_of: "TEXT", status: "INTEGER NOT NULL DEFAULT 0", physical_route: "TEXT" },
-      })) {
-        const columns = new Set(db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(column => column.name));
-        for (const [name, type] of Object.entries(additions))
-          if (!columns.has(name)) db.run(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
-      }
-      db.run("CREATE INDEX IF NOT EXISTS outputs_route_queue ON outputs(state, physical_route, sequence)");
-      const missingPhysical = db.query<{ id: string; route: string }, []>("SELECT id, route FROM outputs WHERE physical_route IS NULL").all();
-      if (missingPhysical.length) {
-        const update = db.query("UPDATE outputs SET physical_route = ? WHERE id = ?");
-        db.transaction(() => {
-          for (const row of missingPhysical) update.run(physicalRouteKey(JSON.parse(row.route) as Route), row.id);
-        })();
-      }
-      this.deferredRouting = new DeferredRoutingQueue(db, reconcileInboundRedelivery);
+      initializeDatabase(db);
+      this.deferredRouting = new DeferredRoutingQueue(db);
       this.db = db;
       this.writerLock = lock;
-      this.retireScopeRecords();
-      this.retireScopeApprovals();
-      this.db.transaction(() => {
-        const retired = this.db.query<{ id: string }, string[]>(`SELECT id FROM inputs
-          WHERE state = 'pending' AND json_extract(data, '$.workflow.name') IS NOT NULL
-            AND json_extract(data, '$.workflow.name') NOT IN (${WORKFLOW_NAMES.map(() => "?").join(",")})`).all(...WORKFLOW_NAMES);
-        for (const input of retired) {
-          // Submitted work stays with its native owner and existing completion recovery.
-          this.settle(input.id, "cancelled", {
-            id: `${input.id}:workflow-retired`,
-            text: "요청한 워크플로는 현재 Superkit에서 지원하지 않아 대기 작업을 취소했습니다. 지원되는 워크플로로 새 요청을 보내 주세요.",
-          });
-        }
-      }).immediate();
+      migrateStoredWork(this, db);
     } catch (error) {
       db?.close(true);
       lock?.close(true);
       throw error;
     }
-  }
-
-  private retireScopeRecords(): void {
-    this.db.transaction(() => {
-      if (this.getMeta("migration:retire-scope-review") === "true") return;
-      // Keep native admissions and delivery receipts. Pending synthetic work
-      // never ran; an admission or send without a final receipt is uncertain.
-      this.db.run(`UPDATE inputs SET state = CASE state WHEN 'pending' THEN 'cancelled' ELSE 'uncertain' END
-        WHERE state IN ('pending','submitted') AND ${retiredScopeId("id")}`);
-      this.retireScopeOutputs();
-      if (this.hasTable("scope_reviews")) {
-        this.db.run("UPDATE scope_reviews SET state = 'closed', correction_requested = 0 WHERE state <> 'closed' OR correction_requested <> 0");
-      }
-      const active = this.getMeta("main:active-lane-recovery");
-      if (active && isRetiredScopeInput(active)) this.setMeta("main:active-lane-recovery", "");
-      // Legacy HEAD reviews did not record a per-prompt native owner.
-      const headSession = this.getMeta("main:sessionId");
-      const headGeneration = Number(this.getMeta("main:generation") ?? "0");
-      if (headSession && this.db.query(`SELECT 1 FROM inputs WHERE target = 'main' AND generation = ?
-        AND request_id IS NOT NULL AND state IN ('uncertain','cancelled') AND ${retiredScopeId("id")} LIMIT 1`)
-        .get(headGeneration)) this.setMeta(`retired-scope-head-session:${headGeneration}`, headSession);
-
-      this.setMeta("migration:retire-scope-review", "true");
-    }).immediate();
-  }
-
-  private retireScopeApprovals(): void {
-    this.db.transaction(() => {
-      if (this.getMeta("migration:retire-scope-approvals") === "true") return;
-      // Before 3e03dd1, HEAD never stored its scope-review input on the
-      // card. A submitted review could create any dialog on its original
-      // route. A sibling route or generation rules it out; an existing
-      // approval row, method or native UI ID does not.
-      const headReviews = this.db.query<InputRow & { sequence: number }, []>(`SELECT data,target,state,request_id,generation,sequence
-        FROM inputs WHERE target = 'main' AND request_id IS NOT NULL AND state IN ('uncertain','cancelled')
-          AND ${retiredScopeId("id")} ORDER BY sequence`).all();
-      const lastReview = new Map(headReviews.map(row => [
-        JSON.stringify([row.generation, routeKey(toInput(row).route)]), row.sequence,
-      ]));
-      // scope-review-approval-input was also stamped on ordinary topic
-      // selects. Only the HEAD and correction markers prove retirement.
-      const approvals = this.db.query<ApprovalRow, []>(`SELECT approvals.* FROM approvals WHERE EXISTS (
-        SELECT 1 FROM metadata WHERE key IN (
-          'scope-head-approval-input:' || approvals.id,
-          'scope-correction-approval-input:' || approvals.id,
-          'native-approval-held:' || approvals.id
-        )) OR (target = 'main' AND generation IN (SELECT generation FROM inputs
-          WHERE target = 'main' AND request_id IS NOT NULL AND state IN ('uncertain','cancelled')
-            AND ${retiredScopeId("id")}))`).all();
-      for (const row of approvals) {
-        const approval = toApproval(row);
-        const marked = this.getMeta(`scope-head-approval-input:${approval.id}`) !== null
-          || this.getMeta(`scope-correction-approval-input:${approval.id}`) !== null
-          || this.getMeta(`native-approval-held:${approval.id}`) !== null;
-        if (!marked) {
-          const sequence = lastReview.get(JSON.stringify([approval.generation, routeKey(approval.route)]));
-          if (sequence === undefined || this.hasLaterHeadDecisionOwner(approval, sequence)) continue;
-        }
-        if (approval.state === "pending") {
-          this.resolveApproval(approval.id, approval.generation, "cancelled", { reason: "Retired scope workflow; no native response sent" });
-        }
-        this.setMeta(`native-approval-held:${approval.id}`, "true");
-        this.setMeta(`retired-approval-dismissal:${approval.id}`, "pending");
-      }
-      this.setMeta("migration:retire-scope-approvals", "true");
-    }).immediate();
-  }
-
-  private hasLaterHeadDecisionOwner(approval: Approval, retiredSequence: number): boolean {
-    const decision = approval.decision;
-    // This source is embedded in a tracked decision, unlike a generic
-    // confirmation. An original owner source admitted after every possible
-    // legacy review cannot be that review's original source.
-    if (!decision?.sourceId || this.getMeta(`user-source:${decision.sourceId}`) !== "true") return false;
-    const row = this.db.query<InputRow, [string, number, number, string]>(`SELECT inputs.data,target,state,request_id,generation
-      FROM inputs JOIN metadata AS native ON native.key = 'head-native-owner:' || inputs.id
-        AND json_valid(native.value)
-      WHERE inputs.id = ?1 AND sequence > ?2 AND target = 'main' AND generation = ?3
-        AND state IN ('submitted','done','uncertain')
-        AND json_extract(native.value, '$.requestId') = request_id
-        AND json_extract(native.value, '$.generation') = generation
-        AND json_extract(native.value, '$.sessionId') = ?4
-        AND json_type(native.value, '$.sessionFile') = 'text'
-        AND length(json_extract(native.value, '$.sessionFile')) > 0
-        AND json_type(native.value, '$.cursor') IN ('text','null')`)
-      .get(decision.sourceId, retiredSequence, approval.generation, decision.sessionId);
-    return row !== null && !isRetiredScopeInput(decision.sourceId) && routeKey(toInput(row).route) === routeKey(approval.route);
   }
 
   receive(input: Inbound, target: string | null, metadata: Readonly<Record<string, string>> = {}, workflow: WorkflowActivation | null = null): boolean {
@@ -669,7 +440,7 @@ export class Store {
     // has no head receipt yet either; it fences the choice like a pending ledger row.
     const deferred = this.deferredRouting.choices(input, deadline);
     // Gateway creates the shared ingress ledger; standalone Store use has none.
-    const ledger = this.hasTable("gateway_events");
+    const ledger = hasTable(this.db, "gateway_events");
     const questionId = `${input.id}:workspace`;
     const slackQuestionTs = slackWorkspaceQuestionTimestamp(this, input);
     const choices: readonly { readonly cwd: string }[] = JSON.parse(this.getMeta(`topic-history:${input.id}`) ?? "[]");
@@ -813,7 +584,7 @@ export class Store {
 
   /** A successful lane run still has an unresolved final report or delivery. */
   hasPendingLaneResult(target: string): boolean {
-    if (this.hasTable("scope_reviews") && this.db.query(`SELECT 1 FROM scope_reviews AS review
+    if (hasTable(this.db, "scope_reviews") && this.db.query(`SELECT 1 FROM scope_reviews AS review
       JOIN outputs ON outputs.id IN (review.id || ':answer', review.correction_id || ':answer')
       WHERE review.lane_id = ? AND outputs.state IN ('pending','sending','uncertain') LIMIT 1`).get(target)) return true;
     return this.db.query(`SELECT 1 FROM inputs AS run
@@ -1504,27 +1275,16 @@ export class Store {
     }
     const effects: HeadRecoveryEffect[] = [];
     const outputIds = new Set<string>();
-    // SQLite compares stored bytes. Bun decodes malformed TEXT with replacement, and
-    // older JSON1 builds can truncate NUL strings. Keep JS equality in those cases.
-    const ids = [...related];
-    // Do not build an unbounded second copy of the active IDs for a large recovery.
-    let units = 0;
-    const exact = ids.every(id => {
-      if (typeof id !== "string" || !id.isWellFormed() || /[\u0000\uFFFD]/u.test(id)) return false;
-      units += id.length + 1;
-      return units <= 64 * 1024;
-    });
-    const select = "SELECT id,source_id,state FROM outputs";
-    type EffectRow = { id: string; source_id: string; state: string };
-    const rows = exact
-      ? this.db.query<EffectRow, [string]>(select + " WHERE source_id COLLATE BINARY IN (SELECT value FROM json_each(?)) ORDER BY sequence").iterate(JSON.stringify(ids))
-      : this.db.query<EffectRow, []>(select + " ORDER BY sequence").iterate();
+    // Compare decoded IDs exactly, including legacy malformed TEXT and NUL strings.
+    const rows = this.db.query<{ id: string; source_id: string; state: string }, []>(
+      "SELECT id,source_id,state FROM outputs ORDER BY sequence",
+    ).iterate();
     for (const row of rows) {
       if (!related.has(row.source_id)) continue;
       effects.push({ id: row.id, kind: "output", state: row.state });
       outputIds.add(row.id);
     }
-    if (this.db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='gateway_effects'").get()) {
+    if (hasTable(this.db, "gateway_effects")) {
       // Never select arguments/results into a model-visible snapshot. The SQL
       // projection reads only identity and delivery certainty, not credentials.
       const rows = this.db.query(`SELECT id,operation,state,
@@ -1744,66 +1504,6 @@ export class Store {
       EXISTS (SELECT 1 FROM outputs WHERE state IN ('pending','sending','uncertain'))`).get() !== null;
   }
 
-  private hasTable(name: "scope_reviews" | "gateway_effects" | "gateway_events"): boolean {
-    return this.db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(name) !== null;
-  }
-
-  private retireScopeOutputs(): void {
-    const scope = `(${retiredScopeId("id")} OR ${retiredScopeId("source_id")})`;
-    this.db.run(`UPDATE outputs SET state = 'uncertain',
-      error = 'Retired scope workflow; delivery interrupted before a durable receipt'
-      WHERE state = 'sending' AND ${scope}`);
-    const pending = this.db.query<OutputRow, []>(`SELECT * FROM outputs WHERE state = 'pending' AND ${scope}`).all();
-    const hasReviews = pending.length > 0 && this.hasTable("scope_reviews");
-    const fail = this.db.query(`UPDATE outputs SET state = 'failed',
-      error = 'Retired scope workflow; no delivery attempted' WHERE id = ?`);
-    for (const row of pending) {
-      if (!hasReviews || !this.isSettledLegacyScopeAnswer(toOutput(row))) fail.run(row.id);
-    }
-  }
-
-  private isSettledLegacyScopeAnswer(output: OutputRecord): boolean {
-    // The old settlement transaction closed the review, queued the final
-    // answer using source_id, and marked the synthetic admission done.
-    if (!output.id.endsWith(":answer")) return false;
-    const resultInputId = output.id.slice(0, -":answer".length);
-    const review = this.db.query<{
-      id: string; correction_id: string; handoff_id: string; lane_id: string; generation: number; request_id: string;
-    }, [string, string]>(`SELECT id, correction_id, handoff_id, lane_id, generation, request_id
-      FROM scope_reviews WHERE state = 'closed' AND correction_requested = 0 AND source_id = ?1
-        AND (?2 = id OR ?2 = correction_id)`).get(output.sourceId, resultInputId);
-    if (!review || review.id !== `scope-review:${review.handoff_id}`
-      || review.handoff_id !== `handoff:${output.sourceId}:${review.lane_id}`
-      || review.correction_id !== `handoff:${review.id}:${review.lane_id}`
-      || output.remoteId !== null || output.editOf || output.status || output.picker || output.resultAttachment
-      || !output.text.trim()) return false;
-    const source = this.input(output.sourceId);
-    const handoff = this.input(review.handoff_id);
-    const reviewed = this.input(review.id);
-    if (!source?.messageId || source.target !== null || source.state !== "done"
-      || isRetiredScopeInput(source.id) || this.getMeta(`user-source:${source.id}`) !== "true"
-      || this.getMeta(`topic-owner:${source.id}`) !== review.lane_id
-      || handoff?.target !== review.lane_id || handoff.state !== "done"
-      || !handoff.requestId || handoff.requestId !== review.request_id || handoff.generation !== review.generation
-      || this.getMeta(`handoff-source:${handoff.id}`) !== source.id
-      || reviewed?.target !== "main" || reviewed.state !== "done" || !reviewed.requestId || reviewed.generation === null
-      || this.getMeta(`activity-source:${reviewed.id}`) !== source.id) return false;
-    const route = routeKey(source.route);
-    if (routeKey(handoff.route) !== route || routeKey(reviewed.route) !== route || routeKey(output.route) !== route) return false;
-    if (resultInputId === review.correction_id) {
-      const correction = this.input(review.correction_id);
-      if (correction?.target !== review.lane_id || correction.state !== "done" || !correction.requestId
-        || correction.generation !== review.generation || routeKey(correction.route) !== route
-        || this.getMeta(`handoff-source:${correction.id}`) !== reviewed.id
-        || this.getMeta(`report-approval-source:${reviewed.id}`) !== source.id) return false;
-    } else if (this.input(review.correction_id)) {
-      return false; // The old review did not queue an answer when it granted a correction.
-    }
-    return source.route.platform === "discord"
-      ? output.replyTo?.messageId === source.messageId && routeKey(output.replyTo.route) === physicalRouteKey(source.route)
-      : output.replyTo === undefined;
-  }
-
   /**
    * A Discord status update edits the stream's message only after that message's
    * creation was confirmed. The edit target is persisted with the claim, so a
@@ -1824,7 +1524,7 @@ export class Store {
       if (isRetiredScopeInput(output.id) || isRetiredScopeInput(output.sourceId)) {
         // Only the existing immutable answer can be sent. Do not consult live
         // lane/HEAD ownership or mutate its historical reply/edit destination.
-        if (this.hasTable("scope_reviews") && this.isSettledLegacyScopeAnswer(output)) {
+        if (hasTable(this.db, "scope_reviews") && isSettledLegacyScopeAnswer(this, this.db, output)) {
           return this.db.query("UPDATE outputs SET state = 'sending' WHERE id = ? AND state = 'pending'").run(id).changes === 1;
         }
         this.db.query("UPDATE outputs SET state = 'failed', error = 'Retired scope workflow; no delivery attempted' WHERE id = ?").run(id);
@@ -1843,7 +1543,7 @@ export class Store {
       }
       if (this.isSlackJoinedNotice(output)) {
         const retry = this.slackJoinedRetry(id);
-        const prior = this.hasTable("gateway_effects") ? this.gatewaySendAttempts(id, SLACK_JOINED_RETRY_LIMIT + 1) : [];
+        const prior = hasTable(this.db, "gateway_effects") ? this.gatewaySendAttempts(id, SLACK_JOINED_RETRY_LIMIT + 1) : [];
         // While claimed, this fixes the pre-existing effects. A previous
         // retry's receipt cannot stand in for a new claim that never reached IPC.
         this.setMeta(`${SLACK_JOINED_RETRY}${id}`, JSON.stringify({
@@ -2282,7 +1982,7 @@ export class Store {
       let remoteId = approval.remoteId;
       let uncertainDismissal = false;
       const dismissals = new Set<string>();
-      if (this.hasTable("gateway_effects")) {
+      if (hasTable(this.db, "gateway_effects")) {
         const effects = this.db.query<{ operation: string; arguments: string; result: string | null }, [string]>(`
           SELECT operation, arguments, result FROM gateway_effects
           WHERE operation IN ('showApproval','dismissApproval') AND json_valid(arguments)
@@ -2346,7 +2046,7 @@ export class Store {
 
   recoverDeliveries(): void {
     this.db.transaction(() => {
-      const gateway = this.hasTable("gateway_effects");
+      const gateway = hasTable(this.db, "gateway_effects");
       // Distinguish a complete receipt already durable at startup from one
       // arriving after the old send has been quarantined. Never clear a prior hold.
       if (gateway) this.recoverSlackDeliveries();
@@ -2389,7 +2089,7 @@ export class Store {
     return this.db.transaction(() => {
       const output = this.output(id);
       return output?.state === "sending" && output.route.platform === "slack"
-        && this.hasTable("gateway_effects") && this.reconcileSlackPlainPost(output);
+        && hasTable(this.db, "gateway_effects") && this.reconcileSlackPlainPost(output);
     }).immediate();
   }
 
@@ -2398,7 +2098,7 @@ export class Store {
     return this.db.transaction(() => {
       const output = this.output(id);
       return output?.state === "sending" && this.isSlackJoinedNotice(output)
-        && this.hasTable("gateway_effects") && this.reconcileSlackJoinedReceipt(output);
+        && hasTable(this.db, "gateway_effects") && this.reconcileSlackJoinedReceipt(output);
     }).immediate();
   }
 
