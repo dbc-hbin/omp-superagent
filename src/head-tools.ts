@@ -159,7 +159,7 @@ function collectHeadTools(): RegisteredHeadTool[] {
   });
   registerManagerTool({
     name: "lane_start", label: "Start independent work", loadMode: "essential", approval: "exec",
-    description: "Start or reuse a lane at a verified cwd. New lanes default to OMP regardless of the HEAD engine. Select AGY only when this original owner explicitly requests an AGY/Antigravity lane; a quote or task-subject mention is not selection. OMP requires exactly one model or preset; AGY may use its native advertised default. Use the original sourceId; kickoff must be confirmed before work starts. Keep the original thread by default. For an explicitly separate topic, pass an authorized parent destination with threadId:null and no topicId; permitted cross-channel placement does not expand intake rights. Private chats without native threads use a logical topic. An explicit workflow applies only to this handoff. A returned lane ID is not completion.",
+    description: "Start or reuse a lane at a verified cwd. New lanes default to OMP. For OMP lanes: AGY HEAD omits model and preset for automatic OMP Judge selection (high/med/low) unless the owner specified one; OMP HEAD supplies one model or preset. Select an AGY/Antigravity lane only on the original owner's explicit request, never a quote or task-subject mention; it may use its native default. Use the original sourceId; kickoff must be confirmed before work starts. Keep the original thread by default. For an explicitly separate topic, pass an authorized parent destination with threadId:null and no topicId; permitted cross-channel placement does not expand intake rights. Private chats without native threads use a logical topic. An explicit workflow applies only to this handoff. A returned lane ID is not completion.",
     parameters: Type.Object({
       sourceId: Type.String(), title: Type.String(), cwd: Type.String(),
       engine: Type.Optional(Type.Union([Type.Literal("omp"), Type.Literal("agy")])),
@@ -282,17 +282,18 @@ function collectHeadTools(): RegisteredHeadTool[] {
     });
   }
   registerManagerTool({
-    name: "lane_set_model", label: "Change an idle lane model", approval: "exec",
-    description: "Explicitly change one idle lane's model or full native preset snapshot without changing global OMP settings, the head, or other lanes. Requires a received authorized sourceId, exactly one model/preset and modelReason. Refuses active work, approvals/services/goals or unresolved submissions. Uses durable intent and native readback; do not blindly repeat an uncertain change.",
+    name: "lane_set_model", label: "Change and steer a lane model", loadMode: "essential", approval: "exec",
+    description: "On the current owner's explicit request, change just one lane. Omit id in its bound thread; elsewhere identify exactly one task with lane_inspect. Resolve aliases with lane_models for the lane engine; ask if ambiguous. Supply the original sourceId, modelReason and a unique exact model, or a full preset when idle. Include any accompanying task revision in steer, not lane_message. A model-only update never starts new work. Distinguish model readback from steering admission. Report conflicts instead of retrying. Never change HEAD, global settings or other lanes, bypass holds, retry uncertain effects or claim queued work completed.",
     parameters: Type.Object({
-      id: Type.String(), sourceId: Type.String(),
+      id: Type.Optional(Type.String({ minLength: 1 })), sourceId: Type.String({ minLength: 1 }),
       ...laneModelSelection,
       modelReason: Type.String({ minLength: 1 }),
+      steer: Type.Optional(Type.String({ minLength: 1, description: "Only additional work the owner requested. Omit for a model-only switch; never repeat the original task." })),
     }),
     run: (head, params) => head.changeModel(params),
   });
   registerManagerTool({
-    name: "lane_inspect", label: "Inspect independent work", approval: "read",
+    name: "lane_inspect", label: "Inspect independent work", loadMode: "essential", approval: "read",
     description: "List managed lanes, their recorded placement and any paired worker ID, or read one lane's native state and durable queue holds. Placement and observation ownership are not Host connectivity. Does not read unrelated OMP sessions.",
     parameters: Type.Object({ id: Type.Optional(Type.String()) }),
     async run(head, params) {

@@ -226,13 +226,13 @@ references](../../skills/head/SKILL.md) for operating policy.
 
 | Tools | Authority and outcome |
 | --- | --- |
-| `lane_start` | Requires a durable user source, title, existing absolute cwd, exact model or native preset, and kickoff. A model selection note, brief, acceptance criteria, destination and workflow are optional. At most one new lane per source. Returns the durable ID and admission state, not completion. |
+| `lane_start` | Requires a durable user source, title, existing absolute cwd and kickoff. Model selection depends on the HEAD and lane engines (below). A selection note, brief, acceptance criteria, destination and workflow are optional. At most one new lane per source. Returns the durable ID and admission state, not completion. |
 | `lane_message` | Explicit follow-up with a real authorized `sourceId` and the target lane. Deduplicate by source and lane; check destination, attachment/quote scope and identity compatibility. For a physical Discord work thread and a source from its exact guild parent, pin the HEAD-reviewed report route to that thread per handoff. This does not rebind the source or resume a paused lane. The same source may reach existing lanes only where those routes and reporting are authorized. |
 | `lane_inspect` | Lists records without a live probe; inspecting a specific lane adds live status where observable, model readback, queue blockers and observed progress. Null actual state is unknown, not a match. |
 | `lane_pause` | Takes a managed lane ID. Persists pause intent and requests an interrupt without claiming owned services or earlier effects are gone. |
 | `lane_resume` | Takes a managed lane ID and an authorized original `sourceId`. May reopen a paused native goal after checking native state; never releases an uncertain submission or revives cancelled work. |
 | `lane_close` | Records verified completion or cancellation. Not permission to merge, publish, deploy, spend, or delete a checkout. |
-| `lane_models`, `lane_init_presets`, `lane_set_model` | Inspect native candidates, initialize missing presets, or explicitly change one idle lane; see [Models and presets](#models-and-presets). |
+| `lane_models`, `lane_init_presets`, `lane_set_model` | Inspect native candidates, initialize missing presets, or change and steer one lane; see [Models and presets](#models-and-presets). |
 | `thread_inspect`, `lane_thread_update` and the `decision_*` tools | Use the [messaging and authority contract](messaging.md) for scope, original thread/approval identities and readback. |
 
 Send only the original task, relevant evidence, constraints and acceptance
@@ -545,9 +545,16 @@ resumes an eligible head goal as described in the [restart contract](../../DESIG
 availability and exact provider/model IDs. Model capabilities and prices are
 catalogue fields, not measured quality, total cost or permission to spend.
 The [model-selection skill](../../skills/head/references/model-selection.md)
-can consult native judge when there is a real tradeoff. Starting a lane requires
-an exact selection, not a judge call or a written justification. A subsequent
-explicit model change still records its source and reason.
+lets OMP HEAD consult Judge when there is a real tradeoff. AGY HEAD normally
+omits the selection for new OMP work. The coordinator asks the configured
+OMP Judge to select an available high, med (`middle` on existing profiles) or
+low preset from the task description and acceptance checks. With `--offline`
+or `--no-judge` there is no OMP session provider for AGY to fall back to.
+Local validation and candidate resolution precede the durable reservation.
+The coordinator binds the call to the live HEAD turn and freezes the selected
+model, roles and effort against the task before handoff. A stop aborts the
+call; an unconfirmed inference is not repeated. An explicit selection skips
+Judge. AGY lanes use ACP.
 
 `lane_models` describes HEAD's profile, not the worker's. For an exact remote
 selection, the lane's Host reports its active, available chat model from its
@@ -593,9 +600,19 @@ Unavailability still holds dispatch. A new launch must confirm the exact
 requested model before its first prompt; that unresolved selection remains
 held across reconnect or owner replacement. Frozen presets and static PR
 review selections retain their model/settings constraints. An authorized
-`lane_set_model` can change one eligible idle lane with durable intent and
-returns that change's own readback. The managed Host fences ordinary lane
-model switches as maintenance and rechecks native activity before invoking
+`lane_set_model` uses durable intent and returns that change's own readback.
+For a current owner request, an exact model can change during an eligible
+ordinary run through stock `set_model`. This affects the next inference,
+not the in-flight response. After readback a capable OMP Host checks the
+session, native run ordinal and model before using `joinActiveTurn`. A
+model-only update never falls back to a prompt, including on older Hosts
+and AGY lanes. Additional owner work in `steer` uses the normal handoff and
+keeps the lane's delivery boundary. A concurrent model change is refused
+until the first change and its associated work settle. Repeating a receipt
+cannot steer a later run. After a lost manager acknowledgement a fresh
+owner request can reselect the same choice only after the idle native session
+confirms the intended selection or the original state.
+Idle switches, including menu changes, remain maintenance. The Host rechecks native activity before invoking
 the setter; a menu click cannot use an earlier idle observation to switch a
 lane that has since started work. If the selected model is already running as a
 temporary fallback, its presence in `get_state` is not proof that it will be
@@ -615,10 +632,11 @@ can instead target the lane bound to that conversation.
 Read-only queries can run while busy; mutations require native idle and session
 scope, record intent and report the actual applied model/effort. A current
 owner's explicit natural-language request can use `head_set_model` after its
-successful turn settles. An ambiguous mutation is not retried. Only explicit
-`/model preset <name> --global` saves the verified settings snapshot as global
-default roles/thinking; ordinary head and lane changes leave global configuration
-and other lanes alone. Native preset bootstrap/refresh and native auth updates
+successful turn settles. An ambiguous mutation is not retried. OMP HEAD model
+commands and picker selections save the verified default model globally.
+Named presets save the complete verified roles/thinking snapshot. `--session`
+skips the save. Lane, effort and natural-language selections never change
+global settings. Native preset bootstrap/refresh and native auth updates
 have separate scopes.
 
 `/fast` displays the current mode and opens a menu on shared HEAD, even while

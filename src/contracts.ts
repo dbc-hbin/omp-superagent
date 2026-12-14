@@ -464,7 +464,7 @@ export interface DialogResponse {
   answers?: Array<{ id: string; selectedOptions: string[]; customInput?: string }>;
 }
 
-export type MessageActivity = "received" | "thinking" | "idle";
+export type MessageActivity = "received" | "thinking" | "idle" | "answered";
 
 export interface GatewayRestartRequest {
   /** Persisted UUID, shared by controller and authenticated Gateway protocol. */

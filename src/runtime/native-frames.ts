@@ -18,6 +18,8 @@ export interface RuntimeState {
   model?: LaneModel | null;
   /** Exact active identity eligible on the owned lane Host; null is a refusal, omission is legacy. */
   readonly laneModelAvailable?: LaneModel | null;
+  /** Present on lane Hosts that accept a continuation only on this native run. */
+  readonly laneModelRun?: number;
   thinkingLevel?: string;
   configuredThinkingLevel?: string | null;
   thinkingLevels?: readonly string[];

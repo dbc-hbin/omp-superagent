@@ -188,11 +188,12 @@ entries that were manually changed or deleted, other presets, and entries shadow
 higher-precedence configuration are not overwritten. Model and preset snapshots held by
 the running head and existing lanes remain unchanged.
 
-The head selects an exact model or preset. A judge comparison and a written
-selection note are optional for new lanes; neither is needed to start ordinary work.
+OMP HEAD selects an exact model or preset. For an OMP lane, AGY HEAD uses the configured
+OMP `judge` role to choose an available `high`, `med` (`middle` if `med` is absent) or
+`low` preset unless the owner specifies a selection.
 The lane's selection is stored as a full preset snapshot and does not change on later
 preset edits or resume. Availability or identity drift puts the lane on hold without
-automatic substitution. Request an explicit model change for an idle lane only through
+automatic substitution. Request an explicit model change through
 the head's `lane_set_model`; it does not change global settings, the head, other lanes,
 or any paused or uncertain state. In `lane_inspect`, distinguish saved
 `model/modelPreset/modelPresetSnapshot/modelReason` from actual `state.model` and
@@ -1015,7 +1016,7 @@ Redelivery of the same input does not trigger another receipt reaction attempt.
 
 | Platform | Accepted | Native processing | Finished, stopped, or waiting for approval |
 | --- | --- | --- | --- |
-| Discord | 👀 | Keep 👀 and add 💭 | Remove only the bot's own 💭 |
+| Discord | 👀 | Keep 👀 and add 💭 | Remove 💭. Replace the bot's 👀 with ✅ only after confirmed delivery of the final reply. |
 | Slack | `eyes` | Keep `eyes` and add `thought_balloon` | Remove only the bot's own `thought_balloon` |
 | Telegram | 👀 | Replace with 🤔 | Return to 👀 |
 
@@ -1551,7 +1552,7 @@ and `/superagent-effort`. There is no separate HTTP endpoint.
 | `/fast` | Shows the current shared HEAD mode even while busy. Select `off`, `on` (Fast), or `ultra` (Ultrafast), then press **Confirm**. Changes require an idle HEAD and model support. |
 | `/model preset` or `/model preset list` | Lists existing native presets, their validity, and their available default models. |
 | `/model preset <name>` | Applies all roles and default effort from the named native preset to the idle head session. |
-| `/model preset <name> --global` | Also saves the identical snapshot applied and verified on the current head as the native global default roles and effort. |
+| `/model <provider/id> --session` or `/model preset <name> --session` | Changes only the OMP HEAD session, without saving global defaults. |
 
 Use `/fast` without arguments in Discord or Telegram and `!fast` or `/superagent-fast`
 in Slack (`!fast` in threads). Choosing a mode alone does not change it; **Back**
@@ -1602,10 +1603,19 @@ has been applied. The runtime replies to the original message with the actual re
 not automatically retry if the original turn is interrupted or if the head is still busy after
 the turn ends.
 
-Changes without options preserve global OMP defaults and existing lane selections. All messengers
-use the same head, so its future work uses the same changed settings. Restarting the same native
-session restores its recorded selection. `--global` is not supported for ordinary `/model` or
-`/effort`, and `--once` is not supported at all. Duplicate deliveries do not reapply changes. If a
+In a thread, say `Switch this lane to 6.3 Astra`. In the main channel, name the task:
+`Switch the checkout bug lane to 6.3 Astra and check the failing case first`.
+Either HEAD can switch a uniquely identified lane and model. After native confirmation,
+additional instructions steer eligible work without interrupting in-flight inference.
+A model change alone never restarts finished work. Another model change cannot
+overtake that work. If the acknowledgement is lost, inspect the lane and explicitly
+reselect the same model in a new message.
+
+**OMP HEAD `/model` commands and picker selections save global defaults by default.**
+An exact model changes only `modelRoles.default`. A preset saves the verified roles and
+default effort. `--global` is optional; use `--session` to skip saving. Natural-language
+requests, lane changes, `/effort` and AGY session options do not change OMP defaults.
+Duplicate deliveries do not reapply changes. If a
 change response is lost or the actual state cannot be confirmed, the runtime does not show success
 or automatically repeat the change. Use `/model` or `/effort` to query the actual state, but a
 query does not clear existing uncertainty.
@@ -1621,9 +1631,7 @@ If a preset omits its default effort, the current head session's policy remains 
 persistent default is not loaded again. The precedence between an explicit preset effort and a
 model selector's effort is unchanged.
 
-**By default, a preset applies only to the current head session.** Only a preset selection with
-an explicit `--global` saves the same roles and default effort to native global settings after
-the change on the current head is confirmed. It does not change running lanes or explicit
+Saving global defaults does not change running lanes or explicit
 selections in other sessions, or remove configuration overrides for other projects. The change
 notice reports the preset name, the actual model and effort before and after, and either
 `session-only` or whether the global save succeeded. If the preset was applied to the head but

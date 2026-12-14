@@ -208,8 +208,15 @@ drains admitted memory operations before closing SDK handles.
 | Managed remote lanes | SSH OMP workers | Local lanes only |
 | Mnemopi memory | Native OMP memory tools | Shared native SDK banks, automatic activity records and scoped MCP search/read |
 
-Model and effort changes require idle, unambiguous state and confirmation of an
-advertised option. AGY's native default is preserved when no AGY model is
+Slash controls require idle, unambiguous state and confirmation of an
+advertised option. OMP HEAD model selections default to global; AGY controls
+use only ACP session settings. Either HEAD can use `lane_set_model` to switch
+an active ordinary lane and steer it after native readback. An AGY lane uses
+ACP configuration alone for a model-only request: `session/prompt` could start
+a new turn if the previous run just ended. Work revisions may join a busy
+session only when the original and incoming report routes agree. For OMP delegation
+AGY HEAD uses [OMP Judge](execution.md#models-and-presets) by default without
+starting another HEAD. AGY's native default is preserved when no AGY model is
 selected. Missing account quota or context measurements are shown as unknown;
 context size is not a remaining subscription allowance. The public
 [ACP reference][acp-reference] documents native session and configuration

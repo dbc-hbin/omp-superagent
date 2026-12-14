@@ -15,6 +15,7 @@ export interface AgyLive {
   readonly cwd: string;
   readonly driver: AgyDriver;
   input?: InputRecord;
+  turn?: AbortController;
   readonly admitted: Map<string, { input: InputRecord }>;
   cancelling: boolean;
 }
@@ -248,10 +249,12 @@ export class AgyRuntime {
   }
 
   /** A new operator source can choose again; an earlier source only reads back its own intent. */
-  async configure(live: AgyLive, category: string, value: string, sourceId: string): Promise<AgyLive> {
-    if (!sourceId || !this.current(live) || live.input || live.driver.busy || this.store.approvals(live.id).length
+  async configure(live: AgyLive, category: string, value: string, sourceId: string, owner?: InputRecord): Promise<AgyLive> {
+    const steering = owner && live.id !== "main" && category === "model" && live.input === owner
+      && this.activeSource(owner) && live.driver.busy && !live.cancelling && !this.store.getMeta(configHold(live.id));
+    if (!sourceId || !this.current(live) || (owner ? !steering : live.input || live.driver.busy) || this.store.approvals(live.id).length
       || this.store.hasInput(live.id, "uncertain") || this.opening.has(live.id) || this.configuring.has(live.id))
-      throw new Error("AGY must be idle and unambiguous before changing its configuration");
+      throw new Error("AGY requires idle state or an authorized model steer on its current run");
     const id = live.id;
     this.configuring.add(id);
     try {
@@ -270,10 +273,11 @@ export class AgyRuntime {
         this.store.setMeta(configHold(id), intent);
         await this.applyConfiguration(live, selection.native.id, value, intent);
       }
-      if (id !== "main") this.store.updateLane(id, live.generation, { runtimeState: "idle" });
+      if (id !== "main" && !owner) this.store.updateLane(id, live.generation, { runtimeState: "idle" });
       return live;
     } catch (error) {
-      if (id !== "main") this.store.updateLane(id, live.generation, { runtimeState: "interrupted" });
+      if (id !== "main" && (!owner || this.store.getMeta(configHold(id))))
+        this.store.updateLane(id, live.generation, { runtimeState: "interrupted" });
       throw error;
     } finally { this.configuring.delete(id); }
   }
@@ -305,6 +309,7 @@ export class AgyRuntime {
       requestId, cwd: live.cwd, model: this.model(live) }));
     this.store.setMeta(`steering-owner:${input.id}`, live.input?.id ?? input.id);
     live.admitted.set(requestId, { input: submitted });
+    if (!live.input && live.id === "main") live.turn = new AbortController();
     live.input ??= submitted;
     if (live.id !== "main") this.store.updateLane(live.id, live.generation, { runtimeState: "running", lastActivityAt: Date.now() });
     const result = Promise.resolve().then(() => steer ? live.driver.steer({ sourceId: input.id, content }) : live.driver.prompt({ sourceId: input.id, content }));
@@ -357,6 +362,8 @@ export class AgyRuntime {
   }
 
   private clear(live: AgyLive, runtimeState: RuntimeState = "idle"): void {
+    live.turn?.abort();
+    live.turn = undefined;
     for (const pending of this.permissions.values()) if (pending.live === live) pending.abort();
     live.input = undefined;
     live.admitted.clear();
@@ -422,6 +429,7 @@ export class AgyRuntime {
     const live = this.live.get(id);
     if (!live) return;
     live.cancelling = true;
+    live.turn?.abort();
     for (const pending of this.permissions.values()) if (pending.live === live) pending.abort();
     try {
       const result = await live.driver.cancel();

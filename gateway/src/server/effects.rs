@@ -250,7 +250,9 @@ impl Hub {
         match (operation, args) {
             ("send", [output]) => validate_reply(output)?,
             ("setActivity", [message, state]) => {
-                if !matches!(state.as_str(), Some("received" | "thinking" | "idle")) {
+                if !matches!(state.as_str(), Some("received" | "thinking" | "idle"))
+                    && !(state == "answered" && message["route"]["platform"] == "discord")
+                {
                     return Err(rejected("Invalid message activity"));
                 }
                 if !object(message)?

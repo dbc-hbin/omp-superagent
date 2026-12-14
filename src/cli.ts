@@ -108,8 +108,13 @@ Owner controls in chat (not shell commands):
   sa-dashboard                 Private Discord channel with automatically updated HEAD/lane status, quotas and schedules.
   /usage-reset (Discord)       List saved reset tickets; choose an account then confirm to spend one.
                                Telegram: /usage reset. Slack: !usage reset or /superagent-usage reset.
-  /model [list|provider/id]     Inspect or select the shared HEAD model; changes require an idle HEAD.
-  /model preset [list|NAME]     Inspect or select a preset. Only NAME --global also saves future defaults.
+  /model [list|provider/id]     Inspect or select the shared HEAD model. Changes require an idle HEAD.
+  /model preset [list|NAME]     Inspect or select an OMP preset.
+    OMP HEAD saves /model text and menu selections as global defaults after session verification.
+    Direct selections change only the default model. Presets save their roles and thinking level.
+    Append --session to provider/id or NAME to skip saving. --global is the default.
+    Natural-language changes, lane selections and /effort do not save global defaults.
+    AGY model selections affect only the AGY session and never save to OMP.
   /effort [LEVEL]               Inspect or change HEAD thinking effort; existing lanes keep their settings.
   /fast                        Open the HEAD fast tier menu; select a mode and press Confirm.
   /compact [instructions]       Compact idle HEAD context, optionally with multiline instructions.

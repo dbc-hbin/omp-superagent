@@ -92,6 +92,7 @@ pub(super) enum Activity {
     Received,
     Thinking,
     Idle,
+    Answered,
 }
 
 #[derive(Deserialize)]
@@ -442,19 +443,24 @@ impl State {
             ));
         }
         let channel = self.destination(&source.route).await?;
-        let (method, emoji) = match activity {
-            Activity::Received => (Method::Put, "%F0%9F%91%80"),
-            Activity::Thinking => (Method::Put, "%F0%9F%92%AD"),
-            Activity::Idle => (Method::Delete, "%F0%9F%92%AD"),
-        };
-        self.rest.empty(self.rest.request(
+        let reaction = |method, emoji: &str| self.rest.request(
             method,
-            &format!(
-                "channels/{}/messages/{}/reactions/{emoji}/@me",
-                channel.id, source.message_id
-            ),
-        ))
-        .await
+            &format!("channels/{}/messages/{}/reactions/{emoji}/@me", channel.id, source.message_id),
+        );
+        const EYES: &str = "%F0%9F%91%80";
+        const THOUGHT: &str = "%F0%9F%92%AD";
+        const CHECK: &str = "%E2%9C%85";
+        let (method, emoji) = match activity {
+            Activity::Received => (Method::Put, EYES),
+            Activity::Thinking => (Method::Put, THOUGHT),
+            Activity::Idle => (Method::Delete, THOUGHT),
+            Activity::Answered => {
+                // Keep the receipt if Discord refuses the new reaction.
+                self.rest.empty(reaction(Method::Put, CHECK)).await?;
+                (Method::Delete, EYES)
+            }
+        };
+        self.rest.empty(reaction(method, emoji)).await
     }
 
     pub(super) async fn download(&self, route: &Route, file: &Attachment) -> Effect<Response> {

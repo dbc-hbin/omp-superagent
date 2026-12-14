@@ -36,17 +36,34 @@ export function codeHandledControl(text: string, platform: Route["platform"]): b
   return /^\/(?:resume|main)(?:\s|$)/.test(command) || matchHeadControl(command, platform) !== null || prModeArgument(command) !== null;
 }
 
+function modelScope(flag: string | undefined): boolean | undefined {
+  if (flag === undefined || flag === "--global") return true;
+  if (flag === "--session") return false;
+  return undefined;
+}
+
+export function headModelCommand(command: HeadCommand): { selector: string; global: boolean; error?: string } {
+  if (command.picker) return { selector: command.argument, global: true };
+  if (!command.argument || command.argument === "list") return { selector: command.argument, global: false };
+  const [selector = "", flag, extra] = command.argument.split(/\s+/);
+  const global = modelScope(flag);
+  if (global === undefined || extra !== undefined || selector.startsWith("-") || !/^[^/]+\/.+$/.test(selector)) {
+    return { selector, global: false, error: "Invalid model syntax. Use /model, /model list, or /model <exact provider/id> [--session|--global]." };
+  }
+  return { selector, global };
+}
+
 export function headPresetCommand(command: HeadCommand): { name?: string; global: boolean; error?: string } | undefined {
   if (command.picker || command.name !== "model" || !/^preset(?:\s|$)/.test(command.argument)) return undefined;
-  const arguments_ = command.argument.split(/\s+/).slice(1);
-  const flags = arguments_.filter(argument => argument.startsWith("-"));
-  const names = arguments_.filter(argument => !argument.startsWith("-"));
-  const global = flags.includes("--global");
-  if (flags.some(flag => flag !== "--global") || flags.length > 1 || names.length > 1
-    || global && (!names.length || names[0] === "list")) {
-    return { global, error: "Invalid preset syntax. Use /model preset, /model preset list, or /model preset <exact-name> [--global]. Only one --global flag is allowed, with a preset name; other flags are not supported." };
+  const args = command.argument.split(/\s+/).slice(1);
+  if (!args.length || args.length === 1 && args[0] === "list") return { global: false };
+  const flags = args.filter(argument => argument.startsWith("-"));
+  const names = args.filter(argument => !argument.startsWith("-"));
+  const global = modelScope(flags[0]);
+  if (global === undefined || flags.length > 1 || names.length !== 1 || names[0] === "list") {
+    return { global: false, error: "Invalid preset syntax. Use /model preset, /model preset list, or /model preset <exact-name> [--session|--global]." };
   }
-  return { global, ...(names.length && names[0] !== "list" ? { name: names[0] } : {}) };
+  return { global, name: names[0] };
 }
 
 export function readOnlyHeadCommand(command: HeadCommand): boolean {
@@ -79,10 +96,11 @@ export function headHelp(platform: Route["platform"]): string {
     `${usageResetHint(platform)}${platform === "slack" ? ", !usage-reset or /superagent-usage-reset" : ""} — list usable saved reset tickets. Choose an account and use Confirm to spend one ticket on it.`,
     ...(platform === "slack" ? ["!model — choose HEAD or the current lane, then choose a provider and model."]
       : platform === "discord" ? ["/model — choose HEAD or the current lane, then choose a provider and model."] : []),
-    "/model and /effort open selection menus. HEAD text commands: /model list; /model <exact provider/id>; /model preset; /model preset list; /model preset <exact-name>; /effort <advertised-level>. HEAD changes require idle, unambiguous state.",
+    "/model and /effort open selection menus. HEAD text commands: /model list; /model <exact provider/id> [--session|--global]; /model preset; /model preset list; /model preset <exact-name> [--session|--global]; /effort <advertised-level>. HEAD changes require idle, unambiguous state.",
     `${platform === "slack" ? "!fast or /superagent-fast" : "/fast"} — show the current HEAD fast tier and open the menu. Select off, on or ultra, then press Confirm. Changes require idle HEAD; faster tiers may cost more.`,
     "/model --lane <exact provider/id> — select the bound lane's model, not the HEAD model. Requires an idle lane and never replays a failed prompt.",
-    "/model preset <exact-name> --global — first apply and verify the shared HEAD session, then save those exact roles/thinking as future/default settings. Existing lanes remain unchanged. --global is only supported for named preset selection, not queries/lists, direct models or effort; duplicate/unknown flags are rejected. A failed/unconfirmed global save does not undo the session change and is never automatically replayed.",
+    "OMP HEAD saves /model text and menu selections as global defaults after session verification. Direct selections change only the default model. A named preset saves its roles and thinking level. Append --session to skip saving or --global to request the default explicitly. A failed or unconfirmed save does not undo the session change or trigger a retry.",
+    "Natural-language changes, lane selections and /effort do not save global defaults. AGY model controls apply only to the AGY session and never save to OMP.",
     "/compact [instructions] — native shared HEAD compaction; multiline instructions allowed; requires idle, unambiguous state.",
     "/cron [help] — schedule and manage one-time or recurring jobs in this conversation.",
     `${platform === "slack" ? '!cron' : '/cron'} pr-add "every 5m" OWNER/REPO — 외부 PR 자동 리뷰와 GitHub 코멘트를 시작합니다. 등록한 부모 채널에서 단계(review, fix, merge)를 선택하세요.`,

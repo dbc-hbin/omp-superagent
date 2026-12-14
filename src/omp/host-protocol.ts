@@ -39,6 +39,8 @@ export type HostState = RpcSessionState & {
   readonly prReviewPolicy?: { readonly version: 1; readonly cwd: string; readonly modelApi: string };
   readonly journalCursorVersion?: 1;
   readonly workerResultVersion?: 1;
+  /** Native agent_start ordinal on an ordinary lane supporting join_lane_model. */
+  readonly laneModelRun?: number;
   readonly replyVoiceVersion?: 1 | 2;
   readonly fastMode?: FastModeState;
   readonly serviceTier?: Readonly<ServiceTierByFamily>;
@@ -71,6 +73,9 @@ export type HostResponse = RpcResponse | {
 } | {
   type: "response"; id?: string; command: "set_lane_model"; success: true;
   data: { readonly provider: string; readonly id: string };
+} | {
+  type: "response"; id?: string; command: "join_lane_model"; success: true;
+  data: { readonly joined: boolean };
 } | {
   type: "response"; id?: string; command: "get_journal_cursor"; success: true;
   data: { readonly leafId: string | null };

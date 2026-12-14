@@ -122,9 +122,11 @@ try {
     ompModels: () => native.availableModels(),
     resolvePreset: (name, thinkingContext) => native.presets.resolve(name, thinkingContext),
     inspectPresets: () => native.presets.inspect(),
+    judgeLanePreset: native.judgeLanePreset,
     syncPresetRoles: canWrite => native.presets.syncRoles(store, canWrite, () => native.refreshModels()),
     presetRolePaths: () => native.presets.watchedPaths(),
     persistPreset: selection => native.presets.persistSelection(selection),
+    persistDefaultModel: model => native.presets.persistDefaultModel(model),
     syncWorkerMemory: native.syncWorkerMemory,
     agyMemory: native.agyMemory,
     topicMemory: {

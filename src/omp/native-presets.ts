@@ -9,7 +9,7 @@ import { formatModelStringWithRouting, pickDefaultAvailableModel, resolveModelRo
 import type { Settings, SettingsMirrorState } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { MODEL_PRESET_NAMES, type LaneModel, type LanePresetSnapshot, type ResolvedLanePreset, type StorePort } from "../contracts";
-import { isLaneModel } from "../lane/lane-models";
+import { isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
 import { editNativeGlobalConfig, hasUnresolvedNativeLegacy, readNativeSettings } from "./native-settings";
 
 export type NativeModel = Awaited<ReturnType<ExtensionContext["models"]["list"]>>[number];
@@ -268,6 +268,25 @@ export class NativePresetManager {
     return this.freeze(name, lookup.preset, (await this.availableModels()).filter(isCodingModel), thinkingContext);
   }
 
+  async persistDefaultModel(model: LaneModel): Promise<void> {
+    const selector = laneModelArgument(model);
+    const release = await acquireModelRoleMutation();
+    try {
+      await this.reload();
+      const models = (await this.availableModels()).filter(isCodingModel);
+      const resolved = resolveModelRoleValue(selector, models, { settings: this.settings });
+      if (!sameLaneModel(resolved.model, model)) {
+        throw new RangeError("The native default selector does not resolve to the applied HEAD model");
+      }
+      const [saved] = await editNativeGlobalConfig(this.settings, [{ path: "modelRoles.default", value: selector }]);
+      await this.reload();
+      const roles = this.settings.getGlobalSettings().modelRoles;
+      if (!saved || !isRecord(roles) || roles.default !== selector) {
+        throw new RangeError("Global default model does not match the applied HEAD model after native readback");
+      }
+    } finally { release(); }
+  }
+
   /**
    * Persist the frozen snapshot only after the head has successfully applied it.
    * Global defaults are replaced in full, independent of modelRoleStorage; named
@@ -286,8 +305,7 @@ export class NativePresetManager {
       await this.reload();
       const validation = getModelPreset(this.settings.overlay({ modelPresets: { selection: expected } }), "selection");
       if (validation.kind !== "found") throw new Error("Invalid native model selection snapshot");
-      // Explicit global authorization replaces this record, not the host's
-      // active model scope or any project/overlay/runtime assignment.
+      // Replace only the global record, not any project/overlay/runtime assignment.
       await editNativeGlobalConfig(this.settings, [
         { path: "modelRoles", value: expected.modelRoles },
         { path: "defaultThinkingLevel", value: expected.defaultThinkingLevel },

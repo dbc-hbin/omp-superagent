@@ -91,7 +91,11 @@ ordinary lane progress/results retain the current HEAD engine.
   can request an empty direct-worker workspace with `worker-path: WORKER_ID --empty`.
   Use `lane_start` for that new lane, not `lane_message`; neither mode copies local files.
   Never invent an SSH destination or move an existing lane.
-- For work or a revision in a bound conversation, send `lane_message` to that lane.
+- Steer active work by default with `lane_message` on the same lane. For a
+  model change use `lane_set_model` instead, including any accompanying revision
+  in `steer`. In a thread use the bound lane. In the main channel identify the
+  named task with `lane_inspect`. Resolve the exact model with `lane_models`;
+  ask if either match is ambiguous. Do not wait for idle or restart work.
   `lane_start` can create only one lane per original source. Before fan-out,
   check that each destination may receive the original attachments, quotes and
   results; a narrower brief doesn't filter the source.

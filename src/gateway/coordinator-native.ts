@@ -8,6 +8,7 @@ import { parseNativeLaunch } from "../omp/native-launch-profile";
 import type { NativeModel, NativePresetChoices, NativePresetManager } from "../omp/native-presets";
 import type { createWorkerMemorySync } from "../omp/worker-memory-notes";
 import type { AgyMemory } from "../omp/agy-memory";
+import type { createLaneJudge } from "../omp/lane-judge";
 
 export interface CoordinatorNativeHead {
   readonly sessionId: string;
@@ -22,6 +23,7 @@ export interface CoordinatorNativeOptions {
 export interface CoordinatorNative {
   readonly presets: NativePresetManager;
   readonly agyMemory: AgyMemory;
+  readonly judgeLanePreset: ReturnType<typeof createLaneJudge>["judgeLanePreset"];
   availableModels(): Promise<NativeModel[]>;
   inspectModels(selectors?: readonly string[]): Promise<unknown>;
   initializePresets(choices: NativePresetChoices): ReturnType<NativePresetManager["initialize"]>;
@@ -44,15 +46,18 @@ export async function createCoordinatorNative(config: Config, store: Pick<StoreP
   options: CoordinatorNativeOptions): Promise<CoordinatorNative> {
   // Native profile selection must precede settings/discovery imports that load dotenv.
   const launch = await parseNativeLaunch([...config.command.slice(1), "--cwd", config.headCwd]);
-  const [{ Settings }, { ModelRegistry }, { discoverSessionAuthStorage }, resolver,
-    { NativePresetManager }, { createWorkerMemorySync }, { createAgyMemory }] = await Promise.all([
+  const [{ Settings }, { cfgNoJudge, cfgOffline }, { ModelRegistry }, { discoverSessionAuthStorage }, resolver,
+    { NativePresetManager }, { createWorkerMemorySync }, { createAgyMemory }, { createLaneJudge }] = await Promise.all([
     import("@oh-my-pi/pi-coding-agent/config/settings"),
+    import("@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy"),
     import("@oh-my-pi/pi-coding-agent/config/model-registry"),
     import("@oh-my-pi/pi-coding-agent/session/auth-broker-config"),
     import("@oh-my-pi/pi-coding-agent/config/model-resolver"),
-    import("../omp/native-presets"), import("../omp/worker-memory-notes"), import("../omp/agy-memory"),
+    import("../omp/native-presets"), import("../omp/worker-memory-notes"), import("../omp/agy-memory"), import("../omp/lane-judge"),
   ]);
   const settings = await Settings.loadReadOnly({ cwd: config.headCwd, agentDir: launch.launchAgentDir, configFiles: launch.config });
+  if (launch.offline) cfgOffline.override(settings, true);
+  if (launch.noJudge) cfgNoJudge.override(settings, true);
   const auth = await discoverSessionAuthStorage(launch.launchAgentDir, { settings, cwd: config.headCwd });
   let closed = false;
   const assertOpen = () => { if (closed) throw new Error("Coordinator native services are closed"); };
@@ -95,6 +100,7 @@ export async function createCoordinatorNative(config: Config, store: Pick<StoreP
     };
     const availableModels = async () => (await modelSnapshot()).models;
     const presets = new NativePresetManager(settings, availableModels, provider => registry.hasConcreteAuth(provider));
+    const laneJudge = createLaneJudge({ settings, registry }, presets);
     const inspectModels = async (selectors?: readonly string[]) => {
       const head = options.head();
       const snapshot = await modelSnapshot(selectors?.filter(selector => !selector.startsWith("preset:")));
@@ -140,10 +146,11 @@ export async function createCoordinatorNative(config: Config, store: Pick<StoreP
     });
     return {
       presets, agyMemory, availableModels, inspectModels, refreshModels, syncWorkerMemory,
+      judgeLanePreset: laneJudge.judgeLanePreset,
       initializePresets: choices => { assertOpen(); return presets.initialize(choices, store); },
       async close() {
         closed = true;
-        try { await agyMemory.close(); } finally { auth.close(); }
+        try { await laneJudge.close(); await agyMemory.close(); } finally { auth.close(); }
       },
     };
   } catch (error) { auth.close(); throw error; }

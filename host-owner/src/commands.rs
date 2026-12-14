@@ -182,12 +182,16 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel, peer_id: &
         );
     }
     if !worker
-        && command.name == "set_lane_model"
+        && matches!(command.name.as_str(), "set_lane_model" | "join_lane_model")
         && !worker_rpc::lane_model_selection(&command.frame)
     {
         return command.respond(
             peer,
-            json!({"success": false, "error": "An exact provider and modelId are required"}),
+            json!({"success": false, "error": if command.name == "join_lane_model" {
+                "Invalid lane model selection or run identity"
+            } else {
+                "An exact provider and modelId are required"
+            }}),
         );
     }
     let mut state = owner.state()?;
@@ -664,6 +668,10 @@ async fn execute(
             let mut response = json!({"success": true});
             response["data"] = owner.snapshot().await?;
             return Ok(response);
+        }
+        "join_lane_model" => {
+            let joined = owner.join_lane_model(std::mem::take(&mut command.frame), order.generation, peer).await?;
+            return Ok(json!({"success": true, "data": {"joined": joined}}));
         }
         "get_session_stats" | "get_head_rotation" | "head_service" => {
             let mut response = owner

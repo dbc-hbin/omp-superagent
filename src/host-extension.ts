@@ -95,6 +95,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
     ? JSON.parse(process.env[WORKER_MEMORY_PROFILE_ENV] ?? "null") : null;
   let workerMemoryProfileAttempted = false;
   const reviewCwd = process.env.OMP_SUPERAGENT_PR_REVIEW_CWD;
+  const ordinaryLane = process.env.OMP_SUPERAGENT_ROLE === "lane" && !reviewCwd;
   let replyVoice: ReturnType<typeof installReplyVoice>;
   if (reviewCwd && PR_REVIEW_GITHUB_ENV.some(name => process.env[name]))
     throw new Error("Static PR review cannot load GitHub credentials from the native profile");
@@ -689,8 +690,9 @@ export default function hostExtension(pi: ExtensionAPI): void {
       const active = session.model;
       return { ...ownerIdentity(ownership.identity), loadedSuperkitPath, prReviewPolicy, settingsScope: "session", modelSettings: snapshot(),
         ...(!reviewCwd && loadedSuperkitPath && { managedSuperkitCommands: managedSuperkitCommandNames(session, loadedSuperkitPath) }),
-        ...(process.env.OMP_SUPERAGENT_ROLE === "lane" && !reviewCwd && {
+        ...(ordinaryLane && {
           laneModelAvailable: active && availableLaneModel(session, active) ? { provider: active.provider, id: active.id } : null,
+          ...(typeof session.joinActiveTurn === "function" && { laneModelControlRun: runOrdinal }),
         }),
         nativeProfile: currentNativeProfile(ownership.identity.file),
         ...(process.env.OMP_SUPERAGENT_ROLE === "head" ? {
@@ -731,8 +733,22 @@ export default function hostExtension(pi: ExtensionAPI): void {
       mutationHeld = false;
       return { result: "applied" };
     }
+    if (command.type === "join_lane_model") {
+      const { session, id, file } = exact();
+      const model = session.model;
+      // session.isStreaming also covers prompt setup. Never let joinActiveTurn
+      // park for a later loop after the selected run has stopped streaming.
+      if (!ordinaryLane || !file || id !== command.sessionId || runOrdinal === 0 || runOrdinal !== command.runOrdinal
+        || mutationHeld || session.isDisposed || session.isSessionTransitioning || session.isCompacting
+        || !session.isRunActive || !session.agent.state.isStreaming || typeof session.joinActiveTurn !== "function"
+        || !model || model.provider !== command.provider || model.id !== command.modelId || !availableLaneModel(session, model))
+        return { joined: false };
+      return { joined: await session.joinActiveTurn(
+        "Continue the current task with the newly selected model. Preserve progress and do not repeat completed work.",
+      ) };
+    }
     if (command.type === "set_lane_model") {
-      if (reviewCwd || process.env.OMP_SUPERAGENT_ROLE !== "lane")
+      if (!ordinaryLane)
         throw new Error("An ordinary managed lane Host is required");
       if (!localIdle()) throw new Error("session_busy");
       const ownership = await owned(true);

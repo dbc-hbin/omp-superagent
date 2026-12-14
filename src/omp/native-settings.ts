@@ -76,7 +76,7 @@ export function readNativeSettings(settings: Settings): Promise<Settings> {
 }
 
 type GlobalEdit = {
-  path: "memory.backend" | "modelRoles" | "defaultThinkingLevel" | `modelPresets.${string}`;
+  path: "memory.backend" | "modelRoles" | "modelRoles.default" | "defaultThinkingLevel" | `modelPresets.${string}`;
   value: unknown;
   /** Preset creation never replaces a global entry or a higher-layer owner. */
   ifMissing?: boolean;
@@ -130,6 +130,8 @@ export async function editNativeGlobalConfig(settings: Settings, edits: readonly
         } else if (!Bun.deepEquals(valueAt(global, path), valueAt(baseline, path))) return false;
         if (path[0] === "modelPresets") {
           actual.writeEntry(cfgModelPresets, path[1]!, edit.value);
+        } else if (edit.path === "modelRoles.default") {
+          actual.writeEntry(cfgModelRoles, "default", edit.value);
         } else {
           const setting = edit.path === "memory.backend" ? cfgMemoryBackend
             : edit.path === "modelRoles" ? cfgModelRoles : cfgDefaultThinkingLevel;

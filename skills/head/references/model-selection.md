@@ -38,7 +38,10 @@ an active session in response.
 3. Use native judge if advice would change the choice. Share only the relevant
    requirements and candidate metadata. No second opinion or explanation for
    skipping one is required.
-4. Pass exactly one `model: {provider,id}` or `preset: <name>`. `lane_start`
+4. For an OMP lane under AGY HEAD, omit both fields unless the owner specified
+   a selection. The coordinator asks OMP Judge to choose high, med or low. If
+   judgment fails, report it; do not silently pick another model. For OMP HEAD
+   pass exactly one `model: {provider,id}` or `preset: <name>`. `lane_start`
    accepts a selection note when useful. An explicit `lane_set_model` change
    records its reason. Do not substitute for an operator-selected model.
 
@@ -55,12 +58,19 @@ an active session in response.
   Underlying native retry/fallback policy remains in force; don't claim unobserved
   provider attempts. Legacy adoption uses authoritative native identity (head
   model only for a never-started legacy lane), not retrospective judge approval.
-- For an explicit authorized idle-lane change, use `lane_set_model` with target
-  `id`, actual stored `sourceId`, freshly resolved selection and `modelReason`.
-  No active input, UI, goal, owned services, or held uncertainty may remain.
+- For an explicit change use `lane_set_model` with the current original
+  `sourceId`, freshly resolved selection and `modelReason`. Use the bound lane
+  in a thread; elsewhere pass the unique task's `id` from `lane_inspect`.
+  Ask if the task or model name is ambiguous. Exact models can switch during
+  ordinary work. A model-only change does not start a new turn. Distinguish
+  the verified model from a joined, declined or uncertain steer. Include only
+  additional requested work in `steer`; do not send another `lane_message`.
+  Full presets still require idle. UI, goals, owned services and holds remain.
   Do not interrupt work or clear a hold to force the switch. Preserve pause/cancel
   and scope. Confirm the durable change and native readback; don't replay an
-  uncertain intent or claim on queue admission. Don't use raw model commands,
+  uncertain intent or claim on queue admission. Report a concurrent change
+  rather than retrying it. After an ambiguous switch the owner can explicitly
+  reselect the same choice with a fresh request. Don't use raw model commands,
   global changes, or bootstrap to bypass this path.
 - For an original owner message explicitly changing this shared HEAD's own model,
   resolve it via `lane_models`, ask if ambiguous, then call `head_set_model` with

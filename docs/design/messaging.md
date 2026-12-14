@@ -665,7 +665,8 @@ a dialog, or replays a prompt.
 - Ordinary owner follow-ups, including bound-thread replies, default to native
   `steer` on an eligible HEAD run in the same conversation. HEAD explicitly
   forwards lane instructions with `lane_message`; that handoff can use native
-  steering on an eligible local or enrolled SSH lane.
+  steering on an eligible local or enrolled SSH lane. An ordinary follow-up
+  may join an existing workflow; selecting another workflow still serializes.
   If a follow-up arrives before the native start event, that event rechecks
   pending inputs. An idle destination receives a new prompt in the same native
   session after its ownership and readiness are verified.
@@ -674,7 +675,9 @@ a dialog, or replays a prompt.
   only if its verified delivery
   route is this exact thread. When steering another manager handoff into or from
   a parent-origin thread handoff, both source conversations and report routes
-  must match. A manager handoff keeps its HEAD review mode, with the verified
+  must match. A verified `lane_set_model` update may join from the bound
+  thread or its exact parent when the run reports to that same thread.
+  A manager handoff keeps its HEAD review mode, with the verified
   reply route fixed for the joined run, including logical topics backed by native
   threads. Keep each source and native receipt distinct
   and deliver one result for a jointly handled cohort. History lookup verifies
@@ -764,7 +767,8 @@ it when uncertain; browsing does not wait for a lane Host. Remote lanes offer
 only identifiers their worker accepts; manual PR review lanes offer only
 static-review-compatible models. Neither restriction filters the HEAD list.
 The final model selection carries the destination with the saved card and
-option indices. A stale lane selection cannot fall back to HEAD.
+option indices. A stale lane selection cannot fall back to HEAD. The OMP
+HEAD picker saves the verified default model globally; lane selections do not.
 The interaction pattern was compared with [Hermes Agent at 242315ce](https://github.com/NousResearch/hermes-agent/blob/242315ce571cde721e717a544cf8ae6c343315cf/gateway/slash_commands_model.py#L516-L567);
 the catalogue and mutation remain native OMP, and no upstream picker code is used.
 

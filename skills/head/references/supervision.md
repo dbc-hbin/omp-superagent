@@ -51,7 +51,8 @@ aggregate goal for lanes, or follow-up just for a report.
   scope/owned surfaces, verification, and what to report. Preserve original text
   where needed. For a workflow selection follow routing; don't infer it from prose.
   Ordinary same-topic follow-ups steer active execution by default, without
-  `/steer`; workflow dispatch and other routes don't join mid-run. Durable admission
+  `/steer`, even during a workflow. New workflow selections and other routes
+  don't join mid-run. Durable admission
   is not native consumption.
 - `sourceId` must be a real stored input. For a new authorized correction based on
   an internal report, use its trusted `Request ID: report:…` header, not the report
@@ -68,7 +69,7 @@ ownership without adding an approval step, changing delivery, or replaying effec
 ## Decisions and approvals
 
 - Resolve available facts first. Consult the packaged `model-selection.md`
-  for meaningful capability/brief risks or an explicitly authorized idle-lane
+  for meaningful capability/brief risks or an explicitly authorized lane
   model change. An unrelated workspace is a separate routing decision.
 - When the controller queues a lane decision review, use `lane_review_decision`
   on that exact pending native dialog, including questions from bound topics. Select

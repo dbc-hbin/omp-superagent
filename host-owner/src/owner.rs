@@ -576,11 +576,31 @@ impl Owner {
         Ok(copy)
     }
 
+    pub(crate) async fn join_lane_model(&self, frame: Value, generation: u64, peer: &Channel) -> Result<bool> {
+        let control = self.control()?;
+        let id = new_id();
+        let request = {
+            // A priority stop can pass the serial queue. Hold its admission
+            // epoch through enqueue on the same private channel as abort.
+            let state = self.state()?;
+            if state.fenced() || state.generation != generation || peer.is_closed() || !state.ui.is_empty()
+                || state.run_ordinal == 0 || frame["runOrdinal"].as_u64() != Some(state.run_ordinal)
+                || !self.identity.get().is_some_and(|identity| !identity.pr_review_only
+                    && frame["sessionId"].as_str() == Some(identity.session_id.as_str()))
+            {
+                return Ok(false);
+            }
+            control.begin_request(frame, &id)?
+        };
+        let result = data(request.response(Some(REQUEST_TIMEOUT)).await?)?;
+        result["joined"].as_bool().ok_or(Error::Disconnected)
+    }
+
     pub(crate) async fn snapshot(&self) -> Result<Value> {
         let control = self.control()?;
-        let (active, stock_thinking_levels) = {
+        let (active, stock_thinking_levels, run) = {
             let state = self.state()?;
-            (state.active_commands != 0, state.stock_thinking_levels)
+            (state.active_commands != 0, state.stock_thinking_levels, state.run_ordinal)
         };
         let rpc = if active { control } else { &self.native };
         // The busy bridge should advertise only selectors that this CLI puts
@@ -621,6 +641,7 @@ impl Owner {
         let owned_voice = owned
             .remove("replyVoiceControlVersion")
             .and_then(|value| value.as_u64());
+        let lane_run = owned.remove("laneModelControlRun").and_then(|value| value.as_u64());
         native.remove("prReviewPolicy");
         // Command ownership is attested by private lifecycle control, never stock RPC.
         native.remove("managedSuperkitCommands");
@@ -628,6 +649,11 @@ impl Owner {
             owned.remove("managedSuperkitCommands");
         }
         native.extend(owned);
+        // Never pair a later run's ordinal with an earlier model observation.
+        native.remove("laneModelRun");
+        if !identity.pr_review_only && lane_run == Some(run) && self.state()?.run_ordinal == run {
+            native.insert("laneModelRun".to_owned(), json!(run));
+        }
         // Only publish the capability attested by this owner's private launch control.
         native.remove("journalCursorControlVersion");
         native.remove("journalCursorVersion");

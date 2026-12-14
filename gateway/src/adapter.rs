@@ -529,13 +529,14 @@ impl Hub {
             .or_default()
             .clone();
         let mut thinking = entry.lock().await;
-        if state == "received" && *thinking {
+        if matches!(state, "received" | "answered") && *thinking {
             return Ok(Value::Null);
         }
         match state {
             "thinking" => *thinking = true,
             "idle" => *thinking = false,
             "received" => (),
+            "answered" if route["platform"] == "discord" => (),
             _ => return Err(EffectError::rejected("Unknown activity")),
         }
         let result = adapter

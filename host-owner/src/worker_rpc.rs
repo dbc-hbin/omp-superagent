@@ -78,6 +78,12 @@ pub(crate) fn allows(kind: &str, frame: &Value) -> bool {
                 && model_id(&frame["provider"])
                 && model_id(&frame["modelId"])
         }
+        "join_lane_model" => {
+            exact(&["sessionId", "runOrdinal", "provider", "modelId"])
+                && join_target(frame)
+                && model_id(&frame["provider"])
+                && model_id(&frame["modelId"])
+        }
         "set_model_preset" => {
             exact(&["name", "preset"])
                 && frame["name"].as_str().is_some_and(role_name)
@@ -117,13 +123,21 @@ pub(crate) fn reply_voice(kind: &str, fields: &Map<String, Value>) -> bool {
             })
 }
 
+fn join_target(frame: &Value) -> bool {
+    nonempty(&frame["sessionId"])
+        && matches!(frame["runOrdinal"].as_u64(), Some(0..=9_007_199_254_740_991))
+}
+
 // The local socket accepts literal provider and model IDs supported by stock
 // OMP, including spaces. The worker wire keeps its narrower selector policy.
 pub(crate) fn lane_model_selection(frame: &Value) -> bool {
+    let join = frame["type"] == "join_lane_model";
     frame.as_object().is_some_and(|fields| {
         fields
             .keys()
-            .all(|key| matches!(key.as_str(), "id" | "type" | "provider" | "modelId"))
+            .all(|key| matches!(key.as_str(), "id" | "type" | "provider" | "modelId")
+                || join && matches!(key.as_str(), "sessionId" | "runOrdinal"))
+            && (!join || join_target(frame))
             && optional(fields, "id", nonempty)
             && ["provider", "modelId"].iter().all(|key| {
                 frame[*key]
