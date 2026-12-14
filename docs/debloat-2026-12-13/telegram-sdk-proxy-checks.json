@@ -1,0 +1,41 @@
+{
+  "scope": "loopback-only direct production SDK child; dummy token; no real proxy environment read",
+  "bun": "1.4.4",
+  "samples": [
+    {
+      "case": "upper HTTP_PROXY",
+      "directRequests": 0,
+      "proxyRequests": 1
+    },
+    {
+      "case": "lower http_proxy",
+      "directRequests": 0,
+      "proxyRequests": 1
+    },
+    {
+      "case": "upper ALL_PROXY fallback",
+      "directRequests": 0,
+      "proxyRequests": 1
+    },
+    {
+      "case": "lower all_proxy fallback",
+      "directRequests": 0,
+      "proxyRequests": 1
+    },
+    {
+      "case": "NO_PROXY host bypass",
+      "directRequests": 1,
+      "proxyRequests": 0
+    },
+    {
+      "case": "no_proxy host bypass",
+      "directRequests": 1,
+      "proxyRequests": 0
+    },
+    {
+      "case": "NO_PROXY CIDR bypass",
+      "directRequests": 1,
+      "proxyRequests": 0
+    }
+  ]
+}

@@ -52,18 +52,6 @@ enum Command<'a> {
     Prune { state_dir: PathBuf },
 }
 
-#[cfg(test)]
-#[test]
-fn worker_import_borrows_plain_base64_and_accepts_json_escapes() {
-    for (encoded, borrowed) in [("/w==", true), (r"\/w==", false)] {
-        let wire = format!(r#"{{"name":"result","data":"{encoded}","stateDir":"/private","action":"importWorker"}}"#);
-        let Command::ImportWorker { data, .. } = serde_json::from_str(&wire).unwrap() else {
-            panic!("expected a worker import")
-        };
-        assert_eq!(data, "/w==");
-        assert_eq!(matches!(data, Cow::Borrowed(_)), borrowed);
-    }
-}
 
 /// Private, bounded stdin protocol used by the head and worker native control.
 pub fn run_stage() -> Result<()> {

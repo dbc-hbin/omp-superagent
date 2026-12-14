@@ -13,7 +13,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{projection::MessageUpdates, wire};
+use crate::wire;
 
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const LONG_TIMEOUT: Duration = Duration::from_secs(30);
@@ -118,7 +118,6 @@ struct Status {
 
 struct Book {
     version: u8,
-    message_updates: MessageUpdates,
     pending: HashMap<String, oneshot::Sender<Value>>,
 }
 
@@ -141,7 +140,6 @@ impl Channel {
             status,
             book: Mutex::new(Book {
                 version,
-                message_updates: MessageUpdates::default(),
                 pending: HashMap::new(),
             }),
             link,
@@ -246,7 +244,6 @@ impl Channel {
     where
         W: AsyncWrite + Unpin,
     {
-        let mut encoder = wire::Encoder::default();
         while let Some(item) = queue.recv().await {
             match item {
                 Outgoing::Frame {
@@ -259,7 +256,7 @@ impl Channel {
                         Link::Stdio => {
                             wire::write_command(&mut output, &packet.frame, jsonl_bytes).await?
                         }
-                        Link::Control => {
+                        Link::Control | Link::Peer => {
                             wire::write_untracked_frame(
                                 &mut output,
                                 &packet.frame,
@@ -267,11 +264,6 @@ impl Channel {
                                 jsonl_bytes,
                             )
                             .await?
-                        }
-                        Link::Peer => {
-                            encoder
-                                .write_frame(&mut output, &packet.frame, version, jsonl_bytes)
-                                .await?
                         }
                     }
                 }
@@ -285,10 +277,6 @@ impl Channel {
     async fn wait_closed(status: &mut watch::Receiver<Status>) {
         // All senders gone also means the transport is closed.
         let _closed = status.wait_for(|value| value.closed).await;
-    }
-
-    pub(crate) async fn closed(&self) {
-        Self::wait_closed(&mut self.0.status.subscribe()).await;
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -329,24 +317,6 @@ impl Channel {
     pub(crate) fn set_v2(&self) -> Result<()> {
         self.0.book.lock().map_err(|_| Error::Disconnected)?.version = 2;
         Ok(())
-    }
-
-    pub(crate) fn set_message_updates(&self, mode: MessageUpdates) -> Result<()> {
-        self.0
-            .book
-            .lock()
-            .map_err(|_| Error::Disconnected)?
-            .message_updates = mode;
-        Ok(())
-    }
-
-    pub(crate) fn message_updates(&self) -> Result<MessageUpdates> {
-        Ok(self
-            .0
-            .book
-            .lock()
-            .map_err(|_| Error::Disconnected)?
-            .message_updates)
     }
 
     pub(crate) fn max_response_bytes(&self) -> Result<usize> {
@@ -400,7 +370,9 @@ impl Channel {
         match result {
             Some(Ok(())) => Ok(()),
             // Native stdin can close before stdout finishes delivering exit evidence.
-            Some(Err(mpsc::error::TrySendError::Closed(_))) if matches!(self.0.link, Link::Stdio) => {
+            Some(Err(mpsc::error::TrySendError::Closed(_)))
+                if matches!(self.0.link, Link::Stdio) =>
+            {
                 Err(Error::Disconnected)
             }
             _ => {
@@ -541,61 +513,14 @@ mod tests {
                 complete
             );
             if complete {
-                assert_eq!(observed.try_recv().unwrap(), json!({"type":"prompt_result"}));
+                assert_eq!(
+                    observed.try_recv().unwrap(),
+                    json!({"type":"prompt_result"})
+                );
             } else {
                 assert!(observed.try_recv().is_err());
             }
         }
     }
 
-    #[tokio::test]
-    async fn measured_peer_terminal_matches_unmeasured_at_jsonl_boundary() {
-        let before = json!({"type":"message_end", "message":"seen"});
-        let template = json!({"type":"agent_end", "messages":["seen", "é\n"]});
-        let padding = wire::MAX_FRAME_BYTES - serde_json::to_vec(&template).unwrap().len() - 1;
-        for (version, extra) in [(1, 0), (1, 1), (2, 0), (2, 1)] {
-            let mut terminal = template.clone();
-            terminal["messages"][1] = json!(format!("é\n{}", "x".repeat(padding + extra)));
-            let (channel, pump) = Channel::new(Link::Peer);
-            if version == 2 {
-                channel.set_v2().unwrap();
-            }
-            channel.send(before.clone()).unwrap();
-            channel.send(terminal.clone()).unwrap();
-            channel.end_input().await.unwrap();
-            let mut measured = Vec::new();
-            channel.write(pump.outgoing, &mut measured).await.unwrap();
-
-            let mut unmeasured = Vec::new();
-            let mut encoder = wire::Encoder::default();
-            for frame in [&before, &terminal] {
-                encoder
-                    .write_frame(&mut unmeasured, frame, version, None)
-                    .await
-                    .unwrap();
-            }
-            if (version, extra) == (2, 1) {
-                // Chunk IDs are fresh per write. Compare the reassembled terminal,
-                // including the delivered-prefix compaction and logical count.
-                let expected = json!({
-                    "type":"agent_end", "messages":[terminal["messages"][1]], "messageCount":2,
-                });
-                for output in [&measured, &unmeasured] {
-                    let mut input = output.as_slice();
-                    let mut decoder = wire::Decoder::default();
-                    assert_eq!(
-                        wire::read_frame(&mut input, &mut decoder).await.unwrap().as_ref(),
-                        Some(&before),
-                    );
-                    assert_eq!(
-                        wire::read_frame(&mut input, &mut decoder).await.unwrap().as_ref(),
-                        Some(&expected),
-                    );
-                    assert!(input.is_empty());
-                }
-            } else {
-                assert_eq!(measured, unmeasured);
-            }
-        }
-    }
 }

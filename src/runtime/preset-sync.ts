@@ -1,9 +1,8 @@
-import { createHash } from "node:crypto";
-import { readFileSync, statSync, watch, type FSWatcher } from "node:fs";
+import { pollFile } from "@oh-my-pi/pi-natives/file-poll";
 import type { PresetSyncOutcome } from "../omp/native-presets";
-import { presetWatchState } from "./preset-watch-paths";
 
-const presetSyncFallbackIntervalMs = 120_000;
+const presetSyncIntervalMs = 120_000;
+const presetPollIntervalMs = 500;
 const presetSyncDebounceMs = 150;
 const presetSyncRetryBaseMs = 100;
 const presetSyncRetryMaxMs = 1_600;
@@ -20,15 +19,10 @@ export class PresetRoleSync {
   private nextPresetSync = 0;
   private nextDeferredPresetSync?: number;
   private presetSyncDirty = false;
-  private presetWatchFallback = false;
   private presetWatchDebounce?: NodeJS.Timeout;
   private presetSyncRetryTimer?: NodeJS.Timeout;
   private presetSyncRetryCount = 0;
-  private presetWatchPaths: readonly string[] = [];
-  private presetWatchSnapshot = "";
-  private presetWatchContents = "";
-  private readonly presetWatchers: FSWatcher[] = [];
-  private presetWatchMetadata?: string;
+  private readonly presetWatchers: (() => void)[] = [];
 
   constructor(private readonly adapters: PresetRoleSyncAdapters, private readonly lifecycle: {
     readonly canWrite: () => boolean;
@@ -46,34 +40,36 @@ export class PresetRoleSync {
     readonly canWrite: () => boolean;
   }): Promise<void | PresetSyncOutcome> | undefined {
     if (this.stopped) return;
-    if (preserveSelection) {
-      this.nextPresetSync = Date.now() + presetSyncFallbackIntervalMs;
-      return;
-    }
-    if (!this.adapters.syncPresetRoles || !gate.canStart()) return;
-    this.nextPresetSync = Date.now() + presetSyncFallbackIntervalMs;
+    this.nextPresetSync = Date.now() + presetSyncIntervalMs;
+    if (preserveSelection || !this.adapters.syncPresetRoles || !gate.canStart()) return;
     return this.adapters.syncPresetRoles(() => !this.stopped && gate.canWrite()).catch(this.lifecycle.report);
   }
 
   async start(): Promise<void> {
-    await this.startPresetWatcher();
-    // Reconcile changes between the initial startup sync and watch registration.
+    if (this.stopped || !this.adapters.syncPresetRoles) return;
+    try {
+      const paths = await this.adapters.presetRolePaths?.() ?? [];
+      if (this.stopped) return;
+      for (const path of new Set(paths)) {
+        this.presetWatchers.push(pollFile(path, () => this.queuePresetWatchSync(), presetPollIntervalMs));
+      }
+    } catch (error) { this.lifecycle.report(error); }
+    // Reconcile the gap between the initial read and the native poll baseline.
     this.presetSyncDirty = true;
     this.observe();
     await this.presetSync;
   }
 
-  tick(): void {
-    // Bun registers Darwin FSEvents streams asynchronously without replay. Keep
-    // ordinary ticks to stat calls on the configured files, following links.
-    if (this.presetWatchMetadata !== undefined && !this.presetWatchDebounce
-      && this.readPresetWatchFingerprint("metadata") !== this.presetWatchMetadata) this.queuePresetWatchSync();
-    this.observe();
-  }
+  tick(): void { this.observe(); }
 
   stop(): void {
     this.stopped = true;
-    this.stopPresetWatcher();
+    this.clearPresetSyncRetry();
+    if (this.presetWatchDebounce) clearTimeout(this.presetWatchDebounce);
+    this.presetWatchDebounce = undefined;
+    while (this.presetWatchers.length) {
+      try { this.presetWatchers.pop()?.(); } catch {}
+    }
   }
 
   private clearPresetSyncRetry(): void {
@@ -83,118 +79,18 @@ export class PresetRoleSync {
     }
   }
 
-  private readPresetWatchFingerprint(kind: "metadata" | "contents"): string {
-    return this.presetWatchPaths.map(path => {
-      try {
-        const info = statSync(path, { bigint: true, throwIfNoEntry: false });
-        if (!info) return "missing";
-        const access = `${info.mode}:${info.uid}:${info.gid}`;
-        if (kind === "metadata") return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}:${access}`;
-        if (!info.isFile()) return "not-file";
-        return `${access}:${createHash("sha256").update(readFileSync(path)).digest("hex")}`;
-      } catch (error) {
-        if (error instanceof Error && "code" in error) return "unavailable";
-        throw error;
-      }
-    }).join("\n");
-  }
-
   private queuePresetWatchSync(): void {
+    if (this.stopped) return;
     if (this.presetWatchDebounce) clearTimeout(this.presetWatchDebounce);
     this.presetWatchDebounce = setTimeout(() => {
       this.presetWatchDebounce = undefined;
-      void (async () => {
-        if (this.stopped) return;
-        if (presetWatchState(this.presetWatchPaths).snapshot !== this.presetWatchSnapshot) {
-          await this.startPresetWatcher();
-        } else {
-          if (this.presetWatchMetadata !== undefined) this.presetWatchMetadata = this.readPresetWatchFingerprint("metadata");
-          // An event can name an unchanged file, or a real edit with identical
-          // metadata. Only a source or topology change renews the retry budget.
-          const contents = this.readPresetWatchFingerprint("contents");
-          if (contents === this.presetWatchContents) return;
-          this.presetWatchContents = contents;
-        }
-        if (this.stopped) return;
-        this.presetSyncRetryCount = 0;
-        this.clearPresetSyncRetry();
-        this.presetSyncDirty = true;
-        this.observe();
-      })().catch(this.lifecycle.report);
+      if (this.stopped) return;
+      this.presetSyncRetryCount = 0;
+      this.clearPresetSyncRetry();
+      this.presetSyncDirty = true;
+      this.observe();
     }, presetSyncDebounceMs);
     this.presetWatchDebounce.unref?.();
-  }
-
-  private async startPresetWatcher(): Promise<void> {
-    this.stopPresetWatcher(false);
-    this.presetWatchFallback = false;
-    if (!this.adapters.syncPresetRoles) return;
-    if (!this.adapters.presetRolePaths) {
-      this.presetWatchFallback = true;
-      return;
-    }
-    let paths: readonly string[];
-    try { paths = await this.adapters.presetRolePaths(); }
-    catch (error) {
-      this.presetWatchFallback = true;
-      this.lifecycle.report(error);
-      return;
-    }
-    if (this.stopped || !paths.length) {
-      this.presetWatchFallback = true;
-      return;
-    }
-    this.presetWatchPaths = paths;
-    if (process.platform === "darwin") this.presetWatchMetadata = this.readPresetWatchFingerprint("metadata");
-    this.presetWatchContents = this.readPresetWatchFingerprint("contents");
-    const state = presetWatchState(paths);
-    this.presetWatchSnapshot = state.snapshot;
-    let uncovered = state.uncovered;
-    const directories = new Set([...state.direct.keys(), ...state.ancestors.keys()]);
-    for (const directory of directories) {
-      const directNames = state.direct.get(directory);
-      const ancestorNames = state.ancestors.get(directory);
-      try {
-        const watcher = watch(directory, { persistent: false }, (_event, filename) => {
-          if (this.stopped) return;
-          if (filename !== null) {
-            const name = String(filename);
-            if (!directNames?.has(name) && !ancestorNames?.has(name)) return;
-          } else if (!directNames?.size && ancestorNames?.size
-            && (!this.presetWatchPaths.length
-              || presetWatchState(this.presetWatchPaths).snapshot === this.presetWatchSnapshot)) {
-            return;
-          }
-          this.queuePresetWatchSync();
-        });
-        watcher.unref?.();
-        watcher.on("error", error => {
-          this.presetWatchFallback = true;
-          const next = Date.now() + presetSyncFallbackIntervalMs;
-          if (!this.nextPresetSync || next < this.nextPresetSync) this.nextPresetSync = next;
-          this.lifecycle.report(error);
-          watcher.close();
-        });
-        this.presetWatchers.push(watcher);
-      } catch (error) {
-        uncovered = true;
-        this.lifecycle.report(error);
-      }
-    }
-    if (uncovered || !this.presetWatchers.length) this.presetWatchFallback = true;
-  }
-
-  private stopPresetWatcher(clearRetry = true): void {
-    if (clearRetry) this.clearPresetSyncRetry();
-    this.presetWatchMetadata = undefined;
-    if (this.presetWatchDebounce) {
-      clearTimeout(this.presetWatchDebounce);
-      this.presetWatchDebounce = undefined;
-    }
-    while (this.presetWatchers.length) {
-      try { this.presetWatchers.pop()?.close(); }
-      catch {}
-    }
   }
 
   observe(): void {
@@ -202,20 +98,21 @@ export class PresetRoleSync {
     const canWrite = () => !this.stopped && this.lifecycle.canWrite();
     if (!sync || this.presetSync || !canWrite()) return;
     const now = Date.now();
-    const dueFallback = this.presetWatchFallback && now >= this.nextPresetSync;
+    // Native polling owns path changes; a slow reload also observes permission
+    // changes and model availability, which need not change mtime/size/inode.
+    const duePeriodic = now >= this.nextPresetSync;
     const dueDeferred = this.nextDeferredPresetSync !== undefined && now >= this.nextDeferredPresetSync;
-    if (!this.presetSyncDirty && !dueFallback && !dueDeferred) return;
+    if (!this.presetSyncDirty && !duePeriodic && !dueDeferred) return;
     this.presetSyncDirty = false;
     this.clearPresetSyncRetry();
-    if (this.presetWatchFallback) this.nextPresetSync = now + presetSyncFallbackIntervalMs;
-    if (this.nextDeferredPresetSync !== undefined) this.nextDeferredPresetSync = now + presetSyncFallbackIntervalMs;
+    this.nextPresetSync = now + presetSyncIntervalMs;
+    if (this.nextDeferredPresetSync !== undefined) this.nextDeferredPresetSync = now + presetSyncIntervalMs;
     let retryable = false;
     this.presetSync = sync(canWrite)
       .then(outcome => {
         if (outcome === "deferred") {
           retryable = true;
-          // Model availability can recover without changing any watched configuration.
-          this.nextDeferredPresetSync = Date.now() + presetSyncFallbackIntervalMs;
+          this.nextDeferredPresetSync = Date.now() + presetSyncIntervalMs;
         } else {
           this.presetSyncRetryCount = 0;
           this.nextDeferredPresetSync = undefined;

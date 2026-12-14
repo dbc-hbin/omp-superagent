@@ -15,8 +15,8 @@ results in the [published release notes](https://github.com/dbc-hbin/omp-superag
 
 The Gateway owns messenger connections and the lifecycle of the designated OMP head. The head
 controller accepts and routes operator input. The shared HEAD model handles ordinary requests
-that are not bound to a lane. Ordinary work in a bound topic continues in its lane session, and
-replies are delivered without another turn of the shared model. Control commands and restricted
+in every owner conversation, including bound lane threads. It assigns work to lanes explicitly
+and reports their progress and results to the owner. Control commands and restricted
 groups follow separate routes. All configured platforms connect concurrently, and their owners
 must represent the **same trusted operator**. The main context is shared, but platform, account,
 conversation, and topic identities stay separate. This is neither a multi-tenant setup nor an OS
@@ -54,7 +54,7 @@ in ordinary OMP.
 
 If the target is unclear, provide a lane name or PR URL. HEAD handles unambiguous watch
 requests even in a bound conversation; ordinary work and quoted text are treated as before.
-Use `/head` if you need to route the request explicitly. Registrations do not automatically
+Registrations do not automatically
 move to another conversation. The existing Gateway and HEAD must be running; no extra bot or
 token is needed. A configured status without an actual connection does not mean the bot
 appears online in the messenger.
@@ -96,15 +96,15 @@ Installing the managed omp-superkit or loading general profiles does not select 
 workflow or create a goal. Direct work, a native task, or an ordinary lane may be enough.
 A workflow is selected only when the user explicitly chooses it or the head determines
 it is appropriate within the authorized goal. In a messenger, start the work request
-with `super`, `super-plan`, `super-run`, `super-loop`, `super-research`, or `super-graph`.
+with `super`, `super-plan`, `super-run`, `super-research`, or `super-graph`.
 Commands such as `/super` are OMP extension commands, not separate registered messenger
-commands. Pass `jevify` or one of the six names above and a nonempty reason in the actual
-`workflow: {name, reason}` argument to `lane_start` or `lane_message`. Legacy ULW invocations
-are supported only in the original user request, not as new structured selections.
+commands. Pass `jevify` or one of the five names above and a nonempty reason in the actual
+`workflow: {name, reason}` argument to `lane_start` or `lane_message`. Retired ULW and
+`super-loop` names are not workflow selectors, including in an original user request.
 
-Send `/head /superstack <task>` as message text to enable Superstack for the
+Send `/superstack <task>` as message text to enable Superstack for the
 shared HEAD's current branch and route the task using the managed skill.
-`/head /superstack` and `/head /superstack off` wait for that Host to become fully
+`/superstack` and `/superstack off` wait for that Host to become fully
 idle, then enable or disable the mode without starting work.
 It is not a lane workflow or a registered messenger command. An older running
 Host may not have the command; it keeps its launch-time Superkit revision until replaced.
@@ -141,20 +141,20 @@ use the owner's language.
 ### Direct Lane Coordination
 
 - **Evidence or a wait:** Root lanes use `lane_report` to record selected evidence or an
-  exact wait. Direct-topic observations do not notify HEAD. Changed manager-handoff
-  evidence or wait transitions are queued for HEAD, not sent directly to Messenger.
+  exact wait. Changed evidence and wait transitions from every lane are queued for
+  HEAD, together with commentary and final reports. Pending progress is coalesced;
+  HEAD sends meaningful summaries to the recorded work conversation.
   Inspect the observed state when a decision actually depends on it; do not poll.
-- **An in-scope choice that needs HEAD:** Use `decision_ask` with `to: "head"` even in a
+- **An in-scope choice that needs HEAD:** Use `decision_ask`, including in a
   bound topic, for example to resolve overlapping edit ownership. It immediately queues
   one durable review of the original native dialog, not an immediate answer. HEAD answers
   with an original option or escalates the same card to the owner on its original route.
-  Omit `to` for normal routing: bound-topic questions go to the owner, manager-handoff
-  questions to HEAD.
+  `to: "head"` remains compatible but is no longer required for a lane question.
 - **Changing the lane's work:** Give the new instruction directly in that lane's
   bound topic. An explicit instruction from the authenticated owner overrides
   conflicting scope or acceptance in the earlier HEAD brief within the selected
-  workspace. It takes effect when OMP consumes the input in a new turn or as a
-  steer; there is no separate HEAD approval or handoff. For example,
+  workspace. HEAD forwards the scoped revision through `lane_message`; it takes
+  effect when OMP consumes the handoff in a new turn or as a steer. For example,
   “Include the API docs in this repo and verify the examples too” revises the
   task. Quoting or forwarding that text is not an instruction. The change does
   not move the checkout, reassign siblings, resume paused work, approve native
@@ -204,11 +204,11 @@ exceptions, judge limits, model adoption, and the private overlay contract.
 
 The current source uses Git, **Bun >= 1.4.4** (`packageManager: bun@1.4.4`), and a local
 Unix socket. Installing Superagent does not install or update the OMP CLI. The Host uses
-the stock `omp` already on your `PATH`. Rather than gating by version number, the Host checks interfaces for
-`rpc-ui`, session resumption, extensions, model selection, and process observation. CI tests
-the latest official OMP release. Older versions, such as OMP 18, can be checked by tag.
-`doctor` reports the executable path selected by `command`, its version, and the service
-backend. It does not guarantee login or runtime compatibility. The Host performs actual RPC
+the stock `omp` already on your `PATH`. The Host checks interfaces for `rpc-ui`, session
+resumption, extensions, model selection, and the OMP 19 daemon. The retired OMP 18 broker
+interface is unsupported. CI tests the latest official OMP release.
+`doctor` reports the executable path selected by `command`, its version, and the required
+capabilities. It does not guarantee login or runtime compatibility. The Host performs actual RPC
 initialization and ownership checks.
 
 Before upgrading from 18 to 19, check the background services owned by the existing Host.
@@ -236,8 +236,9 @@ itself. To enable installation from the release card, set
 `discord.releaseUpdates` to `true` in the local config and restart the Gateway
 to load it. Select the exact version in the DM's dropdown. Run `/update` in
 that DM to check again or get a fresh card, for example after a busy refusal.
-Register the new Discord command with `omp-sa discord-commands --config FILE --apply`
-if this bot's commands were registered before `/update` was available.
+The updated Gateway reconciles its Discord command menu once after authentication,
+including `/update`. Use `omp-sa discord-commands --config FILE` to inspect any conflict
+reported in the Gateway log before applying an explicit replacement.
 
 The selection applies only to this Gateway and HEAD. It refuses to interrupt
 busy HEAD work, does not restart independent lanes or workers, and does not
@@ -632,11 +633,18 @@ This Bash example reads the token without exposing it on screen or in shell hist
 Processes run with the current user's permissions and environment. Lanes and worktrees
 are not security sandboxes.
 
-Register Discord autocomplete commands explicitly. Before registration, both the Gateway
-and HEAD must be running the new version. Replacing only the Gateway may reconnect it to
-an old HEAD. Send `/help` in Discord and check that `/usage-reset` and the `/fast`
-menu with Confirm are listed. If not, finish updating HEAD before registering
-commands. Do not kill a busy HEAD.
+Discord's `/` picker lists the registered application commands. On each Gateway startup,
+including a self-update, the authenticated Discord adapter reconciles that menu once in
+the background using the native registrar. Matching definitions cause no write. Missing
+or changed commands are replaced and checked with an authoritative GET; the retired
+`/dashboard` is removed. Network reconnects do not repeat this work, and registration
+failure is logged without delaying ordinary messaging. Update both Gateway and HEAD:
+replacing only Gateway can reconnect it to an old HEAD that does not implement a newly
+listed command. Send `/help` and check `/usage-reset` and the `/fast` confirmation menu.
+Do not kill a busy HEAD.
+
+Use the explicit registration command to inspect the current app or resolve a reported
+conflict after the running service has been updated:
 
 ```sh
 bun --no-env-file src/cli.ts discord-commands --config config.local.json
@@ -647,13 +655,19 @@ The first command previews changes without writing. `--apply` **replaces this bo
 global command list**; use it only with a dedicated Superagent app. It removes Hermes-only
 commands and registers the [shared commands and Discord-specific commands, including `/collab`](../src/messaging/messenger-command-catalog.json).
 If separate guild commands shadow global commands, registration reports the conflict
-rather than silently deleting them. Registration does not start the model or open a
-messenger connection, and is not a side effect of `setup`, `doctor`, or `start`.
+rather than silently deleting them. Automatic startup also refuses to replace unrelated
+global commands; explicit `--apply` retains exclusive ownership of the dedicated app's
+global list. An already matching list returns `unchanged`. The CLI operation does not
+start the model or open a messenger connection. `setup` and `doctor` do not register commands.
 Commands that take arguments use an optional `text` field. For example, enter `preset high`
 in `/model`'s `text` field and `head` in `/stop`'s `text` field. `/status` also works as
 an ordinary message. If the field is missing, check `preApplyTextOptionDrift` in the
-read-only plan for missing or outdated global options, and `guilds[].shadowing` for a
-guild command hiding the global one. When text commands require addressing, mention this
+read-only plan for missing or outdated global options, including description changes,
+and `guilds[].shadowing` for a guild command hiding the global one. Compare `plannedGlobal`
+and `currentGlobal` for missing command names. Text options preserve spaces, quotes and
+multiline prompts; fixed command tokens accept repeated spaces and tabs. Argument
+autocomplete and structured subcommands are not configured: use the text option's hint,
+or run `/model` or `/effort` without text to open its picker. When text commands require addressing, mention this
 bot or reply to one of its messages. A plain name addresses ordinary requests only.
 
 Commands follow the same owner, allowed channel, thread, and 1:1 DM boundaries. After
@@ -910,7 +924,7 @@ topic. The required `lane_start` `kickoff` is an external report in the user's l
 separate from the internal English `brief`. Lane execution does not start until the
 delivery receipt is confirmed. Failed or uncertain delivery puts execution on hold;
 the kickoff is not resent automatically. Answer questions that need no repository in
-the original conversation. Ordinary messages in a bound topic continue the existing work.
+the original conversation. Ordinary messages in a bound topic reach HEAD with that work's context.
 Private chats without native topic support retain the existing logical topic constraints.
 
 In a Discord forum, you can ask “Create a new work post with the bug tag.” For existing
@@ -937,11 +951,11 @@ the marker. On startup, the service reconciles existing thread markers from its 
 records. Work and reporting continue if the bot lacks **Manage Threads** or a title
 update fails.
 
-For long work, the system sends concise **interim progress reports** to the same work
-thread after kickoff. For direct topic work where the lane replies in the user's
-language, and for direct HEAD work, the controller delivers interim messages through the
-existing send path. With a review-style handoff, HEAD reviews the lane's internal reports
-before relaying them. Lane execution does not pause for reporting or wait for a head
+For long work, HEAD sends concise **interim progress reports** to the same work
+thread after kickoff. All lanes send commentary, changed evidence/waits and final
+results through the existing HEAD report queue. New pending progress replaces older
+pending progress for that input; HEAD reviews and relays useful updates. Direct HEAD
+work uses the same delivery path. Lane execution does not pause for reporting or wait for a head
 reply. Reports occur at meaningful execution boundaries, not on a fixed heartbeat.
 There may be no new report if the model or a long-running tool has made no new
 progress or HEAD has not finished reviewing. There is no additional watch model,
@@ -989,8 +1003,8 @@ wait so the head can collect it at that boundary. On restart, the system checks 
 original input/request/session/file/generation and the pre-submission cursor before
 reading uncollected records and deduplicating them. Native children cannot use the
 reporting tool. An observation is not verified acceptance or proof the target is still
-alive. Direct-topic observations do not notify the HEAD model; changed manager-handoff
-evidence or wait transitions are queued for it. Neither creates a watch model, timer,
+alive. Changed evidence or wait transitions from every lane are queued for HEAD.
+This creates no watch model, timer,
 or automatic reminder, or resumes or stops work. A tracked decision receipt is not
 evidence of work performed, even when an answer was submitted.
 
@@ -1370,34 +1384,34 @@ restarting does not overwrite the existing head's model with `config.model`.
 For the exact contracts, see [admission](design/messaging.md#durable-admission-and-recovery) and
 [ownership recovery](../DESIGN.md#startup-readiness-and-shutdown).
 
-When the head runtime accepts authenticated input, it records the original request and
-conversation address together. In bound work threads or topics, ordinary messages continue work
-in the existing session without going through the shared head model. Input to a topic still
-being opened also stays with its existing assignment.
+When the head runtime accepts authenticated input, it records the original request,
+conversation address, topic boundary and any selected workspace together. All new ordinary
+requests go to shared HEAD, including bound-thread replies, `cwd:` and `/new` requests. A bound
+lane is context for HEAD, not automatic dispatch. HEAD uses `lane_start` or `lane_message`
+when delegating. Earlier pending placement and confirmation receipts retain their original
+identity for reconciliation and are never replayed as fresh requests.
 
-Other ordinary requests go to the shared HEAD unchanged, even if they name a repository. HEAD
-answers questions that do not require a repository directly. For repository work, it uses clues
+HEAD answers questions that do not require a repository directly. For repository work, it uses clues
 in the request and the conversation context to find and verify the actual directory before
 assigning the work. It does not select a default repository or the last active chat or lane. If
 the target or scope is still materially ambiguous after checking, it asks a specific question in
 the original conversation. A request in an unbound Discord thread is handled in that thread
 unless the operator asks to split it out; no sibling thread is created.
 
-A first line of `cwd: /actual/work/path`, `/new` with a task, an exact reply to an assignment
-message with a verified path, or an explicit past-work lookup stays on the runtime's assignment
-path. An invalid explicit path is not executed. Reusing just the path from an earlier task does
-not import the previous conversation. If the assignment flow needs to confirm the working
-directory, reply to the original question with the repository name or absolute path to continue
-the **original request**. Lanes do not have messenger credentials. To compare multiple topics or
-explicitly address the shared HEAD, use `/head <request>` (Slack: `!head <request>`).
+A first line of `cwd: /actual/work/path` selects an existing directory for HEAD's request.
+Invalid paths are rejected before model work. Both lane creation and a handoff to an existing
+lane must match the selected directory. `/new`, exact replies and past-work references retain
+their conversation context without creating a lane automatically. Reusing a path does not
+import the previous conversation. A workspace question already pending from an earlier
+version can still be answered for its original request, without replay. Lanes do not have
+messenger credentials. Send an ordinary message to HEAD to compare multiple topics.
 
 **Change the shared reply voice (SOUL)** by telling HEAD in a fresh message:
 “From now on, answer like an editor, formally and briefly, with the answer first.”
-There is no required SOUL keyword. In a bound work thread only, address HEAD
-with the existing `/head` prefix (Slack: `!head`); ordinary messages there
-still go to the lane. “Reset your reply style” restores the default. Check the tool's saved
+There is no required SOUL keyword. Ordinary messages in a bound work thread also reach HEAD.
+“Reset your reply style” restores the default. Check the tool's saved
 revision in HEAD's confirmation. The setting survives restart and applies to
-new HEAD and direct lane replies, not messages already being written, internal
+new HEAD replies and lane-result summaries, not messages already being written, internal
 reports, or code-generated status/approval messages. One-off requests are not stored.
 The supported concepts are editorial, mentoring, and plain. They do not change
 models, identity, tools, approvals, or workflows.
@@ -1408,21 +1422,22 @@ bug last week`. You do not need a repository name, the original message link, or
 first uses **OMP Mnemopi `recall`** from its profile to find leads, then checks them against original
 work sessions that this instance is allowed to access. If retrieval succeeds but returns no
 memories, the head can still search the original sessions. If another backend is in use or the
-lookup fails, the runtime does not guess an assignment through this path. If there are several
-candidates, answer the question with a number.
+lookup fails, the runtime does not guess an assignment through this path. HEAD inspects the
+references and asks about material ambiguity before explicitly delegating. A known bound
+workspace or selected existing cwd skips speculative historical lookup.
 Input that needs a past-work lookup is durably accepted by the head before the separate search
 runs. Later ordinary input in the same physical channel or DM stays in order while the lookup is
 pending, but other conversations are not blocked.
 `recall` uses the memory bank scope configured for the head; it does not open private banks
 belonging to other projects. Raw memories are not sent to chats or new sessions. When continuing
-from another channel, only the previous repository and evidence relevant to the task are passed to
-an independent session in the current conversation. In an already bound Discord work thread, no
-new session is opened; only verified evidence goes to the current lane, and the question, work,
-and answer stay in that thread.
-For a past-work selection question in that thread only, if no answer arrives within five minutes
+from another channel, previous session coordinates are references for HEAD to inspect, not an
+automatic assignment or a second writer on the old journal. In a bound work thread, HEAD keeps
+the conversation there and does not retarget the lane's workspace.
+Only a legacy past-work selection question already pending in that thread retains the timeout: if no answer arrives within five minutes
 after confirmed delivery, the runtime prefers the current session among verified candidates, then
 the most recent candidate in the same working directory. If none is valid, it uses only the
-current lane's context. An on-time selection takes precedence. This timeout does not move the
+current lane's context. An on-time selection takes precedence. New HEAD requests do not use this
+automatic history-only fallback. The legacy timeout does not move the
 work to another directory or substitute for approval. Ongoing work and approvals are not
 transferred from the original session, and the full previous conversation is not posted to the
 messenger. `last week` means the seven days immediately before Monday at 00:00 UTC of the week
@@ -1432,13 +1447,12 @@ the bot sends the result there; in ordinary Discord or Telegram channels that ca
 threads, it replies in the same channel. A generic `Continue` is still a follow-up to the current
 topic.
 
-**Ordinary follow-up input defaults to steering.** Conversations served by HEAD, such as the main
-channel, go to HEAD; a bound work thread goes to its lane. `/head <request>` explicitly targets
-HEAD even in a thread. If work is running in the same conversation, the input is applied at the
-next OMP steering boundary without `/steer`. If idle, it starts a new run. The first reply just
-after opening a thread can also join the original run if that thread is confirmed as the run's
-reply route. A direct owner steer can revise the lane's task without changing the run's
-reporting mode. Admission of a message or acceptance of an RPC call does not prove the model
+**Ordinary follow-up input defaults to HEAD steering.** This includes bound work threads.
+If HEAD has an eligible run in the same conversation, OMP applies the input at its next
+steering boundary without `/steer`; otherwise it receives a new HEAD turn. HEAD uses
+`lane_message` for a scoped lane instruction, which can steer an eligible active lane.
+Each source and native receipt remains distinct, and reports still return through HEAD.
+Admission of a message or acceptance of an RPC call does not prove the model
 read the input. Other conversations, internal reports, workflow selections, and control commands
 are not mixed into the current run. Steering does not bypass pauses, approvals, compaction, or
 holds for uncertainty. The original Discord addressing policy still applies, and final replies or
@@ -1472,7 +1486,7 @@ thread; HEAD's own acknowledgments are separate. Unlisted threads do not accept 
 or commands or enable history reads. Continue work and answer approvals from the original
 allowed conversation. This setting does not change Discord permissions.
 
-| Platform | Automatic topic creation |
+| Platform | Work topic creation |
 | --- | --- |
 | Discord | Public threads in allowed text and announcement channels; posts with a starter message in forum and media channels. DMs use logical topics. If a forum or media channel requires tags, creation is rejected rather than guessing tags. |
 | Telegram | Forum supergroups where the bot is an admin with `can_manage_topics`, or private topics for a bot with `has_topics_enabled`. Unsupported private chats use logical topics; ordinary groups cannot create native topics. |
@@ -1492,10 +1506,10 @@ slash commands the same way. On Slack, use `!new` and `!main`, or the registered
 
 | DM input | Behavior |
 | --- | --- |
-| `/new <request text>` | Accepts a separate topic boundary. Once the working directory is confirmed, prefers creating and binding a native topic. Only unsupported DMs use a logical topic. |
+| `/new <request text>` | Records a separate topic boundary and gives the request to HEAD. HEAD uses `lane_start` when a lane is needed, preferring a supported native topic; unsupported DMs use logical topics. |
 | `/new` | Activates only an empty topic and sends one fixed prompt asking for the request. By itself, it does not call a model or start a lane. |
-| Ordinary message | Continues in the selected topic's session, restoring it if necessary and steering active work when applicable. While a topic is being opened, the existing assignment applies. The shared HEAD decides how to handle other ordinary requests. |
-| `/main` | Routes future DM input back to the main conversation address. Preserves earlier topics and lanes. Use `/head <request>` to explicitly target the shared HEAD. |
+| Ordinary message | Reaches HEAD with the selected topic and bound-lane context; it steers an eligible HEAD run or starts a new one. HEAD explicitly assigns any lane work. |
+| `/main` | Routes future DM input back to the main conversation address. Preserves earlier topics and lanes. |
 
 The head can use `lane_start` to hand off even an ordinary DM task it has already accepted to an
 independent topic. It keeps ownership of the original head request and creates a separate
@@ -1504,8 +1518,9 @@ the logical-topic fallback, subsequent DM input follows that topic. No server ne
 A handoff can also target a server thread that has been explicitly allowed.
 In group and workspace channel conversations, `/new` without arguments (Slack: `!new`) sends
 instructions for using a new thread or topic. It is not forwarded as OMP's own `/new`.
-In a conversation bound to a lane, `/stop` and `/resume` (Slack: `!stop` and `!resume`) pause and
-explicitly resume it, respectively. Previously, resuming only reopened the runtime queue. Now an
+In a conversation bound to a lane, bare `/stop` (Slack: `!stop`) prioritizes ordinary HEAD work
+running or pending on that route; otherwise it pauses the bound lane. `/stop <lane-id>` names
+the lane explicitly. `/resume` (`!resume`) explicitly resumes the bound lane. An
 existing paused native lane goal resumes only when resumption is explicitly authorized. Automatic
 reports, reconnection, and new queued input do not authorize resumption. Resuming does not create
 a missing goal, clear uncertainty, or automatically replay an interrupted prompt.
@@ -1580,7 +1595,7 @@ is not `off`. If the current model advertises `auto`, select it in the menu or e
 applies. The option is not shown on older Hosts that do not advertise `auto`, and no fixed
 effort is applied in its place.
 
-You can also ask explicitly, for example `/head Change the head model to 6.2 Astra`. The head
+You can also ask in an ordinary message, for example `Change the head model to 6.2 Astra`. The head
 checks the available models and applies the change only to the shared head after the current
 turn finishes successfully. A response that schedules the change is not confirmation that it
 has been applied. The runtime replies to the original message with the actual result. It does
@@ -1625,8 +1640,8 @@ time on weekdays and send it to this conversation.” HEAD registers the job wit
 is unclear, HEAD asks for clarification. Each request registers one job. Manage jobs
 created in natural language with `/cron` in the same conversation.
 To use registered app commands, put the subcommand in the `text` option of Discord’s
-`/cron` or pass it to Slack’s `/superagent-cron`. Rerun command registration separately
-to refresh existing app command menus; ordinary message commands do not need this step.
+`/cron` or pass it to Slack’s `/superagent-cron`. Discord refreshes its menu once at Gateway
+startup; Slack keeps explicit command registration. Ordinary message commands do not need it.
 
 ```text
 /cron add "in 30m" Remind me to check the build
@@ -1826,19 +1841,41 @@ use `!` instead of `/`.
 | Command | What it does |
 | --- | --- |
 | `/help` | Lists the supported commands and their targets. |
-| `/head <request>` | Sends a request explicitly to shared HEAD, regardless of the current topic’s binding. |
+| `/head omp` or `/head agy` | Switches only the HEAD engine at an idle, unambiguous boundary. Existing lanes keep their engine and work. Send task requests as ordinary messages. |
 | `/status` | Shows shared HEAD’s execution status, the current topic and connected lane, and pending or unresolved inputs and approvals. |
 | `/restart` | Checkpoints a busy HEAD, then replaces the Gateway and HEAD. Confirms acknowledgement in the original conversation and an actual safe shutdown, restores the same session and model, and resumes eligible goals safely. Keeps lanes running and holds uncertain effects. |
 | `/context` | Shows HEAD’s native context usage and limit. Estimates and unknown values are labeled as such. |
 | `/usage` | Shows per-provider account limits, usage, and reset times from stock `omp usage` in the configured profile. This is not session token or cost accounting. |
 | `/usage-reset` (Discord), `/usage reset` (Telegram), `!usage reset` (Slack) | Shows the number of reset credits available now by account and in total. Choose an account and press Confirm to use one of that account’s credits. |
 | `/compact [content to preserve]` | Compacts the native context of an idle HEAD. Accepts multiline preservation instructions. |
-| `/stop` | Pauses the connected lane. In an unassigned conversation, reply to the routing question or the original message of a running request to identify the target. If assignment is pending alongside HEAD execution, or edits point to different lanes, the system gives guidance in the same conversation instead of stopping a target arbitrarily. |
+| `/stop` | Stops ordinary HEAD work running or pending on this route before considering its bound lane; otherwise pauses that lane. An exact reply can select the original request, pending placement or lane. Ambiguous references receive guidance instead of stopping a guessed target. |
 | `/stop head` | Stops shared HEAD work regardless of the current topic. |
 | `/stop <lane-id>` | Pauses only the specified lane if it is registered with this instance and authorized. |
 | `/resolve [input-id]` | For a `submitted` HEAD input, verifies the exact original native-session evidence and settles it through the normal result path without replay if that evidence is conclusive; otherwise the input stays held. For an already `uncertain` input, explicitly cancels **one** so later HEAD work can proceed without claiming the original outcome. It never reruns the original task. |
 | `/resolve --stop <input-id>` | Stops only the exact running HEAD turn named by a live `/resolve` offer in the same conversation. It does not cancel later queued HEAD inputs or other lanes, and a stale offer, another conversation, or an input that is no longer that turn has no effect. |
 | `/resolve --lane <input-id>` | Explicitly cancels **one** exact `uncertain` input for the lane connected to the current conversation. It does not rerun the input, unpause the lane, or restart the Host. |
+
+**Persistent dashboard:** In each allowed Discord server, the Gateway maintains
+one image-free `dashboard` message in its own private `sa-dashboard` channel.
+The channel permits the configured owner and bot; Discord server administrators
+retain their normal access. The bot needs Manage Channels to create the channel,
+plus View Channel, Send Messages, Read Message History and Embed Links. An
+unrelated channel with the same name is not adopted. No `/dashboard` command is
+registered on any messenger.
+
+The board shows HEAD, authorized lanes across conversations, remaining account
+quotas, one-time reservations and recurring cron jobs. `/cron list` continues to
+show only the requesting conversation. Each list shows up to six rows within the
+card's size budget and reports omissions. An idle session does not imply completed
+work. After 90 seconds without a fresh snapshot, the next board refresh shows a
+connection check, or "HEAD 절전 대기" when the current durable hibernation record
+positively proves sleep. The board never wakes HEAD. The existing runtime
+maintenance pass publishes a snapshot every 30 seconds without model turns,
+dormant-lane wakeups or schedule advancement. Quota reads use stock OMP at most
+once every five minutes, with a three-second deadline and an explicit unknown
+result on failure; `/usage` retains the detailed view. The Gateway owns channel
+and message receipts, edits the same message when content changes, and reconciles
+uncertain creation before attempting another post.
 
 **Automatic recovery:** Send `/repair` once (`!repair` in ordinary Slack messages).
 The Gateway opens a fresh stock OMP session with the configured login, supplies
@@ -2219,9 +2256,8 @@ and callbacks. Answers that arrive before recovery are not treated as stale and
 consumed or acknowledged. Slack processes distinct concurrent selections and modal
 submissions in order for each card and deduplicates only actual redeliveries.
 
-HEAD first reviews manager-handoff questions and root-lane questions explicitly
-addressed with `decision_ask({to:"head", questions:[…]})`. Other bound-topic questions
-go to the owner directly. For a routine choice within the current scope, HEAD
+HEAD first reviews every root-lane `decision_ask`, including bound-topic questions.
+`to: "head"` is compatible but not required. For a routine choice within the current scope, HEAD
 uses `lane_review_decision` to return one of the original choices to the lane.
 It records the reason internally without sending a separate messenger notification.
 When owner judgment is required, HEAD escalates the same pending dialog with the reason
@@ -2427,7 +2463,7 @@ send the following to HEAD. Copy the worker ID and repository ID from `worker li
 append the relative subdirectory to the first line only if not working at the root.
 
 ```text
-/head worker-current: WORKER_ID REPO_ID
+worker-current: WORKER_ID REPO_ID
 attach: reports/test-results.txt
 Run the tests against the worker's uncommitted changes and send me the report.
 ```
@@ -2547,7 +2583,7 @@ an existing exact-only enrollment. If SSH drops after initialization, plain
 
 This opt-in permits the account's eligible directories, not just `--repo`
 checkouts. As the owner, send
-`/head worker-path: WORKER_ID ~/path with spaces` on the first line of a new
+`worker-path: WORKER_ID ~/path with spaces` on the first line of a new
 message, with the task on the following lines. Use an absolute worker path or
 `~/`, not a local path or a symlink. The worker refuses paths that overlap its
 private storage or another active lane, including through Linux mount aliases.
@@ -2558,7 +2594,7 @@ To start a new lane without preparing any directory, replace the path with
 `--empty` in the original owner message:
 
 ```text
-/head worker-path: WORKER_ID --empty
+worker-path: WORKER_ID --empty
 Create the prototype here.
 ```
 
@@ -2577,7 +2613,7 @@ profile, init a **new** direct worker with
 `omp-sa worker init --direct --allow-paths --native-profile`. The flag is part of the
 immutable policy: it requires `--allow-paths`, and re-running init cannot add it to or
 remove it from an existing enrollment. It affects only lanes opened with
-`/head worker-path:` (even inside an enrolled checkout), not exact-checkout lanes or
+`worker-path:` (even inside an enrolled checkout), not exact-checkout lanes or
 restricted workers. Stock OMP loads the account's existing settings and locally
 stored auth, as well as the project's OMP extensions and `.env`. Trust this code
 as you would running OMP yourself on the worker. Project dotenv may supply
@@ -2585,36 +2621,24 @@ application variables, including project-specific provider keys. Stock OMP uses
 its normal credential precedence; project dotenv cannot redirect the managed
 bootstrap, profile roots, or auth broker. Bun startup config in the project is
 refused. The SSH login's exported provider keys are not passed to the lane.
-Only stock OMP starts in the pinned directory; SDK preparation and the Rust
-relay continue to start privately.
+Only stock OMP starts in the pinned directory; lifecycle helpers continue to
+start privately.
 
-**Optional project memory pull.** Before starting a **new** remote lane, set
-`"remoteMemorySync": true` in HEAD's private config if explicit facts retained
-on that worker may be stored in HEAD's native project bank. The default is
-off. Explicit facts are those the lane's own agent stores with `retain` or
-`learn`: as a direct tool call, a single Bash command, or through a successfully
-completed foreground Eval cell. Background Eval writes, subagent writes and
-automatic memories stay on the worker. Use Mnemopi in `per-project` mode on both
-ends. Exact placement still requires the same revision. A direct
-`/head worker-path:` lane can use a different revision when its ordinary Git
-checkout proves the same network origin and tracked relative path as HEAD's
-workspace. An originless or unrelated directory does not share memory. The new worker lane starts with a private
-bank, without pre-existing shared facts. Existing sessions and other backends are not migrated.
-For text-only search, keep `mnemopi.noEmbeddings: true` in the persistent HEAD
-profile. For vector indexing, HEAD must already use persistent `models.offline: true`
-and authorize an in-process embedding provider on its live bank. A local model
-name or cached weights alone leave indexing deferred. A temporary
-override is not enough. Online HEADs with embeddings enabled are ineligible,
-even when a local model is named: on reopen, stock OMP can send stored facts
-to a process-wide provider. Sync never changes your chat or embedding settings.
-This setting takes effect with the normal authorized config activation; do not
-restart a live service just to inspect it. Check the lane's `memorySync` field
-with `lane_inspect`. A checked page is not necessarily a vector-indexed page.
-`pending` means embedding is in flight; `deferred` means no vector or active
-task is confirmed. Text search can already work in either case.
-No transfers run while a lane is unloaded. Setting the option to `false` stops
-future pulls after config activation; it does not erase facts already stored.
-See the [backend matrix, indexing and privacy limits](design/execution.md#idle-remote-memory-pull).
+**Native memory on remote workers.** HEAD and each worker continue to use OMP's
+ordinary `retain`, `learn` and `recall` with their configured memory backend.
+Cross-worker project memory import is unavailable with the current OMP 19.6 SDK.
+The custom import/export path and separate memory SDK bundle have been removed.
+
+If an existing configuration has `remoteMemorySync: true`, the remote lane's
+`lane_inspect` result reports `memorySync.status: "unavailable"` with the reason
+`"The installed OMP SDK does not support cross-worker memory import."`
+That setting does not enable a transfer. The status applies to cross-worker
+import; ordinary native memory remains available.
+
+Existing private memory banks and startup-profile bindings are preserved when a
+worker Host reopens, including the checks that bind the bank to its original lane.
+Stored memories stay with their native backend. See
+[Native memory on remote workers](design/execution.md#native-memory-on-remote-workers).
 
 ## 5. Operational scope and recovery constraints
 
@@ -2721,112 +2745,41 @@ See the [backend matrix, indexing and privacy limits](design/execution.md#idle-r
 
 ## 6. Developer verification
 
-Set up remote registration and lane control as described in [Add a remote worker](#add-a-remote-worker).
-With the OpenSSH client and server and stock OMP installed, the command below tests
-registration → remote start → disconnect/reconnect → follow-up message and reply → shutdown
-without a separate machine. It uses a temporary HOME, a dedicated key, loopback `sshd`, and an
-offline model. It does not test a real tailnet connection or messenger account.
+`bun run test` is the complete local and CI gate. It resolves the latest stable OMP
+and Superkit, checks the selected CLI checksum and version, and runs:
 
-```sh
-OMP_SUPERAGENT_WORKER_SSH_TEST=1 bun test test/native-worker-ssh.test.ts
-```
+1. TypeScript type checking.
+2. Rust Host owner and Gateway core tests, once per crate.
+3. Bun core tests, including actual native reply/reconnect/model selection, SSH worker
+   memory recovery and one setup PTY check.
 
-Run the general regression checks with `bun run check` and `bun run test`. The test script
-builds the native binaries, then runs the test files with two isolated workers. Both the
-local and CI suites build the loopback operator once through Cargo and pass its reported
-executable to those workers. A targeted `bun test` builds it on demand. To check for
-order dependencies, run the same set serially with `bun test test`. The default tests exclude
-opt-in native/PTY scenarios. Do not substitute a bare `bun test`, which also discovers tests
-in `.upstream`. In a source checkout with OMP installed, `bun run test:ci`
-runs type checks, Rust Host owner and Gateway tests, and local project/native/PTY and
-omp-superkit integration regressions. `scripts/ci.ts` uses the selected package root.
-CI and targeted native/PTY runs use the same selector to find the currently installed
-standalone CLI on `PATH`. It skips `node_modules/.bin`, which Bun puts at the front, and does
-not fall back to the SDK CLI or an older binary. It prints the selected OMP version and
-executable path and checks metadata for the public RPC and process observation capabilities.
-`test:ci` itself does not download, build, or update OMP. It prepares the latest
-stable Superkit in a temporary directory unless an explicit package is supplied.
-Python 3 is required, and launchd
-checks run only on macOS. `test:ci` shares the native binaries extracted by the
-installed CLI in a temporary per-run cache. Each fixture's HOME, settings, and authentication
-remain isolated. Setting `OMP_TEST_NATIVES_DIR` to a trusted absolute path uses that path
-instead of the temporary cache; it is not deleted after the run.
+The suite covers original-source authorization, durable admission and delivery,
+uncertain-effect holds, stop/resume, model changes, minimal memory sync, workspace
+and file boundaries, and release integrity. Redundant platform permutations,
+internal implementation assertions and the retired Bun Gateway oracle are removed.
+Rust owns the transport SDK tests; Bun does not invoke those Cargo tests again.
 
-PRs, `main`, manual dispatches and release tags run the source checks on Ubuntu 24.04
-and macOS 15 ARM64. CI resolves one OMP/Superkit pair before either runner starts.
-`bash scripts/test-omp.sh --latest` reproduces CI's selection of the latest stable
-official OMP CLI and Superkit.
-For an SDK-matched OMP instead, use `bun run test:baseline`. The script installs locked dependencies without
-lifecycle scripts, prepares the rolling and pinned Superkit packages plus both native executables,
-and checks the temporary OMP binary's SHA-256 and version before running the suite.
-Neither selected release replaces the operator's installation. The downloads require
-internet access, curl and shasum. PR, `main`, tag and manual full runs also build,
-link-check and install the current package on all four platforms, including macOS
-Intel. Every job uses the Superkit tag and ZIP digest selected when CI starts, so
-a release published while the run is in progress cannot split the test matrix.
-To check an older release, run `bash scripts/test-omp.sh v18.22.2`, or specify `v18.20.3` to
-test the older asynchronous task API.
+The locked OMP SDK must match the selected CLI. A newer upstream release requires
+updating the SDK dependencies; the gate reports the exact update command. Temporary
+CLI and Superkit installations leave the operator's installation intact.
+`bash scripts/test-omp.sh --installed` checks the installed standalone CLI against
+the current latest release and accepts explicit test-input overrides.
 
-CI caches Rust dependencies, not the project's binaries or test results. Only a
-successful `main` push saves the cache. Source tests and package builds use separate
-targets; a tagged package build does not restore the dependency cache. All compilation,
-tests, linkage checks and package install checks still run on a cache hit.
-The Bun suite checks the native Host owner's process and wire contract and the
-Gateway's admission and recovery contract directly.
+Prerequisites are Bun, Rust, CMake, Python 3, OpenSSH client/server, `gh`, curl and
+shasum. Downloads require internet access. Native fixtures isolate HOME, settings,
+authentication and loopback services. `OMP_TEST_NATIVES_DIR` can select a trusted
+absolute extracted-binary cache; otherwise the gate removes its temporary cache.
+Offline checks do not establish live messenger, paid-provider, tailnet or reboot behavior.
 
-**Upstream compatibility** runs as part of **CI** every Monday at 04:17 UTC, or
-manually with `source_only=true`. Both run the same source tests with the latest stable
-OMP and Superkit, without packaging or publishing. Run `bash scripts/test-omp.sh --latest`
-locally with `gh` installed and authenticated to select the latest pair. Record the
-Actions run ID, attempt and both release identities from the runner log; a new run
-can select a newer release. Missing capabilities or regressions fail
-that run without falling back. A compatibility check alone does not change product
-support or the SDK lockfile. This check does not verify live
-accounts, paid providers, herdr, or real login/reboot, and does not establish support for the
-historical same-process TUI attach behavior. See the corresponding Actions run for the
-actual result of the latest upstream check. Do not reuse the
-[previous release's verification records for stock 18.20.2 and patched 18.20.0](https://github.com/dbc-hbin/omp-superagent/blob/f0f7f9743c933ad34d7a8d5237de22633a885e27/docs/releases/0.1.0.md#verification-records)
-as evidence for later OMP versions or changes.
+PRs, `main` and manual branch runs execute one Ubuntu source-test job. There is no
+weekly duplicate run. Release tags additionally build and smoke-test both native
+executables for all four supported platforms, then assemble the distributions and
+run one Linux npm installation check. Packaging uses the same Superkit tag and digest
+selected by the source-test job. GitHub/npm publication retains its tag checks.
 
-### Targeted native and omp-superkit regression tests
-
-Native scenarios explicitly enable the existing opt-in. If `OMP_TEST_COMMAND` is unset, they
-automatically select the currently installed stock CLI from `PATH`. They use the actual CLI
-and socket, a deterministic local provider, and a Messenger that records messages. User
-settings and authentication are isolated. These commands do not verify live messenger
-login or same-process TUI/herdr attach. Automatic CLI selection does not enable native/PTY
-or external-package opt-ins.
-
-```sh
-OMP_SUPERAGENT_NATIVE_TEST=1 bun test test/native-host.test.ts test/native-runtime.test.ts test/native-model-selection.test.ts test/native-gateway.test.ts
-OMP_SUPERAGENT_NATIVE_TEST=1 bun test test/native-autonomy.test.ts
-```
-
-Only when verifying a deliberately isolated installation, set `OMP_TEST_COMMAND` to a
-nonempty JSON array of strings containing the standalone CLI argv. Direct invocations,
-fixture subprocesses, PTY runs, and `test:ci` all respect the same override. Invalid argv,
-unsupported versions, and execution failures cause the test to fail rather than falling
-back to automatic selection. Even if the first override argument is `omp`, it is resolved
-to the installed CLI, not a dependency shim. The PTY test for fresh setup links the selected
-executable into the isolated `PATH` so the actual setup can find it. As required by the
-product contract, fresh setup saves only one executable and does not inject extra CLI
-options from the test override. Explicit options in existing settings are preserved.
-
-The omp-superkit composition regression loads the specified package directory through
-OMP's native manifest discovery without modifying or installing the external checkout.
-Direct tests skip external composition if no package is supplied. `test:ci` runs
-workflow and composition scenarios against a separate checksum-verified release fixture,
-so the rolling Superkit release does not have to preserve those private formats.
-
-```sh
-OMP_TEST_ULW_PACKAGE=/absolute/path/to/omp-superkit bun test test/skills.test.ts
-```
-
-New revisions and reactivation of existing revisions must also pass an isolated offline
-load check that uses the shipped OMP SDK's ExtensionRunner to verify each declared module.
-See the [managed integration contract](design/execution.md#managed-omp-superkit-integration)
-for the checks. A successful load does not prove that the model was called,
-an agent ran, a goal was created, or a workflow finished.
+For a focused edit, run `bun --no-env-file test test/<affected>.test.ts`.
+Direct native tests require `OMP_SUPERAGENT_NATIVE_TEST=1`; the complete gate sets
+that flag and enables the setup PTY check itself.
 
 ### Source and npm releases
 

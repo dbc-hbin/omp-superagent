@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { getAgentDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, Serial } from "@oh-my-pi/pi-utils";
 import { getAgentDbPath } from "@oh-my-pi/pi-utils/dirs";
 import { authorizeRoute, type Config } from "../config/config";
 import { routeKey, type InputRecord, type Route, type StorePort } from "../contracts";
@@ -8,7 +9,7 @@ import { workerPlacementDirectiveKind } from "../messaging/written-directives";
 import { discordWorkThreadSource } from "../messaging/discord-work-thread";
 import { discardResultAttachment, importWorkerResult, isOriginalAttachmentMessage, pruneResultAttachments, readResultAttachmentDirective,
   readResultAttachmentIntent, readResultAttachmentStart, ResultAttachmentError, stageResultAttachment,
-  type ResultAttachmentIntent, type ResultAttachmentPayload } from "../messaging/result-attachment";
+  type AgyResultAttachmentIntent, type ResultAttachmentIntent, type ResultAttachmentPayload } from "../messaging/result-attachment";
 import { successful, type NativePromptResult, type RuntimeHost } from "./native-frames";
 import { WORKER_RESULT_LIMIT, type WorkerResultSource } from "../worker/worker-result-wire";
 import { downloadWorkerResult } from "./worker-result-download";
@@ -25,6 +26,11 @@ type AttachmentRun = {
   readonly recovery?: object;
   readonly admitted: ReadonlyMap<string, { readonly input: Pick<InputRecord, "id">; readonly result?: NativePromptResult;
     readonly workerResult?: WorkerResultSource }>;
+};
+
+type AgyAttachmentRun = Pick<AttachmentRun, "id" | "generation" | "sessionId" | "input" | "admitted"> & {
+  readonly driver: { readonly busy: boolean };
+  readonly cancelling: boolean;
 };
 
 type AttachmentStart = NonNullable<ReturnType<typeof readResultAttachmentStart>> & {
@@ -45,7 +51,7 @@ type AttachmentAdmission = {
   readonly canPublish: () => boolean;
 };
 
-type TransferQueue = { readonly ownerRequestId: InputRecord["requestId"] | undefined; tail: Promise<void>; pending: number;
+type TransferQueue = { readonly ownerRequestId: InputRecord["requestId"] | undefined; readonly serial: Serial; pending: number;
   readonly attempted: Set<string> };
 
 export class ResultAttachments {
@@ -93,7 +99,7 @@ export class ResultAttachments {
   }
 
   private authorize(run: AttachmentRun, intent: ResultAttachmentIntent, admission: AttachmentAdmission, afterCopy = false) {
-    const { source, input, route } = admission.binding;
+    const { source, input } = admission.binding;
     const lane = run.id === "main" ? null : this.store.lane(run.id);
     if (run.id !== "main" && !lane) throw new Error(`Unknown lane: ${run.id}`);
     const sessionFile = lane?.sessionFile ?? this.delivery.headSessionFile();
@@ -104,35 +110,61 @@ export class ResultAttachments {
       || (afterCopy ? stopped(run.result) || stopped(native ? native.result : undefined) : !run.running || run.result)
       || (lane && lane.workState !== "open") || intent.sessionFile !== sessionFile || intent.sessionId !== run.sessionId
       || input.state !== "submitted" || input.generation !== run.generation || input.target !== run.id || !input.requestId
-      || !native || native.input.id !== input.id || source.state === "cancelled" || source.state === "uncertain"
-      || this.store.getMeta(`user-source:${source.id}`) !== "true" || !isOriginalAttachmentMessage(source)) {
+      || !native || native.input.id !== input.id) {
       throw new ResultAttachmentError("Result attachments require the original owner input in the current native run");
     }
+    this.authorizeSource(run.id, intent.path, admission.binding, lane?.remote ? "worker" : "local");
+    return { id: `result-attachment:${source.id}`, lane, sessionFile, requestId: input.requestId };
+  }
+
+  private authorizeSource(target: string, path: string, { source, route }: AttachmentBinding, destination: "local" | "worker"): void {
+    if (source.state === "cancelled" || source.state === "uncertain"
+      || this.store.getMeta(`user-source:${source.id}`) !== "true" || !isOriginalAttachmentMessage(source))
+      throw new ResultAttachmentError("Result attachments require the original owner message");
     this.authorizeOwner(source.route);
     this.authorizeOwner(route);
-    if (run.id === "main" && workerPlacementDirectiveKind(source.text))
+    if (target === "main" && workerPlacementDirectiveKind(source.text))
       throw new ResultAttachmentError("Explicit worker result attachments require the original request on its selected worker lane");
-    if (readResultAttachmentDirective(source, lane?.remote ? "worker" : "local")?.path !== intent.path)
+    if (readResultAttachmentDirective(source, destination)?.path !== path)
       throw new ResultAttachmentError("The owner did not explicitly request this exact result file in the current message");
-    return { id: `result-attachment:${source.id}`, lane, sessionFile, requestId: input.requestId };
   }
 
   queue(run: AttachmentRun, intent: ResultAttachmentIntent, admission: AttachmentAdmission): string {
     const { id, lane, sessionFile, requestId } = this.authorize(run, intent, admission);
     if (lane?.remote) throw new ResultAttachmentError("Worker results require a mediated copy");
+    return this.queueLocal(id, run, intent, admission.binding, requestId, lane?.cwd ?? this.config.headCwd, [sessionFile]);
+  }
+
+  queueAgy(run: AgyAttachmentRun, intent: AgyResultAttachmentIntent, admission: AttachmentAdmission): string {
+    const { input, source } = admission.binding;
+    const native = input.requestId && run.admitted.get(input.requestId);
+    if (run.id !== "main" || !admission.canPublish() || !run.input?.requestId || !run.driver.busy || run.cancelling
+      || run.sessionId !== intent.sessionId || run.generation !== intent.generation || source.id !== intent.sourceId
+      || input.state !== "submitted" || input.target !== run.id || input.generation !== run.generation || !input.requestId
+      || !native || native.input.id !== input.id || !intent.toolCallId)
+      throw new ResultAttachmentError("Result attachments require the current native AGY HEAD request");
+    this.authorizeSource(run.id, intent.path, admission.binding, "local");
+    return this.queueLocal(`result-attachment:${source.id}`, run, intent, admission.binding, input.requestId,
+      this.config.headCwd, [join(homedir(), ".gemini")]);
+  }
+
+  private queueLocal(id: string, run: Pick<AttachmentRun, "generation" | "sessionId">,
+    intent: ResultAttachmentIntent | AgyResultAttachmentIntent, binding: AttachmentBinding,
+    requestId: string, cwd: string, privatePaths: string[]): string {
     const existing = this.store.output(id);
     if (existing) return `Result attachment ${id} is ${existing.state}; no new attempt was made.`;
     const agentDb = getAgentDbPath();
     const payload = stageResultAttachment(intent.path, {
       stateDir: this.config.stateDir,
-      cwd: lane?.cwd ?? this.config.headCwd,
-      privatePaths: [this.config.stateDir, this.config.path, `${this.config.path}.env`, getAgentDir(), sessionFile,
+      cwd,
+      privatePaths: [this.config.stateDir, this.config.path, `${this.config.path}.env`, getAgentDir(), ...privatePaths,
         agentDb, `${agentDb}-wal`, `${agentDb}-shm`, `${agentDb}-journal`].map(path => resolve(path)),
     });
-    return this.publish(id, run, intent, admission.binding, requestId, payload);
+    return this.publish(id, run, intent, binding, requestId, payload);
   }
 
-  private publish(id: string, run: AttachmentRun, intent: ResultAttachmentIntent, binding: AttachmentBinding,
+  private publish(id: string, run: Pick<AttachmentRun, "generation" | "sessionId">,
+    intent: ResultAttachmentIntent | AgyResultAttachmentIntent, binding: AttachmentBinding,
     requestId: string, payload: ResultAttachmentPayload): string {
     const { source, input, outputSourceId, route } = binding;
     try {
@@ -140,7 +172,8 @@ export class ResultAttachments {
         id, sourceId: outputSourceId, route, text: "",
         resultAttachment: {
           payload, sourceId: source.id, inputId: input.id, requestId,
-          generation: run.generation, sessionId: run.sessionId, sessionFile: intent.sessionFile, toolCallId: intent.toolCallId,
+          generation: run.generation, sessionId: run.sessionId, toolCallId: intent.toolCallId,
+          ...("engine" in intent ? { engine: "agy" as const } : { sessionFile: intent.sessionFile }),
         },
       });
     } catch (error) {
@@ -158,7 +191,7 @@ export class ResultAttachments {
     const ownerRequestId = run.input?.requestId;
     const existing = this.workerQueues.get(run);
     const queue = existing && existing.ownerRequestId === ownerRequestId ? existing
-      : { ownerRequestId, tail: Promise.resolve(), pending: 0, attempted: new Set<string>() };
+      : { ownerRequestId, serial: new Serial(), pending: 0, attempted: new Set<string>() };
     if (queue !== existing) this.workerQueues.set(run, queue);
     if (queue.attempted.has(id) || queue.attempted.size >= WORKER_RESULT_LIMIT) return;
     queue.attempted.add(id);
@@ -209,9 +242,7 @@ export class ResultAttachments {
         }
       }
     };
-    const done = queue.tail.then(transfer).catch((error: unknown) => this.delivery.report(error)).finally(() => queue.pending--);
-    queue.tail = done;
-    return done;
+    return queue.serial.run(() => transfer().catch((error: unknown) => this.delivery.report(error)).finally(() => queue.pending--));
   }
 
   clearStarts(run: AttachmentRun): void { this.starts.delete(run); }

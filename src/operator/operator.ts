@@ -1,4 +1,5 @@
 import { addAbortListener } from "node:events";
+import { fileURLToPath } from "node:url";
 import { requireGateway } from "../gateway/gateway-native";
 import { readCredentialFile, validateCredential } from "../config/credentials";
 
@@ -36,6 +37,7 @@ export async function invokeOperator<T>(argv: string[], request: unknown, creden
     if (signal?.aborted) throw new OperatorStartError();
     child = Bun.spawn(argv, {
       env: { OMP_SA_OPERATOR_PARENT: String(process.pid), OMP_SA_OPERATOR_BOT: credentials.bot,
+        OMP_SUPERAGENT_ROOT: fileURLToPath(new URL("../../", import.meta.url)), OMP_SUPERAGENT_BUN: process.execPath,
         ...(credentials.manifest !== undefined && { OMP_SA_OPERATOR_MANIFEST: credentials.manifest }) },
       stdin: "pipe", stdout: "pipe", stderr: "ignore",
     });

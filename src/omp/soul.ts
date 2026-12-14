@@ -119,10 +119,9 @@ function onlyPresentationGrammar(text: string): boolean {
 
 /** Only unambiguous, supported choices in the original author's own prose are saved. */
 export function soulUpdateIntent(source: Inbound): SoulUpdate | null {
-  const headPrefix = /^ {0,3}\/head[ \t]/u;
-  const raw = source.text.replace(headPrefix, "");
+  const raw = source.text;
   const body = raw.trim();
-  const prose = transportRoutingProse(source).replace(headPrefix, "").trim();
+  const prose = transportRoutingProse(source).trim();
   const indented = /^[ \t]{4}|^\t/u;
   const addressedText = source.discordOriginalText;
   if (!body || indented.test(raw) || body !== prose || body !== ownerRoutingProse(raw) || /[\r\n?？]/u.test(raw)) return null;

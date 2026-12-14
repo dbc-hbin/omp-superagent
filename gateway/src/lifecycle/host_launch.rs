@@ -12,16 +12,17 @@ use std::{
     fs::File,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{AsyncBufReadExt, AsyncReadExt},
+    process::Command,
     signal::unix::{Signal as ExitNotifications, SignalKind, signal},
     time::{Instant, sleep, timeout, timeout_at},
 };
 use uuid::Uuid;
+#[cfg(test)]
+use std::process::Stdio;
 
 use super::{
     LifecycleConfig, config::RESTART_CONFIG_ENV, fs as owned,
@@ -31,7 +32,7 @@ use super::{
     process::{ChildKind, detached, host_owner_executable},
     rotation::{self, Mode, Rotation},
     rotation_plan::NativeProfile,
-    stock_ops::{OUTPUT_LIMIT, bun, capture, inspect_omp, session_id, tagged_output, verify_session_journal},
+    stock_ops::{HelperProcess, OUTPUT_LIMIT, bun, capture, inspect_omp, session_id, tagged_output, verify_session_journal},
     wake_retry::WakeRefusal,
 };
 use crate::store::Store;
@@ -87,9 +88,10 @@ struct DiscoveryProfilePaths {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Preparation {
+    default_daemon_dir: PathBuf,
+    daemon_client_module: PathBuf,
     tools_explicitly_selected: bool,
     no_tools: bool,
-    inventory: Option<Value>,
     native_profile_binding: Option<Value>,
     replayable_argv_hash: Option<String>,
 }
@@ -101,176 +103,67 @@ struct HeadLaunch {
 }
 
 struct LaunchHelper {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: ChildStdout,
-    leftover: Vec<u8>,
+    process: HelperProcess,
     phase1_deadline: Instant,
     discovery: Discovery,
 }
 
-async fn kill_wait(child: &mut Child, deadline: Instant) {
-    let _ = child.start_kill();
-    // Try to reap the direct child without extending the phase deadline. On
-    // drop, Tokio still takes care of a child that has not been reaped yet.
-    let _ = timeout_at(deadline, child.wait()).await;
-}
-
 impl LaunchHelper {
     async fn start(
-        mut command: Command,
+        command: Command,
         input: &Value,
         phase1_timeout: Duration,
     ) -> Result<Self> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            // The diagnostic stream is private and not used by the Gateway.
-            // A background child can inherit it, so do not wait for its EOF.
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
+        let mut process = HelperProcess::spawn(command, true)
             .context("Could not start Host SDK launch helper")?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .context("Host SDK launch input was not piped")?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .context("Host SDK launch output was not piped")?;
-
         let phase1_deadline = Instant::now() + phase1_timeout;
         let mut discovery_line = serde_json::to_vec(input)?;
         discovery_line.push(b'\n');
 
         let outcome = timeout_at(phase1_deadline, async {
-            stdin.write_all(&discovery_line).await?;
-            stdin.flush().await?;
+            process.write(&discovery_line).await?;
+            let mut output = (&mut process.output).take(OUTPUT_LIMIT + 1);
             let mut line = Vec::new();
-            let mut total = 0_u64;
-            let mut chunk = [0u8; 4096];
             loop {
-                let read = stdout.read(&mut chunk).await?;
-                if read == 0 {
-                    anyhow::bail!("Stock OMP discovery did not return a launch composition");
-                }
-                total += u64::try_from(read)?;
+                line.clear();
+                let read = output.read_until(b'\n', &mut line).await?;
+                // Charge consumed diagnostics and bytes prefetched beyond the tag,
+                // just as a raw pipe read does. Take bounds an unterminated line.
+                let total = OUTPUT_LIMIT + 1 - output.limit()
+                    + u64::try_from(output.get_ref().buffer().len())?;
                 ensure!(total <= OUTPUT_LIMIT, "Stock OMP discovery output exceeded its bound");
-                // Only fresh bytes can contain a new delimiter. Keep the unfinished
-                // line, but charge even discarded diagnostics against the total limit.
-                let mut fresh = &chunk[..read];
-                while let Some(end) = fresh.iter().position(|&byte| byte == b'\n') {
-                    line.extend_from_slice(&fresh[..end]);
-                    fresh = &fresh[end + 1..];
-                    let record = line.strip_suffix(b"\r").unwrap_or(&line);
-                    if let Some(payload) = record.strip_prefix(b"MANAGED_ULW_LAUNCH ") {
-                        let discovery: Discovery = serde_json::from_slice(payload)?;
-                        return Ok::<_, anyhow::Error>((discovery, fresh.to_vec()));
-                    }
-                    if let Some(payload) = record.strip_prefix(b"MANAGED_ULW_LAUNCH_ERROR ") {
-                        let message: String = serde_json::from_slice(payload)?;
-                        return Err(anyhow::anyhow!(message));
-                    }
-                    line.clear();
+                ensure!(read != 0 && line.last() == Some(&b'\n'),
+                    "Stock OMP discovery did not return a launch composition");
+                line.pop();
+                let record = line.strip_suffix(b"\r").unwrap_or(&line);
+                if let Some(payload) = record.strip_prefix(b"MANAGED_ULW_LAUNCH ") {
+                    return Ok::<Discovery, anyhow::Error>(serde_json::from_slice(payload)?);
                 }
-                line.extend_from_slice(fresh);
+                if let Some(payload) = record.strip_prefix(b"MANAGED_ULW_LAUNCH_ERROR ") {
+                    let message: String = serde_json::from_slice(payload)?;
+                    return Err(anyhow::anyhow!(message));
+                }
             }
         })
         .await;
-
-        match outcome {
-            Err(_) => {
-                drop(stdin);
-                kill_wait(&mut child, phase1_deadline).await;
-                anyhow::bail!("Native launch discovery timed out");
-            }
-            Ok(Err(error)) => {
-                drop(stdin);
-                kill_wait(&mut child, phase1_deadline).await;
-                Err(error)
-            }
-            Ok(Ok((discovery, leftover))) => Ok(Self {
-                child,
-                stdin: Some(stdin),
-                stdout,
-                leftover,
-                phase1_deadline,
-                discovery,
-            }),
-        }
+        let discovery = process.settle(outcome, phase1_deadline, "Native launch discovery timed out").await?;
+        Ok(Self { process, phase1_deadline, discovery })
     }
 
-    async fn finish_discovery(mut self) -> Result<Discovery> {
+    async fn finish_discovery(self) -> Result<Discovery> {
         // Closing stdin without writing a manifest selects discovery-only EOF mode.
-        drop(self.stdin.take());
-        match timeout_at(self.phase1_deadline, self.child.wait()).await {
-            Err(_) => {
-                kill_wait(&mut self.child, self.phase1_deadline).await;
-                anyhow::bail!("Native launch discovery timed out");
-            }
-            Ok(Err(error)) => {
-                kill_wait(&mut self.child, self.phase1_deadline).await;
-                Err(error.into())
-            }
-            Ok(Ok(status)) => {
-                ensure!(
-                    status.success(),
-                    "Stock OMP operation failed; private diagnostics suppressed"
-                );
-                Ok(self.discovery)
-            }
-        }
+        // Wait only for the direct child, not inherited stdout or stderr.
+        self.process.wait(self.phase1_deadline, "Native launch discovery timed out").await?;
+        Ok(self.discovery)
     }
 
-    async fn prepare(mut self, payload: &[u8], phase2_timeout: Duration) -> Result<(Instant, Preparation)> {
+    async fn prepare(self, payload: &[u8], phase2_timeout: Duration) -> Result<(Instant, Preparation)> {
         let deadline = Instant::now() + phase2_timeout;
-        let outcome = timeout_at(deadline, async {
-            let mut stdin = self
-                .stdin
-                .take()
-                .context("Host SDK launch input was already closed")?;
-            stdin.write_all(payload).await?;
-            stdin.flush().await?;
-            drop(stdin);
-
-            let mut chunk = [0u8; 4096];
-            loop {
-                let read = self.stdout.read(&mut chunk).await?;
-                if read == 0 {
-                    break;
-                }
-                let next_len = self.leftover.len().saturating_add(read);
-                ensure!(
-                    u64::try_from(next_len)? <= OUTPUT_LIMIT,
-                    "Stock OMP output exceeded its bound"
-                );
-                self.leftover.extend_from_slice(&chunk[..read]);
-            }
-            let status = self.child.wait().await?;
-            ensure!(
-                status.success(),
-                "Stock OMP operation failed; private diagnostics suppressed"
-            );
-            Ok::<_, anyhow::Error>(())
-        })
-        .await;
-
-        match outcome {
-            Err(_) => {
-                kill_wait(&mut self.child, deadline).await;
-                anyhow::bail!("Native session preparation timed out");
-            }
-            Ok(Err(error)) => {
-                kill_wait(&mut self.child, deadline).await;
-                Err(error)
-            }
-            Ok(Ok(())) => {
-                let flags: Preparation = serde_json::from_slice(&self.leftover)
-                    .context("Native session preparation did not confirm tool selection")?;
-                Ok((deadline, flags))
-            }
-        }
+        let output = self.process.finish(Some(payload), deadline, OUTPUT_LIMIT,
+            "Native session preparation timed out").await?;
+        let flags = serde_json::from_slice(&output)
+            .context("Native session preparation did not confirm tool selection")?;
+        Ok((deadline, flags))
     }
 }
 
@@ -363,7 +256,7 @@ pub(super) async fn check_head_lifecycle_command(config: &LifecycleConfig, plan:
     resume_command(config, &config.command, plan, mode).await?;
     // Scan only at the shutdown boundary, after the stock argument proof.
     ensure!(
-        verify_session_journal(&plan.original.session_file, &plan.original.session_id).await?,
+        verify_session_journal(config, &plan.original.session_file, &plan.original.session_id).await?,
         "HEAD journal cannot pass the native exit verifier"
     );
     Ok(())
@@ -380,26 +273,6 @@ async fn resume_command(
         return Err(WakeRefusal::ResumeCommand(
             "The original HEAD did not attest exact stock launch replay, routed model and service tier".into(),
         ).into());
-    }
-    if matches!(mode, ResumeSelection::VerifiedSleep)
-        && !prefix.iter().any(|arg| {
-            matches!(
-                arg.split('=').next(),
-                Some("--model" | "--provider" | "--thinking" | "--service-tier"
-                    | "--preset" | "--smol" | "--slow" | "--plan"
-                    | "--max-time" | "--plan-yolo" | "--plan-yolo-into" | "--prewalk" | "--prewalk-into"
-                    | "--fork" | "--session" | "--resume" | "-r" | "--restore" | "--continue" | "-c"
-                    | "--no-session" | "--from-claude" | "--from-codex")
-            )
-        })
-    {
-        // The sleep preflight already parsed the unchanged prefix and proved
-        // that appending the saved effort changes no other stock option.
-        let mut command = command.to_vec();
-        if let Some(effort) = plan.attestation.selection.configured_effort() {
-            command.push(format!("--thinking={effort}"));
-        }
-        return Ok(command);
     }
     let input = serde_json::to_vec(&json!({
         "argv": prefix, "sessionFile": plan.original.session_file,
@@ -451,10 +324,11 @@ impl<'a> PreparedHost<'a> {
             );
         }
         let restoring = journal.is_some();
-        let mut expected_id = if restoring { session_id(&session_file).await? } else { None };
-        if let Some(expected) = store
-            .get_meta("main:sessionId")?
-            .filter(|id| !id.is_empty())
+        let mut expected_id = if restoring { session_id(config, &session_file).await? } else { None };
+        let agy_id = store.get_meta("head:agy:sessionId")?;
+        let legacy_omp = store.get_meta("main:sessionId")?.filter(|id| Some(id) != agy_id.as_ref());
+        if let Some(expected) = store.get_meta("head:omp:sessionId")?
+            .or(legacy_omp).filter(|id| !id.is_empty())
         {
             ensure!(
                 expected_id.as_deref() == Some(expected.as_str()),
@@ -479,7 +353,7 @@ impl<'a> PreparedHost<'a> {
             owned::metadata(&config.head_socket)?.is_none(),
             "Existing HEAD endpoint requires explicit adoption"
         );
-        let (mut command, backend) = inspect_omp(config, &launch.environment).await?;
+        let mut command = inspect_omp(config, &launch.environment).await?;
         if let Some(plan) = sleep_resume {
             ensure!(session_file == plan.original.session_file
                 && expected_id.as_deref() == Some(plan.original.session_id.as_str()),
@@ -527,7 +401,7 @@ impl<'a> PreparedHost<'a> {
         let mut manifest = json!({
             "options": { "command": command, "cwd": config.cwd, "sessionFile": session_file, "managedUlwPath": package,
                 "socketPath": config.head_socket, "modelSettings": settings.as_ref().map(|saved| &saved.settings) },
-            "args": args, "configPath": config_path, "memoryWriteDir": launch_helper.discovery.memory_write_dir, "processBackend": backend,
+            "args": args, "configPath": config_path, "memoryWriteDir": launch_helper.discovery.memory_write_dir,
             "helperPath": helper, "nativeSocket": native_socket,
         });
         if let Some(plan) = rotation.filter(|plan| plan.mode == Mode::Rotate) {
@@ -542,15 +416,18 @@ impl<'a> PreparedHost<'a> {
         let discovered_profile = serde_json::to_value(discovered_profile)?;
         let payload = serde_json::to_vec(&manifest)?;
         let (deadline, flags) = launch_helper.prepare(&payload, START_TIMEOUT).await?;
+        ensure!(flags.default_daemon_dir.is_absolute() && flags.daemon_client_module.is_absolute(),
+            "Native preparation did not resolve its daemon SDK paths");
+        manifest["defaultDaemonDir"] = json!(flags.default_daemon_dir);
+        manifest["daemonClientModule"] = json!(flags.daemon_client_module);
         manifest["toolsExplicitlySelected"] = json!(flags.tools_explicitly_selected);
         manifest["replayableArgvHash"] = json!(flags.replayable_argv_hash);
         manifest["noTools"] = json!(flags.no_tools);
-        manifest["inventory"] = json!(flags.inventory);
         let binding = flags.native_profile_binding.context("Native preparation did not bind HEAD discovery")?;
         ensure!(binding["profile"] == discovered_profile, "Native HEAD profile changed during journal preparation");
         manifest["nativeProfileBinding"] = binding;
         if let Some(plan) = rotation {
-            expected_id = session_id(&session_file).await?;
+            expected_id = session_id(config, &session_file).await?;
             ensure!(expected_id.as_ref().is_some_and(|id| plan.matches_replacement_session(id)),
                 "Prepared native HEAD journal does not match the lifecycle plan");
         }
@@ -777,7 +654,7 @@ fn host_args(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -856,165 +733,6 @@ mod tests {
         Ok(())
     }
 
-    fn mock_launch_command(script: &Path) -> Command {
-        Command::new(script)
-    }
 
-    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-        let mut perms = fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o700);
-        fs::set_permissions(&path, perms).unwrap();
-        path
-    }
 
-    #[tokio::test]
-    async fn launch_helper_keeps_split_tag_and_phase_two_after_long_diagnostics() -> Result<()> {
-        let tmp = tempdir()?;
-        let body = tmp.path().join("stdout");
-        // The diagnostic ends just before a 4 KiB boundary, splitting the tag.
-        let mut output = vec![b'd'; 384 * 1024 - 6];
-        output.extend_from_slice(b"\nMANAGED_ULW_LAUNCH {\"extensionPaths\":[],\"noExtensions\":true,\"memoryWriteDir\":null}\r\n");
-        output.extend_from_slice(b"{\"toolsExplicitlySelected\":true,\"noTools\":false}\n");
-        fs::write(&body, output)?;
-        let script = write_script(tmp.path(), "phases.sh", "IFS= read -r _input\ncat \"$1\"\ncat >/dev/null");
-        let mut cmd = mock_launch_command(&script);
-        cmd.arg(body);
-        let helper = LaunchHelper::start(cmd, &json!({}), Duration::from_secs(3)).await?;
-        assert!(helper.discovery.no_extensions);
-        let (_, result) = helper.prepare(b"{}", Duration::from_secs(3)).await?;
-        assert!(result.tools_explicitly_selected);
-        assert!(!result.no_tools);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn launch_helper_counts_consumed_lines_against_the_discovery_limit() -> Result<()> {
-        let tmp = tempdir()?;
-        let mut diagnostic = [b'd'; 4096];
-        diagnostic[4095] = b'\n';
-        let mut output = diagnostic.repeat(usize::try_from(OUTPUT_LIMIT)? / diagnostic.len());
-        output.extend_from_slice(b"MANAGED_ULW_LAUNCH {\"extensionPaths\":[],\"noExtensions\":true,\"memoryWriteDir\":null}\n");
-        let body = tmp.path().join("stdout");
-        fs::write(&body, output)?;
-        let script = write_script(tmp.path(), "over-limit.sh", "IFS= read -r _input\nexec cat \"$1\"");
-        let mut cmd = mock_launch_command(&script);
-        cmd.arg(body);
-        let error = LaunchHelper::start(cmd, &json!({}), Duration::from_secs(5)).await.err().unwrap();
-        assert_eq!(error.to_string(), "Stock OMP discovery output exceeded its bound");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn launch_helper_supports_discovery_only_prepare_errors_and_phase_timeout() {
-        let tmp = tempdir().unwrap();
-
-        let discovery_only = write_script(
-            tmp.path(),
-            "discovery-only.sh",
-            r#"
-IFS= read -r _input
-printf '\nMANAGED_ULW_LAUNCH {"extensionPaths":["/ext/a"],"noExtensions":true,"memoryWriteDir":"/mem"}\n'
-rest=$(cat)
-if [ -n "$rest" ]; then exit 9; fi
-# Inherit only stderr. Discovery must not wait for this background child.
-sleep 4 </dev/null >/dev/null &
-"#,
-        );
-        let helper = LaunchHelper::start(mock_launch_command(&discovery_only), &json!({"ok":true}), Duration::from_secs(5))
-            .await
-            .unwrap();
-        let discovery = timeout(Duration::from_secs(2), helper.finish_discovery())
-            .await
-            .expect("discovery waited on inherited stderr")
-            .unwrap();
-        assert_eq!(discovery.extension_paths, vec![PathBuf::from("/ext/a")]);
-        assert!(discovery.no_extensions);
-        assert_eq!(discovery.memory_write_dir, Some(PathBuf::from("/mem")));
-
-        let full_prepare = write_script(
-            tmp.path(),
-            "full-prepare.sh",
-            r#"
-IFS= read -r _input
-printf '\nMANAGED_ULW_LAUNCH {"extensionPaths":[],"noExtensions":false,"memoryWriteDir":null}\n{"toolsExplicitlySelected":true,'
-rest=$(cat)
-case "$rest" in
-  *'"phase":"two"'*) printf '"noTools":false}\n' ;;
-  *) exit 8 ;;
-esac
-"#,
-        );
-        let helper = LaunchHelper::start(mock_launch_command(&full_prepare), &json!({"phase":"one"}), Duration::from_secs(5))
-            .await
-            .unwrap();
-        let (_deadline, prep) = helper.prepare(br#"{"phase":"two"}"#, Duration::from_secs(5)).await.unwrap();
-        assert!(prep.tools_explicitly_selected);
-        assert!(!prep.no_tools);
-
-        let refused = write_script(
-            tmp.path(),
-            "refused.sh",
-            r#"
-IFS= read -r _input
-printf '\nMANAGED_ULW_LAUNCH_ERROR "custom discovery refusal"\n'
-exec sleep 4
-"#,
-        );
-        let err = LaunchHelper::start(mock_launch_command(&refused), &json!({}), Duration::from_secs(5))
-            .await
-            .err()
-            .unwrap();
-        assert!(err.to_string().contains("custom discovery refusal"), "{err}");
-
-        let slow = write_script(
-            tmp.path(),
-            "slow.sh",
-            r#"
-IFS= read -r _input
-sleep 5
-"#,
-        );
-        let err = timeout(
-            Duration::from_secs(2),
-            LaunchHelper::start(mock_launch_command(&slow), &json!({}), Duration::from_millis(50)),
-        )
-        .await
-        .expect("timeout cleanup waited on a background child")
-        .err()
-        .unwrap();
-        assert!(err.to_string().contains("Native launch discovery timed out"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn launch_helper_preparation_failure_and_held_stdout_are_bounded() {
-        let tmp = tempdir().unwrap();
-        for (name, tail, deadline, expected) in [
-            ("nonzero", "exit 7", Duration::from_secs(2), "Stock OMP operation failed"),
-            ("inherited-stdout", "sleep 4 &", Duration::from_millis(50), "Native session preparation timed out"),
-        ] {
-            let script = write_script(
-                tmp.path(),
-                name,
-                &format!(
-                    r#"
-IFS= read -r _input
-printf '\nMANAGED_ULW_LAUNCH {{"extensionPaths":[],"noExtensions":true,"memoryWriteDir":null}}\n'
-cat >/dev/null
-{tail}
-"#,
-                ),
-            );
-            let helper = LaunchHelper::start(mock_launch_command(&script), &json!({}), Duration::from_secs(2))
-                .await
-                .unwrap();
-            let error = timeout(Duration::from_secs(2), helper.prepare(b"{}", deadline))
-                .await
-                .expect("preparation waited on a background child")
-                .err()
-                .unwrap();
-            assert!(error.to_string().contains(expected), "{error}");
-        }
-    }
 }

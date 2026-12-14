@@ -1,8 +1,9 @@
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -10,16 +11,15 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use axum::{
     Json, Router,
-    body::Bytes,
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -35,6 +35,10 @@ mod faults;
 mod group;
 mod picker;
 mod result_attachment;
+mod sdk_contract;
+mod sdk_behavior;
+mod sdk_approvals;
+mod sdk_recovery;
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -68,6 +72,14 @@ struct Remote {
     card_writes: Arc<AtomicUsize>,
     card_fault: Arc<Mutex<Option<CardFault>>>,
     group_reply: Arc<Mutex<Option<Value>>>,
+    requests: Arc<Mutex<Vec<(String, Value)>>>,
+    responses: Arc<Mutex<HashMap<String, Value>>>,
+    auth_failure: Arc<AtomicBool>,
+    chat_open: watch::Sender<bool>,
+    downloads: Arc<AtomicUsize>,
+    download_status: Arc<Mutex<StatusCode>>,
+    next_message: Arc<AtomicUsize>,
+    uploads: Arc<Mutex<Vec<result_attachment::Upload>>>,
 }
 
 struct CardFault {
@@ -81,10 +93,23 @@ async fn telegram_http(
     Path(method): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    remote.requests.lock().unwrap().push((method.clone(), body.clone()));
+    if method == "getMe" && remote.auth_failure.swap(false, Ordering::Relaxed) {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"error_code":503}))).into_response();
+    }
+    if method == "getChat" {
+        remote.chat_open.subscribe().wait_for(|open| *open).await.expect("chat gate");
+    }
+    if let Some(response) = remote.responses.lock().unwrap().get(&method) {
+        return Json(response.clone()).into_response();
+    }
     let result = match method.as_str() {
         "getMe" => json!({"id":900,"is_bot":true,"username":"room_bot","has_topics_enabled":true}),
         "getWebhookInfo" => json!({"url":""}),
         "getChat" => chat(&body["chat_id"]),
+        "getChatMember" => json!({"user":{"id":900,"is_bot":true},"status":"administrator","can_manage_topics":true}),
+        "createForumTopic" => json!({"message_thread_id":88}),
+        "getFile" => json!({"file_id":body["file_id"],"file_size":8,"file_path":"documents/file_1.txt"}),
         "getUpdates" | "answerCallbackQuery" => {
             let (tx, rx) = oneshot::channel();
             let call = if method == "getUpdates" {
@@ -116,8 +141,11 @@ async fn telegram_http(
             let mut card = remote.card.lock().expect("card state");
             let destination = chat(&body["chat_id"]);
             let mut result = if method == "sendMessage" {
+                let id = if fault.as_ref().is_none_or(|fault| fault.apply) {
+                    remote.next_message.fetch_add(1, Ordering::Relaxed)
+                } else { remote.next_message.load(Ordering::Relaxed) };
                 json!({
-                    "message_id":123,"date":100,"chat":destination,
+                    "message_id":id,"date":100,"chat":destination,
                     "message_thread_id":body["message_thread_id"],
                     "from":{"id":900,"is_bot":true}
                 })
@@ -174,12 +202,21 @@ impl Fixture {
             card_writes: Arc::default(),
             card_fault: Arc::default(),
             group_reply: Arc::default(),
+            requests: Arc::default(), responses: Arc::default(), auth_failure: Arc::default(),
+            chat_open: watch::channel(true).0,
+            downloads: Arc::default(),
+            download_status: Arc::new(Mutex::new(StatusCode::OK)),
+            next_message: Arc::new(AtomicUsize::new(123)), uploads: Arc::default(),
         };
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let base = format!("http://{}", listener.local_addr()?);
         let service = Router::new()
             .route("/bot900:LOCAL_TEST_ONLY/sendDocument", post(result_attachment::document))
             .route("/bot900:LOCAL_TEST_ONLY/{method}", post(telegram_http))
+            .route("/file/bot900:LOCAL_TEST_ONLY/{*path}", get(|State(remote): State<Remote>| async move {
+                remote.downloads.fetch_add(1, Ordering::Relaxed);
+                (*remote.download_status.lock().unwrap(), "contents").into_response()
+            }))
             .with_state(remote.clone());
         let mut server = JoinSet::new();
         server.spawn(async move {

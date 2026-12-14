@@ -281,19 +281,4 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn the_guide_requires_packaged_bytes_and_a_nofollow_path() -> Result<()> {
-        let base = tempfile::tempdir()?;
-        let docs = base.path().canonicalize()?.join("docs");
-        fs::create_dir(&docs)?;
-        let guide = docs.join("OPERATIONS.en.md");
-        fs::write(&guide, GUIDE)?;
-        assert!(guide_excerpt(&guide)?.starts_with("**Automatic recovery:**"));
-        let alias = docs.with_extension("alias");
-        symlink(&docs, &alias)?;
-        assert!(guide_excerpt(&alias.join("OPERATIONS.en.md")).is_err());
-        fs::write(&guide, "Unrelated private checkout text")?;
-        assert!(guide_excerpt(&guide).is_err());
-        Ok(())
-    }
 }

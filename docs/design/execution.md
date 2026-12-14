@@ -87,9 +87,8 @@ HEAD pauses the lane; it does not retry against a different checkout. Later
 commits from the admitted task do not invalidate its original placement.
 Result copies use the admitted directory identity, not a fresh lookup of the
 pathname. A new commit or a replaced checkout is not interchangeable with the
-original on a subsequent launch. No files, Git history or
-credentials move during placement, and this selection cannot authorize a
-cross-workspace project-memory pull.
+original on a subsequent launch. No files, Git history, credentials or native
+memories move during placement.
 
 Enrollment defaults to one resident worker Host. A larger operator-selected
 capacity is bounded by the number of independent enrolled repositories.
@@ -135,14 +134,13 @@ The policy has one slot unless the operator specifies `--capacity`. After HEAD h
 verified the enrollment, the same command only reads its policy. An uncertain SSH exit
 does not add the worker to HEAD's inventory or automatically repeat init.
 The original authenticated owner names a specific worker and path in
-`/head worker-path: WORKER_ID PATH` on the first physical line. Model arguments,
+`worker-path: WORKER_ID PATH` on the first physical line. Model arguments,
 edits and derived inputs do not authorize this mode. The worker attests the
 owned canonical directory's device and inode before launch, on attach and reopen,
 and at the first native prompt or goal resume. Git directories keep their
 metadata lease and must retain their effective worktree layout. The same worker
 ledger excludes physically overlapping directory work, including Linux mount
-aliases. Startup stays isolated by default. Directory placement alone does not
-authorize project memory sync.
+aliases. Startup stays isolated by default.
 
 The same owner directive accepts `--empty` instead of a path for a new lane.
 HEAD names the durable lane ID on the selected, verified direct enrollment; it
@@ -153,9 +151,8 @@ folders and receipts. The same request can return an exact existing receipt;
 an unreceipted, missing, or replaced directory cannot be adopted or recreated.
 No allocation starts a Host or replays a prompt. Follow-ups use the ordinary
 directory lifecycle and the same pin. Other lanes cannot claim that directory
-through either the managed ID or ordinary direct path placement. A managed
-empty workspace does not authorize project memory sync. Its files remain on
-the worker after the lane stops; this operation does not clean them up.
+through either the managed ID or ordinary direct path placement. Its files
+remain on the worker after the lane stops; this operation does not clean them up.
 The stored selector is spelled as a home-relative path inside the worker's
 protected storage so older HEAD readers can still enumerate lanes. The actual
 `cwd` is separate, and an older worker cannot launch against that selector.
@@ -176,154 +173,55 @@ and `.env`. Treat those extensions as ordinary code running on the worker accoun
 The project dotenv cannot redirect the managed bootstrap, profile roots, or auth
 broker. Project-specific provider keys follow stock OMP's usual credential
 precedence; provider keys from the SSH login are not inherited. Only stock OMP
-starts in the physically pinned working directory; SDK and Rust lifecycle
+starts in the physically pinned working directory; the lifecycle
 helpers start privately. The stock session must confirm its effective memory
 backend before admission. Checkout verification and lifecycle rules still apply.
 
-### Idle remote memory pull
+### Native memory on remote workers
 
-`remoteMemorySync` is an opt-in HEAD config setting, not a lane tool. The privacy
-boundary is a newly negotiated, paired worker lane in the **same project as
-HEAD**. Exact checkout placement retains its revision check. Explicit direct
-directory placement allows different revisions, but both ends must prove the
-same unambiguous network Git origin and tracked relative path in ordinary
-checkouts. Non-Git directories and linked worktrees still run normally without
-this pairing. Both ends must use Mnemopi's `per-project` mode, not
-`per-project-tagged` or `global`. A participating worker lane starts with a private native
-bank and no previously shared project memories. Older sessions keep their
-original native store; neither it nor its contents are moved or removed.
-The controller never searches the worker's normal profile for historical records.
+OMP owns ordinary `retain`, `learn` and `recall` on HEAD and each worker through
+their effective native memory backend and profile. Optional
+`remoteMemorySync: true` imports explicit worker project observations into HEAD
+through the public OMP Mnemopi API. The default is `false`.
 
-| Native backend | As worker source | As HEAD destination |
-| --- | --- | --- |
-| Mnemopi | Explicit project `retain`/`learn` facts in the isolated lane's native project bank. Exclude global writes, automatic transcripts, synthesized episodes, scratchpads, context/metadata and skills. | The live HEAD's matching project write bank only. Import text, not vectors, using the local bank's indexing policy. |
-| Local | No session-bound record iterator for the shared rollout summary / `learned.md`. | No independent non-overwriting, searchable record import; the summary is developer-instruction input. |
-| Hindsight | Remote bank listing and project tags are not a lane-owned export. | A queued remote retain is neither a local import nor a confirmed index. |
-| Sharpshooter | Shared project files, not a lane-owned native record stream. | No supported isolated record import with replay confirmation. |
-| Off, unavailable, unknown or older peer | No pull. | No import. |
+The root worker extension records successful project-scoped `retain` and `learn`
+tool results as native custom journal entries, including calls inside Eval.
+Global facts, failed or partially failed calls, managed skill files and source
+deletions are not transferred. Existing bank rows are not scanned or mirrored.
 
-Both ends must qualify; a mixed pair is not converted in either direction.
-An unsupported pair keeps its ordinary lane lifecycle, including the existing
-managed-memory launch preflight. Sync does not enable memory, change auth,
-silently create a vector provider or upgrade the peer.
-Stock OMP's worker-backed Mnemopi bank, introduced in 19.4.8, does not
-expose the in-process transaction used by this pairing. Native memory still
-works locally on each side, but Superagent neither exports nor imports project
-facts for a pair using that bank.
+After an authenticated idle snapshot, the controller passes these notes to HEAD's
+existing native `rememberScoped` API with `IMPORTED` trust and explicit owner,
+project, worker and session provenance. The SDK owns storage, indexing, recall
+and secret redaction. A unique note identity prevents native content deduplication
+from rewriting an unrelated existing fact. The imported text identifies itself
+as an observation about its source project.
 
-**Why not an OMP export or an SSH file copy?** In
-[OMP 19.2.1 at `b55cd1b`](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/coding-agent/src/memory-backend/types.ts),
-the generic extension API exposes `status`, `search` and `save`. Search is ranked,
-clipped and scoped for recall; it is not iteration. Mnemopi opens its project
-store [with the bank as the BEAM session ID](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/coding-agent/src/mnemopi/state.ts);
-that ID alone does not identify the OMP lane. Its
-[snapshot and import](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/mnemopi/src/core/beam/store.ts)
-operate on a bank, not an authenticated lane; a snapshot includes scratchpad
-and consolidation data. Superagent neither calls a full export nor accepts a
-database, filesystem path, table selector, provider option or command over SSH.
+One durable receipt per owner, project and fact is reserved before a write.
+Confirmed receipts skip duplicates, including after HEAD forgets an imported
+note. An unconfirmed write is reported as uncertain and never automatically
+replayed. Idle pumps recover notes after reconnect and retry read/open failures;
+the independent memory operation does not hold replies, new work or shutdown.
+`lane_inspect.memorySync` reports pending, synced, unavailable or uncertain,
+with imported/skipped/uncertain counts when the native adapter ran. A missing
+adapter or unavailable native memory is explicit; old transfer receipts do not
+establish current capability.
 
-Children can share the parent's native bank and edit a row without replacing its
-creation metadata. The worker therefore also requires a content digest witnessed
-at a successful **root, built-in** `retain` or `learn` call. It correlates
-the root execution start, effective tool result and terminal execution event.
-If stock presents `retain` or `learn` as a Bash command, only a single literal
-foreground invocation with a successful typed native dispatch receipt counts;
-command output, file- or stdin-backed arguments, help, compound commands and
-background jobs do not. A root, built-in `eval` cell can also call them through
-the stock tool bridge, which emits the extension `tool_call` and `tool_result`
-events with the cell's `parentToolCallId`. Such a nested write counts only when
-both events name a cell this root execution started, carry the same input and a
-successful native result, and the root tool returns a completed foreground cell.
-Background admission is not completion; this witness does not follow background
-jobs. Writes from a failed or child-agent cell, writes that finish after their
-cell has ended, and Bash commands run through the bridge do not count.
-Only matching project text is sealed in the form of a digest, never a second
-copy of the text. Other indirect calls, partial successes, oversized
-batches, skill writes, replaced text and facts predating enrollment remain local.
-The worker caps the witness at 65,536 entries per private bank; after that it
-still retains ordinary native memories but does not attest additional facts.
+Existing private-bank and startup-profile bindings remain authoritative when
+a stopped worker Host reopens. The worker preserves those banks and their
+identity checks; synchronization neither opens them as a second client nor copies existing rows.
+New lanes follow ordinary native profile and managed-memory launch checks.
+Only newly observed successful tool results participate in the optional import.
 
-After an admitted run has settled, the existing controller pump can pull one
-bounded page per minute while the native lane remains resident. It gives
-queued work priority, uses a single in-flight pull, rechecks enrollment and
-native identity, and discards a page if its authority or destination changed
-before import. The live Git root, repository-relative path and revision must
-still match after native idle confirmation. Preparing a private bank makes
-that worker eligible for a later readiness check, not for a read: its native
-backend may initialize after attachment. Idle eviction permits one bounded final attempt; release does
-not wait indefinitely for indexing, retry a missing acknowledgement or wake a
-Host just to copy memory. Capacity eviction bypasses maintenance for a queued
-lane. Stop or expiry cancels the pull's SSH probe without disconnecting the
-lane's normal control channel. A short residency can leave records on the worker
-until a later eligible run. Memory is never removed on either side by sync.
-
-The durable cursor is bound to the native session, worker enrollment and
-placement, and the HEAD destination. A bounded, cyclic scan can rediscover an
-edited row or a reused SQLite row ID. Each page examines at most 64 working
-rows plus one lookahead and returns at most 16 facts, 2 KiB each, in a 24 KiB
-page. After a complete scan with one stable bank-change stamp the worker can
-answer without reading or transmitting the same facts. A new Host attempt
-invalidates that stamp, not the destination's record IDs. Native import IDs bind the
-logical destination, origin and fact text, not the source row number or ID: two
-rows with the same witnessed text in the same lane represent one imported fact.
-Replay cannot overwrite existing records
-or schedule another embedding for unchanged text. HEAD keeps a destination-scoped
-digest receipt, not the fact text: forgetting an imported fact locally does not
-make replay recreate it. A crash after reserving the digest but before native
-commit leaves that uncertain fact on the worker rather than replaying it.
-This is an append-only
-transfer of observed facts, **not** a replica of updates or deletions. Neither
-the cursor nor an SSH acknowledgement proves a vector exists. `lane_inspect`
-reports page-level counts; only readback of a matching local model/vector
-counts as indexed. `pending` counts a running native embedding task; `deferred`
-means the text is present but no current task or vector was confirmed;
-`disabled` means the configured policy is text-only. Imported records
-are marked `IMPORTED` and receive lexical indexing. The HEAD adapter calls the
-live BEAM `importFromDict({ working_memory: … }, false)`, never the worker's
-export or a vector insert. Only new records are submitted for native
-[embedding](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/mnemopi/src/core/beam/store.ts).
-An active-model vector is checked locally
-after the native task settles; a missing vector is not proof of provider
-failure or an instruction to send the text again. The adapter uses the
-pinned SDK's document embedding and conditional live-vector insert for just
-the new rows. It never rewrites fact text or starts a whole-bank reindex.
-The package's normal postinstall prepares `.upstream/worker-memory-sdk.mjs`
-from the locked dependencies for stock CLIs that cannot import those helpers
-directly. This does not build or replace OMP; a missing supported capability
-does not switch the lane to a shared memory store.
-Coordination receipts, text inserts and delayed vector writes all defer on
-lock contention rather than blocking HEAD's event loop.
-HEAD must have a persistent profile that remains safe on a normal bank reopen:
-`mnemopi.noEmbeddings: true` for lexical-only use, or `models.offline: true`.
-Immediate vector indexing requires an embedding provider already scoped and
-authorized on the live HEAD bank. A local model name or cached weights alone
-are not such a handle: text is searchable and the vector is reported as
-deferred. The importer does not initialize an unscoped model, download one or
-launch another CLI. A temporary offline or text-only override alone is not sufficient.
-
-An online HEAD with embeddings enabled is **not** a destination, even if its
-model name is local. The pinned stock [reopen repair](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/mnemopi/src/core/beam/store.ts)
-embeds missing vectors and, on any stale model stamp, the whole bank. Other
-native sessions can write stamps into the same project bank. The [embedding
-resolver](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/mnemopi/src/core/embeddings.ts)
-can use a process-wide provider before the named local model. Sync cannot bind
-a future stock reopen to a provider per imported row. An enabled HTTP profile
-is also ineligible; stock does not authorize redirect targets individually.
-Changing the operator's durable policy later can change how native OMP uses
-facts already stored.
-
-No transferred text is submitted as a prompt, published to a messenger or
-included in a sync diagnostic. Once stored, the destination's normal OMP
-recall and compaction policies still apply to it as memory data. Anyone with
-access to that native repository/profile can potentially recall those facts.
-Only enable transfer for a trusted workspace. Secret-pattern checks reject
-recognizable credentials; they cannot determine whether an arbitrary
-natural-language fact is confidential.
+AGY activity uses the same configured HEAD Mnemopi banks through the public SDK,
+independently of whether HEAD currently runs OMP. Its automatic observations and
+session-bound read tools are described in [shared Mnemopi memory](agy-engines.md#shared-mnemopi-memory).
+This does not scan or mirror existing remote worker banks.
 
 ### Management tools
 
 The [head extension](../../src/extension.ts) restricts manager tools to
-the managed root. Use live tool schemas for arguments and [head role
+the managed root; [tool registration](../../src/head-tools.ts) owns their SDK schemas and handlers.
+Use live tool schemas for arguments and [head role
 references](../../skills/head/SKILL.md) for operating policy.
 
 | Tools | Authority and outcome |
@@ -338,75 +236,70 @@ references](../../skills/head/SKILL.md) for operating policy.
 | `thread_inspect`, `lane_thread_update` and the `decision_*` tools | Use the [messaging and authority contract](messaging.md) for scope, original thread/approval identities and readback. |
 
 Send only the original task, relevant evidence, constraints and acceptance
-criteria to a lane; never copy the full head transcript. Controller-created
-topics start with the exact observed head model, while explicit manager
-handoffs use the model or preset selected at `lane_start`. Subsequent work
-uses the topic's own saved model and session. Ordinary bound-topic work replies
-in the operator's language through the controller outbox. Explicit manager
-handoffs and their internal reports use English. No lane gains messenger
+criteria to a lane; never copy the full head transcript. HEAD chooses the model
+or preset at `lane_start`; subsequent assignments use that lane's saved model
+and session. A bound topic or selected cwd does not create or dispatch a lane.
+HEAD uses `lane_start` or `lane_message` explicitly, and both preserve the
+owner-selected workspace. Internal handoffs and reports use English; HEAD
+answers the owner in their language on the recorded route. No lane gains messenger
 credentials. Distinguish dispatch acceptance, actual execution, native
 settlement, verified acceptance criteria, and user delivery.
 
 ### Direct lane coordination
 
-Lanes can work and deliver a final answer without a preliminary workflow read or
+Lanes can work and return a final result without a preliminary workflow read or
 an intermediate status report. The [`lane_report` tool](../../src/lane-extension.ts)
 records selected observations in the native journal. It hashes files in bounded chunks, verifying their identity
 and metadata before accepting the digest, or hashes successful work tool results.
 Tracked decisions and other coordination receipts are not work evidence. Duplicate
 content and repeated waits do not refresh evidence timestamps; ordinary
 commentary is not verification. Resolve only the exact tool/approval/job or
-dependency wait. Direct-topic observations are inspectable and do not notify HEAD.
-Changed manager-handoff evidence or wait transitions are queued for HEAD as
-nonterminal observations. Queueing does not guarantee a new model turn or a
-messenger message.
+dependency wait. Changed evidence and wait transitions from every lane enter
+HEAD's existing report queue as nonterminal observations. Lane commentary uses
+the same path; newer pending progress supersedes older pending progress for that
+input. HEAD relays meaningful updates without blocking lane execution. Queueing
+does not guarantee a new model turn or a messenger message.
 Lane observation reads request only the entries appended
 after the source-bound journal cursor (`get_entries` with `since`). A missing
 cursor fails the observation rather than replaying another request's history.
-When only a starting position is needed, the managed owner waits for its queued
-observations to be journaled and returns the native leaf ID, not the transcript.
+When only a starting position is needed, the extension reads the SDK session
+leaf directly. The owner does not append or drain a separate observation journal.
 Already-running owners without that capability keep using their stock response.
 Ownership and outcome checks that need the full journal still read it. The
 runtime exposes observation timestamps and `ownerCurrent`, not a guarantee
 that a reported dependency is still live. Native children cannot use the
 manager, report as the lane, or request tracked decisions.
 
-A manager handoff returns its final result to HEAD for review. State a blocking
+Every lane returns its final result to HEAD for review. State a blocking
 conflict in that result if no authorized work remains. If HEAD needs to choose
 between in-scope options (for example, which lane owns a shared edit),
-use [`decision_ask({to:"head", questions:[…]})`](messaging.md#approvals-and-owner-decisions)
-even from a bound topic. It immediately queues one durable review of the same
-pending native dialog. Omitting `to` keeps the default: a topic-owned question
-goes directly to its authorized topic; a manager-handoff question goes to HEAD.
+use [`decision_ask({questions:[…]})`](messaging.md#approvals-and-owner-decisions).
+All lane questions, including bound-topic questions, queue one durable HEAD
+review of the same pending native dialog. `to: "head"` remains compatible but
+is not required.
 HEAD answers with an original option or escalates the same card on its original
 route via `lane_review_decision`. Do not use a decision to change scope or
-grant native approvals. A direct bound-topic owner instruction can revise
-the assignment without a HEAD decision.
+grant native approvals.
 HEAD uses `lane_message` for a specific authorized follow-up; neither an
 observation nor a decision supplies fresh dispatch authority. Do not poll or
 schedule a model just to check for updates.
 
 ### Direct owner changes to bound-topic work
 
-An authenticated owner's direct, explicit work instruction in a lane's own
-bound topic supersedes conflicting task scope or acceptance in an earlier
-HEAD brief. The lane applies the change inside its selected workspace when the
-native session consumes the input, whether as a new ordinary prompt or as an
-eligible steer. Apply only what the owner changed. A binding by itself does not
-authorize work; quoted or forwarded content, attachments, historical excerpts,
-child reports and sibling assignments do not acquire the owner's authority.
-The original brief and acceptance remain available as prior context even if the
-opening prompt never ran. They are not a veto over the owner's later instruction.
+An authenticated owner's explicit work instruction in a lane's bound topic
+reaches HEAD with the original source, route and lane reference. The instruction
+may supersede conflicting task scope or acceptance in an earlier brief. HEAD
+applies that revision through an explicit `lane_message` in the selected
+workspace, coordinating shared edits and dependencies as needed. OMP owns native
+steering and consumption; admission alone does not prove that the lane read it.
 
-The [ordinary topic routing rules](messaging.md#topic-routing-and-controls)
-still apply. Keep the original source, session and delivery identity; steering
-does not change an existing manager handoff's reporting mode. There is no
-separate HEAD approval, scope-review turn or replayed handoff. HEAD can still
-coordinate shared edit ownership, dependencies and integration, and answer or
-escalate a genuine tracked decision on its original route.
-If a direct instruction joined a manager run, its decision keeps the opener's
-card and destination. HEAD receives the question, not private steer text or a
-claim that the original brief still represents current permission.
+Apply only what the owner changed. A binding, quote, forwarded message,
+attachment, historical excerpt, child report or sibling assignment does not
+acquire owner authority. The original brief remains prior context, not a veto
+over a later authorized instruction. The [routing rules](messaging.md#topic-routing-and-controls)
+preserve each source, native receipt and recorded reporting route. Earlier
+directly admitted lane inputs retain their receipt identity for reconciliation;
+they are not converted into new HEAD work or replayed on upgrade.
 
 The instruction does not move the lane to another workspace or checkout,
 take over sibling work, change operator settings, bypass tool restrictions or
@@ -492,29 +385,44 @@ root after native child registration and attachment invalidate successive
 reads. After at most two resamples, another change leaves ownership
 unverified. Root mismatches, other failures and maintenance drains do not retry.
 
-The resident Rust owner speaks the stock JSONL/v2 protocol. Bun and the published SDK still
-prepare and publish the native session under its exact profile. One short-lived
-[SDK helper](../../src/host-sdk-helper.ts) per launch first reports the managed launch
-composition from native discovery without creating or publishing a session; only after the launcher answers with
-the manifest built from that composition does the same process prepare the session. A worker
-persists its launch fence immediately before the manifest is sent, so a refusal or timeout
-before then still releases the slot. Discovery and preparation have separate deadlines.
-A descendant holding output open cannot extend those deadlines. The owner invokes short-lived
-SDK helpers for operations that depend on stock semantics, including fitting a withdrawn
-queue. The Gateway reads the [session header](../../native-journal/header.rs) itself.
-After its child exits, the [Rust owner](../../host-owner/src/exit_receipt.rs) verifies
-the journal and publishes the exit receipt without starting Bun or loading an SDK.
-The [resident worker](../../src/omp/native-journal.ts) reads a header in process.
-When a header spans multiple reads it can use the same Rust object scanner as
-the Gateway and Host owner. Only byte framing crosses this boundary; the worker
-still checks the open file's identity and decodes the ID using JavaScript.
-Only the first physical line, with
-surrounding whitespace trimmed, may be a title slot. Before the session header
-only JSON whitespace is skipped, not a UTF-8 BOM. Identity lookup stops at the
-header; it does not attest to the body. Exit verification checks the entire
-journal and the owner's expected observations. A BOM before a JSON record is
-invalid regardless of read boundaries; a U+FEFF inside a JSON string is data.
-An incomplete or malformed journal is not proof of a settled exit.
+The resident Rust owner owns the reconnectable socket and stock child. Bun and
+the published SDK prepare and publish the native session under its exact
+profile. One short-lived [SDK helper](../../src/host-sdk-helper.ts) per launch
+reports native discovery before the launcher supplies its manifest. Only then
+does the helper prepare the session. A worker records its launch fence before
+sending the manifest. Discovery and preparation have separate deadlines, which
+inherited output pipes cannot extend.
+
+Configuration inspection uses `Settings.loadReadOnly`. Authorized mutations use
+[SDK Settings persistence](../../src/omp/native-settings.ts), including normal
+AgentStorage initialization or migration in the selected profile. The application
+checks conditional edit authority before staging; OMP owns validation, conflict
+handling, YAML formatting, merging and flush. Inspection does not open writable storage.
+
+The Gateway and Host owner use that SDK helper for journal interpretation.
+[Header identity](../../src/omp/native-journal.ts) uses stock
+`sessionHeaderFromPrefix` with a bounded prefix. Full exit proof uses
+`visitEntriesFromFileStream` through the retained descriptor's `/dev/fd` alias.
+The SDK owns title slots, UTF-8 decoding, BOM and final-record acceptance, JSON
+framing and malformed-record detection. The reader checks the same device,
+inode, size and nanosecond modification/change timestamps after parsing.
+Memory scales with the largest record; a missing descriptor alias or changed
+journal cannot prove persistence.
+
+Guarded shutdown calls the native session's `ensureOnDisk` and `flush`, then
+captures its activation ID and leaf after checking the same root is idle.
+The Rust owner verifies that exact checkpoint in the native journal after its
+event channel has drained and the native child has been reaped. Only this proves
+the affirmative graceful-flush receipt. An abrupt exit can release an ordinary
+pipe owner when the latest activation in the stable same-session SDK journal
+matches its captured activation and the event channel has drained. Gateway replacement
+retains its exact child, owner and socket identity fences; original request completion and
+uncertain external effects are reconciled separately without replay. Remote worker
+result admission still requires the guarded checkpoint. There is no custom
+start/result observation queue or persisted RPC completion ledger. The
+[Rust publisher](../../host-owner/src/exit_receipt.rs) binds the private exit
+receipt to the actual owner and child identity and publishes it atomically.
+
 On the private v2 interrupt channel,
 queue restoration uses the SDK's reassembled-frame byte limit: this is the value of
 [`maxResponseBytes` in OMP 19.0](https://github.com/can1357/oh-my-pi/blob/v19.0.0/packages/coding-agent/src/modes/rpc/rpc-frame.ts#L341-L347)
@@ -526,37 +434,48 @@ stays just to forward bytes. SSH EOF detaches only that connection.
 Gateway supervision reads the exact session, process and socket identity from a fresh handshake
 instead of fetching the same full state again on the new connection.
 
-The stock CLI emits its ordinary full stream by default. The public `set_event_filter` still has
-the scope of the installed CLI. Superagent does not change it implicitly. On its own connection the
-managed controller negotiates `activity-v1`: each incremental text, thinking or tool-call update becomes
-one ordered activity frame instead of repeating the accumulated payload. The reduction is on that socket,
-not the native pipe or the owner's observation queue. Terminal messages, prompt results, approvals and
-lifecycle events retain their contents. The [native owner contract test](../../test/owner-contract.test.ts)
-checks the owner boundary in CI alongside the stock CLI lifecycle tests.
+The stock CLI's ordinary event stream reaches clients unchanged. The managed
+controller uses the public SDK's `readRpcInputFrames` and frame codec; it keeps
+persistent caller-ID correlation and requires a final newline before accepting
+a response. Native and private commands share the SDK's `RpcOutputWriter`, which
+owns ordered backpressure, disk spooling and write-failure cleanup. The installed CLI owns `set_event_filter`; Superagent does not
+change it implicitly. Model and recovery reads use ordinary stock `get_entries`
+after pending observation persistence, without private projection modes.
+The [native owner contract test](../../test/owner-contract.test.ts) checks
+reconnection, independent request IDs and exit evidence at this boundary.
 
 The [Host extension](../../src/host-extension.ts) uses the exact registered
 `AgentSession` and native persistence/lifecycle guards. Use native `wakeSources`
 where available, or the older public `hasPendingAsyncWork()` where appropriate;
 owned services, child work and unconfirmed completions still need separate
-checks. The configured CLI's advertised process interface selects the read-only
-[OMP 18 broker](../../src/omp/host-broker-services.ts) or [OMP 19 daemon](../../src/omp/host-services.ts)
-observation path. Do not start or take over their services, treat probe failure
-as an empty result, or invent native service generations for old broker records.
-The SDK daemon probe can wait up to eight seconds for a lock-holding daemon
-to listen. The Host bounds the entire inventory request, including queueing,
-helper startup and the probe, to its existing ten-second budget.
+checks. The configured CLI must advertise the OMP 19 daemon process interface.
+The [SDK daemon observation](../../src/omp/host-services.ts) uses the public
+process-shared `daemonClient()` inside the resident native extension. OMP owns
+connection reuse, reconnection, shutdown, daemon startup, upgrades and service
+restoration. Each observation requests a fresh list; no inventory is cached.
+Launch preparation binds the SDK's default daemon directory so compiled OMP
+and extension SDK imports agree, and resolves the public daemon-client export
+for OMP's own module loader to bind its native dependencies. An explicit launcher
+daemon directory still takes precedence. Inventory or authentication
+failure never becomes an empty result.
+The retired OMP 18 broker interface is refused before launch.
+There is no inventory helper process, private observation command, or separate
+daemon-protocol implementation. Public SDK cancellation bounds connection waiting
+and the list request to ten seconds; an unavailable or late observation leaves
+ownership unconfirmed.
 A terminal service row is not confirmation that its native completion was
 delivered. Reconcile exact ownership and matching completion journal evidence
 with the yield queue. Name collision checks do not make service launch atomic
 against another process using the same name.
 
-For on-disk completion evidence, the Host extension reads the file once and
-passes those bytes to the [in-process Rust index](../../host-owner/src/head_core.rs).
-The index has no SQLite connection, session handle or filesystem access.
-It accepts compact JSONL with unambiguous completion keys; an unsupported
-record or unavailable library sends the *same bytes* to the original SDK
-parser. Live session entries keep the JavaScript lookup, including its
-handling of values that cannot be represented by JSON.
+For on-disk completion evidence, the Host extension reads the file once through
+[the SDK parser and completion index](../../src/omp/head-completion-index.ts).
+The same JavaScript index handles live session entries, including values that
+cannot be represented by JSON. Topic history also uses the stock journal parser
+directly, retaining its separate file-integrity and active-branch checks.
+DM timeline selection and worker mount-candidate filtering have one TypeScript
+implementation. No optional HEAD-core shared library, FFI loader or duplicate
+native implementation is packaged.
 
 ### Native memory preflight
 
@@ -644,40 +563,36 @@ starts. Invalid, tombstoned, shadowed or operator-edited entries are not
 overwritten. Managed presets follow the native `slow`, `default`, and `smol`
 roles respectively when their available selections change. Refresh only the
 entries still under management; do not switch existing sessions. Preset role
-synchronization watches the configured native preset/role files, parent
-directories (so replaced directories with new inodes rebind cleanly), and
-every symlink hop (`fs.watch`, debounced), watches surviving ancestors for
-uncreated directories, and reconciles once after installing watchers. On macOS
-the maintenance tick also checks file metadata to recover changes missed during
-FSEvents registration. Unchanged files do not trigger a preset reload. Errors
-and explicit `"deferred"` outcomes get bounded backoff retries. Deferred work
-continues at a slow interval after those retries so late model availability
-can apply without another config edit. Slow periodic polling also stays
-active whenever any source is uncovered or a watcher errors. These labels
-are preset names, not custom roles or tested performance/cost tiers.
+synchronization uses stock OMP's `pollFile` primitive at its 500 ms cadence,
+with 150 ms debounce. OMP owns file replacement, missing paths and symlink
+change detection. Startup reconciles once after registering the pollers.
+A slow reconciliation every 120 seconds also observes permission-only changes
+and recovered availability that need not change native polling metadata.
+Errors and explicit `"deferred"` outcomes retain bounded retries; later
+availability continues to be checked. Stop disposes the pollers and keeps the
+existing write gate. These labels are preset names, not custom roles or
+measured performance/cost tiers.
 
 Each lane records a resolved model, any selection note, and the complete native
 role/thinking preset snapshot if a preset was selected. A later preset/global
-change does not change that snapshot. Resume and reconnect check native
-readback; unavailability or drift holds dispatch without silently selecting a
-different model. A running lane may accept OMP's selected retry fallback
-without changing its durable configured model. The current model must match
-the newest flagged `model_change` on the active native journal branch, and the
-uninterrupted flagged chain must start at the configured model. The controller
-queries the attached native owner for the leaf and entries, including for
-remote workers; it does not open worker paths. Exact catalog IDs take precedence
-over native selector suffixes. An unflagged ephemeral switch, including context
-promotion, does not authorize another model.
-
-Warm recovery and cold resume may both return the Host to the original model.
-Normal readback recognizes that model directly without relying on a reverse
-journal entry. A newly restored Host must confirm the configured model and
-record its active journal cursor before using retry evidence. Only a flagged
-row after that cursor on the active branch can authorize a fallback, even
-across reconnects. A current owner/generation receipt and a notice, written
-together, prevent the same row from re-authorizing drift after recovery or
-owner replacement. The notice reports which model is selected, not which model
-generated an answer. Frozen preset lanes remain excluded. An authorized
+change does not change that snapshot. The public SDK owns preset validation,
+role inheritance/unsets, model/auth selection and effort precedence through
+`previewSessionModelPreset` and `applyModelPreset`. The coordinator freezes the
+effective roles. The Host keeps that full selection in its private launch
+overlay and records the named, frozen selection through native `setModelPreset`.
+The thin setter retains temporary-model journal semantics and the implicit
+startup preserve-active-model path; native journal flush confirms the selection.
+Resume and reconnect use the authenticated native owner's current available
+model. OMP owns ordinary model changes, retry fallback, context promotion and
+cooldown; the coordinator does not scan fallback journal rows or maintain a
+second permission ledger. Native readback supplies the model shown in the
+bound conversation's menu. A deduplicated notice reports a changed current
+selection on the original route without claiming which model produced an
+answer. The saved lane model remains the last explicitly requested choice.
+Unavailability still holds dispatch. A new launch must confirm the exact
+requested model before its first prompt; that unresolved selection remains
+held across reconnect or owner replacement. Frozen presets and static PR
+review selections retain their model/settings constraints. An authorized
 `lane_set_model` can change one eligible idle lane with durable intent and
 returns that change's own readback. The managed Host fences ordinary lane
 model switches as maintenance and rechecks native activity before invoking
@@ -739,10 +654,11 @@ instance ledger owns the revision and readback. Choosing a concept does not
 change any other setting by implication or establish a new role.
 
 The controller supplies the current voice on new, eligible owner-facing
-HEAD turns (including synthesis from a normal lane report) and on direct
-topic-reply lane turns. It uses the admitted run's delivery scope, not message
-content or the current channel. A steer inherits the opening run's scope:
-joining an active manager handoff does not give the lane the reply voice.
+HEAD turns, including synthesis from lane progress and final reports. Earlier
+lane turns can retain their recorded topic-reply voice for native compatibility,
+but their reports still return through HEAD. Voice uses the admitted run's
+delivery scope, not message content or the current channel. A steer inherits
+the opening run's scope; joining a manager handoff does not change that scope.
 The private owned Host takes only the closed voice profile and renders a
 root-only, temporary system block. An opaque admission token is removed at
 the stock input boundary; neither token nor style enters the user history,
@@ -790,13 +706,13 @@ or report is not the selection field. Preserve the original text and native
 keyword interpretation; keep generated metadata fenced. Selection is
 serialized, not injected as steering. A conflict or missing advertised
 capability does not silently downgrade a selected SUPER request to ordinary work.
-New managed Hosts attest which registered commands actually resolve to a loaded
+Managed Hosts attest which registered commands actually resolve to a loaded
 Superkit module. Dispatch requires that attestation and the native extension
-advertisement, not the command's human help wording. A resident Host without
-the attestation still uses the legacy description checks.
+advertisement. Human help wording cannot substitute for package ownership;
+a Host without the attestation cannot dispatch a selected workflow.
 
 HEAD supports native Superstack as a separate branch-local mode, based on
-[omp-superkit `12d19ec96eb44e87acec9492269cbe638392cbef`](https://github.com/dbc-hbin/omp-superkit/tree/12d19ec96eb44e87acec9492269cbe638392cbef).
+[omp-superkit v0.6.3](https://github.com/dbc-hbin/omp-superkit/tree/a973ea21c7f1372714151b2a7cfaecd5fe993cc0).
 For an original owner request routed to HEAD, a leading `/superstack` or
 `superstack` is pinned at admission before checking the native Host's command
 advertisement at dispatch. Discord's physically written text must corroborate
@@ -807,28 +723,32 @@ It is not a messenger control, a lane `workflow` value, or a native goal.
 The native task prefix is followed immediately by the original route envelope,
 so later task prose cannot establish background job ownership. A pending
 selection fences later HEAD prompts and steers. Bare enable and exact `off`
-wait for full native idle and carry no task or envelope. A matching native
-no-model receipt and current-branch journal state confirm the toggle; verified
-non-application cancels, and unavailable evidence holds later work without
-replay. Native flags still govern whether the policy is applied; edits, quoted
+wait for full native idle and carry no task or envelope. The current native
+branch state can satisfy these idempotent controls after a lost response, under
+the same exact session, generation and source authority. A contrary state needs
+an actual native completion before cancellation; unavailable evidence holds
+later work without replay. Native flags still govern whether the policy is applied; edits, quoted
 text and reports do not select it. An older Host without the command holds the
 explicit request instead of running it as ordinary work.
 
+The owner forwards stock `agentInvoked: false` responses without inventing a
+`prompt_result` or a second receipt acknowledgement. Actual OMP completion
+events still use the native journal. A lost non-durable local response requires
+an authoritative native postcondition, native completion evidence, or explicit
+owner resolution; it never authorizes resubmission.
+
 SUPER's commands and defaults are based on
-[omp-superkit `c11a6e4e185f9c31f484a05a13528ef724337bc1`](https://github.com/dbc-hbin/omp-superkit/tree/c11a6e4e185f9c31f484a05a13528ef724337bc1).
-[Revision `e8825367bed06985ccb1ee1e635dce850e22bbb9`](https://github.com/dbc-hbin/omp-superkit/tree/e8825367bed06985ccb1ee1e635dce850e22bbb9)
-moved the workflow instructions into canonical skills and retained the original IDs as aliases.
+[omp-superkit v0.6.3](https://github.com/dbc-hbin/omp-superkit/tree/a973ea21c7f1372714151b2a7cfaecd5fe993cc0).
 Use a leading invocation; the `/` is optional in request text. These are OMP
 extension commands, not registered messenger controls.
 
-| OMP command | `workflow.name` | Canonical OMP skill | Legacy skill | Default native keyword |
-| --- | --- | --- | --- | --- |
-| `/super` | `super` | `skill://super` | `skill://ultrawork` | None |
-| `/super-plan` | `super-plan` | `skill://super-plan` | `skill://ulw-plan` | `ultrathink` |
-| `/super-run` | `super-run` | `skill://super-run` | `skill://ulw-execute` | `orchestrate` |
-| `/super-loop` | `super-loop` | `skill://super-loop` | `skill://ulw-loop` | `orchestrate` |
-| `/super-research` | `super-research` | `skill://super-research` | `skill://ulw-research` | `workflowz` |
-| `/super-graph` | `super-graph` | `skill://super-graph` | `skill://mass-ulw` | `workflowz` |
+| OMP command | `workflow.name` | OMP skill | Default native keyword |
+| --- | --- | --- | --- |
+| `/super` | `super` | `skill://super` | None |
+| `/super-plan` | `super-plan` | `skill://super-plan` | `ultrathink` |
+| `/super-run` | `super-run` | `skill://super-run` | `orchestrate` |
+| `/super-research` | `super-research` | `skill://super-research` | `workflowz` |
+| `/super-graph` | `super-graph` | `skill://super-graph` | `workflowz` |
 
 Plain SUPER arms the session without selecting a specialty workflow or implicitly
 creating a goal in RPC. SUPER Graph selects the graph workflow, not plain SUPER
@@ -838,28 +758,29 @@ the native notice, subject to native settings and Eval availability, with no
 extension-command preflight. Installation, profile load, skill application,
 actual native activation, goal creation, and work completion are separate facts.
 
-On upgrade, old ULW invocations remain valid in original user text. The bridge
-preserves that text and supplies a canonical selector to a Host that advertises
-the canonical command. New structured choices use only the canonical values above
-(or `jevify`), not legacy aliases or a `skill://` ID. Existing durable workflow
-records, skill IDs, flags and native journal types are not renamed. A resident
-pre-upgrade Host can still receive the mapped old command if it advertises
-that original extension registration; a compatibility alias on a current Host
-does not stand in for its missing canonical command.
+Use only these current workflow values or `jevify`. Superkit removed ULW aliases
+in [7078efa](https://github.com/dbc-hbin/omp-superkit/commit/7078efa1488ae7013665425a002cfffbbe8b312a)
+and replaced Super Loop with native Plan/Run ownership and standalone Research
+checkpoints in [e4594fe](https://github.com/dbc-hbin/omp-superkit/commit/e4594fe9294b8597f69f8810fc31e08027b49f63).
+The bridge neither recognizes retired selectors nor maps them to another workflow.
+On opening coordination storage, queued retired selections are cancelled with a
+notice. Already submitted work retains its native receipt and follows the existing
+owner's completion recovery without replay. Original JSON remains immutable,
+and completed records remain readable. No old command, skill, flag, or
+journal format is used to dispatch new work.
 
 ## Managed omp-superkit integration
 
 [Preparation](../../scripts/prepare-super.ts) runs during `postinstall` or
-`bun run prepare:ulw`, even if OMP is not installed. The
+`bun run prepare:superkit`, even if OMP is not installed. The
 [declared source](../../upstream/super.json) is the official `omp-superkit`
 repository's GitHub latest stable release. The installer uses the packaged ZIP,
 not GitHub's source archives or the default branch. It accepts a renamed sole
 ZIP asset and finds the package manifest at the archive root or under one wrapper
-directory. The packaging contract was
-verified against [v0.1.0](https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.1.0)
-at `79076625ffc145b757a3b93ece209a0ef667895d`; the ZIP includes the materialized
-frontend references. [Managed installation](../../src/omp/managed-super.ts) and
-duplicate detection recognize both `omp-superkit` and the legacy `omp-ulw` package ID.
+directory. [Managed installation](../../src/omp/managed-super.ts) accepts only the
+current `omp-superkit` package ID. Discovery excludes configured copies of both
+that package and retired `omp-ulw` packages, so an obsolete extension cannot
+reactivate alongside the managed release.
 Release metadata is public. CI authenticates only the metadata request to the
 official latest or exact stable tag endpoint to avoid the shared runner's
 anonymous quota. The token is not sent to asset, Git, or dependency downloads,
@@ -876,21 +797,20 @@ tags the same commit. Ignore arbitrary dependency lifecycle scripts and run an
 isolated OMP SDK session loads the package root and verifies that every
 manifest-declared extension binds and is active, using the same check as a
 stock Host. Installation does not run workflows or model turns, or require
-specific Superkit commands, skills, prompt markers or session entries. If the
-manifest omits skills, an existing `skills/` directory is discovered as a
-legacy default; it is not required. CI runs private workflow/prompt assertions
+specific Superkit commands, skills, prompt markers or session entries. The SDK
+discovers package skills directly; the installer never rewrites a release
+manifest to add resource declarations. CI runs private workflow/prompt assertions
 with a separate checksum-verified release fixture.
-The HEAD and lane contracts follow
-the native routing of [Superkit v0.3.3 (`e7bec90`)](https://github.com/dbc-hbin/omp-superkit/tree/e7bec90001aa90dc955970696d8035d8bd04ade9):
+The HEAD and lane contracts follow the native routing of
+[Superkit v0.6.3](https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.6.3):
 Superstack controls access to pstack procedures; standalone Moonshot does not
 inherit that gate or start a goal. Superagent keeps its own route and approval
 rules and does not ship copies of those procedures. At
 [upstream `7078efa`](https://github.com/dbc-hbin/omp-superkit/commit/7078efa148)
 Superkit removed the legacy aliases and switched pointer tags to canonical
-names. [v0.2.2](https://github.com/dbc-hbin/omp-superkit/tree/93982d9fe30e2a68611c82b8f87fbdeb82dc635e)
-also uses native command discovery to resolve enabled skills during prompt
-composition. Older layouts still use the full legacy skills. Serialize preparation via
-the update lock and atomically publish `active.json` only after validation.
+names. Native command discovery resolves enabled skills during prompt
+composition. Serialize preparation via the update lock and publish
+`active.json` with the SDK atomic writer only after validation.
 Once installed, activate only releases from the same source whose tagged commit
 matches or is a descendant of the active commit. Retain the last valid active
 package and report failures. Do not delete older
@@ -968,7 +888,7 @@ discarding custom commands or enabling disabled extensions.
   session on a supported native provider before the controller submits patch
   data. The stock launch explicitly selects an empty built-in tool list
   (`--tools=`) and loads only the trusted lifecycle extension. Activation then
-  checks the native tool sets before admission. No manager, coordination,
+  checks the native tool sets through the [static review guard](../../src/pr/native-review.ts) before admission. No manager, coordination,
   shell or editing tools are available. Fix
   proposals and merge verdicts are data, not standing write authority. Each
   effect checks the enrolled repository, original route and policy revision;

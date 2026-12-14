@@ -22,8 +22,6 @@ pub(super) use ordered::intake_queue;
 pub(super) struct Ready {
     user: User,
     application: Application,
-    pub session_id: String,
-    pub resume_gateway_url: String,
 }
 
 #[derive(Deserialize)]
@@ -32,12 +30,11 @@ struct Application {
 }
 
 impl Ready {
-    pub fn authenticate(&self, state: &State, expected_account: Option<&str>) -> Result<()> {
+    pub fn authenticate(&self, state: &State) -> Result<()> {
         ensure!(
             self.user.bot
                 && snowflake(&self.user.id)
-                && snowflake(&self.application.id)
-                && expected_account.is_none_or(|account| account == self.user.id),
+                && snowflake(&self.application.id),
             "Discord Gateway did not identify an authenticated bot and application"
         );
         let identity = Identity {

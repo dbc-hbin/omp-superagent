@@ -33,10 +33,10 @@ async fn telegram_poll_removes_only_a_confirmed_leading_bot_suffix_and_keeps_arg
     let argument = "\n😀  cwd: \"/tmp/work space\"\nKeep @other_bot as text.";
     let addressed_text = format!("{prefix}{token}{argument}");
     let plain = "/model\t  --lane provider/model";
-    let qualified_dm = "/head@room_bot";
+    let qualified_dm = "/compact@room_bot";
     let dm_argument = "\u{a0}Keep this  text.\nSecond line.";
     let dm_text = format!("{qualified_dm}{dm_argument}");
-    let expected_dm = format!("/head{dm_argument}");
+    let expected_dm = format!("/compact{dm_argument}");
     let not_ours = "/stop@other_bot";
     let foreign_text = format!("{prefix}{not_ours}\nhead");
     let quoted_token = "/restart@room_bot";
@@ -117,109 +117,5 @@ async fn telegram_poll_removes_only_a_confirmed_leading_bot_suffix_and_keeps_arg
             .store
             .receipt(event.sequence, GatewayReceipt::Accepted)?;
     }
-    fixture.hub.stop().await
-}
-
-#[tokio::test]
-async fn telegram_poll_acknowledges_exact_legacy_qualified_receipts_without_replacing_them() -> Result<()> {
-    let mut fixture = Fixture::start().await?;
-    let wrapped = "/restart@room_bot";
-    let literal = "\u{3000}/status@ROOM_BOT  keep 😀";
-    let ignored = "\t/status@other_bot  keep 😀";
-    let document = json!({"file_id":"doc_1","file_unique_id":"unique","file_name":"request.txt","file_size":17});
-    let attachment = json!({"id":"doc_1","name":"request.txt","url":"telegram-file:doc_1","size":17});
-    let receipt = |id, text, view: Option<&str>, files: Value| {
-        let mut input = json!({"id":format!("telegram:900:-100:{id}:original"),"route":route(),
-            "messageId":id,"receivedAt":100000,"text":text,"attachments":files});
-        if let Some(view) = view {
-            input["routingText"] = json!(view);
-        }
-        json!({"kind":"message","input":input})
-    };
-    let receipts = [
-        receipt("10", literal, None, json!([attachment])),
-        receipt("11", "/restart\n/status", Some("\n/status"), json!([])),
-        receipt("12", ignored, Some(ignored), json!([])),
-        receipt("13", "/new\n/restart", Some("\n/restart"), json!([])),
-    ];
-    for event in &receipts {
-        assert!(fixture.store.admit(event)?);
-    }
-    fixture.hub.ready.send_replace(true);
-    let (_, poll) = fixture.poll().await?;
-    let owner_wire = |id, text: &str, entities| {
-        json!({"message_id":id,"date":100,"chat":group(),"message_thread_id":7,
-            "from":{"id":42,"is_bot":false},"text":text,"entities":entities})
-    };
-    let mut caption = owner_wire(10, literal, json!([
-        {"type":"bot_command","offset":1,"length":16},
-    ]));
-    let body = caption.as_object_mut().context("owner fixture message")?;
-    body.remove("text");
-    let entities = body.remove("entities").context("owner fixture entities")?;
-    caption["caption"] = json!(literal);
-    caption["caption_entities"] = entities;
-    caption["document"] = document;
-    let code = owner_wire(11, &format!("{wrapped}\n/status"), json!([
-        {"type":"bot_command","offset":0,"length":wrapped.len()},
-        {"type":"blockquote","offset":0,"length":wrapped.len()},
-    ]));
-    let foreign = owner_wire(12, ignored, json!([
-        {"type":"bot_command","offset":1,"length":17},
-    ]));
-    let token = "/new@room_bot";
-    let mut pre = owner_wire(13, &format!("{token}\n/restart"), json!([
-        {"type":"bot_command","offset":0,"length":token.len()},
-        {"type":"pre","offset":0,"length":token.len()},
-    ]));
-    poll.send(json!([
-        {"update_id":17,"message":caption},
-        {"update_id":18,"message":code},
-        {"update_id":19,"message":foreign},
-        {"update_id":20,"message":pre},
-    ])).expect("Telegram fixture update response");
-
-    let (advanced, poll) = fixture.poll().await?;
-    assert_eq!(advanced["offset"], 21);
-    assert_eq!(fixture.store.pending()?, 4);
-    pre["message_thread_id"] = json!(8);
-    poll.send(json!([{"update_id":21,"message":pre}])).expect("poll receiver");
-    let (retry, _outstanding) = fixture.poll().await?;
-    assert_eq!(retry["offset"], 21, "a different physical topic is not the earlier receipt");
-    assert_eq!(fixture.store.get_meta("telegram:900:offset")?.as_deref(), Some("21"));
-    assert_eq!(fixture.store.pending()?, 4);
-    for receipt in receipts {
-        let stored = fixture.store.next(None)?.context("Original receipt lost on redelivery")?;
-        assert_eq!(stored.event, receipt);
-        fixture.store.receipt(stored.sequence, GatewayReceipt::Accepted)?;
-    }
-    assert!(fixture.store.next(None)?.is_none());
-    fixture.hub.stop().await
-}
-
-#[tokio::test]
-async fn telegram_poll_holds_qualified_replay_when_its_attachment_does_not_match() -> Result<()> {
-    let mut fixture = Fixture::start().await?;
-    let token = "/stop@room_bot";
-    let event = json!({"kind":"message","input":{"id":"telegram:900:-100:10:original","route":route(),
-        "messageId":"10","receivedAt":100000,"text":"/stop head","routingText":"",
-        "attachments":[{"id":"old_doc","name":"notes.txt","url":"telegram-file:old_doc","size":12}]}});
-    assert!(fixture.store.admit(&event)?);
-    fixture.hub.ready.send_replace(true);
-    let (_, poll) = fixture.poll().await?;
-    let original = format!("{token} head");
-    poll.send(json!([{"update_id":17,"message":{
-        "message_id":10,"date":100,"chat":group(),"message_thread_id":7,"from":{"id":42,"is_bot":false},
-        "caption":original,"caption_entities":[
-            {"type":"bot_command","offset":0,"length":token.len()},
-            {"type":"pre","offset":0,"length":original.len()},
-        ],"document":{"file_id":"different_doc","file_unique_id":"unique","file_name":"notes.txt","file_size":12}
-    }}])).expect("Telegram fixture update response");
-
-    let (retry, _) = fixture.poll().await?;
-    assert!(retry.get("offset").is_none());
-    assert!(fixture.store.get_meta("telegram:900:offset")?.is_none());
-    assert_eq!(fixture.store.next(None)?.context("Receipt missing after conflict")?.event, event);
-    assert_eq!(fixture.store.pending()?, 1);
     fixture.hub.stop().await
 }

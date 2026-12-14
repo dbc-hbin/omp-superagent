@@ -176,6 +176,10 @@ async fn discord_collab_card_grants_exact_peer_route_and_revokes_without_replay(
     let human = wire.command("42", "75").await;
     received(&mut wire.observed, "/users/75").await;
     denied(wire.callback(&human).await);
+    for text in ["remove\u{85}74", "remove \u{85}74"] {
+        let invalid = wire.command("42", text).await;
+        denied(wire.callback(&invalid).await);
+    }
 
     let card = wire.card(PEER, Some("/users/74")).await;
     let allow = button(&card, "Allow");
@@ -248,7 +252,7 @@ async fn discord_collab_card_grants_exact_peer_route_and_revokes_without_replay(
     assert_eq!(recovered[0]["discordPeerBotId"], PEER);
     assert_eq!(recovered[0]["route"], thread_route());
 
-    let removal = wire.card("remove 74", None).await;
+    let removal = wire.card("remove\u{feff}\t  \u{feff}74", None).await;
     let remove = button(&removal, "Remove");
     assert_ne!(remove, button(&removal, "Cancel"));
     closed(wire.click("42", THREAD, &removal, &remove).await);

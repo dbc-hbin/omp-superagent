@@ -1,0 +1,42 @@
+{
+  "kind": "isolated SDK request child only; not whole daemon or performance improvement",
+  "samples": [
+    {
+      "index": 1,
+      "requests": 1,
+      "maximumRssBytes": 23789568,
+      "wallSeconds": 0.01,
+      "raw": "real 0.01\nuser 0.00\nsys 0.00\n            23789568  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                1604  page reclaims\n                  52  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   2  messages sent\n                   2  messages received\n                   0  signals received\n                   0  voluntary context switches\n                  33  involuntary context switches\n           125252668  instructions retired\n            40839377  cycles elapsed\n            12026504  peak memory footprint"
+    },
+    {
+      "index": 2,
+      "requests": 1,
+      "maximumRssBytes": 23789568,
+      "wallSeconds": 0.01,
+      "raw": "real 0.01\nuser 0.00\nsys 0.00\n            23789568  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                1603  page reclaims\n                  52  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   2  messages sent\n                   2  messages received\n                   0  signals received\n                   0  voluntary context switches\n                  33  involuntary context switches\n           124551474  instructions retired\n            40142602  cycles elapsed\n            11993688  peak memory footprint"
+    },
+    {
+      "index": 3,
+      "requests": 1,
+      "maximumRssBytes": 23773184,
+      "wallSeconds": 0.01,
+      "raw": "real 0.01\nuser 0.00\nsys 0.00\n            23773184  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                1603  page reclaims\n                  52  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   2  messages sent\n                   2  messages received\n                   0  signals received\n                   0  voluntary context switches\n                  33  involuntary context switches\n           124708244  instructions retired\n            39872971  cycles elapsed\n            12010120  peak memory footprint"
+    },
+    {
+      "index": 4,
+      "requests": 1,
+      "maximumRssBytes": 23773184,
+      "wallSeconds": 0.01,
+      "raw": "real 0.01\nuser 0.00\nsys 0.00\n            23773184  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                1603  page reclaims\n                  52  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   2  messages sent\n                   2  messages received\n                   0  signals received\n                   0  voluntary context switches\n                  35  involuntary context switches\n           124665957  instructions retired\n            39998566  cycles elapsed\n            12026528  peak memory footprint"
+    },
+    {
+      "index": 5,
+      "requests": 1,
+      "maximumRssBytes": 23789568,
+      "wallSeconds": 0.01,
+      "raw": "real 0.01\nuser 0.00\nsys 0.00\n            23789568  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n                1604  page reclaims\n                  52  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   2  messages sent\n                   2  messages received\n                   0  signals received\n                   0  voluntary context switches\n                  33  involuntary context switches\n           124593702  instructions retired\n            40182964  cycles elapsed\n            12026504  peak memory footprint"
+    }
+  ],
+  "scriptSha256": "a426393049a385da2f15abf237f23f32767b465625acd0b89a515840326d8fb2",
+  "grammyVersion": "1.46.0"
+}

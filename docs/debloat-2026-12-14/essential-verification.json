@@ -1,0 +1,150 @@
+{
+  "date": "2026-12-14",
+  "timezone": "Asia/Seoul",
+  "baseline": "0fd9cb13d2ee2623593c54ab3538017a9e658c50",
+  "branch": "debloat/moonshot-20261213",
+  "worktree": "/Users/hanbinnoh/Documents/omp-superagent-debloat",
+  "method": {
+    "extensions": [
+      ".mjs",
+      ".py",
+      ".rs",
+      ".sh",
+      ".sql",
+      ".ts"
+    ],
+    "line_count": "LF bytes plus a nonempty unterminated final line",
+    "source_sha256": "SHA-256 of sorted UTF-8 path + NUL + file SHA-256 + LF records",
+    "inline_rust_tests_included": true,
+    "outside_test_directory_is_not_pure_production": true
+  },
+  "snapshots": [
+    {
+      "label": "original",
+      "ref": "9b831e82b1d773530657f7dc40eecb1fc2b2e719",
+      "files": 607,
+      "lines": 189384,
+      "test_directory_lines": 78228,
+      "source_sha256": "05ce65af5b74783e2f5075b0a07b4e7fbf64415b943673f3cb93a2f60171141a"
+    },
+    {
+      "label": "before_test_debloat",
+      "ref": "0fd9cb13d2ee2623593c54ab3538017a9e658c50",
+      "files": 575,
+      "lines": 169264,
+      "test_directory_lines": 65098,
+      "source_sha256": "fc9b9fa18dea862b543a2d8930224a6c63b56a03274841764bf123e15758c765"
+    },
+    {
+      "label": "working",
+      "ref": null,
+      "files": 427,
+      "lines": 97279,
+      "test_directory_lines": 4858,
+      "source_sha256": "5c8dfb7abf0bf71353ee39d31600b514e261dc6123ac78718fdb362554bd6dbe"
+    }
+  ],
+  "delta": {
+    "authoredLinesRemoved": 71985,
+    "authoredPercent": 42.52823990925418,
+    "testLinesRemoved": 60240,
+    "testPercent": 92.53740514301515,
+    "totalLinesRemoved": 92105,
+    "totalPercent": 48.63399231191653,
+    "remainingToFiftyPercent": 2587
+  },
+  "rustTestSource": {
+    "beforeLines": 23908,
+    "afterLines": 12297,
+    "beforeFunctions": 410,
+    "afterFunctions": 156,
+    "mixedSourceFilesCompared": 20,
+    "productionTokenDifferences": []
+  },
+  "applicationChanges": {
+    "typescriptSrcDiffEmpty": true,
+    "rust": "Only test code/declarations and obsolete fixture comments; cfg(test)-stripped production tokens match the baseline."
+  },
+  "upstream": {
+    "omp": "19.6.0",
+    "ompUrl": "https://github.com/can1357/oh-my-pi/releases/tag/v19.6.0",
+    "superkit": "0.7.0",
+    "superkitUrl": "https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.7.0",
+    "superkitSha256": "e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f"
+  },
+  "finalGate": {
+    "command": "bun run test",
+    "exitCode": 0,
+    "platform": "darwin-arm64",
+    "bun": "1.4.4",
+    "hostOwner": {
+      "pass": 22,
+      "fail": 0,
+      "ignored": 0,
+      "seconds": 1.28
+    },
+    "gateway": {
+      "pass": 134,
+      "fail": 0,
+      "ignored": 0,
+      "seconds": 35.54
+    },
+    "bunSuite": {
+      "pass": 56,
+      "fail": 0,
+      "skip": 0,
+      "files": 17,
+      "assertions": 2277,
+      "seconds": 22.15
+    },
+    "wallSeconds": 68.1,
+    "log": "/tmp/omp-essential-gate-verified.log",
+    "sourceSha256Before": "5c8dfb7abf0bf71353ee39d31600b514e261dc6123ac78718fdb362554bd6dbe",
+    "sourceSha256After": "5c8dfb7abf0bf71353ee39d31600b514e261dc6123ac78718fdb362554bd6dbe"
+  },
+  "ci": {
+    "ordinaryRunnerJobsBefore": 12,
+    "ordinaryRunnerJobsAfter": 1,
+    "sourceRunner": "ubuntu-24.04",
+    "nativeBuilds": "Four platforms on release tags only",
+    "packageInstall": "One Linux npm installation on release tags",
+    "weeklyScheduleRemoved": true,
+    "workflowLinesBefore": 342,
+    "workflowLinesAfter": 288,
+    "actionlint": "1.7.12, exit 0; official archive checksum verified"
+  },
+  "reviewedCorrections": [
+    "Preserved macOS canonical path behavior in the reduced release-stage test.",
+    "Replaced the runtime fake's readonly field mutation with a fresh typed state snapshot.",
+    "Migrated shared fixture process cleanup from the deleted Bun oracle to nativeProcessAlive.",
+    "Aligned the SSH memory fixture's serialized config.path and agent directory with the actual Rust Gateway fixture.",
+    "Asserted the complete interruption-notice plus recovered-answer sequence, one native prompt and no duplicate output.",
+    "Used the explicit original message ID in the typed expected recovery records."
+  ],
+  "earlierGateAttempts": [
+    {
+      "log": "/tmp/omp-essential-gate.log",
+      "exitCode": 1,
+      "result": "Rust 156 pass; Bun 54 pass/2 fixture failures."
+    },
+    {
+      "log": "/tmp/omp-essential-gate-final.log",
+      "exitCode": 1,
+      "result": "Typecheck found nullable expected fixture message IDs; corrected before the verified gate."
+    }
+  ],
+  "hashes": {
+    "package.json": "0bd65799f11f6ad2859464d48fd4b4a50e2fe03f59511a7694313324ec1d0d32",
+    "bun.lock": "f8326413766efa1fd38b5fdbe928e0eca97f938a542e10e73855936b916fd29b",
+    "gateway/Cargo.lock": "8ceadaa7725ea7504c8d6c61c80cafe6122c71e974718f9112b5db19f900f5bd",
+    "host-owner/Cargo.lock": "a3d3de0f1be3b86c33521b31125ef7a73e687ae8999d53723c49231f69518c86",
+    ".github/workflows/ci.yml": "be4728a4d82da4c4b799133e8207d9d49c3f7f4b762bc957a7b73883c308faf0"
+  },
+  "limits": [
+    "This intentionally narrows test scope; it does not claim identical historical coverage.",
+    "Timing describes the reduced test workload, not application latency.",
+    "Local execution validates macOS ARM64. The edited GitHub Actions jobs and four-platform release packaging have not been run remotely.",
+    "Fixtures use actual OMP/SDK and local services; no live messenger or paid-provider verification.",
+    "The cumulative authored-source reduction is 48.63%; the original 50% goal remains 2,587 lines away."
+  ]
+}

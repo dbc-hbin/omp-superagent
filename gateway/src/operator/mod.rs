@@ -1,17 +1,15 @@
 //! One-shot operator REST calls. No daemon, adapter session or listener is started.
-mod discord;
+pub(crate) mod discord;
 mod slack;
 mod telegram;
 
 use std::{
     env, fs::File, io,
     os::{fd::{AsFd, OwnedFd}, unix::{fs::FileTypeExt, net::UnixStream as StdUnixStream}},
-    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use nix::unistd::{Pid, getppid};
-use reqwest::{Client, RequestBuilder, Response, redirect::Policy};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
@@ -21,24 +19,12 @@ use tokio::{
 use crate::commands::catalog;
 
 struct Api {
-    client: Client,
     parent: Pid,
     discord: String,
     telegram: String,
     slack: String,
     bot: String,
     manifest: Option<String>,
-}
-
-impl Api {
-    async fn send(&self, request: RequestBuilder) -> Option<Response> {
-        // The outer lease interrupts requests while pending. Recheck here
-        // too: a fresh request must not start as a prior response completes.
-        if getppid() != self.parent {
-            return None;
-        }
-        request.send().await.ok()
-    }
 }
 
 fn redact(text: &str, secrets: &[&str], websocket: bool) -> String {
@@ -74,15 +60,7 @@ async fn run(op: &str, loopback_port: Option<u16>, request: Value, parent: Pid) 
         .ok()
         .filter(|s| !s.is_empty() && !s.contains(['\r', '\n']))
         .ok_or("Invalid operator bot credential")?;
-    let client = Client::builder()
-        .redirect(Policy::none())
-        .retry(reqwest::retry::never())
-        .no_proxy()
-        .timeout(Duration::from_secs(45))
-        .build()
-        .map_err(|_| "Cannot initialize operator HTTP client")?;
     let mut api = Api {
-        client,
         parent,
         discord: "https://discord.com/api/v10".into(),
         telegram: "https://api.telegram.org".into(),

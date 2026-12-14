@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use reqwest::{RequestBuilder, Url, multipart};
+use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -83,24 +83,25 @@ fn safe_id(value: &str) -> Option<i64> {
 
 struct BotApi<'a> {
     api: &'a Api,
-    endpoint: Url,
+    sdk: crate::sdk::Client,
 }
 
 impl<'a> BotApi<'a> {
-    fn new(api: &'a Api) -> Option<Self> {
-        let mut endpoint = Url::parse(&api.telegram).ok()?;
-        endpoint.path_segments_mut().ok()?.pop_if_empty().push(&format!("bot{}", api.bot));
-        Some(Self { api, endpoint })
+    async fn new(api: &'a Api) -> Option<Self> {
+        let local = api.telegram.starts_with("http://127.0.0.1:").then_some(&api.telegram);
+        let sdk = crate::sdk::Client::start("telegram", json!({"token":api.bot,"testRoot":local})).await.ok()?;
+        Some(Self { api, sdk })
     }
 
-    fn post(&self, method: &str) -> Option<RequestBuilder> {
-        let mut endpoint = self.endpoint.clone();
-        endpoint.path_segments_mut().ok()?.push(method);
-        Some(self.api.client.post(endpoint))
+    async fn request<T: DeserializeOwned>(&self, method: &str, payload: &impl Serialize, file: Option<Value>) -> Option<T> {
+        if nix::unistd::getppid() != self.api.parent { return None; }
+        let args = serde_json::to_value(payload).ok()?;
+        let value = self.sdk.call("api", json!({"method":method,"args":args,"file":file})).await.ok()?;
+        serde_json::from_value(value).ok()
     }
 
     async fn call<T: DeserializeOwned>(&self, method: &str, payload: &impl Serialize) -> Option<T> {
-        receive(self.api, self.post(method)?.json(payload)).await
+        self.request(method, payload, None).await
     }
 
     async fn bot_id(&self, owner: &str) -> Option<i64> {
@@ -116,20 +117,6 @@ impl<'a> BotApi<'a> {
                 && (1..=256).contains(&row.description.encode_utf16().count())
         })).then_some(rows)
     }
-}
-
-async fn receive<T: DeserializeOwned>(api: &Api, request: RequestBuilder) -> Option<T> {
-    #[derive(Deserialize)]
-    struct Envelope<T> {
-        ok: bool,
-        result: T,
-    }
-    let response = api.send(request).await?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let envelope: Envelope<T> = response.json().await.ok()?;
-    envelope.ok.then_some(envelope.result)
 }
 
 async fn owner_scopes<'a>(
@@ -178,7 +165,7 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
             return Err(LANGUAGE);
         }
     }
-    let bot = BotApi::new(api).ok_or(INSPECTION)?;
+    let bot = BotApi::new(api).await.ok_or(INSPECTION)?;
     let bot_id = bot.bot_id(request.owner_id).await.ok_or(INSPECTION)?;
     let scopes = owner_scopes(&bot, &request, owner).await.ok_or(INSPECTION)?;
     let planned: Vec<MenuCommand> = catalog().iter().map(|command| MenuCommand {
@@ -227,18 +214,11 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
 
 async fn avatar(req: &Value, api: &Api) -> Result<Value, &'static str> {
     let owner = req["ownerId"].as_str().ok_or(PROFILE_INSPECTION)?;
-    let bot = BotApi::new(api).ok_or(PROFILE_INSPECTION)?;
+    let bot = BotApi::new(api).await.ok_or(PROFILE_INSPECTION)?;
     let id = bot.bot_id(owner).await.ok_or(PROFILE_INSPECTION)?;
     let image: &[u8] = include_bytes!("../../../assets/superagent-avatar.jpg");
-    let image = multipart::Part::bytes(image)
-        .file_name("superagent-avatar.jpg")
-        .mime_str("image/jpeg")
-        .map_err(|_| PROFILE_INSPECTION)?;
-    let form = multipart::Form::new()
-        .text("photo", r#"{"type":"static","photo":"attach://avatar"}"#)
-        .part("avatar", image);
-    let request = bot.post("setMyProfilePhoto").ok_or(PROFILE_INSPECTION)?;
-    if receive::<bool>(api, request.multipart(form)).await != Some(true) {
+    let file = json!({"field":"photo","name":"superagent-avatar.jpg","data":BASE64_STANDARD.encode(image)});
+    if bot.request::<bool>("setMyProfilePhoto", &json!({}), Some(file)).await != Some(true) {
         return Err(PROFILE_UNRESOLVED);
     }
     let photos: Value = bot.call("getUserProfilePhotos", &json!({ "user_id": id, "limit": 1 }))

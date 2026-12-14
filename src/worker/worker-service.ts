@@ -171,7 +171,7 @@ class WorkerService {
     const lane = this.#lane(ref);
     const observed = this.#receipt(lane);
     const inspection = await inspectWorkerHost(this.#ledger, lane.paths, observed);
-    const { exitGeneration, memorySyncVersion, ...probe } = inspection;
+    const { exitGeneration, ...probe } = inspection;
     // Do not claim ownership or absence for a newer generation unless the current
     // resident was positively released and no different attempt raced this probe.
     if (this.#receipt(lane)?.attempt !== observed?.attempt ||
@@ -233,8 +233,7 @@ class WorkerService {
       ...(memoryLaunch && { memoryLaunchVersion: 1 }),
       ...(memoryProject && { memoryProject }),
       ...(!probe.uncertain && probe.socket && observed?.generation === ref.generation
-        && observed.privateMemoryPrepared && observed.memory?.proof && { memoryPreparedVersion: 1 }),
-      ...(memorySyncVersion === 1 && observed?.generation === ref.generation && { memorySyncVersion }) };
+        && observed.privateMemoryPrepared && observed.memory?.file && { memoryPreparedVersion: 1 }) };
   }
 
   async open(ref: WorkerLaneRef, launch: WorkerLaunch): Promise<{ pid: number }> {

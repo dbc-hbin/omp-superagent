@@ -41,6 +41,9 @@ pub trait Service: Send + Sync {
     async fn stop(&self) -> Result<()>;
     fn finish_stop(&self);
     async fn restart(&self, request: Value) -> std::result::Result<Value, EffectError>;
+    async fn head_engine(&self, _engine: &str) -> std::result::Result<Value, EffectError> {
+        Err(EffectError::rejected("HEAD engine selection is unavailable"))
+    }
     fn run_restart(&self, request_id: &str) -> Result<()>;
 }
 
@@ -115,10 +118,10 @@ impl Hub {
 
     pub(crate) fn retire_head(&self, pid: u32) -> Result<()> {
         let mut state = self.state()?;
-        state.head_epoch = state.head_epoch.checked_add(1).context("Gateway head epoch exhausted")?;
         if state.client.as_ref().is_some_and(|client| client.pid == pid)
             && let Some(client) = state.client.take()
         {
+            state.head_epoch = state.head_epoch.checked_add(1).context("Gateway head epoch exhausted")?;
             client.close();
         }
         Ok(())

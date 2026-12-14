@@ -1,14 +1,6 @@
 mod commands;
 mod exit_receipt;
-mod inventory;
-#[path = "../../native-journal/format.rs"]
-mod journal_format;
-#[path = "../../native-journal/scan.rs"]
-mod journal_scan;
-mod model_journal;
 mod owner;
-mod projection;
-mod recovery_journal;
 mod rpc_chunk;
 mod transport;
 mod wire;

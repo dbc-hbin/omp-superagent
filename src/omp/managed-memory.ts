@@ -51,7 +51,7 @@ export async function effectiveManagedMemory(settings: Settings, writeAgentDir: 
     }
     if (source === "default") {
       const { hasUnresolvedNativeLegacy } = await import("./native-settings");
-      if (await hasUnresolvedNativeLegacy(agentDir)) return { status: "legacy" };
+      if (!settings.getStorage() && await hasUnresolvedNativeLegacy(agentDir)) return { status: "legacy" };
     }
   }
   if (backend !== "off") return { status: "enabled", backend, source, agentDir };

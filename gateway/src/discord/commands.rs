@@ -28,10 +28,17 @@ struct OptionValue {
     value: String,
 }
 
-fn command(data: &Value) -> Option<String> {
+pub(crate) fn command(data: &Value) -> Option<String> {
     let command = ChatCommand::deserialize(data).ok()?;
     if command.kind != 1 {
         return None;
+    }
+    if command.name == "head" {
+        return match command.options.as_slice() {
+            [option] if option.kind == 3 && option.name == "engine"
+                && matches!(option.value.as_str(), "omp" | "agy") => Some(format!("/head {}", option.value)),
+            _ => None,
+        };
     }
     let accepts_argument = discord_accepts_text(&command.name)?;
     match command.options.as_slice() {
@@ -40,7 +47,7 @@ fn command(data: &Value) -> Option<String> {
             Some(crate::commands::repair_invocation(&option.value))
         }
         [option] if accepts_argument && option.kind == 3 && option.name == "text" => {
-            let text = option.value.trim();
+            let text = crate::store::js_trim(&option.value);
             if text.is_empty() {
                 Some(format!("/{}", command.name))
             } else {
@@ -52,6 +59,24 @@ fn command(data: &Value) -> Option<String> {
 }
 
 impl State {
+    pub(super) async fn reconcile_command_menu(&self) -> Result<(), String> {
+        let identity = self.identity.get().ok_or("Discord command identity is unavailable")?;
+        let report = crate::operator::discord::reconcile_commands(
+            crate::operator::discord::CommandRequest {
+                apply: true,
+                startup: true,
+                allowed_guild_ids: self.config.allowed_guild_ids.iter().map(String::as_str).collect(),
+            },
+            &identity.application,
+            self.rest.token(),
+            |request| async { self.rest.response(request).await.ok() },
+        ).await?;
+        if report["status"] == "blocked" {
+            return Err(report["note"].as_str().unwrap_or("Discord command registrations conflict").to_owned());
+        }
+        Ok(())
+    }
+
     pub(super) async fn command_interaction(
         self: &Arc<Self>,
         interaction: &Interaction,

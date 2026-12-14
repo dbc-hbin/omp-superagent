@@ -1,7 +1,7 @@
+import type { Store } from "./storage/store";
+import type { DeferredRoutingQueue } from "./storage/deferred-routing";
 import type { ModelPreset as NativeModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import type { LaneEvidence, LaneReport, LaneWaitTarget } from "./lane/lane-report";
-import type { CronUpdate } from "./cron/cron-jobs";
-import type { ReviewRound } from "./pr/pr-intake-review";
 import type { GroupReply, GroupRequest } from "./group/group-policy";
 import type { StagedResultAttachment } from "./messaging/result-attachment";
 import type { RemotePlacement } from "./worker/worker-wire";
@@ -145,8 +145,8 @@ export interface DiscordPresenceStatus {
   readonly platform: "discord";
   readonly desired: "default" | "online" | "invisible";
   readonly connection: "connected" | "disconnected";
-  /** Last presence written on this authenticated socket, not a Discord UI acknowledgement. */
-  readonly lastSent: "online" | "invisible" | null;
+  /** Last presence submitted to the Discord SDK, not a Discord UI acknowledgement. */
+  readonly lastQueued: "online" | "invisible" | null;
   readonly replayed: boolean;
 }
 
@@ -249,13 +249,6 @@ export interface LaneModel {
   provider: string;
   id: string;
 }
-export const laneFallbackKey = (id: string) => `lane-model:${id}:fallback`;
-export interface LaneFallbackReceipt {
-  readonly sessionId: string;
-  readonly generation: number;
-  readonly hostPid: number;
-  readonly entryId: string;
-}
 export const HEAD_MODEL_CONTROL = "head:model-control";
 export interface HeadModelChange {
   readonly sourceId: string;
@@ -296,8 +289,12 @@ export interface LocalHostIdentity {
   readonly ctimeMs: number;
 }
 
+export type AgentEngine = "omp" | "agy";
+
 export interface Lane {
   id: string;
+  /** Missing only in pre-migration callers; persisted lanes always select an engine. */
+  readonly engine?: AgentEngine;
   title: string;
   route: Route;
   cwd: string;
@@ -309,11 +306,14 @@ export interface Lane {
   /** Null only for pre-selection records awaiting native-state adoption. */
   model: LaneModel | null;
   modelReason: string | null;
+  /** Last verified native selection, for display only; never execution authority. */
+  modelLabel?: string | null;
   /** Preset label at selection time, never a live link to mutable configuration. */
   modelPreset: ModelPreset | null;
   modelPresetSnapshot: LanePresetSnapshot | null;
   workState: WorkState;
   runtimeState: RuntimeState;
+  /** OMP journal path; empty for AGY, whose exact sessionId is owned by ACP. */
   sessionFile: string;
   sessionId: string | null;
   socketPath: string;
@@ -328,7 +328,14 @@ export interface Lane {
 
 export type InputState = "pending" | "submitted" | "done" | "uncertain" | "cancelled";
 export type ActiveInputState = Extract<InputState, "pending" | "submitted" | "uncertain">;
-export const WORKFLOW_NAMES = ["super", "super-plan", "super-loop", "super-run", "super-graph", "super-research", "jevify"] as const;
+/** Current Superkit command and native default keyword. */
+export const SUPERKIT_WORKFLOWS = [
+  ["super-plan", "ultrathink"],
+  ["super-run", "orchestrate"],
+  ["super-graph", "workflowz"],
+  ["super-research", "workflowz"],
+] as const;
+export const WORKFLOW_NAMES = ["super", ...SUPERKIT_WORKFLOWS.map(([name]) => name), "jevify"] as const;
 export type WorkflowName = typeof WORKFLOW_NAMES[number];
 export interface WorkflowChoice {
   name: WorkflowName;
@@ -400,13 +407,17 @@ export interface OutputRecord {
   readonly status?: boolean;
   readonly picker?: HeadPicker;
   readonly resultAttachment?: StagedResultAttachment;
+  /** Engine/model observed for this answer, frozen before messenger delivery. */
+  readonly answerModel?: string;
+  /** Bound lane selection frozen at the final Discord thread's outbox admission. */
+  readonly laneModel?: string;
   text: string;
   state: OutputState;
   remoteId: string | null;
   error: string | null;
 }
 
-export type SettlementOutput = Pick<OutputRecord, "id" | "text" | "picker"> & {
+export type SettlementOutput = Pick<OutputRecord, "id" | "text" | "picker" | "answerModel"> & {
   /** Physically distinct HEAD steers proved to precede this shared answer. */
   readonly headFollowups?: readonly string[];
   /** Controller-only lane failure routing, never derived from output text. */
@@ -440,201 +451,11 @@ export interface ApprovalResolution {
   headSelection?: { readonly reviewId: string; readonly reason: string };
 }
 
-export interface HeadRecoveryDecision {
-  attemptId: string;
-  decision: "release" | "hold";
-  evidenceEntryIds: string[];
-  reason: string;
-}
-
-export interface HeadRecoveryAttempt {
-  attemptId: string;
-  inputId: string;
-  requestId: string;
-  generation: number;
-  sessionId: string;
-  sessionFile: string;
-  hostPid: number;
-  recoveryRequestId: string;
-  promptDigest: string;
-  stopBoundary: string | null;
-  cursor: string | null;
-  boundary: string;
-  evidenceEntryIds: string[];
-  evidenceFingerprint: string;
-  state: "prepared" | "submitted" | "decided" | "settled" | "held";
-  decision?: HeadRecoveryDecision;
-  outcome?: "done" | "cancelled";
-  blocked?: boolean;
-  abandonedByOwner?: true;
-}
-
-export interface HeadRecoveryEffect {
-  id: string;
-  kind: string;
-  state: string;
-}
-
-/** A known failure is terminal; an unrecognized state is not evidence of settlement. */
-export function headRecoveryEffectsSettled(effects: readonly HeadRecoveryEffect[]): boolean {
-  return effects.every(({ state }) => state === "sent" || state === "complete" || state === "failed");
-}
-
-/** Ordered HEAD receipts for owner inputs still waiting for topic routing. */
-export interface DeferredRoutingPort {
-  enqueue(input: Inbound): void;
-  /** Verify an existing deferred receipt and refresh eligible attachment URLs without changing order. */
-  reconcile(input: Inbound): boolean;
-  input(id: string): Inbound | null;
-  has(id: string): boolean;
-  head(conversation: string): string | null;
-  conversations(): readonly string[];
-  priority(conversation: string, includeBare: boolean): Iterable<Inbound>;
-  earlierLaneStops(lane: Pick<Lane, "id" | "route">, beforeId: string): Iterable<Inbound>;
-  hasEarlierMessage(input: Pick<Inbound, "id" | "route">, messageId: string): boolean;
-  /** IDs before this queued receipt, or all currently queued IDs for fresh direct admission. */
-  idsBefore(id: string): readonly string[];
-  remove(id: string): void;
-}
-
-export interface StorePort {
+/** Public ledger surfaces are derived from their sole implementation. */
+export type DeferredRoutingPort = Omit<DeferredRoutingQueue, "choices">;
+export type StorePort = Omit<Store, "deferredRouting"> & {
   readonly deferredRouting: DeferredRoutingPort;
-  /** Typed, noninteractive work on the confirmed bot offer; never valid for ordinary owner intake. */
-  receivePrWork(input: Inbound, target: string | null, round: ReviewRound): boolean;
-  receive(input: Inbound, target: string | null, metadata?: Readonly<Record<string, string>>, workflow?: WorkflowActivation | null): boolean;
-  input(id: string): InputRecord | null;
-  ownerSource(id: string): InputRecord | null;
-  /** Revalidate a report's exact failed admission, actionable owner and operator selection. */
-  laneRecoveryScope(reportId: string): LaneRecoveryScope | null;
-  /** Original parent route for a redirected report or a handoff derived from that report. */
-  reportApprovalSource(id: string): InputRecord | null;
-  /** Exact existing Discord reply thread for a handoff by its authorized parent, if verified. */
-  parentThreadReply(input: InputRecord, source: InputRecord): Route | null;
-  /** Manager handoff's verified reply route, pinned for a parent-origin thread handoff or a joined bound reply. */
-  laneReplyRoute(input: InputRecord, source: InputRecord): Route;
-  /** Exact original owner and authorized delivery route for a topic-owned lane input. */
-  topicDelivery(id: string): { readonly source: InputRecord; readonly route: Route; readonly outputSourceId: string } | null;
-  /** Original file recipient or its exact confirmed child for a remote admission; text routing does not grant file consent. */
-  resultAttachmentDelivery(id: string): ReturnType<StorePort["topicDelivery"]>;
-  /** Whether an unowned dialog could belong to a durable topic admission on this native generation. */
-  hasTopicAdmission(target: string, generation: number): boolean;
-  /** A timely owner choice or stop on the original route is durably admitted by Gateway and still awaiting its head receipt. */
-  hasPendingTopicChoice(input: InputRecord, deadline: number): boolean;
-  /** At expiry, save the automatic pin (empty means current context) only if the same pending question still has no owner choice or Gateway fence. */
-  tryAutoTopicChoice(input: InputRecord, deadline: number, pin: string): boolean;
-  inputs(target?: string, state?: ActiveInputState): InputRecord[];
-  queueStates?(target: string): Pick<InputRecord, "id" | "state">[];
-  hasInput(target: string, state: ActiveInputState): boolean;
-  /** Latest admitted lane run, excluding inputs joined to another run. */
-  latestLaneRun(target: string): InputRecord | null;
-  /** A successful lane run still has an unresolved final report or delivery. */
-  hasPendingLaneResult(target: string): boolean;
-  hasPendingLanePlacement(target: string): boolean;
-  /** Check both transfer endpoints without reading their queued messages or private dialog contents. */
-  hasWorkerMemoryHold(target: string): boolean;
-  /** Optional maintenance must never wait for a competing Gateway writer. */
-  tryWorkerMemoryMeta(keys: string | readonly string[], value: string): boolean;
-  /** An uncertain HEAD input with a nonempty original native-owner record. */
-  hasHeadRecoveryInput(): boolean;
-  /** No automatic head replacement while an original HEAD delivery is unresolved. */
-  hasUnresolvedHeadDelivery(): boolean;
-  /** Any queued or held coordination work makes hibernating the controller unsafe. */
-  hasHeadSleepWork(): boolean;
-  kickoffHold(target: string): KickoffHold | null;
-  /** The first authorized revision on the physical route, even after settlement. */
-  firstAdmittedMessage(route: Route, messageId: string): InputRecord | null;
-  /** A physically later owner message (or revision of this original) was already admitted in this exact topic. */
-  isLateTopicOriginal(source: InputRecord): boolean;
-  /** Exact logical child of a parent reply; unverified evidence must not select a stop target. */
-  repliedParentTopic(route: Route, messageId: string): Lane | "unverified" | null;
-  /** Workspace evidenced by a placed owner message or a confirmed bot reply on this physical route. */
-  repliedTopicWorkspace(route: Route, messageId: string): string | null;
-  /** Exact HEAD lane_start placement, including its confirmed kickoff. */
-  headLanePlacement(sourceId: string): Lane | "unverified" | null;
-  /** Resolve one physical reply without treating its quoted content as identity. */
-  repliedStop(route: Route, messageId: string):
-    | { readonly kind: "lane"; readonly lane: Lane; readonly unplaced: readonly InputRecord[] }
-    | { readonly kind: "workspace"; readonly sourceId: string }
-    | { readonly kind: "sources"; readonly sources: readonly InputRecord[] }
-    | { readonly kind: "unverified" | "unknown" };
-  isDiscordWorkspaceQuestion(route: Route, messageId: string): boolean;
-  hasSlackHistoryChoice(route: Route, number: number, authoredAt: number, excludeSourceId?: string): boolean;
-  sentOutputForMessage(route: Route, messageId: string): OutputRecord | null;
-  /** Actual authorized message IDs in durable admission order; not invocation or edit IDs. */
-  admittedMessageIds(route: Route): Iterable<string>;
-  bindInput(id: string, target: string): void;
-  submit(id: string, requestId: string, generation: number): boolean;
-  /** Reopen the verified lane and submit its goal resume together, without admitting a prompt. */
-  submitGoalResume(input: Inbound, target: string, sourceId: string, owner: {
-    requestId: string; generation: number; sessionId: string; sessionFile: string; cursor: string | null; goalId?: string;
-    scopedWorkOwnerId?: string;
-  }, priorWorkState?: Lane["workState"]): InputRecord;
-  /** Nonterminal native assistant observation; never settles or dispatches its owner. */
-  progress(id: string, generation: number, sessionId: string, eventId: string, text: string, editInPlace?: boolean): boolean;
-  recordLaneReport(id: string, generation: number, sessionId: string, eventId: string, report: LaneReport, observedAt?: number): boolean;
-  resolveLaneWaiting(id: string, generation: number, sessionId: string, kind: "tool" | "approval", nativeId: string): boolean;
-  settle(id: string, state: "done" | "uncertain" | "cancelled", output?: SettlementOutput, headModel?: HeadModelChange, editInPlace?: boolean): boolean;
-  settleCronControl(inputId: string, update: CronUpdate): boolean;
-  resolveLaneInput(controlId: string, laneId: string, inputId: string, output: { readonly id: string; readonly text: string }): boolean;
-  headRecoveryEffects(inputId: string): HeadRecoveryEffect[];
-  prepareHeadRecovery(attempt: HeadRecoveryAttempt): boolean;
-  commitHeadRecovery(expected: HeadRecoveryAttempt, decided: HeadRecoveryAttempt): boolean;
-  queueOutput(output: Omit<OutputRecord, "state" | "remoteId" | "error" | "editOf">): boolean;
-  /** Atomically replace this native Host's outstanding job bindings and enqueue observed results. */
-  saveHeadJobs(bindingKey: string, owners: readonly (readonly [string, string, string])[],
-    outputs?: readonly Pick<OutputRecord, "id" | "sourceId" | "route" | "text">[]): void;
-  recordRestartCheckpointFailure(expectedFence: string, stopBoundary: string | null, failedFence: string,
-    output: Pick<OutputRecord, "id" | "sourceId" | "route" | "text">): boolean;
-  recordHeadHoldNotice(blockerId: string, output: Omit<OutputRecord, "state" | "remoteId" | "error" | "editOf">): boolean;
-  output(id: string): OutputRecord | null;
-  /** Every pending output, including work held by a route's retry fence. */
-  outputs(physicalRoute?: string): OutputRecord[];
-  /** Pending outputs before any future Slack joined retry on their physical route. */
-  deliverableOutputs(physicalRoute?: string): OutputRecord[];
-  claimOutput(id: string, editInPlace?: boolean): boolean;
-  /** Retry only a Slack joined notice known not to have been posted. */
-  deferSlackJoinedOutput(id: string, delayMs: number): boolean;
-  /** Settle a scoped in-flight Slack workspace question, kickoff, or restart ACK from its exact Gateway receipt. */
-  reconcileSlackOutput(id: string): boolean;
-  /** Settle an in-flight Slack joined notice from its exact durable Gateway receipt. */
-  reconcileSlackJoinedOutput(id: string): boolean;
-  finishOutput(id: string, state: "sent" | "uncertain" | "failed" | "pending", remoteId?: string, error?: string): void;
-  createLane(lane: Lane & { model: LaneModel }, sourceId: string): Lane;
-  lane(id: string): Lane | null;
-  laneForRoute(route: Route): Lane | null;
-  lanes(): Lane[];
-  updateLane(id: string, generation: number, patch: Partial<Pick<Lane,
-    "workState" | "runtimeState" | "sessionId" | "pid" | "lastActivityAt" | "result" | "localOwner"
-  >>): boolean;
-  retireLocalLaneHost(expected: Pick<Lane, "id" | "generation" | "pid" | "sessionId" | "socketPath" | "localOwner">, orphan?: LocalHostIdentity): boolean;
-  nextGeneration(id: string, pickerRestoreSourceId?: string): Lane;
-  adoptLaneModel(id: string, generation: number, model: LaneModel, reason: string): boolean;
-  changeLaneModel(id: string, generation: number, expected: LaneModel | null, model: LaneModel, reason: Lane["modelReason"],
-    preset: ModelPreset | null, snapshot: LanePresetSnapshot | null, metadata?: Readonly<Record<string, string>>, operatorSourceId?: string): boolean;
-  recordLaneFallback(id: string, configured: LaneModel, previous: string | null, receipt: LaneFallbackReceipt,
-    notice: Pick<OutputRecord, "id" | "sourceId" | "route" | "text">): boolean;
-  putApproval(approval: Approval, ownerInputId?: string): void;
-  approval(id: string): Approval | null;
-  approvals(target?: string): Approval[];
-  /** No Messenger card or automatic native response for a retired approval or its unresolved admission. */
-  isNativeApprovalHeld(owner: {
-    readonly target: string; readonly generation: number; readonly sessionId: string;
-    readonly input?: { readonly id: string; readonly sessionFile: string };
-  }, approvalId: string): boolean;
-  /** Retired card identities whose original remote dismissal is not yet confirmed. */
-  retiredApprovalDismissals(): string[];
-  /** Consume the one dismissal attempt only when there is an exact remote card receipt. */
-  claimRetiredApprovalDismissal(id: string): Approval | null;
-  finishRetiredApprovalDismissal(id: string): void;
-  resolveApproval(id: string, generation: number, state: "answered" | "cancelled", resolution?: ApprovalResolution): boolean;
-  setApprovalMessage(id: string, remoteId: string): void;
-  recoverDeliveries(): void;
-  getMeta(key: string): string | null;
-  setMeta(key: string, value: string): void;
-  deleteMeta(key: string): void;
-  completeHistoryBoundary(key: string, cursor: string, sequence: string | null): void;
-  close(): void;
-}
+};
 
 export interface DialogResponse {
   value?: string;
@@ -706,8 +527,6 @@ export interface InboundAttachmentReceipt {
 }
 
 export interface Messenger {
-  /** Startup history, when needed, is ordered by the authenticated transport. */
-  readonly managesStartupHistory?: true;
   start(handlers: {
     /** Authenticate first; do not consume inbound events until native approvals are reconciled. */
     ready?: Promise<void>;
@@ -720,11 +539,13 @@ export interface Messenger {
     /** Pin existing cursors before a fresh Gateway opens ordered intake. */
     reserveStartupHistory?(): void;
     /** A sequence identifies an ordered Gateway gap; false reconciles approvals only. */
-    reconnect?(history?: number | false, platform?: HistoryPlatform): Promise<void>;
+    reconnect?(history: number | false, platform?: HistoryPlatform): Promise<void>;
     /** Owned Gateway lifecycle outcome; never a user instruction or model turn. */
     restart?(notice: GatewayRestartNotice): Promise<void>;
   }): Promise<void>;
   send(output: OutputRecord): Promise<string>;
+  /** Display snapshot only; the Gateway owns the private channel and message. */
+  publishDashboard?(text: string): Promise<void>;
   sendGroup?(reply: GroupReply): Promise<string>;
   /** Read-only checks for history and already-admitted bound work do not require a drained Gateway queue. */
   assertRoute?(route: Route, purpose?: "history" | "bound-work"): void | Promise<void>;

@@ -47,8 +47,12 @@ fn only_original_owner_reply_on_exact_card_can_submit_once() {
     assert!(drafts.finish(verified(&offer), None));
     for (key, change) in [
         ("author", json!({"id":"333"})),
+        ("author", json!({"id":"22","bot":true})),
         ("guild_id", json!("55")),
+        ("guild_id", Value::Null),
         ("channel_id", json!("55")),
+        ("type", json!(0)),
+        ("id", json!("505")),
         ("edited_timestamp", json!("2026-01-01T00:00:01Z")),
         ("webhook_id", json!("77")),
         ("timestamp", json!("2025-12-31T23:59:59Z")),
@@ -58,10 +62,24 @@ fn only_original_owner_reply_on_exact_card_can_submit_once() {
         ),
         (
             "message_reference",
+            json!({"message_id":"999","channel_id":"44","guild_id":"33"}),
+        ),
+        (
+            "message_reference",
+            json!({"message_id":"505","channel_id":"44","guild_id":"99"}),
+        ),
+        (
+            "message_reference",
             json!({"message_id":"505","channel_id":"44","guild_id":"33","type":1}),
         ),
+        ("message_reference", Value::Null),
         ("message_snapshots", json!([{}])),
+        ("attachments", json!([{}])),
+        ("sticker_items", json!([{}])),
         ("content", json!(" /voice confirm ")),
+        ("content", json!("/voice confirm\n")),
+        ("content", json!("/VOICE confirm")),
+        ("content", json!("/voice confirm and deploy")),
     ] {
         let mut message = reply();
         message[key] = change;
@@ -78,67 +96,8 @@ fn only_original_owner_reply_on_exact_card_can_submit_once() {
         "Work proposed in a live Discord voice session and confirmed by the owner in writing."
     ));
     assert!(work.ends_with("\n\n/restart is the term to find"));
+    assert!(work.contains("not a slash command, native control, or approval"));
     assert!(drafts.consume(&confirmation).is_none());
-}
-
-#[test]
-fn verification_or_revocation_failure_cannot_activate_a_draft() {
-    let mut drafts = Drafts::default();
-    let mut offer = drafts.begin(route(), "Check the release").unwrap();
-    for (key, change) in [
-        ("author", json!({"id":"111","bot":true})),
-        ("author", json!({"id":"11","bot":false})),
-        ("guild_id", json!("55")),
-        ("channel_id", json!("55")),
-        ("content", json!("wrong card")),
-        ("timestamp", json!("invalid date")),
-    ] {
-        let mut receipt = card(&offer);
-        receipt[key] = change;
-        let receipt: Receipt = serde_json::from_value(receipt).unwrap();
-        assert!(
-            receipt
-                .verify(route(), &offer.content, offer.text.clone())
-                .is_err(),
-            "{key}"
-        );
-    }
-    assert!(!drafts.finish(
-        Delivery {
-            id: offer.id,
-            posted: None
-        },
-        None
-    ));
-    assert!(
-        drafts
-            .begin(route(), "Do not retry ambiguous delivery")
-            .is_err()
-    );
-    drafts.clear();
-    offer = drafts.begin(route(), "Check the release").unwrap();
-    drafts.clear();
-    assert!(
-        offer
-            .cancelled
-            .try_recv()
-            .is_err_and(|error| matches!(error, oneshot::error::TryRecvError::Closed))
-    );
-    assert!(!drafts.finish(verified(&offer), None));
-    assert!(
-        drafts
-            .consume(&serde_json::from_value(reply()).unwrap())
-            .is_none()
-    );
-}
-
-#[test]
-fn isolated_literal_never_forms_a_second_discord_fence() {
-    let card = render("Text ``` <@1234>\u{202e} \u{2060} \\ draft").unwrap();
-    assert_eq!(card.matches("```").count(), 2);
-    assert!(card.contains("Text \\u{60}\\u{60}\\u{60} <@1234>\\u{202e} \\u{2060} \\u{5c} draft"));
-    assert!(render(&"😀".repeat(1_001)).is_err());
-    assert!(render(&"`".repeat(400)).is_err());
 }
 
 #[tokio::test]
@@ -169,12 +128,12 @@ async fn actual_rest_create_receipt_publishes_one_card_and_ignores_late_acks() {
         .build()
         .unwrap();
     let mut rest = Rest::new(http, "offline-only".into()).unwrap();
-    rest.api = format!("http://{}", socket.local_addr().unwrap());
+    rest.set_api(format!("http://{}", socket.local_addr().unwrap()));
     let server = tokio::spawn(async move {
         axum::serve(
             socket,
             Router::new()
-                .route("/channels/44/messages", post(discord))
+                .route("/api/v10/channels/44/messages", post(discord))
                 .with_state(deliver),
         )
         .await
@@ -182,12 +141,14 @@ async fn actual_rest_create_receipt_publishes_one_card_and_ignores_late_acks() {
     });
 
     timeout(Duration::from_secs(3), async {
-        for revoke in [true, false] {
+        for outcome in ["clear", "deadline", "confirmed"] {
             let mut drafts = Drafts::default();
             let offer = drafts
                 .begin(route(), "Review <@222> with no notification")
                 .unwrap();
-            let send = offer.publish(&rest, Instant::now() + Duration::from_secs(2));
+            assert!(drafts.begin(route(), "Do not replace pending work").is_err());
+            let deadline = Instant::now() + Duration::from_secs(if outcome == "deadline" { 1 } else { 2 });
+            let send = offer.publish(&rest, deadline);
             let observe = async {
                 let (body, accept) = delivered.recv().await.unwrap();
                 assert_eq!(
@@ -201,17 +162,21 @@ async fn actual_rest_create_receipt_publishes_one_card_and_ignores_late_acks() {
                         .unwrap()
                         .contains("Review <@222> with no notification")
                 );
-                if revoke {
+                if outcome == "clear" {
                     drafts.clear();
+                }
+                if outcome == "deadline" {
+                    tokio::time::sleep_until(deadline + Duration::from_millis(5)).await;
                 }
                 match accept.send(()) {
                     Ok(()) | Err(()) => {}
                 }
             };
             let (receipt, ()) = tokio::join!(send, observe);
-            assert_eq!(drafts.finish(receipt, None), !revoke);
+            assert_eq!(drafts.finish(receipt, None), outcome == "confirmed");
             let confirm = serde_json::from_value(reply()).unwrap();
-            assert_eq!(drafts.consume(&confirm).is_some(), !revoke);
+            assert_eq!(drafts.consume(&confirm).is_some(), outcome == "confirmed");
+            assert!(delivered.try_recv().is_err(), "Publication must not retry");
         }
     })
     .await

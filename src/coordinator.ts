@@ -1,0 +1,155 @@
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { hostPaths, loadConfigSnapshot } from "./config/config";
+import { parseNativeLaunch } from "./omp/native-launch-profile";
+import type { Store as CoordinatorStore } from "./storage/store";
+import type { Superagent as Coordinator } from "./runtime/controller";
+import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend";
+
+const arguments_ = process.argv.slice(2);
+if (arguments_.length !== 2 || arguments_[0] !== "--config") throw new Error("Usage: coordinator --config <absolute config>");
+const parent = Number(process.env.OMP_SUPERAGENT_COORDINATOR_PARENT_PID);
+if (!Number.isSafeInteger(parent) || parent < 1 || parent !== process.ppid || !process.env.OMP_SUPERAGENT_GATEWAY_TOKEN)
+  throw new Error("Only the owning Gateway may start the coordinator");
+const shutdown = new AbortController();
+const finished = Promise.withResolvers<void>();
+const startupFinished = Promise.withResolvers<void>();
+let runtime: Coordinator | undefined;
+let unownedStore: CoordinatorStore | undefined;
+let runtimeStopping: Promise<void> | undefined;
+let stopping: Promise<void> | undefined;
+let closeTools: (() => Promise<void>) | undefined;
+let closeNative: (() => Promise<void>) | undefined;
+const report = (error: unknown) => console.error("Coordinator:", error instanceof Error ? error.message : String(error));
+const stopRuntime = () => runtime ? runtimeStopping ??= runtime.stop() : Promise.resolve();
+const stop = () => stopping ??= (async () => {
+  shutdown.abort();
+  await startupFinished.promise;
+  const results = await Promise.allSettled([stopRuntime()]);
+  results.push(...await Promise.allSettled([
+    Promise.resolve().then(() => closeTools?.()),
+    Promise.resolve().then(() => closeNative?.()),
+    Promise.resolve().then(() => unownedStore?.close()),
+  ]));
+  for (const result of results) if (result.status === "rejected") { report(result.reason); process.exitCode = 1; }
+  process.stdin.pause();
+  finished.resolve();
+})();
+process.stdin.on("end", () => { void stop(); });
+process.stdin.on("error", () => { void stop(); });
+process.stdin.resume();
+process.on("SIGTERM", () => { void stop(); });
+process.on("SIGINT", () => { void stop(); });
+
+try {
+  const { config, sourceHash } = await loadConfigSnapshot(arguments_[1]!);
+  if (sourceHash !== process.env.OMP_SUPERAGENT_COORDINATOR_CONFIG_SHA256)
+    throw new Error("Gateway configuration changed before coordinator startup");
+  shutdown.signal.throwIfAborted();
+  await parseNativeLaunch([...config.command.slice(1), "--cwd", config.headCwd]);
+  const [{ Store }, { createCoordinatorNative }, { createGatewayMessenger }, { startCoordinatorTools },
+    { Superagent }, { HostConnection }, { DeliveryError }] = await Promise.all([
+    import("./storage/store"), import("./gateway/coordinator-native"), import("./gateway/gateway-client"),
+    import("./gateway/coordinator-tools"), import("./runtime/controller"), import("./omp/host"), import("./messaging/delivery"),
+  ]);
+  shutdown.signal.throwIfAborted();
+  const store = unownedStore = new Store(join(config.stateDir, "coordination.sqlite"));
+  const native = await createCoordinatorNative(config, store, {
+    head: () => {
+      const binding = runtime?.getHeadBinding();
+      return binding?.engine === "omp" ? { sessionId: binding.sessionId, epoch: binding.epoch,
+        service: (operation, args) => runtime!.nativeHeadService(operation, args) } : null;
+    },
+  });
+  closeNative = () => native.close();
+  shutdown.signal.throwIfAborted();
+  const messenger = createGatewayMessenger(config, shutdown.signal);
+  const bridge = await startCoordinatorTools(config, {
+    runtime: () => runtime,
+    currentHead: () => runtime?.getHeadBinding() ?? null,
+    currentAgy: target => runtime?.getAgyMemoryBinding(target) ?? null,
+    memory: (binding, operation, params) => runtime!.agyMemoryTool(binding, operation, params),
+    nativeServices: binding => ({
+      sessionId: binding.sessionId,
+      inspectModels: (selectors, engine) => engine === "agy" ? Promise.resolve(runtime!.inspectAgyModels()) : native.inspectModels(selectors),
+      initializePresets: choices => native.initializePresets(choices),
+    }),
+    authorize: (name, input, sessionId, kind) => {
+      if (!runtime) throw new Error("Coordinator is starting");
+      runtime.authorizeHeadTool(name, input !== null && typeof input === "object" && !Array.isArray(input)
+        ? input as Record<string, unknown> : {}, sessionId, kind);
+    },
+    health: () => runtime?.coordinatorHealth() ?? { ready: false, engine: "omp", busy: false },
+    shutdown: async () => {
+      if (runtime?.coordinatorHealth().busy) throw new DeliveryError("Coordinator is busy or holds uncertain work", "rejected");
+      // Let the HTTP response finish before closing its server.
+      await stopRuntime();
+      setTimeout(() => { void stop(); }, 0);
+    },
+  });
+  closeTools = bridge.close;
+  shutdown.signal.throwIfAborted();
+  let initialAttachment = true;
+  runtime = new Superagent(config, store, messenger, fileURLToPath(new URL("./lane-extension.ts", import.meta.url)), report, {
+    connect: async path => {
+      const initialHead = initialAttachment && path === hostPaths(config, "main").socketPath;
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        shutdown.signal.throwIfAborted();
+        try {
+          const connection = await HostConnection.connectManaged(path);
+          if (initialHead) initialAttachment = false;
+          return connection;
+        } catch (error) {
+          if (!initialHead || Date.now() >= deadline || !(error instanceof Error) || !("code" in error)
+            || !["ENOENT", "ECONNREFUSED"].includes(String(error.code))) throw error;
+          await delay(100, undefined, { signal: shutdown.signal });
+        }
+      }
+    },
+    agyOptions: async (id, epoch) => {
+      const env = runtime!.childEnvironment(id);
+      for (const name of Object.keys(env)) if (name.startsWith("OMP_SUPERAGENT_")) delete env[name];
+      const command = Bun.which("agy");
+      if (!command) throw new Error("Install and authenticate the native AGY CLI before selecting it");
+      bridge.revokeAgyMcp(id);
+      return { command: [command, "acp", "--process-per-session"], env, mcpServers: [bridge.agyMcp(id, epoch)] };
+    },
+    switchHeadEngine: engine => messenger.switchHeadEngine(engine),
+    headReady: () => messenger.reannounceReady(),
+    requestRestart: request => messenger.requestRestart(request),
+    ompModels: () => native.availableModels(),
+    resolvePreset: (name, thinkingContext) => native.presets.resolve(name, thinkingContext),
+    inspectPresets: () => native.presets.inspect(),
+    syncPresetRoles: canWrite => native.presets.syncRoles(store, canWrite, () => native.refreshModels()),
+    presetRolePaths: () => native.presets.watchedPaths(),
+    persistPreset: selection => native.presets.persistSelection(selection),
+    syncWorkerMemory: native.syncWorkerMemory,
+    agyMemory: native.agyMemory,
+    topicMemory: {
+      status: async () => runtime!.headEngine() === "agy" ? native.agyMemory.status()
+        : await runtime!.nativeHeadService("memory_status") as Awaited<ReturnType<MemoryRuntimeContext["status"]>>,
+      search: async query => runtime!.headEngine() === "agy" ? native.agyMemory.search(query)
+        : await runtime!.nativeHeadService("memory_search", { query }) as Awaited<ReturnType<MemoryRuntimeContext["search"]>>,
+    },
+    readHeadQuota: async (failure, sessionId, signal) => {
+      signal.throwIfAborted();
+      if (runtime!.getHeadBinding()?.sessionId !== sessionId) return false;
+      return await runtime!.nativeHeadService("read_quota", { failure }) === true;
+    },
+    reapHeadJobs: async ({ sessionId, sessionFile }) => {
+      if (runtime!.getHeadBinding()?.sessionId !== sessionId) throw new Error("Native HEAD ownership changed");
+      return await runtime!.nativeHeadService("reap_jobs", { sessionFile }) === true;
+    },
+  });
+  unownedStore = undefined;
+  await runtime.start();
+  startupFinished.resolve();
+  await finished.promise;
+} catch (error) {
+  startupFinished.resolve();
+  report(error);
+  process.exitCode = 1;
+  await stop();
+}

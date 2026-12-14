@@ -4,24 +4,29 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 if [[ ${OMP_TEST_ULW_EXTENSION+x} ]]; then
-  echo 'OMP_TEST_ULW_EXTENSION is retired; use OMP_TEST_ULW_PACKAGE with bun run test:ci.' >&2
+  echo 'OMP_TEST_ULW_EXTENSION is retired; use OMP_TEST_ULW_PACKAGE with --installed.' >&2
   exit 2
 fi
 selection=${1-}
 if [[ $# -gt 1 || ( $selection != --installed && ( ${OMP_TEST_COMMAND+x} || ${OMP_TEST_ULW_PACKAGE+x} || ${OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT+x} ) ) ]]; then
-  echo 'Usage: bash scripts/test-omp.sh [release-tag|--latest|--installed]; use bun run test:ci for test input overrides.' >&2
+  echo 'Usage: bash scripts/test-omp.sh [release-tag|--latest|--installed]; use --installed for test input overrides.' >&2
   exit 2
 fi
-if [[ $selection != --installed ]]; then
-  if [[ $selection == --latest ]]; then
-    tag=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
-  else
-    tag=${1-"$(bun --no-env-file -p '"v" + require("./package.json").dependencies["@oh-my-pi/pi-coding-agent"]')"}
-  fi
-  if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "Expected an exact OMP release tag; got '$tag'." >&2
-    exit 2
-  fi
+if [[ ! $selection || $selection == --latest || $selection == --installed ]]; then
+  tag=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
+else
+  tag=$selection # CI shares this exact release with the packaging job.
+fi
+if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Expected an exact OMP release tag; got '$tag'." >&2
+  exit 2
+fi
+export OMP_TEST_EXPECTED_VERSION=${tag#v}
+sdk_mismatch=$(bun --no-env-file -p 'Object.entries(require("./package.json").dependencies).filter(([name, version]) => name.startsWith("@oh-my-pi/") && version !== process.env.OMP_TEST_EXPECTED_VERSION).map(([name, version]) => `${name}@${version}`).join(", ")')
+if [[ $sdk_mismatch ]]; then
+  echo "Selected OMP $tag requires matching SDK dependencies; update $sdk_mismatch." >&2
+  echo "Update with: bun add @oh-my-pi/{pi-ai,pi-catalog,pi-coding-agent,pi-natives,pi-utils}@$OMP_TEST_EXPECTED_VERSION" >&2
+  exit 2
 fi
 unset GH_TOKEN
 directory=$(mktemp -d "${TMPDIR:-/tmp}/omp-sa-test-cli.XXXXXXXX")
@@ -32,20 +37,12 @@ directory=$(cd -- "$directory" && pwd -P)
 # postinstall, without also installing it into the checkout.
 if [[ $selection != --installed ]]; then
   bun install --frozen-lockfile --ignore-scripts
-  bun --no-env-file scripts/prepare-worker-memory.ts
 fi
 if [[ ! ${OMP_TEST_ULW_PACKAGE+x} && ! ${OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT+x} ]]; then
   export OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT="$directory/managed"
   bun --no-env-file scripts/prepare-super.ts --root "$OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT"
 fi
-# The rolling release is a load target, not a fixture for Superkit's internal
-# workflow/prompt assertions. Keep those scenarios on a separate real release.
-behavior=$(OMP_SUPERAGENT_SUPERKIT_TEST_TAG=v0.4.0 \
-  OMP_SUPERAGENT_SUPERKIT_TEST_SHA256=f99a5a8419de677988ff49ad0dcdaead6b38f345e43888740519e5170b998676 \
-  bun --no-env-file scripts/prepare-super.ts --root "$directory/workflow-fixture")
-echo "Prepared pinned Superkit workflow fixture: $behavior"
-export OMP_TEST_SUPERKIT_BEHAVIOR_PACKAGE
-OMP_TEST_SUPERKIT_BEHAVIOR_PACKAGE=$(bun --no-env-file -e 'console.log((await Bun.stdin.json()).packagePath)' <<< "$behavior")
+# Loading and behavior checks use the same selected latest Superkit release.
 unset OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN OMP_SUPERAGENT_SUPERKIT_TEST_TAG OMP_SUPERAGENT_SUPERKIT_TEST_SHA256
 if [[ $selection == --installed ]]; then
   bun run build:native

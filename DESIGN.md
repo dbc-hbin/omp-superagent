@@ -1,11 +1,12 @@
 # omp-superagent architecture
 
-One Gateway serves all configured messengers through one head controller:
+One Gateway serves all configured messengers through one coordinator child:
 Discord, Telegram, Slack and the optional local KakaoTalk bridge. All owners
-are the **same trusted operator**. The shared HEAD model answers ordinary
-unbound requests or delegates them. Ordinary work in a bound topic goes to
-its own native OMP session (a **lane**) and replies return without a HEAD
-model turn. The owner may [revise that work directly](docs/design/execution.md#direct-owner-changes-to-bound-topic-work)
+are the **same trusted operator**. The shared HEAD model handles ordinary owner
+requests, including messages in a bound lane thread. It answers directly or
+delegates explicitly to an independent OMP or local AGY session (a **lane**), reviews
+lane progress and results, and replies in the recorded work conversation.
+The owner may [revise that work through HEAD](docs/design/execution.md#direct-owner-changes-to-bound-topic-work)
 within the selected workspace. [Restricted group rooms](docs/design/messaging.md#restricted-group-rooms)
 have separate, explicit capabilities, not access to the owner's head or lanes.
 This is not a multitenant service or an OS sandbox.
@@ -14,13 +15,16 @@ This is not a multitenant service or an OS sandbox.
   controls, approvals, durable intake, reply delivery and Discord voice.
 - [Execution and coordination](docs/design/execution.md): local and remote lanes,
   Host ownership, models, workflows, monitoring and direct lane coordination.
+- [OMP communication](docs/design/omp-agent-communication.md): native IRC scope.
+- [OMP and AGY engines](docs/design/agy-engines.md): implemented ownership,
+  HEAD switching, ACP execution, management authority and current limits.
 - [Operations (English)](docs/OPERATIONS.en.md) · [운영 가이드 (한국어)](docs/OPERATIONS.md):
   installation, configuration, controls, updates and recovery.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/architecture.svg">
-  <img src="assets/architecture.svg" width="100%" alt="One Gateway connects the messengers to the head controller, which routes bound topics directly and coordinates independent lanes.">
+  <img src="assets/architecture.svg" width="100%" alt="One Gateway connects the messengers to HEAD, which receives owner requests, coordinates independent lanes, and reports their progress and results.">
 </picture>
 
 ## Ownership and source map
@@ -31,25 +35,54 @@ entry points by path.
 | Component | Responsibility | Entry points |
 | --- | --- | --- |
 | CLI and setup | Configuration, credentials, doctor, start/status/stop and one-shot macOS registration. | [CLI](src/cli.ts), [config](src/config/config.ts), [setup](src/operator/setup.ts), [credentials](src/config/credentials.ts), [autostart](src/operator/autostart.ts) |
-| Gateway | One Rust process authenticates the configured adapters, admits intake durably, proxies scoped messenger effects and supervises exactly one head. It never connects to lane RPC or decides work. | [Gateway](gateway/src/main.rs), [server](gateway/src/server.rs), [ingress ledger](gateway/src/store.rs), [client](src/gateway/gateway-client.ts), [adapter hub](gateway/src/adapter.rs) |
-| Head | Its controller owns intake, placement, approval routing and delivery. The shared model handles ordinary unbound requests, explicit `/head` work and manager coordination. It does not review direct bound-topic scope revisions. | [Head extension](src/extension.ts), [runtime](src/runtime/controller.ts), [coordination store](src/storage/store.ts) |
-| Lane | Runs work in its own native session with its own cwd, model and context. Topic answers go through the controller outbox without a shared-model synthesis turn; manager handoffs report to the head. Neither sends directly to a messenger. | [Lane extension](src/lane-extension.ts), [lane reporting](src/lane/lane-report.ts), [role instructions](skills/lane/SKILL.md) |
-| Host | One installed OMP process owns each managed root session. A detached Rust process owns its stdin/stdout and private reconnectable socket; it does not run inference, tools, or supervision policy. | [Host client](src/omp/host.ts), [stdio owner](host-owner/src/main.rs), [SDK helper](src/host-sdk-helper.ts), [native lifecycle extension](src/host-extension.ts) |
+| Gateway | One Rust process authenticates adapters, admits intake durably, proxies scoped messenger effects and owns one Bun coordinator child plus the selected native OMP HEAD lifecycle. Private SDK children carry Slack, Telegram and API voice traffic. | [Gateway](gateway/src/main.rs), [lifecycle](gateway/src/lifecycle.rs), [coordinator supervision](gateway/src/lifecycle/coordinator.rs), [ingress ledger](gateway/src/store.rs), [adapter hub](gateway/src/adapter.rs) |
+| Coordinator | Owns one application Store/runtime, placement, approvals, schedules, engine selection and delivery. Its lifetime survives HEAD engine changes; its event client remains attached to Gateway. | [Entrypoint](src/coordinator.ts), [runtime](src/runtime/controller.ts), [coordination store](src/storage/store.ts), [Gateway client](src/gateway/gateway-client.ts) |
+| HEAD | OMP or AGY receives ordinary owner work on every route, explicitly assigns or steers lanes, and synthesizes their progress and results. Native OMP tools and AGY MCP tools invoke the same coordinator handlers. | [OMP hooks/client](src/extension.ts), [tool definitions](src/head-tools.ts), [management bridge](src/gateway/coordinator-tools.ts) |
+| Lane | Keeps its own engine, native session, cwd, model and context. Public observations and final reports enter HEAD's review path; native permissions retain their original approval scope. OMP supports local/SSH lanes; AGY lanes are local. | [OMP lane extension](src/lane-extension.ts), [AGY runtime](src/runtime/agy.ts), [lane reporting](src/lane/lane-report.ts), [role instructions](skills/lane/SKILL.md) |
+| Host | One installed OMP process owns each managed root session. A detached Rust process owns its stdin/stdout and private reconnectable socket; it does not run inference, tools, or supervision policy. | [Host client](src/omp/host.ts), [RPC owner](host-owner/src/owner.rs), [process lifecycle](host-owner/src/owner/lifecycle.rs), [SDK helper](src/host-sdk-helper.ts), [native extension](src/host-extension.ts) |
 
-OMP owns transcripts, tools, goals, children, provider auth and execution
-records. Gateway and head independently connect to `coordination.sqlite` for
+Within the coordinator, [command parsing](src/runtime/head-commands.ts), [native status formatting](src/runtime/native-status.ts),
+and [Gateway-ordered history](src/runtime/messenger-history.ts) have separate modules; execution custody stays in the controller.
+The store shares [immutable inbound rules](src/storage/inbound.ts) with its deferred queue and keeps
+[schema and compatibility migrations](src/storage/migrations.ts) separate from ordinary ledger operations.
+[Static PR isolation](src/pr/native-review.ts) remains a native-session guard.
+[Repair preparation](gateway/src/lifecycle/repair_launch.rs) owns private profiles and startup errors;
+[repair sessions](gateway/src/lifecycle/repair_session.rs) own authenticated conversation and process custody.
+
+OMP and AGY own their native transcripts, tools, children, provider auth and execution
+records. Gateway and coordinator independently connect to `coordination.sqlite` for
 intake, receipts, topic bindings, lanes, approvals and delivery outcomes; it
 is not another transcript. Their Unix sockets under the canonical `stateDir`
 are instance-owned, not a general RPC proxy. [Management tools](docs/design/execution.md#management-tools)
 belong to their managed roots, never native children or ordinary OMP sessions.
+AGY result attachments use the existing staging/delivery path with exact ACP
+session/source receipts. Restricted AGY PR/failure observations use deterministic
+reports, and internal lane questions retain their original owner card; these
+sources cannot authorize an unrestricted native turn. AGY activity is retained in
+the configured HEAD Mnemopi banks through the public OMP memory SDK. AGY HEAD and
+lanes can search and read those banks through session-bound MCP tools; storage,
+indexing and secret redaction stay native. See [engine limits and verification](docs/design/agy-engines.md).
 
-The Bun CLI is not a second resident Gateway. Command registration and
-confirmed avatar setup use a one-shot Rust REST client with only the required
-credentials; loss of the CLI's private pipe stops further requests, not a
-write already sent. An unreceipted write stays uncertain. Neither operation
-starts a daemon or bot. The packaged native launcher constructs only configured
+Explicit command registration and confirmed avatar setup use the platform SDK
+through a one-shot native operator with only the required credentials; loss of
+the CLI's private pipe stops further requests, not a write already sent. An
+unreceipted write stays uncertain. Neither operator command starts a daemon or
+bot. Discord startup also runs the same registrar once in the background to
+reconcile its owned slash menu, while preserving unrelated global commands and
+guild conflicts. Its private `sa-dashboard` board uses existing lifecycle and
+schedule observations without waking HEAD or dispatching model work.
+The packaged native launcher constructs only configured
 transports. Its short-lived config reader reuses the CLI parser without OMP
 or messenger SDKs; session recovery and preset validation use public OMP APIs.
+
+Twilight owns Discord Gateway, REST rate limits and permission calculation;
+Songbird owns Discord voice transport and encryption. Slack's official SDK and
+grammY own their platform connections and APIs. OpenAI's official Live SDK owns
+API voice connection and events. Bun SDK children run the packaged source with
+the matching locked dependencies and a private parent pipe. Unexpected child
+exit never retries an uncertain outbound call. Native route identity, admission
+transactions and confirmed delivery remain application data because the SDKs
+do not share that ledger. See the [feature ownership audit](docs/debloat-sdk-surface-2026-12-13.md).
 
 ## Startup, readiness, and shutdown
 
@@ -58,24 +91,27 @@ or messenger SDKs; session recovery and preset validation use public OMP APIs.
    presence; it does not authenticate or write memory settings. Confirmed setup
    may update Discord/Telegram avatars and apply the disclosed [native memory fallback](docs/design/execution.md#native-memory-preflight).
 2. `start` starts or reuses the Gateway that holds the lifetime lock. It
-   authenticates the configured adapters and supervises one designated head.
-   It removes messenger secret variables from managed Hosts; this is not
+   authenticates adapters and starts the sole coordinator. The selected engine
+   supplies HEAD; Gateway launches a native OMP HEAD only when OMP is selected.
+   It removes messenger secret variables from engine children; this is not
    isolation from the OS user.
    Hosts verify the [managed integration](docs/design/execution.md#managed-omp-superkit-integration)
    in their actual root session before exposing a socket. Loading it is not
    [workflow selection](docs/design/execution.md#workflow-selection).
-3. `gateway.ready` (transport), `gateway.admissionReady` (initial native approval
-   reconciliation), and `head.ready` (live, controller ready, presets initialized)
+3. `gateway.ready` (transport), `gateway.admissionReady` (initial approval
+   reconciliation), and `head.ready` (current native binding ready; OMP presets initialized)
    are separate. After the initial barrier the Gateway can keep admitting input
    without HEAD. A connected controller alone isn't ready; `gateway.unresolvedEvents`
    shows held ingress. [Admission is not execution or delivery.](docs/design/messaging.md#durable-admission-and-recovery)
-4. Reconnect only to the matching native PID, session ID/file and owned socket.
+4. OMP reconnects only to the matching native PID, session ID/file and owned socket.
    Replace only after both the native process and its stdio owner have exited;
    unlink only the owned stale inode. Uncertain ownership or admission holds
    readiness, not permission to open a second writer, drop queued work or
-   replay an effect.
-5. Detach is not stop. `stop main` requests safe shutdown of Gateway and head,
-   not all lanes. Explicit stop fences older restart attempts even if a busy
+   replay an effect. AGY reopens its recorded native session through advertised
+   ACP resume/load; replayed history is not new output or execution authority.
+5. Detach is not stop. `stop main` requests safe shutdown of Gateway, coordinator
+   and HEAD. Active or uncertain coordinator-owned AGY work holds shutdown;
+   independent OMP lane Hosts keep their owners. Explicit stop fences older restart attempts even if a busy
    Host refuses shutdown. [macOS login registration](docs/OPERATIONS.en.md#registering-macos-login-autostart)
    is one-shot, not a second supervisor; there is no Linux service installer or
    Windows support.
@@ -86,10 +122,19 @@ Host and Gateway before replacing files. A shutdown ACK or a missing socket
 is not proof. Restore only previously running Gateways, including those whose
 HEAD was positively sleeping. The runbook covers the 0.1.10 helper boundary.
 
+### HEAD engine selection
+
+`/head omp` and `/head agy` queue an idle HEAD engine change. `/head` accepts only
+an engine; ordinary messages already reach HEAD. Discord registers a required
+engine option with native OMP/AGY choices. New lanes default to OMP; AGY requires the
+original owner's explicit selection. Existing lanes retain their engine, session
+and workspace. AGY uses native ACP model/thinking options; OMP presets, fast tier
+and manual compaction remain OMP controls. See [engine implementation](docs/design/agy-engines.md).
+
 ### Idle HEAD hibernation
 
-`headIdleMs` (default 30 minutes; `0` disables) parks a fully idle HEAD, not
-the Gateway or a lane. [Host budgeting](docs/design/execution.md#execution-budget-and-host-lifecycle)
+`headIdleMs` (default 30 minutes; `0` disables) parks a fully idle OMP HEAD.
+Gateway and its coordinator remain resident. [Host budgeting](docs/design/execution.md#execution-budget-and-host-lifecycle)
 is separate. Unloaded lanes need not start; resident or unverified lanes,
 scheduled work, approvals, deliveries or other controller obligations block
 sleep. If high-context rotation is also due and eligible, rotation wins.
@@ -115,7 +160,7 @@ does not reorder the inbox or replay effects.
 
 ### Idle head rotation
 
-[Rotation](gateway/src/lifecycle/rotation.rs) replaces only the designated head,
+[Rotation](gateway/src/lifecycle/rotation.rs) replaces only the designated OMP HEAD,
 after at least 30 continuous idle minutes and known native context usage of at
 least 50%. Both Host and runtime recheck eligibility just before shutdown:
 pending ingress, approvals, goals, children, deliveries, scheduled work and
@@ -132,8 +177,10 @@ Operator stop supersedes rotation. See `head.rotation.stage` in `omp-sa status`.
 
 ### Explicit restart
 
-Authenticated `/restart` can replace **Gateway and head**, not lanes, even if
-HEAD is busy. It is not a model turn. See the [operator procedure](docs/OPERATIONS.en.md#status-context-usage-and-stopping-work)
+Authenticated `/restart` with OMP HEAD replaces **Gateway, coordinator and OMP HEAD**,
+while independent OMP lane Hosts remain running. Active or unresolved AGY work
+holds this operation. With AGY HEAD, use operator stop/start after work settles
+to reopen the exact saved AGY session. It is not a model turn. See the [operator procedure](docs/OPERATIONS.en.md#status-context-usage-and-stopping-work)
 for platform commands, checkpoints, refusals and readiness.
 
 - **Checkpoint:** Fence dispatch. Bind the original owner input, its confirmed
@@ -165,8 +212,8 @@ for platform commands, checkpoints, refusals and readiness.
 
 ## Stock OMP and verification scope
 
-The [package manifest](package.json) pins the published SDK to **19.4.1**, with
-upstream [v19.4.1 source](https://github.com/can1357/oh-my-pi/commit/4d358eb90b1805528527240c7819dfe32edd3263).
+The [package manifest](package.json) pins the published SDK to **19.6.0**, with
+upstream [v19.6.0 source](https://github.com/can1357/oh-my-pi/tree/v19.6.0).
 That pin is not a CLI version allowlist. [CLI inspection](src/omp/installed-omp.ts)
 checks CLI identity, public `rpc-ui`, resume, extension and model flags, and the
 advertised process interface. A process reuses an inspection only while the

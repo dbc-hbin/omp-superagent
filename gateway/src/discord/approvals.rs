@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use reqwest::Method;
+use twilight_http::request::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock};
@@ -11,7 +11,7 @@ use crate::native_dialog::Dialog;
 
 use super::model::{RemoteMessage, Route, snowflake};
 use super::outputs::{OUTPUT_SEND_BUDGET, nonce};
-use super::rest::{Lookup, Rest, broken, no_mentions};
+use super::rest::{Lookup, broken, no_mentions};
 use super::{Effect, EffectError, State, cards, dialogs};
 
 #[derive(Default)]
@@ -219,7 +219,7 @@ impl State {
             }
             payload.edit();
             let result: RemoteMessage =
-                Rest::response(payload.apply(self.rest.request(Method::PATCH, &path))).await?;
+                self.rest.response(payload.apply(self.rest.request(Method::Patch, &path))).await?;
             if !valid_card(&result, route, id, token) {
                 return Err(broken(
                     "Discord edited approval card identity could not be verified",
@@ -228,10 +228,10 @@ impl State {
             return Ok(id.to_owned());
         }
         payload.create(nonce);
-        let message: RemoteMessage = Rest::response(
+        let message: RemoteMessage = self.rest.response(
             payload.apply(
                 self.rest
-                    .request(Method::POST, &format!("channels/{}/messages", channel.id)),
+                    .request(Method::Post, &format!("channels/{}/messages", channel.id)),
             ),
         )
         .await?;
@@ -299,9 +299,9 @@ impl State {
                 if remote.components.is_empty() {
                     return Ok(());
                 }
-                Rest::empty(
+                self.rest.empty(
                     self.rest
-                        .request(Method::PATCH, &path)
+                        .request(Method::Patch, &path)
                         .json(&json!({ "components": [], "allowed_mentions": no_mentions() })),
                 )
                 .await

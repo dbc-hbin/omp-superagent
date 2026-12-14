@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-13",
+  "timezone": "Asia/Seoul",
+  "repository": "/Users/hanbinnoh/Documents/omp-superagent-debloat",
+  "branch": "debloat/moonshot-20261213",
+  "scope": {
+    "extensions": [
+      ".ts",
+      ".rs",
+      ".py",
+      ".sh",
+      ".mjs",
+      ".sql"
+    ],
+    "includes": "Git-tracked source and new source in this change; inline Rust tests included.",
+    "excludes": "Documentation, lockfiles, generated artifacts, dependencies, ordinary JSON/YAML configuration.",
+    "lines": "Python bytes.splitlines()",
+    "hash": "SHA-256 over sorted relative path + NUL + raw file bytes + NUL"
+  },
+  "snapshots": [
+    {
+      "label": "original",
+      "ref": "9b831e82b1d773530657f7dc40eecb1fc2b2e719",
+      "files": 607,
+      "lines": 189384,
+      "sha256": "da85551d57d831ac201df704d71c05fc2ea4cd09a9d6f28b7d17afcaf1531d0e",
+      "test_lines": 78228,
+      "non_test_directory_lines": 111156
+    },
+    {
+      "label": "turn-start",
+      "ref": "6742fde9f3bcb8d73ed03223f8ff9a715f67b16d",
+      "files": 589,
+      "lines": 177739,
+      "sha256": "da199e152f971dcf847b31d87458e5531476077c98dd4852d7afbca9a9bf66c9",
+      "test_lines": 66931,
+      "non_test_directory_lines": 110808
+    },
+    {
+      "label": "working",
+      "ref": null,
+      "files": 589,
+      "lines": 175782,
+      "sha256": "f379bd89cdb71a48b96e37f3c261a54a96e09316592d2f5d86c461222f2601cc",
+      "test_lines": 65963,
+      "non_test_directory_lines": 109819
+    }
+  ],
+  "change": {
+    "turn_reduction": 1957,
+    "cumulative_reduction": 13602,
+    "cumulative_percent": 7.18223292358383,
+    "target_percent": 50,
+    "target_lines": 94692,
+    "lines_above_target": 81090,
+    "conservative_inherited_executable_json_lines": 149,
+    "conservative_cumulative_percent": 7.103556794660584
+  }
+}

@@ -18,15 +18,9 @@ use crate::{
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 
-pub(super) type WireResult<T> = Result<T, Fault>;
+pub(super) type WireResult<T> = Result<T, EffectError>;
 
-pub(super) struct Fault {
-    message: String,
-    certainty: &'static str,
-    retry_after_ms: Option<u64>,
-}
-
-impl Fault {
+impl EffectError {
     pub(super) fn is_rejected(&self) -> bool {
         self.certainty == "rejected"
     }
@@ -40,27 +34,13 @@ impl Fault {
     }
 }
 
-impl From<EffectError> for Fault {
-    fn from(error: EffectError) -> Self {
-        Self {
-            message: error.message,
-            certainty: error.certainty,
-            retry_after_ms: error.retry_after_ms,
-        }
-    }
-}
-
-impl From<anyhow::Error> for Fault {
+impl From<anyhow::Error> for EffectError {
     fn from(error: anyhow::Error) -> Self {
         if let Some(error) = error.downcast_ref::<AuthorityError>() {
             return rejected(error.0);
         }
         if let Some(error) = error.downcast_ref::<EffectError>() {
-            return Self {
-                message: error.message.clone(),
-                certainty: error.certainty,
-                retry_after_ms: error.retry_after_ms,
-            };
+            return error.clone();
         }
         // Do not return native/SQLite/transport error details from a generic
         // failure. These may contain paths or private provider data.
@@ -69,20 +49,12 @@ impl From<anyhow::Error> for Fault {
     }
 }
 
-pub(super) fn rejected(message: impl Into<String>) -> Fault {
-    Fault {
-        message: message.into(),
-        certainty: "rejected",
-        retry_after_ms: None,
-    }
+pub(super) fn rejected(message: impl Into<String>) -> EffectError {
+    EffectError::rejected(message)
 }
 
-pub(super) fn uncertain(message: impl Into<String>) -> Fault {
-    Fault {
-        message: message.into(),
-        certainty: "uncertain",
-        retry_after_ms: None,
-    }
+pub(super) fn uncertain(message: impl Into<String>) -> EffectError {
+    EffectError::uncertain(message)
 }
 
 pub(super) fn object(value: &Value) -> WireResult<&Map<String, Value>> {
@@ -187,12 +159,35 @@ async fn dispatch(hub: &Arc<Hub>, finish: OnFinish, request: Request) -> WireRes
         return Err(rejected("Invalid Gateway request"));
     };
     match endpoint {
+        "/head/engine" => {
+            hub.state()?.controller(revision)?;
+            hub.service.authorize_head(pid).await?;
+            let engine = data.get("engine").and_then(Value::as_str)
+                .filter(|engine| data.len() == 1 && matches!(*engine, "omp" | "agy"))
+                .ok_or_else(|| rejected("Invalid HEAD engine selection"))?.to_owned();
+            let service = Arc::clone(&hub.service);
+            let (send, selected) = oneshot::channel();
+            drop(hub.effects.spawn(async move { drop(send.send(service.head_engine(&engine).await)); }));
+            let value = selected.await.map_err(anyhow::Error::from)??;
+            return Ok(Json(json!({"ok": true, "value": value})).into_response());
+        }
         "/ready" => {
             hub.service.controller_ready(pid, revision).await?;
             hub.mark_ready(revision)?;
         }
         "/receipt" => hub.receipt(revision, &data)?,
         "/detach" => hub.detach(revision)?,
+        "/dashboard" => {
+            let text = data.get("text").and_then(Value::as_str)
+                .filter(|text| text.len() <= 16 * 1024)
+                .ok_or_else(|| rejected("Invalid dashboard snapshot"))?;
+            let mut state = hub.state()?;
+            let client = state.controller(revision)?;
+            if !client.connected() || !client.ready {
+                return Err(rejected("Dashboard controller is not ready"));
+            }
+            hub.adapters.dashboard(text)?;
+        }
         "/route" | "/history/route" => {
             hub.assert_route(revision, &data, endpoint == "/route").await?;
         }
@@ -252,13 +247,13 @@ async fn read_json(body: Body) -> WireResult<Value> {
             }
             match cause.source() {
                 Some(source) => cause = source,
-                None => break Fault::from(anyhow::Error::new(error)),
+                None => break EffectError::from(anyhow::Error::new(error)),
             }
         }
     })?;
     // Node decodes socket bytes via Buffer.toString("utf8") before JSON.parse.
     serde_json::from_str(&String::from_utf8_lossy(&bytes))
-        .map_err(|error| Fault::from(anyhow::Error::new(error)))
+        .map_err(|error| EffectError::from(anyhow::Error::new(error)))
 }
 
 impl Hub {

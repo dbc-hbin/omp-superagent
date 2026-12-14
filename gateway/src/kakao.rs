@@ -1,7 +1,8 @@
 //! KakaoTalk transport through an operator-run local Kakao bridge.
 //!
-//! KakaoTalk has no bot API. A separate bridge that the operator runs owns the
-//! logged-in Kakao session; this adapter never logs in and never contacts Kakao.
+//! The configured personal-chat bridge owns its logged-in Kakao session. The
+//! separate Kakao Bot API uses different bot credentials and conversation IDs;
+//! this adapter never logs in and never contacts Kakao.
 //! It reads owner messages that the bridge has already routed to Superagent from
 //! a loopback inbox and writes replies through a bridge endpoint fixed to the
 //! owner's one-to-one chat. The wire contract is docs/kakao-bridge-protocol.md.
@@ -256,128 +257,80 @@ pub(crate) fn chunks(text: &str, limit: usize) -> Vec<String> {
     out
 }
 
-/// Convert Markdown to KakaoTalk plain text: no emphasis, code marks, headings,
-/// fences or tables; bullets become "• "; links become "text url".
+/// Render Kakao's plain-text layout from the SDK's CommonMark events.
 pub(crate) fn plain_text(text: &str) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for raw in text.lines() {
-        let trimmed = raw.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            continue;
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    fn newline(out: &mut String, count: usize) {
+        if !out.is_empty() {
+            let present = out.chars().rev().take_while(|ch| *ch == '\n').count();
+            out.extend(std::iter::repeat_n('\n', count.saturating_sub(present)));
         }
-        // Table separator rows (|---|:--:|) carry no content.
-        if trimmed.starts_with('|')
-            && trimmed.chars().all(|ch| matches!(ch, '|' | '-' | ':' | ' ' | '\t'))
-        {
-            continue;
-        }
-        let indent = raw.len() - trimmed.len();
-        let mut line = trimmed.to_owned();
-        // Headings and quotes.
-        let hashes = line.chars().take_while(|ch| *ch == '#').count();
-        if hashes > 0 && hashes <= 6 && line[hashes..].starts_with(' ') {
-            line = line[hashes + 1..].to_owned();
-        }
-        if let Some(rest) = line.strip_prefix("> ") {
-            line = rest.to_owned();
-        } else if line == ">" {
-            line.clear();
-        }
-        // Horizontal rules.
-        if line.len() >= 3 && line.chars().all(|ch| matches!(ch, '-' | '*' | '_' | ' ')) {
-            continue;
-        }
-        // Bullets and task boxes.
-        for bullet in ["- [ ] ", "- [x] ", "* [ ] ", "* [x] ", "- ", "* ", "+ "] {
-            if let Some(rest) = line.strip_prefix(bullet) {
-                line = format!("• {rest}");
-                break;
-            }
-        }
-        // Table rows become " / "-joined cells.
-        if line.starts_with('|') && line.ends_with('|') && line.len() > 1 {
-            line = line[1..line.len() - 1]
-                .split('|')
-                .map(str::trim)
-                .filter(|cell| !cell.is_empty())
-                .collect::<Vec<_>>()
-                .join(" / ");
-        }
-        let line = inline_plain(&line);
-        let pad = if indent >= 2 && line.starts_with('•') { "  " } else { "" };
-        lines.push(format!("{pad}{line}"));
     }
-    // Collapse 3+ blank lines into one blank line.
     let mut out = String::new();
-    let mut blanks = 0;
-    for line in lines {
-        if line.trim().is_empty() {
-            blanks += 1;
-            if blanks > 1 {
-                continue;
+    let mut lists: Vec<Option<u64>> = Vec::new();
+    let mut links = Vec::new();
+    let mut cells = 0;
+    let mut item_prefix = false;
+    let mut code_block = false;
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match event {
+            Event::Start(tag @ (Tag::Paragraph | Tag::Heading { .. } | Tag::CodeBlock(_) | Tag::BlockQuote(_) | Tag::Table(_))) => {
+                code_block = matches!(tag, Tag::CodeBlock(_));
+                if !item_prefix {
+                    let breaks = text[..range.start].chars().rev().take_while(|ch| ch.is_whitespace())
+                        .filter(|ch| *ch == '\n').count().clamp(1, 2);
+                    newline(&mut out, breaks);
+                }
             }
-        } else {
-            blanks = 0;
+            Event::Start(Tag::List(start)) => {
+                let breaks = text[..range.start].chars().rev().take_while(|ch| ch.is_whitespace())
+                    .filter(|ch| *ch == '\n').count().clamp(1, 2);
+                newline(&mut out, breaks);
+                lists.push(start);
+            }
+            Event::Start(Tag::Item) => {
+                newline(&mut out, 1);
+                out.push_str(&"  ".repeat(lists.len().saturating_sub(1)));
+                match lists.last_mut() {
+                    Some(Some(number)) => { out.push_str(&format!("{number}. ")); *number += 1; }
+                    _ => out.push_str("• "),
+                }
+                item_prefix = true;
+            }
+            Event::End(TagEnd::List(_)) => { lists.pop(); newline(&mut out, 1); }
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::BlockQuote(_)
+                | TagEnd::Item | TagEnd::Table | TagEnd::TableHead | TagEnd::TableRow) => {
+                item_prefix = false;
+                code_block = false;
+                newline(&mut out, 1);
+            }
+            Event::Start(Tag::TableHead | Tag::TableRow) => cells = 0,
+            Event::Start(Tag::TableCell) => { if cells > 0 { out.push_str(" / "); } cells += 1; }
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => links.push((out.len(), dest_url)),
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                if let Some((start, url)) = links.pop() {
+                    if out[start..] != *url {
+                        if out.len() > start { out.push(' '); }
+                        out.push_str(&url);
+                    }
+                }
+            }
+            Event::Text(value) => {
+                item_prefix = false;
+                // Kakao can interpret an ordinary Korean range as strikethrough.
+                if code_block || links.last().is_some_and(|(_, url)| url == &value) { out.push_str(&value); }
+                else { out.push_str(&value.replace('~', "∼")); }
+            }
+            Event::Code(value) | Event::Html(value) | Event::InlineHtml(value) => {
+                item_prefix = false;
+                out.push_str(&value);
+            }
+            Event::SoftBreak | Event::HardBreak | Event::Rule => newline(&mut out, 1),
+            _ => {}
         }
-        out.push_str(line.trim_end());
-        out.push('\n');
     }
     out.trim().to_owned()
-}
-
-fn inline_plain(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        // [text](url) and ![alt](url)
-        if ch == '[' || (ch == '!' && chars.get(i + 1) == Some(&'[')) {
-            let start = if ch == '!' { i + 1 } else { i };
-            if let Some(close) = chars[start + 1..].iter().position(|c| *c == ']').map(|p| start + 1 + p)
-                && chars.get(close + 1) == Some(&'(')
-                && let Some(end) = chars[close + 2..].iter().position(|c| *c == ')').map(|p| close + 2 + p)
-            {
-                let label: String = chars[start + 1..close].iter().collect();
-                let url: String = chars[close + 2..end].iter().collect();
-                let label = inline_plain(&label);
-                if label.is_empty() || label == url {
-                    out.push_str(&url);
-                } else {
-                    out.push_str(&format!("{label} {url}"));
-                }
-                i = end + 1;
-                continue;
-            }
-        }
-        // Emphasis/code markers. A single "~" is a range ("3~4잔"), not strikethrough; only "~~" is dropped.
-        if matches!(ch, '*' | '`') {
-            i += 1;
-            continue;
-        }
-        if ch == '~' {
-            if chars.get(i + 1) == Some(&'~') {
-                i += 2;
-                continue;
-            }
-            out.push('∼');
-            i += 1;
-            continue;
-        }
-        if ch == '_' {
-            let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
-            let next = chars.get(i + 1).copied();
-            let wordy = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric());
-            // Keep snake_case; drop _emphasis_ markers at word edges.
-            if !(wordy(prev) && wordy(next)) {
-                i += 1;
-                continue;
-            }
-        }
-        out.push(ch);
-        i += 1;
-    }
-    out
 }
 
 /// Read at most `limit` bytes of a bridge body; a larger body is a contract violation.

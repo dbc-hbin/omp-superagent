@@ -1,0 +1,83 @@
+{
+  "base": "9b831e82b1d773530657f7dc40eecb1fc2b2e719",
+  "before": {
+    "files": 607,
+    "lines": 189384,
+    "nonblank": 179018,
+    "groups": {
+      "gateway": {
+        "files": 225,
+        "lines": 58371,
+        "nonblank": 54685
+      },
+      "host-owner": {
+        "files": 32,
+        "lines": 11026,
+        "nonblank": 10416
+      },
+      "native-journal": {
+        "files": 4,
+        "lines": 396,
+        "nonblank": 369
+      },
+      "scripts": {
+        "files": 12,
+        "lines": 1408,
+        "nonblank": 1330
+      },
+      "src": {
+        "files": 146,
+        "lines": 39955,
+        "nonblank": 37963
+      },
+      "test": {
+        "files": 188,
+        "lines": 78228,
+        "nonblank": 74255
+      }
+    }
+  },
+  "after": {
+    "files": 609,
+    "lines": 188148,
+    "nonblank": 177920,
+    "groups": {
+      "gateway": {
+        "files": 229,
+        "lines": 58858,
+        "nonblank": 55155
+      },
+      "host-owner": {
+        "files": 32,
+        "lines": 10873,
+        "nonblank": 10271
+      },
+      "native-journal": {
+        "files": 4,
+        "lines": 396,
+        "nonblank": 369
+      },
+      "scripts": {
+        "files": 15,
+        "lines": 1620,
+        "nonblank": 1539
+      },
+      "src": {
+        "files": 146,
+        "lines": 39896,
+        "nonblank": 37907
+      },
+      "test": {
+        "files": 183,
+        "lines": 76505,
+        "nonblank": 72679
+      }
+    }
+  },
+  "removedLines": 1236,
+  "removedPercent": 0.6526422506653149,
+  "extraContractDataLines": 149,
+  "conservativeRemovedLinesIncludingNewContractData": 1087,
+  "targetRemainingSourceLines": 94692,
+  "definition": "Git base/current authored .ts .rs .py .sh .mjs .sql; all new source including benchmarks and fixtures counted; excludes dependencies, binaries, documents, lockfiles and recorded measurement data"
+}

@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
@@ -60,18 +59,6 @@ export interface ManagedUlwOptions {
   releaseSha256?: string;
 }
 
-function isManagedUlwPackageName(name: string | undefined): boolean {
-  return name === "omp-superkit" || name === "omp-ulw";
-}
-
-function matchesUlwRepository(previous: string, current: string): boolean {
-  // GitHub kept the repository identity and history when it renamed the project.
-  return previous === current || (
-    previous === "https://github.com/dbc-hbin/omp-ulw.git" &&
-    current === "https://github.com/dbc-hbin/omp-superkit.git"
-  );
-}
-
 export function readUlwManifest(manifestPath = join(projectRoot, "upstream/super.json")): UlwManifest {
   const value = JSON.parse(readFileSync(manifestPath, "utf8")) as UlwManifest;
   if (!value.repository || typeof value.releaseApi !== "string" || !/^https?:\/\//.test(value.releaseApi) || !value.directory ||
@@ -113,7 +100,7 @@ export function readManagedUlwPackage(packagePath: string) {
   if (!isAbsolute(packagePath)) throw new Error("Managed ULW package must have an absolute path");
   const canonical = realpathSync(packagePath);
   const pkg = JSON.parse(readFileSync(join(canonical, "package.json"), "utf8")) as PackageManifest;
-  if (!isManagedUlwPackageName(pkg.name) || !Array.isArray(pkg.omp?.extensions) || !pkg.omp.extensions.length)
+  if (pkg.name !== "omp-superkit" || !Array.isArray(pkg.omp?.extensions) || !pkg.omp.extensions.length)
     throw new Error("Managed ULW package has no native extension manifest");
   const extensionFiles = pkg.omp.extensions.map(entry => {
     if (typeof entry !== "string" || !entry || isAbsolute(entry)) throw new Error("Invalid managed ULW extension entry");
@@ -130,11 +117,11 @@ export function activeManagedUlw(options: ManagedUlwOptions = {}): string {
   const root = rootFor(options);
   try { assertOwned(root); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("Mandatory managed ULW is not installed; run bun run prepare:ulw");
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("Mandatory managed Superkit is not installed; run bun run prepare:superkit");
     throw error;
   }
   const active = readActive(root);
-  if (!active) throw new Error("Mandatory managed ULW is not installed; run bun run prepare:ulw");
+  if (!active) throw new Error("Mandatory managed Superkit is not installed; run bun run prepare:superkit");
   const revisionRoot = installationDirectory(root, active);
   const provenance = JSON.parse(readFileSync(join(revisionRoot, "provenance.json"), "utf8")) as ActiveRevision;
   if (provenance.revision !== active.revision || provenance.repository !== active.repository ||
@@ -154,9 +141,8 @@ export function managedUlwStatus(options: ManagedUlwOptions = {}): ManagedUlwSta
     error: saved.error ?? null, updating: saved.updating ?? false };
 }
 async function atomicJson(path: string, value: unknown): Promise<void> {
-  const temporary = `${path}.${crypto.randomUUID()}.tmp`;
-  try { await writeFile(temporary, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 }); await rename(temporary, path); }
-  finally { await rm(temporary, { force: true }); }
+  const { writeFileAtomically } = await import("@oh-my-pi/pi-coding-agent/utils/atomic-file");
+  await writeFileAtomically(path, JSON.stringify(value, null, 2) + "\n");
 }
 async function initialize(root: string): Promise<void> {
   try {
@@ -263,7 +249,7 @@ async function unpackRelease(release: ReleaseIdentity & { readonly url: string }
       const path = join(packagePath, "package.json");
       if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return [];
       const pkg = JSON.parse(readFileSync(path, "utf8")) as PackageManifest;
-      return isManagedUlwPackageName(pkg?.name) ? [{ packagePath, pkg }] : [];
+      return pkg?.name === "omp-superkit" ? [{ packagePath, pkg }] : [];
     });
   const [candidate] = candidates;
   if (candidates.length !== 1 || !candidate)
@@ -337,24 +323,16 @@ const LAUNCH_MARKER = "MANAGED_ULW_LAUNCH ";
 const LAUNCH_ERROR_MARKER = "MANAGED_ULW_LAUNCH_ERROR ";
 
 async function launchPhase<T>(deadline: number, message: string, run: (assertActive: () => void) => Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let timedOut = false;
+  const { withTimeout } = await import("@oh-my-pi/pi-utils/async");
+  let finished = false;
   const assertActive = () => {
-    if (timedOut || performance.now() >= deadline) throw new Error(message);
+    if (finished || performance.now() >= deadline) throw new Error(message);
   };
   try {
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        // Once reported, timeout is final even if a caller observes the clock
-        // before the absolute deadline (timer granularity or rounding).
-        timedOut = true;
-        reject(new Error(message));
-      }, Math.max(0, Math.ceil(deadline - performance.now())));
-    });
-    const result = await Promise.race([timeout, run(assertActive)]);
+    const result = await withTimeout(run(assertActive), Math.max(0, Math.ceil(deadline - performance.now())), message);
     assertActive();
     return result;
-  } finally { clearTimeout(timer); }
+  } finally { finished = true; }
 }
 
 /** Snapshot native discovery in the exact environment the installed CLI will use. */
@@ -572,7 +550,8 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
       for (;;) {
         try {
           const manifest = JSON.parse(await readFile(join(current, "package.json"), "utf8")) as PackageManifest;
-          return isManagedUlwPackageName(manifest.name) ? current : undefined;
+          // Retired packages are excluded from discovery, never accepted for installation.
+          return manifest.name === "omp-superkit" || manifest.name === "omp-ulw" ? current : undefined;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
@@ -705,17 +684,8 @@ export async function updateManagedUlw(options: ManagedUlwOptions = {}): Promise
   const root = rootFor(options, manifest);
   await mkdir(dirname(root), { recursive: true });
   await initialize(root);
-  const lock = new Database(join(root, "update.sqlite"));
-  lock.exec("PRAGMA busy_timeout=0");
-  const deadline = Date.now() + manifest.commandTimeoutMs * 4;
-  try {
-    for (;;) {
-      try { lock.exec("BEGIN IMMEDIATE"); break; }
-      catch (error) {
-        if (!(error instanceof Error) || !/locked|busy/i.test(error.message) || Date.now() >= deadline) throw error;
-        await Bun.sleep(25);
-      }
-    }
+  const { withFileLock } = await import("@oh-my-pi/pi-utils/file-lock");
+  return withFileLock(join(root, "update"), async () => {
     let stage: string | undefined;
     let upstreamRevision: string | null = null;
     let upstreamReleaseTag: string | null = null;
@@ -726,7 +696,7 @@ export async function updateManagedUlw(options: ManagedUlwOptions = {}): Promise
         { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root, USERPROFILE: root,
           GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
       const active = readActive(root);
-      if (active && !matchesUlwRepository(active.repository, manifest.repository))
+      if (active && active.repository !== manifest.repository)
         throw new Error("Managed ULW source repository changed; explicit operator reconciliation required");
       const latest = await latestRelease(manifest, root);
       const release = { tag: latest.tag, sha256: latest.sha256 };
@@ -752,7 +722,7 @@ export async function updateManagedUlw(options: ManagedUlwOptions = {}): Promise
         let preparedRepository: string | undefined;
         try {
           const prepared = JSON.parse(await readFile(join(revisionRoot, "provenance.json"), "utf8")) as ActiveRevision;
-          if (prepared.revision !== upstreamRevision || !matchesUlwRepository(prepared.repository, manifest.repository) ||
+          if (prepared.revision !== upstreamRevision || prepared.repository !== manifest.repository ||
               !sameRelease(prepared.release, release))
             throw new Error("Existing immutable ULW revision has different provenance");
           validateManagedUlwPackage(join(revisionRoot, "package"));
@@ -776,10 +746,6 @@ export async function updateManagedUlw(options: ManagedUlwOptions = {}): Promise
           const unpacked = await unpackRelease(latest, stage, manifest.commandTimeoutMs);
           await rename(unpacked.packagePath, packagePath);
           const { pkg } = unpacked;
-          if (pkg.omp?.skills === undefined && lstatSync(join(packagePath, "skills"), { throwIfNoEntry: false })?.isDirectory()) {
-            pkg.omp = { ...pkg.omp, skills: ["./skills"] };
-            await writeFile(join(packagePath, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
-          }
           validateManagedUlwPackage(packagePath);
           if (Object.keys(pkg.dependencies ?? {}).length || Object.keys(pkg.optionalDependencies ?? {}).length) {
             await run([process.execPath, "install", "--production", "--ignore-scripts", "--frozen-lockfile"], packagePath, manifest.commandTimeoutMs);
@@ -814,7 +780,6 @@ export async function updateManagedUlw(options: ManagedUlwOptions = {}): Promise
       // Never delete an immutable revision or any path outside this invocation's
       // exclusively-created staging directory.
       if (stage) await rm(stage, { recursive: true, force: true });
-      lock.exec("ROLLBACK");
     }
-  } finally { lock.close(); }
+  }, { retries: Math.ceil(manifest.commandTimeoutMs * 4 / 25) + 1, retryDelayMs: 25 });
 }

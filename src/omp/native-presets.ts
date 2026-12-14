@@ -1,14 +1,15 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { getProjectAgentDir, MAIN_CONFIG_FILENAMES, normalizePathForComparison } from "@oh-my-pi/pi-utils/dirs";
 import { IsStandardObject as isRecord } from "@sinclair/typebox/value";
-import { acquireModelRoleMutation, getModelPreset, getModelPresetNames, isValidModelPresetName } from "@oh-my-pi/pi-coding-agent/config/model-presets";
-import { pickDefaultAvailableModel, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { acquireModelRoleMutation, getModelPreset, getModelPresetNames, isValidModelPresetName, saveModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
+import { formatModelStringWithRouting, pickDefaultAvailableModel, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { Settings, SettingsMirrorState } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { MODEL_PRESET_NAMES, type LaneModel, type LanePresetSnapshot, type ResolvedLanePreset, type StorePort } from "../contracts";
-import { isLaneModel, sameLaneModel } from "../lane/lane-models";
+import { isLaneModel } from "../lane/lane-models";
 import { editNativeGlobalConfig, hasUnresolvedNativeLegacy, readNativeSettings } from "./native-settings";
 
 export type NativeModel = Awaited<ReturnType<ExtensionContext["models"]["list"]>>[number];
@@ -30,7 +31,7 @@ export interface NativePresetStatus {
   globalEntry: boolean;
   available: boolean;
   resolvedDefault?: LaneModel;
-  modelRoles?: Record<string, string>;
+  modelRoles?: LanePresetSnapshot["modelRoles"];
   defaultThinkingLevel?: LanePresetSnapshot["defaultThinkingLevel"];
 }
 
@@ -100,26 +101,20 @@ export class NativePresetManager {
   }
 
   private capture(): LanePresetSnapshot {
-    return {
-      modelRoles: Object.fromEntries(Object.entries(this.settings.getModelRoles())
-        .filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0)),
-      defaultThinkingLevel: cfgDefaultThinkingLevel.get(this.settings),
-    };
+    return saveModelPreset(this.settings.overlay(), "snapshot");
   }
 
   private freeze(
     name: string, preset: LanePresetSnapshot, models: NativeModel[],
     thinkingContext?: Pick<LanePresetSnapshot, "defaultThinkingLevel">,
   ): ResolvedLanePreset {
-    const selector = preset.modelRoles.default;
+    // Native preview owns inherited roles, explicit unsets and config-overlay
+    // precedence without changing the active session or persistent settings.
+    const preview = this.settings.previewSessionModelPreset({ preset: name, roles: preset.modelRoles,
+      defaultThinkingLevel: preset.defaultThinkingLevel ?? thinkingContext?.defaultThinkingLevel });
+    const selector = preview.getModelRole("default");
     const resolved = selector ? resolveModelRoleValue(selector, models, {
-      settings: this.settings,
-      // Native preset application resolves aliases against the whole preset first,
-      // falling through to configured roles only when that role is absent.
-      roleLookup: {
-        getModelRole: role => Object.hasOwn(preset.modelRoles, role)
-          ? preset.modelRoles[role] : this.settings.getModelRole(role),
-      },
+      settings: this.settings, roleLookup: preview,
     }) : undefined;
     const model = selector ? resolved?.model : pickDefaultAvailableModel(models, this.hasConcreteAuth);
     if (!model) throw new Error(selector
@@ -130,13 +125,10 @@ export class NativePresetManager {
     const suffix = resolved?.explicitThinkingLevel && resolved.thinkingLevel !== undefined
       ? `:${resolved.thinkingLevel}` : "";
     const snapshot: LanePresetSnapshot = {
-      ...preset,
-      modelRoles: { ...preset.modelRoles, default: `${model.provider}/${model.id}${suffix}` },
-      // Native omission keeps the current level. A supplied HEAD context owns
-      // that policy even when undefined; lanes freeze the persistent base now
-      // rather than reading a changed level when the lane is reopened.
-      defaultThinkingLevel: preset.defaultThinkingLevel ?? (thinkingContext !== undefined
-        ? thinkingContext.defaultThinkingLevel : cfgDefaultThinkingLevel.get(this.settings)),
+      // Freeze the complete effective roles, including inherited roles and
+      // removed null roles, for the Host's whole-role replacement/readback.
+      modelRoles: { ...preview.getModelRoles(), default: `${formatModelStringWithRouting(model)}${suffix}` },
+      defaultThinkingLevel: cfgDefaultThinkingLevel.get(preview),
     };
     return { preset: name, model: { provider: model.provider, id: model.id }, snapshot };
   }
@@ -202,7 +194,7 @@ export class NativePresetManager {
         const selector = base.modelRoles[followingRoles[name]];
         const resolution = selector ? resolveModelRoleValue(selector, models, { settings }) : undefined;
         const model = resolution?.model;
-        const defaultSelector = model ? `${model.provider}/${model.id}${
+        const defaultSelector = model ? `${formatModelStringWithRouting(model)}${
           resolution?.explicitThinkingLevel && resolution.thinkingLevel !== undefined ? `:${resolution.thinkingLevel}` : ""}` : null;
         return { name, selector, model, defaultSelector };
       });
@@ -240,8 +232,8 @@ export class NativePresetManager {
           // role's model. An unrelated/manual preset is not ours to replace.
           const { default: _old, ...oldRoles } = preset.modelRoles;
           const { default: _base, ...baseRoles } = base.modelRoles;
-          const old = resolveModelRoleValue(preset.modelRoles.default, models, { settings });
-          if (!Bun.deepEquals(oldRoles, baseRoles) || !sameLaneModel(old?.model, model)) continue;
+          const old = resolveModelRoleValue(preset.modelRoles.default ?? undefined, models, { settings });
+          if (!Bun.deepEquals(oldRoles, baseRoles) || !routedModelsAreEqual(old?.model, model)) continue;
           ownership[name] = { preset, roles };
           continue;
         }

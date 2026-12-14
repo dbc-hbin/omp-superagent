@@ -17,7 +17,6 @@ use tokio::{
 };
 
 use super::{GatewayClient, SocketDir};
-use crate::server::attachments::ATTACHMENT_TIMEOUT;
 
 const DEADLINE: Duration = Duration::from_secs(3);
 const UPSTREAM_HEADERS: &[u8] =
@@ -108,99 +107,6 @@ async fn cancelling_the_unix_request_cancels_upstream_and_removes_partial_files(
 }
 
 #[tokio::test]
-async fn attachment_receipts_reuse_an_identical_replay_and_sniff_downloaded_bytes() -> Result<()> {
-    let upstream = TcpListener::bind("127.0.0.1:0").await?;
-    let local_url = format!("http://{}/", upstream.local_addr()?);
-    let served = tokio::spawn(async move {
-        for _ in 0..2 {
-            let mut peer = accept_download(&upstream).await?;
-            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n").await?;
-        }
-        Ok::<_, anyhow::Error>(())
-    });
-    let root = SocketDir::new()?;
-    let fixture = GatewayClient::connect(&root, local_url).await?;
-    let request = batch(&[None]);
-    let first = fixture.call("/attachment", &request).await?;
-    let replay = fixture.call("/attachment", &request).await?;
-    assert_eq!(first, replay);
-    let file = &first["value"]["files"][0];
-    let path = file["path"].as_str().context("Missing receipt path")?;
-    assert_eq!(file["size"], 8);
-    assert_eq!(file["mimeType"], "image/png");
-    assert_eq!(fs::read(path)?, b"\x89PNG\r\n\x1a\n");
-    let spool = fs::canonicalize(root.0.join("attachments"))?;
-    assert_eq!(entries(&spool)?, [Path::new(path).parent().context("Missing spool parent")?.to_path_buf()]);
-    timeout(DEADLINE, served).await???;
-    fixture.server.close().await
-}
-
-#[tokio::test]
-async fn attachment_response_length_outranks_a_stale_declared_size() -> Result<()> {
-    // Discord declares a pasted image as its webp rendition but serves the original PNG.
-    let upstream = TcpListener::bind("127.0.0.1:0").await?;
-    let local_url = format!("http://{}/", upstream.local_addr()?);
-    let served = tokio::spawn(async move {
-        let mut peer = accept_download(&upstream).await?;
-        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 8\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n").await?;
-        Ok::<_, anyhow::Error>(())
-    });
-    let root = SocketDir::new()?;
-    let fixture = GatewayClient::connect(&root, local_url).await?;
-    let response = fixture.call("/attachment", &batch(&[Some(5)])).await?;
-    let file = &response["value"]["files"][0];
-    assert_eq!(file["size"], 8, "{response}");
-    assert_eq!(file["mimeType"], "image/png");
-    timeout(DEADLINE, served).await???;
-    fixture.server.close().await
-}
-
-#[tokio::test]
-async fn attachment_ipc_never_publishes_a_partial_http_response() -> Result<()> {
-    let upstream = TcpListener::bind("127.0.0.1:0").await?;
-    let local_url = format!("http://{}/", upstream.local_addr()?);
-    let served = tokio::spawn(async move {
-        let mut peer = accept_download(&upstream).await?;
-        peer.write_all(
-            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/5\r\n\
-              Content-Length: 3\r\nConnection: close\r\n\r\nabc",
-        )
-        .await?;
-        Ok::<_, anyhow::Error>(())
-    });
-    let root = SocketDir::new()?;
-    let fixture = GatewayClient::connect(&root, local_url).await?;
-    let response = fixture.call("/attachment", &batch(&[Some(5)])).await?;
-    assert_eq!(response["certainty"], "rejected", "{response}");
-    assert!(entries(&root.0.join("attachments"))?.is_empty());
-    timeout(DEADLINE, served).await???;
-    fixture.server.close().await
-}
-
-#[tokio::test]
-async fn attachment_ipc_rejects_path_overrides_and_symlinked_spool_roots() -> Result<()> {
-    let root = SocketDir::new()?;
-    let target = SocketDir::new()?;
-    let fixture = GatewayClient::connect(&root, String::new()).await?;
-    let mut request = batch(&[Some(5)]);
-    let legacy = json!({"route": request["route"], "attachment": request["attachments"][0]});
-    let response = fixture.call("/attachment", &legacy).await?;
-    assert_eq!(response["certainty"], "rejected");
-    assert_eq!(response["error"], "Invalid attachment request");
-    request["path"] = json!(target.0);
-    let response = fixture.call("/attachment", &request).await?;
-    assert_eq!(response["certainty"], "rejected");
-    assert_eq!(response["error"], "Invalid attachment request");
-    assert!(!root.0.join("attachments").exists());
-    symlink(&target.0, root.0.join("attachments"))?;
-    let denied = fixture.call("/attachment", &batch(&[Some(5)])).await?;
-    assert_eq!(denied["ok"], false);
-    assert_eq!(denied["error"], "Gateway operation failed");
-    assert!(entries(&target.0)?.is_empty());
-    fixture.server.close().await
-}
-
-#[tokio::test]
 async fn replacing_a_staged_file_with_a_symlink_cannot_publish_or_modify_its_target() -> Result<()> {
     let (local_url, release, served) = gated_download().await?;
     let root = SocketDir::new()?;
@@ -224,50 +130,6 @@ async fn replacing_a_staged_file_with_a_symlink_cannot_publish_or_modify_its_tar
     assert_eq!(entries(&spool)?, [staged]);
     assert!(timeout(DEADLINE, served).await???);
     fixture.server.close().await
-}
-
-#[tokio::test]
-async fn attachment_ipc_bounds_unknown_sizes_per_file_and_per_batch() -> Result<()> {
-    for (count, mebibytes) in [(1, 21), (3, 15)] {
-        let upstream = TcpListener::bind("127.0.0.1:0").await?;
-        let local_url = format!("http://{}/", upstream.local_addr()?);
-        let served = tokio::spawn(async move {
-            let bytes = vec![0x42; 1024 * 1024];
-            for index in 0..count {
-                let mut peer = accept_download(&upstream).await?;
-                let result = async {
-                    peer.write_all(UPSTREAM_HEADERS).await?;
-                    for _ in 0..mebibytes {
-                        peer.write_all(b"100000\r\n").await?;
-                        peer.write_all(&bytes).await?;
-                        peer.write_all(b"\r\n").await?;
-                    }
-                    peer.write_all(b"0\r\n\r\n").await
-                }.await;
-                if let Err(error) = result {
-                    ensure!(index == count - 1 && matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset), "{error}");
-                }
-            }
-            Ok::<_, anyhow::Error>(())
-        });
-        let root = SocketDir::new()?;
-        let fixture = GatewayClient::connect(&root, local_url).await?;
-        // This one reply follows up to three sequential streamed downloads and fsyncs.
-        // Don't let the fixture's default IPC timeout preempt the Gateway's per-file deadline.
-        let response: Value = fixture
-            .request("/attachment", &batch(&vec![None; count]))
-            .timeout(ATTACHMENT_TIMEOUT * u32::try_from(count)? + DEADLINE)
-            .send()
-            .await?
-            .json()
-            .await?;
-        assert_eq!(response["certainty"], "rejected");
-        assert_eq!(response["error"], "Attachment stream exceeds the size limit");
-        assert!(entries(&root.0.join("attachments"))?.is_empty());
-        timeout(DEADLINE, served).await???;
-        fixture.server.close().await?;
-    }
-    Ok(())
 }
 
 type GatedUpstream = (String, oneshot::Sender<&'static [u8]>, JoinHandle<Result<bool>>);

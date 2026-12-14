@@ -50,13 +50,6 @@ pub(super) struct Active {
 }
 
 impl Active {
-    #[cfg(test)]
-    pub(super) fn fixture(call: &Call) -> Self {
-        let (joining, _) = mpsc::channel(1);
-        let (mut active, _) = Self::new(call, Permission::Call, joining, CancellationToken::new());
-        active.ready = true;
-        active
-    }
 
     pub(super) fn new(
         call: &Call,
@@ -162,36 +155,22 @@ impl Service {
             .await;
             return;
         };
-        let setup = self.connect_link(&call, joining);
-        let mut link = match tokio::select! {
-            biased;
-            _ = cancel.cancelled() => None,
-            ready = timeout_at(deadline.min(Instant::now() + SETUP_WINDOW), setup) => Some(ready),
-        } {
-            Some(Ok(Ok(link))) => link,
-            Some(_) => {
-                self.fail_start(&call).await;
-                return;
-            }
-            None => {
-                self.finish(&call, None).await;
-                return;
-            }
+        let setup = async {
+            let mut link = timeout(SETUP_WINDOW, self.connect_link(&call, joining)).await??;
+            let provider = Self::connect_provider(&mut link, provider).await?;
+            Ok::<_, anyhow::Error>((link, provider))
         };
-
-        let mut provider = match tokio::select! {
+        let (mut link, mut provider) = match tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
-            ready = timeout_at(deadline, Self::connect_provider(&mut link, provider)) => Some(ready),
+            ready = timeout_at(deadline, setup) => Some(ready),
         } {
-            Some(Ok(Ok(provider))) => provider,
+            Some(Ok(Ok(connected))) => connected,
             Some(_) => {
-                drop(link);
                 self.fail_start(&call).await;
                 return;
             }
             None => {
-                drop(link);
                 self.finish(&call, None).await;
                 return;
             }
@@ -311,10 +290,7 @@ impl Service {
         loop {
             tokio::select! {
                 biased;
-                transfer = link.poll() => {
-                    link.handle(transfer?).await?;
-                    ensure!(link.encrypted(), "Owner-only Discord media verification was lost");
-                }
+                pcm = link.recv() => { pcm?; }
                 result = &mut provider => return result,
             }
         }
@@ -337,7 +313,7 @@ impl Service {
             return false;
         };
         active.ready = true;
-        let notice = match (self.config.auth, active.permission) {
+        let notice = match (self.config.voice.auth, active.permission) {
             (Auth::Api, Permission::Call) => {
                 "Voice ready. Audio goes to OpenAI Live. Explicit work requests can be posted here as drafts for this call. Use /voice stop to disconnect."
             }
@@ -360,7 +336,7 @@ impl Service {
     }
 
     async fn fail_start(&self, call: &Call) {
-        let message = match self.config.auth {
+        let message = match self.config.voice.auth {
             Auth::Subscription => {
                 "Could not open Codex subscription voice. Check the voice bridge, subscription login, voice access and Discord channel. No API fallback."
             }

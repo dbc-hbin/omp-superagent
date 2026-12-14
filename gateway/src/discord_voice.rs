@@ -134,7 +134,7 @@ impl Voice {
             return Ok(Command::Consumed);
         }
         if matches!(control, Control::Start(Permission::One))
-            && !matches!(service.config.auth, Auth::Subscription)
+            && !matches!(service.config.voice.auth, Auth::Subscription)
         {
             service.notice(route, "/voice start share is only available in subscription mode. Use /voice start work for API voice drafts.");
             return Ok(Command::Consumed);
@@ -197,7 +197,7 @@ impl Voice {
                 });
             }
             Control::Help => {
-                let help = match service.config.auth {
+                let help = match service.config.voice.auth {
                     Auth::Subscription => {
                         "Use /voice start for conversation, /voice start work for work drafts, or /voice start share for one draft. Use /voice work off or /voice stop to revoke."
                     }
@@ -340,32 +340,6 @@ impl Voice {
     }
 }
 
-#[cfg(test)]
-impl Voice {
-    // Establish only the in-memory media state in the offline fixture. Draft
-    // publication and its remote receipt are still verified by production code.
-    pub(super) async fn fixture_draft(&self, text: &str) -> Result<()> {
-        let route = Route {
-            account: Id::parse("71").unwrap(),
-            owner: Id::parse("42").unwrap(),
-            guild: Id::parse("77").unwrap(),
-            text: self.0.config.voice.text_channel_id,
-        };
-        let mut state = self.0.state.lock().await;
-        let call = session::Call {
-            route,
-            generation: 1,
-            outbound: state.outbound.as_ref().unwrap().clone(),
-        };
-        let mut active = Active::fixture(&call);
-        let offer = active.drafts.begin(route, text)?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        let delivery = offer.publish(&self.0.rest, deadline).await;
-        anyhow::ensure!(active.drafts.finish(delivery, Some(deadline)), "Fixture draft was not verified");
-        state.call = Some(active);
-        Ok(())
-    }
-}
 
 impl State {
     fn connected_to(&self, outbound: &mpsc::Sender<Value>) -> bool {
@@ -397,7 +371,7 @@ impl Service {
         let rest = self.rest.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            if Rest::empty(draft::post_message(&rest, route, content))
+            if rest.empty(draft::post_message(&rest, route, content))
                 .await
                 .is_err()
             {

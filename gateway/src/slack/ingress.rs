@@ -11,7 +11,7 @@ use super::wire::{
 };
 
 #[path = "commands.rs"]
-mod commands;
+pub(crate) mod commands;
 #[path = "ingress_addressing.rs"]
 mod addressing;
 use self::commands::{control_text, legacy_usage_reset, written_choice, written_control};

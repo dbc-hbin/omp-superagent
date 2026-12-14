@@ -34,14 +34,22 @@ export interface ResultAttachmentIntent extends NativeSession, AttachmentArgs {
   readonly toolCallId: string;
 }
 
-export interface StagedResultAttachment extends NativeSession {
+export interface AgyResultAttachmentIntent extends AttachmentArgs {
+  readonly engine: "agy";
+  readonly sessionId: string;
+  readonly generation: number;
+  readonly toolCallId: string;
+}
+
+export type StagedResultAttachment = {
+  readonly sessionId: string;
   readonly payload: ResultAttachmentPayload;
   readonly sourceId: string;
   readonly inputId: string;
   readonly requestId: string;
   readonly generation: number;
   readonly toolCallId: string;
-}
+} & ({ readonly engine?: "omp"; readonly sessionFile: string } | { readonly engine: "agy"; readonly sessionFile?: never });
 
 export class ResultAttachmentError extends Error {
   override readonly name = "ResultAttachmentError";
@@ -64,7 +72,7 @@ export function readResultAttachmentDirective(input: Inbound, destination: "loca
   const kind = workerPlacementDirectiveKind(text);
   const placement = kind ? readWorkerPlacementDirective(input) : null;
   if (kind && !placement) return null;
-  const request = placement ? text.slice(placement.end) : text.trimStart().replace(/^\/(?:head|new)(?:\s+|$)/, "");
+  const request = placement ? text.slice(placement.end) : text.trimStart().replace(/^\/new(?:\s+|$)/, "");
   const body = placement ? request : request.replace(/^cwd:[ \t]*[^\r\n]*\r?\n/i, "");
   const match = /^([ \t]*attach:[ \t]+)([^\r\n]+)\r?(?:\n|$)/i.exec(body);
   if (!match) return null;
@@ -172,16 +180,11 @@ export function pruneResultAttachments(stateDir: string): void {
   runStage({ action: "prune", stateDir });
 }
 
-export function registerResultAttach(pi: ExtensionAPI, submit?: (intent: ResultAttachmentIntent) => string): void {
-  pi.on("tool_call", (event, ctx) => {
-    if (event.toolName === RESULT_ATTACH_TOOL && ctx.agent.kind !== "main")
-      return { block: true, reason: "Only the root native session can request delivery of an explicitly authorized result file." };
-  });
-  pi.registerTool({
-    name: RESULT_ATTACH_TOOL, label: "Attach a requested result file", approval: "exec", loadMode: "essential",
+export const resultAttachToolDefinition = {
+    name: RESULT_ATTACH_TOOL, label: "Attach a requested result file", approval: "exec" as const, loadMode: "essential" as const,
     description: "Queue one native file attachment only when the current original owner message has a leading "
-      + "`attach: workspace/relative-path.ext` line (after optional `/head`, `/new` or `cwd:` addressing). "
-      + "For `/head worker-current: WORKER_ID REPO_ID [SUBDIR]`, the owner can add that `attach:` line immediately below "
+      + "`attach: workspace/relative-path.ext` line (after optional `/new` or `cwd:` addressing). "
+      + "For `worker-current: WORKER_ID REPO_ID [SUBDIR]`, the owner can add that `attach:` line immediately below "
       + "the header in the same message; only the selected worker lane can attach that file. "
       + "Use the Original source ID and exact relative path after the file exists. Call result_attach directly so the lane's "
       + "execution can be verified; do not wrap it in eval, bash or write. Never use an edit, application invocation without "
@@ -192,6 +195,15 @@ export function registerResultAttach(pi: ExtensionAPI, submit?: (intent: ResultA
       sourceId: Type.String({ minLength: 1, maxLength: 1024, pattern: "\\S" }),
       path: Type.String({ minLength: 1, maxLength: 1024, pattern: "\\S" }),
     }, { additionalProperties: false }),
+};
+
+export function registerResultAttach(pi: ExtensionAPI, submit?: (intent: ResultAttachmentIntent) => string | Promise<string>): void {
+  pi.on("tool_call", (event, ctx) => {
+    if (event.toolName === RESULT_ATTACH_TOOL && ctx.agent.kind !== "main")
+      return { block: true, reason: "Only the root native session can request delivery of an explicitly authorized result file." };
+  });
+  pi.registerTool({
+    ...resultAttachToolDefinition,
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
       signal?.throwIfAborted();
       if (ctx.agent.kind !== "main")
@@ -202,7 +214,7 @@ export function registerResultAttach(pi: ExtensionAPI, submit?: (intent: ResultA
       const intent: ResultAttachmentIntent = {
         ...params, toolCallId, sessionId: ctx.sessionManager.getSessionId(), sessionFile,
       };
-      if (submit) return { content: [{ type: "text", text: submit(intent) }], details: {} };
+      if (submit) return { content: [{ type: "text", text: await submit(intent) }], details: {} };
       return {
         content: [{ type: "text", text: "Requested result attachment; the head must verify the current owner directive and queue delivery. Do not claim it was sent." }],
         details: intent,

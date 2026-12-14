@@ -5,11 +5,11 @@
 <h1 align="center">omp-superagent</h1>
 
 <p align="center">
-  <strong>메신저에서 하나의 OMP 헤드와 대화하고, 필요한 작업만 독립적인 저장소·주제 레인으로 나눕니다.</strong>
+  <strong>메신저에서 하나의 OMP·AGY 헤드와 대화하고, 필요한 작업만 독립적인 저장소·주제 레인으로 나눕니다.</strong>
 </p>
 
 <p align="center">
-  Discord·Telegram·Slack에서 <a href="https://github.com/can1357/oh-my-pi">oh-my-pi</a>로 코딩과 프로젝트 작업을 합니다.
+  Discord·Telegram·Slack에서 <a href="https://github.com/can1357/oh-my-pi">oh-my-pi</a>나 <a href="#superagy">Google Antigravity</a>로 코딩과 프로젝트 작업을 합니다.
 </p>
 
 <p align="center">
@@ -21,6 +21,7 @@
 
 <p align="center">
   <a href="#빠른-시작"><strong>빠른 시작</strong></a> ·
+  <a href="#superagy"><strong>superagy</strong></a> ·
   <a href="DESIGN.md"><strong>설계</strong></a> ·
   <a href="docs/OPERATIONS.md"><strong>운영</strong></a> ·
   <a href="config.example.json"><strong>설정 예제</strong></a>
@@ -32,9 +33,9 @@
 
 ## 주요 기능
 
-- **헤드와 주제별 레인.** 헤드는 직접 답하고 작업할 수 있습니다. 레인마다 저장소·OMP 세션·모델이 독립적이며, 후속 요청과 답변은 연결된 주제에 남습니다.
-- **메신저 연결과 모델 실행 분리.** Gateway가 요청을 저장하고 헤드의 수명을 관리합니다. 세션·도구·인증·승인은 순정 OMP가 맡습니다.
-- **로컬 또는 [SSH 워커](#원격-워커-추가)에서 레인 실행.** 전용 키(forced command)나 Tailscale SSH 같은 평소 SSH 접속으로 연결합니다. 설정된 모든 소유자는 같은 신뢰된 운영자로 취급합니다. 멀티테넌트 서비스나 OS 샌드박스가 아닙니다.
+- **헤드와 주제별 레인.** 헤드는 직접 답하고 작업할 수 있습니다. OMP와 Antigravity(AGY)를 헤드·레인별로 선택하며, 각 레인은 독립적인 저장소·네이티브 세션·모델을 유지합니다. 레인이 열린 스레드에서도 사용자는 헤드와 대화합니다.
+- **메신저 연결과 모델 실행 분리.** Gateway가 요청을 저장하고 단일 조정기와 헤드의 수명을 관리합니다. 세션·도구·인증·실행은 선택한 순정 OMP 또는 AGY가 맡습니다. 헤드를 바꿔도 조정기와 기존 레인은 유지됩니다.
+- **로컬 또는 [SSH 워커](#원격-워커-추가)에서 레인 실행.** AGY 레인은 현재 로컬에서, OMP 레인은 로컬과 SSH 워커에서 실행합니다. 전용 키(forced command)나 Tailscale SSH 같은 평소 SSH 접속으로 연결합니다. 설정된 모든 소유자는 같은 신뢰된 운영자로 취급합니다. 멀티테넌트 서비스나 OS 샌드박스가 아닙니다.
 
 ## 아키텍처
 
@@ -84,17 +85,43 @@ omp-sa status --config ./config.local.json
 
 | 할 일 | 채팅에 보낼 내용 |
 | --- | --- |
-| 작업 시작 또는 이어가기 | 요청을 그대로 보내고 같은 작업 주제에서 후속 메시지를 보냅니다. |
-| 전역 헤드에 요청 | `/head <요청>` |
+| 작업 시작 또는 이어가기 | 헤드에게 요청을 일반 메시지로 보내고 같은 작업 주제에서 이어갑니다. |
 | 작업 경로 지정 | 첫 줄에 `cwd: /절대/경로`를 적습니다. |
 | 새 주제로 시작 | `/new <요청>` |
 | 레인 상태 확인 또는 일시정지 | 작업 주제에서 `/status` 또는 `/stop`을 보냅니다. 재개는 `/resume`입니다. |
 
 명령 목록은 `/help`에서 확인하세요. 모델 선택, 사용량 리셋, 승인, 예약 작업, 안전한 종료는 [운영 가이드](docs/OPERATIONS.md#4-명령과-일상-사용)에 정리되어 있습니다. Discord [음성채팅](docs/discord-voice.md)은 기본적으로 꺼져 있습니다.
 
+## <img src="assets/antigravity-logo.png" width="32" align="absmiddle" alt="">superagy
+
+<p align="center">
+  <img src="assets/superagy.webp" width="640" alt="같은 궤도에 떠 있는 Google Antigravity 로고와 Superagent의 보라색 π 마스코트">
+</p>
+
+Google Antigravity(AGY)를 헤드로 쓰거나 로컬 레인 하나에만 작업을 맡길 수 있습니다.
+
+1. [Antigravity CLI](https://antigravity.google/download#antigravity-cli)를 설치하고 Superagent의 `PATH`에 `agy`를 추가하세요. Superagent를 실행하는 계정으로 `agy login`을 실행하세요.
+2. 채팅에 `/head agy`를 보내세요. Slack에서는 `!head agy`를 씁니다. 헤드가 현재 작업을 마치고 전환을 알리면 평소처럼 요청을 보내세요.
+3. OMP로 돌아가려면 `/head omp`를 보내세요. Slack에서는 `!head omp`를 씁니다. 기존 레인의 엔진은 바뀌지 않습니다.
+
+한 작업만 맡기려면 첫 메시지에 “AGY 레인으로 이 PR을 검토해 줘”라고 요청하세요. 헤드가 AGY여도 새 레인의 기본 엔진은 OMP입니다.
+
+<details>
+<summary>AGY 명령어, 메모리와 세션 복구</summary>
+
+Superagent는 [ACP](https://antigravity.google/docs/cli/acp/)로 연결합니다. 지원 범위와 복구 조건은 [OMP·AGY 구현 문서](docs/design/agy-engines.md)를 참고하세요.
+
+AGY의 `/model`·`/effort`는 해당 세션이 제공하는 모델·사고 수준을 사용합니다. OMP 프리셋, `/fast`, 수동 `/compact`, 메신저 `/restart`는 OMP 전용입니다. AGY 헤드는 작업이 정리된 뒤 운영 CLI의 `stop`·`start`로 같은 네이티브 세션에 다시 연결합니다. 결과가 불확실한 요청은 재연결이나 엔진 전환으로 자동 반복하지 않습니다.
+
+AGY 헤드와 레인의 작업 기록은 설정된 Mnemopi 저장소에 자동으로 남으며, AGY도 `memory_search`·`memory_read`로 검색하고 읽을 수 있습니다. `memory_status`로 저장소와 동기화 상태를 확인합니다. 별도 헤드 없이 OMP의 공개 기억 SDK를 사용하며, 기존 프로필 설정과 bank 범위를 따릅니다. 저장 응답을 잃으면 확인이 필요한 상태로 남기고 자동으로 중복 저장하지 않습니다.
+
+AGY에서도 원래 요청의 첨부 지시를 확인해 결과 파일을 보낼 수 있습니다. 내부 PR·실패 알림은 기존 보고 경로로 전달하고, 판단이 필요한 내부 질문은 원래 선택지 카드로 사용자에게 보여줍니다.
+
+</details>
+
 ## 원격 워커 추가
 
-[SSH 워커 등록 절차](docs/OPERATIONS.md#원격-워커-추가)를 따르세요. 메신저 자격 증명은 HEAD에만 필요합니다.
+[SSH 워커 등록 절차](docs/OPERATIONS.md#원격-워커-추가)를 따르세요. 메신저 토큰은 Gateway가 사용하며 레인·원격 워커의 실행 환경에서 제외합니다.
 
 ## 문서와 출처
 

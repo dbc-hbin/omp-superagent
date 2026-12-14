@@ -22,7 +22,7 @@ interface RegistrationSummary {
 }
 
 export interface DiscordCommandRegistrationReport {
-  readonly status: "dry-run" | "blocked" | "applied";
+  readonly status: "dry-run" | "blocked" | "applied" | "unchanged";
   readonly applicationId: string;
   readonly botId: string;
   readonly plannedGlobal: readonly DiscordDefinition[];

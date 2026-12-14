@@ -1,7 +1,9 @@
 import { EventEmitter } from "node:events";
-import type { Readable, Writable } from "node:stream";
-import { StringDecoder } from "node:string_decoder";
-import { MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, RpcFrameEncoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
+import { Readable, type Writable } from "node:stream";
+import { RpcFrameDecoder, RpcFrameEncoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
+import { readRpcInputFrames } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
+import { RpcOutputWriter } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-output";
+import type { RpcAgentProcess } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import type { RpcResponse, RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import type { ServiceTierByFamily } from "@oh-my-pi/pi-ai";
@@ -29,13 +31,13 @@ export type HostState = RpcSessionState & {
   hostPid: number;
   adapterOwnerPid: number;
   adapterProtocol: "owned-stock-stdio-v1";
+  readonly nativeActivationId: string;
   readonly loadedSuperkitPath?: string;
   /** Missing on old Hosts; an empty list attests that no supported command is currently owned. */
   readonly managedSuperkitCommands?: readonly string[];
   readonly workerCheckoutProof?: WorkerCheckoutProof;
   readonly prReviewPolicy?: { readonly version: 1; readonly cwd: string; readonly modelApi: string };
   readonly journalCursorVersion?: 1;
-  readonly memorySyncVersion?: 1;
   readonly workerResultVersion?: 1;
   readonly replyVoiceVersion?: 1 | 2;
   readonly fastMode?: FastModeState;
@@ -46,11 +48,6 @@ export type HostState = RpcSessionState & {
   pendingUiRequests: Record<string, unknown>[];
 };
 export type Frame = Record<string, unknown>;
-/** Only lifecycle evidence crosses the private socket, never command lines or service logs. */
-export type ServiceUnit = Pick<UnitSnapshot, "id" | "key" | "owner" |
-  "startedAt" | "restartCount" | "state" | "exitedAt" | "pids" | "supervised"> & {
-    readonly generation?: UnitSnapshot["generation"];
-  };
 export type Response = Frame & { success: boolean; data?: unknown; error?: string };
 export type WorkerDispatchRefusal = "worker_rpc_forbidden" | "worker_attachments_rejected"
   | "worker_checkout_unverified" | "worker_admission_fenced" | "worker_reply_voice_unavailable";
@@ -75,9 +72,6 @@ export type HostResponse = RpcResponse | {
   type: "response"; id?: string; command: "set_lane_model"; success: true;
   data: { readonly provider: string; readonly id: string };
 } | {
-  type: "response"; id?: string; command: "set_host_message_updates"; success: true;
-  data: { readonly messageUpdates: "full" | "activity-v1" };
-} | {
   type: "response"; id?: string; command: "get_journal_cursor"; success: true;
   data: { readonly leafId: string | null };
 } | {
@@ -87,10 +81,10 @@ export class HostRequestTimeout extends Error {
   constructor() { super("Host request timed out; its outcome may be unknown"); }
 }
 
-export const serviceGenerationKey = (value: Frame | ServiceUnit) =>
+export const serviceGenerationKey = (value: Frame | UnitSnapshot) =>
   JSON.stringify([value.owner, value.id, value.generation, value.startedAt, value.restartCount]);
 
-const hasValidGeneration = (daemon: Frame | ServiceUnit) =>
+const hasValidGeneration = (daemon: Frame | UnitSnapshot) =>
   !("generation" in daemon) || typeof daemon.generation === "string" && daemon.generation.length > 0;
 const isFrame = (value: unknown): value is Frame => value !== null && typeof value === "object";
 export const terminalService = (state: unknown): state is "exited" | "failed" => state === "exited" || state === "failed";
@@ -100,7 +94,7 @@ function launchCompletions(value: unknown): readonly unknown[] | undefined {
   return isFrame(value.details) && Array.isArray(value.details.daemons) ? value.details.daemons : undefined;
 }
 
-function serviceExitKey({ owner, id, generation, startedAt, restartCount, exitedAt }: Frame | ServiceUnit): string | undefined {
+function serviceExitKey({ owner, id, generation, startedAt, restartCount, exitedAt }: Frame | UnitSnapshot): string | undefined {
   if (typeof owner !== "string" || typeof id !== "string"
     || generation !== undefined && (typeof generation !== "string" || !generation)
     || typeof startedAt !== "number" || typeof restartCount !== "number" || typeof exitedAt !== "number"
@@ -128,13 +122,9 @@ export function indexServiceCompletions(entries: readonly unknown[]) {
       if (!generationEvidenceBlocked && hasValidGeneration(observed)) byGeneration.add(serviceGenerationKey(observed));
     }
   }
-  return completionProof(byGeneration, exact);
-}
-
-export function completionProof(byGeneration: ReadonlySet<string>, exact: Record<"exited" | "failed", ReadonlySet<string>>) {
   return {
     hasGeneration: (key: string) => byGeneration.has(key),
-    hasCompletion: (daemon: Frame | ServiceUnit) => {
+    hasCompletion: (daemon: Frame | UnitSnapshot) => {
       if (!terminalService(daemon.state) || !hasValidGeneration(daemon)) return false;
       const key = serviceExitKey(daemon);
       return key !== undefined && exact[daemon.state].has(key);
@@ -147,52 +137,20 @@ export class HostChannel extends EventEmitter {
   readonly pending = new Map<string, {
     resolve(value: Response): void; reject(error: Error): void; timer?: ReturnType<typeof setTimeout>;
   }>();
-  readonly exited: Promise<void>;
+  readonly stdin: RpcAgentProcess["stdin"];
+  readonly exited: Promise<number>;
   readonly ready = Promise.withResolvers<void>();
   readonly encoder = new RpcFrameEncoder();
+  readonly #writer: RpcOutputWriter;
   #closed = false;
-  constructor(readonly input: Readable, readonly output: Writable, readonly framed = false) {
+  #error = "";
+  constructor(readonly input: Readable, readonly output: Writable, readonly framed = false, readonly disconnect?: () => void) {
     super();
-    const closed = Promise.withResolvers<void>();
+    this.#writer = new RpcOutputWriter(output, error => this.destroy(error));
+    this.stdin = { write: data => this.#writer.write([typeof data === "string" ? data : Buffer.from(data).toString("utf8")]) };
+    const closed = Promise.withResolvers<number>();
     this.exited = closed.promise;
     const decoder = new RpcFrameDecoder();
-    const text = new StringDecoder("utf8");
-    let buffer = "";
-    let partialLine = true;
-    input.on("data", (chunk: string | Buffer) => {
-      try {
-        const part = typeof chunk === "string" ? chunk : text.write(chunk);
-        const previousLength = buffer.length;
-        buffer += part;
-        // UTF-8 uses at most three bytes per UTF-16 code unit, including unpaired surrogates.
-        if (buffer.length * 3 > MAX_RPC_REASSEMBLED_BYTES && Buffer.byteLength(buffer) > MAX_RPC_REASSEMBLED_BYTES)
-          throw new Error("Host frame backlog exceeded its bound");
-        let end = partialLine ? part.indexOf("\n") : buffer.indexOf("\n");
-        if (end < 0) return;
-        if (partialLine) end += previousLength;
-        // A synchronous frame listener can feed another chunk before this one finishes.
-        partialLine = false;
-        do {
-          const line = buffer.slice(0, end);
-          buffer = buffer.slice(end + 1);
-          if (!line) continue;
-          const decoded = decoder.push(JSON.parse(line));
-          if (!decoded) continue;
-          const frame = decoded as Frame;
-          if (frame.type === "ready") this.ready.resolve();
-          if (frame.type === "response" && typeof frame.id === "string") {
-            const request = this.pending.get(frame.id);
-            if (request) {
-              this.pending.delete(frame.id);
-              clearTimeout(request.timer);
-              request.resolve(frame as Response);
-            }
-          }
-          this.emit("frame", frame);
-        } while ((end = buffer.indexOf("\n")) >= 0);
-        partialLine = true;
-      } catch (error) { this.destroy(error instanceof Error ? error : new Error(String(error))); }
-    });
     const finish = () => {
       if (this.#closed) return;
       this.#closed = true;
@@ -200,31 +158,47 @@ export class HostChannel extends EventEmitter {
       this.ready.reject(error);
       for (const item of this.pending.values()) { clearTimeout(item.timer); item.reject(error); }
       this.pending.clear();
-      closed.resolve();
+      void this.#writer.close().catch(() => {});
+      closed.resolve(this.#error ? 1 : 0);
     };
     void this.ready.promise.catch(() => {});
-    input.on("error", finish);
-    input.on("end", finish);
-    input.on("close", finish);
-    output.on("error", finish);
+    input.on("error", error => { this.#error = error.message; });
+    output.on("error", error => { this.#error = error.message; finish(); });
+    // Stock accepts an EOF-terminated command; a detached Host must not turn a
+    // truncated response into a receipt. Everything before that boundary is SDK-owned.
+    let terminated = true;
+    const records = (Readable.toWeb(input) as unknown as ReadableStream<Uint8Array>).pipeThrough(new TransformStream({
+      transform(chunk: Uint8Array, controller) {
+        if (chunk.byteLength) terminated = chunk.at(-1) === 10;
+        controller.enqueue(chunk);
+      },
+      flush() { if (!terminated) throw new Error("Host disconnected before a complete RPC record"); },
+    }));
+    void readRpcInputFrames(records, value => {
+      const decoded = decoder.push(value);
+      if (!decoded) return;
+      const frame = decoded as Frame;
+      if (frame.type === "ready") this.ready.resolve();
+      if (frame.type === "response" && typeof frame.id === "string") {
+        const request = this.pending.get(frame.id);
+        if (request) {
+          this.pending.delete(frame.id);
+          clearTimeout(request.timer);
+          request.resolve(frame as Response);
+        }
+      }
+      this.emit("frame", frame);
+    }, message => { throw new Error(message); }).then(finish, error => {
+      this.destroy(error instanceof Error ? error : new Error(String(error)));
+      finish();
+    });
   }
   send(frame: Frame): void {
     if (this.#closed || this.output.destroyed) throw new Error("Host is disconnected");
-    for (const data of this.framed ? this.encoder.encodeFrames(frame) : [`${JSON.stringify(frame)}\n`]) {
-      // Include protocol-v2 base64/chunk overhead within a bounded wire queue.
-      if (Buffer.byteLength(data) + this.output.writableLength > MAX_RPC_REASSEMBLED_BYTES * 2) {
-        this.destroy(new Error("Host write backlog exceeded its bound"));
-        throw new Error("Host write backlog exceeded its bound");
-      }
-      this.output.write(data);
-    }
+    this.#writer.write(this.framed ? this.encoder.encodeFrames(frame) : [`${JSON.stringify(frame)}\n`]);
   }
   request(frame: Frame, id: string = crypto.randomUUID(), timeoutMs = 10_000): Promise<Response> {
     if (this.pending.has(id)) throw new Error(`Request ${id} is already outstanding`);
-    if (Buffer.byteLength(JSON.stringify(frame)) > 16 * 1024 * 1024) {
-      this.destroy();
-      return Promise.reject(new Error("Host write backlog exceeded its bound"));
-    }
     const result = Promise.withResolvers<Response>();
     const timer = timeoutMs > 0 ? setTimeout(() => {
       this.pending.delete(id);
@@ -237,7 +211,10 @@ export class HostChannel extends EventEmitter {
     return result.promise;
   }
   destroy(error?: Error): void {
+    if (error) this.#error = error.message;
     this.input.destroy(error);
     this.output.destroy();
   }
+  peekStderr(): string { return this.#error; }
+  kill(): void { this.disconnect?.(); this.destroy(); }
 }

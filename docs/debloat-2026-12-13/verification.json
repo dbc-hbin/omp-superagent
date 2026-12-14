@@ -1,0 +1,104 @@
+[
+  {
+    "name": "original-bun",
+    "log": "/tmp/omp-sa-debloat-baseline-corrected-20261213.log",
+    "logSha256": "06d849abb9cfade68b53270d2ab16e376df753aa2e7bff8758909ca9e2319c26",
+    "result": {
+      "passed": 3228,
+      "skipped": 97,
+      "failed": 0,
+      "expectations": 22515
+    }
+  },
+  {
+    "name": "final-bun",
+    "log": "/tmp/omp-sa-debloat-bun-verified-20261213.log",
+    "logSha256": "d2ccbb430a4581f69a598760d623ee0178a38b326852a59513262e8619cb32b0",
+    "result": {
+      "passed": 3221,
+      "skipped": 97,
+      "failed": 0,
+      "expectations": 22449,
+      "seconds": 160.17
+    }
+  },
+  {
+    "name": "gateway-unit",
+    "log": "/tmp/omp-sa-debloat-gateway-final-20261213.log",
+    "logSha256": "f6024ff6d8622d7aa2d6d95f3809f9f39c57301bff0dad3dc9c824e8c2768a23",
+    "result": {
+      "passed": 321,
+      "ignored": 7,
+      "failed": 0,
+      "note": "Unit stage passed; parallel rustdoc artifact failure resolved by separate sequential doc gate."
+    }
+  },
+  {
+    "name": "gateway-doc",
+    "log": "/tmp/omp-sa-debloat-gateway-doc-final-20261213.log",
+    "logSha256": "07096668d9ac800a1b54032d3eccff01a1d7d8dd222437df96aa7a907b3f3b81",
+    "result": {
+      "passed": 0,
+      "failed": 0,
+      "exit": 0
+    }
+  },
+  {
+    "name": "host-owner",
+    "log": "/tmp/omp-sa-debloat-host-all-20261213.log",
+    "logSha256": "89761f93aff28c013e22303eebd9f20988fe8604567deabf8f43fe5da7ccd23a",
+    "result": {
+      "libraryPassed": 22,
+      "binaryPassed": 48,
+      "failed": 0
+    }
+  },
+  {
+    "name": "release-build",
+    "log": "/tmp/omp-sa-debloat-build-native-corrected-20261213.log",
+    "logSha256": "e3a6b00911834627108e0b6c1a875f109a5194091944331ce365ec61cefdd211",
+    "result": {
+      "exit": 0
+    }
+  },
+  {
+    "name": "oracle-transfer",
+    "log": "/tmp/omp-sa-oracle-retirement-final-20261213.log",
+    "logSha256": "1db31c683c6f9fbd03684f17f8ccd4dd1cefe681f3c679447e3c4ff597ecc368",
+    "result": {
+      "passed": 114,
+      "failed": 0,
+      "expectations": 889
+    }
+  },
+  {
+    "name": "native-runtime-steering-19.4.1",
+    "log": "/private/tmp/omp-sa-stock-1941-53l7a_um/native-runtime-steering.log",
+    "logSha256": "91c3acee242cea8277e1502605c3a516b00aebc8b59c77af974635e4f431bb7a",
+    "result": {
+      "passed": 2,
+      "failed": 0,
+      "expectations": 243
+    }
+  },
+  {
+    "name": "native-model-selection-19.4.1",
+    "log": "/private/tmp/omp-sa-stock-1941-53l7a_um/native-model-selection.log",
+    "logSha256": "385c6837647b1c3fcf0a47e28c90cbd1576bb4ef779fd6386ff50884a2d57c72",
+    "result": {
+      "passed": 1,
+      "failed": 0,
+      "expectations": 523
+    }
+  },
+  {
+    "name": "worker-prerequisite-resolution",
+    "log": "/tmp/omp-sa-worker-open-prepared-20261213.log",
+    "logSha256": "cba1a375fd5989e104b261e2ed753ce72e442bb20a0592d56accad5b16f5fa05",
+    "result": {
+      "passed": 2,
+      "failed": 0,
+      "expectations": 17
+    }
+  }
+]

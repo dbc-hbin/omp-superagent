@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use reqwest::{Method, RequestBuilder, Response, Url, multipart};
+use reqwest::{Response, Url};
+use twilight_http::request::{Form, Method, RequestBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
@@ -9,7 +10,7 @@ use crate::picker::Picker;
 use crate::result_attachment::VerifiedResultAttachment;
 
 use super::picker::components as picker_components;
-use super::rest::{FILE_LIMIT, Rest, broken, no_mentions};
+use super::rest::{FILE_LIMIT, broken, no_mentions};
 use super::{
     Effect, EffectError, State, embeds, markdown,
     model::{RemoteAttachment, RemoteMessage, Route, hash, snowflake, utf16},
@@ -27,6 +28,8 @@ pub(super) struct Output {
     id: String,
     route: Route,
     text: String,
+    answer_model: Option<String>,
+    lane_model: Option<String>,
     reply_to: Option<MessageReference>,
     /// A durable status message this output replaces in place.
     edit_of: Option<MessageReference>,
@@ -37,6 +40,21 @@ pub(super) struct Output {
 }
 
 impl Output {
+    fn model_label(&self) -> Effect<String> {
+        for label in self.answer_model.iter().chain(self.lane_model.iter()) {
+            if !label.split_once(':').is_some_and(|(engine, model)| matches!(engine, "omp" | "agy") && !model.is_empty())
+                || utf16(label) > 256 || label.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(EffectError::rejected("Discord models must be bounded engine:model identifiers"));
+            }
+        }
+        let Some(head) = self.answer_model.as_deref() else { return Ok(String::new()); };
+        Ok(match self.lane_model.as_deref() {
+            Some(lane) => format!("head) {head} ▪︎ lane) {lane}"),
+            None => format!("head) {head}"),
+        })
+    }
+
     fn validate_reply(&self) -> Effect<()> {
         if let Some(reply) = &self.reply_to
             && (!snowflake(&reply.message_id) || reply.route.physical() != self.route.physical())
@@ -47,6 +65,16 @@ impl Output {
         }
         Ok(())
     }
+}
+
+fn model_subtext(label: &str) -> String {
+    if label.is_empty() { return String::new(); }
+    let mut footer = String::from("-# ");
+    for ch in label.chars() {
+        if "\\`*_~|[]<>".contains(ch) { footer.push('\\'); }
+        footer.push(ch);
+    }
+    footer
 }
 
 #[derive(Deserialize)]
@@ -115,18 +143,20 @@ impl Payload {
     /// One payload per Discord message, in order: up to `parts` text messages,
     /// or one text attachment named after `nonce` when the text needs more.
     /// Valid ```card fences become embeds on the last payload.
-    fn split(text: &str, cards: Vec<Value>, nonce: &str, parts: usize) -> Effect<Vec<Self>> {
+    fn split(text: &str, mut cards: Vec<Value>, nonce: &str, parts: usize, label: &str) -> Effect<Vec<Self>> {
         let rendered = markdown::render(text, FILE_LIMIT);
         if rendered.text.len() > FILE_LIMIT {
             return Err(EffectError::rejected(
                 "Discord text attachment exceeds the safe 8 MiB upload limit",
             ));
         }
+        let footer = if cards.is_empty() { model_subtext(label) } else { String::new() };
+        let footer_units = if footer.is_empty() { 0 } else { utf16(&footer) + 2 };
         let mut payloads = if rendered.text.is_empty() {
             vec![Self::text(if cards.is_empty() { "(empty output)".to_owned() } else { String::new() })]
-        } else if utf16(&rendered.text) <= MESSAGE_LIMIT {
+        } else if footer.is_empty() && utf16(&rendered.text) <= MESSAGE_LIMIT {
             vec![Self::text(rendered.text.into_owned())]
-        } else if let Some(chunks) = markdown::split(&rendered, MESSAGE_LIMIT, parts) {
+        } else if let Some(chunks) = markdown::split(&rendered, MESSAGE_LIMIT, parts, footer_units) {
             chunks.into_iter().map(Self::text).collect()
         } else {
             let name = format!("omp-{nonce}.txt");
@@ -136,10 +166,14 @@ impl Payload {
                 rendered.text.into_owned().into_bytes(),
             )]
         };
-        if !cards.is_empty()
-            && let Some(last) = payloads.last_mut()
-        {
-            last.body["embeds"] = Value::Array(cards);
+        if let Some(last) = payloads.last_mut() {
+            if let Some(card) = cards.last_mut() && !label.is_empty() { card["footer"] = json!({"text":label}); }
+            if !cards.is_empty() { last.body["embeds"] = Value::Array(cards); }
+            if !footer.is_empty() {
+                let content = last.body["content"].as_str().unwrap_or_default();
+                let separator = if content.is_empty() { "" } else { "\n\n" };
+                last.body["content"] = json!(format!("{content}{separator}{footer}"));
+            }
         }
         Ok(payloads)
     }
@@ -169,13 +203,9 @@ impl Payload {
     pub fn apply(self, request: RequestBuilder) -> RequestBuilder {
         match self.file {
             None => request.json(&self.body),
-            Some((name, bytes)) => request.multipart(
-                multipart::Form::new()
-                    .text("payload_json", self.body.to_string())
-                    .part(
-                        "files[0]",
-                        multipart::Part::bytes(bytes).file_name(name),
-                    ),
+            Some((name, bytes)) => request.form(
+                Form::new().json_part(b"payload_json", self.body.to_string().as_bytes())
+                    .file_part(b"files[0]", name.as_bytes(), &bytes),
             ),
         }
     }
@@ -183,9 +213,9 @@ impl Payload {
 
 impl State {
     async fn output_payloads(
-        &self, route: &Route, text: &str, nonce: &str, parts: usize, deadline: Instant,
+        &self, route: &Route, text: &str, nonce: &str, parts: usize, label: &str, deadline: Instant,
     ) -> Effect<Vec<Payload>> {
-        let (content, cards) = embeds::extract(text);
+        let (content, cards) = embeds::extract(text, utf16(label));
         if !cards.is_empty() && route.guild_id.is_some() {
             // Thread permissions come from its parent. Unverified permission keeps
             // the original text; never try a second post after an external send.
@@ -197,16 +227,16 @@ impl State {
             // Reserve time for the text send even if permission lookup stalls.
             let lookup_budget = deadline.saturating_duration_since(Instant::now()) / 2;
             if !matches!(tokio::time::timeout(lookup_budget, permission).await, Ok(Ok(true))) {
-                return Payload::split(text, Vec::new(), nonce, parts);
+                return Payload::split(text, Vec::new(), nonce, parts, label);
             }
         }
-        Payload::split(&content, cards, nonce, parts)
+        Payload::split(&content, cards, nonce, parts, label)
     }
 
     pub(super) async fn control_payload(
         &self, route: &Route, text: &str, nonce: &str, components: Value, deadline: Instant,
     ) -> Effect<Payload> {
-        let mut payload = self.output_payloads(route, text, nonce, 1, deadline).await?.remove(0);
+        let mut payload = self.output_payloads(route, text, nonce, 1, "", deadline).await?.remove(0);
         payload.body["components"] = components;
         Ok(payload)
     }
@@ -219,6 +249,7 @@ impl State {
             return Err(EffectError::rejected("Discord result attachments require owner authority and a standalone file"));
         }
         output.validate_reply()?;
+        let label = output.model_label()?;
         let not_started = || EffectError::rejected("Discord output deadline expired before sending");
         let channel = timeout_at(deadline, self.work_output_destination(&output.route))
             .await
@@ -230,19 +261,19 @@ impl State {
             attachments: Vec<RemoteAttachment>,
         }
         let size = file.bytes.len();
-        let mut payload = Payload::attachment("", file.name.clone(), file.bytes);
+        let mut payload = Payload::attachment(&model_subtext(&label), file.name.clone(), file.bytes);
         payload.create(&nonce(&output.id, &output.route, 0));
         if let Some(reply) = &output.reply_to {
             payload.body["message_reference"] =
                 json!({"message_id": reply.message_id, "fail_if_not_exists": false});
         }
         let request = payload.apply(self.rest.request(
-            Method::POST, &format!("channels/{}/messages", channel.id),
+            Method::Post, &format!("channels/{}/messages", channel.id),
         ));
         if Instant::now() >= deadline {
             return Err(not_started());
         }
-        let sent: Receipt = Rest::response_before(request, deadline).await?;
+        let sent: Receipt = self.rest.response_before(request, deadline).await?;
         if !sent.message.belongs(&output.route) || !snowflake(&sent.message.id)
             || !matches!(sent.attachments.as_slice(), [item] if snowflake(&item.id)
                 && item.filename == file.name && usize::try_from(item.size) == Ok(size)) {
@@ -265,6 +296,7 @@ impl State {
             ));
         }
         output.validate_reply()?;
+        let label = output.model_label()?;
         let not_started =
             || EffectError::rejected("Discord output deadline expired before sending");
         let channel = timeout_at(deadline, self.work_output_destination(&output.route))
@@ -285,7 +317,7 @@ impl State {
             ).await?],
             None => self.output_payloads(
                 &output.route, &output.text, &first_nonce,
-                if output.status { 1 } else { MESSAGE_PARTS }, deadline,
+                if output.status { 1 } else { MESSAGE_PARTS }, &label, deadline,
             ).await?,
         };
         let mut sent_ids = Vec::with_capacity(payloads.len());
@@ -299,7 +331,7 @@ impl State {
             }
             let request = payload.apply(
                 self.rest
-                    .request(Method::POST, &format!("channels/{}/messages", channel.id)),
+                    .request(Method::Post, &format!("channels/{}/messages", channel.id)),
             );
             if Instant::now() >= deadline {
                 return Err(if !sent_ids.is_empty() {
@@ -308,7 +340,7 @@ impl State {
                     not_started()
                 });
             }
-            let sent = match Rest::response_before::<RemoteMessage>(request, deadline).await {
+            let sent = match self.rest.response_before::<RemoteMessage>(request, deadline).await {
                 Ok(sent)
                     if sent.belongs(&output.route)
                         && snowflake(&sent.id)
@@ -375,23 +407,24 @@ impl State {
                 "Discord status edit requires a plain message in the exact destination conversation",
             ));
         }
+        let label = output.model_label()?;
         let not_started =
             || EffectError::rejected("Discord output deadline expired before sending");
         let channel = timeout_at(deadline, self.work_output_destination(&output.route))
             .await
             .map_err(|_| not_started())??;
         let mut payload = self.output_payloads(
-            &output.route, &output.text, &nonce(&output.id, &output.route, 0), 1, deadline,
+            &output.route, &output.text, &nonce(&output.id, &output.route, 0), 1, &label, deadline,
         ).await?.remove(0);
         payload.edit();
         let request = payload.apply(self.rest.request(
-            Method::PATCH,
+            Method::Patch,
             &format!("channels/{}/messages/{}", channel.id, target.message_id),
         ));
         if Instant::now() >= deadline {
             return Err(not_started());
         }
-        let edited: RemoteMessage = Rest::response_before(request, deadline).await?;
+        let edited: RemoteMessage = self.rest.response_before(request, deadline).await?;
         if !edited.belongs(&output.route) || edited.id != target.message_id {
             return Err(broken("Discord status edit receipt could not be verified"));
         }
@@ -410,11 +443,11 @@ impl State {
         }
         let channel = self.destination(&source.route).await?;
         let (method, emoji) = match activity {
-            Activity::Received => (Method::PUT, "%F0%9F%91%80"),
-            Activity::Thinking => (Method::PUT, "%F0%9F%92%AD"),
-            Activity::Idle => (Method::DELETE, "%F0%9F%92%AD"),
+            Activity::Received => (Method::Put, "%F0%9F%91%80"),
+            Activity::Thinking => (Method::Put, "%F0%9F%92%AD"),
+            Activity::Idle => (Method::Delete, "%F0%9F%92%AD"),
         };
-        Rest::empty(self.rest.request(
+        self.rest.empty(self.rest.request(
             method,
             &format!(
                 "channels/{}/messages/{}/reactions/{emoji}/@me",
@@ -439,6 +472,16 @@ impl State {
             ));
         }
         self.destination(route).await?;
+        // Unit fixtures keep the validated CDN identity but use their real loopback HTTP server.
+        #[cfg(test)]
+        let url = match Url::parse(&self.rest.api) {
+            Ok(mut origin) if origin.scheme() == "http" && origin.host_str() == Some("127.0.0.1") => {
+                origin.set_path(url.path());
+                origin.set_query(url.query());
+                origin
+            }
+            _ => url,
+        };
         let response = self
             .rest
             .client

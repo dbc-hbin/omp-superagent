@@ -1,0 +1,460 @@
+{
+  "date": "2026-12-13",
+  "baseRevision": "e9b3cc8d4b64ee3ebe41565fe1eb671e14ce9436",
+  "sourceCountsFile": "sdk-source-counts.json",
+  "provenance": {
+    "platform": "darwin-arm64",
+    "bun": "1.4.4",
+    "latestReleases": {
+      "checkedAt": "2026-12-13T10:57:03.030685+00:00",
+      "omp": {
+        "tag": "v19.6.0",
+        "publishedAt": "2026-12-13T02:12:50Z",
+        "url": "https://github.com/can1357/oh-my-pi/releases/tag/v19.6.0"
+      },
+      "superkit": {
+        "tag": "v0.6.3",
+        "publishedAt": "2026-12-13T02:25:53Z",
+        "url": "https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.6.3"
+      }
+    },
+    "lockedOmpSdkPackages": {
+      "@oh-my-pi/pi-ai": "19.6.0",
+      "@oh-my-pi/pi-catalog": "19.6.0",
+      "@oh-my-pi/pi-coding-agent": "19.6.0",
+      "@oh-my-pi/pi-mnemopi": "19.6.0",
+      "@oh-my-pi/pi-natives": "19.6.0",
+      "@oh-my-pi/pi-utils": "19.6.0"
+    },
+    "installedSdk": "19.6.0",
+    "stockOmpMatchesPreviouslyVerifiedOfficialChecksum": true,
+    "superkit": {
+      "releaseTag": "v0.6.3",
+      "revision": "a973ea21c7f1372714151b2a7cfaecd5fe993cc0",
+      "checkedAt": "2026-12-13T11:23:19.023Z",
+      "managedDigest": "e1e46d202889871750f5bfbe6c90993240a70bcb0e8fecf25d4adb7e49d0f5b6"
+    }
+  },
+  "artifacts": [
+    {
+      "path": "host-owner/bin/omp-host-owner-darwin-arm64",
+      "sha256": "fb973aac87ba1f4c3a4a1773c26c1548c67b2168f31b1e25aec768f5f9126cd6"
+    },
+    {
+      "path": "gateway/bin/omp-gateway-darwin-arm64",
+      "sha256": "1b7fd347dc2ac7c317a2b4fe73db8b577352751a35e0331fb40c453cd8533b21"
+    },
+    {
+      "path": "/Users/hanbinnoh/.local/bin/omp",
+      "sha256": "7766357b8afc38f3954371b4f873aad4cab09b85c441713bada035c3ad37e453"
+    }
+  ],
+  "historyCommits": [
+    {
+      "commit": "e1bebd4fb4b732c26f2cad5865683e6ab6768b3e",
+      "authoredAt": "2026-11-16T03:02:24+09:00",
+      "subject": "feat: run superagent on installed unmodified OMP"
+    },
+    {
+      "commit": "151cfd4f6f1cfca9aa961a2136e05e17ce116569",
+      "authoredAt": "2026-11-21T04:22:04+09:00",
+      "subject": "Move the Gateway and Host owner to Rust and prepare 0.1.4 (#15)"
+    },
+    {
+      "commit": "f7def47c9a11250d36badfca1ca380beeb6ee5d3",
+      "authoredAt": "2026-12-06T22:16:13+09:00",
+      "subject": "perf: port hot paths and reconcile submitted HEAD requests"
+    },
+    {
+      "commit": "94b60723d55057bd0a0f058758a05b9758fd2c20",
+      "authoredAt": "2026-11-27T01:33:54+09:00",
+      "subject": "feat: hibernate idle HEADs and preserve ordered Gateway recovery"
+    },
+    {
+      "commit": "ed9b5817699226cdee374abec4bc8a87bcac7ff5",
+      "authoredAt": "2026-11-14T01:03:07+09:00",
+      "subject": "Initial implementation of omp-superagent"
+    },
+    {
+      "commit": "7f3d6a447f899d85c64451d2b4a087ce5b0289ce",
+      "authoredAt": "2026-11-14T14:00:05+09:00",
+      "subject": "feat: complete messenger setup and native preset initialization"
+    },
+    {
+      "commit": "db3d74e4f37191dfbb74f8259563d1399c22f3b7",
+      "authoredAt": "2026-11-18T16:59:33+09:00",
+      "subject": "feat: refresh managed presets when OMP model roles change"
+    },
+    {
+      "commit": "0781c6112a73fc755274ba9147c26cfcbd486f29",
+      "authoredAt": "2026-11-23T16:25:08+09:00",
+      "subject": "Watch preset role source files instead of polling every 30 seconds (#42)"
+    },
+    {
+      "commit": "75846f22ef31083791c53cfd78b0f1bf85054545",
+      "authoredAt": "2026-12-04T12:08:00+09:00",
+      "subject": "Verify the latest OMP and Superkit in CI and simplify Superagent (#91)"
+    },
+    {
+      "commit": "3aaea3a7a4d2d90f58db5845406c1cd78bae0179",
+      "authoredAt": "2026-11-15T01:04:07+09:00",
+      "subject": "fix: recover busy restarts and preserve replies across empty continuations"
+    },
+    {
+      "commit": "f91dc54c10de2d9029dbd1badfe4a1c0ae3788b3",
+      "authoredAt": "2026-11-22T16:27:11+09:00",
+      "subject": "Continue bound threads and route new work through HEAD (#28)"
+    },
+    {
+      "commit": "95dbe982f5ae46d26927a62bc768c11ece07d349",
+      "authoredAt": "2026-12-03T01:04:13+09:00",
+      "subject": "feat(worker): run lanes in enrolled workspaces with local-style file handling"
+    },
+    {
+      "commit": "ac32463481e6cb89bb09126b0ccf7bbe9e7060e0",
+      "authoredAt": "2026-11-22T17:46:41+09:00",
+      "subject": "Open and recover OMP lanes on enrolled SSH workers (#31)"
+    },
+    {
+      "commit": "f6e60800f762924262eea113b7ac2d4d445e74c8",
+      "authoredAt": "2026-12-03T22:36:51+09:00",
+      "subject": "feat(worker): opt in to native profiles for direct directory lanes"
+    },
+    {
+      "commit": "fae0d7af6c6227972545573d5be29aadd4a8cad9",
+      "authoredAt": "2026-12-03T22:57:45+09:00",
+      "subject": "fix(worker): bind opt-in startup to the admitted directory and live settings"
+    },
+    {
+      "commit": "197c3c26de1609e96fc333f9cdf69104ce48cdb7",
+      "authoredAt": "2026-11-22T15:00:50+09:00",
+      "subject": "Add enrolled SSH workers for remote OMP lanes"
+    },
+    {
+      "commit": "9560f2d2784f010ed335870410bfcefe719df01a",
+      "authoredAt": "2026-11-22T15:15:38+09:00",
+      "subject": "Reconcile remote lane exits and harden worker admission"
+    },
+    {
+      "commit": "065c5874072368e4ce0e9a8edee959d226e1f393",
+      "authoredAt": "2026-11-29T01:50:01+09:00",
+      "subject": "fix(worker): preserve native session continuation with private journals"
+    },
+    {
+      "commit": "256a005c9fc8043e4352c84c8184e96d01c7f6df",
+      "authoredAt": "2026-11-29T01:55:14+09:00",
+      "subject": "fix(worker): exit reaped remote owners when persistence is unconfirmed"
+    },
+    {
+      "commit": "b69eecf1316cea18f25816ae7cec016767693118",
+      "authoredAt": "2026-11-29T03:24:36+09:00",
+      "subject": "fix(worker): release checkouts only after proven retirement"
+    },
+    {
+      "commit": "b9337982815e60f5ccf29b6e84ce4c7c583dd3b5",
+      "authoredAt": "2026-11-25T20:08:20+09:00",
+      "subject": "Release the host slot of a lane whose Host already exited (#59)"
+    },
+    {
+      "commit": "a0fe0146f0090ab070d83b5ab70a68d4a60931db",
+      "authoredAt": "2026-12-02T13:02:39+09:00",
+      "subject": "fix(lanes): free local orphan slots without reopening fenced journals"
+    },
+    {
+      "commit": "ee5b9cfddb27b8264ec8450558280f0c3272da56",
+      "authoredAt": "2026-11-22T00:41:07+09:00",
+      "subject": "Isolate topic sessions and recall verified prior work (#22)"
+    },
+    {
+      "commit": "3121bbc374199b682d695d2692677739a9d44090",
+      "authoredAt": "2026-12-07T12:37:29+09:00",
+      "subject": "fix(host): preserve native exit evidence during shutdown"
+    },
+    {
+      "commit": "16e361b5252762304c3482cc0c420106ef3808a7",
+      "authoredAt": "2026-12-03T13:47:44+09:00",
+      "subject": "fix(host): let the inventory request own its startup deadline"
+    },
+    {
+      "commit": "cd84d6b2464e52b986ffa1b91e0cbf1a0d55fd82",
+      "authoredAt": "2026-12-03T02:28:39+09:00",
+      "subject": "refactor(lanes): let the executing host own ordinary work and model checks"
+    }
+  ],
+  "targetedGates": [
+    {
+      "scope": "Final SDK journal/exit corpus",
+      "passed": 56,
+      "failed": 0,
+      "expectations": 264,
+      "durationSeconds": 6.48
+    },
+    {
+      "command": "OMP_SUPERAGENT_NATIVE_TEST=1 bun --no-env-file test test/owner-contract.test.ts",
+      "passed": 2,
+      "failed": 0,
+      "durationSeconds": 0.893
+    },
+    {
+      "command": "bun --no-env-file test test/host.test.ts",
+      "passed": 33,
+      "failed": 0,
+      "expectations": 146,
+      "durationSeconds": 10.94
+    },
+    {
+      "scope": "SDK framing/correlation/EOF subset",
+      "passed": 5,
+      "failed": 0,
+      "expectations": 12
+    },
+    {
+      "scope": "Runtime recovery/stall/model subset",
+      "passed": 3,
+      "failed": 0,
+      "expectations": 19
+    },
+    {
+      "scope": "Installed native OMP large (>5MiB) recovery and model journal reads",
+      "passed": 3,
+      "failed": 0,
+      "expectations": 55,
+      "durationSeconds": 6.5
+    },
+    {
+      "command": "OMP_SUPERAGENT_NATIVE_TEST=1 bun --no-env-file test test/native-model-selection.test.ts",
+      "passed": 1,
+      "failed": 0,
+      "expectations": 523,
+      "durationSeconds": 21.34
+    },
+    {
+      "command": "bun --no-env-file test test/runtime.test.ts --test-name-pattern 'preset role watcher'",
+      "passed": 12,
+      "failed": 0,
+      "expectations": 53,
+      "durationSeconds": 27.52
+    },
+    {
+      "scope": "Native presets isolated settings wrapper",
+      "result": "passed"
+    },
+    {
+      "scope": "Stop/restart runtime selection",
+      "passed": 229,
+      "failed": 0,
+      "durationSeconds": 21.34
+    },
+    {
+      "scope": "Worker authentication/startup/result attachments",
+      "passed": 29,
+      "failed": 0
+    },
+    {
+      "scope": "Explicit transfer cases",
+      "passed": 4,
+      "failed": 0
+    },
+    {
+      "scope": "Corrected Rust reaped-worker and v2 journal response fixtures",
+      "passed": 2,
+      "failed": 0
+    },
+    {
+      "command": "bun --no-env-file test test/runtime.test.ts",
+      "passed": 1073,
+      "failed": 0,
+      "expectations": 8353,
+      "durationSeconds": 45.03,
+      "log": ".upstream/debloat-sdk-history-20261213/runtime-final.log",
+      "logSha256": "a94ce927ddab278264829ea9762c0cb4fbec910527cb5ec635e719ac7e353e85"
+    },
+    {
+      "command": "bun --no-env-file test test/worker-service.test.ts",
+      "passed": 39,
+      "failed": 0,
+      "expectations": 234,
+      "durationSeconds": 24.84,
+      "log": ".upstream/debloat-sdk-history-20261213/worker-service-final.log",
+      "logSha256": "cc91717dfed7df1e6af436171ccdea6429e0dfc4d3fbbcff230eb516fdcb13af"
+    }
+  ],
+  "sourceReviews": [
+    {
+      "scope": "Descriptor-pinned journal and exit bridge",
+      "result": "No blocker",
+      "kind": "Independent final source review"
+    },
+    {
+      "scope": "Preset temporary-model journal semantics",
+      "result": "Thin SDK callback corrected to retain setModelTemporary",
+      "kind": "Independent source review"
+    },
+    {
+      "scope": "Preset, watcher and conditional-settings report/execution contract",
+      "result": "No factual blocker against final implementation and isolated probe",
+      "kind": "Independent documentation review"
+    }
+  ],
+  "counterexamples": {
+    "conditionalSettingsSetter": {
+      "isolatedProfile": true,
+      "operatorInsertionPreserved": false,
+      "actualDefaultRole": "fixture/staged",
+      "operatorDefaultRole": "fixture/operator",
+      "unrelatedFieldPreserved": true,
+      "reason": "SDK CAS captures the disk generation when staging, after the earlier absent-entry application decision."
+    },
+    "descriptorAlias": {
+      "platform": "darwin",
+      "sdkReadOriginalAfterPathReplacement": true,
+      "originalDescriptorRemainedUsable": true,
+      "positionalValidationPreservedOffset": true,
+      "sdkVisitorAdvancedSharedOffset": true,
+      "linuxRuntimeTested": false
+    }
+  },
+  "rejectedCandidates": [
+    {
+      "candidate": "Whole-history parseSessionContent",
+      "reason": "Replaced with streaming to avoid buffering the whole transcript."
+    },
+    {
+      "candidate": "Streaming without BOM prefix guard",
+      "observed": {
+        "passed": 50,
+        "failed": 6
+      },
+      "resolution": "Small contract guard rejects body/record-prefix BOM; final corpus56/0."
+    }
+  ],
+  "limitations": [
+    "50 percent source-reduction target remains unmet.",
+    "No performance speedup claim; full stock events and get_entries can increase socket traffic.",
+    "Journal verification now uses short-lived SDK helper processes where the Rust parser was formerly in process.",
+    "Native file polling uses 500 ms plus 150 ms debounce; 120-second reconciliation also covers permission-only/availability changes.",
+    "Largest-record buffering remains; the implementation does not buffer the whole transcript.",
+    "Descriptor alias behavior was runtime-tested on Darwin only; missing aliases fail closed.",
+    "No live messenger account, external-provider turn, deployment or remote branch update was performed.",
+    "Targeted, Rust and Bun counts overlap and must not be summed as a unique test count."
+  ],
+  "sourceSha256": "4b29d0d597973d4533c2996c19f9d970dd5cfb410557dd467a2191f4147d8685",
+  "failedFullAttempts": [
+    {
+      "command": "bash scripts/test-omp.sh --installed",
+      "exitCode": 101,
+      "log": ".upstream/debloat-sdk-history-20261213/full-ci.log",
+      "logBytes": 1055957,
+      "logSha256": "f5126c643d1d452915e8cc6401798aae7d79c9d45e07867dc74c94d1587bf6b8",
+      "sourceSha256": "ffc0594ce341e8fdf18a436965cc0e9e47c48e3949a6632df00c5e1ec2770aa7",
+      "owner": {
+        "passed": 37,
+        "failed": 2
+      },
+      "corrections": [
+        "An empty helper fixture now invokes the actual SDK helper.",
+        "An oversized native test reply is encoded with v2, not the v1-only convenience writer."
+      ]
+    },
+    {
+      "command": "bash scripts/test-omp.sh --installed",
+      "exitCode": 1,
+      "log": ".upstream/debloat-sdk-history-20261213/full-ci-final.log",
+      "sourceSha256": "c730cee6a7e66ce01ce71a1c37c455e357b86abb5629e8ff90ce25420c6180b0",
+      "bun": {
+        "passed": 3008,
+        "skipped": 10,
+        "failed": 5,
+        "expectations": 50404,
+        "files": 100,
+        "durationSeconds": 556.5
+      },
+      "corrections": [
+        "Three late-response tests now await every exact decoded frame before checking authority or changing session identity.",
+        "Two attached-worker retirement tests now provide the actual SDK helper instead of an unused path."
+      ],
+      "productionChangesRequired": false,
+      "logBytes": 2794664,
+      "logSha256": "90f660098a3338a1f9a6cf7269e099b77665f5697933e0fd98773eb3ef21b43d"
+    }
+  ],
+  "fullGate": {
+    "command": "bash scripts/test-omp.sh --installed",
+    "exitCode": 0,
+    "log": ".upstream/debloat-sdk-history-20261213/full-ci-verified.log",
+    "logBytes": 2788138,
+    "logSha256": "cbb8efdf68b6041dd2f616bccbc04672f298e036630a652773cb2524cc6ead2b",
+    "sourceSha256": "4b29d0d597973d4533c2996c19f9d970dd5cfb410557dd467a2191f4147d8685",
+    "sourceUnchangedAcrossGate": true,
+    "bun": {
+      "passed": 3013,
+      "skipped": 10,
+      "failed": 0,
+      "expectations": 50441,
+      "tests": 3023,
+      "files": 100,
+      "durationSeconds": 545.34
+    },
+    "rust": [
+      {
+        "target": "omp-head-core",
+        "passed": 5,
+        "failed": 0,
+        "ignored": 0,
+        "durationSeconds": 0
+      },
+      {
+        "target": "omp-host-owner",
+        "passed": 39,
+        "failed": 0,
+        "ignored": 0,
+        "durationSeconds": 8.22
+      },
+      {
+        "target": "omp-gateway library",
+        "passed": 374,
+        "failed": 0,
+        "ignored": 7,
+        "durationSeconds": 31.83
+      }
+    ],
+    "rustResultLines": [
+      "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.22s",
+      "test result: ok. 374 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 31.83s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+    ],
+    "typecheck": {
+      "command": "tsc --noEmit",
+      "exitCode": 0
+    },
+    "releaseBuild": {
+      "command": "bun run build:native",
+      "exitCode": 0,
+      "platform": "darwin-arm64"
+    },
+    "bunSkippedNames": [
+      "stock OMP without restricted launch capabilities cannot request the provider",
+      "enroll stock OMP over SSH, reconnect, and sync explicit remote project facts into native HEAD",
+      "a direct worker serves an enrolled checkout over an ordinary SSH alias without a forced command",
+      "HEAD initializes and verifies a new direct worker and runs an owner-selected non-Git folder",
+      "an owner can open and reopen a fresh remote empty workspace for the exact lane",
+      "opt-in direct SSH opens a non-Git directory, refuses its replacement, and reopens its original session",
+      "direct path-only SSH bootstrap runs two disjoint lanes and recovers their capacity",
+      "direct path bootstrap refuses an existing native profile even with a compound SSH command",
+      "explicit direct path SSH loads stock project dotenv and extensions on the original native session",
+      "direct directory SSH syncs explicit project facts across different Git revisions and native reopen"
+    ],
+    "rustIgnored": [
+      "test lifecycle::repair_session::tests::a_prepared_daemon_token_without_a_pid_does_not_confirm_close ... ignored, requires pinned stock OMP packages and OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::authenticated_daemon_shutdown_can_be_reconciled_without_a_listening_endpoint ... ignored, requires pinned stock OMP packages, OMP_SUPERAGENT_REPAIR_TEST_BUN and an outbound-denied sandbox",
+      "test lifecycle::repair_session::tests::owner_profile_references_original_model_settings_without_copying_credentials ... ignored, requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::owner_profile_rejects_legacy_and_relative_selectors_without_changing_sources ... ignored, requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::project_config_preflight_never_quarantines_or_runs_project_preloads ... ignored, requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::stock_omp_opens_fresh_project_and_home_sessions_without_ambient_resources ... ignored, requires OMP_SUPERAGENT_REPAIR_TEST_OMP, OMP_SUPERAGENT_REPAIR_TEST_BUN, and an outbound-denied sandbox",
+      "test server::repair::tests::repair_diagnoses_reports_recovers_verifies_and_closes_without_head ... ignored, requires disposable HOME/agent, stock OMP, and loopback-only networking"
+    ],
+    "note": "Native tests also run within Bun; counts are not a unique combined total."
+  }
+}

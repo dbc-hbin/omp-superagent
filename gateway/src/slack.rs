@@ -4,26 +4,25 @@ mod api;
 mod cards;
 mod context;
 mod history;
-mod ingress;
-mod media;
+pub(crate) mod ingress;
+pub(crate) mod media;
 mod picker;
 mod socket;
 mod thread;
 mod wire;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 use async_trait::async_trait;
-use futures_util::future::{BoxFuture, Shared};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::adapter::{Adapter, Context, EffectError};
 
-use self::api::{Api, ApiError, Credentials, Identity};
+use self::api::{Api, Credentials, Identity};
 use self::cards::{Approval, Cards};
 use self::media::ReceiptProof;
 use self::socket::SocketTask;
@@ -50,8 +49,6 @@ pub struct Slack {
     socket: Mutex<Option<SocketTask>>,
 }
 
-type DestinationFlight = Shared<BoxFuture<'static, Result<api::Channel, ApiError>>>;
-
 struct Inner {
     ctx: Context,
     api: Api,
@@ -60,7 +57,6 @@ struct Inner {
     channels: HashSet<String>,
     require_addressing: bool,
     identity: RwLock<Option<Arc<Identity>>>,
-    destinations: Mutex<HashMap<Route, DestinationFlight>>,
     cards: Cards,
 }
 
@@ -134,7 +130,6 @@ impl Slack {
                 channels: config.allowed_channel_ids,
                 require_addressing: config.require_addressing,
                 identity: RwLock::new(None),
-                destinations: Mutex::new(HashMap::new()),
                 cards: Cards::default(),
             }),
             socket: Mutex::new(None),
@@ -147,7 +142,7 @@ impl Adapter for Slack {
     async fn start(&self) -> anyhow::Result<()> {
         let mut task = self.socket.lock().await;
         ensure!(task.is_none(), "Slack adapter is already started");
-        let identity = Arc::new(self.inner.authenticate().await?);
+        let identity = Arc::new(self.inner.authenticate(false).await?);
         let connection = self.inner.connect(&identity).await?;
         *self.inner.identity.write().await = Some(identity.clone());
         *task = Some(self.inner.clone().spawn_socket(connection, identity));
@@ -161,8 +156,8 @@ impl Adapter for Slack {
             None => Ok(()),
         };
         *self.inner.identity.write().await = None;
-        self.inner.destinations.lock().await.clear();
         self.inner.cards.clear().await;
+        self.inner.api.close().await;
         result
     }
 

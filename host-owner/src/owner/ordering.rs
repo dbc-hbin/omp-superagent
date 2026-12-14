@@ -1,9 +1,8 @@
-use std::future::ready;
+use std::{future::ready, time::Duration};
 
 use super::*;
 use tokio::io::{BufReader, ReadHalf, WriteHalf, split};
 
-mod inventory;
 mod worker;
 
 pub(super) struct Wire {
@@ -69,13 +68,7 @@ impl Fixture {
     }
 
     async fn with_helper(identity: OnceLock<Identity>, helper: Option<Helper>) -> Self {
-        let (owner, pump, control) = Self::start_control(
-            identity,
-            helper,
-            OBSERVATION_FRAMES,
-            OBSERVATION_BYTES,
-            INVENTORY_CONCURRENCY,
-        );
+        let (owner, pump, control) = Self::start_control(identity, helper);
         let (stock, fake_native) = UnixStream::pair().unwrap();
         let (input, output) = stock.into_split();
         let native_drain = owner.start_native(pump, input, output);
@@ -92,14 +85,9 @@ impl Fixture {
     pub(super) fn start_control(
         identity: OnceLock<Identity>,
         helper: Option<Helper>,
-        frames: usize,
-        bytes: usize,
-        inventory_slots: usize,
     ) -> (Arc<Owner>, Pump, Wire) {
         let (native, pump) = Channel::new(Link::Stdio);
         let (control, control_pump) = Channel::new(Link::Control);
-        let (observations, queue) = mpsc::channel(frames);
-        let (progress, observed) = watch::channel(0);
         let owner = Arc::new(Owner {
             native,
             helper: helper.unwrap_or_else(|| Helper {
@@ -107,22 +95,15 @@ impl Fixture {
                 script: PathBuf::new(),
                 manifest: PathBuf::new(),
                 cwd: PathBuf::new(),
-                inventory: None,
             }),
             control: OnceLock::from(control.clone()),
             identity,
             native_pid: 1,
             state: Mutex::default(),
-            observations,
-            observation_bytes: Arc::new(Semaphore::new(bytes)),
-            observed,
-            inventory_slots: Semaphore::new(inventory_slots),
         });
         let (lifecycle, fake_control) = UnixStream::pair().unwrap();
         let (input, output) = lifecycle.into_split();
         let _control_reader = control.start(control_pump, input, output, |_, _| ready(()), ready);
-        let worker = Arc::clone(&owner);
-        tokio::spawn(async move { worker.observe(queue, progress).await });
         (owner, pump, Wire::new(fake_control))
     }
 
@@ -227,13 +208,13 @@ async fn stock_state_cannot_advertise_unattested_owner_capabilities() {
             .set(Identity {
                 session_id: "session".into(),
                 session_file: "/session.jsonl".into(),
+                native_activation_id: "activation".into(),
                 generation: None,
                 instance_key: None,
                 worker_attempt: None,
                 worker_checkout_proof: None,
                 pr_review_only: false,
                 journal_cursor: false,
-                worker_memory: false,
             })
             .is_ok()
     );
@@ -251,7 +232,7 @@ async fn stock_state_cannot_advertise_unattested_owner_capabilities() {
             .await;
         let snapshot = fixture.control.frame().await;
         let mut control_state = json!({"hostPid": 1, "sessionId": "session", "sessionFile": "/session.jsonl",
-            "hasOwnedRunningWork": false});
+            "nativeActivationId": "activation", "hasOwnedRunningWork": false});
         if let Some(commands) = &commands {
             control_state["managedSuperkitCommands"] = commands.clone();
         }
@@ -270,99 +251,6 @@ async fn stock_state_cannot_advertise_unattested_owner_capabilities() {
     let response = fixture.peer.frame().await;
     assert_eq!(response["id"], "lookup");
     assert_eq!(response["success"], false);
-}
-
-#[tokio::test]
-async fn journal_cursor_waits_for_durable_observations_and_validates_its_owner() {
-    let mut fixture = Fixture::new().await;
-    let owner = Arc::clone(&fixture.owner);
-    assert!(
-        owner
-            .identity
-            .set(Identity {
-                session_id: "session".into(),
-                session_file: "/session.jsonl".into(),
-                generation: Some(json!(2)),
-                instance_key: Some(json!("instance")),
-                worker_attempt: None,
-                worker_checkout_proof: None,
-                pr_review_only: false,
-                journal_cursor: true,
-                worker_memory: false,
-            })
-            .is_ok()
-    );
-    let identity = json!({
-        "hostPid": 1, "sessionId": "session", "sessionFile": "/session.jsonl",
-        "generation": 2, "instanceKey": "instance",
-    });
-    let completion = json!({"type": "prompt_result", "id": "finished", "status": "completed"});
-    owner.native_event(completion.clone()).await.unwrap();
-    let observation = fixture.control.frame().await;
-    assert_eq!(observation["type"], "observe");
-    assert_eq!(observation["frame"], completion);
-
-    let mut cursor = std::pin::pin!(owner.journal_cursor());
-    tokio::select! {
-        biased;
-        result = &mut cursor => panic!("cursor finished before observation acknowledgement: {result:?}"),
-        () = ready(()) => {}
-    }
-    // A cursor dispatched before the pending ACK would be ahead of this
-    // marker on the control channel. No timer or scheduling assumption.
-    owner
-        .control()
-        .unwrap()
-        .send(json!({"type": "marker"}))
-        .unwrap();
-    assert_eq!(fixture.control.frame().await["type"], "marker");
-    fixture
-        .control
-        .reply(
-            &observation,
-            json!({"success": true, "data": {"entryId": "receipt"}}),
-        )
-        .await;
-    let (result, ()) = tokio::join!(cursor, async {
-        let request = fixture.control.frame().await;
-        assert_eq!(request["type"], "get_journal_cursor");
-        let mut data = identity.clone();
-        data["leafId"] = json!("receipt");
-        fixture
-            .control
-            .reply(&request, json!({"success": true, "data": data}))
-            .await;
-    });
-    assert_eq!(result.unwrap().as_deref(), Some("receipt"));
-    assert_eq!(fixture.peer.frame().await, completion);
-
-    for (key, value, ok) in [
-        ("leafId", Some(Value::Null), true),
-        ("leafId", None, false),
-        ("leafId", Some(json!(7)), false),
-        ("generation", Some(json!(3)), false),
-        ("instanceKey", Some(json!("other-instance")), false),
-    ] {
-        fixture.admit(json!({"type": "get_journal_cursor", "id": "lookup"}));
-        let request = fixture.control.frame().await;
-        assert_eq!(request["type"], "get_journal_cursor");
-        let mut data = identity.clone();
-        if key != "leafId" {
-            data["leafId"] = json!("receipt");
-        }
-        if let Some(value) = value {
-            data[key] = value;
-        }
-        fixture
-            .control
-            .reply(&request, json!({"success": true, "data": data}))
-            .await;
-        let reply = fixture.peer.frame().await;
-        assert_eq!(reply["success"], ok, "{key}: {reply}");
-        if ok {
-            assert_eq!(reply["data"], json!({"leafId": null}));
-        }
-    }
 }
 
 #[tokio::test]
@@ -387,58 +275,7 @@ async fn maintenance_cannot_fence_an_earlier_admitted_prompt() {
 }
 
 #[tokio::test]
-async fn late_abort_and_prompt_error_keeps_terminal_caller_id() {
-    let mut fixture = Fixture::new().await;
-    fixture
-        .peer
-        .send(json!({"type": "abort_and_prompt", "id": "caller", "message": "test"}))
-        .await;
-    for kind in ["interrupt_maintenance", "finish_interrupt"] {
-        let request = fixture.control.frame().await;
-        assert_eq!(request["type"], kind);
-        fixture
-            .control
-            .reply(&request, json!({"success": true, "data": {}}))
-            .await;
-    }
-    let prompt = fixture.native.frame().await;
-    assert_eq!(prompt["type"], "abort_and_prompt");
-    assert_ne!(prompt["id"], "caller");
-    fixture
-        .native
-        .reply(&prompt, json!({"success": true}))
-        .await;
-    let accepted = fixture.peer.frame().await;
-    assert_eq!(accepted["id"], "caller");
-    assert_eq!(accepted["success"], true);
-
-    fixture
-        .native
-        .reply(&prompt, json!({"success": false, "error": "input failed"}))
-        .await;
-    let mut terminal = json!({
-        "type": "prompt_result", "id": prompt["id"], "status": "error",
-        "agentInvoked": false, "sessionSettled": true,
-        "error": {"message": "input failed", "retryable": false},
-    });
-    fixture.native.send(terminal.clone()).await;
-
-    terminal["id"] = json!("caller");
-    let observation = fixture.control.frame().await;
-    assert_eq!(observation["type"], "observe");
-    assert_eq!(observation["frame"], terminal);
-    fixture
-        .control
-        .reply(
-            &observation,
-            json!({"success": true, "data": {"entryId": "receipt"}}),
-        )
-        .await;
-    assert_eq!(fixture.peer.frame().await, terminal);
-}
-
-#[tokio::test]
-async fn failed_local_prompt_observation_disconnects_and_fences() {
+async fn local_prompt_response_uses_native_outcome_without_a_synthetic_receipt() {
     let mut fixture = Fixture::new().await;
     fixture
         .peer
@@ -453,33 +290,24 @@ async fn failed_local_prompt_observation_disconnects_and_fences() {
             json!({"success": true, "data": {"agentInvoked": false}}),
         )
         .await;
-    let observation = fixture.control.frame().await;
-    assert_eq!(observation["type"], "observe");
     assert_eq!(
-        observation["frame"],
-        json!({"type": "prompt_result", "id": "local", "agentInvoked": false, "status": "completed"}),
+        fixture.peer.frame().await,
+        json!({"type": "response", "command": "prompt", "id": "local", "success": true, "data": {"agentInvoked": false}}),
     );
-    fixture
-        .control
-        .reply(
-            &observation,
-            json!({"success": false, "error": "cannot persist"}),
-        )
-        .await;
-
-    // No success or definite-rejection frame is safe to send now.
-    assert_eq!(fixture.peer.read().await, None);
     let mut reconnect = Fixture::connect(&fixture.owner).await;
     reconnect
         .send(json!({"type": "get_host_admission", "id": "reconnect"}))
         .await;
     let admission = reconnect.frame().await;
     assert_eq!(admission["id"], "reconnect");
-    assert_eq!(admission["data"]["fenced"], true);
+    assert_eq!(admission["data"]["fenced"], false);
     reconnect
         .send(json!({"type": "prompt", "id": "next", "message": "test"}))
         .await;
-    let refused = reconnect.frame().await;
-    assert_eq!(refused["id"], "next");
-    assert_eq!(refused["success"], false);
+    let next = fixture.native.frame().await;
+    assert_eq!(next["type"], "prompt");
+    fixture.native.reply(&next, json!({"success": true})).await;
+    let admitted = reconnect.frame().await;
+    assert_eq!(admitted["id"], "next");
+    assert_eq!(admitted["success"], true);
 }

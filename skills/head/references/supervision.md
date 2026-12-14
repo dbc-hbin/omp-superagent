@@ -32,8 +32,8 @@ aggregate goal for lanes, or follow-up just for a report.
 - `observation`/`observationState` are recorded evidence and waits, not live
   guarantees. `ownerCurrent: false` preserves history only; identical bytes or
   repeated waits do not advance evidence or its clock. Ordinary commentary is not
-  a structured evidence transition. Direct-topic observations do not notify HEAD;
-  changed manager-handoff evidence or wait transitions are queued to HEAD.
+  a structured evidence transition. Native lane commentary, changed evidence,
+  and wait transitions are queued to HEAD, including existing work topics.
   Observations are not decision requests or permission; inspect live state only
   when an actual decision depends on it.
 - For a result, compare the lane evidence to the current acceptance and scope,
@@ -60,11 +60,10 @@ aggregate goal for lanes, or follow-up just for a report.
   retries. Changed instructions need a new real event. Reconcile ambiguity before
   retrying; never fabricate IDs or dispatch to an unrelated lane.
 
-An authenticated owner's direct scope or acceptance revision in the lane's
-bound topic is not a recovery report or a manager handoff. Leave it with the
-lane to apply inside its workspace when consumed. HEAD can coordinate shared
-dependencies or overlapping ownership without approving the revision, changing
-delivery, or replaying the request.
+For an authenticated owner's scope or acceptance revision in the lane's bound
+topic, forward it once with `lane_message` and the original source. Preserve the
+conditions the owner did not change. Coordinate shared dependencies or overlapping
+ownership without adding an approval step, changing delivery, or replaying effects.
 
 ## Decisions and approvals
 
@@ -72,8 +71,7 @@ delivery, or replaying the request.
   for meaningful capability/brief risks or an explicitly authorized idle-lane
   model change. An unrelated workspace is a separate routing decision.
 - When the controller queues a lane decision review, use `lane_review_decision`
-  on that exact pending native dialog. This covers manager-handoff questions and
-  explicit `decision_ask` requests with `to: "head"` from bound topics. Select
+  on that exact pending native dialog, including questions from bound topics. Select
   original options only for routine, reversible choices already in scope; record
   the reason internally and do not send a separate update. Omit `answers` to
   escalate the same card on its original route when the owner must decide. Give
@@ -116,15 +114,10 @@ delivery, or replaying the request.
    the original effects; the model cannot resolve it on the owner's behalf.
    Never replay prompts or ambiguous effects, edit coordination SQLite, unlink sockets, or kill unknown
    owners. Check delivery readback before sending again.
-3. In the isolated same-HEAD recovery turn, use **only** `head_recovery` once with
-   the supplied `attemptId`, exact `evidenceEntryIds`, decision, and reason.
-   Release only if native receipt and attributable final run establish processing
-   completion or actual abort, not user acceptance. Missing, failed, conflicting,
-   or externally uncertain evidence means hold. No external reply, tools, mutation,
-   replay, or use of owner discard authority in this turn. Runtime revalidates and
-   holds the queue until the decision turn settles. Outside it, only the owner can
-   discard a HEAD uncertain input with `/resolve [input-id]` (Slack `!resolve`);
-   discard cancels without replay or asserting the native outcome.
+3. Treat a held HEAD request as unresolved until the runtime reconciles its
+   original native outcome and external effects. Only the owner can discard a
+   HEAD uncertain input with `/resolve [input-id]` (Slack `!resolve`); discard
+   cancels without replay or asserting the native outcome.
 4. Before closing, verify acceptance at the narrow authorized real surface. Reuse
    valid check evidence, rerun only where evidence is missing or stale, and check
    authoritative receipts for external effects. Call `lane_close` with `id`,

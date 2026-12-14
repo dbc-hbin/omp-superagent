@@ -1,0 +1,27 @@
+{
+  "omp": {
+    "tag_name": "v19.6.0",
+    "published_at": "2026-12-13T02:12:50Z",
+    "html_url": "https://github.com/can1357/oh-my-pi/releases/tag/v19.6.0",
+    "binary": "/Users/hanbinnoh/.local/bin/omp",
+    "reportedVersion": "omp/19.6.0",
+    "sha256": "7766357b8afc38f3954371b4f873aad4cab09b85c441713bada035c3ad37e453",
+    "officialSha256": "7766357b8afc38f3954371b4f873aad4cab09b85c441713bada035c3ad37e453"
+  },
+  "superkit": {
+    "tag_name": "v0.6.3",
+    "published_at": "2026-12-13T02:25:53Z",
+    "html_url": "https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.6.3",
+    "revision": "a973ea21c7f1372714151b2a7cfaecd5fe993cc0",
+    "managedDigest": "e1e46d202889871750f5bfbe6c90993240a70bcb0e8fecf25d4adb7e49d0f5b6"
+  },
+  "checkedAt": "2026-12-13T07:45:56.830448+00:00",
+  "sdkDependencies": {
+    "@oh-my-pi/pi-ai": "19.6.0",
+    "@oh-my-pi/pi-catalog": "19.6.0",
+    "@oh-my-pi/pi-coding-agent": "19.6.0",
+    "@oh-my-pi/pi-mnemopi": "19.6.0",
+    "@oh-my-pi/pi-natives": "19.6.0",
+    "@oh-my-pi/pi-utils": "19.6.0"
+  }
+}

@@ -3,7 +3,7 @@ import { advertisedManagedCommand } from "../lane/workflow";
 import { matchesWrittenCommand, messengerCommandText } from "../messaging/messenger-commands";
 import { record } from "./native-frames";
 
-// Native command and branch journal contract from omp-superkit 12d19ec.
+// Native command and branch journal contract from omp-superkit v0.6.3.
 const selector = /^\s*(\/?superstack)(?=\s|$)/i;
 export const headSuperstackTaskPrefix = "superstack\n\n";
 
@@ -51,8 +51,7 @@ export function headSuperstackTaskText(input: Inbound, task: Extract<HeadSuperst
 }
 
 export function advertisesSuperstack(value: unknown, managed?: unknown): boolean {
-  return advertisedManagedCommand(value, "superstack",
-    "Enable branch-local skill routing for an optional task, or use off to disable it", managed);
+  return advertisedManagedCommand(value, "superstack", managed);
 }
 
 export function superstackBranchEnabled(value: unknown): boolean | undefined {
@@ -78,5 +77,5 @@ export function superstackControlOutcome(id: string, wanted: boolean, enabled: b
     text: `Superstack 설정을 확인하지 못했습니다. 명령을 다시 보내지 않았고 다음 HEAD 요청을 보류했습니다. 원래 세션을 확인하거나 /resolve ${id} 로 보류를 종료하세요.` } as const;
   if (enabled !== wanted) return { state: "cancelled",
     text: "HEAD 브랜치에 요청한 Superstack 설정이 적용되지 않았습니다. 모델 작업은 시작하지 않았습니다." } as const;
-  return { state: "done", text: `현재 HEAD 세션 브랜치의 Superstack 설정을 ${enabled ? "켰습니다" : "껐습니다"}. 모델 작업은 시작하지 않았습니다.` } as const;
+  return { state: "done", text: `현재 HEAD 세션 브랜치의 Superstack 설정은 ${enabled ? "켜져" : "꺼져"} 있습니다.` } as const;
 }

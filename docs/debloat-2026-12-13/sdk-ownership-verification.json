@@ -1,0 +1,112 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-13",
+  "repository": "/Users/hanbinnoh/Documents/omp-superagent-debloat",
+  "branch": "debloat/moonshot-20261213",
+  "baseline": "6742fde9f3bcb8d73ed03223f8ff9a715f67b16d",
+  "versions": {
+    "omp": "19.6.0",
+    "sdk": "19.6.0",
+    "superkit": "0.7.0",
+    "superkitCommit": "6d50692dccf662c62f3fdfb14d3719140692a1b5",
+    "bun": "1.4.4",
+    "platform": "darwin-arm64"
+  },
+  "source": {
+    "fullGateSha256": "cf84c14e491132cfb2a10a10511137a87f74d8a63acd5ab8d392150e66306fb3",
+    "completedSha256": "f379bd89cdb71a48b96e37f3c261a54a96e09316592d2f5d86c461222f2601cc",
+    "postGateChange": {
+      "path": "test/setup-pty.test.ts",
+      "description": "Allow normal SDK database creation after an authorized write, without requiring creation when a concurrent operator change prevents the write. Explicitly assert the database remains absent in the concurrent-change case.",
+      "productionChanged": false,
+      "reconstructingPreCorrectionFixtureMatchesFullGateHash": true
+    }
+  },
+  "runs": [
+    {
+      "command": "bash scripts/test-omp.sh --installed",
+      "purpose": "initial integration diagnostic",
+      "exitCode": 1,
+      "rust": {
+        "passed": 418,
+        "failed": 0,
+        "ignored": 7
+      },
+      "bun": {
+        "passed": 2920,
+        "failed": 12,
+        "skipped": 10,
+        "assertions": 45150,
+        "files": 100,
+        "seconds": 640.72
+      },
+      "log": "/tmp/omp-sdk-ownership-full-gate.log",
+      "logSha256": "63a37c68d38f4ee118f20de2d1f75c498347d347cbc81a735efa2b87915fc64b"
+    },
+    {
+      "command": "bash scripts/test-omp.sh --installed",
+      "purpose": "complete frozen production-source validation",
+      "exitCode": 1,
+      "rust": {
+        "passed": 418,
+        "failed": 0,
+        "ignored": 7
+      },
+      "bun": {
+        "passed": 2940,
+        "failed": 1,
+        "skipped": 10,
+        "assertions": 46890,
+        "files": 100,
+        "seconds": 559.25
+      },
+      "remainingFailure": "test/setup-pty.test.ts: final save preserves concurrent native changes and reports the now-effective backend",
+      "log": "/tmp/omp-sdk-ownership-final-gate.log",
+      "logSha256": "e428c30b67fbd6be34276e8d0cf79681b6bb137ba607bdc2b48a98d1298c99d2"
+    },
+    {
+      "command": "OMP_SUPERAGENT_SETUP_PTY_TEST=1 OMP_TEST_EXPECTED_VERSION=19.6.0 bun --no-env-file test test/setup-pty.test.ts",
+      "purpose": "entire affected consumer after test-only expectation correction",
+      "exitCode": 0,
+      "passed": 22,
+      "failed": 0,
+      "assertions": 29478,
+      "seconds": 35.78,
+      "log": "/tmp/omp-sdk-setup-pty-final.log",
+      "logSha256": "7d0fd4c36a5fc5294a45df25eaa92bc88be6401e2843bc3f725ed43f4168c557"
+    },
+    {
+      "command": "bun --no-env-file test test/runtime.test.ts --test-name-pattern 'same-HEAD evidence recovery|surviving lane empty-tail'",
+      "exitCode": 0,
+      "passed": 41,
+      "failed": 0,
+      "assertions": 191,
+      "log": "/tmp/omp-sdk-head-recovery-green.log",
+      "logSha256": "3aaaa8c985f503ef045c2bd9d9aea3f812e2326df5457583dcb5616e180d8495"
+    }
+  ],
+  "checks": {
+    "nativeBuild": "passed",
+    "typecheck": "passed",
+    "gitDiffCheck": "passed",
+    "retainedFailedFixtureProcesses": 0,
+    "knownUnresolvedFailures": 0,
+    "entireCommandRerunAfterTestOnlyCorrection": false
+  },
+  "boundaries": [
+    "Actual installed unmodified OMP with isolated local model and messenger fixtures.",
+    "No paid provider call or live Discord/Telegram/Slack delivery claimed.",
+    "Existing 9 opt-in SSH tests and 1 unsupported native-capability test skipped; 7 environment-dependent Rust cases ignored.",
+    "Native process reap is distinct from graceful checkpoint proof and original-request settlement."
+  ],
+  "fixes": [
+    "SDK activation fixtures and transcript expectations",
+    "Exact reaped-writer activation and drained stdout allow ordinary HEAD replacement without fabricating graceful checkpoint proof",
+    "Deprecated custom RPC receipt tests replaced by SDK request/terminal evidence",
+    "No duplicated consolidated reply for recovered cohorts; uncertain member effects hold the cohort",
+    "Provider refusal overrides cached success and clears stale reply text",
+    "Empty TODO/thinking tails retain only the last owned reply after written-user and failure boundaries",
+    "SDK classification fixture and compiled CLI public SDK import paths",
+    "SDK Settings initialization permitted only in the selected authorized profile; read-only inspection remains inert"
+  ]
+}

@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { Type, type Static, type TSchema } from "@sinclair/typebox/type";
-import { optionalHeadQuery } from "../omp/head-core";
 import {
   PrReadError, checkPageSchema, type ciOutcomeSchema, commentSchema, comparePageSchema, loginSchema, metadataSchema,
   pages, parseWire, reviewSchema, safeText, safeUrl, sha, statusSchema, timelineSchema,
@@ -86,30 +85,8 @@ type CheckEvidence = readonly [
 ];
 type StatusEvidence = readonly [id: number, state: Status["state"], failure: FailureDetails | null];
 
-const prCiCore = optionalHeadQuery({
-  omp_head_pr_ci_inplace_v1: { args: ["ptr", "u32", "ptr", "u32"], returns: "u32" },
-});
-
-function nativeEvidence(raw: string, head: string): CheckEvidence[] | undefined;
-function nativeEvidence(raw: string, head?: undefined): StatusEvidence[] | undefined;
-function nativeEvidence(raw: string, head?: string): CheckEvidence[] | StatusEvidence[] | undefined {
-  const project = prCiCore()?.omp_head_pr_ci_inplace_v1;
-  if (!project) return undefined;
-  // request bounds the raw response to 16 MiB and head is validated hex, so
-  // both buffers fit u32 even if invalid UTF-8 was replaced during decoding.
-  const input = Buffer.from(raw);
-  const sha = head === undefined ? null : Buffer.from(head);
-  const size = project(input, input.length, sha, sha?.length ?? 0);
-  // Serde can decline JS-valid wire forms (e.g. duplicate properties,
-  // exponent-form IDs and escaped lone surrogates). Keep the SDK's verdict.
-  if (size === 0) return undefined;
-  return JSON.parse(input.toString("utf8", 0, size));
-}
-
 function readCheckRuns(root: string, head: string, signal: AbortSignal): Promise<CheckEvidence[]> {
   return request(`${root}/commits/${head}/check-runs?per_page=100&filter=latest`, raw => {
-    const native = nativeEvidence(raw, head);
-    if (native !== undefined) return native;
     const checks = parseWire(pages(checkPageSchema), raw);
     const runs = checks.flatMap(page => page.check_runs);
     const checkCount = checks[0]?.total_count;
@@ -123,8 +100,6 @@ function readCheckRuns(root: string, head: string, signal: AbortSignal): Promise
 
 function readStatuses(root: string, head: string, signal: AbortSignal): Promise<StatusEvidence[]> {
   return request(`${root}/commits/${head}/statuses?per_page=100`, raw => {
-    const native = nativeEvidence(raw);
-    if (native !== undefined) return native;
     const pagesOfStatuses = parseWire(pages(Type.Array(statusSchema)), raw);
     // Status history includes old failures superseded by a pending/success rerun.
     const latest = new Map<string, Status>();

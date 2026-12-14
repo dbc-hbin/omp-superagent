@@ -10,14 +10,6 @@ export function nativeTestUlwPackage(environment: NodeJS.ProcessEnv = process.en
   return path;
 }
 
-export function nativeTestSuperkitBehaviorPackage(environment: NodeJS.ProcessEnv = process.env): string | undefined {
-  const selected = nativeTestUlwPackage(environment);
-  const fixture = environment.OMP_TEST_SUPERKIT_BEHAVIOR_PACKAGE;
-  if (fixture !== undefined && !isAbsolute(fixture))
-    throw new TypeError("OMP_TEST_SUPERKIT_BEHAVIOR_PACKAGE must be an absolute package directory");
-  return fixture ?? selected;
-}
-
 export function nativeTestArgv(environment: NodeJS.ProcessEnv = process.env): string[] {
   if (environment.OMP_TEST_COMMAND === undefined) {
     return [discoverInstalledOmp(environment.PATH ?? "")];
@@ -36,6 +28,8 @@ export async function nativeTestCommand(environment: NodeJS.ProcessEnv = process
   const cache = environment.OMP_TEST_NATIVES_DIR;
   if (cache && !isAbsolute(cache)) throw new Error("OMP_TEST_NATIVES_DIR must be absolute");
   const omp = await inspectInstalledOmp(command, [], cache ? { ...environment, PI_NATIVES_DIR: cache } : environment);
+  if (environment.OMP_TEST_EXPECTED_VERSION && omp.version !== environment.OMP_TEST_EXPECTED_VERSION)
+    throw new Error(`Selected OMP ${omp.version} does not match required release ${environment.OMP_TEST_EXPECTED_VERSION}`);
   console.log(`Native tests: Bun ${Bun.version}; installed OMP ${omp.version} (${command[0]})`);
   return command;
 }

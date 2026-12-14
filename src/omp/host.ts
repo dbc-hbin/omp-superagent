@@ -7,10 +7,7 @@ import * as path from "node:path";
 import { Readable, type Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import {
-  RpcClient,
-  type RpcAgentProcess,
-} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
+import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { RPC_GOAL_CONTINUATION_MODE } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
 import { HostChannel, PR_REVIEW_GITHUB_ENV, PR_REVIEW_SYSTEM_PROMPT, type HostResponse, type HostState } from "./host-protocol";
 import { requireHostOwner } from "./host-owner-path";
@@ -23,8 +20,6 @@ import { activeManagedUlw, managedUlwLaunch, MANAGED_ULW_ENV, MANAGED_ULW_FIXTUR
 
 const CONNECT_TIMEOUT_MS = 5_000;
 const START_TIMEOUT_MS = 30_000;
-const MAX_PENDING_BYTES = 16 * 1024 * 1024;
-const MAX_PENDING_WRITES = 4096;
 export const PR_REVIEW_INPUT_PREFIX = "Static PR review input:\n";
 
 // These settings are scoped to the private launch overlay. In particular no
@@ -118,62 +113,6 @@ async function socketIdentity(socketPath: string): Promise<Stats> {
   return stat;
 }
 
-/** RpcClient owns framing, negotiation, correlation, and events. This only carries bytes. */
-class SocketProcess implements RpcAgentProcess {
-  readonly stdout: ReadableStream<Uint8Array>;
-  readonly exited: Promise<number>;
-  readonly stdin: RpcAgentProcess["stdin"];
-  readonly #pending = new Set<(error: Error) => void>();
-  #error = "";
-
-  constructor(readonly input: Readable, readonly output: Writable, readonly disconnect: (error?: Error) => void) {
-    // Node and Bun publish incompatible getReader overloads for the same WHATWG stream.
-    this.stdout = Readable.toWeb(input) as unknown as ReadableStream<Uint8Array>;
-    const { promise, resolve } = Promise.withResolvers<number>();
-    this.exited = promise;
-    input.once("close", () => {
-      const error = new Error(this.#error || "RPC socket disconnected; request outcome may be unknown");
-      for (const reject of this.#pending) reject(error);
-      resolve(this.#error ? 1 : 0);
-    });
-    input.on("error", error => { this.#error = error.message; });
-    if (input !== (output as NodeJS.EventEmitter)) output.on("error", error => { this.#error = error.message; });
-    this.stdin = { write: data => this.#write(data) };
-  }
-
-  peekStderr(): string { return this.#error; }
-
-  // RpcClient.stop() is a detach operation for this transport, never a host signal.
-  kill(): void { this.disconnect(); }
-
-  #write(data: string | Uint8Array): Promise<void> {
-    if (this.output.destroyed || !this.output.writable) {
-      return Promise.reject(new Error("RPC socket is disconnected"));
-    }
-    const bytes = typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
-    if (this.output.writableLength + bytes > MAX_PENDING_BYTES || this.#pending.size >= MAX_PENDING_WRITES) {
-      return Promise.reject(new Error("RPC socket write backlog exceeded its bound"));
-    }
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
-    const finish = (error?: Error | null) => {
-      if (!this.#pending.delete(finish)) return;
-      clearTimeout(timer);
-      if (error) reject(error);
-      else resolve();
-    };
-    const timer = setTimeout(() => {
-      const error = new Error("RPC socket write timed out; request outcome may be unknown");
-      finish(error);
-      this.disconnect(error);
-    }, CONNECT_TIMEOUT_MS);
-    timer.unref();
-    this.#pending.add(finish);
-    try { this.output.write(data, finish); }
-    catch (error) { finish(error instanceof Error ? error : new Error(String(error))); }
-    return promise;
-  }
-}
-
 class AdapterClient extends RpcClient {
   override async getState(): Promise<HostState> {
     return await super.getState() as HostState;
@@ -185,41 +124,39 @@ export class HostConnection {
   readonly exited: Promise<void>;
   readonly #listeners = new Set<(frame: HostFrame) => void>();
   readonly #channel: HostChannel;
-  #recoveryJournalCursor?: true;
-  get recoveryJournalCursor() { return this.#recoveryJournalCursor; }
-  #recoveryJournalVersion?: 1;
-  get recoveryJournalVersion() { return this.#recoveryJournalVersion; }
-  #modelJournalVersion?: 1;
-  get modelJournalVersion() { return this.#modelJournalVersion; }
   #localIdentity?: LocalHostIdentity;
   get localIdentity() { return this.#localIdentity; }
   #close: Promise<void> | undefined;
 
-  private constructor(transport: SocketProcess) {
+  private constructor(transport: HostChannel) {
     this.exited = transport.exited.then(() => {});
-    this.#channel = new HostChannel(transport.input, transport.output);
+    this.#channel = transport;
     this.#channel.on("frame", frame => this.#emit(frame));
-    this.client = new AdapterClient({ spawn: () => transport });
+    const stdout = Readable.toWeb(transport.input) as unknown as ReadableStream<Uint8Array>;
+    this.client = new AdapterClient({ spawn: () => ({
+      stdin: transport.stdin, stdout, exited: transport.exited,
+      peekStderr: () => transport.peekStderr(), kill: () => transport.kill(),
+    }) });
   }
 
   static async connect(socketPath: string, timeoutMs = CONNECT_TIMEOUT_MS): Promise<HostConnection> {
     return (await HostConnection.open(socketPath, timeoutMs)).connection;
   }
 
-  /** Internal runtime only: incremental deltas become activity ticks, not stock session events. */
-  static async connectForActivity(socketPath: string, timeoutMs = CONNECT_TIMEOUT_MS): Promise<HostConnection> {
-    return (await HostConnection.#open(socketPath, timeoutMs, "activity-v1")).connection;
+  /** Managed sessions require their verified extension before runtime admission. */
+  static async connectManaged(socketPath: string, timeoutMs = CONNECT_TIMEOUT_MS): Promise<HostConnection> {
+    return (await HostConnection.#open(socketPath, timeoutMs, true)).connection;
   }
 
   static async open(socketPath: string, timeoutMs = CONNECT_TIMEOUT_MS) {
-    return await HostConnection.#open(socketPath, timeoutMs, "full");
+    return await HostConnection.#open(socketPath, timeoutMs, false);
   }
 
   /** The enrolled worker verifies the Unix endpoint on its host. Check its attestation
    * again in the native handshake on this exact SSH stream, before sending any input. */
   static async fromWorker(input: Readable, output: Writable, disconnect: () => void,
     expected: { pid: number; sessionId: string; sessionFile: string }) {
-    const connection = new HostConnection(new SocketProcess(input, output, disconnect));
+    const connection = new HostConnection(new HostChannel(input, output, false, disconnect));
     const timeout = setTimeout(disconnect, CONNECT_TIMEOUT_MS);
     try {
       const state = await connection.#handshake();
@@ -227,7 +164,7 @@ export class HostConnection {
           state.sessionFile !== expected.sessionFile) {
         throw new Error("Remote Host identity differs from its worker registration");
       }
-      await connection.#enableActivityUpdates(state);
+      connection.#assertManaged(state);
       return connection;
     } catch (error) {
       disconnect();
@@ -252,10 +189,10 @@ export class HostConnection {
   }
 
   /** Identity is captured once per fresh handshake, never reused across probes. */
-  static async #open(socketPath: string, timeoutMs: number, messageUpdates: "full" | "activity-v1") {
+  static async #open(socketPath: string, timeoutMs: number, managed: boolean) {
     const before = await socketIdentity(socketPath);
     const socket = net.createConnection(socketPath);
-    const transport = new SocketProcess(socket, socket, error => socket.destroy(error));
+    const transport = new HostChannel(socket, socket);
     const connection = new HostConnection(transport);
     const timeout = setTimeout(() => socket.destroy(new Error("RPC socket connection/identity probe timed out")), timeoutMs);
     timeout.unref();
@@ -265,7 +202,7 @@ export class HostConnection {
       if (before.dev !== after.dev || before.ino !== after.ino || before.ctimeMs !== after.ctimeMs) {
         throw new Error("RPC socket identity changed while connecting");
       }
-      if (messageUpdates === "activity-v1") await connection.#enableActivityUpdates(state);
+      if (managed) connection.#assertManaged(state);
       const identity = { pid: state.hostPid, ownerPid: state.adapterOwnerPid,
         sessionId: state.sessionId, sessionFile: state.sessionFile, dev: after.dev, ino: after.ino };
       connection.#localIdentity = { ...identity, ctimeMs: after.ctimeMs };
@@ -278,28 +215,10 @@ export class HostConnection {
     }
   }
 
-  async #enableActivityUpdates(state: HostState): Promise<void> {
+  #assertManaged(state: HostState): void {
     if (state.prReviewPolicy?.version !== 1 &&
         (typeof state.loadedSuperkitPath !== "string" || !path.isAbsolute(state.loadedSuperkitPath)))
       throw new Error("Native Host has not verified its omp-superkit extension; stop and start the Host");
-    const capability = await this.request({ type: "get_host_admission", messageUpdateCapability: true });
-    if (!capability.success || capability.command !== "get_host_admission") {
-      throw new Error("Owned Host could not report its message update capability");
-    }
-    // An existing owner can be reattached without changing its native filter.
-    const messageUpdates = "activity-v1";
-    if (capability.data?.messageUpdates !== messageUpdates) return;
-    if (state.journalCursorVersion === 1) {
-      if (capability.data?.modelJournalVersion === 1) this.#modelJournalVersion = 1;
-      if (capability.data?.recoveryJournalVersion === 1) {
-        this.#recoveryJournalVersion = 1;
-        if (capability.data.recoveryJournalCursor === true) this.#recoveryJournalCursor = true;
-      }
-    }
-    const response = await this.request({ type: "set_host_message_updates", messageUpdates });
-    if (!response.success || response.command !== "set_host_message_updates" || response.data?.messageUpdates !== messageUpdates) {
-      throw new Error("Owned Host did not acknowledge its advertised activity projection");
-    }
   }
 
   /** Call on the exact local connection before admitting each review round. */
@@ -503,7 +422,7 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
   let cleanup: Promise<void> | undefined;
   const cleanLaunch = () => cleanup ??= fs.rm(launchDirectory, { recursive: true });
   try {
-    const { executable, processBackend } = await inspectInstalledOmp(options.command, [], options.env,
+    const { executable } = await inspectInstalledOmp(options.command, [], options.env,
       options.worker ? launchDirectory : undefined);
     options = { ...options, command: [executable, ...options.command.slice(1)] };
     const initialSettings = options.modelPreset?.preset ?? options.modelSettings;
@@ -563,7 +482,7 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
           workerMemory = privateMemory;
         }
         manifest = { options: launchOptions, args: await buildHostArgs(options, configPath, composition), configPath,
-          memoryWriteDir: composition.memoryWriteDir, processBackend, helperPath,
+          memoryWriteDir: composition.memoryWriteDir, helperPath,
           ...(options.worker?.nativeProfile && { workerNativeProfile: true }),
           ...(workerMemory && { workerMemoryProfile: composition.workerMemory?.profile }),
           nativeSocket: path.join(path.dirname(options.socketPath), `.n-${crypto.randomUUID().slice(0, 8)}.sock`) };
@@ -576,14 +495,18 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
     const flags = JSON.parse(prepared);
     if (typeof flags?.toolsExplicitlySelected !== "boolean" || typeof flags.noTools !== "boolean")
       throw new Error("Native session preparation did not confirm tool selection");
+    if (typeof flags.defaultDaemonDir !== "string" || !path.isAbsolute(flags.defaultDaemonDir)
+      || typeof flags.daemonClientModule !== "string" || !path.isAbsolute(flags.daemonClientModule))
+      throw new Error("Native session preparation did not resolve its daemon SDK paths");
     if (options.prReviewOnly && (flags.emptyToolSelection !== true || flags.noTools || !flags.toolsExplicitlySelected))
       throw new Error("Native launch did not resolve an explicit empty tool selection");
     if (!options.prReviewOnly && (!options.worker || options.worker.nativeProfile) && (!composition.nativeProfile
       || !isDeepStrictEqual(flags.nativeProfileBinding?.profile, composition.nativeProfile)))
       throw new Error("Native preparation did not bind the local Host's discovery profile");
     await fs.writeFile(manifestPath, JSON.stringify({ ...manifest, toolsExplicitlySelected: flags.toolsExplicitlySelected,
+      defaultDaemonDir: flags.defaultDaemonDir, daemonClientModule: flags.daemonClientModule,
       noTools: flags.noTools, ...(options.prReviewOnly ? { emptyToolSelection: true } : {}),
-      inventory: flags.inventory, nativeProfileBinding: flags.nativeProfileBinding, replayableArgvHash: flags.replayableArgvHash }), { flag: "wx", mode: 0o600 });
+      nativeProfileBinding: flags.nativeProfileBinding, replayableArgvHash: flags.replayableArgvHash }), { flag: "wx", mode: 0o600 });
     if (performance.now() >= deadline) throw new Error("Native Host startup timed out before launch");
     const env = workerMemory ? { ...options.env, ...workerMemory.env,
       [WORKER_MEMORY_PROFILE_ENV]: JSON.stringify(flags.workerMemoryProfileBinding ?? null) } : options.env;

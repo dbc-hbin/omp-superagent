@@ -1,0 +1,111 @@
+import { createHash } from "node:crypto";
+import { SessionEntryIndex } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { collectPendingToolCalls, hasRestorableTurn } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { isUserRequestEntry, transcriptEntryMessage, userTurnDraft, type TranscriptEntryLike } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
+import { isUserWrittenPrompt } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
+
+const object = (value: unknown): Record<string, unknown> =>
+  value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
+
+export const nativePromptDigest = (text: string): string =>
+  createHash("sha256").update(text).digest("hex").slice(0, 24);
+
+/** OMP owns active-leaf, reset, compaction and branch interpretation. */
+export function nativeBranch(values: readonly unknown[]): readonly SessionEntry[] {
+  const entries = values.map(object).filter(entry => entry.type !== "session");
+  if (entries.some(entry => typeof entry.id !== "string" || typeof entry.type !== "string"
+    || entry.type === "message" && typeof object(entry.message).role !== "string")) return [];
+  const index = new SessionEntryIndex();
+  index.rebuild(entries as unknown as SessionEntry[]);
+  const branch = index.branchView();
+  return branch.slice(branch.findLastIndex(entry => entry.type === "reset_boundary") + 1);
+}
+
+export function writtenRequest(entry: SessionEntry): boolean {
+  if (!isUserRequestEntry(entry)) return false;
+  const message = transcriptEntryMessage(entry as TranscriptEntryLike);
+  return !!message && isUserWrittenPrompt(message);
+}
+
+/** Read only the controller's outer context fence; quoted nested requests cannot replace it. */
+export function nativeRequestDigest(entry: SessionEntry): string | undefined {
+  if (!writtenRequest(entry)) return;
+  const raw = userTurnDraft(entry as TranscriptEntryLike) ?? "";
+  const headers = [...raw.matchAll(/^(`{3,})superagent-runtime-context\nRequest ID: ([^\r\n]{1,512})\n/gm)];
+  if (headers[0]?.index !== 0) headers.sort((left, right) => right[1].length - left[1].length);
+  const header = headers[0];
+  if (!header || header.index !== 0 && headers[1]?.[1].length === header[1].length) return;
+  const body = raw.slice(header.index! + header[0].length);
+  const close = "\n" + header[1];
+  if (!body.includes(close + "\n") && !body.endsWith(close)) return;
+  return nativePromptDigest(header[2]);
+}
+
+export interface NativeRequestOwner {
+  readonly requestId: string;
+  readonly cursor?: string | null;
+  readonly nativePromptDigest?: string;
+  readonly requestIds?: readonly string[];
+}
+
+/** Bind an admitted request to its native user entry before reading its outcome. */
+export function nativeRequestScope(values: readonly unknown[], owner: NativeRequestOwner,
+  options: { historical?: boolean } = {}): readonly SessionEntry[] | null {
+  const branch = nativeBranch(values);
+  const cursor = owner.cursor == null ? -1 : branch.findIndex(entry => entry.id === owner.cursor);
+  if (owner.cursor != null && cursor < 0) return null;
+  const suffix = branch.slice(cursor + 1);
+  const digest = /^sg-([a-f0-9]{24})-/.exec(owner.requestId)?.[1];
+  const matches = suffix.map((entry, index) => writtenRequest(entry)
+    && (digest !== undefined && nativeRequestDigest(entry) === digest
+      || owner.nativePromptDigest !== undefined
+        && nativePromptDigest(userTurnDraft(entry as TranscriptEntryLike) ?? "") === owner.nativePromptDigest) ? index : -1)
+    .filter(index => index >= 0);
+  if (matches.length !== 1) return null;
+  const start = matches[0]!;
+  const cohort = new Set((owner.requestIds ?? [owner.requestId]).map(id => /^sg-([a-f0-9]{24})-/.exec(id)?.[1]).filter(Boolean));
+  let end = suffix.length;
+  for (let index = start + 1; index < suffix.length; index++) {
+    const entry = suffix[index]!;
+    if (!writtenRequest(entry) || cohort.has(nativeRequestDigest(entry))) continue;
+    if (!options.historical) return null;
+    end = index;
+    break;
+  }
+  return suffix.slice(start, end);
+}
+
+export interface NativeJournalOutcome {
+  readonly status: "completed" | "aborted" | "error";
+  readonly assistant?: Record<string, unknown>;
+  readonly error?: Record<string, unknown>;
+  readonly entryId: string;
+  readonly timestamp: string;
+}
+
+/** The SDK decides whether tools or an interrupted turn still need recovery. */
+export function nativeTerminalOutcome(entries: readonly SessionEntry[]): NativeJournalOutcome | null {
+  if (!entries.length || collectPendingToolCalls(entries).length) return null;
+  const terminal = entries.findLast(entry => entry.type === "message" && entry.message.role === "assistant"
+    || entry.type === "custom" && entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE);
+  if (!terminal) return null;
+  if (entries.slice(entries.indexOf(terminal) + 1).some(isUserRequestEntry)) return null;
+  const refusal = terminal.type === "custom" && terminal.customType === PROVIDER_REFUSAL_CUSTOM_TYPE;
+  if (!refusal && hasRestorableTurn(entries)) return null;
+  const message = object(refusal ? terminal.data : terminal.type === "message" ? terminal.message : undefined);
+  const reason = refusal ? "error" : message.stopReason;
+  const status = reason === "stop" || reason === "length" ? "completed"
+    : reason === "aborted" || reason === "error" ? reason : undefined;
+  if (!status) return null;
+  return {
+    status, entryId: terminal.id, timestamp: terminal.timestamp,
+    ...(!refusal ? { assistant: message } : {}),
+    ...(status === "error" ? { error: {
+      provider: message.provider, model: message.model, api: message.api,
+      message: message.errorClassificationMessage ?? message.errorMessage,
+      httpStatus: message.errorStatus, errorId: message.errorId,
+    } } : {}),
+  };
+}

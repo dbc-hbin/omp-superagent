@@ -1,0 +1,144 @@
+{
+  "date": "2026-12-13",
+  "worktree": "/Users/hanbinnoh/Documents/omp-superagent-debloat",
+  "branch": "debloat/moonshot-20261213",
+  "testedSourceSha256": "c82ece8beec544eacbde257aceb9e8e4e95c06a0e88aed6e8ab59ea9bcdec297",
+  "sourceCountsFile": "complexity-source-counts.json",
+  "fullGate": {
+    "command": "bash scripts/test-omp.sh --installed",
+    "exitCode": 0,
+    "log": ".upstream/debloat-complexity-20261213/full-ci.log",
+    "logBytes": 2788758,
+    "logSha256": "8ce33f77482ecf7abf13f32bff7e7fc474d408ab3870470dcb1c9fa0079a8f21",
+    "bun": {
+      "passed": 3007,
+      "skipped": 10,
+      "failed": 0,
+      "expectations": 50433,
+      "files": 100,
+      "durationSeconds": 520.72
+    },
+    "rust": [
+      {
+        "target": "omp-head-core",
+        "passed": 5,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "target": "omp-host-owner",
+        "passed": 42,
+        "failed": 0,
+        "ignored": 0,
+        "durationSeconds": 8.21
+      },
+      {
+        "target": "omp-gateway library",
+        "passed": 376,
+        "failed": 0,
+        "ignored": 7,
+        "durationSeconds": 31.83
+      }
+    ],
+    "typecheck": {
+      "command": "tsc --noEmit",
+      "exitCode": 0
+    },
+    "bunSkippedNames": [
+      "stock OMP without restricted launch capabilities cannot request the provider",
+      "enroll stock OMP over SSH, reconnect, and sync explicit remote project facts into native HEAD",
+      "a direct worker serves an enrolled checkout over an ordinary SSH alias without a forced command",
+      "HEAD initializes and verifies a new direct worker and runs an owner-selected non-Git folder",
+      "an owner can open and reopen a fresh remote empty workspace for the exact lane",
+      "opt-in direct SSH opens a non-Git directory, refuses its replacement, and reopens its original session",
+      "direct path-only SSH bootstrap runs two disjoint lanes and recovers their capacity",
+      "direct path bootstrap refuses an existing native profile even with a compound SSH command",
+      "explicit direct path SSH loads stock project dotenv and extensions on the original native session",
+      "direct directory SSH syncs explicit project facts across different Git revisions and native reopen"
+    ],
+    "rustIgnored": [
+      "test lifecycle::repair_session::tests::a_prepared_daemon_token_without_a_pid_does_not_confirm_close ... ignored, requires pinned stock OMP packages and OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::authenticated_daemon_shutdown_can_be_reconciled_without_a_listening_endpoint ... ignored, requires pinned stock OMP packages, OMP_SUPERAGENT_REPAIR_TEST_BUN and an outbound-denied sandbox",
+      "test lifecycle::repair_session::tests::owner_profile_references_original_model_settings_without_copying_credentials ... ignored, requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::owner_profile_rejects_legacy_and_relative_selectors_without_changing_sources ... ignored, requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::project_config_preflight_never_quarantines_or_runs_project_preloads ... ignored, requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::stock_omp_opens_fresh_project_and_home_sessions_without_ambient_resources ... ignored, requires OMP_SUPERAGENT_REPAIR_TEST_OMP, OMP_SUPERAGENT_REPAIR_TEST_BUN, and an outbound-denied sandbox",
+      "test server::repair::tests::repair_diagnoses_reports_recovers_verifies_and_closes_without_head ... ignored, requires disposable HOME/agent, stock OMP, and loopback-only networking"
+    ],
+    "note": "Native tests can run within Bun too; do not add these counts as unique coverage."
+  },
+  "provenance": {
+    "platform": "darwin-arm64",
+    "bun": "1.4.4",
+    "omp": {
+      "version": "19.6.0",
+      "release": "https://github.com/can1357/oh-my-pi/releases/tag/v19.6.0",
+      "releasePublishedAt": "2026-12-13T02:12:50Z",
+      "officialLatestCheckedAt": "2026-12-13T09:13:56Z",
+      "binary": "/Users/hanbinnoh/.local/bin/omp",
+      "sha256": "7766357b8afc38f3954371b4f873aad4cab09b85c441713bada035c3ad37e453",
+      "sumsUrl": "https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/SHA256SUMS.txt",
+      "officialAsset": "omp-darwin-arm64",
+      "matchesFreshOfficialChecksum": true,
+      "exactSdkPackages": 6
+    },
+    "superkit": {
+      "version": "0.6.3",
+      "release": "https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.6.3",
+      "releasePublishedAt": "2026-12-13T02:25:53Z",
+      "revision": "a973ea21c7f1372714151b2a7cfaecd5fe993cc0",
+      "managedDigest": "e1e46d202889871750f5bfbe6c90993240a70bcb0e8fecf25d4adb7e49d0f5b6",
+      "checkedAt": "2026-12-13T09:25:04.979Z",
+      "operatorInstallationReplaced": false
+    }
+  },
+  "builtArtifacts": [
+    {
+      "path": "host-owner/bin/omp-host-owner-darwin-arm64",
+      "sha256": "b8eb6bcb690d14908c00269b46713e7b41563ac9a34ce86e87f7e1c2c67fb591"
+    },
+    {
+      "path": "host-owner/bin/omp-head-core-darwin-arm64.dylib",
+      "sha256": "38877ac5a93face877d655583dde1f1ba726698fb30e79b8673be2dc68d6b35c"
+    },
+    {
+      "path": "gateway/bin/omp-gateway-darwin-arm64",
+      "sha256": "09bbef71a760adcd0b03769b6ba857eefb15a170eb209b66ee20cc71a62531d8"
+    }
+  ],
+  "retainedFfiSymbols": [
+    "omp_head_dm_boundary_v1",
+    "omp_head_dm_metadata_v1",
+    "omp_worker_mount_candidates_v1"
+  ],
+  "artifactConsumer": {
+    "command": "bun --no-env-file scripts/head-core-artifact.ts",
+    "exitCode": 0,
+    "loadedAndCalledSymbols": 3
+  },
+  "dependencyReproducibility": {
+    "command": "bun install --frozen-lockfile --ignore-scripts",
+    "exitCode": 0,
+    "changed": false,
+    "packageEntriesBefore": 151,
+    "packageEntriesAfter": 107,
+    "retainedPackageEntriesChanged": 0
+  },
+  "supplementaryUnusedBindingAudit": {
+    "command": "bun --no-env-file node_modules/typescript/bin/tsc --noEmit --noUnusedLocals --noUnusedParameters",
+    "exitCode": 1,
+    "requiredGate": false,
+    "findingsInUnchangedFiles": [
+      "src/gateway/gateway-protocol.ts",
+      "src/operator/operator.ts",
+      "test/runtime.test.ts"
+    ]
+  },
+  "limitations": [
+    "No live Discord/provider account call or single complete end-to-end voice lifecycle was exercised.",
+    "Removed TypeScript receipt oracle rejected guild_id:null; unchanged shipping Rust treats it as absence.",
+    "SDK inventory helper startup/resource cost was accepted; no speedup is claimed.",
+    "Retained recovery projection evidence is asserted payload-size bounds, not new timing measurements.",
+    "50 percent target remains unmet."
+  ]
+}

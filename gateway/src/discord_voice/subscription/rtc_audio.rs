@@ -8,7 +8,7 @@ use std::{
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
-    time::Instant,
+    time::{Instant, MissedTickBehavior, interval},
 };
 use webrtc::{
     api::media_engine::MIME_TYPE_OPUS,
@@ -26,15 +26,12 @@ use webrtc::{
     },
 };
 
-#[path = "rtc_clock.rs"]
-mod clock;
 #[path = "rtc_reorder.rs"]
 mod reorder;
 
 use crate::discord::voice::provider::{FRAME, MAX_INPUT};
 
 use super::Status;
-use clock::FrameClock;
 use reorder::RtpOrder;
 
 pub(super) const PCM_RATE: u32 = 24_000;
@@ -128,7 +125,8 @@ impl LocalAudio {
         let mut encoder = Encoder::new(PCM_RATE, Channels::Mono, Application::Voip)
             .context("Codex voice Opus encoder unavailable")?;
         let mut packet = [0; 1275];
-        let mut clock = FrameClock::new();
+        let mut clock = interval(FRAME_DURATION);
+        clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             clock.tick().await;
             let count = encoder

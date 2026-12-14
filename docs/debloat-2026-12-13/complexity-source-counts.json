@@ -1,0 +1,178 @@
+{
+  "originalRevision": "9b831e82b1d773530657f7dc40eecb1fc2b2e719",
+  "previousRevision": "48e4481",
+  "original": {
+    "files": 607,
+    "lines": 189384,
+    "nonblank": 179018,
+    "groups": {
+      "gateway": {
+        "files": 225,
+        "lines": 58371,
+        "nonblank": 54685
+      },
+      "host-owner": {
+        "files": 32,
+        "lines": 11026,
+        "nonblank": 10416
+      },
+      "native-journal": {
+        "files": 4,
+        "lines": 396,
+        "nonblank": 369
+      },
+      "scripts": {
+        "files": 12,
+        "lines": 1408,
+        "nonblank": 1330
+      },
+      "src": {
+        "files": 146,
+        "lines": 39955,
+        "nonblank": 37963
+      },
+      "test": {
+        "files": 188,
+        "lines": 78228,
+        "nonblank": 74255
+      }
+    },
+    "sourceSha256": "da85551d57d831ac201df704d71c05fc2ea4cd09a9d6f28b7d17afcaf1531d0e"
+  },
+  "previous": {
+    "files": 612,
+    "lines": 183285,
+    "nonblank": 173262,
+    "groups": {
+      "gateway": {
+        "files": 237,
+        "lines": 61550,
+        "nonblank": 57736
+      },
+      "host-owner": {
+        "files": 32,
+        "lines": 10873,
+        "nonblank": 10271
+      },
+      "native-journal": {
+        "files": 4,
+        "lines": 396,
+        "nonblank": 369
+      },
+      "scripts": {
+        "files": 14,
+        "lines": 1513,
+        "nonblank": 1434
+      },
+      "src": {
+        "files": 148,
+        "lines": 39980,
+        "nonblank": 37987
+      },
+      "test": {
+        "files": 177,
+        "lines": 68973,
+        "nonblank": 65465
+      }
+    },
+    "sourceSha256": "96eb298a353daeff01c9fd66b9cf41407689c37b60064b58d7e95fe2362bc22a"
+  },
+  "current": {
+    "files": 597,
+    "lines": 179625,
+    "nonblank": 169817,
+    "groups": {
+      "gateway": {
+        "files": 238,
+        "lines": 61974,
+        "nonblank": 58140
+      },
+      "host-owner": {
+        "files": 25,
+        "lines": 8988,
+        "nonblank": 8484
+      },
+      "native-journal": {
+        "files": 4,
+        "lines": 396,
+        "nonblank": 369
+      },
+      "scripts": {
+        "files": 14,
+        "lines": 1471,
+        "nonblank": 1392
+      },
+      "src": {
+        "files": 147,
+        "lines": 39773,
+        "nonblank": 37794
+      },
+      "test": {
+        "files": 169,
+        "lines": 67023,
+        "nonblank": 63638
+      }
+    },
+    "sourceSha256": "c82ece8beec544eacbde257aceb9e8e4e95c06a0e88aed6e8ab59ea9bcdec297"
+  },
+  "phaseRemovedLines": 3660,
+  "removedLines": 9759,
+  "removedPercent": 5.153022430617159,
+  "targetRemainingSourceLines": 94692,
+  "additionalLinesToRemoveFor50Percent": 84933,
+  "extraContractDataLinesFromPreviousPhase": 149,
+  "definition": "Git baseline/current authored .ts .rs .py .sh .mjs .sql, including every new test, fixture, SDK bridge and benchmark source. Source moves are not reductions. Excludes dependencies, binaries, documents, lockfiles and recorded measurement data.",
+  "dependencyEntries": {
+    "before": 151,
+    "after": 107,
+    "removed": [
+      "@discordjs/builders",
+      "@discordjs/collection",
+      "@discordjs/formatters",
+      "@discordjs/rest",
+      "@discordjs/rest/@discordjs/collection",
+      "@discordjs/util",
+      "@discordjs/voice",
+      "@discordjs/ws",
+      "@discordjs/ws/@discordjs/collection",
+      "@emnapi/core",
+      "@emnapi/runtime",
+      "@emnapi/wasi-threads",
+      "@napi-rs/wasm-runtime",
+      "@sapphire/async-queue",
+      "@sapphire/shapeshift",
+      "@sapphire/snowflake",
+      "@snazzah/davey",
+      "@snazzah/davey-android-arm-eabi",
+      "@snazzah/davey-android-arm64",
+      "@snazzah/davey-darwin-arm64",
+      "@snazzah/davey-darwin-x64",
+      "@snazzah/davey-freebsd-x64",
+      "@snazzah/davey-linux-arm-gnueabihf",
+      "@snazzah/davey-linux-arm64-gnu",
+      "@snazzah/davey-linux-arm64-musl",
+      "@snazzah/davey-linux-x64-gnu",
+      "@snazzah/davey-linux-x64-musl",
+      "@snazzah/davey-wasm32-wasi",
+      "@snazzah/davey-win32-arm64-msvc",
+      "@snazzah/davey-win32-ia32-msvc",
+      "@snazzah/davey-win32-x64-msvc",
+      "@tybys/wasm-util",
+      "@types/ws",
+      "@vladfrangu/async_event_emitter",
+      "discord.js",
+      "fast-deep-equal",
+      "lodash",
+      "lodash.snakecase",
+      "magic-bytes.js",
+      "opusscript",
+      "prism-media",
+      "ts-mixer",
+      "tslib",
+      "undici"
+    ],
+    "added": []
+  },
+  "conservativeRemovedLinesIncludingPreviousContractData": 9610,
+  "conservativeRemovedPercent": 5.074346301693913
+}

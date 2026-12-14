@@ -1,18 +1,19 @@
 use std::collections::HashSet;
 
 use serde::Deserialize;
+use twilight_model::{channel::ChannelType, guild::Permissions, id::{Id, marker::RoleMarker}};
+use twilight_util::permission_calculator::PermissionCalculator;
 
 use super::rest::{Rest, broken};
 use super::{Effect, EffectError, State, model::Channel};
 
-const ADMINISTRATOR: u64 = 1 << 3;
-pub(super) const VIEW_CHANNEL: u64 = 1 << 10;
-pub(super) const SEND_MESSAGES: u64 = 1 << 11;
-pub(super) const EMBED_LINKS: u64 = 1 << 14;
-pub(super) const READ_HISTORY: u64 = 1 << 16;
-pub(super) const MANAGE_THREADS: u64 = 1 << 34;
-pub(super) const CREATE_PUBLIC_THREADS: u64 = 1 << 35;
-pub(super) const SEND_IN_THREADS: u64 = 1 << 38;
+pub(super) const VIEW_CHANNEL: u64 = Permissions::VIEW_CHANNEL.bits();
+pub(super) const SEND_MESSAGES: u64 = Permissions::SEND_MESSAGES.bits();
+pub(super) const EMBED_LINKS: u64 = Permissions::EMBED_LINKS.bits();
+pub(super) const READ_HISTORY: u64 = Permissions::READ_MESSAGE_HISTORY.bits();
+pub(super) const MANAGE_THREADS: u64 = Permissions::MANAGE_THREADS.bits();
+pub(super) const CREATE_PUBLIC_THREADS: u64 = Permissions::CREATE_PUBLIC_THREADS.bits();
+pub(super) const SEND_IN_THREADS: u64 = Permissions::SEND_MESSAGES_IN_THREADS.bits();
 
 #[derive(Deserialize)]
 struct Guild {
@@ -23,68 +24,30 @@ struct Guild {
 #[derive(Deserialize)]
 struct Member {
     user: super::model::User,
-    roles: HashSet<String>,
+    roles: HashSet<Id<RoleMarker>>,
 }
 
 #[derive(Deserialize)]
 struct Role {
-    id: String,
-    permissions: String,
-}
-
-fn bits(value: &str) -> Effect<u64> {
-    value
-        .parse()
-        .map_err(|_| broken("Discord permission bitset is invalid"))
+    id: Id<RoleMarker>,
+    permissions: Permissions,
 }
 
 fn effective(channel: &Channel, guild: &Guild, member: &Member, roles: &[Role]) -> Effect<u64> {
-    let everyone = roles
-        .iter()
-        .find(|role| role.id == guild.id)
+    let guild_id = guild.id.parse().map_err(|_| broken("Discord guild identity is invalid"))?;
+    let user_id = member.user.id.parse().map_err(|_| broken("Discord member identity is invalid"))?;
+    let owner_id = guild.owner_id.parse().map_err(|_| broken("Discord owner identity is invalid"))?;
+    let everyone = roles.iter().find(|role| role.id == Id::cast(guild_id))
         .ok_or_else(|| broken("Discord default role is missing"))?;
-    let mut permission = bits(&everyone.permissions)?;
-    if guild.owner_id == member.user.id {
-        return Ok(u64::MAX);
-    }
-    let granted = roles
-        .iter()
-        .filter(|role| member.roles.contains(&role.id))
-        .collect::<Vec<_>>();
+    let granted: Vec<_> = roles.iter().filter(|role| member.roles.contains(&role.id))
+        .map(|role| (role.id, role.permissions)).collect();
     if granted.len() != member.roles.len() {
-        return Err(broken(
-            "Discord guild role list did not match the authenticated member",
-        ));
+        return Err(broken("Discord guild role list did not match the authenticated member"));
     }
-    for role in granted {
-        permission |= bits(&role.permissions)?;
-    }
-    if has(permission, ADMINISTRATOR) {
-        return Ok(u64::MAX);
-    }
-    if let Some(overwrite) = channel
-        .permission_overwrites
-        .iter()
-        .find(|item| item.kind == 0 && item.id == guild.id)
-    {
-        permission = (permission & !bits(&overwrite.deny)?) | bits(&overwrite.allow)?;
-    }
-    let (mut deny, mut allow) = (0, 0);
-    for item in &channel.permission_overwrites {
-        if item.kind == 0 && item.id != guild.id && member.roles.contains(&item.id) {
-            deny |= bits(&item.deny)?;
-            allow |= bits(&item.allow)?;
-        }
-    }
-    permission = (permission & !deny) | allow;
-    if let Some(overwrite) = channel
-        .permission_overwrites
-        .iter()
-        .find(|item| item.kind == 1 && item.id == member.user.id)
-    {
-        permission = (permission & !bits(&overwrite.deny)?) | bits(&overwrite.allow)?;
-    }
-    Ok(permission)
+    Ok(PermissionCalculator::new(guild_id, user_id, everyone.permissions, &granted)
+        .owner_id(owner_id)
+        .in_channel(ChannelType::from(channel.kind), &channel.permission_overwrites)
+        .bits())
 }
 
 pub(super) fn has(permissions: u64, required: u64) -> bool {

@@ -1,16 +1,16 @@
-import { lstat, mkdir, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { settingsCapability, type Settings as DiscoveredSettings } from "@oh-my-pi/pi-coding-agent/capability/settings";
-import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { cfgDisabledProviders, cfgModelPresets, cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadCapability } from "@oh-my-pi/pi-coding-agent/discovery";
-import { writeFileAtomically } from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
+import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
+import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { getAgentDbPath, getProjectAgentDir, MAIN_CONFIG_FILENAMES, normalizePathForComparison } from "@oh-my-pi/pi-utils/dirs";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { expandTilde } from "@oh-my-pi/pi-utils/path";
-import { stringifyYamlConfig } from "@oh-my-pi/pi-utils/yaml-config";
 import { IsStandardObject as isRecord } from "@sinclair/typebox/value";
 
 async function isPresent(path: string): Promise<boolean> {
@@ -55,7 +55,7 @@ export async function hasUnresolvedNativeProjectSettings(settings: Settings): Pr
   return !items.some(item => item.level === "project" && item.path === file);
 }
 
-export function readNativeSettings(settings: Settings): Promise<Settings> {
+function nativeSettingsOptions(settings: Settings) {
   const cwd = settings.getCwd();
   const configFiles = settings.getConfigFiles();
   // Stock loading prepends PI_CONFIG_FILES itself. Do not replay that prefix
@@ -65,10 +65,14 @@ export function readNativeSettings(settings: Settings): Promise<Settings> {
   if (environmentFiles.some((file, index) => configFiles[index] !== file)) {
     throw new Error("Native config overlay environment changed after the scope was loaded");
   }
-  return Settings.loadReadOnly({
+  return {
     cwd, agentDir: settings.getAgentDir(),
     configFiles: configFiles.slice(environmentFiles.length), overrides: settings.mirrorState().overrides,
-  });
+  };
+}
+
+export function readNativeSettings(settings: Settings): Promise<Settings> {
+  return Settings.loadReadOnly(nativeSettingsOptions(settings));
 }
 
 type GlobalEdit = {
@@ -85,91 +89,62 @@ function valueAt(record: unknown, path: readonly string[]): unknown {
   return record;
 }
 
+async function globalConfigLockPath(settings: Settings): Promise<string> {
+  const agentDir = await realpath(settings.getAgentDir());
+  for (const filename of MAIN_CONFIG_FILENAMES) {
+    try { return await realpath(join(agentDir, filename)); }
+    catch (error) { if (!isEnoent(error)) throw error; }
+  }
+  const file = join(agentDir, MAIN_CONFIG_FILENAMES[0]);
+  try {
+    if ((await lstat(file)).isSymbolicLink()) throw new Error("Native global config symlink has no target");
+  } catch (error) { if (!isEnoent(error)) throw error; }
+  return file;
+}
+
 /**
- * Application-owned edits only. Recheck the effective scope with native
- * read-only loading and use the lock shared by stock Settings writers.
- * Compare staged keys against the YAML being edited. A writer that ignores
- * the lock can still change the file after that comparison.
+ * Application-owned edits use the SDK's persisted lifecycle, setting validation,
+ * per-path conflict handling and native write lock. Only conditional staging
+ * needs an application guard; release it before the SDK takes its save lock.
  */
 export async function editNativeGlobalConfig(settings: Settings, edits: readonly GlobalEdit[],
   accept?: (actual: Settings) => boolean | Promise<boolean>): Promise<boolean[]> {
-  const agentDir = settings.getAgentDir();
-  if (await hasUnresolvedNativeLegacy(agentDir)) throw new Error("Native global settings require legacy migration");
-  let configPath = join(agentDir, MAIN_CONFIG_FILENAMES[0]);
-  for (const filename of MAIN_CONFIG_FILENAMES) {
-    const candidate = join(agentDir, filename);
-    if (await isPresent(candidate)) { configPath = candidate; break; }
-  }
-  await mkdir(agentDir, { recursive: true });
-  let writePath: string;
-  try { writePath = await realpath(configPath); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    // Never replace a dangling user-managed symlink with a regular config file.
-    try {
-      if ((await lstat(configPath)).isSymbolicLink()) throw new Error("Native global config symlink has no target");
-    } catch (metadataError) {
-      if ((metadataError as NodeJS.ErrnoException).code !== "ENOENT") throw metadataError;
-    }
-    writePath = join(await realpath(dirname(configPath)), basename(configPath));
-  }
+  if (!edits.length) return [];
   const baseline = settings.getGlobalSettings();
-  return withFileLock(writePath, async () => {
-    const actual = await readNativeSettings(settings);
-    if (await hasUnresolvedNativeLegacy(agentDir)) throw new Error("Native global settings require legacy migration");
-    if (accept && !await accept(actual)) return edits.map(() => false);
-    for (const filename of MAIN_CONFIG_FILENAMES) {
-      const candidate = join(agentDir, filename);
-      if (await isPresent(candidate)) {
-        if (candidate !== configPath || await realpath(candidate) !== writePath) {
-          throw new Error("Native global config destination changed during the edit");
+  const actual = await Settings.loadIsolated(nativeSettingsOptions(settings));
+  try {
+    const writePath = await globalConfigLockPath(actual);
+    const applied = await withFileLock(writePath, async () => {
+      if (await globalConfigLockPath(actual) !== writePath) throw new Error("Native global config destination changed during the edit");
+      await actual.reloadFromDisk();
+      if (accept && !await accept(actual)) return edits.map(() => false);
+      const global = actual.getGlobalSettings();
+      return edits.map(edit => {
+        const path = edit.path.split(".");
+        if (edit.ifMissing) {
+          const name = path[1]!;
+          if (Object.hasOwn(isRecord(global.modelPresets) ? global.modelPresets : {}, name) ||
+              actual.getOwnedModelPreset(name) ||
+              [actual.mirrorState().overrides, actual.mirrorState().configOverlay].some(layer =>
+                isRecord(layer.modelPresets) && Object.hasOwn(layer.modelPresets, name))) return false;
+        } else if (!Bun.deepEquals(valueAt(global, path), valueAt(baseline, path))) return false;
+        if (path[0] === "modelPresets") {
+          actual.writeEntry(cfgModelPresets, path[1]!, edit.value);
+        } else {
+          const setting = edit.path === "memory.backend" ? cfgMemoryBackend
+            : edit.path === "modelRoles" ? cfgModelRoles : cfgDefaultThinkingLevel;
+          if (edit.value === undefined) actual.unsetGlobalValue(setting);
+          else actual.writeValue(setting, edit.value, "global");
         }
-        break;
-      }
-    }
-    let raw: unknown;
-    try { raw = Bun.YAML.parse(await readFile(writePath, "utf8")); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    if (raw === null || raw === undefined) raw = {};
-    if (!isRecord(raw)) throw new Error("Native global config must be a mapping");
-    const global = raw;
-    const updated = structuredClone(global);
-    const applied = edits.map(edit => {
-      const path = edit.path.split(".");
-      if (edit.ifMissing) {
-        const name = path[1]!;
-        if (Object.hasOwn(isRecord(global.modelPresets) ? global.modelPresets : {}, name) ||
-            actual.getOwnedModelPreset(name) ||
-            [actual.mirrorState().overrides, actual.mirrorState().configOverlay].some(layer =>
-              isRecord(layer.modelPresets) && Object.hasOwn(layer.modelPresets, name))) return false;
-      } else {
-        let latest = valueAt(global, path);
-        if (edit.path === "memory.backend") {
-          if (global.memory !== undefined && global.memory !== null && !isRecord(global.memory)) return false;
-          // The staged value has already been migrated by native Settings.
-          // Apply the same selector rules to the exact YAML we will edit.
-          const legacyEnabled = valueAt(global, ["memories", "enabled"]);
-          if (typeof latest !== "string" && typeof legacyEnabled === "boolean") {
-            latest = legacyEnabled ? "local" : "off";
-          } else if (latest === "mnemosyne") {
-            latest = "mnemopi";
-          }
-        }
-        if (!Bun.deepEquals(latest, valueAt(baseline, path))) return false;
-      }
-      let target = updated;
-      for (const segment of path.slice(0, -1)) {
-        if (!isRecord(target[segment])) target[segment] = {};
-        target = target[segment] as Record<string, unknown>;
-      }
-      const key = path.at(-1)!;
-      if (edit.value === undefined) delete target[key];
-      else target[key] = structuredClone(edit.value);
-      return true;
+        return true;
+      });
     });
-    if (!Bun.deepEquals(updated, global)) await writeFileAtomically(writePath, stringifyYamlConfig(updated));
-    return applied;
-  });
+    await actual.flush();
+    await actual.reloadFromDisk();
+    const persisted = actual.getGlobalSettings();
+    return edits.map((edit, index) => applied[index] === true &&
+      Bun.deepEquals(valueAt(persisted, edit.path.split(".")), edit.value));
+  } finally {
+    actual.cancelPendingSaves();
+  }
 }

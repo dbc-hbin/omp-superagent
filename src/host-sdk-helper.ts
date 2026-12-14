@@ -1,5 +1,5 @@
 // Short-lived SDK operations. The Rust owner, not this process, owns native stdin and the reconnectable socket.
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { chmod, lstat, rename, writeFile } from "node:fs/promises";
 import type { RpcAbortAndRestoreQueueResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
@@ -13,7 +13,6 @@ type Manifest = {
   readonly options: Omit<HostOptions, "env">;
   readonly args: string[];
   readonly configPath: string;
-  readonly processBackend: "broker" | "daemon";
   readonly headRotationSelection?: RotationSelection;
   readonly headHibernationSessionId?: string;
   readonly expectedNativeProfile?: NativeProfile;
@@ -143,20 +142,13 @@ async function run(operation: string | undefined, manifest: Manifest, input: unk
           && matchesNativeProfile(sdkNativeProfilePaths(), manifest.workerMemoryProfile))
           workerMemoryProfileBinding = { profile: manifest.workerMemoryProfile, discoveryEntry };
       }
-      const { hostInventoryManifest } = await import("./omp/host-inventory-manifest");
-      return { toolsExplicitlySelected: parsed.tools !== undefined, noTools: parsed.noTools === true,
+      const { getDaemonDir } = await import("@oh-my-pi/pi-utils/dirs");
+      return { defaultDaemonDir: resolve(getDaemonDir()), toolsExplicitlySelected: parsed.tools !== undefined, noTools: parsed.noTools === true,
+        daemonClientModule: Bun.resolveSync("@oh-my-pi/pi-coding-agent/daemon/client", import.meta.dir),
         nativeProfileBinding, workerMemoryProfileBinding,
         replayableArgvHash: argv.argv[0] === "launch" && !stockReplayRefusal(parsed, options.sessionFile)
           ? launchArgvHash(launchArgs) : undefined,
-        ...(options.prReviewOnly ? { emptyToolSelection } : {}),
-        inventory: await hostInventoryManifest(manifest.processBackend, options.cwd) };
-    }
-    case "inventory": {
-      const { projectDir, serviceName } = input as { projectDir?: string; serviceName?: string };
-      const list = manifest.processBackend === "broker"
-        ? (await import("./omp/host-broker-services")).brokerServiceInventory(options.cwd)
-        : (await import("./omp/host-services")).listServiceUnits;
-      return { units: await list(projectDir ?? undefined, serviceName ?? undefined) };
+        ...(options.prReviewOnly ? { emptyToolSelection } : {}) };
     }
     case "fit": {
       const { id, restored, remaining, maxResponseBytes } = input as { id: string; restored: RpcAbortAndRestoreQueueResult;
@@ -217,13 +209,24 @@ async function launch() {
 const [, , operation, path] = process.argv;
 try {
   if (operation === "launch") await launch();
+  else if (operation === "journal") {
+    const { readNativeSessionId, visitNativeJournal } = await import("./omp/native-journal");
+    const input: { path: string; sessionId?: string | null } = await Bun.stdin.json();
+    const result = input.sessionId == null ? await readNativeSessionId(input.path) ?? null
+      : await visitNativeJournal(input.path, input.sessionId);
+    process.stdout.write(JSON.stringify(result));
+  }
+  else if (operation === "verify-exit") {
+    const { verifyNativeExit } = await import("./omp/native-exit");
+    process.stdout.write(JSON.stringify(await verifyNativeExit(await Bun.stdin.json())));
+  }
   else if (operation === "head-resume-command") {
     const { headResumeCommand } = await import("./omp/head-resume");
     const result = await headResumeCommand(await Bun.stdin.json());
     process.stdout.write(`\nMANAGED_HEAD_RESUME ${JSON.stringify(result)}\n`);
   }
   else if (operation === "prepare") throw new Error("Session preparation follows launch discovery");
-  else if (operation === "inventory" || operation === "fit") {
+  else if (operation === "fit") {
     if (!path) throw new Error("Host manifest is required");
     const input = await Bun.stdin.json();
     const manifest: Manifest = await Bun.file(path).json();

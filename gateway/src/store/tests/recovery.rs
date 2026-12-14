@@ -1,8 +1,5 @@
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-
-use crate::store::ingress::recovery::{NEXT, PENDING_BARRIER};
 
 use super::{GatewayReceipt, StateDir, Store};
 
@@ -53,41 +50,6 @@ fn overlapping_history_gaps_keep_distinct_durable_recovery_positions() -> Result
     assert_eq!(store.get_meta("gateway:history-sequence")?, Some(second.sequence.to_string()));
     store.receipt(second.sequence, GatewayReceipt::Accepted)?;
     assert_eq!(store.next(None)?.context("Live followup was lost")?.event, live);
-    Ok(())
-}
-
-#[test]
-fn distinct_history_revision_is_durable_behind_its_pending_original() -> Result<()> {
-    let root = StateDir::new()?;
-    let store = Store::open(&root.0)?;
-    assert!(store.admit(&json!({"kind":"reconnect","historyRecovery":true}))?);
-    let gap = store.next(None)?.context("History gap was not admitted")?;
-    let mut original = message("slack:account:channel:1000.000001:original", "original");
-    original["input"]["route"]["platform"] = json!("slack");
-    original["input"]["messageId"] = json!("1000.000001");
-    let mut revision = original.clone();
-    revision["input"]["id"] = json!("slack:account:channel:1000.000001:edit:1000.000002:hash");
-    revision["input"]["text"] = json!("/restart");
-    assert!(store.admit(&original)?);
-    assert!(store.ordered_history(&original["input"]["route"], Some(gap.sequence), vec![
-        original["input"].clone(), revision["input"].clone(),
-    ])?.is_empty());
-    assert!(!store.admit(&revision)?, "exact live redelivery must reuse the recovered revision");
-    assert_eq!(store.pending()?, 3);
-    store.receipt(gap.sequence, GatewayReceipt::Unresolved)?;
-    drop(store);
-
-    let store = Store::open(&root.0)?;
-    let held = store.next(None)?.context("Unfinished history gap was lost")?;
-    assert_eq!(held.sequence, gap.sequence, "an edit must not bypass its original as a recovery control");
-    store.receipt(held.sequence, GatewayReceipt::Accepted)?;
-    let first = store.next(None)?.context("Original was lost")?;
-    assert_eq!(first.event, original);
-    store.receipt(first.sequence, GatewayReceipt::Accepted)?;
-    let second = store.next(None)?.context("Distinct recovered revision was lost")?;
-    assert_eq!(second.event["input"], revision["input"]);
-    store.receipt(second.sequence, GatewayReceipt::Accepted)?;
-    assert_eq!(store.pending()?, 0);
     Ok(())
 }
 
@@ -172,101 +134,5 @@ fn quarantine_prioritizes_barriers_then_exact_whitespace_recovery_controls() -> 
     store.receipt(held.sequence, GatewayReceipt::Rejected)?;
     let next = store.next(None)?.context("Ordinary ordering was lost")?;
     assert_eq!(next.event, ordinary);
-    Ok(())
-}
-
-#[test]
-fn legacy_quarantine_uses_an_ordered_recovery_index_without_rewriting_events() -> Result<()> {
-    let root = StateDir::new()?;
-    let path = root.0.join("coordination.sqlite");
-    let mut legacy = Connection::open(&path)?;
-    let tx = legacy.transaction()?;
-    tx.execute_batch(
-        "CREATE TABLE gateway_events (
-           sequence INTEGER PRIMARY KEY AUTOINCREMENT, identity TEXT NOT NULL UNIQUE,
-           data TEXT NOT NULL, received_at INTEGER NOT NULL, delivered_at INTEGER, delivery_error TEXT
-         );",
-    )?;
-    let held =
-        json!({"kind":"answer","approvalId":"held","route":route(),"response":{"confirmed":true}});
-    tx.execute(
-        "INSERT INTO gateway_events VALUES(1,'answer:held',?,1,2,'Head rejected admitted event')",
-        [held.to_string()],
-    )?;
-    let mut control = message("legacy-control", "/stop\u{202f}head");
-    control["input"]["routingText"] = control["input"]["text"].clone();
-    let control_data = format!(
-        " \n{}\n",
-        control.to_string().replace("/stop", r"\/st\u006fp")
-    );
-    let first_barrier = json!({"kind":"reconnect","barrier":"first"});
-    let second_barrier = json!({"kind":"reconnect","barrier":"second"});
-    {
-        let mut insert = tx.prepare(
-            "INSERT INTO gateway_events(identity,data,received_at,delivered_at) VALUES(?,?,1,?)",
-        )?;
-        insert.execute(params![
-            "message:delivered",
-            message("delivered", "/restart").to_string(),
-            2,
-        ])?;
-        let ordinary = "ordinary text ".repeat(64);
-        for n in 0..256 {
-            let id = format!("ordinary-{n}");
-            insert.execute(params![
-                format!("message:{id}"),
-                message(&id, &ordinary).to_string(),
-                None::<i64>,
-            ])?;
-        }
-        // A legacy Bun writer can serialize unpaired surrogates. Neither
-        // SQLite string normalization nor a failed Rust decode can promote one.
-        let surrogate = message("surrogate", "/restartTAIL")
-            .to_string()
-            .replace("TAIL", r"\uD800");
-        insert.execute(params!["message:surrogate", surrogate, None::<i64>])?;
-        for (id, data) in [
-            ("message:legacy-control", control_data.clone()),
-            ("reconnect:first", first_barrier.to_string()),
-            ("reconnect:second", second_barrier.to_string()),
-        ] {
-            insert.execute(params![id, data, None::<i64>])?;
-        }
-    }
-    tx.commit()?;
-    drop(legacy);
-
-    let store = Store::open(&root.0)?;
-    let ledger = Connection::open(&path)?;
-    for sql in [NEXT.as_str(), PENDING_BARRIER.as_str()] {
-        let mut explain = ledger.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-        let plan = explain
-            .query_map([], |row| row.get::<_, String>(3))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .join("\n");
-        assert!(plan.contains("INDEX gateway_events_recovery"), "{plan}");
-        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
-        if sql == NEXT.as_str() {
-            assert!(plan.contains("INDEX gateway_events_pending"), "{plan}");
-            assert!(plan.contains("INTEGER PRIMARY KEY"), "{plan}");
-        }
-    }
-    assert_eq!(store.pending_barrier()?.as_deref(), Some("first"));
-    for original in [&first_barrier, &second_barrier, &control] {
-        let next = store.next(None)?.context("Legacy recovery event missing")?;
-        assert_eq!(&next.event, original);
-        store.receipt(next.sequence, GatewayReceipt::Accepted)?;
-    }
-    assert_eq!(store.pending_barrier()?, None);
-    let original = store.next(None)?.context("Legacy quarantined answer missing")?;
-    assert_eq!(original.sequence, 1);
-    assert_eq!(original.event, held);
-    assert_eq!(original.reconciliation, Some(true));
-    let stored: String = ledger.query_row(
-        "SELECT data FROM gateway_events WHERE identity='message:legacy-control'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(stored, control_data);
     Ok(())
 }

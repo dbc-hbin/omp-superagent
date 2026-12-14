@@ -66,7 +66,7 @@ impl Store {
         set_meta(&tx, HEAD_ROTATION, plan)?;
         set_meta(&tx, HEAD_SESSION_FILE, session_file)?;
         set_meta(&tx, "main:generation", &generation.to_string())?;
-        tx.execute("DELETE FROM metadata WHERE key='main:sessionId'", [])?;
+        tx.execute("DELETE FROM metadata WHERE key IN ('main:sessionId', 'head:omp:sessionId')", [])?;
         set_meta(&tx, "gateway:head", "null")?;
         tx.commit()?;
         Ok(())
@@ -92,6 +92,7 @@ impl Store {
         set_meta(&tx, HEAD_ROTATION, plan)?;
         set_meta(&tx, "gateway:head", &serde_json::to_string(head)?)?;
         set_meta(&tx, "main:sessionId", new_id)?;
+        set_meta(&tx, "head:omp:sessionId", new_id)?;
         tx.commit()?;
         Ok(())
     }

@@ -8,10 +8,9 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
-    sync::{Semaphore, oneshot},
-    time::timeout,
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    time::{Instant, error::Elapsed, timeout_at},
 };
 
 use super::LifecycleConfig;
@@ -64,7 +63,7 @@ impl LifecycleConfig {
 pub(super) async fn inspect_omp(
     config: &LifecycleConfig,
     environment: &BTreeMap<OsString, OsString>,
-) -> Result<(Vec<String>, &'static str)> {
+) -> Result<Vec<String>> {
     use nix::unistd::{AccessFlags, access};
     let (program, tail) = config
         .command
@@ -102,16 +101,8 @@ pub(super) async fn inspect_omp(
         "Installed stock OMP is missing RPC, session, extension, or model capabilities"
     );
     let process_help = omp_probe(&path, environment, &["ps", "--help"], OPERATION_TIMEOUT).await?;
-    let backend = match (
-        has_flag(&process_help, "--global"),
-        has_flag(&process_help, "--signal"),
-    ) {
-        (true, false) => "broker",
-        (false, true) => "daemon",
-        (true, true) | (false, false) => {
-            anyhow::bail!("Installed stock OMP process ownership interface is unrecognized")
-        }
-    };
+    ensure!(has_flag(&process_help, "--signal") && !has_flag(&process_help, "--global"),
+        "Installed stock OMP requires the daemon process interface (OMP 19 or later)");
     let path = if path.is_absolute() {
         path
     } else {
@@ -122,7 +113,7 @@ pub(super) async fn inspect_omp(
         .into_string()
         .map_err(|_| anyhow::anyhow!("OMP executable path is not UTF-8"))?;
     let command = std::iter::once(path).chain(tail.iter().cloned()).collect();
-    Ok((command, backend))
+    Ok(command)
 }
 
 fn has_flag(help: &str, flag: &str) -> bool {
@@ -153,39 +144,23 @@ pub(super) fn bun(config: &LifecycleConfig, environment: &BTreeMap<OsString, OsS
     command
 }
 
-pub(super) async fn session_id(path: &Path) -> Result<Option<String>> {
-    let path = path.to_owned();
-    await_journal_read(move || crate::journal_header::read_session_id(&path)).await
+pub(super) async fn session_id(config: &LifecycleConfig, path: &Path) -> Result<Option<String>> {
+    journal(config, path, None).await
 }
 
-pub(super) async fn verify_session_journal(path: &Path, expected_id: &str) -> Result<bool> {
-    let path = path.to_owned();
-    let id = expected_id.to_owned();
-    let deadline = std::time::Instant::now() + OPERATION_TIMEOUT;
-    await_journal_read(move || crate::journal_scan::scan(&path, &id, deadline, |_| {})).await
+pub(super) async fn verify_session_journal(config: &LifecycleConfig, path: &Path, expected_id: &str) -> Result<bool> {
+    journal(config, path, Some(expected_id)).await
 }
 
-async fn await_journal_read<T: Send + 'static>(
-    read: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+async fn journal<T: serde::de::DeserializeOwned>(
+    config: &LifecycleConfig, path: &Path, session_id: Option<&str>,
 ) -> Result<T> {
-    // One Gateway owns one HEAD. A filesystem read already in the kernel
-    // cannot be cancelled by dropping its future. Keep the slot until the
-    // read itself finishes, without making Tokio join a stalled thread on exit.
-    static SLOT: Semaphore = Semaphore::const_new(1);
-    timeout(OPERATION_TIMEOUT, async {
-        let permit = SLOT.acquire().await?;
-        let (sender, receiver) = oneshot::channel();
-        std::thread::Builder::new()
-            .name("head-journal".into())
-            .spawn(move || {
-                let _permit = permit;
-                // A caller that timed out must not consume this stale result.
-                let _ = sender.send(read());
-            })
-            .context("Could not start native session journal read")?;
-        receiver.await.context("Native session journal reader stopped")?
-            .context("Gateway Host session journal is unavailable")
-    }).await.context("Native session journal read timed out")?
+    ensure!(path.is_absolute(), "Native session journal path must be absolute");
+    let input = serde_json::to_vec(&serde_json::json!({ "path": path, "sessionId": session_id }))?;
+    let mut helper = bun(config, &config.head_environment());
+    helper.current_dir(&config.root).arg(config.root.join("src/host-sdk-helper.ts")).arg("journal");
+    serde_json::from_slice(&capture(helper, Some(&input), OPERATION_TIMEOUT).await?)
+        .context("Native session journal did not return its result")
 }
 
 pub(super) fn tagged_output<T: serde::de::DeserializeOwned>(
@@ -202,91 +177,138 @@ pub(super) fn tagged_output<T: serde::de::DeserializeOwned>(
 }
 
 pub(super) async fn capture(
-    mut command: Command,
+    command: Command,
     data: Option<&[u8]>,
     limit: Duration,
 ) -> Result<Vec<u8>> {
-    let mut child = command
-        .stdin(if data.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("Could not start stock OMP operation")?;
-    let mut output = child
-        .stdout
-        .take()
-        .context("Stock OMP output was not piped")?
-        .take(OUTPUT_LIMIT + 1);
-    timeout(limit, async {
-        let mut buffer = Vec::new();
-        let write = async {
-            if let Some(data) = data {
-                let mut input = child
-                    .stdin
-                    .take()
-                    .context("Stock OMP input was not piped")?;
-                input.write_all(data).await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        };
-        let read = async {
-            output.read_to_end(&mut buffer).await?;
-            ensure!(
-                u64::try_from(buffer.len())? <= OUTPUT_LIMIT,
-                "Stock OMP output exceeded its bound"
-            );
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::try_join!(write, read)?;
-        ensure!(
-            child.wait().await?.success(),
-            "Stock OMP operation failed; private diagnostics suppressed"
-        );
-        Ok(buffer)
-    })
-    .await
-    .context("Stock OMP operation timed out")?
+    capture_bounded(command, data, limit, OUTPUT_LIMIT).await
+}
+
+pub(crate) async fn capture_bounded(
+    command: Command,
+    data: Option<&[u8]>,
+    limit: Duration,
+    output_limit: u64,
+) -> Result<Vec<u8>> {
+    HelperProcess::spawn(command, data.is_some())?
+        .finish(data, Instant::now() + limit, output_limit, "Stock OMP operation timed out")
+        .await
+}
+
+/// Own the helper and both pipes across discovery and preparation. Buffered
+/// bytes belong to the process, so crossing a phase cannot discard early output.
+pub(super) struct HelperProcess {
+    child: Child,
+    input: Option<ChildStdin>,
+    pub output: BufReader<ChildStdout>,
+}
+
+impl HelperProcess {
+    pub fn spawn(mut command: Command, input: bool) -> Result<Self> {
+        let mut child = command
+            .stdin(if input { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true)
+            .spawn().context("Could not start stock OMP operation")?;
+        let input = child.stdin.take();
+        let output = BufReader::with_capacity(4096,
+            child.stdout.take().context("Stock OMP output was not piped")?);
+        Ok(Self { child, input, output })
+    }
+
+    pub async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        let input = self.input.as_mut().context("Stock OMP input was not piped")?;
+        input.write_all(bytes).await?;
+        input.flush().await?;
+        Ok(())
+    }
+
+    pub async fn settle<T>(
+        &mut self, outcome: std::result::Result<Result<T>, Elapsed>,
+        deadline: Instant, timed_out: &'static str,
+    ) -> Result<T> {
+        let result = outcome.context(timed_out).and_then(|result| result);
+        if result.is_err() {
+            self.input.take();
+            let _ = self.child.start_kill();
+            // Cleanup shares the phase deadline; inherited pipes cannot extend it.
+            let _ = timeout_at(deadline, self.child.wait()).await;
+        }
+        result
+    }
+
+    async fn exited(&mut self) -> Result<()> {
+        ensure!(self.child.wait().await?.success(),
+            "Stock OMP operation failed; private diagnostics suppressed");
+        Ok(())
+    }
+
+    pub async fn wait(mut self, deadline: Instant, timed_out: &'static str) -> Result<()> {
+        self.input.take();
+        let outcome = timeout_at(deadline, self.exited()).await;
+        self.settle(outcome, deadline, timed_out).await
+    }
+
+    pub async fn finish(mut self, data: Option<&[u8]>, deadline: Instant,
+        output_limit: u64, timed_out: &'static str) -> Result<Vec<u8>> {
+        let outcome = timeout_at(deadline, async {
+            let input = self.input.take();
+            let write = async {
+                if let Some(data) = data {
+                    input.context("Stock OMP input was not piped")?.write_all(data).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let mut buffer = Vec::new();
+            let read = async {
+                (&mut self.output).take(output_limit + 1).read_to_end(&mut buffer).await?;
+                ensure!(u64::try_from(buffer.len())? <= output_limit,
+                    "Stock OMP output exceeded its bound");
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(write, read)?;
+            self.exited().await?;
+            Ok(buffer)
+        }).await;
+        self.settle(outcome, deadline, timed_out).await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::timeout;
 
     #[tokio::test]
-    async fn preflight_rejects_a_competing_session_header_even_when_identity_is_readable() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let path = root.path().join("head.jsonl");
-        let valid = "{\"type\":\"session\",\"id\":\"head\"}\n{\"type\":\"custom\",\"id\":\"1\"}\n";
-        std::fs::write(&path, valid)?;
-        assert!(verify_session_journal(&path, "head").await?);
-        std::fs::write(&path, format!("{valid}{{\"type\":\n\"session\",\"id\":\"head\"}}\n"))?;
-        assert_eq!(session_id(&path).await?.as_deref(), Some("head"));
-        assert!(!verify_session_journal(&path, "head").await?);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_cancelled_header_read_keeps_its_slot_but_never_supplies_the_next_identity() -> Result<()> {
-        let (entered, started) = oneshot::channel();
-        let (release, stalled) = std::sync::mpsc::channel();
-        let first = tokio::spawn(await_journal_read(move || {
-            entered.send(()).unwrap();
-            stalled.recv().unwrap();
-            Ok(Some("old"))
-        }));
-        started.await?;
-        first.abort(); // Like the operation deadline, this drops the waiter, not the syscall.
-        assert!(first.await.unwrap_err().is_cancelled());
-        let retry = await_journal_read(|| Ok(Some("current")));
-        tokio::pin!(retry);
-        assert!(timeout(Duration::from_millis(50), &mut retry).await.is_err());
-        release.send(())?;
-        assert_eq!(retry.await?, Some("current"));
+    async fn bounded_children_exit_and_are_reaped_after_cancel_timeout_or_overflow() -> Result<()> {
+        use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+        for mode in ["cancel", "timeout", "overflow"] {
+            let root = tempfile::tempdir()?;
+            let pid_file = root.path().join("child.pid");
+            let mut command = Command::new("bun");
+            command.args(["--no-env-file", "--no-install", "-e",
+                "await Bun.write(Bun.argv[1], String(process.pid)); if (Bun.argv[2] === 'overflow') await Bun.write(Bun.stdout, 'xxxx'); setInterval(() => {}, 1000);"])
+                .arg(&pid_file).arg(mode).env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+            let task = tokio::spawn(capture_bounded(command, None, Duration::from_secs(2), 3));
+            let pid = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(text) = tokio::fs::read_to_string(&pid_file).await
+                        && let Ok(pid) = text.parse::<i32>() { break Pid::from_raw(pid); }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await?;
+            if mode == "cancel" {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                assert!(task.await?.is_err(), "{mode}");
+            }
+            timeout(Duration::from_secs(5), async {
+                while kill(pid, None) != Err(Errno::ESRCH) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.context("stopped child still exists or was not reaped")?;
+        }
         Ok(())
     }
 }

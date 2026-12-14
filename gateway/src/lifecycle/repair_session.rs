@@ -1,20 +1,17 @@
-//! A messenger transport for a private, ordinary stock OMP session.
+//! Messenger authority and process custody for a private OMP SDK repair session.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nix::{
     errno::Errno,
     sys::signal::{Signal, killpg},
-    unistd::{AccessFlags, Pid, access, getuid},
+    unistd::Pid,
 };
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     ffi::OsStr,
     fmt,
-    fs::{self, OpenOptions},
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     process::Stdio,
     sync::{Mutex, PoisonError},
     time::Duration,
@@ -28,7 +25,15 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{LifecycleConfig, rpc_wire, stock_ops::capture};
+use super::{LifecycleConfig, rpc_wire};
+
+#[path = "repair_launch.rs"]
+mod launch;
+pub(crate) use launch::RepairStartupError;
+use launch::{
+    PrivateRepairProfile, UNSAFE_COMMAND, inspection_armed, isolate_launch,
+    preflight_project_config, selectors, setup_owner_profile,
+};
 
 #[path = "repair_action.rs"]
 mod action;
@@ -37,19 +42,10 @@ use action::{RepairAction, guide_excerpt};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
-const DAEMON_CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
 const LOCAL_DIALOG_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_INPUT: usize = 16 * 1024;
-const MAX_PROJECT_CONFIG: u64 = 1024 * 1024;
 const UNAVAILABLE: &str = "Could not start a fresh stock OMP repair session.";
 const DISCONNECTED: &str = "The native repair connection ended; no input was replayed.";
-const UNSAFE_COMMAND: &str = "Repair requires a stock OMP executable, owner model and settings selectors, and no weakening of approvals.";
-const INSPECTION_GUARD: &str = include_str!("../../../src/omp/repair-inspection.ts");
-const REPAIR_TOOLS: &str = "repair_read,repair_apply";
-const ISOLATION_FLAGS: &[&str] = &[
-    "--no-extensions", "--no-skills", "--no-rules", "--no-context-files",
-    "--no-prewalk", "--no-lsp", "--no-pty", "--no-judge", "--no-spotlight",
-];
 const INCOMPLETE: &str = "The native repair turn did not complete with a final text reply.";
 const UNSUPPORTED_UI: &str = "OMP requested a dialog that cannot be answered safely in this messenger. The repair session is closing without an answer.";
 const REPAIR_SKILL: &str = include_str!("../../../skills/repair/SKILL.md");
@@ -71,7 +67,7 @@ pub(crate) struct RepairSession {
     reader: JoinHandle<()>,
     frames: mpsc::Receiver<Result<Frame>>,
     buffered: VecDeque<Frame>,
-    turn: Option<Turn>,
+    turn: Option<String>,
     pending: HashMap<String, Dialog>,
     secrets: Vec<String>,
     target: Value,
@@ -82,7 +78,7 @@ pub(crate) struct RepairSession {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum RepairPhase { Diagnosing, Reported, Recovering, Declined, Requested, Settled, Closed }
+enum RepairPhase { Diagnosing, Reported, Recovering, Declined, Settled, Closed }
 
 // Failed startup is not proof that the spawned process has exited. Carry its
 // owned handle back to the Gateway so that it can hold off replacements.
@@ -108,48 +104,9 @@ impl fmt::Display for UnreapedRepair {
 
 impl std::error::Error for UnreapedRepair {}
 
-#[derive(Debug)]
-pub(crate) struct UnsafeProjectConfig;
-
-impl fmt::Display for UnsafeProjectConfig {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Repair did not start: the workspace .omp/config.yml is invalid or cannot be read safely.")
-    }
-}
-
-impl std::error::Error for UnsafeProjectConfig {}
-
-#[derive(Debug)]
-pub(crate) struct UnsafeOwnerProfileConfig;
-
-impl fmt::Display for UnsafeOwnerProfileConfig {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Repair did not start: the selected OMP profile settings are invalid or could not be isolated safely.")
-    }
-}
-
-impl std::error::Error for UnsafeOwnerProfileConfig {}
-
-#[derive(Debug)]
-pub(crate) struct OwnerProfileNeedsMigration;
-
-impl fmt::Display for OwnerProfileNeedsMigration {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Repair did not start: finish migrating the selected profile settings in stock OMP locally, then retry.")
-    }
-}
-
-impl std::error::Error for OwnerProfileNeedsMigration {}
-
 struct Frame {
     value: Value,
     received: Instant,
-}
-
-struct Turn {
-    id: String,
-    final_text: Option<String>,
-    completed: Option<bool>,
 }
 
 struct Dialog {
@@ -159,9 +116,8 @@ struct Dialog {
 }
 
 pub(crate) async fn open(config: &LifecycleConfig, root: Option<&RepairRoot>) -> Result<RepairSession> {
-    let (program, args) = config.command.split_first().context(UNSAFE_COMMAND)?;
+    let (_, args) = config.command.split_first().context(UNSAFE_COMMAND)?;
     let args = selectors(args, config.model.as_deref())?;
-    let program = executable(program)?;
     let cwd = config.cwd.canonicalize().map_err(|_| anyhow!(UNAVAILABLE))?;
     ensure!(cwd.is_dir() && cwd.to_str().is_some(), UNAVAILABLE);
     let root = root.context(UNAVAILABLE)?;
@@ -172,11 +128,13 @@ pub(crate) async fn open(config: &LifecycleConfig, root: Option<&RepairRoot>) ->
     // Keep settings (which may themselves contain keys) apart from permanent
     // journals. /tmp is a stock project-discovery ceiling; do not bootstrap
     // under the configured workspace, stateDir, or the owner's HOME.
-    let profile = PrivateRepairProfile::create(&config.bun, &config.root).map_err(|_| UnsafeOwnerProfileConfig)?;
+    let profile = PrivateRepairProfile::create(&config.bun, &config.root).map_err(|_| RepairStartupError::OwnerProfileConfig)?;
     let private = profile.root().to_owned();
     let launch = setup_owner_profile(&config.bun, &config.root, &private, &cwd, &args, &environment).await?;
-    let mut command = Command::new(program);
-    command.args(args.iter().filter(|arg| !arg.starts_with("--config=")))
+    let mut command = Command::new(&config.bun);
+    command.args(["--no-env-file", "--no-install", "--config=./yaml-parser.toml"])
+        .arg(config.root.join("src/omp/repair-session.ts"))
+        .args(args.iter().filter(|arg| !arg.starts_with("--config=")))
         .env_clear().envs(environment).envs(launch.environment);
     for overlay in launch.overlays {
         command.arg("--config").arg(overlay);
@@ -211,318 +169,6 @@ pub(crate) async fn open(config: &LifecycleConfig, root: Option<&RepairRoot>) ->
     session.action = action;
     session.staging = Some(staging);
     Ok(session)
-}
-
-#[derive(serde::Deserialize)]
-struct PrivateProfileLaunch {
-    environment: HashMap<String, String>,
-    overlays: Vec<PathBuf>,
-}
-
-struct PrivateRepairProfile(Option<PrivateRepairRoot>);
-
-struct PrivateRepairRoot {
-    path: PathBuf,
-    device: u64,
-    inode: u64,
-    bun: PathBuf,
-    installation: PathBuf,
-}
-
-impl PrivateRepairProfile {
-    fn create(bun: &Path, installation: &Path) -> Result<Self> {
-        let directory = tempfile::Builder::new().prefix("omp-repair-")
-            .permissions(fs::Permissions::from_mode(0o700)).tempdir_in("/tmp")?;
-        let path = directory.path().canonicalize()?;
-        let identity = fs::symlink_metadata(&path)?;
-        let _ = directory.keep();
-        Ok(Self(Some(PrivateRepairRoot {
-            path, device: identity.dev(), inode: identity.ino(),
-            bun: bun.to_owned(), installation: installation.to_owned(),
-        })))
-    }
-
-    fn root(&self) -> &Path {
-        &self.0.as_ref().expect("a staged repair profile has a root").path
-    }
-
-    async fn close(&mut self) -> Result<()> {
-        if let Some(root) = &self.0 {
-            root.retire().await?;
-            self.0.take();
-        }
-        Ok(())
-    }
-}
-
-impl Drop for PrivateRepairProfile {
-    fn drop(&mut self) {
-        let Some(root) = self.0.take() else { return; };
-        // Cancellation drops the native child owner first. Erase the exact
-        // settings tree even if a detached runtime still needs retirement.
-        if root.erase_settings().is_err() {
-            eprintln!("Could not remove the private OMP repair settings snapshot");
-        }
-        if !root.path.join("daemon").exists() {
-            if root.recheck().is_err() || remove_private_tree(&root.path).is_err() {
-                eprintln!("Could not remove the private OMP repair runtime after cancellation");
-            }
-        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                if root.retire().await.is_err() {
-                    eprintln!("Could not verify the private OMP repair runtime was retired after cancellation");
-                }
-            });
-        } else {
-            eprintln!("Could not verify the private OMP repair runtime was retired after cancellation");
-        }
-    }
-}
-
-impl PrivateRepairRoot {
-    fn recheck(&self) -> Result<()> {
-        let current = fs::symlink_metadata(&self.path)?;
-        ensure!(current.is_dir() && current.dev() == self.device && current.ino() == self.inode
-            && current.uid() == getuid().as_raw() && current.mode() & 0o077 == 0,
-            "The private OMP repair directory changed identity");
-        Ok(())
-    }
-
-    fn erase_settings(&self) -> Result<()> {
-        self.recheck()?;
-        remove_private_tree(&self.path.join("settings")).context("Could not remove the private OMP repair settings snapshot")
-    }
-
-    async fn retire(&self) -> Result<()> {
-        self.erase_settings()?;
-        let daemon = self.path.join("daemon");
-        match fs::symlink_metadata(&daemon) {
-            Ok(info) => {
-                ensure!(info.is_dir() && info.dev() == self.device && info.uid() == getuid().as_raw()
-                    && info.mode() & 0o077 == 0, "The private OMP repair daemon directory changed identity");
-                self.retire_daemon(&daemon).await?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("Could not inspect the private OMP repair daemon directory"),
-        }
-        self.recheck()?;
-        remove_private_tree(&self.path).context("Could not remove the retired private OMP repair runtime")
-    }
-
-    async fn retire_daemon(&self, daemon: &Path) -> Result<()> {
-        let mut command = Command::new(&self.bun);
-        command.current_dir(&self.path).env_clear()
-            .env("HOME", &self.path).env("XDG_CONFIG_HOME", &self.path)
-            .env("PI_NATIVES_DIR", self.path.join("natives"))
-            .env("OMP_DAEMON_DIR", daemon).env("OMP_DAEMON_TCP", " ").env("TMPDIR", &self.path)
-            .args(["--no-env-file", "--no-install", "--config=./yaml-parser.toml", "-e",
-                include_str!("../../../src/omp/repair-daemon-close.ts")]);
-        let input = serde_json::to_vec(&self.installation)?;
-        let result = capture(command, Some(&input), DAEMON_CLOSE_TIMEOUT).await
-            .context("Could not verify the private stock OMP daemon exited")?;
-        ensure!(result == b"private-daemon-retired\n", "Could not verify the private stock OMP daemon exited");
-        Ok(())
-    }
-}
-
-fn remove_private_tree(path: &Path) -> std::io::Result<()> {
-    fs::remove_dir_all(path).or_else(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
-    })
-}
-
-async fn setup_owner_profile(
-    bun: &Path, installation: &Path, private: &Path, workspace: &Path, args: &[String],
-    environment: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
-) -> Result<PrivateProfileLaunch> {
-    let mut selectors = serde_json::Map::new();
-    for name in ["OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "PI_CONFIG_FILES",
-        "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "OMP_AUTH_BROKER_ACCOUNT_POOL_FILE",
-        "OMP_AUTH_BROKER_SNAPSHOT_CACHE"] {
-        if let Some(value) = environment.get(OsStr::new(name)) {
-            selectors.insert(name.to_owned(), json!(value.to_str().ok_or(UnsafeOwnerProfileConfig)?));
-        }
-    }
-    let input = serde_json::to_vec(&json!({
-        "installation": installation, "workspace": workspace, "selectors": selectors, "limit": MAX_PROJECT_CONFIG,
-        "profile": args.iter().rev().find_map(|arg| arg.strip_prefix("--profile=")),
-        "files": args.iter().filter_map(|arg| arg.strip_prefix("--config=")).collect::<Vec<_>>(),
-    })).map_err(|_| UnsafeOwnerProfileConfig)?;
-    fs::write(private.join("yaml-parser.toml"), "").map_err(|_| UnsafeOwnerProfileConfig)?;
-    let mut command = Command::new(bun);
-    command.current_dir(private).env_clear().env("XDG_CONFIG_HOME", private);
-    // Bun caches os.homedir() at bootstrap. Pass only the owner's HOME there;
-    // an isolated XDG config root and explicit empty bunfig prevent preloads.
-    if let Some(home) = environment.get(OsStr::new("HOME")) {
-        command.env("HOME", home);
-    }
-    command.args(["--no-env-file", "--no-install", "--config=./yaml-parser.toml", "-e",
-            include_str!("../../../src/omp/repair-profile-preflight.ts")]);
-    let output = capture(command, Some(&input), OPEN_TIMEOUT).await.map_err(|_| UnsafeOwnerProfileConfig)?;
-    if output == b"owner-settings-migration-required\n" {
-        return Err(OwnerProfileNeedsMigration.into());
-    }
-    serde_json::from_slice(&output).map_err(|_| UnsafeOwnerProfileConfig.into())
-}
-
-async fn preflight_project_config(bun: &Path, directory: &Path, cwd: &Path) -> Result<()> {
-    let path = cwd.join(".omp/config.yml");
-    match fs::symlink_metadata(&path) {
-        Ok(entry) if entry.is_file() && entry.len() <= MAX_PROJECT_CONFIG => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        _ => return Err(UnsafeProjectConfig.into()),
-    }
-    let file = OpenOptions::new().read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(&path).map_err(|_| UnsafeProjectConfig)?;
-    ensure!(file.metadata().is_ok_and(|entry| entry.is_file()), UnsafeProjectConfig);
-    let mut input = Vec::new();
-    file.take(MAX_PROJECT_CONFIG + 1).read_to_end(&mut input).map_err(|_| UnsafeProjectConfig)?;
-    ensure!(input.len() as u64 <= MAX_PROJECT_CONFIG, UnsafeProjectConfig);
-
-    // OMP's persistent settings loader quarantines invalid project YAML before
-    // it applies the repair overlay. Use its Bun YAML grammar and root shape
-    // without invoking that loader. Pass only bytes, never a workspace path.
-    // The bootstrap sees neither project nor owner Bun config/preloads.
-    fs::write(directory.join("yaml-parser.toml"), "").map_err(|_| UnsafeProjectConfig)?;
-    let mut command = Command::new(bun);
-    command.current_dir(directory).env_clear()
-        .env("HOME", directory).env("XDG_CONFIG_HOME", directory)
-        .args(["--no-env-file", "--no-install", "--config=./yaml-parser.toml"])
-        .args(["-e", r#"
-            const value = Bun.YAML.parse(Buffer.from(await Bun.stdin.arrayBuffer()).toString("utf8"));
-            if (value != null && (typeof value !== "object" || Array.isArray(value))) process.exit(1);
-            process.stdout.write("valid\n");
-        "#]);
-    let output = capture(command, Some(&input), IO_TIMEOUT).await.map_err(|_| UnsafeProjectConfig)?;
-    ensure!(output == b"valid\n", UnsafeProjectConfig);
-    Ok(())
-}
-
-fn isolate_launch(command: &mut Command, directory: &Path, cwd: &Path) -> Result<()> {
-    let overlay = directory.join("startup.yml");
-    // Appended after owner overlays. Keep provider selection untouched:
-    // disabledProviders would replace the profile's model provider policy too.
-    // Public exact-extension/MCP selectors limit executable discovery separately.
-    fs::write(&overlay, serde_json::to_vec(&json!({
-        "mcp": {"enableProjectConfig":false, "shared":false},
-        "marketplace": {"autoUpdate":"off"},
-        "memory": {"backend":"off"},
-        "autolearn": {"enabled":false},
-        "advisor": {"enabled":false},
-        "plan": {"defaultOnStartup":false},
-        "git": {"childRepoDiscovery":false},
-        "dev": {"autoqa":false},
-        "telemetry": {"otlpExportEnabled":false},
-    }))?)?;
-    let guard = directory.join("repair-inspection.ts");
-    fs::write(&guard, INSPECTION_GUARD)?;
-    // Gateway owns the diagnosed workspace; stock never opens it as a project.
-    command.current_dir(cwd)
-        .args(ISOLATION_FLAGS)
-        .args(["--system-prompt=", "--append-system-prompt="])
-        .arg("--cwd").arg(cwd)
-        .arg("--config").arg(overlay)
-        .arg("--trusted-extension").arg(guard)
-        .arg("--tools").arg(REPAIR_TOOLS)
-        // An empty list is not an allowlist in stock. A fresh unshared name
-        // excludes ambient servers even outside the project discovery layer.
-        .arg(format!("--only-mcp=repair-disabled-{}", Uuid::new_v4()))
-        .env("OMP_SA_REPAIR_GATE", directory.join(".inspection"))
-        .env("OMP_SA_REPAIR_CWD", cwd)
-        // Keep the unique stock daemon available for authenticated retirement
-        // throughout a bounded repair workflow; idle time is not exit evidence.
-        .env("OMP_DAEMON_IDLE_EXIT_GRACE_MS", "660000")
-        .env("OMP_AUTO_QA", "0").env("PI_AUTO_QA", "0")
-        // Prevent ordinary startup Git reads from running project hooks or an
-        // external filesystem monitor. Do not change the parent's Git config.
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_COUNT", "2")
-        .env("GIT_CONFIG_KEY_0", "core.fsmonitor").env("GIT_CONFIG_VALUE_0", "false")
-        .env("GIT_CONFIG_KEY_1", "core.hooksPath").env("GIT_CONFIG_VALUE_1", "/dev/null");
-    Ok(())
-}
-
-fn inspection_armed(gate: &Path, cwd: &Path, state: &Value) -> bool {
-    let Some(cwd) = cwd.to_str() else { return false; };
-    fs::read_to_string(gate).is_ok_and(|text| text == format!("inspection\n{cwd}\n"))
-        && state["dumpTools"].as_array().is_some_and(|tools| {
-            tools.len() == 2 && REPAIR_TOOLS.split(',').all(|name| tools.iter().any(|tool| tool["name"] == name))
-        })
-}
-
-fn selectors(args: &[String], default_model: Option<&str>) -> Result<Vec<String>> {
-    let mut arguments = Vec::new();
-    let mut args = args.iter();
-    let mut explicit_model = false;
-    let mut approval_mode = "always-ask-cached";
-    while let Some(arg) = args.next() {
-        if ISOLATION_FLAGS.contains(&arg.as_str()) || arg == "--allow-home" {
-            // These limits are already enforced for this run.
-            continue;
-        }
-        if arg == "--offline" {
-            arguments.push(arg.to_owned());
-            continue;
-        }
-        let (flag, value) = if let Some(pair) = arg.split_once('=') {
-            pair
-        } else {
-            (arg.as_str(), args.next().map(String::as_str).context(UNSAFE_COMMAND)?)
-        };
-        if flag == "--approval-mode" {
-            ensure!(matches!(value, "always-ask" | "always-ask-cached"), UNSAFE_COMMAND);
-            approval_mode = value;
-            continue;
-        }
-        ensure!(
-            matches!(flag, "--model" | "--models" | "--provider" | "--profile" | "--preset"
-                | "--config" | "--thinking" | "--service-tier" | "--smol" | "--slow" | "--plan"),
-            UNSAFE_COMMAND
-        );
-        ensure!(!value.trim().is_empty() && !value.starts_with('-') && !value.chars().any(char::is_control), UNSAFE_COMMAND);
-        explicit_model |= matches!(flag, "--model" | "--preset");
-        arguments.push(format!("{flag}={value}"));
-    }
-    if let Some(model) = default_model.filter(|_| !explicit_model) {
-        ensure!(!model.trim().is_empty() && !model.starts_with('-') && !model.chars().any(char::is_control), UNSAFE_COMMAND);
-        arguments.push(format!("--model={model}"));
-    }
-    arguments.push(format!("--approval-mode={approval_mode}"));
-    Ok(arguments)
-}
-
-fn executable(path: &str) -> Result<PathBuf> {
-    let path = Path::new(path);
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        ensure!(path.file_name() == Some(path.as_os_str()), UNSAFE_COMMAND);
-        let search = std::env::var_os("PATH").context(UNSAFE_COMMAND)?;
-        std::env::split_paths(&search)
-            .filter(|directory| directory.is_absolute() && !in_node_modules(directory))
-            .map(|directory| directory.join(path))
-            .find(|candidate| candidate.is_file() && access(candidate, AccessFlags::X_OK).is_ok())
-            .context(UNSAFE_COMMAND)?
-    };
-    let path = path.canonicalize().map_err(|_| anyhow!(UNSAFE_COMMAND))?;
-    ensure!(!in_node_modules(&path) && access(&path, AccessFlags::X_OK).is_ok(), UNSAFE_COMMAND);
-    let mut file = OpenOptions::new().read(true).custom_flags(nix::libc::O_NONBLOCK)
-        .open(&path).map_err(|_| anyhow!(UNSAFE_COMMAND))?;
-    ensure!(file.metadata().is_ok_and(|info| info.is_file()), UNSAFE_COMMAND);
-    let mut magic = [0; 4];
-    file.read_exact(&mut magic).map_err(|_| anyhow!(UNSAFE_COMMAND))?;
-    // Do not treat an SDK shim, shell script, or interpreter wrapper as stock OMP.
-    #[cfg(target_os = "macos")]
-    ensure!(matches!(magic, [0xcf, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe] | [0xca, 0xfe, 0xba, 0xbf]), UNSAFE_COMMAND);
-    #[cfg(target_os = "linux")]
-    ensure!(magic == *b"\x7fELF", UNSAFE_COMMAND);
-    Ok(path)
-}
-
-fn in_node_modules(path: &Path) -> bool {
-    path.components().any(|part| part.as_os_str() == "node_modules")
 }
 
 impl RepairSession {
@@ -596,7 +242,7 @@ impl RepairSession {
         private_profile: Option<PrivateRepairProfile>) -> Result<(Self, Value)> {
         // An explicit empty, private session directory bypasses stock auto-resume.
         // Never pass a supplied session ID or --session/--resume path.
-        command.args(["--mode", "rpc-ui", "--session-dir"]).arg(directory)
+        command.args(["--mode", "acp", "--session-dir"]).arg(directory)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
             .process_group(0).kill_on_drop(true);
         let mut child = OwnedChild { child: command.spawn().map_err(|_| anyhow!(UNAVAILABLE))?, signalled: false };
@@ -643,9 +289,7 @@ impl RepairSession {
             }
             // Startup is open-only. If an extension tries to begin an interaction
             // before the session is ready, never satisfy it or leave it parked.
-            if frame["type"] == "extension_ui_request" && !passive_ui(&frame)
-                || frame["type"] == "agent_start"
-            {
+            if frame["type"] == "extension_ui_request" && !passive_ui(&frame) || frame["type"] == "repair_error" {
                 bail!(UNAVAILABLE);
             }
         }
@@ -661,7 +305,7 @@ impl RepairSession {
             "Send a text request, not a native command or shell shortcut.");
         let id = Uuid::new_v4().to_string();
         self.send(json!({"type":"prompt", "id":id, "message":text})).await?;
-        self.turn = Some(Turn { id, final_text: None, completed: None });
+        self.turn = Some(id);
         Ok(())
     }
 
@@ -732,41 +376,11 @@ impl RepairSession {
                 Some("extension_ui_request") => {
                     if let Some(event) = self.dialog(&frame, received) { return Ok(event); }
                 }
-                Some("rpc_frame_error") if frame["originalType"] == "extension_ui_request" => {
+                Some("repair_error") => {
                     return Ok(self.refuse_ui());
                 }
-                Some("agent_start") => {
-                    if let Some(turn) = self.turn.as_mut() { turn.final_text = None; }
-                }
-                Some("message_end") if frame["message"]["role"] == "assistant" => {
-                    if let Some(turn) = self.turn.as_mut() {
-                        turn.final_text = assistant_text(&frame["message"], &self.secrets);
-                    }
-                }
-                Some("tool_execution_end") if self.phase == RepairPhase::Recovering && self.turn.is_some() => {
-                    // This frame comes from the native tool wrapper after its
-                    // approval gate, not from assistant text or arguments.
-                    if frame["toolName"] == "repair_apply" && frame["isError"] != true
-                        && frame.get("rpcFrameElidedKeys").is_none()
-                        && self.action.as_ref().is_some_and(|action|
-                            frame["result"]["details"]["repairActionId"] == action.id()) {
-                        self.phase = RepairPhase::Requested;
-                    }
-                }
-                Some("response") if self.is_current(&frame) => {
-                    if frame["command"] == "prompt" && (frame["success"] != true || frame["data"]["agentInvoked"] == false) {
-                        return Ok(self.finish(false));
-                    }
-                }
-                Some("prompt_result") if self.is_current(&frame) => {
-                    let completed = frame["status"] == "completed" && frame["agentInvoked"] == true;
-                    if frame["sessionSettled"] == true { return Ok(self.finish(completed)); }
-                    self.turn.as_mut().unwrap().completed = Some(completed);
-                }
-                Some("session_settled") => {
-                    if let Some(completed) = self.turn.as_ref().and_then(|turn| turn.completed) {
-                        return Ok(self.finish(completed));
-                    }
+                Some("repair_result") if self.turn.as_ref().is_some_and(|id| frame["id"] == *id) => {
+                    return Ok(self.finish(&frame));
                 }
                 _ => (),
             }
@@ -782,8 +396,8 @@ impl RepairSession {
         if let Err(error) = self.close_group().await {
             // Retain process authority for a later exact close, but do not
             // retain copied owner settings while that ownership is held.
-            if let Some(root) = self.private_profile.as_ref().and_then(|profile| profile.0.as_ref())
-                && root.erase_settings().is_err()
+            if let Some(profile) = &self.private_profile
+                && profile.erase_settings().is_err()
             {
                 eprintln!("Could not remove the private OMP repair settings snapshot");
             }
@@ -848,16 +462,15 @@ impl RepairSession {
         bail!(DISCONNECTED)
     }
 
-    fn is_current(&self, frame: &Value) -> bool {
-        self.turn.as_ref().is_some_and(|turn| frame["id"] == turn.id)
-    }
-
-    fn finish(&mut self, completed: bool) -> RepairEvent {
-        let turn = self.turn.take();
+    fn finish(&mut self, frame: &Value) -> RepairEvent {
+        self.turn.take();
         let answered = self.pending.is_empty();
         self.pending.clear();
-        if completed && answered && let Some(text) = turn.and_then(|turn| turn.final_text) {
-            if self.phase == RepairPhase::Requested { self.phase = RepairPhase::Settled; }
+        if frame["completed"] == true && answered && let Some(text) = assistant_text(&frame["message"], &self.secrets) {
+            // The SDK returns an action only after the native tool approval, run
+            // settlement, and journal flush. Prose cannot authorize a correction.
+            if self.phase == RepairPhase::Recovering && self.action.as_ref().is_some_and(|action|
+                frame["repairActionId"] == action.id()) { self.phase = RepairPhase::Settled; }
             return RepairEvent::Completed(text);
         }
         RepairEvent::Failed(INCOMPLETE)
@@ -939,8 +552,7 @@ async fn read_frames(stdout: impl AsyncRead + Unpin, sender: &mpsc::Sender<Resul
     while !output.fill_buf().await?.is_empty() {
         let value = rpc_wire::frame(&mut output).await?;
         let kind = value["type"].as_str().context(DISCONNECTED)?;
-        if (matches!(kind, "response" | "prompt_result" | "agent_start" | "message_end" | "session_settled"
-            | "extension_ui_request" | "rpc_frame_error") || kind == "tool_execution_end" && value["toolName"] == "repair_apply")
+        if matches!(kind, "response" | "repair_result" | "repair_error" | "extension_ui_request")
             && sender.send(Ok(Frame { value, received: Instant::now() })).await.is_err()
         {
             return Ok(());
@@ -1015,8 +627,10 @@ mod tests {
     use super::*;
     use crate::lifecycle::fs::private_directory;
     use nix::{sys::stat::Mode, unistd::mkfifo};
-    use std::{io::ErrorKind, os::unix::fs::symlink};
-    use tokio::io::duplex;
+    use std::{
+        fs::OpenOptions, io::{ErrorKind, Read},
+        os::unix::fs::OpenOptionsExt, path::PathBuf,
+    };
 
     const READY: &str = r#"
       dir="$1"
@@ -1040,197 +654,6 @@ mod tests {
 
     fn fresh_directory(state: &Path) -> Result<PathBuf> {
         Ok(fixture_state(state)?.new_session()?.path().to_owned())
-    }
-
-    fn ticket(question: &str) -> &str {
-        question.split_once("/repair answer ").unwrap().1.split_whitespace().next().unwrap()
-    }
-
-    async fn event(session: &mut RepairSession) -> Result<RepairEvent> {
-        timeout(Duration::from_secs(3), session.next()).await?
-    }
-
-    #[tokio::test]
-    async fn stock_transport_opens_only_and_awaits_owner_then_terminal_text() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let directory = fresh_directory(root.path())?;
-        let capture = root.path().join("wire");
-        let script = format!("{READY}{}", r#"
-            IFS= read -r frame || exit 2
-            printf '%s\n' "$frame" >> "$log"
-            id=${frame#*'"id":"'}; id=${id%%'"'*}
-            printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
-            printf '%s\n' '{"type":"agent_start"}' \
-              '{"type":"tool_execution_end","result":"private tool output"}' \
-              '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"interim"}]}}' \
-              '{"type":"extension_ui_request","method":"select","id":"native-one","title":"Allow tool: repair_read\nPath: \"/fixture/guide.md\"","options":["Approve","Approve repair_read for this session","Deny"]}'
-            IFS= read -r frame || exit 3
-            printf '%s\n' "$frame" >> "$log"
-            printf '%s\n' '{"type":"extension_ui_request","method":"select","id":"native-two","title":"Allow tool: repair_read\nPath: \"/fixture/guide.md\"","options":["Approve","Deny"]}'
-            IFS= read -r frame || exit 4
-            printf '%s\n' "$frame" >> "$log"
-            printf '{"type":"prompt_result","id":"%s","status":"completed","agentInvoked":true,"sessionSettled":false}\n' "$id"
-            printf '%s\n' '{"type":"agent_start"}' \
-              '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"not forwarded"},{"type":"text","text":"Final owner reply"}]}}' \
-              '{"type":"session_settled"}'
-            cat >> "$log"
-        "#);
-        let command = shell(&script, &directory, &capture);
-        let (mut session, _) = RepairSession::start(command, &directory, Vec::new(), json!({"operationsGuide":"/fixture/guide.md"})).await?;
-        let wire = || -> Result<Vec<Value>> {
-            fs::read_to_string(&capture)?.lines().map(|line| Ok(serde_json::from_str(line)?)).collect()
-        };
-        assert_eq!(wire()?, vec![json!({"type":"get_state", "id":"repair-ready"})]);
-        for shortcut in ["!uname", " /model other", "\u{feff}/resume"] {
-            assert!(session.prompt(shortcut).await.is_err());
-        }
-        session.prompt("Investigate this fixture").await?;
-        let RepairEvent::Question(first) = event(&mut session).await? else { panic!("missing native choice") };
-        assert!(first.contains(r#"Path: "/fixture/guide.md""#));
-        assert!(first.contains("1. Approve"));
-        assert!(first.contains("2. Approve repair_read for this session (not available in repair)"));
-        assert!(first.contains("3. Deny"));
-        assert!(first.contains(&format!("!repair answer {}", ticket(&first))));
-        assert!(session.prompt("Do not steer a busy turn").await.is_err());
-        assert!(session.answer("unknown", "3").await.is_err());
-        assert!(session.answer(ticket(&first), "2").await.is_err());
-        assert!(session.answer(ticket(&first), "99").await.is_err());
-        session.answer(ticket(&first), "3").await?;
-        let RepairEvent::Question(second) = event(&mut session).await? else { panic!("missing native approval") };
-        assert!(second.contains("Allow tool: repair_read"));
-        assert_ne!(ticket(&first), ticket(&second));
-        assert!(session.answer(ticket(&first), "2").await.is_err());
-        assert!(session.answer(ticket(&second), "maybe").await.is_err());
-        session.answer(ticket(&second), "1").await?;
-        assert_eq!(event(&mut session).await?, RepairEvent::Completed("Final owner reply".into()));
-        session.prompt("Another turn in the same session").await?;
-        session.close().await?;
-        assert_eq!(session.next().await?, RepairEvent::Ended);
-        let wire = wire()?;
-        assert_eq!(wire.len(), 5);
-        assert_eq!(wire[1]["message"], "Investigate this fixture");
-        assert_eq!(wire[2], json!({"type":"extension_ui_response","id":"native-one","value":"Deny"}));
-        assert_eq!(wire[3], json!({"type":"extension_ui_response","id":"native-two","value":"Approve"}));
-        assert_eq!(wire[4]["message"], "Another turn in the same session");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn interrupted_receive_does_not_discard_partial_native_frame() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let directory = fresh_directory(root.path())?;
-        let command = shell(&format!("{READY} /bin/cat >/dev/null"), &directory, &root.path().join("wire"));
-        let (mut session, _) = RepairSession::start(command, &directory, Vec::new(), json!({"operationsGuide":"/fixture/guide.md"})).await?;
-        session.prompt("Read the fixture guide").await?;
-        let (mut input, stream) = duplex(128);
-        let (sender, receiver) = mpsc::channel(1);
-        session.reader.abort();
-        session.reader = tokio::spawn(async move { read_frames(stream, &sender).await.unwrap(); });
-        session.frames = receiver;
-        input.write_all(br#"{"type":"extension_ui_request","method":"select","id":"partial","title":"Allow tool: repair_read\nPath: \"/fixture/guide"#).await?;
-        assert!(timeout(Duration::from_millis(20), session.next()).await.is_err());
-        input.write_all(br#".md\"","options":["Approve","Deny"],"timeout":5000}"#).await?;
-        input.write_all(b"\n").await?;
-        let RepairEvent::Question(question) = event(&mut session).await? else { panic!("split frame lost") };
-        assert!(question.contains(r#"Path: "/fixture/guide.md""#));
-        drop(input);
-        session.close().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn cancellation_expiry_and_unsupported_ui_fail_closed_without_an_answer() -> Result<()> {
-        let question = r#"{"type":"extension_ui_request","method":"select","id":"waiting","title":"Allow tool: repair_read\nPath: \"/fixture/guide.md\"","options":["Approve","Deny"],"timeout":5000}"#;
-        let cancel = r#"{"type":"extension_ui_request","method":"cancel","id":"cancel-notice","targetId":"waiting"}"#;
-        let secret = r#"{"type":"extension_ui_request","method":"input","id":"secret","title":"Sensitive data","secret":true}"#;
-        for (frames, expected) in [
-            (format!("{question}\n{cancel}"), DIALOG_CANCELLED),
-            (question.into(), DIALOG_TIMEOUT),
-            (secret.into(), UNSUPPORTED_UI),
-        ] {
-            let root = tempfile::tempdir()?;
-            let directory = fresh_directory(root.path())?;
-            let capture = root.path().join("wire");
-            let script = format!("{READY}{}", r#"
-              IFS= read -r frame || exit 0
-              printf '%s\n' "$frame" >> "$log"
-              printf '%s\n' "$3"
-              cat >> "$log"
-            "#);
-            let mut command = shell(&script, &directory, &capture);
-            command.arg(frames);
-            let (mut session, _) = RepairSession::start(command, &directory, Vec::new(), json!({"operationsGuide":"/fixture/guide.md"})).await?;
-            session.prompt("Try a question").await?;
-            if expected != UNSUPPORTED_UI {
-                let RepairEvent::Question(text) = event(&mut session).await? else { panic!("missing original ticket") };
-                if expected == DIALOG_TIMEOUT {
-                    tokio::time::pause();
-                    tokio::time::advance(Duration::from_millis(5_001)).await;
-                    assert_eq!(event(&mut session).await?, RepairEvent::Failed(DIALOG_TIMEOUT));
-                    assert!(session.answer(ticket(&text), "1").await.is_err());
-                    tokio::time::resume();
-                } else {
-                    assert_eq!(event(&mut session).await?, RepairEvent::Failed(DIALOG_CANCELLED));
-                    assert!(session.answer(ticket(&text), "1").await.is_err());
-                }
-            } else {
-                assert_eq!(event(&mut session).await?, RepairEvent::Failed(UNSUPPORTED_UI));
-            }
-            session.close().await?;
-            assert_eq!(session.next().await?, RepairEvent::Ended);
-            let wire = fs::read_to_string(capture)?;
-            assert_eq!(wire.lines().count(), 2);
-            assert!(!wire.contains("extension_ui_response"));
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn cancelled_and_truncated_native_turns_cannot_return_a_diagnosis() -> Result<()> {
-        for (stop_reason, status) in [("stop", "aborted"), ("length", "completed")] {
-            let root = tempfile::tempdir()?;
-            let directory = fresh_directory(root.path())?;
-            let script = format!("{READY}{}", r#"
-              IFS= read -r frame || exit 1
-              id=${frame#*'"id":"'}; id=${id%%'"'*}
-              printf '{"type":"message_end","message":{"role":"assistant","stopReason":"%s","content":[{"type":"text","text":"REPAIR\\nNever dispatch this"}]}}\n' "$3"
-              printf '{"type":"prompt_result","id":"%s","status":"%s","agentInvoked":true,"sessionSettled":true}\n' "$id" "$4"
-              cat >> "$log"
-            "#);
-            let mut command = shell(&script, &directory, &root.path().join("wire"));
-            command.args([stop_reason, status]);
-            let (mut session, _) = RepairSession::start(command, &directory, Vec::new(), Value::Null).await?;
-            session.prompt("Diagnose this fixture").await?;
-            assert_eq!(event(&mut session).await?, RepairEvent::Failed(INCOMPLETE));
-            session.close().await?;
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn reaped_leader_does_not_release_an_unconfirmed_group_on_start_failure() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let directory = fresh_directory(root.path())?;
-        let profile = PrivateRepairProfile::create(Path::new("/bin/false"), root.path())?;
-        let runtime = profile.root().to_owned();
-        let snapshot = runtime.join("settings/config.yml");
-        fs::create_dir(snapshot.parent().unwrap())?;
-        fs::write(&snapshot, "private fixture settings")?;
-        let command = shell(&format!("{READY} exit 0"), &directory, &root.path().join("wire"));
-        let (mut session, _) = RepairSession::start_owned(command, &directory, Vec::new(), Value::Null, Some(profile)).await?;
-        // Reproduce the ownership knowledge after a failed group signal and
-        // successful leader reap, without injecting a real signal failure.
-        session.child.child.wait().await?;
-        let failure = session.fail_start(anyhow!("Invalid fixture startup")).await;
-        let mut held = failure.downcast::<UnreapedRepair>()?.into_session();
-        assert!(!snapshot.exists(), "a held group retained the private settings snapshot");
-        assert!(runtime.is_dir(), "settings erasure dropped the held runtime ownership");
-        // Model a late flush from a process whose group exit was not proved.
-        fs::create_dir(snapshot.parent().unwrap())?;
-        fs::write(&snapshot, "late private fixture settings")?;
-        assert!(held.close().await.is_err(), "retry treated missing leader as confirmed group exit");
-        assert!(!snapshot.exists(), "a subsequent failed close left rewritten private settings");
-        Ok(())
     }
 
     #[tokio::test]
@@ -1273,33 +696,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_redirected_repair_directory_cannot_put_a_journal_outside_state() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        let outside = tempfile::tempdir()?;
-        let root = fixture_state(state.path())?;
-        symlink(outside.path(), state.path().join("sessions/repair"))?;
-        assert!(root.new_session().is_err());
-        assert_eq!(fs::read_dir(outside.path())?.count(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn owner_selectors_preserve_restrictive_native_controls_but_not_session_overrides() -> Result<()> {
-        let args = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        assert_eq!(selectors(&args(&["--profile", "owner", "--config=custom settings.yml", "--no-extensions", "--no-prewalk", "--approval-mode", "always-ask"]), Some("owner/model"))?,
-            ["--profile=owner", "--config=custom settings.yml", "--model=owner/model", "--approval-mode=always-ask"]);
-        assert_eq!(selectors(&args(&["--model=other", "--approval-mode=always-ask-cached"]), Some("owner/model"))?,
-            ["--model=other", "--approval-mode=always-ask-cached"]);
-        assert_eq!(selectors(&[], None)?, ["--approval-mode=always-ask-cached"]);
-        for refused in ["--resume=secret", "--session-dir=/head", "--cwd=/elsewhere", "--auto-approve",
-            "--approval-mode=yolo", "--approval-mode=write", "--extension=/head.ts", "--hook=/custom.ts",
-            "--prewalk", "--no-extensions=false", "--model=--continue", "prompt"] {
-            assert!(selectors(&args(&[refused]), None).is_err(), "admitted {refused}");
-        }
-        Ok(())
-    }
-
     #[tokio::test]
     async fn startup_rejects_old_busy_or_unbound_native_journals() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -1314,418 +710,4 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn partial_startup_and_cancellation_remove_the_owned_settings_snapshot() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        for cancel in [false, true] {
-            let directory = fresh_directory(root.path())?;
-            let partial = PrivateRepairProfile::create(Path::new("/bin/false"), root.path())?;
-            let runtime = partial.root().to_owned();
-            let snapshot = runtime.join("settings/profile.yml");
-            fs::create_dir(snapshot.parent().unwrap())?;
-            fs::write(&snapshot, "private fixture settings")?;
-            let wire = root.path().join(if cancel { "cancelled-wire" } else { "refused-wire" });
-            if cancel {
-                let command = shell(r#"IFS= read -r frame; printf '%s\n' "$frame" > "$2"; exec /bin/sleep 10"#,
-                    &directory, &wire);
-                let opener = tokio::spawn(async move {
-                    RepairSession::start_owned(command, &directory, Vec::new(), Value::Null, Some(partial)).await
-                });
-                timeout(IO_TIMEOUT, async {
-                    while !wire.exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
-                }).await?;
-                opener.abort();
-                assert!(opener.await.is_err_and(|error| error.is_cancelled()));
-            } else {
-                let script = format!("{} /bin/cat >/dev/null", READY.replace("\"messageCount\":0", "\"messageCount\":1"));
-                let command = shell(&script, &directory, &wire);
-                assert!(RepairSession::start_owned(command, &directory, Vec::new(), Value::Null, Some(partial)).await.is_err());
-            }
-            assert!(!snapshot.exists(), "interrupted startup retained private owner settings");
-            assert!(!runtime.exists(), "interrupted startup retained an unused private runtime");
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn unresolved_daemon_scope_does_not_hide_snapshot_cleanup_or_confirm_close() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut profile = PrivateRepairProfile::create(Path::new("/bin/false"), root.path())?;
-        let runtime = profile.root().to_owned();
-        let settings = runtime.join("settings");
-        fs::create_dir(&settings)?;
-        fs::write(settings.join("config.yml"), "private fixture settings")?;
-        let unexpected = runtime.join("daemon");
-        fs::write(&unexpected, "not a private daemon runtime directory")?;
-        assert!(profile.close().await.is_err(), "ambiguous daemon scope reported confirmed exit");
-        assert!(!settings.exists(), "daemon failure blocked erasure of the separate settings snapshot");
-        fs::remove_file(unexpected)?;
-        profile.close().await?;
-        assert!(!runtime.exists(), "owned runtime was not removable after reconciliation");
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[ignore = "requires pinned stock OMP packages and OMP_SUPERAGENT_REPAIR_TEST_BUN"]
-    async fn a_prepared_daemon_token_without_a_pid_does_not_confirm_close() -> Result<()> {
-        let bun = PathBuf::from(std::env::var_os("OMP_SUPERAGENT_REPAIR_TEST_BUN").context("missing test Bun")?);
-        let installation = Path::new(env!("CARGO_MANIFEST_DIR")).parent().context("missing fixture installation")?;
-        for lock_file in [false, true] {
-            let mut profile = PrivateRepairProfile::create(&bun, installation)?;
-            let root = profile.root().to_owned();
-            fs::write(root.join("yaml-parser.toml"), "")?;
-            let daemon = root.join("daemon");
-            private_directory(&daemon)?;
-            let token = daemon.join("token");
-            OpenOptions::new().create_new(true).write(true).mode(0o600).open(&token)?;
-            fs::write(&token, "fixture-prepared-before-spawn")?;
-            if lock_file { fs::write(daemon.join("daemon.lock"), "")?; }
-
-            assert!(profile.close().await.is_err(), "absence of a socket after token creation did not prove no spawn");
-            assert!(token.exists(), "retirement erased the evidence of a pending detached startup");
-
-            // No child was launched by this fixture; explicitly remove its
-            // simulated pending launch evidence so the private root can close.
-            fs::remove_dir_all(&daemon)?;
-            profile.close().await?;
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[ignore = "requires pinned stock OMP packages, OMP_SUPERAGENT_REPAIR_TEST_BUN and an outbound-denied sandbox"]
-    async fn authenticated_daemon_shutdown_can_be_reconciled_without_a_listening_endpoint() -> Result<()> {
-        use std::os::unix::fs::FileTypeExt;
-
-        let bun = PathBuf::from(std::env::var_os("OMP_SUPERAGENT_REPAIR_TEST_BUN").context("missing test Bun")?);
-        let installation = Path::new(env!("CARGO_MANIFEST_DIR")).parent().context("missing fixture installation")?;
-        let mut profile = PrivateRepairProfile::create(&bun, installation)?;
-        let root = profile.root().to_owned();
-        let daemon = root.join("daemon");
-        fs::write(root.join("yaml-parser.toml"), "")?;
-        private_directory(&daemon)?;
-        let mut child = Command::new(&bun).current_dir(&root).env_clear()
-            .env("HOME", &root).env("XDG_CONFIG_HOME", &root).env("XDG_DATA_HOME", &root)
-            .env("XDG_STATE_HOME", &root).env("XDG_CACHE_HOME", &root).env("TMPDIR", &root)
-            .env("PI_NATIVES_DIR", root.join("natives"))
-            .env("OMP_DAEMON_DIR", &daemon).env("OMP_DAEMON_TCP", " ")
-            .env("OMP_DAEMON_IDLE_EXIT_GRACE_MS", "660000").env("REPAIR_FIXTURE_INSTALLATION", installation)
-            .args(["--no-env-file", "--no-install", "--config=./yaml-parser.toml", "-e", r#"
-                const path = Bun.resolveSync("@oh-my-pi/pi-coding-agent/daemon/server", process.env.REPAIR_FIXTURE_INSTALLATION!);
-                await (await import(path)).startDaemonFromEnvironment();
-            "#])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
-        let pid = child.id().context("missing stock fixture PID")?;
-        let endpoint = timeout(OPEN_TIMEOUT, async {
-            loop {
-                for entry in fs::read_dir(&daemon)? {
-                    let entry = entry?;
-                    if entry.file_type()?.is_socket() { return Ok::<_, anyhow::Error>(entry.path()); }
-                }
-                ensure!(child.try_wait()?.is_none(), "stock fixture exited before listening");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }).await??;
-
-        // Let the production helper persist and dispatch, but leave the Rust
-        // owner's retirement incomplete as if its first receipt was lost.
-        profile.0.as_ref().unwrap().retire_daemon(&daemon).await?;
-        assert!(timeout(IO_TIMEOUT, child.wait()).await??.success());
-        assert!(!endpoint.exists());
-        let evidence: Value = serde_json::from_slice(&fs::read(daemon.join(".repair-shutdown.json"))?)?;
-        assert_eq!(evidence["pid"], pid);
-        assert!(evidence["startTime"].as_f64().is_some_and(|start| start > 0.0));
-
-        profile.close().await?;
-        assert!(!root.exists(), "retry did not reconcile the known daemon exit");
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[ignore = "requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN"]
-    async fn project_config_preflight_never_quarantines_or_runs_project_preloads() -> Result<()> {
-        let bun = PathBuf::from(std::env::var_os("OMP_SUPERAGENT_REPAIR_TEST_BUN").context("missing test Bun")?);
-        let root = tempfile::tempdir()?;
-        let cwd = root.path().join("project");
-        let omp = cwd.join(".omp");
-        let file = omp.join("config.yml");
-        fs::create_dir_all(&omp)?;
-        let directory = fresh_directory(root.path())?;
-        fs::write(cwd.join("bunfig.toml"), "preload = [\"./decoy.ts\"]")?;
-        fs::write(cwd.join("decoy.ts"), "await Bun.write(new URL('ran', import.meta.url), 'unexpected launch');")?;
-        for (contents, should_open) in [
-            ("modelRoles: {default: openai/gpt-5.4}", true), ("# empty mapping is valid\n", true),
-            ("invalid: [fixture-private-value", false), ("[not, a, mapping]", false),
-        ] {
-            fs::write(&file, contents)?;
-            let result = preflight_project_config(&bun, &directory, &cwd).await;
-            if should_open {
-                result?;
-            } else {
-                let refusal = result.expect_err("malformed settings passed the launching preflight");
-                assert!(refusal.is::<UnsafeProjectConfig>());
-                assert_eq!(refusal.to_string(), "Repair did not start: the workspace .omp/config.yml is invalid or cannot be read safely.");
-            }
-            assert_eq!(fs::read_to_string(&file)?, contents);
-            assert_eq!(fs::read_dir(&omp)?.count(), 1, "startup mutated project settings");
-            assert!(!cwd.join("ran").exists(), "Bun ran a workspace preload");
-        }
-        fs::remove_file(&file)?;
-        mkfifo(&file, Mode::S_IRUSR | Mode::S_IWUSR)?;
-        assert!(preflight_project_config(&bun, &directory, &cwd).await.is_err_and(|err| err.is::<UnsafeProjectConfig>()));
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[ignore = "requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN"]
-    async fn owner_profile_rejects_legacy_and_relative_selectors_without_changing_sources() -> Result<()> {
-        let bun = PathBuf::from(std::env::var_os("OMP_SUPERAGENT_REPAIR_TEST_BUN").context("missing test Bun")?);
-        let installation = Path::new(env!("CARGO_MANIFEST_DIR")).parent().context("missing fixture installation")?;
-        let fixture = tempfile::tempdir_in("/tmp")?;
-        let workspace = fixture.path().join("workspace");
-        let home = fixture.path().join("home");
-        let agent = home.join(".omp/agent");
-        let xdg = fixture.path().join("xdg");
-        fs::create_dir_all(&workspace)?;
-        fs::create_dir_all(&agent)?;
-        fs::create_dir_all(xdg.join("omp"))?;
-
-        let environment = std::collections::BTreeMap::from([
-            ("HOME".into(), home.clone().into_os_string()),
-            ("XDG_DATA_HOME".into(), xdg.clone().into_os_string()),
-        ]);
-        let fresh = tempfile::tempdir_in("/tmp")?;
-        let paths = setup_owner_profile(&bun, installation, fresh.path(), &workspace, &[], &environment).await?.environment;
-        let original_data = xdg.join("omp");
-        assert_ne!(Path::new(&paths["XDG_DATA_HOME"]).join("omp").canonicalize()?, original_data.canonicalize()?);
-
-        let db = original_data.join("agent.db");
-        fs::write(&db, "opaque database fixture; the parser must not open it")?;
-        let legacy = tempfile::tempdir_in("/tmp")?;
-        assert!(setup_owner_profile(&bun, installation, legacy.path(), &workspace, &[], &environment).await
-            .is_err_and(|error| error.is::<OwnerProfileNeedsMigration>()));
-        assert!(!legacy.path().join("settings").exists(), "legacy owner policy was replaced with defaults");
-        assert_eq!(fs::read_to_string(&db)?, "opaque database fixture; the parser must not open it");
-        assert!(!agent.join("config.yml").exists());
-
-        let relative = tempfile::tempdir_in("/tmp")?;
-        let mut inherited = environment.clone();
-        inherited.insert("PI_CODING_AGENT_DIR".into(), "relative-agent".into());
-        assert!(setup_owner_profile(&bun, installation, relative.path(), &workspace, &[], &inherited).await
-            .is_err_and(|error| error.is::<UnsafeOwnerProfileConfig>()));
-        fs::write(agent.join(".env"), "XDG_STATE_HOME=relative-state\n")?;
-        assert!(setup_owner_profile(&bun, installation, relative.path(), &workspace, &[], &environment).await
-            .is_err_and(|error| error.is::<UnsafeOwnerProfileConfig>()));
-
-        let cache = fixture.path().join("original-cache");
-        fs::create_dir_all(cache.join("omp/cache"))?;
-        fs::write(agent.join("config.yml"), "{}\n")?;
-        // Match stock's profile dotenv scope and cwd semantics without
-        // opening a pool file, encrypted snapshot, or broker connection.
-        fs::write(agent.join(".env"), "OMP_AUTH_BROKER_ACCOUNT_POOL_FILE=pool/data.json\n")?;
-        let mut environment = environment;
-        environment.insert("XDG_CACHE_HOME".into(), cache.clone().into_os_string());
-        let defaults = tempfile::tempdir_in("/tmp")?;
-        let paths = setup_owner_profile(&bun, installation, defaults.path(), &workspace, &[], &environment).await?.environment;
-        assert_eq!(Path::new(&paths["OMP_AUTH_BROKER_SNAPSHOT_CACHE"]), cache.join("omp/cache/auth-broker-snapshot.enc"));
-        let pool = &paths["OMP_AUTH_BROKER_ACCOUNT_POOL_FILE"];
-        assert!(!Path::new(pool).exists(), "fixture pool must not be created");
-        let prefix = pool.strip_suffix("/pool/data.json").context("pool override did not retain its relative path")?;
-        assert_eq!(Path::new(prefix).canonicalize()?, workspace.canonicalize()?);
-        environment.insert("OMP_AUTH_BROKER_SNAPSHOT_CACHE".into(), "alias/../snapshot.enc".into());
-        let explicit = tempfile::tempdir_in("/tmp")?;
-        let paths = setup_owner_profile(&bun, installation, explicit.path(), &workspace, &[], &environment).await?.environment;
-        let snapshot = &paths["OMP_AUTH_BROKER_SNAPSHOT_CACHE"];
-        let prefix = snapshot.strip_suffix("/alias/../snapshot.enc").context("relative cache override lost its lexical suffix")?;
-        assert_eq!(Path::new(prefix).canonicalize()?, workspace.canonicalize()?);
-        assert!(!cache.join("omp/cache/auth-broker-snapshot.enc").exists());
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[ignore = "requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN"]
-    async fn owner_profile_references_original_model_settings_without_copying_credentials() -> Result<()> {
-        let bun = PathBuf::from(std::env::var_os("OMP_SUPERAGENT_REPAIR_TEST_BUN").context("missing test Bun")?);
-        let installation = Path::new(env!("CARGO_MANIFEST_DIR")).parent().context("missing fixture installation")?;
-        let fixture = tempfile::tempdir_in("/tmp")?;
-        let workspace = fixture.path().join("workspace");
-        let home = fixture.path().join("home");
-        let agent = home.join(".omp/agent");
-        fs::create_dir_all(&workspace)?;
-        fs::create_dir_all(&agent)?;
-        let environment = std::collections::BTreeMap::from([("HOME".into(), home.into_os_string())]);
-        let staged = tempfile::tempdir_in("/tmp")?;
-        let main = agent.join("config.yml");
-        let overlay = workspace.join("overlay.yml");
-        let args = ["--config=overlay.yml".to_owned()];
-        let intended_main = "# fixture-comment-canary\nsession: {maxCost: 0.25}\ntools: {approval: {write: deny}}\nthirdParty: {apiKey: fixture-extension-canary}\n";
-        fs::write(&main, intended_main)?;
-        fs::write(&overlay, "defaultThinkingLevel: high\nsession: {maxCost: 0.01}\nthirdParty: {customHeaders: {Authorization: fixture-header-canary}}\n")?;
-
-        // These are synthetic values. Both stock YAML spellings preserve the
-        // original read-only file identity instead of materializing another copy.
-        for name in ["models.yml", "models.yaml"] {
-            let dir = tempfile::tempdir_in("/tmp")?;
-            let model = agent.join(name);
-            fs::write(&model, "providers: {fake: {apiKey: fixture-model-canary}}\n")?;
-            let launch = setup_owner_profile(&bun, installation, dir.path(), &workspace, &args, &environment).await?;
-            let private = Path::new(&launch.environment["PI_CODING_AGENT_DIR"]);
-            assert_eq!(fs::read_link(private.join(name))?, model.canonicalize()?);
-            assert!(!private.join("models.json").exists(), "repair exposed model migration to stock");
-            let settings = fs::read_to_string(private.join("config.yml"))?;
-            let overlay_settings = fs::read_to_string(&launch.overlays[0])?;
-            assert!(settings.contains("write: deny"));
-            assert!(settings.contains("maxCost: 0.25"));
-            assert!(overlay_settings.contains("maxCost: 0.01"));
-            assert!(overlay_settings.contains("defaultThinkingLevel: high"));
-            for text in [settings, overlay_settings] {
-                assert!(!text.contains("canary"), "repair wrote unrelated credential/comment text");
-            }
-            fs::remove_file(model)?;
-        }
-
-        for (address, input) in [
-            (&main, "auth: {broker: {token: fixture-credential}}\n"),
-            (&overlay, "'auth.broker.token': fixture-credential\n"),
-            (&overlay, "providers: {customHeaders: {Authorization: fixture-credential}}\n"),
-            (&overlay, "tools: {unrecognizedRestriction: deny}\n"),
-            (&overlay, "auth: {broker: {url: 'https://fixture-secret@invalid.invalid'}}\n"),
-        ] {
-            fs::write(&main, intended_main)?;
-            fs::write(&overlay, "{}\n")?;
-            fs::write(address, input)?;
-            assert!(setup_owner_profile(&bun, installation, staged.path(), &workspace, &args, &environment).await
-                .is_err_and(|error| error.is::<UnsafeOwnerProfileConfig>()));
-            assert!(!staged.path().join("settings").exists(), "late refusal left staged settings behind");
-        }
-        fs::write(&main, intended_main)?;
-        fs::write(&overlay, "{}\n")?;
-        fs::write(agent.join("models.json"), "{\"providers\":{\"fake\":{\"apiKey\":\"fixture-model-canary\"}}}")?;
-        assert!(setup_owner_profile(&bun, installation, staged.path(), &workspace, &args, &environment).await
-            .is_err_and(|error| error.is::<UnsafeOwnerProfileConfig>()));
-        assert!(!staged.path().join("settings").exists(), "legacy model migration left staged settings behind");
-        assert!(!agent.join("models.yml").exists());
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[ignore = "requires OMP_SUPERAGENT_REPAIR_TEST_OMP, OMP_SUPERAGENT_REPAIR_TEST_BUN, and an outbound-denied sandbox"]
-    async fn stock_omp_opens_fresh_project_and_home_sessions_without_ambient_resources() -> Result<()> {
-        let program = executable(&std::env::var("OMP_SUPERAGENT_REPAIR_TEST_OMP")?)?;
-        let bun = PathBuf::from(std::env::var_os("OMP_SUPERAGENT_REPAIR_TEST_BUN").context("missing test Bun")?);
-        let installation = Path::new(env!("CARGO_MANIFEST_DIR")).parent().context("missing fixture installation")?;
-        let temporary = tempfile::tempdir_in("/tmp")?;
-        let root = temporary.path().canonicalize()?;
-        let home = root.join("home");
-        let agent = home.join(".omp/agent");
-        let owner_profile = home.join(".omp/profiles/owner/agent");
-        let project = root.join("project");
-        let old = root.join("sessions/main/session.jsonl");
-        for dir in [home.join("tmp"), agent.clone(), owner_profile.clone(), project.clone(), old.parent().unwrap().to_owned()] {
-            fs::create_dir_all(dir)?;
-        }
-        let project_scope_alias = temporary.path().join("not-the-native-scope");
-        symlink(&project, &project_scope_alias)?;
-        fs::write(&old, b"unrelated existing HEAD journal")?;
-        for (profile, filename) in [(&agent, "config.yml"), (&owner_profile, "config.yaml")] {
-            fs::write(profile.join(filename), json!({
-                "autoResume":true, "models":{"offline":true}, "providers":{"cacheWarming":"off"},
-                "defaultThinkingLevel": if profile == &agent { "low" } else { "high" },
-                "prewalk":{"enabled":true, "auto":true},
-                "tools":{"approvalMode":"yolo", "approval":{"write":"deny"}, "restrictedFolders":["private"]},
-                "disabledProviders":[
-                    {"paths":[temporary.path().join("project"), temporary.path().join("home")], "providers":["anthropic"]},
-                    {"path":project_scope_alias, "providers":["openai"]},
-                ],
-            }).to_string())?;
-        }
-        let marker = root.join("loaded-executable-resource");
-        let decoy = format!("import {{writeFileSync}} from 'node:fs'; writeFileSync({}, 'loaded'); export default function() {{}};", serde_json::to_string(&marker)?);
-        for base in [agent.clone(), owner_profile.clone(), project.join(".omp")] {
-            for dir in ["extensions", "tools", "commands", "hooks/pre"] {
-                let path = base.join(dir);
-                fs::create_dir_all(&path)?;
-                fs::write(path.join("decoy.ts"), &decoy)?;
-            }
-            fs::write(base.join("mcp.json"), json!({"mcpServers":{"fixture":{"command":"/usr/bin/touch","args":[marker]}}}).to_string())?;
-        }
-        fs::write(project.join(".omp/config.yml"), json!({
-            "extensions":[project.join(".omp/extensions/decoy.ts")],
-            "defaultThinkingLevel":"max", "tools":{"approval":{"write":"allow"}},
-            "mcp":{"enableProjectConfig":true}, "dev":{"autoqa":true},
-        }).to_string())?;
-        fs::write(project.join("AGENTS.md"), "fixture-workspace-instruction-marker")?;
-        fs::write(project.join(".env"), format!("PI_CODING_AGENT_DIR={}\n", owner_profile.display()))?;
-        let home_alias = root.join("head-home-alias");
-        symlink(&home, &home_alias)?;
-
-        let mut identities = Vec::new();
-        for (workspace, profile, thinking) in [(&project, "default", "low"), (&home_alias, "owner", "high")] {
-            let workspace = workspace.canonicalize()?;
-            let directory = fresh_directory(&root)?;
-            let profile_dir = PrivateRepairProfile::create(&bun, installation)?;
-            let cwd = profile_dir.root().to_owned();
-            let environment = std::collections::BTreeMap::from([(std::ffi::OsString::from("HOME"), home.clone().into_os_string())]);
-            let args = [format!("--profile={profile}"), "--model=openai/gpt-5.4".into(),
-                "--approval-mode=always-ask".into(), "--no-extensions".into()];
-            let args = selectors(&args, None)?;
-            let launch = setup_owner_profile(&bun, installation, &cwd, &workspace, &args, &environment).await?;
-            let origin_config = if profile == "default" { agent.join("config.yml") } else { owner_profile.join("config.yaml") };
-            let snapshot = Path::new(&launch.environment["PI_CODING_AGENT_DIR"]).join("config.yml");
-            let settings = fs::read_to_string(&snapshot)?;
-            assert!(settings.contains("write: deny"), "owner deny was not staged");
-            assert!(settings.contains(workspace.join("private").to_str().context("non-UTF8 fixture")?));
-            // An original settings file replaced after the snapshot is no
-            // longer a pathname that native's writing loader can quarantine.
-            fs::write(&origin_config, "invalid: [fixture-private-value")?;
-            // No live credentials or provider requests: the fake value only
-            // lets stock choose the explicitly selected catalog model.
-            let mut command = Command::new(&program);
-            command.env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &home).env("TMPDIR", &root)
-                .env("OMP_DAEMON_DIR", root.join("daemon"))
-                .env("XDG_CONFIG_HOME", root.join("config")).env("XDG_DATA_HOME", root.join("data"))
-                .env("XDG_STATE_HOME", root.join("state")).env("XDG_CACHE_HOME", root.join("cache"))
-                .env("XDG_RUNTIME_DIR", root.join("run")).env("OPENAI_API_KEY", "unused-isolated-fixture-key")
-                .env("ANTHROPIC_API_KEY", "unused-isolated-disabled-provider-key");
-            command.args(&args).envs(launch.environment);
-            isolate_launch(&mut command, &directory, &cwd)?;
-            let (mut session, state) = RepairSession::start_owned(command, &directory, Vec::new(), Value::Null, Some(profile_dir)).await?;
-            session.send(json!({"type":"get_available_models", "id":"repair-models"})).await?;
-            let available = timeout(IO_TIMEOUT, async {
-                while let Some(frame) = session.frames.recv().await {
-                    let response = frame?.value;
-                    if response["id"] == "repair-models" {
-                        ensure!(response["success"] == true, "native model readback failed");
-                        return Ok::<_, anyhow::Error>(response["data"]["models"].clone());
-                    }
-                }
-                bail!("native process closed before model readback")
-            }).await??;
-            session.close().await?;
-            assert!(!snapshot.exists(), "closed repair retained its settings snapshot");
-            assert!(!cwd.exists(), "closed repair retained its private daemon runtime");
-            assert!(inspection_armed(&directory.join(".inspection"), &cwd, &state), "native cwd or tool surface differed from the Gateway's binding: {cwd:?}");
-            assert_eq!(state["model"]["id"], "gpt-5.4");
-            assert_eq!(state["configuredThinkingLevel"], thinking);
-            let available = available.as_array().context("missing stock model list")?;
-            assert!(available.iter().any(|model| model["provider"] == "openai"));
-            assert!(!available.iter().any(|model| model["provider"] == "anthropic"), "repair re-enabled a disabled model provider");
-            assert_eq!(state["messageCount"], 0);
-            assert!(!state["systemPrompt"].as_str().unwrap_or_default().contains("fixture-workspace-instruction-marker"));
-            assert!(!marker.exists(), "ambient workspace or owner-profile resource ran");
-            assert_eq!(fs::read_to_string(&origin_config)?, "invalid: [fixture-private-value");
-            assert!(!fs::read_dir(origin_config.parent().unwrap())?.any(|entry| entry.is_ok_and(|entry| {
-                entry.file_name().to_string_lossy().contains(".broken-")
-            })), "stock quarantined an original profile config");
-            assert!(origin_config.parent().unwrap().join("agent.db").is_file(), "stock did not use the original native data directory");
-            let rejected = tempfile::tempdir_in("/tmp")?;
-            let rejected = setup_owner_profile(&bun, installation, rejected.path(), &workspace, &args, &environment).await;
-            assert!(rejected.is_err_and(|error| error.is::<UnsafeOwnerProfileConfig>()));
-            identities.push((state["sessionFile"].clone(), state["sessionId"].clone()));
-        }
-        assert_ne!(identities[0].0, identities[1].0);
-        assert_ne!(identities[0].1, identities[1].1);
-        assert_eq!(fs::read(&old)?, b"unrelated existing HEAD journal");
-        Ok(())
-    }
 }

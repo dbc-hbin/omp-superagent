@@ -1,8 +1,6 @@
 import { constants } from "node:fs";
 import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, sep } from "node:path";
-import { promisify } from "node:util";
-import { gunzip } from "node:zlib";
 
 export interface ReleaseTarget {
   readonly version: string;
@@ -14,8 +12,6 @@ const assetHosts = new Set(["release-assets.githubusercontent.com", "objects.git
 const maxArchiveBytes = 96 * 1024 * 1024;
 const maxUnpackedBytes = 384 * 1024 * 1024;
 const registry = "https://registry.npmjs.org/";
-const decompress = promisify(gunzip);
-const workerMemoryBundle = ".upstream/worker-memory-sdk.mjs";
 // Bun.semver.satisfies ignores unrecognized tokens; validate npm range syntax
 // first so an invalid constraint cannot be mistaken for an unconstrained one.
 const versionPart = String.raw`(?:0|[1-9][0-9]{0,9}|[xX*])`;
@@ -95,89 +91,30 @@ async function download(target: ReleaseTarget, deadline: AbortSignal): Promise<B
   }
 }
 
-function octal(field: Buffer): number {
-  const value = field.toString("latin1").replace(/[\0 ]+$/, "").trimStart();
-  if (!/^[0-7]+$/.test(value)) throw new Error("Invalid release tar numeric field");
-  return Number.parseInt(value, 8);
-}
-
-function paxPath(body: Buffer, text: TextDecoder): string {
-  // Restricted PAX from Bun needs only an effective path and, under a non-UTF-8
-  // locale, its BINARY charset label. The path bytes must still be valid UTF-8.
-  if (body.length > 16 * 1024) throw new Error("Oversized release PAX metadata");
-  let path: string | undefined;
-  let binary = false;
-  for (let offset = 0; offset < body.length;) {
-    const space = body.indexOf(32, offset);
-    if (space <= offset || space - offset > 5) throw new Error("Invalid release PAX record length");
-    const digits = body.toString("latin1", offset, space);
-    if (!/^[1-9][0-9]*$/.test(digits)) throw new Error("Invalid release PAX record length");
-    const end = offset + Number(digits);
-    if (end <= space + 1 || end > body.length || body[end - 1] !== 10)
-      throw new Error("Invalid release PAX record length");
-    const record = text.decode(body.subarray(space + 1, end - 1));
-    if (path === undefined && record.startsWith("path=")) path = record.slice(5);
-    else if (path === undefined && !binary && record === "hdrcharset=BINARY") binary = true;
-    else throw new Error("Unsupported release PAX metadata");
-    offset = end;
-  }
-  if (!path) throw new Error("Missing release PAX path");
-  return path;
-}
-
 async function unpack(archive: Buffer, root: string, signal: AbortSignal): Promise<void> {
-  // Read USTAR files and directories and the restricted PAX paths generated
-  // by `bun pm pack`. Never interpret links, device nodes, or other overrides.
-  const tar = await decompress(archive, { maxOutputLength: maxUnpackedBytes });
-  const seen = new Set<string>();
-  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  const name = (header: Buffer, start: number, size: number) => {
-    const field = header.subarray(start, start + size);
-    const end = field.indexOf(0);
-    return text.decode(end < 0 ? field : field.subarray(0, end));
-  };
-  let extendedPath: string | undefined;
-  for (let offset = 0; offset + 512 <= tar.length;) {
+  // OMP owns gzip/TAR/PAX interpretation; only package entries become private regular files.
+  const { openArchive } = await import("@oh-my-pi/pi-utils/ar");
+  const contents = await openArchive({ bytes: archive, format: "tar.gz" }, { limits: {
+    maxEntries: 32_768, maxInMemorySize: maxUnpackedBytes, maxStreamSize: maxUnpackedBytes,
+    maxMemberSize: maxUnpackedBytes, maxIndexSize: 16 * 1024, maxPathBytes: 16 * 1024,
+  } });
+  let bytes = 0;
+  for (const entry of contents.indexEntries()) {
     signal.throwIfAborted();
-    const header = tar.subarray(offset, offset + 512);
-    if (header.every(byte => byte === 0)) {
-      if (extendedPath !== undefined) throw new Error("Release PAX path has no following entry");
-      if (offset + 1024 <= tar.length && tar.subarray(offset + 512).every(byte => byte === 0)) return;
-      break;
-    }
-    const directory = header[156] === 53; // '5'
-    const extension = header[156] === 120; // 'x': local PAX metadata
-    if (header.toString("latin1", 257, 263) !== "ustar\0" ||
-        (!extension && !directory && header[156] !== 48 && header[156] !== 0))
-      throw new Error("Unsupported release tar entry");
-    let checksum = 0;
-    for (let i = 0; i < 512; i++) checksum += i >= 148 && i < 156 ? 32 : header[i];
-    if (checksum !== octal(header.subarray(148, 156))) throw new Error("Invalid release tar checksum");
-    const size = octal(header.subarray(124, 136));
-    const mode = octal(header.subarray(100, 108));
-    const start = offset + 512;
-    offset = start + Math.ceil(size / 512) * 512;
-    if (offset > tar.length || (directory && size !== 0)) throw new Error("Invalid release tar entry size");
-    if (extension) {
-      if (extendedPath !== undefined) throw new Error("Unexpected consecutive release PAX headers");
-      extendedPath = paxPath(tar.subarray(start, start + size), text);
-      continue;
-    }
-    const prefix = extendedPath === undefined ? name(header, 345, 155) : "";
-    const pathname = extendedPath ?? ((prefix ? `${prefix}/` : "") + name(header, 0, 100));
-    extendedPath = undefined;
-    const path = (directory ? pathname.replace(/\/$/, "") : pathname).split("/");
-    if (path.shift() !== "package" || (!path.length && !directory) || path.length > 32 ||
+    const path = entry.path.split("/");
+    if (path.shift() !== "package" || (!path.length && !entry.isDirectory) || path.length > 32 ||
         path.some(part => !part || part === "." || part === ".." || /[\\\p{Cc}]/u.test(part)) || path[0] === "node_modules")
       throw new Error("Invalid release tar path");
-    const relative = path.join("/");
-    if (seen.size >= 32_768 || seen.has(relative)) throw new Error("Duplicate or excessive release tar entries");
-    seen.add(relative);
-    const destination = join(root, relative);
-    await mkdir(directory ? destination : dirname(destination), { recursive: true, mode: 0o700 });
-    if (!directory) await writeFile(destination, tar.subarray(start, start + size), { flag: "wx", mode: mode & 0o111 ? 0o700 : 0o600 });
+    if (entry.storage?.type === "link") throw new Error("Release archive contains an unresolved link");
+    if (!entry.isDirectory && (bytes += entry.size) > maxUnpackedBytes)
+      throw new Error("Release exceeds the unpacked size limit");
+    const destination = join(root, ...path);
+    await mkdir(entry.isDirectory ? destination : dirname(destination), { recursive: true, mode: 0o700 });
+    if (!entry.isDirectory) {
+      const { bytes } = await contents.readFile(entry.path);
+      await writeFile(destination, bytes, { flag: "wx", mode: (entry.mode ?? 0) & 0o111 ? 0o700 : 0o600 });
+    }
   }
-  throw new Error("Incomplete release tar archive");
 }
 
 function registryDependencies(value: unknown): Record<string, string> {
@@ -223,21 +160,17 @@ async function verifyPayload(root: string): Promise<void> {
     throw new Error("Unsupported release platform");
   await regularFile(root, "src/cli.ts");
   const platform = `${os}-${arch}`;
-  for (const [relative, executable] of [
-    [`gateway/bin/omp-gateway-${platform}`, true],
-    [`host-owner/bin/omp-host-owner-${platform}`, true],
-    [`host-owner/bin/omp-head-core-${platform}.${os === "darwin" ? "dylib" : "so"}`, false],
-  ] as const) {
+  for (const relative of [`gateway/bin/omp-gateway-${platform}`, `host-owner/bin/omp-host-owner-${platform}`]) {
     const { path } = await regularFile(root, relative);
-    if (executable) await access(path, constants.X_OK);
+    await access(path, constants.X_OK);
     const header = Buffer.alloc(20);
     await using file = await open(path, "r");
     const { bytesRead } = await file.read(header, 0, header.length, 0);
     const kind = os === "darwin" ? header.readUInt32LE(12) : header.readUInt16LE(16);
     const valid = os === "darwin"
-      ? header.readUInt32LE(0) === 0xfeedfacf && header.readUInt32LE(4) === (arch === "arm64" ? 0x0100000c : 0x01000007) && kind === (executable ? 2 : 6)
+      ? header.readUInt32LE(0) === 0xfeedfacf && header.readUInt32LE(4) === (arch === "arm64" ? 0x0100000c : 0x01000007) && kind === 2
       : header.readUInt32LE(0) === 0x464c457f && header[4] === 2 && header[5] === 1 &&
-        header.readUInt16LE(18) === (arch === "arm64" ? 183 : 62) && (kind === 3 || (executable && kind === 2));
+        header.readUInt16LE(18) === (arch === "arm64" ? 183 : 62) && (kind === 3 || kind === 2);
     if (bytesRead !== header.length || !valid) throw new Error(`Invalid native release payload for ${platform}: ${relative}`);
   }
 }
@@ -265,24 +198,6 @@ async function installDependencies(stage: string, runtime: RuntimeDependencies, 
 function isolatedEnvironment(directory: string) {
   return { HOME: directory, USERPROFILE: directory, XDG_CONFIG_HOME: directory, XDG_CACHE_HOME: directory,
     TMPDIR: directory, PATH: directory, npm_config_userconfig: "/dev/null", npm_config_globalconfig: "/dev/null" };
-}
-
-async function prepareWorkerMemory(root: string, stage: string, signal: AbortSignal): Promise<void> {
-  // Run only Superagent's fixed bundle generator from the already verified
-  // archive. Package-manager lifecycle scripts (including Superkit install)
-  // remain disabled, and the generator receives no service credentials.
-  const { path } = await regularFile(root, "scripts/prepare-worker-memory.ts");
-  const home = await mkdtemp(join(stage, ".bundle-"));
-  try {
-    const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", path], {
-      cwd: home, env: isolatedEnvironment(home), stdin: "ignore", stdout: "ignore", stderr: "ignore",
-      timeout: 10_000, signal, killSignal: "SIGKILL",
-    });
-    if (await child.exited !== 0) throw new Error("Isolated worker-memory bundle preparation failed");
-    await regularFile(root, workerMemoryBundle);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
 }
 
 async function checkDependencies(modules: string, runtime: RuntimeDependencies): Promise<void> {
@@ -357,7 +272,6 @@ async function verifyPublished(published: string, target: ReleaseTarget): Promis
   await requirePrivate(root, true);
   const runtime = await readPackage(root, target);
   await verifyPayload(root);
-  await regularFile(root, workerMemoryBundle);
   await checkDependencies(modules, runtime);
   return true;
 }
@@ -392,7 +306,6 @@ export async function stageRelease(stateDir: string, input: ReleaseTarget): Prom
     await verifyPayload(root);
     await installDependencies(stage, runtime, signal);
     await checkDependencies(modules, runtime);
-    await prepareWorkerMemory(root, stage, signal);
     await writeFile(join(stage, receiptName), `${JSON.stringify(target)}\n`, { mode: 0o600, flag: "wx" });
     await immutableTree(stage, signal);
     signal.throwIfAborted();

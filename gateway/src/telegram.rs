@@ -17,23 +17,21 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 use async_trait::async_trait;
-use futures_util::{future::BoxFuture, future::Shared};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock, watch};
 use tokio_util::task::AbortOnDropHandle;
-use uuid::Uuid;
 
 use crate::adapter::{Adapter, Context, EffectError};
 
 use self::{
-    api::{Api, ApiError},
+    api::Api,
     approval::Cards,
-    model::{Chat, Identity, Policy, file_id, positive_id},
+    model::{Identity, Policy, file_id, positive_id},
     poll::Cursor,
 };
 
@@ -45,14 +43,11 @@ struct Config {
     allowed_chat_ids: Vec<String>,
 }
 
-type ChatFlight = (Uuid, Shared<BoxFuture<'static, Result<Chat, ApiError>>>);
-
 struct Core {
     api: Api,
     ctx: Context,
     policy: Policy,
     identity: RwLock<Option<Identity>>,
-    destinations: Mutex<HashMap<String, ChatFlight>>,
     cards: Mutex<Cards>,
 }
 
@@ -123,7 +118,6 @@ impl Telegram {
                 ctx,
                 policy,
                 identity: RwLock::new(None),
-                destinations: Mutex::new(HashMap::new()),
                 cards: Mutex::new(Cards::default()),
             }),
             run: Mutex::new(None),
@@ -146,12 +140,7 @@ impl Adapter for Telegram {
     async fn start(&self) -> anyhow::Result<()> {
         let mut run = self.run.lock().await;
         ensure!(run.is_none(), "Telegram adapter is already started");
-        let me = self
-            .core
-            .api
-            .bot_user()
-            .await
-            .map_err(ApiError::into_anyhow)?;
+        let me = self.core.api.bot_user().await?;
         #[derive(Deserialize)]
         struct Webhook {
             url: String,
@@ -160,8 +149,7 @@ impl Adapter for Telegram {
             .core
             .api
             .call("getWebhookInfo", &json!({}))
-            .await
-            .map_err(ApiError::into_anyhow)?;
+            .await?;
         ensure!(
             webhook.url.is_empty(),
             "Telegram bot already has a webhook; refusing to remove or replace it"
@@ -185,7 +173,7 @@ impl Adapter for Telegram {
         };
         *self.core.identity.write().await = None;
         self.core.cards.lock().await.clear();
-        self.core.destinations.lock().await.clear();
+        self.core.api.close().await;
         result.context("Telegram poll task failed during shutdown")?;
         Ok(())
     }

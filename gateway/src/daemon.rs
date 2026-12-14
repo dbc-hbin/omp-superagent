@@ -98,7 +98,8 @@ pub async fn serve(
     );
     service.set_transports_ready(false);
     service.wait_maintenance().await;
+    let coordinator = service.finish_coordinator().await;
     let closed = server.close().await;
     let stopped = adapters.stop().await;
-    repairs.and(active).and(closed).and(stopped)
+    repairs.and(active).and(coordinator).and(closed).and(stopped)
 }

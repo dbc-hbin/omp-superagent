@@ -1,74 +1,16 @@
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context as _, Result, bail};
-use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use crate::store::{GatewayReceipt, answer_digest};
 
-use super::{Call, CardFault, Fixture, route, test_hub};
+use super::{Call, Fixture, route, test_hub};
 
 fn approval() -> Value {
     json!({"id":"a-original","target":"main","generation":3,"requestId":"native-request",
         "route":route(),"request":{"method":"confirm","title":"Original","message":"Proceed?"},
         "state":"pending","remoteId":null})
-}
-
-#[tokio::test]
-async fn inconclusive_http_client_error_cannot_send_a_second_approval_card() -> Result<()> {
-    for body in [
-        "<html>Proxy failure</html>",
-        r#"{"ok":false,"description":"missing error code"}"#,
-        r#"{"ok":false,"error_code":403,"description":"contradicts HTTP 400"}"#,
-        r#"{"ok":false,"error_code":400,"result":true}"#,
-        r#"{"ok":true,"result":true}"#,
-    ] {
-        let fixture = Fixture::start().await?;
-        *fixture.remote.card_fault.lock().expect("card fault") = Some(CardFault {
-            status: StatusCode::BAD_REQUEST,
-            body,
-            apply: true,
-        });
-        let approval = [approval()];
-        let error = fixture
-            .hub
-            .effect("showApproval", &approval)
-            .await
-            .expect_err("unconfirmed first send");
-        assert_eq!(error.certainty, "uncertain", "envelope: {body}");
-        let retry = fixture
-            .hub
-            .effect("showApproval", &approval)
-            .await
-            .expect_err("no replacement card");
-        assert_eq!(retry.certainty, "uncertain", "envelope: {body}");
-        assert_eq!(fixture.remote.card_writes.load(Ordering::Relaxed), 1);
-        fixture.hub.stop().await?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn authoritative_telegram_rejection_can_release_an_initial_card_attempt() -> Result<()> {
-    let fixture = Fixture::start().await?;
-    *fixture.remote.card_fault.lock().expect("card fault") = Some(CardFault {
-        status: StatusCode::TOO_MANY_REQUESTS,
-        body: r#"{"ok":false,"error_code":429,"parameters":{"retry_after":2}}"#,
-        apply: false,
-    });
-    let approval = [approval()];
-    let error = fixture
-        .hub
-        .effect("showApproval", &approval)
-        .await
-        .expect_err("rejected send");
-    assert_eq!(error.certainty, "rejected");
-    assert_eq!(error.retry_after_ms, Some(2000));
-    assert_eq!(fixture.remote.card_writes.load(Ordering::Relaxed), 1);
-    assert_eq!(fixture.hub.effect("showApproval", &approval).await?, "123");
-    assert_eq!(fixture.remote.card_writes.load(Ordering::Relaxed), 2);
-    fixture.hub.stop().await?;
-    Ok(())
 }
 
 #[tokio::test]

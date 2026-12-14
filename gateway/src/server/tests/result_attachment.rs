@@ -11,7 +11,8 @@ fn outbox(root: &SocketDir) -> Result<Connection> {
     db.execute_batch(
         "CREATE TABLE inputs(id TEXT PRIMARY KEY);
          CREATE TABLE outputs(id TEXT PRIMARY KEY, source_id TEXT, route TEXT, reply_to TEXT,
-           text TEXT, result_attachment TEXT, state TEXT, picker TEXT, edit_of TEXT, status INTEGER);",
+           text TEXT, result_attachment TEXT, state TEXT, picker TEXT, edit_of TEXT, status INTEGER,
+           answer_model TEXT, lane_model TEXT);",
     )?;
     Ok(db)
 }
@@ -60,8 +61,24 @@ async fn result_attachment_attempt_ledger_retains_only_fingerprint_and_rejects_c
     fs::write(workspace.0.join(name), "modified after staging")?;
     let first = fixture.call("/effect", &request).await?;
     assert_eq!(first["value"], "fixture-file-receipt", "{first}");
+    let mut labeled = claim(&db, "labeled-attachment", &payload)?;
+    let model = "omp:openai-codex/gpt-6.3-astra-high";
+    let lane = "agy:gemini-4-neon-high";
+    db.execute("UPDATE outputs SET answer_model = ?, lane_model = ? WHERE id = ?",
+        params![model, lane, labeled["args"][0]["id"].as_str().context("labeled output ID")?])?;
+    labeled["args"][0]["answerModel"] = json!(model);
+    labeled["args"][0]["laneModel"] = json!(lane);
+    let mut wrong_model = labeled.clone();
+    wrong_model["args"][0]["answerModel"] = json!("agy:gemini-4-neon-high");
+    assert_eq!(fixture.call("/effect", &wrong_model).await?["certainty"], "rejected");
+    wrong_model = labeled.clone();
+    wrong_model["args"][0]["laneModel"] = json!("omp:other/model");
+    assert_eq!(fixture.call("/effect", &wrong_model).await?["certainty"], "rejected");
+    let labeled_receipt = fixture.call("/effect", &labeled).await?;
+    assert_eq!(labeled_receipt["value"], "fixture-file-receipt", "{labeled_receipt}");
     fs::remove_file(blob(&root, &payload)?)?;
     assert_eq!(fixture.call("/effect", &request).await?, first, "a replay must not open the snapshot again");
+    assert_eq!(fixture.call("/effect", &labeled).await?, labeled_receipt);
     let replacement = snapshot(&root, &workspace, name)?;
     let changed = claim(&db, "attachment-effect", &replacement)?;
     assert_eq!(fixture.call("/effect", &changed).await?["certainty"], "uncertain", "no second attempt with a different snapshot");
@@ -104,36 +121,6 @@ async fn missing_changed_or_replaced_snapshots_never_reach_the_transport() -> Re
         let result = fixture.call("/effect", &claim(&db, failure, &payload)?).await?;
         assert_eq!(result["certainty"], "rejected", "{failure}: {result}");
         assert_eq!(result["error"], "Result attachment snapshot is missing or does not match its receipt");
-    }
-    fixture.server.close().await
-}
-
-#[tokio::test]
-async fn legacy_rows_upload_without_a_base64_frame_and_keep_original_attempt_receipts() -> Result<()> {
-    let root = SocketDir::new()?;
-    let fixture = GatewayClient::connect(&root, String::new()).await?;
-    let db = outbox(&root)?;
-    let legacy = json!({"name":"result.bin","data":"AEJDCg=="});
-    for (source, receipt) in [("unattempted", None), ("ambiguous", None), ("complete", Some(r#"{"ok":true,"value":"old-file-receipt"}"#))] {
-        let mut request = claim(&db, source, &legacy)?;
-        if source != "unattempted" {
-            let mut original = request["args"].clone();
-            original.sort_all_objects();
-            let fingerprint = json!([{"resultAttachmentEffectSha256":
-                hex::encode(Sha256::digest(serde_json::to_vec(&original)?))}]);
-            db.execute("INSERT INTO gateway_effects VALUES (?,'send',?,?,?)",
-                params![request["id"].as_str(), fingerprint.to_string(),
-                    if receipt.is_some() { "complete" } else { "attempted" }, receipt])?;
-        }
-        assert_eq!(fixture.call("/effect", &request).await?["certainty"], "rejected", "raw legacy wire data no longer accepted");
-        request["args"][0]["resultAttachment"] = json!({"name":"result.bin","legacy":true});
-        let result = fixture.call("/effect", &request).await?;
-        match source {
-            "unattempted" => assert_eq!(result["value"], "fixture-file-receipt", "{result}"),
-            "ambiguous" => assert_eq!(result["error"], "Gateway effect outcome uncertain", "{result}"),
-            "complete" => assert_eq!(result["value"], "old-file-receipt", "{result}"),
-            _ => unreachable!(),
-        }
     }
     fixture.server.close().await
 }

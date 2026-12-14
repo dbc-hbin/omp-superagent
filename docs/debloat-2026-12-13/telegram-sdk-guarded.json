@@ -1,0 +1,223 @@
+{
+  "candidate": "grammy guarded, no retry transformer, manual redirects, 45s timeout",
+  "cases": 16,
+  "mismatches": 0,
+  "adopted": false,
+  "scope": "HTTP outcome corpus only; process ownership, ingress, uploads and full adapter equivalence are not established",
+  "observed": [
+    {
+      "name": "confirmed response",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "confirmed",
+        "retryAfterMs": null,
+        "result": {
+          "message_id": 123
+        }
+      },
+      "observed": {
+        "certainty": "confirmed",
+        "retryAfterMs": null,
+        "result": {
+          "message_id": 123
+        }
+      }
+    },
+    {
+      "name": "proxy html after write",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      },
+      "observed": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      }
+    },
+    {
+      "name": "missing authoritative error code",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      },
+      "observed": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      }
+    },
+    {
+      "name": "HTTP and envelope disagree",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      },
+      "observed": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      }
+    },
+    {
+      "name": "error envelope also claims a result",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      },
+      "observed": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      }
+    },
+    {
+      "name": "success envelope with HTTP error",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      },
+      "observed": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      }
+    },
+    {
+      "name": "success envelope also claims an error",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      },
+      "observed": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      }
+    },
+    {
+      "name": "authoritative rate limit",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "rejected",
+        "retryAfterMs": 2000
+      },
+      "observed": {
+        "certainty": "rejected",
+        "retryAfterMs": 2000
+      }
+    },
+    {
+      "name": "authoritative denial on HTTP200",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "rejected",
+        "retryAfterMs": null
+      },
+      "observed": {
+        "certainty": "rejected",
+        "retryAfterMs": null
+      }
+    },
+    {
+      "name": "server error has unknown effect",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      },
+      "observed": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      }
+    },
+    {
+      "name": "request timeout has unknown effect",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      },
+      "observed": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      }
+    },
+    {
+      "name": "redirect response",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      },
+      "observed": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      }
+    },
+    {
+      "name": "nonboolean success marker",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      },
+      "observed": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      }
+    },
+    {
+      "name": "missing success result",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      },
+      "observed": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      }
+    },
+    {
+      "name": "out of range error code",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      },
+      "observed": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      }
+    },
+    {
+      "name": "null successful result",
+      "matched": true,
+      "requests": 1,
+      "expected": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      },
+      "observed": {
+        "certainty": "uncertain",
+        "retryAfterMs": null
+      }
+    }
+  ]
+}

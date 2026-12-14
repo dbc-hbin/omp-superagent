@@ -1,0 +1,151 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-13",
+  "timezone": "Asia/Seoul",
+  "repository": "https://github.com/dbc-hbin/omp-superagent",
+  "branch": "debloat/moonshot-20261213",
+  "sourceBase": "73c967ee2873990850d0fb8f061854bca46abf4e",
+  "testedSourceSha256": "da199e152f971dcf847b31d87458e5531476077c98dd4852d7afbca9a9bf66c9",
+  "sourceDigestUnchangedAfterGate": true,
+  "command": "bash scripts/test-omp.sh --installed",
+  "exitCode": 0,
+  "toolchain": {
+    "platform": "darwin-arm64",
+    "bun": "1.4.4",
+    "installedOmp": "19.6.0",
+    "ompSdkDependencies": {
+      "@oh-my-pi/pi-ai": "19.6.0",
+      "@oh-my-pi/pi-catalog": "19.6.0",
+      "@oh-my-pi/pi-coding-agent": "19.6.0",
+      "@oh-my-pi/pi-mnemopi": "19.6.0",
+      "@oh-my-pi/pi-natives": "19.6.0",
+      "@oh-my-pi/pi-utils": "19.6.0"
+    }
+  },
+  "superkit": {
+    "revision": "6d50692dccf662c62f3fdfb14d3719140692a1b5",
+    "releaseTag": "v0.7.0",
+    "packagePath": "/private/var/folders/v5/z8dnxwrn5zl6tql92cn1y4_c0000gn/T/omp-sa-test-cli.9IWh7sc4/managed/releases/e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f/package",
+    "upstreamRevision": "6d50692dccf662c62f3fdfb14d3719140692a1b5",
+    "upstreamReleaseTag": "v0.7.0",
+    "checkedAt": "2026-12-13T12:29:49.769Z",
+    "updating": false,
+    "error": null,
+    "zipSha256": "e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f",
+    "installation": "Disposable immutable release prepared by the actual installer; cleaned by the test script after completion."
+  },
+  "checks": {
+    "nativeBuild": "passed",
+    "typescript": "tsc --noEmit passed",
+    "rust": [
+      {
+        "suite": "head-core",
+        "passed": 5,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "suite": "host-owner",
+        "passed": 39,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "suite": "gateway",
+        "passed": 374,
+        "failed": 0,
+        "ignored": 7
+      }
+    ],
+    "bun": {
+      "passed": 3010,
+      "skipped": 10,
+      "failed": 0,
+      "assertions": 50473,
+      "tests": 3020,
+      "files": 100,
+      "seconds": 557.24
+    },
+    "whitespace": "git diff --check passed",
+    "nativeConsumerCoverage": [
+      "Installed stock OMP replies settle once and independent thread sessions remain isolated.",
+      "Gateway restart, exact HEAD adoption, queued input continuation and original-session recovery.",
+      "Native reconnect preserves held input and approval state without duplicate approval execution.",
+      "Current native model selection, explicit selection persistence, lost Superstack response and stale-readback handling."
+    ],
+    "skippedBunTests": [
+      "stock OMP without restricted launch capabilities cannot request the provider",
+      "enroll stock OMP over SSH, reconnect, and sync explicit remote project facts into native HEAD",
+      "a direct worker serves an enrolled checkout over an ordinary SSH alias without a forced command",
+      "HEAD initializes and verifies a new direct worker and runs an owner-selected non-Git folder",
+      "an owner can open and reopen a fresh remote empty workspace for the exact lane",
+      "opt-in direct SSH opens a non-Git directory, refuses its replacement, and reopens its original session",
+      "direct path-only SSH bootstrap runs two disjoint lanes and recovers their capacity",
+      "direct path bootstrap refuses an existing native profile even with a compound SSH command",
+      "explicit direct path SSH loads stock project dotenv and extensions on the original native session",
+      "direct directory SSH syncs explicit project facts across different Git revisions and native reopen"
+    ]
+  },
+  "log": {
+    "path": ".upstream/debloat-native-recovery-full-ci-verified.log",
+    "bytes": 2787156,
+    "sha256": "01b3a4928b0e9bcc40606f67d6d10410a1056a18c634f04af518e7375cdfd05c",
+    "completedOutputAtUtc": "2026-12-13T12:39:54.955710+00:00"
+  },
+  "acpFeasibilityProbe": {
+    "result": {
+      "sdk": "19.6.0",
+      "transport": "public ACP over Unix socket",
+      "disconnectedPromptRejectedAtClient": true,
+      "detachedPromptCompletedExactlyOnce": true,
+      "sameSessionReattached": true,
+      "nativeHistoryReplayed": true,
+      "modelChangedThroughSdk": "two",
+      "calls": 2,
+      "blockedNetwork": [
+        "https://registry.npmjs.org/@openai/codex/latest"
+      ]
+    },
+    "logSha256": "464484b304546222613e266e9a800f00d059bec55637ee8573e27696e2ba1949",
+    "sourceSha256": "0547dcbb269860885472da112e65beff538cec68b3485605c0faa450c1fb9885"
+  },
+  "earlierFullGate": {
+    "exitCode": 1,
+    "superkit": "v0.6.3",
+    "bun": {
+      "passed": 3007,
+      "skipped": 10,
+      "failed": 4,
+      "tests": 3021,
+      "files": 100,
+      "seconds": 563.62
+    },
+    "log": {
+      "path": ".upstream/debloat-native-recovery-full-ci.log",
+      "bytes": 2795094,
+      "sha256": "f3c1b7e740ce9d46fd26397fb0b38e9115130c45794880827d96802b3148ed2f"
+    },
+    "corrections": [
+      "Current native snapshot fixture implements getEntriesView and an explicit command-free runner.",
+      "Removed obsolete executable-inspection-cache spawn-count test; real preparation and native startup coverage remain.",
+      "Staged CLI fixture advertises the current daemon --signal capability.",
+      "Uncertain historical retired workflow decodes to workflow:null while preserving payload identity, state and queue order."
+    ]
+  },
+  "scopeLimits": [
+    "No live Discord account or external model-provider execution was performed.",
+    "Nine opt-in SSH tests and one native restricted-launch capability test were skipped; seven Rust tests were ignored.",
+    "ACP probe proves same-process detach/reconnect, native history replay and SDK model changes using local providers only; it is not a production transport migration.",
+    "ACP process-crash recovery, ACP approval handoff, worker placement and production extension/goal integration remain unproven by the probe.",
+    "Custom native result/start observations and exit-persistence proof remain for their existing recovery consumers.",
+    "A local agentInvoked:false response without a genuine native result remains uncertain if lost, unless an exact operation-specific native postcondition resolves it.",
+    "No present-day startup latency improvement is claimed after removing CLI metadata caching.",
+    "Connected-MCP discovery newly added in Superkit v0.7.0 was reviewed but not separately exercised."
+  ],
+  "originalCheckout": {
+    "path": "/Users/hanbinnoh/Documents/omp-superagent",
+    "head": "9b831e82b1d773530657f7dc40eecb1fc2b2e719",
+    "status": "clean and unchanged"
+  },
+  "publication": "Local worktree only; no push, merge, deployment or live Gateway restart."
+}

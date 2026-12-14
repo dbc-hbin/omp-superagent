@@ -59,14 +59,7 @@ async function sdkMain(): Promise<void> {
               && !state.hasPendingAsyncWork && !state.hasOwnedRunningWork
               && state.queuedMessageCount === 0 && state.pendingUiRequests.length === 0;
           if (reached) {
-            // Read actual stock selection and settings, never auth or endpoint data.
-            console.log(JSON.stringify(process.argv[4] === "model" ? {
-              head: identity, model: state.model ? { provider: state.model.provider, id: state.model.id } : null,
-              configuredDefault: state.modelSettings.defaultThinkingLevel,
-              configuredThinkingLevel: state.configuredThinkingLevel,
-              modelSettings: state.modelSettings,
-              thinkingLevel: { present: Object.hasOwn(state, "thinkingLevel"), value: state.thinkingLevel },
-            } : identity));
+            console.log(JSON.stringify(identity));
             break;
           }
           assert(performance.now() < deadline, `Actual stock Host did not reach ${wanted}`);

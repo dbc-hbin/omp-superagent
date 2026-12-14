@@ -375,7 +375,7 @@ fn hash_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
 }
 
-pub(super) fn launcher_path(name: &str) -> Result<PathBuf> {
+pub(crate) fn launcher_path(name: &str) -> Result<PathBuf> {
     let path = env::var_os(name)
         .map(PathBuf::from)
         .with_context(|| format!("Missing launcher path {name}"))?;

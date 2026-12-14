@@ -253,22 +253,6 @@ mod tests {
     }
 
     #[test]
-    fn definitive_resume_refusal_waits_for_changed_input_not_elapsed_ticks() -> Result<()> {
-        let fixture = tempfile::tempdir()?;
-        let root = fixture.path();
-        let config = root.join("config.json");
-        fs::write(&config, br#"{"command":["omp","--max-time=2m"]}"#)?;
-        let now = Instant::now();
-        let refusal = WakeRefusal::ResumeCommand("Stock --max-time starts a new deadline".into()).into();
-        let gate = attempt(root).after_failure(None, &refusal, now);
-
-        assert!(gate.holds(&attempt(root), now + Duration::from_secs(3_600)));
-        fs::write(&config, br#"{"command":["omp"]}"#)?;
-        assert!(!gate.holds(&attempt(root), now));
-        Ok(())
-    }
-
-    #[test]
     fn profile_refusal_ignores_directory_activity_and_retries_after_symlink_restoration() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path();
@@ -308,20 +292,4 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn changed_dotenv_during_discovery_does_not_make_a_stale_profile_refusal_sticky() -> Result<()> {
-        let fixture = tempfile::tempdir()?;
-        let root = fixture.path();
-        let dotenv = root.join(".env");
-        let mut in_flight = attempt(root);
-        // Files stamped after the start could have been restored while the
-        // helper was still reporting an older selection.
-        in_flight.started = UNIX_EPOCH;
-        fs::write(&dotenv, "XDG_DATA_HOME=/restored\n")?;
-        let refusal = WakeRefusal::profile(vec![dotenv]).into();
-        let now = Instant::now();
-        let gate = in_flight.after_failure(None, &refusal, now);
-        assert!(!gate.holds(&attempt(root), now + MAX_RETRY_DELAY));
-        Ok(())
-    }
 }

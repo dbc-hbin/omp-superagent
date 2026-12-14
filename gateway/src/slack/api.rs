@@ -1,7 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
 
-use futures_util::FutureExt;
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -16,6 +14,7 @@ use super::wire::{Route, slack_id};
 pub(super) struct Api {
     client: Client,
     credentials: Arc<Credentials>,
+    worker: Arc<tokio::sync::Mutex<Option<crate::sdk::Client>>>,
     #[cfg(test)]
     local: Option<Url>,
 }
@@ -26,7 +25,7 @@ pub(super) struct Credentials {
     pub(super) team: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) enum ApiError {
     Status(StatusCode),
     RateLimited(Option<u64>),
@@ -37,6 +36,26 @@ pub(super) enum ApiError {
 }
 
 impl ApiError {
+    pub(super) fn is_transient(&self) -> bool {
+        match self {
+            Self::Status(status) => status.is_server_error() || matches!(*status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS),
+            Self::Platform(code) => matches!(code.as_str(), "internal_error" | "fatal_error" | "request_timeout" | "service_unavailable"),
+            Self::RateLimited(_) | Self::InvalidReply | Self::Transport | Self::Truncated => true,
+        }
+    }
+
+    pub(super) fn from_sdk(error: Value) -> Self {
+        match error["kind"].as_str() {
+            Some("platform") => error["code"].as_str().map(|code| Self::Platform(code.to_owned())).unwrap_or(Self::InvalidReply),
+            Some("status") => error["status"].as_u64().and_then(|code| u16::try_from(code).ok())
+                .and_then(|code| StatusCode::from_u16(code).ok()).map(Self::Status).unwrap_or(Self::InvalidReply),
+            Some("rateLimited") => Self::RateLimited(error["retryAfterMs"].as_u64()),
+            Some("truncated") => Self::Truncated,
+            Some("invalid") => Self::InvalidReply,
+            _ => Self::Transport,
+        }
+    }
+
     pub(super) fn is_code(&self, code: &str) -> bool {
         matches!(self, Self::Platform(actual) if actual == code)
     }
@@ -67,6 +86,13 @@ impl ApiError {
         }
     }
 }
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&EffectError::from(self.clone()), f)
+    }
+}
+impl std::error::Error for ApiError {}
 
 impl From<ApiError> for EffectError {
     fn from(error: ApiError) -> Self {
@@ -101,29 +127,12 @@ impl From<ApiError> for EffectError {
     }
 }
 
-#[derive(Deserialize)]
-struct Reply {
-    ok: bool,
-    error: Option<String>,
-    response_metadata: Option<ReplyMetadata>,
-}
-
-#[derive(Deserialize)]
-struct ReplyMetadata {
-    #[serde(default)]
-    warnings: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct SocketUrl {
-    url: String,
-}
-
 impl Api {
     pub(super) fn new(client: Client, credentials: Credentials) -> Self {
         Self {
             client,
             credentials: Arc::new(credentials),
+            worker: Arc::default(),
             #[cfg(test)]
             local: None,
         }
@@ -148,121 +157,60 @@ impl Api {
     pub(super) async fn call<T: DeserializeOwned>(
         &self,
         method: &'static str,
-        mut args: Value,
-    ) -> Result<T, ApiError> {
-        args["team_id"] = json!(self.credentials.team);
-        self.request(method, &self.credentials.bot, args).await
-    }
-
-    async fn request<T: DeserializeOwned>(
-        &self,
-        method: &'static str,
-        token: &str,
         args: Value,
     ) -> Result<T, ApiError> {
-        let url = format!("https://slack.com/api/{method}");
-        #[cfg(test)]
-        let url = self
-            .local
-            .as_ref()
-            .map_or(url, |base| format!("{base}{method}"));
-        let Value::Object(mut form) = args else {
-            return Err(ApiError::InvalidReply);
-        };
-        // The Slack Web API expects structured Block Kit and files arguments
-        // as JSON strings in the same form as scalar Web API arguments.
-        for entry in form
-            .values_mut()
-            .filter(|entry| entry.is_object() || entry.is_array())
-        {
-            *entry = Value::String(entry.to_string());
-        }
-        let response = self
-            .client
-            .post(url)
-            .bearer_auth(token)
-            .timeout(Duration::from_secs(15))
-            .form(&form)
-            .send()
-            .await
-            .map_err(|_| ApiError::Transport)?;
-        let status = response.status();
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let delay = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|raw| raw.to_str().ok())
-                .and_then(|seconds| seconds.parse::<u64>().ok())
-                .map(|seconds| seconds.saturating_mul(1_000));
-            return Err(ApiError::RateLimited(delay));
-        }
-        if !status.is_success() {
-            return Err(ApiError::Status(status));
-        }
-        let value: Value = response.json().await.map_err(|_| ApiError::InvalidReply)?;
-        let result = Reply::deserialize(&value).map_err(|_| ApiError::InvalidReply)?;
-        if !result.ok {
-            let code = result.error.filter(|code| {
-                !code.is_empty()
-                    && code.len() <= 64
-                    && code
-                        .bytes()
-                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-            });
-            return Err(code.map_or(ApiError::InvalidReply, ApiError::Platform));
-        }
-        if result.response_metadata.is_some_and(|meta| {
-            meta.warnings
-                .iter()
-                .any(|warning| warning == "message_truncated")
-        }) {
-            return Err(ApiError::Truncated);
-        }
-        T::deserialize(value).map_err(|_| ApiError::InvalidReply)
+        self.execute(method, args, false).await
     }
 
-    pub(super) async fn socket_url(&self) -> Result<Url, EffectError> {
-        let response: SocketUrl = self
-            .request("apps.connections.open", &self.credentials.app, json!({}))
-            .await?;
-        let url = Url::parse(&response.url)
-            .map_err(|_| EffectError::rejected("Slack provided an invalid Socket Mode URL"))?;
+    async fn execute<T: DeserializeOwned>(&self, method: &'static str, args: Value, read_retry: bool) -> Result<T, ApiError> {
+        let value = self.sdk().await?.call("api", json!({"method":method,"args":args,"readRetry":read_retry}))
+            .await.map_err(ApiError::from_sdk)?;
+        serde_json::from_value(value).map_err(|_| ApiError::InvalidReply)
+    }
+
+    pub(super) async fn sdk(&self) -> Result<crate::sdk::Client, ApiError> {
+        let mut worker = self.worker.lock().await;
+        if let Some(client) = worker.as_ref() { return Ok(client.clone()); }
+        let client = self.open_sdk().await?;
+        *worker = Some(client.clone());
+        Ok(client)
+    }
+
+    async fn open_sdk(&self) -> Result<crate::sdk::Client, ApiError> {
+        #[allow(unused_mut)]
+        let mut config = json!({"bot":self.credentials.bot,"app":self.credentials.app,"team":self.credentials.team});
         #[cfg(test)]
-        if self.local.is_some()
-            && url.scheme() == "ws"
-            && url.host_str() == Some("127.0.0.1")
-            && url.username().is_empty()
-            && url.password().is_none()
-        {
-            return Ok(url);
-        }
-        if secure_url(&url, "wss")
-            && url
-                .host_str()
-                .is_some_and(|host| host.ends_with(".slack.com"))
-            && url.fragment().is_none()
-        {
-            Ok(url)
-        } else {
-            Err(EffectError::rejected(
-                "Slack provided an unauthorized Socket Mode URL",
-            ))
+        if let Some(url) = &self.local { config["testRoot"] = json!(url.origin().ascii_serialization()); }
+        crate::sdk::Client::start("slack", config).await.map_err(|_| ApiError::Transport)
+    }
+
+    pub(super) async fn replace_sdk(&self) -> Result<(), ApiError> {
+        let mut worker = self.worker.lock().await;
+        if let Some(old) = worker.as_ref() { old.close().await; }
+        *worker = Some(self.open_sdk().await?);
+        Ok(())
+    }
+
+    pub(super) async fn close(&self) {
+        if let Some(worker) = self.worker.lock().await.take() {
+            worker.close().await;
         }
     }
 
     pub(super) fn private_download(&self, url: Url) -> reqwest::RequestBuilder {
+        #[cfg(test)]
+        let url = self.local_file_url(url);
         self.client.get(url).bearer_auth(&self.credentials.bot)
     }
 
-    pub(super) fn file_upload(&self, url: Url) -> reqwest::RequestBuilder {
-        #[cfg(test)]
-        let url = self.local.as_ref().map_or_else(|| url.clone(), |base| {
+    #[cfg(test)]
+    fn local_file_url(&self, url: Url) -> Url {
+        self.local.as_ref().map_or_else(|| url.clone(), |base| {
             let mut target = base.clone();
             target.set_path(url.path());
             target.set_query(url.query());
             target
-        });
-        self.client.post(url)
+        })
     }
 }
 
@@ -335,21 +283,19 @@ pub(super) struct Channel {
 }
 
 impl Inner {
-    pub(super) async fn authenticate(&self) -> anyhow::Result<Identity> {
+    pub(super) async fn authenticate(&self, read_retry: bool) -> anyhow::Result<Identity> {
         let auth: Auth = self
             .api
-            .call("auth.test", json!({}))
-            .await
-            .map_err(EffectError::from)?;
+            .execute("auth.test", json!({}), read_retry)
+            .await?;
         anyhow::ensure!(
             auth.team_id == self.team && slack_id(&auth.user_id) && slack_id(&auth.bot_id),
             "Slack bot authentication does not match the configured workspace"
         );
         let BotResult { bot } = self
             .api
-            .call("bots.info", json!({ "bot": auth.bot_id }))
-            .await
-            .map_err(EffectError::from)?;
+            .execute("bots.info", json!({ "bot": auth.bot_id }), read_retry)
+            .await?;
         anyhow::ensure!(
             bot.id == auth.bot_id
                 && bot.user_id == auth.user_id
@@ -359,9 +305,8 @@ impl Inner {
         );
         let UserResult { user } = self
             .api
-            .call("users.info", json!({ "user": self.owner }))
-            .await
-            .map_err(EffectError::from)?;
+            .execute("users.info", json!({ "user": self.owner }), read_retry)
+            .await?;
         anyhow::ensure!(
             user.id == self.owner
                 && user.team_id == self.team
@@ -405,27 +350,8 @@ impl Inner {
 
     pub(super) async fn destination(&self, route: &Route) -> Result<Channel, EffectError> {
         self.assert_route(route).await?;
-        let key = route.physical();
-        let flight = {
-            let mut flights = self.destinations.lock().await;
-            flights.retain(|_, flight| flight.peek().is_none());
-            flights
-                .entry(key)
-                .or_insert_with(|| {
-                    let api = self.api.clone();
-                    let channel_id = route.channel_id.clone();
-                    async move {
-                        let ChannelResult { channel } = api
-                            .call("conversations.info", json!({ "channel": channel_id }))
-                            .await?;
-                        Ok(channel)
-                    }
-                    .boxed()
-                    .shared()
-                })
-                .clone()
-        };
-        let channel = flight.await?;
+        let ChannelResult { channel } = self.api
+            .call("conversations.info", json!({"channel":route.channel_id})).await?;
         if channel.id != route.channel_id
             || channel.is_mpim == Some(true)
             || channel.is_archived == Some(true)

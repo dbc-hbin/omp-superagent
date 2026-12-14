@@ -1,13 +1,8 @@
-use std::{
-    collections::{HashMap, HashSet},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashSet, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use reqwest::{
-    Method, RequestBuilder, Response,
-    header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT},
-};
+use nix::unistd::getppid;
+use twilight_http::{Client, request::{Method, RequestBuilder}};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -15,25 +10,20 @@ use super::{Api, redact};
 use crate::commands::discord_catalog as catalog;
 
 const CURRENT_USER: &str = "/users/%40me";
-const AGENT: &str = concat!(
-    "DiscordBot (",
-    env!("OMP_SUPERAGENT_HOMEPAGE"),
-    ", ",
-    env!("OMP_SUPERAGENT_VERSION"),
-    ")"
-);
-const INSPECTION: &str = "Discord command inspection failed: identity, permissions, or response could not be verified. No mutation was attempted; raw SDK details suppressed. No automatic retry was attempted.";
-const WRITE: &str = "Discord global command overwrite is unresolved: the request failed and may have reached Discord. No automatic retry was attempted; raw SDK details suppressed. Inspect with discord-commands (without --apply) before deciding any further mutation.";
-const READBACK: &str = "Discord global command overwrite is unresolved: authoritative GET did not verify the exact supported definitions. No automatic retry was attempted; raw SDK details suppressed. Inspect with discord-commands (without --apply) before deciding any further mutation.";
+const INSPECTION: &str = "Discord command inspection failed: identity, permissions, or response could not be verified. No mutation was attempted; raw SDK details suppressed.";
+const WRITE: &str = "Discord global command overwrite is unresolved: the request failed and may have reached Discord. No uncertain mutation was replayed; raw SDK details suppressed. Inspect with discord-commands (without --apply) before deciding any further mutation.";
+const READBACK: &str = "Discord global command overwrite is unresolved: authoritative GET did not verify the exact supported definitions. No uncertain mutation was replayed; raw SDK details suppressed. Inspect with discord-commands (without --apply) before deciding any further mutation.";
 const PROFILE_INSPECTION: &str = "Profile inspection failed; no Discord profile update was attempted. Credential/API details suppressed.";
-const PROFILE_UNRESOLVED: &str = "Profile update is unresolved; it may have reached Discord. No automatic retry was attempted; API details suppressed.";
+const PROFILE_UNRESOLVED: &str = "Profile update is unresolved; it may have reached Discord. No uncertain mutation was replayed; API details suppressed.";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CommandRequest<'a> {
-    apply: bool,
+pub(crate) struct CommandRequest<'a> {
+    pub(crate) apply: bool,
+    #[serde(skip)]
+    pub(crate) startup: bool,
     #[serde(borrow)]
-    allowed_guild_ids: Vec<&'a str>,
+    pub(crate) allowed_guild_ids: Vec<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -88,11 +78,14 @@ fn summary(row: &Registration, token: &str) -> Value {
     json!({ "id": row.id, "type": row.kind, "name": redact(&row.name, &[token], false) })
 }
 
-fn text_option(description: &str) -> Value {
-    json!({ "type": 3, "name": "text", "description": description, "required": false })
+fn command_option(description: &str, engine: bool) -> Value {
+    let mut option = json!({ "type": 3, "name": if engine { "engine" } else { "text" },
+        "description": description, "required": engine });
+    if engine { option["choices"] = json!([{ "name": "OMP", "value": "omp" }, { "name": "AGY", "value": "agy" }]); }
+    option
 }
 
-fn definitions() -> Vec<Value> {
+pub(crate) fn definitions() -> Vec<Value> {
     catalog()
         .iter()
         .map(|command| {
@@ -101,7 +94,7 @@ fn definitions() -> Vec<Value> {
                 "contexts": [0, 1], "integration_types": [0],
             });
             if let Some(text) = command.text {
-                row["options"] = json!([text_option(text)]);
+                row["options"] = json!([command_option(text, command.name == "head")]);
             }
             row
         })
@@ -112,18 +105,34 @@ fn empty_localizations(value: &Value) -> bool {
     value.is_null() || value.as_object().is_some_and(Map::is_empty)
 }
 
-fn exact_text_option(value: &Value, description: &str) -> bool {
+fn exact_engine_choices(value: &Value) -> bool {
+    value.as_array().is_some_and(|choices| choices.len() == 2
+        && choices.iter().zip([("OMP", "omp"), ("AGY", "agy")]).all(|(choice, (name, engine))| {
+            choice.as_object().is_some_and(|row| row.get("name").and_then(Value::as_str) == Some(name)
+                && row.get("value").and_then(Value::as_str) == Some(engine)
+                && row.iter().all(|(key, value)| match key.as_str() {
+                    "name" | "value" => true,
+                    "name_localizations" => empty_localizations(value),
+                    _ => false,
+                }))
+        }))
+}
+
+fn exact_command_option(value: &Value, description: &str, engine: bool) -> bool {
     let Some(row) = value.as_object() else {
         return false;
     };
     row.get("type").and_then(Value::as_u64) == Some(3)
-        && row.get("name").and_then(Value::as_str) == Some("text")
+        && row.get("name").and_then(Value::as_str) == Some(if engine { "engine" } else { "text" })
         && row.get("description").and_then(Value::as_str) == Some(description)
+        && row.get("required").map_or(!engine, |value| value.as_bool() == Some(engine))
+        && row.get("choices").map_or(!engine, |value| if engine { exact_engine_choices(value) }
+            else { value.as_array().is_some_and(Vec::is_empty) })
         && row.iter().all(|(key, value)| match key.as_str() {
-            "type" | "name" | "description" => true,
-            "required" | "autocomplete" => value.as_bool() == Some(false),
+            "type" | "name" | "description" | "required" | "choices" => true,
+            "autocomplete" => value.as_bool() == Some(false),
             "name_localizations" | "description_localizations" => empty_localizations(value),
-            "options" | "choices" | "channel_types" => value.as_array().is_some_and(Vec::is_empty),
+            "options" | "channel_types" => value.as_array().is_some_and(Vec::is_empty),
             _ => false,
         })
 }
@@ -142,7 +151,7 @@ fn exact_definitions(rows: &[Registration]) -> bool {
                 && match command.text {
                     None => options.is_none_or(Vec::is_empty),
                     Some(description) => options.is_some_and(|items| {
-                        matches!(items.as_slice(), [option] if exact_text_option(option, description))
+                        matches!(items.as_slice(), [option] if exact_command_option(option, description, command.name == "head"))
                     }),
                 }
                 && fields.get("contexts").and_then(Value::as_array).is_some_and(|items| {
@@ -160,111 +169,37 @@ fn exact_definitions(rows: &[Registration]) -> bool {
         })
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum Route {
-    CurrentUser,
-    CurrentApplication,
-    GlobalCommands,
-    // /applications/.../guilds/.../commands has no top-level guild parameter.
-    GuildCommands,
-}
-
-type RouteKey = (Method, Route);
-
-#[derive(Eq, Hash, PartialEq)]
-enum Bucket {
-    Route(RouteKey),
-    Shared(HeaderValue),
-}
-
 struct Discord<'a> {
     api: &'a Api,
-    aliases: HashMap<RouteKey, HeaderValue>,
-    // An exhausted bucket with no usable reset remains blocked for this invocation.
-    exhausted: HashMap<Bucket, Option<Instant>>,
+    client: Client,
 }
 
 impl<'a> Discord<'a> {
     fn new(api: &'a Api) -> Self {
-        Self { api, aliases: HashMap::new(), exhausted: HashMap::new() }
-    }
-
-    fn bucket(&self, key: &RouteKey) -> Bucket {
-        self.aliases.get(key).map_or_else(
-            || Bucket::Route(key.clone()),
-            |bucket| Bucket::Shared(bucket.clone()),
-        )
-    }
-
-    fn limited(&self, method: Method, route: Route) -> bool {
-        self.exhausted.get(&self.bucket(&(method, route))).is_some_and(|reset| {
-            reset.is_none_or(|reset| reset > Instant::now())
-        })
-    }
-
-    fn observe_limits(&mut self, key: RouteKey, headers: &HeaderMap) {
-        if let Some(bucket) = headers.get("x-ratelimit-bucket").filter(|value| !value.is_empty()) {
-            self.exhausted.remove(&Bucket::Route(key.clone()));
-            self.aliases.insert(key.clone(), bucket.clone());
+        let mut builder = Client::builder().token(api.bot.clone()).timeout(Duration::from_secs(45));
+        if let Some(proxy) = api.discord.strip_prefix("http://") {
+            builder = builder.proxy(proxy.trim_end_matches("/api/v10").to_owned(), true);
         }
-        let Some(remaining) = headers.get("x-ratelimit-remaining")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-        else {
-            return;
-        };
-        let bucket = self.bucket(&key);
-        if remaining == 0 {
-            let reset_after = header_seconds(headers, "x-ratelimit-reset-after").or_else(|| {
-                let reset = header_seconds(headers, "x-ratelimit-reset")?;
-                let epoch_now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-                Some(reset.saturating_sub(epoch_now))
-            });
-            let reset = reset_after.and_then(|duration| Instant::now().checked_add(duration));
-            self.exhausted.insert(bucket, reset);
-        } else {
-            self.exhausted.remove(&bucket);
-        }
+        Self { api, client: builder.build() }
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        self.api.client.request(method, format!("{}{path}", self.api.discord))
-            .header(AUTHORIZATION, format!("Bot {}", self.api.bot))
-            .header(USER_AGENT, AGENT)
+        RequestBuilder::raw(method, path.trim_start_matches('/').to_owned())
     }
 
-    async fn send(&mut self, key: RouteKey, request: RequestBuilder) -> Option<Response> {
-        if self.limited(key.0.clone(), key.1) {
-            return None;
-        }
-        let response = self.api.send(request).await?;
-        self.observe_limits(key, response.headers());
-        response.status().is_success().then_some(response)
+    async fn response(&self, request: RequestBuilder) -> Option<Value> {
+        let parent = self.api.parent;
+        if getppid() != parent { return None; }
+        let mut response = self.client.request::<Value>(request.build().ok()?);
+        response.set_pre_flight(move || getppid() == parent);
+        tokio::time::timeout(Duration::from_secs(45), async {
+            response.await.ok()?.model().await.ok()
+        }).await.ok()?
     }
 
-    async fn get(&mut self, route: Route, path: &str) -> Option<Value> {
-        let request = self.request(Method::GET, path);
-        json_response(self.send((Method::GET, route), request).await?).await
+    async fn get(&self, path: &str) -> Option<Value> {
+        self.response(self.request(Method::Get, path)).await
     }
-}
-
-fn header_seconds(headers: &HeaderMap, key: &str) -> Option<Duration> {
-    let seconds = headers.get(key)?.to_str().ok()?.parse().ok()?;
-    Duration::try_from_secs_f64(seconds).ok()
-}
-
-fn has_json(response: &Response) -> bool {
-    response.headers().get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-}
-
-async fn json_response(response: Response) -> Option<Value> {
-    if !has_json(&response) {
-        return None;
-    }
-    response.json().await.ok()
 }
 
 fn bot_id(value: &Value) -> Option<&str> {
@@ -279,30 +214,41 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
     if request.allowed_guild_ids.iter().any(|id| !snowflake(id)) {
         return Err(INSPECTION);
     }
-    let mut discord = Discord::new(api);
-    let bot = discord.get(Route::CurrentUser, CURRENT_USER).await.ok_or(INSPECTION)?;
+    let discord = Discord::new(api);
+    let bot = discord.get(CURRENT_USER).await.ok_or(INSPECTION)?;
     let id = bot_id(&bot).ok_or(INSPECTION)?;
-    let application = discord.get(Route::CurrentApplication, "/oauth2/applications/@me").await.ok_or(INSPECTION)?;
+    let application = discord.get("/oauth2/applications/@me").await.ok_or(INSPECTION)?;
     if application["id"].as_str() != Some(id)
         || application.get("bot").is_some_and(|bot| bot["id"].as_str() != Some(id))
     {
         return Err(INSPECTION);
     }
+    reconcile_commands(request, id, &api.bot, |request| discord.response(request)).await
+}
+
+pub(crate) async fn reconcile_commands<F, Fut>(
+    request: CommandRequest<'_>, id: &str, token: &str, send: F,
+) -> Result<Value, &'static str>
+where
+    F: Fn(RequestBuilder) -> Fut,
+    Fut: std::future::Future<Output = Option<Value>>,
+{
+    let get = |path: &str| send(RequestBuilder::raw(Method::Get, path.trim_start_matches('/').to_owned()));
     let global_path = format!("/applications/{id}/commands");
-    let current = discord.get(Route::GlobalCommands, &global_path).await
+    let current = get(&global_path).await
         .and_then(|value| parse_registrations(value, id, None))
         .ok_or(INSPECTION)?;
     let mut guilds = Vec::with_capacity(request.allowed_guild_ids.len());
     let mut shadowed = false;
     for guild in request.allowed_guild_ids {
         let path = format!("/applications/{id}/guilds/{guild}/commands");
-        let rows = discord.get(Route::GuildCommands, &path).await
+        let rows = get(&path).await
             .and_then(|value| parse_registrations(value, id, Some(guild)))
             .ok_or(INSPECTION)?;
-        let shadowing: Vec<_> = rows.iter().filter(|row| supported(row)).map(|row| summary(row, &api.bot)).collect();
+        let shadowing: Vec<_> = rows.iter().filter(|row| supported(row)).map(|row| summary(row, token)).collect();
         shadowed |= !shadowing.is_empty();
         guilds.push(json!({
-            "guildId": guild, "registrations": rows.iter().map(|row| summary(row, &api.bot)).collect::<Vec<_>>(),
+            "guildId": guild, "registrations": rows.iter().map(|row| summary(row, token)).collect::<Vec<_>>(),
             "shadowing": shadowing,
         }));
     }
@@ -312,27 +258,21 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
         let description = command.text?;
         let options = current.iter().find(|row| row.kind == 1 && row.name == command.name)
             .and_then(|row| row.fields.get("options")?.as_array());
-        (!options.is_some_and(|items| matches!(items.as_slice(), [item] if exact_text_option(item, description))))
+        (!options.is_some_and(|items| matches!(items.as_slice(), [item] if exact_command_option(item, description, command.name == "head"))))
             .then_some(command.name)
     }).collect();
     let (status, note) = if !request.apply {
         ("dry-run", "Read-only plan. --apply takes exclusive ownership of this dedicated bot's GLOBAL command list, replacing it with supported Superagent definitions and deleting all other global registrations (including Hermes). Guild registrations are preserved; supported-name guild shadows block apply. No Gateway or native runtime was started.")
     } else if shadowed {
         ("blocked", "Apply refused: allowed-guild registrations shadow supported global commands. No mutation was attempted; all guild registrations are preserved. Resolve guild conflicts explicitly before applying.")
+    } else if request.startup && current.iter().any(|row| !supported(row) && !(row.kind == 1 && row.name == "dashboard")) {
+        ("blocked", "Startup command reconciliation refused: this application has unrelated global commands. No registrations were changed. Inspect discord-commands; explicit --apply is required to replace the dedicated application's entire global list.")
+    } else if exact_definitions(&current) {
+        ("unchanged", "Authoritative GET already matches the supported Superagent command definitions. No mutation was needed; guild registrations were preserved.")
     } else {
-        // Do not mutate if the mandatory readback is already known to be unavailable.
-        if discord.limited(Method::GET, Route::GlobalCommands) {
-            return Err(INSPECTION);
-        }
-        let request = discord.request(Method::PUT, &global_path).json(&planned);
-        let response = discord.send((Method::PUT, Route::GlobalCommands), request).await.ok_or(WRITE)?;
-        let json_receipt = has_json(&response);
-        // Check that the receipt arrived intact; only the GET verifies definitions.
-        let receipt = response.bytes().await.map_err(|_| WRITE)?;
-        if json_receipt {
-            serde_json::from_slice::<Value>(&receipt).map_err(|_| WRITE)?;
-        }
-        let readback = discord.get(Route::GlobalCommands, &global_path).await
+        let request = RequestBuilder::raw(Method::Put, global_path.trim_start_matches('/').to_owned()).json(&planned);
+        send(request).await.ok_or(WRITE)?;
+        let readback = get(&global_path).await
             .and_then(|value| parse_registrations(value, id, None))
             .ok_or(READBACK)?;
         if !exact_definitions(&readback) {
@@ -343,30 +283,26 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
     Ok(json!({
         "status": status, "applicationId": id, "botId": id, "plannedGlobal": planned,
         "preApplyTextOptionDrift": text_option_drift,
-        "currentGlobal": current.iter().map(|row| summary(row, &api.bot)).collect::<Vec<_>>(),
-        "obsoleteGlobal": current.iter().filter(|row| !supported(row)).map(|row| summary(row, &api.bot)).collect::<Vec<_>>(),
+        "currentGlobal": current.iter().map(|row| summary(row, token)).collect::<Vec<_>>(),
+        "obsoleteGlobal": current.iter().filter(|row| !supported(row)).map(|row| summary(row, token)).collect::<Vec<_>>(),
         "guilds": guilds, "note": note,
     }))
 }
 
 async fn avatar(req: &Value, api: &Api) -> Result<Value, &'static str> {
     let owner = req["ownerId"].as_str().ok_or(PROFILE_INSPECTION)?;
-    let mut discord = Discord::new(api);
-    let bot = discord.get(Route::CurrentUser, CURRENT_USER).await.ok_or(PROFILE_INSPECTION)?;
+    let discord = Discord::new(api);
+    let bot = discord.get(CURRENT_USER).await.ok_or(PROFILE_INSPECTION)?;
     let id = bot_id(&bot).filter(|id| *id != owner).ok_or(PROFILE_INSPECTION)?;
-    if discord.limited(Method::GET, Route::CurrentUser) {
-        return Err(PROFILE_INSPECTION);
-    }
     let jpeg = STANDARD.encode(include_bytes!("../../../assets/superagent-avatar.jpg"));
-    let request = discord.request(Method::PATCH, CURRENT_USER)
+    let request = discord.request(Method::Patch, CURRENT_USER)
         .json(&json!({ "avatar": format!("data:image/jpeg;base64,{jpeg}") }));
-    let response = discord.send((Method::PATCH, Route::CurrentUser), request).await.ok_or(PROFILE_UNRESOLVED)?;
-    let updated = json_response(response).await.ok_or(PROFILE_UNRESOLVED)?;
+    let updated = discord.response(request).await.ok_or(PROFILE_UNRESOLVED)?;
     let receipt = updated["avatar"].as_str().filter(|hash| !hash.is_empty()).ok_or(PROFILE_UNRESOLVED)?;
     if updated["id"].as_str() != Some(id) {
         return Err(PROFILE_UNRESOLVED);
     }
-    let current = discord.get(Route::CurrentUser, CURRENT_USER).await.ok_or(PROFILE_UNRESOLVED)?;
+    let current = discord.get(CURRENT_USER).await.ok_or(PROFILE_UNRESOLVED)?;
     if bot_id(&current) != Some(id) || current["avatar"].as_str() != Some(receipt) {
         return Err(PROFILE_UNRESOLVED);
     }

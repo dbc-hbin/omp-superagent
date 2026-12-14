@@ -1,5 +1,5 @@
 {
-  "name": "omp-ulw",
+  "name": "omp-superkit",
   "version": "0.0.0-fixture",
   "type": "module",
   "omp": { "extensions": ["./index.ts"], "skills": ["./skills"] }

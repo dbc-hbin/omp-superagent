@@ -30,7 +30,7 @@ impl Lifecycle {
         };
         let probe = self.probe().await?;
         let actual = &probe.head;
-        ensure!(actual.pid == pid, EffectError::rejected("Gateway client is not the supervised native head"));
+        self.authorize_coordinator(pid)?;
         ensure!(actual.loaded_superkit_path.is_some(),
             EffectError::rejected("Native head has not verified its omp-superkit extension; restart the Host"));
         let mut state = self.state()?;
@@ -94,6 +94,7 @@ impl Lifecycle {
 
     pub(super) async fn ensure_head(&self, restart_request: Option<&str>, startup: bool) -> Result<()> {
         let _supervising = self.0.supervision.lock().await;
+        if self.head_engine()? == "agy" { return Ok(()); }
         let mut rotation = self.rotation()?;
         if rotation.as_ref().is_some_and(|plan| plan.stage == RotationStage::Stopping) {
             return Ok(());
@@ -293,6 +294,7 @@ impl Lifecycle {
                 if let Some(plan) = launch_plan {
                     self.identify_launch(&mut state, plan, &probe)?;
                 } else {
+                    self.0.store.set_meta("head:omp:sessionId", &probe.head.session_id)?;
                     state.head = Some(probe.head);
                     self.0.store.set_meta(HEAD, &serde_json::to_string(&state.head)?)?;
                     state.head_error = None;
@@ -339,7 +341,11 @@ impl Lifecycle {
             }
             state.stop_generation
         };
-        let result = self.shutdown_owned_head(None).await;
+        let result = async {
+            self.shutdown_coordinator().await?;
+            self.shutdown_owned_head(None).await?;
+            self.0.store.set_meta(super::coordinator::TRANSITION, "null")
+        }.await;
         if result.as_ref().is_err_and(is_refusal) {
             let mut state = self.state()?;
             if state.stop_generation == generation && state.phase == Phase::OperatorStopping {

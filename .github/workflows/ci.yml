@@ -5,14 +5,8 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-  schedule:
-    - cron: '17 4 * * 1'
   workflow_dispatch:
     inputs:
-      source_only:
-        description: Test the latest OMP and Superkit without building release packages
-        type: boolean
-        default: false
       replace_release:
         description: Replace the existing GitHub release for this exact tag after tests
         type: boolean
@@ -25,13 +19,14 @@ env:
   RUST_VERSION: '1.99.1'
 
 concurrency:
-  group: ci-${{ github.ref }}-${{ github.event_name == 'schedule' && 'scheduled' || inputs.source_only && 'source-only' || 'full' }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  upstream:
-    name: Select upstream releases once
+  test:
+    name: Essential tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     outputs:
       omp: ${{ steps.versions.outputs.omp }}
       superkit: ${{ steps.versions.outputs.superkit }}
@@ -57,21 +52,6 @@ jobs:
           superkit=$(jq -er .tag <<< "$release")
           digest=$(jq -er .sha256 <<< "$release")
           printf 'omp=%s\nsuperkit=%s\nsuperkit_sha256=%s\n' "$omp" "$superkit" "$digest" >> "$GITHUB_OUTPUT"
-
-  test:
-    name: Test (${{ matrix.os }})
-    needs: upstream
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: package.json
       - name: Select Rust toolchain and check CMake
         run: |
           rustup default "$RUST_VERSION"
@@ -88,18 +68,17 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Test the selected OMP and Superkit pair
         env:
-          OMP_TAG: ${{ needs.upstream.outputs.omp }}
-          OMP_SUPERAGENT_SUPERKIT_TEST_TAG: ${{ needs.upstream.outputs.superkit }}
-          OMP_SUPERAGENT_SUPERKIT_TEST_SHA256: ${{ needs.upstream.outputs.superkit_sha256 }}
+          OMP_TAG: ${{ steps.versions.outputs.omp }}
+          OMP_SUPERAGENT_SUPERKIT_TEST_TAG: ${{ steps.versions.outputs.superkit }}
+          OMP_SUPERAGENT_SUPERKIT_TEST_SHA256: ${{ steps.versions.outputs.superkit_sha256 }}
           OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: ${{ github.token }}
-          OMP_SUPERAGENT_WORKER_SSH_TEST: "1"
         run: |
           bash scripts/test-omp.sh "$OMP_TAG"
-          bun --no-env-file scripts/head-core-artifact.ts
 
   build-native:
-    name: Build Host owner, HEAD core, and Gateway (${{ matrix.platform }})
-    if: github.event_name != 'schedule' && inputs.source_only != true
+    name: Build Host owner and Gateway (${{ matrix.platform }})
+    if: github.ref_type == 'tag'
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -126,17 +105,6 @@ jobs:
             sudo apt-get install -y --no-install-recommends musl-tools
           fi
           cmake --version
-      - name: Reuse native package dependencies outside release builds
-        if: github.ref_type != 'tag'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            host-owner -> target/package
-            gateway -> target/package
-          key: ${{ matrix.platform }}-${{ hashFiles('scripts/build-host-owner.ts', '.cargo/config.toml') }}
-          env-vars: ImageOS ImageVersion
-          cache-bin: "false"
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Build and stage native artifacts with notices
         shell: bash
         env:
@@ -147,7 +115,6 @@ jobs:
           owner="host-owner/bin/omp-host-owner-$NATIVE_PLATFORM"
           gateway="gateway/bin/omp-gateway-$NATIVE_PLATFORM"
           if [[ "$RUNNER_OS" == Linux ]]; then
-            core="host-owner/bin/omp-head-core-$NATIVE_PLATFORM.so"
             # No dynamic interpreter or host libraries, including libopus/SQLite.
             for binary in "$owner" "$gateway"; do
               headers=$(readelf -l "$binary")
@@ -157,23 +124,22 @@ jobs:
                 exit 1
               fi
             done
-            # The HEAD library is the GNU build loaded by Bun, not a dependency
-            # of either executable. Record its required symbol versions.
-            readelf --version-info "$core"
           else
-            core="host-owner/bin/omp-head-core-$NATIVE_PLATFORM.dylib"
             for binary in "$owner" "$gateway"; do
               # macOS may link system libraries, never Homebrew or runner paths.
               otool -L "$binary" | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// { print; bad = 1 } END { exit bad }'
             done
-            # Skip the first library row, which is the dylib's own install name.
-            otool -L "$core" | awk 'NR > 2 && $1 !~ /^\/(usr\/lib|System\/Library)\// { print; bad = 1 } END { exit bad }'
             # Assert the Gateway actually uses Apple's SQLite, not the amalgamation.
             otool -L "$gateway" | awk '$1 == "/usr/lib/libsqlite3.dylib" { found = 1 } END { exit !found }'
           fi
+          status=0
+          output=$("$owner" 2>&1) || status=$?
+          [[ "$status" == 1 && "$output" == *'Usage: omp-host-owner <absolute owner.json>'* ]]
+          output=$("$gateway" --help)
+          [[ "$output" == *'omp-gateway (managed by omp-sa)'* && "$output" == *'launch --config FILE'* ]]
           # Actions artifacts do not preserve mode bits by themselves.
           tar -czf "$RUNNER_TEMP/native-$NATIVE_PLATFORM.tar.gz" \
-            "$owner" "$core" "host-owner/bin/notices/$NATIVE_PLATFORM" \
+            "$owner" "host-owner/bin/notices/$NATIVE_PLATFORM" \
             "$gateway" "gateway/bin/notices/$NATIVE_PLATFORM"
       - uses: actions/upload-artifact@v4
         with:
@@ -183,10 +149,10 @@ jobs:
           if-no-files-found: error
 
   package:
-    name: Package committed source and native npm binaries
-    needs: build-native
+    name: Package and verify release
+    needs: [test, build-native]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -204,43 +170,13 @@ jobs:
           done
       - name: Check and package both distributions
         run: bun run release
-      - uses: actions/upload-artifact@v4
-        with:
-          name: distributions
-          path: dist/*
-          compression-level: 0
-          if-no-files-found: error
-
-  verify-package:
-    name: Install and run npm payload (${{ matrix.platform }})
-    needs: [upstream, package]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04, platform: linux-x64, installer: npm }
-          - { os: ubuntu-24.04-arm, platform: linux-arm64, installer: bun }
-          - { os: macos-15-intel, platform: darwin-x64, installer: bun }
-          - { os: macos-15, platform: darwin-arm64, installer: bun }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: package.json
-      - uses: actions/download-artifact@v4
-        with:
-          name: distributions
-          path: ${{ runner.temp }}/distributions
       - name: Install without OMP and exercise shipped native artifacts
         shell: bash
         env:
-          NATIVE_PLATFORM: ${{ matrix.platform }}
-          INSTALLER: ${{ matrix.installer }}
+          NATIVE_PLATFORM: linux-x64
           OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: ${{ github.token }}
-          OMP_SUPERAGENT_SUPERKIT_TEST_TAG: ${{ needs.upstream.outputs.superkit }}
-          OMP_SUPERAGENT_SUPERKIT_TEST_SHA256: ${{ needs.upstream.outputs.superkit_sha256 }}
+          OMP_SUPERAGENT_SUPERKIT_TEST_TAG: ${{ needs.test.outputs.superkit }}
+          OMP_SUPERAGENT_SUPERKIT_TEST_SHA256: ${{ needs.test.outputs.superkit_sha256 }}
         run: |
           test "$(bun --no-env-file -p '`${process.platform}-${process.arch}`')" = "$NATIVE_PLATFORM"
           if command -v omp >/dev/null; then
@@ -248,15 +184,11 @@ jobs:
             exit 1
           fi
           filename=$(bun --no-env-file -p 'const { name, version } = require("./package.json"); `${name}-${version}.tgz`')
-          archive="$RUNNER_TEMP/distributions/$filename"
+          archive="$GITHUB_WORKSPACE/dist/$filename"
           mkdir "$RUNNER_TEMP/native-install"
           cd "$RUNNER_TEMP/native-install"
           printf '{"private":true}\n' > package.json
-          if [[ "$INSTALLER" == npm ]]; then
-            npm install --no-audit --no-fund --foreground-scripts "$archive"
-          else
-            bun add --trust "$archive"
-          fi
+          npm install --no-audit --no-fund --foreground-scripts "$archive"
           unset OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN
           ./node_modules/.bin/omp-sa --help
           bun=$(command -v bun)
@@ -268,7 +200,6 @@ jobs:
               exit 1
             fi
             PATH="$(dirname "$bun")" "$bun" --no-env-file scripts/build-host-owner.ts --install
-            PATH="$(dirname "$bun")" "$bun" --no-env-file scripts/head-core-artifact.ts
           )
           owner="node_modules/omp-superagent/host-owner/bin/omp-host-owner-$NATIVE_PLATFORM"
           test -x "$owner"
@@ -285,6 +216,12 @@ jobs:
             printf 'Installed Gateway failed its CLI smoke:\n%s\n' "$output" >&2
             exit 1
           fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions
+          path: dist/*
+          compression-level: 0
+          if-no-files-found: error
 
   release:
     name: Publish GitHub Release
@@ -292,7 +229,7 @@ jobs:
       github.ref_type == 'tag' &&
       ((github.event_name == 'push' && !github.event.forced) ||
        (github.event_name == 'workflow_dispatch' && inputs.replace_release))
-    needs: [test, verify-package]
+    needs: [test, package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -1,15 +1,13 @@
 import { constants, type Stats } from "node:fs";
 import { open, stat, type FileHandle } from "node:fs/promises";
-import { optionalHeadQuery } from "./head-core";
+import { sessionHeaderFromPrefix } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
+import { visitEntriesFromFileStream } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { isRecord } from "@oh-my-pi/pi-utils";
 
-// OMP 19.2.1 docs/session.md: JSONL with an optional initial title slot.
-// Older versions share the header identity; native resume owns migrations.
 const HEADER_LIMIT = 1024 * 1024;
 const CHUNK_BYTES = 16 * 1024;
-const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const core = optionalHeadQuery({ omp_head_object_end_v1: { args: ["ptr", "u32"], returns: "u32" } });
 
-type Entry = Readonly<Record<string, unknown>> & { readonly type: string };
 type FileIdentity = Pick<Stats, "dev" | "ino">;
 type Journal = { readonly file: FileHandle; readonly initial: Stats };
 
@@ -40,71 +38,8 @@ async function openJournal(path: string, expected?: FileIdentity): Promise<Journ
   }
 }
 
-function isEntry(value: unknown): value is Entry {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    && "type" in value && typeof value.type === "string";
-}
-
-function titleSlot(entry: Entry): boolean {
-  return entry.type === "title" && entry.v === 1 && typeof entry.title === "string"
-    && typeof entry.updatedAt === "string" && typeof entry.pad === "string"
-    && (entry.source === undefined || entry.source === "auto" || entry.source === "user");
-}
-
-/** Only a complete title record on the first physical line is outside the journal. */
-function titleSlotEnd(prefix: Buffer): number {
-  const lf = prefix.indexOf(0x0a);
-  if (lf < 0) return 0;
-  try {
-    const entry: unknown = JSON.parse(utf8.decode(prefix.subarray(0, lf)).trim());
-    return isEntry(entry) && titleSlot(entry) ? lf + 1 : 0;
-  } catch (error) {
-    if (error instanceof SyntaxError || error instanceof TypeError) return 0;
-    throw error;
-  }
-}
-
 function headerId(prefix: Buffer): string | undefined {
-  // Stock trims the physical title line, but skips only JSON whitespace
-  // before a header. In particular, a BOM is not a header prefix.
-  let start = titleSlotEnd(prefix);
-  while (start < prefix.length) {
-    const byte = prefix[start];
-    if (byte !== 0x20 && byte !== 0x09 && byte !== 0x0a && byte !== 0x0d) break;
-    start++;
-  }
-  if (prefix[start] !== 0x7b) return undefined;
-
-  // A header can span lines. Decode through its closing brace, not the body.
-  const bytes = prefix.subarray(start);
-  const scan = core()?.omp_head_object_end_v1;
-  const end = scan ? scan(bytes, bytes.length) : objectEnd(bytes);
-  if (!end) return undefined;
-  try {
-    const entry: unknown = JSON.parse(utf8.decode(bytes.subarray(0, end)));
-    if (isEntry(entry) && entry.type === "session" && typeof entry.id === "string" && entry.id) return entry.id;
-    // A complete title object can still be waiting for its physical newline.
-    return undefined;
-  } catch (error) {
-    if (error instanceof SyntaxError || error instanceof TypeError) throw new NativeJournalFormatError();
-    throw error;
-  }
-}
-
-function objectEnd(bytes: Buffer): number {
-  let depth = 0;
-  let quoted = false;
-  for (let i = 0; i < bytes.length; i++) {
-    const byte = bytes[i];
-    if (quoted && byte === 0x5c) { i++; continue; } // escaped byte inside a string
-    if (byte === 0x22) quoted = !quoted;
-    if (quoted) continue;
-    if (byte === 0x7b) depth++;
-    if (byte !== 0x7d) continue;
-    depth--;
-    if (depth === 0) return i + 1;
-  }
-  return 0;
+  return sessionHeaderFromPrefix(prefix)?.header.id;
 }
 
 /** Read a bounded identity prefix. Only a missing path is reported as absent. */
@@ -131,3 +66,35 @@ export async function readNativeSessionId(path: string, expected?: FileIdentity)
   } finally { await journal.file.close(); }
 }
 
+/** Visit one complete snapshot through the original descriptor; OMP owns record decoding. */
+export async function visitNativeJournal(
+  path: string, sessionId: string, visit: (entry: FileEntry) => void = () => {},
+): Promise<boolean> {
+  const journal = await openJournal(path);
+  if (!journal) throw new NativeJournalFormatError();
+  const { file } = journal;
+  try {
+    const initial = await file.stat({ bigint: true });
+    const size = Number(initial.size);
+    if (!size || !Number.isSafeInteger(size)) return false;
+    let valid = true;
+    let headerSeen = false;
+    let consumed = 0;
+    await visitEntriesFromFileStream(`/dev/fd/${file.fd}`, entry => {
+      const value: unknown = entry;
+      if (!isRecord(value) || typeof value.type !== "string") return valid = false;
+      if (!headerSeen) {
+        headerSeen = true;
+        if (value.type !== "session" || !sessionId || value.id !== sessionId) return valid = false;
+      } else if (value.type === "session" || value.type === "title") return valid = false;
+      visit(entry);
+    }, {
+      maxBytes: size, throwIfMissing: true, shouldContinue: () => valid,
+      onMalformedRecord: () => { valid = false; },
+      onBytesConsumed: count => { consumed += count; },
+    });
+    const after = await stat(path, { bigint: true });
+    return valid && headerSeen && consumed === size
+      && (["dev", "ino", "size", "mtimeNs", "ctimeNs"] as const).every(key => initial[key] === after[key]);
+  } finally { await file.close(); }
+}

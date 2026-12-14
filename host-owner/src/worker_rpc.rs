@@ -1,8 +1,7 @@
 use serde_json::{Map, Value};
 
-use crate::{model_journal, recovery_journal, worker_attachments};
+use crate::worker_attachments;
 
-const MAX_CURSOR: u64 = (1_u64 << 53) - 1;
 pub(crate) const RESULT_MARKER: &str = "omp-superagent-worker-result-v1:";
 pub(crate) const RESULT_CONTEXT: &str = "\n\n```superagent-runtime-context\n";
 pub(crate) const RESULT_CHUNK: usize = 256 * 1024;
@@ -18,48 +17,6 @@ fn result_text(value: &Value) -> bool {
 fn result_source(value: &Value) -> bool {
     value.as_object().is_some_and(|fields| fields.len() == 2)
         && result_text(&value["sourceId"]) && result_text(&value["path"])
-}
-
-fn lower_hex(value: &Value, width: usize) -> bool {
-    value.as_str().is_some_and(|text| {
-        text.len() == width
-            && text
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
-}
-
-pub(crate) fn memory_page(page: &Value, after: u64) -> bool {
-    let Some(next) = page["next"].as_u64() else {
-        return false;
-    };
-    let Some(records) = page["records"].as_array() else {
-        return false;
-    };
-    if page["after"].as_u64() != Some(after) || next > MAX_CURSOR || (next != 0 && next <= after)
-        || !page.as_object().is_some_and(|fields| fields.len() == 4)
-        || !lower_hex(&page["stamp"], 64) || records.len() > 16
-    {
-        return false;
-    }
-    let mut previous = after;
-    for (index, record) in records.iter().enumerate() {
-        let Some(at) = record["at"].as_u64() else {
-            return false;
-        };
-        if at <= previous || at > MAX_CURSOR || (next != 0 && at > next)
-            || !record.as_object().is_some_and(|fields| fields.len() == 3)
-            || !lower_hex(&record["id"], 16)
-            || records[..index].iter().any(|prior| prior["id"] == record["id"])
-            || !record["content"].as_str().is_some_and(|text| {
-                text.len() <= 2048 && !text.trim().is_empty() && !text.chars().any(char::is_control)
-            })
-        {
-            return false;
-        }
-        previous = at;
-    }
-    serde_json::to_vec(page).is_ok_and(|bytes| bytes.len() <= 24 * 1024)
 }
 
 // The peer and stock SDK share a wire protocol, not an authority level.
@@ -83,10 +40,6 @@ pub(crate) fn allows(kind: &str, frame: &Value) -> bool {
             exact(&["messageUpdateCapability"])
                 && optional(fields, "messageUpdateCapability", Value::is_boolean)
         }
-        "set_host_message_updates" => {
-            exact(&["messageUpdates"])
-                && matches!(frame["messageUpdates"].as_str(), Some("full" | "activity-v1"))
-        }
         "get_state"
         | "get_journal_cursor"
         | "get_subagents"
@@ -94,13 +47,6 @@ pub(crate) fn allows(kind: &str, frame: &Value) -> bool {
         | "abort"
         | "abort_and_restore_queue"
         | "shutdown_host" => exact(&[]),
-        "get_worker_memory" => {
-            exact(&["after", "unchanged"])
-                && frame["after"].as_u64().is_some_and(|after| {
-                    after <= MAX_CURSOR
-                        && optional(fields, "unchanged", |stamp| after == 0 && lower_hex(stamp, 64))
-                })
-        }
         "copy_worker_result_attachment" => {
             exact(&["sourceId", "toolCallId", "requestId", "op", "offset"])
                 && ["sourceId", "toolCallId", "requestId"].iter().all(|key| result_text(&frame[*key]))
@@ -111,13 +57,7 @@ pub(crate) fn allows(kind: &str, frame: &Value) -> bool {
                     _ => false,
                 }
         }
-        "get_entries" => match fields.get(model_journal::FIELD) {
-            Some(query) => exact(&[model_journal::FIELD]) && model_journal::Query::parse(query).is_some(),
-            None if fields.contains_key(recovery_journal::FIELD) => {
-                exact(&[recovery_journal::FIELD]) && recovery_journal::Scope::parse(&frame[recovery_journal::FIELD]).is_some()
-            }
-            None => exact(&["since"]) && optional(fields, "since", nonempty),
-        },
+        "get_entries" => exact(&["since"]) && optional(fields, "since", nonempty),
         "prompt" => {
             exact(&["message", "streamingBehavior", "replyVoice", "workerAttachments", "workerResult"])
                 && frame["message"].as_str().is_some_and(ordinary_prompt)

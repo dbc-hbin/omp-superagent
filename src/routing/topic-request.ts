@@ -68,9 +68,7 @@ export function discordThreadSplit(text: string): string | null {
 /** An edit can revise the task, not create a new placement or confirm a different one. */
 export function editsTopicPlacement(before: string, after: string): boolean {
   const boundary = /^\/(?:new|main)(?:\s|$)/;
-  const coordinates = /^\/head(?:\s|$)/;
-  if (boundary.test(before.trimStart()) || boundary.test(after.trimStart()) ||
-    coordinates.test(before.trimStart()) !== coordinates.test(after.trimStart())) return true;
+  if (boundary.test(before.trimStart()) || boundary.test(after.trimStart())) return true;
   const old = topicRequest(before), next = topicRequest(after);
   return old.cwd !== next.cwd || old.cwd !== null && (!old.text.trim() || !next.text.trim());
 }

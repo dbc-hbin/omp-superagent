@@ -1,5 +1,6 @@
 //! Native Gateway lifecycle and exact-identity ownership of the main Host.
 mod config;
+mod coordinator;
 mod fs;
 mod handoff;
 mod hibernation;
@@ -22,6 +23,7 @@ mod wake_retry;
 pub use config::LifecycleConfig;
 pub use handoff::{launch, record_runner_failure, restart_runner};
 pub use process::exec_detached;
+pub(crate) use config::launcher_path;
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -64,6 +66,7 @@ struct Owner {
     closing: watch::Sender<bool>,
     notify: OnceLock<Arc<Notify>>,
     controller: OnceLock<Weak<Hub>>,
+    coordinator: Mutex<Option<coordinator::Coordinator>>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -74,6 +77,7 @@ enum Phase {
     Rotating,
     Hibernating,
     OperatorStopping,
+    Switching,
     Held,
 }
 
@@ -109,12 +113,13 @@ impl Lifecycle {
             Store::open(&config.state_dir)?
         };
         let head: Option<Head> = restart_record::meta(store.get_meta(HEAD)?)?;
+        let transition: Option<Value> = restart_record::meta(store.get_meta(coordinator::TRANSITION)?)?;
         LaunchFiles::recover_preparation(&store)?;
         let state = State {
             head,
             launching_owner: None,
             transport_ready: false,
-            phase: Phase::Running,
+            phase: if transition.is_some() { Phase::Held } else { Phase::Running },
             stop_generation: 0,
             shutdown_attempt: 0,
             shutdown_result: None,
@@ -137,6 +142,7 @@ impl Lifecycle {
             closing: watch::channel(false).0,
             notify: OnceLock::new(),
             controller: OnceLock::new(),
+            coordinator: Mutex::new(None),
         })))
     }
 
@@ -226,6 +232,12 @@ impl Lifecycle {
     }
 
     pub async fn activate(&self, request: Option<&str>) -> Result<()> {
+        self.ensure_coordinator()?;
+        if self.state()?.phase == Phase::Held { return Ok(()); }
+        if self.head_engine()? == "agy" {
+            ensure!(request.is_none(), "An OMP restart receipt cannot launch an AGY HEAD");
+            return Ok(());
+        }
         if request.is_none() && self.rotation()?.is_some_and(|plan| plan.stage.active() || plan.stopped_hibernation())
         {
             // An interrupted HEAD lifecycle must not stop the independent
@@ -270,6 +282,9 @@ impl Lifecycle {
 
     pub(crate) async fn monitor(&self, controller_ready: bool, admission_ready: bool) -> Result<()> {
         self.schedule_maintenance()?;
+        self.ensure_coordinator()?;
+        let _ = self.refresh_coordinator().await;
+        if self.head_engine()? == "agy" || self.state()?.phase == Phase::Held { return Ok(()); }
         self.reconcile_head(controller_ready, !admission_ready).await?;
         if self.0.controller.get().and_then(Weak::upgrade).is_some_and(|hub| {
             hub.head_ready() && hub.admission_ready()
@@ -280,6 +295,7 @@ impl Lifecycle {
     }
 
     pub(crate) async fn wake_on_ingress(&self) -> Result<()> {
+        if self.head_engine()? == "agy" { return Ok(()); }
         let absent = self.state()?.head.is_none();
         if absent && self.rotation()?.is_some_and(|plan| plan.stage == rotation::Stage::Sleeping) {
             return self.record_reconciliation(self.attempt_head(false).await);
@@ -313,6 +329,8 @@ impl Lifecycle {
         admission_ready: bool,
     ) -> Result<Value> {
         let state = self.state()?;
+        let engine = self.head_engine()?;
+        let coordinator = self.coordinator_status()?;
         let rotation = self.rotation()?;
         let closed = *self.0.closing.borrow();
         let live = match &state.head {
@@ -321,7 +339,7 @@ impl Lifecycle {
         };
         let mut native = json!({"pid": state.head.as_ref().map(|head| head.pid),
             "ready": false, "connected": live && connected, "socketPath": self.0.config.head_socket,
-            "error": state.head_error});
+            "error": state.head_error, "engine": engine});
         if let Some(head) = &state.head {
             let saved: Option<Value> =
                 restart_record::meta(self.0.store.get_meta("head:preset-bootstrap")?)?;
@@ -345,11 +363,18 @@ impl Lifecycle {
                 native["rotation"] = rotation_status(&rotation);
             }
         }
+        if engine == "agy" {
+            native = json!({"engine": "agy", "pid": coordinator.get("pid"), "sessionId": coordinator.get("sessionId"),
+                "ready": connected && head_ready && coordinator["ready"] == true,
+                "connected": connected, "error": state.head_error});
+        }
         let mut status = json!({
             "gateway": {"pid": os_process::id(), "ready": state.transport_ready && !closed,
                 "admissionReady": admission_ready, "stopping": !matches!(state.phase, Phase::Running | Phase::Hibernating),
                 "pendingEvents": if closed { 0 } else { self.0.store.pending()? }},
             "head": native,
+            "coordinator": coordinator,
+            "headEngineTransition": restart_record::meta::<Value>(self.0.store.get_meta(coordinator::TRANSITION)?)?,
         });
         drop(state);
         let maintenance = self
@@ -375,13 +400,15 @@ impl Service for Lifecycle {
         self.status_value(connected, head_ready, admission_ready)
     }
     async fn authorize_head(&self, pid: u32) -> Result<()> {
-        self.authorize(pid, None).await
+        self.authorize_coordinator(pid)
     }
     async fn controller_ready(&self, pid: u32, revision: u64) -> Result<()> {
-        if self.rotation()?.is_some_and(|plan| plan.mode == rotation::Mode::Hibernate && plan.stage.active()) {
-            self.authorize(pid, Some(revision)).await?;
-        }
+        self.authorize_coordinator(pid)?;
+        if self.head_engine()? == "omp" { self.authorize(pid, Some(revision)).await?; }
         Ok(())
+    }
+    async fn head_engine(&self, engine: &str) -> std::result::Result<Value, EffectError> {
+        self.select_head_engine(engine).await.map_err(Into::into)
     }
     async fn stop(&self) -> Result<()> {
         self.stop_head().await

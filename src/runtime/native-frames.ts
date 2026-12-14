@@ -1,5 +1,10 @@
 import type { DialogResponse, LaneModel, LanePresetSnapshot, LocalHostIdentity } from "../contracts";
 import type { FastModeState } from "../omp/host-protocol";
+import { parseTextSignature } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
+import { answerModelLabel } from "../messaging/answer-model";
+import { nativeRequestScope, nativeTerminalOutcome, writtenRequest, type NativeRequestOwner } from "../omp/native-outcome";
 import { headRecoveryEvidence, laneQuotaExhausted, type RecoveryJournalOwner } from "./head-recovery";
 
 export interface RuntimeState {
@@ -34,10 +39,7 @@ export interface RuntimeState {
 }
 /** The production adapter is HostConnection; tests inject only its transport boundary. */
 export interface RuntimeHost {
-  readonly modelJournalVersion?: 1;
   readonly localIdentity?: LocalHostIdentity;
-  readonly recoveryJournalVersion?: 1;
-  readonly recoveryJournalCursor?: true;
   assertPrReviewOnly?(cwd: string): Promise<void>;
   client: {
     getState(): Promise<RuntimeState>;
@@ -69,14 +71,6 @@ export function successful(value: unknown, operation: string): Record<string, un
   if (envelope.success !== true) throw new Error(`${operation} was not acknowledged by the native host`);
   return record(envelope.data);
 }
-/** Request a structural slice of the same stock response, not a new native query. */
-export function requestRecoveryJournal(connection: Pick<RuntimeHost, "request" | "recoveryJournalVersion" | "recoveryJournalCursor">,
-  journalCursorVersion: RuntimeState["journalCursorVersion"], from?: string | null) {
-  const projected = journalCursorVersion === 1 && connection.recoveryJournalVersion === 1;
-  const scope = typeof from === "string" && connection.recoveryJournalCursor ? { from } : true;
-  return connection.request({ type: "get_entries", ...(projected && { recoveryJournal: scope }) });
-}
-
 export function recoveryEvidenceFromReply(response: unknown, owner: RecoveryJournalOwner, operation: string) {
   const { entries } = successful(response, operation);
   return Array.isArray(entries) ? headRecoveryEvidence(entries, owner) : null;
@@ -91,26 +85,15 @@ export function nativePromptResult(frame: Record<string, unknown>): NativePrompt
     ...(typeof error.retryable === "boolean" ? { retryable: error.retryable } : {}) };
 }
 
-export function restartPromptReceipt(entries: unknown[], state: Pick<RuntimeState, "sessionId" | "sessionFile">, requestId: string): NativePromptResult | undefined {
-  const receipt = entries.map(record).find(entry => entry.type === "custom" && entry.customType === "rpc_prompt_result"
-    && record(entry.data).sessionId === state.sessionId && record(entry.data).sessionFile === state.sessionFile
-    && record(record(entry.data).frame).id === requestId);
-  const frame = record(record(receipt).data).frame;
-  return frame ? nativePromptResult(record(frame)) : undefined;
+export function restartPromptOutcome(entries: unknown[], owner: NativeRequestOwner): NativePromptResult | undefined {
+  const scope = nativeRequestScope(entries, owner);
+  const outcome = scope && nativeTerminalOutcome(scope);
+  return outcome ? nativePromptResult({ ...outcome, agentInvoked: true }) : undefined;
 }
 
-function textSignature(part: unknown): { id?: string; phase?: "commentary" | "final_answer" } {
+function textSignature(part: unknown): Partial<NonNullable<ReturnType<typeof parseTextSignature>>> {
   const signature = record(part).textSignature;
-  if (typeof signature !== "string") return {};
-  try {
-    const parsed = record(JSON.parse(signature));
-    return parsed.v === 1 && typeof parsed.id === "string"
-      ? { id: parsed.id, ...(parsed.phase === "commentary" || parsed.phase === "final_answer" ? { phase: parsed.phase } : {}) }
-      : {};
-  } catch (error) {
-    if (error instanceof SyntaxError) return {};
-    throw error;
-  }
+  return parseTextSignature(typeof signature === "string" ? signature : undefined) ?? {};
 }
 export function assistantText(value: unknown): string | null {
   const message = record(value);
@@ -121,6 +104,43 @@ export function assistantText(value: unknown): string | null {
     .map(part => String(record(part).text ?? "")).join("");
   return text.trim() ? text : null;
 }
+
+export function assistantAnswerModel(value: unknown, thinkingLevel?: string): string | undefined {
+  const message = record(value);
+  const model = message.upstreamModel ?? message.model;
+  if (message.role !== "assistant" || typeof message.provider !== "string" || typeof model !== "string") return;
+  return answerModelLabel("omp", { provider: message.provider, id: model }, thinkingLevel);
+}
+
+/** Read the effective effort at this journal prefix; a native clear replaces the seed. */
+export function nativeThinkingLevel(entries: readonly SessionEntry[], initial?: string): string | undefined {
+  const change = entries.findLast(entry => entry.type === "thinking_level_change");
+  return change ? typeof change.thinkingLevel === "string" ? change.thinkingLevel : undefined : initial;
+}
+
+/** Carry the latest reply through native TODO/thinking tails, never across a request or failed turn. */
+export function nativeReply(entries: readonly SessionEntry[], thinkingLevel?: string): { text: string; answerModel?: string } | null {
+  let reply: ReturnType<typeof nativeReply> = null;
+  for (const entry of entries) {
+    if (entry.type === "thinking_level_change") {
+      thinkingLevel = typeof entry.thinkingLevel === "string" ? entry.thinkingLevel : undefined;
+      continue;
+    }
+    if (writtenRequest(entry) || entry.type === "custom" && entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE) {
+      reply = null;
+      continue;
+    }
+    if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+    if (entry.message.stopReason === "error" || entry.message.stopReason === "aborted") {
+      reply = null;
+      continue;
+    }
+    const text = assistantText(entry.message);
+    if (text !== null) reply = { text, answerModel: assistantAnswerModel(entry.message, thinkingLevel) };
+  }
+  return reply;
+}
+
 export function assistantProgress(value: unknown): { text: string; identity: string } | null {
   const message = record(value);
   if (message.role !== "assistant" || !Array.isArray(message.content)

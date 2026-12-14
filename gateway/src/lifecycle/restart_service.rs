@@ -91,6 +91,9 @@ impl Lifecycle {
         &self,
         value: Value,
     ) -> std::result::Result<Value, EffectError> {
+        if self.head_engine().map_err(wire_error)? != "omp" {
+            return Err(EffectError::rejected("Gateway restart requires OMP HEAD; stop and start safely to resume AGY"));
+        }
         let request = Request::deserialize(&value)
             .map_err(|_| EffectError::rejected("Invalid Gateway restart request"))?;
         let source = self.0.store.validate_restart(&value).map_err(wire_error)?;

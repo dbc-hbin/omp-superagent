@@ -74,8 +74,6 @@ export interface WorkerProbe {
   readonly memoryProject?: WorkerMemoryProject;
   /** Private storage was prepared for this attempt; readiness can be checked after native init. */
   readonly memoryPreparedVersion?: 1;
-  /** The exact live worker generation attests its private native memory source. */
-  readonly memorySyncVersion?: 1;
 }
 export type WorkerLaunch = Pick<HostOptions, "model" | "modelPreset" | "subagentConcurrency"> & {
   readonly memorySync?: true;
@@ -132,7 +130,6 @@ const probe = Type.Object({
   sealedGeneration: Type.Optional(positive), exitGeneration: Type.Optional(positive), reopenActive: Type.Optional(natural),
   memoryLaunchVersion: Type.Optional(Type.Literal(1)), memoryPreparedVersion: Type.Optional(Type.Literal(1)),
   memoryProject: Type.Optional(workerMemoryProjectSchema),
-  memorySyncVersion: Type.Optional(Type.Literal(1)),
 });
 const opened = Type.Object({ pid: positive });
 const attached = Type.Object({ pid: positive, sessionId: text, sessionFile: absolute });

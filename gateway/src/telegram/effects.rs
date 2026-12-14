@@ -1,9 +1,7 @@
 mod output;
 
-use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use crate::{adapter::EffectError, group::Output as GroupOutput, store::js_trim};
 
@@ -125,29 +123,7 @@ impl Core {
         route: &Route,
     ) -> Result<Chat, EffectError> {
         self.policy.authorize(me, route)?;
-        let key = route.physical_key();
-        let (id, pending) = {
-            let mut flights = self.destinations.lock().await;
-            flights
-                .entry(key.clone())
-                .or_insert_with(|| {
-                    let api = self.api.clone();
-                    let body = json!({"chat_id":route.channel_id});
-                    let pending = async move { api.call("getChat", &body).await }
-                        .boxed()
-                        .shared();
-                    (Uuid::new_v4(), pending)
-                })
-                .clone()
-        };
-        let chat = pending.await;
-        {
-            let mut flights = self.destinations.lock().await;
-            if flights.get(&key).is_some_and(|(current, _)| current == &id) {
-                flights.remove(&key);
-            }
-        }
-        let chat = chat?;
+        let chat = self.api.call("getChat", &json!({"chat_id":route.channel_id})).await?;
         if !self
             .policy
             .route(me, &chat, route.thread_id.as_deref().and_then(positive_id))

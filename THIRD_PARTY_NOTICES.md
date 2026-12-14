@@ -6,6 +6,24 @@ copyright notices. Separately installed dependencies, OMP, and omp-superkit
 are not bundled in Superagent's npm tarball; preserve their own notices if you
 redistribute them.
 
+## Google Antigravity logo
+
+[`assets/antigravity-logo.png`](assets/antigravity-logo.png) is the
+[Google Antigravity logo](https://antigravity.google/assets/image/antigravity-logo.png).
+The README and [`assets/superagy.webp`](assets/superagy.webp) use it to identify
+the supported CLI. Google retains the rights to its logo.
+
+## Cataly dashboard design reference
+
+The text-section layout of `src/runtime/dashboard.ts` and persistent-board design
+of `gateway/src/discord/dashboard.rs` were informed by
+[Cataly's ops panel](https://github.com/vntrevx/Cataly/blob/ebccd489596f56b140651d5f617aaf780c737f9c/src/jobs/ops/render.rs)
+and [publication lifecycle](https://github.com/vntrevx/Cataly/blob/ebccd489596f56b140651d5f617aaf780c737f9c/src/jobs/ops/mod.rs)
+at `ebccd489596f56b140651d5f617aaf780c737f9c`.
+Cataly is [MIT licensed](https://github.com/vntrevx/Cataly/blob/ebccd489596f56b140651d5f617aaf780c737f9c/LICENSE),
+Copyright (c) 2026 vntrevx and the Cataly contributors. The dashboard is an
+independent implementation; no Cataly code or assets are included.
+
 ## Native Host owner and Gateway
 
 The npm package ships `omp-host-owner` and `omp-gateway` for macOS and Linux
@@ -25,16 +43,14 @@ binary: `host-owner/bin/notices/<platform>-<arch>/` or
 
 ## oh-my-pi: adapted code and artwork
 
-- The opt-in worker memory import verifies Mnemopi's project-bank naming
+- The retired opt-in worker memory import verified Mnemopi's project-bank naming
   contract from [`mnemopi/config.ts` in v19.2.1](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/coding-agent/src/mnemopi/config.ts).
-  `scripts/prepare-worker-memory.ts` builds the small embedded-CLI helper
-  locally from the installed MIT-licensed `@oh-my-pi/pi-coding-agent` and
-  `@oh-my-pi/pi-mnemopi` dependencies;
-  the generated module is not part of either distribution.
+  The old direct-bank import and its embedded-CLI bundle have been retired;
+  normal memory and private worker banks use the installed OMP SDK.
 - `src/host-extension.ts` adapts the `get_state` projection from
   [`rpc-mode.ts` in v18.22.0](https://github.com/can1357/oh-my-pi/blob/3e8cff3b7ce19a805c11a26a6dd1703066435851/packages/coding-agent/src/modes/rpc/rpc-mode.ts).
-- `host-owner/src/wire.rs` adapts the wire limits, v1 shrink thresholds, and
-  elision markers from [`rpc-frame.ts` in v19.0.0](https://github.com/can1357/oh-my-pi/blob/57771ae562b9345e0579bceb2d68d585e3e6927e/packages/coding-agent/src/modes/rpc/rpc-frame.ts).
+- `host-owner/src/wire.rs` adapts the wire limits and v2 chunk transport from
+  [`rpc-frame.ts` in v19.0.0](https://github.com/can1357/oh-my-pi/blob/57771ae562b9345e0579bceb2d68d585e3e6927e/packages/coding-agent/src/modes/rpc/rpc-frame.ts).
   This adaptation is also part of the compiled Host owner.
 - `assets/superagent-mascot.webp` adapts the pi silhouette and palette from the
   [README hero](https://github.com/can1357/oh-my-pi/blob/c308970263ae13744ea15ab67302e3dac840e266/assets/hero.png)

@@ -16,7 +16,7 @@ use rtc::MediaPeer;
 const SPEECH_GAP: Duration = Duration::from_millis(200);
 const RECENT_SPEECH: Duration = Duration::from_secs(20);
 
-pub(super) struct Subscription {
+pub(in crate::discord::voice) struct Subscription {
     media: MediaPeer,
     control: Control,
     drafts: SpeechGate,

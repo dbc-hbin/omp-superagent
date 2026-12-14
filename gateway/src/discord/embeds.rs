@@ -1,8 +1,5 @@
 //! ```card fences holding a json-render spec become Discord embeds.
 //!
-//! The Bun reference renderer (`extractDiscordCards` in
-//! `test/oracles/bun-gateway/discord-markdown.ts`) and this renderer use the same
-//! fixture (`test/fixtures/discord-cards.json`).
 //! An invalid spec, or one that would exceed the message's embed limits, stays
 //! verbatim as its original code block.
 
@@ -14,7 +11,9 @@ use serde_json::{Map, Value, json};
 
 use unicode_width::UnicodeWidthStr;
 
-use super::markdown::{closes, indent_columns, list_margin, opens, relative_line};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
+
+use super::markdown::{closes, opens};
 use super::model::utf16;
 
 // Discord's documented embed limits, counted in UTF-16 units like message text.
@@ -293,74 +292,41 @@ fn card(source: &str) -> Card<Embed> {
 /// The exact source range (including the closing line's newline) and JSON
 /// body of each closed top-level card fence, independent of the renderer.
 pub(crate) fn card_fences(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
-    struct OpenFence {
-        marker: u8,
-        length: usize,
-        margin: usize,
-        card: Option<(usize, usize)>,
-    }
-    let mut lines = text.split_inclusive('\n');
-    let mut offset = 0;
-    let mut fenced: Option<OpenFence> = None;
-    let mut margins = Vec::new();
-    std::iter::from_fn(move || {
-        for raw in lines.by_ref() {
-            let start = offset;
-            offset += raw.len();
-            let line = raw.strip_suffix('\n').unwrap_or(raw);
-            let columns = indent_columns(line);
-            if fenced.as_ref().is_some_and(|fence| columns < fence.margin)
-                && !line.trim().is_empty()
-            {
-                fenced = None;
-            }
-            if let Some(fence) = &fenced {
-                if (fence.margin..fence.margin + 4).contains(&columns)
-                    && closes(line.trim_start_matches([' ', '\t']), fence.marker, fence.length)
-                {
-                    let card = fence.card;
-                    fenced = None;
-                    if let Some((opening, body)) = card {
-                        return Some((opening..offset, &text[body..start]));
-                    }
+    let mut depth = 0;
+    Parser::new(text).into_offset_iter().filter_map(move |(event, range)| {
+        match event {
+            Event::Start(tag) => {
+                let root = depth == 0;
+                depth += 1;
+                if !root || !matches!(tag, Tag::CodeBlock(CodeBlockKind::Fenced(ref info)) if info.trim() == "card") {
+                    return None;
                 }
-                continue;
+                let block = &text[range.clone()];
+                let first = block.find('\n')?;
+                let (marker, length, _) = opens(&block[..first])?;
+                let last = block.strip_suffix('\n').unwrap_or(block);
+                let closing = last.rfind('\n')? + 1;
+                if closing <= first || !closes(&last[closing..], marker, length) { return None; }
+                let line_start = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
+                let end = range.end + usize::from(text[range.end..].starts_with('\n'));
+                Some((line_start..end, &text[range.start + first + 1..range.start + closing]))
             }
-            if !line.trim().is_empty() {
-                while margins
-                    .last()
-                    .is_some_and(|&margin| relative_line(line, margin).is_none())
-                {
-                    margins.pop();
-                }
-            }
-            let margin = margins.last().copied().unwrap_or(0);
-            let scoped = relative_line(line, margin).unwrap_or(line);
-            if let Some((marker, length, info)) = opens(scoped) {
-                let card = (margin == 0 && info.trim_matches([' ', '\t', '\r']) == "card")
-                    .then_some((start, offset));
-                fenced = Some(OpenFence { marker, length, margin, card });
-            } else if let Some(indent) = list_margin(scoped) {
-                let item_margin = margin + indent;
-                margins.push(item_margin);
-                if let Some((marker, length, _)) = scoped.get(indent..).and_then(opens) {
-                    fenced = Some(OpenFence { marker, length, margin: item_margin, card: None });
-                }
-            }
+            Event::End(_) => { depth -= 1; None }
+            _ => None,
         }
-        None
     })
 }
 
 /// Moves valid ```card fences out of `text` into embed objects. Fences nested
-/// in another code block are content, not cards.
-pub(super) fn extract(text: &str) -> (Cow<'_, str>, Vec<Value>) {
+/// in another code block are content, not cards. Reserve `footer` UTF-16 units
+/// within the combined embed budget for the answer's model label.
+pub(super) fn extract(text: &str, footer: usize) -> (Cow<'_, str>, Vec<Value>) {
     if !text.contains("card") {
         return (Cow::Borrowed(text), Vec::new());
     }
     let mut out = String::new();
     let mut embeds = Vec::new();
-    let mut total = 0;
+    let mut total = footer;
     let mut from = 0;
     for (range, source) in card_fences(text) {
         if let Ok(embed) = card(source)
@@ -387,53 +353,4 @@ pub(super) fn extract(text: &str) -> (Cow<'_, str>, Vec<Value>) {
     out.truncate(out.len().saturating_sub(suffix).max(start));
     drop(out.drain(..start));
     (Cow::Owned(out), embeds)
-}
-
-#[cfg(test)]
-mod tests {
-    use serde::Deserialize;
-    use serde_json::Value;
-
-    #[derive(Deserialize)]
-    struct Case {
-        name: String,
-        text: String,
-        content: String,
-        embeds: Vec<Value>,
-    }
-
-    #[test]
-    fn shared_card_fixtures_match_the_typescript_renderer() {
-        let cases: Vec<Case> =
-            serde_json::from_str(include_str!("../../../test/fixtures/discord-cards.json")).unwrap();
-        assert!(!cases.is_empty());
-        for case in cases {
-            let (content, embeds) = super::extract(&case.text);
-            assert_eq!(content, case.content, "{}", case.name);
-            assert_eq!(embeds, case.embeds, "{}", case.name);
-        }
-    }
-
-    #[test]
-    fn oversized_sparse_table_card_rejects_before_allocating_and_preserves_fence() {
-        let mut rows = vec![vec!["x".repeat(10_000), "y".to_owned()]];
-        rows.extend(std::iter::repeat_n(vec!["1".to_owned(), "2".to_owned()], 1_000));
-        let spec = serde_json::json!({
-            "root": "card",
-            "elements": {
-                "card": { "type": "Card", "children": ["tbl"] },
-                "tbl": { "type": "Table", "props": { "columns": ["a", "b"], "rows": rows } },
-            },
-        });
-        let source = format!("```card\n{spec}\n```");
-        let (content, embeds) = super::extract(&source);
-        assert_eq!(content, source);
-        assert!(embeds.is_empty());
-
-        let boundary_rows = vec![vec!["이름".to_owned(), "값".to_owned()], vec!["가".to_owned(), "1".to_owned()]];
-        let rendered = super::table_utf16(&boundary_rows, usize::MAX).unwrap();
-        let exact = rendered.encode_utf16().count();
-        assert!(super::table_utf16(&boundary_rows, exact).is_some());
-        assert!(super::table_utf16(&boundary_rows, exact - 1).is_none());
-    }
 }

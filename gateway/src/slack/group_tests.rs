@@ -57,7 +57,7 @@ async fn group_socket_requires_fresh_member_message_and_replies_in_the_source_th
     ] {
         let envelope = frame["envelope_id"].clone();
         send(&mut peer, frame).await;
-        assert_eq!(ack(&mut peer).await, json!({"envelope_id":envelope}));
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":envelope,"payload":{}}));
     }
     assert_eq!(fixture.store.pending().unwrap(), 0);
     assert!(fixture.store.claim_repair().unwrap().is_none());
@@ -72,7 +72,7 @@ async fn group_socket_requires_fresh_member_message_and_replies_in_the_source_th
     ].into_iter().enumerate() {
         let envelope = frame["envelope_id"].clone();
         send(&mut peer, frame).await;
-        assert_eq!(ack(&mut peer).await, json!({"envelope_id":envelope}));
+        assert_eq!(ack(&mut peer).await, json!({"envelope_id":envelope,"payload":{}}));
         let row = fixture.store.next(None).unwrap().expect("group ACK needs a durable record");
         assert_eq!(row.event["kind"], "group");
         let record = &row.event["request"];

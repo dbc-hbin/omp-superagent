@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use reqwest::Method;
+use twilight_http::request::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -13,7 +13,7 @@ use crate::store::DiscordSourceReceipt;
 
 use super::addressing::{Addressing, mentioned_text};
 use super::outputs::{attachment_url, nonce};
-use super::rest::{Rest, broken, no_mentions};
+use super::rest::{broken, no_mentions};
 use super::voice::{Command, Voice};
 use super::{
     Effect, State,
@@ -395,13 +395,13 @@ impl State {
     pub(super) async fn send_group(&self, output: GroupOutput<Route>) -> Effect<String> {
         let channel = self.destination(&output.route).await?;
         let nonce = nonce(&output.id, &output.route, 0);
-        let request = self.rest.request(Method::POST, &format!("channels/{}/messages", channel.id))
+        let request = self.rest.request(Method::Post, &format!("channels/{}/messages", channel.id))
             .json(&json!({
                 "content": output.text, "allowed_mentions": no_mentions(), "flags": 4,
                 "nonce": nonce, "enforce_nonce": true,
                 "message_reference": {"message_id": output.message_id, "fail_if_not_exists": true},
             }));
-        let receipt: RemoteMessage = Rest::response(request).await?;
+        let receipt: RemoteMessage = self.rest.response(request).await?;
         if !receipt.belongs(&output.route) || !snowflake(&receipt.id) {
             return Err(broken("Discord group reply receipt could not be verified"));
         }

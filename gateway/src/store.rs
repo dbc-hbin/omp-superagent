@@ -28,7 +28,7 @@ pub(crate) use discord_intake::DiscordIntake;
 pub(crate) use hibernation::HibernationChange;
 pub(crate) use ingress::{DiscordSourceReceipt, discord_attachment_identity_url, history_gap, message_event_kind};
 pub use ingress::{GatewayReceipt, QueuedEvent, answer_digest};
-pub(crate) use restart::{AuthorityError, js_trim};
+pub(crate) use restart::{AuthorityError, js_trim, js_whitespace};
 pub(crate) use rotation::{HEAD_ROTATION, HEAD_SESSION_FILE, LAST_HEAD_ROTATION};
 
 pub struct Store {
@@ -157,7 +157,7 @@ impl Store {
     /// The native/run linkage was checked by the outbox admission transaction.
     pub(crate) fn claimed_result_output(&self, id: &str) -> Result<Option<(Value, Value)>> {
         let row = self.db()?.query_row(
-            "SELECT outputs.route, outputs.reply_to, outputs.result_attachment FROM outputs
+            "SELECT outputs.route, outputs.reply_to, outputs.result_attachment, outputs.answer_model, outputs.lane_model FROM outputs
              WHERE outputs.id = ? AND outputs.state = 'sending' AND outputs.text = ''
                AND outputs.result_attachment IS NOT NULL AND outputs.picker IS NULL
                AND outputs.edit_of IS NULL AND outputs.status = 0
@@ -166,13 +166,16 @@ impl Store {
                AND EXISTS (SELECT 1 FROM inputs WHERE inputs.id = json_extract(outputs.result_attachment, '$.sourceId'))
                AND EXISTS (SELECT 1 FROM inputs WHERE inputs.id = json_extract(outputs.result_attachment, '$.inputId'))",
             [id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?)),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?)),
         ).optional()?;
-        let Some((route, reply, attachment)) = row else { return Ok(None) };
+        let Some((route, reply, attachment, answer_model, lane_model)) = row else { return Ok(None) };
         let mut output = json!({"id":id,"route":serde_json::from_str::<Value>(&route)?,"text":""});
         if let Some(reply) = reply {
             output["replyTo"] = serde_json::from_str(&reply)?;
         }
+        if let Some(model) = answer_model { output["answerModel"] = json!(model); }
+        if let Some(model) = lane_model { output["laneModel"] = json!(model); }
         let attachment: Value = serde_json::from_str(&attachment)?;
         Ok(Some((output, attachment["payload"].clone())))
     }

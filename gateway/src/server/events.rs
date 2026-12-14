@@ -17,9 +17,9 @@ use uuid::Uuid;
 
 use super::{
     Client, Clients, EventStream, Hub,
-    protocol::{Fault, WireResult, rejected},
+    protocol::{WireResult, rejected},
 };
-use crate::store::GatewayReceipt;
+use crate::{adapter::EffectError, store::GatewayReceipt};
 
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
@@ -33,7 +33,7 @@ impl Hub {
             .ok_or_else(|| rejected("Invalid head PID"))?;
         let epoch = self.state()?.head_epoch;
         self.service.authorize_head(pid).await.map_err(|error| {
-            let fault = Fault::from(error);
+            let fault = EffectError::from(error);
             if fault.is_rejected() {
                 fault
             } else {

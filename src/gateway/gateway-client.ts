@@ -2,7 +2,7 @@ import type { IncomingMessage } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Config } from "../config/config";
 import { createHash } from "node:crypto";
-import type { Approval, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, GatewayRestartRecord, GatewayRestartRequest, Inbound, InboundAttachmentBatch, InboundAttachmentReceipt, MessageActivity, MessageReference, Messenger, OutputRecord, Route, ThreadInfo, ThreadUpdate } from "../contracts";
+import type { AgentEngine, Approval, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, GatewayRestartRecord, GatewayRestartRequest, Inbound, InboundAttachmentBatch, InboundAttachmentReceipt, MessageActivity, MessageReference, Messenger, OutputRecord, Route, ThreadInfo, ThreadUpdate } from "../contracts";
 import { validDiscordNameMessage, validDiscordPeerMessage } from "../contracts";
 import { DeliveryError } from "../messaging/delivery";
 import {
@@ -13,9 +13,15 @@ import type { GatewayReceipt, QueuedEvent } from "./gateway-wire";
 import type { GroupReply } from "../group/group-policy";
 import type { DiscordPresenceStatus, MessengerPresenceRequest, SlackContext, SlackContextRequest, SlackPurposeNote, SlackPurposeRequest } from "../contracts";
 
+export type GatewayHeadEngineSelection =
+  | { engine: "omp"; pid: number; sessionId: string; sessionFile: string; socketPath: string }
+  | { engine: "agy" };
+
 export interface GatewayHeadMessenger extends Messenger {
   assertRoute(route: Route, purpose?: "history" | "bound-work"): Promise<void>;
   requestRestart(request: GatewayRestartRequest): Promise<GatewayRestartRecord>;
+  switchHeadEngine(engine: AgentEngine): Promise<GatewayHeadEngineSelection>;
+  reannounceReady(): Promise<void>;
 }
 
 function retryableHandshake(error: unknown): boolean {
@@ -36,7 +42,6 @@ function stableEffectId(parts: readonly string[]): string {
 
 /** Transport-only head adapter. Detaching never logs out the actual accounts. */
 class GatewayMessenger implements GatewayHeadMessenger {
-  readonly managesStartupHistory = true;
   private readonly clientId = crypto.randomUUID();
   private readonly socketPath: string;
   private readonly token: string;
@@ -65,6 +70,13 @@ class GatewayMessenger implements GatewayHeadMessenger {
 
   private markReady(expectedSocket: GatewaySocketIdentity): Promise<void> {
     return gatewayCall(this.socketPath, "/ready", {}, { ...this.options(), expectedSocket, signal: this.detach.signal });
+  }
+
+  async reannounceReady(): Promise<void> {
+    const events = this.events;
+    if (this.stopped || !this.intakeReady || !events)
+      throw new DeliveryError("Gateway event stream is not ready", "rejected");
+    await this.markReady(events.socket);
   }
 
   async start(handlers: Parameters<Messenger["start"]>[0]): Promise<void> {
@@ -235,6 +247,7 @@ class GatewayMessenger implements GatewayHeadMessenger {
     return this.effect("sendGroup", [reply], stableEffectId(["group-reply", reply.sourceId, reply.outcome]));
   }
   requestRestart(request: GatewayRestartRequest): Promise<GatewayRestartRecord> { return this.call("/restart", request); }
+  switchHeadEngine(engine: AgentEngine): Promise<GatewayHeadEngineSelection> { return this.call("/head/engine", { engine }); }
   send(output: OutputRecord): Promise<string> {
     const { resultAttachment } = output;
     if (!resultAttachment) return this.effect("send", [output]);
@@ -244,7 +257,7 @@ class GatewayMessenger implements GatewayHeadMessenger {
     // itself so its original attempt fingerprint can still be reconciled.
     const { payload } = resultAttachment;
     return this.effect("send", [{
-      id: output.id, route: output.route, text: output.text, replyTo: output.replyTo,
+      id: output.id, route: output.route, text: output.text, replyTo: output.replyTo, answerModel: output.answerModel, laneModel: output.laneModel,
       resultAttachment: "data" in payload ? { name: payload.name, legacy: true } : payload,
     }], id);
   }
@@ -253,6 +266,9 @@ class GatewayMessenger implements GatewayHeadMessenger {
   }
   setActivity(message: MessageReference, activity: MessageActivity): Promise<void> {
     return this.effect("setActivity", [{ route: message.route, messageId: message.messageId }, activity]);
+  }
+  publishDashboard(text: string): Promise<void> {
+    return this.call("/dashboard", { text }, AbortSignal.timeout(3_000));
   }
   showApproval(approval: Approval): Promise<string> { return this.effect("showApproval", [approval]); }
   dismissApproval(approval: Approval): Promise<void> { return this.effect("dismissApproval", [approval]); }

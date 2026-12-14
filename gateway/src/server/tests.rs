@@ -89,6 +89,9 @@ impl Service for LifecycleFixture {
     async fn restart(&self, _: Value) -> Result<Value, EffectError> {
         Err(EffectError::rejected("Fixture accepts attachments only"))
     }
+    async fn head_engine(&self, engine: &str) -> Result<Value, EffectError> {
+        Ok(json!({"engine": engine}))
+    }
     fn run_restart(&self, _: &str) -> Result<()> {
         Ok(())
     }
@@ -186,3 +189,24 @@ impl GatewayClient {
 }
 
 mod result_attachment;
+
+#[tokio::test]
+async fn engine_selection_uses_the_attached_coordinator_and_survives_native_head_retirement() -> Result<()> {
+    let root = SocketDir::new()?;
+    let client = GatewayClient::connect(&root, "http://127.0.0.1/unused".into()).await?;
+    let epoch = client.server.hub.state()?.head_epoch;
+    client.server.hub.retire_head(std::process::id() + 1)?;
+    assert_eq!(client.server.hub.state()?.head_epoch, epoch);
+    for engine in ["omp", "agy"] {
+        assert_eq!(client.call("/head/engine", &json!({"engine":engine})).await?,
+            json!({"ok":true,"value":{"engine":engine}}));
+    }
+    for value in [json!({"engine":"other"}), json!({"engine":"agy","pid":1}), json!({"engine":null})] {
+        let rejected = client.call("/head/engine", &value).await?;
+        assert_eq!(rejected["ok"], false);
+        assert_eq!(rejected["certainty"], "rejected");
+    }
+    client.server.hub.retire_head(std::process::id())?;
+    assert_eq!(client.call("/head/engine", &json!({"engine":"agy"})).await?["ok"], false);
+    client.server.close().await
+}

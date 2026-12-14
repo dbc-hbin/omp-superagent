@@ -45,8 +45,6 @@ pub(super) struct Config {
     pub(super) allowed_guild_ids: HashSet<Id>,
     allowed_channel_ids: HashSet<Id>,
     pub(super) voice: Settings,
-    #[serde(skip)]
-    pub(super) auth: Auth,
 }
 
 #[derive(Deserialize)]
@@ -60,7 +58,7 @@ pub(super) struct Settings {
     pub(super) backend_model: Option<String>,
     pub(super) api_key_env: Option<String>,
     #[serde(default)]
-    auth: Auth,
+    pub(super) auth: Auth,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -73,7 +71,7 @@ pub(super) enum Auth {
 
 impl Config {
     pub(super) fn parse(raw: &Value) -> Result<Self> {
-        let mut config: Self =
+        let config: Self =
             serde_json::from_value(raw.clone()).context("Invalid Discord voice configuration")?;
         let voice = &config.voice;
         ensure!(
@@ -96,7 +94,6 @@ impl Config {
                 "API voice requires a separate key and two models"
             );
         }
-        config.auth = voice.auth;
         Ok(config)
     }
 

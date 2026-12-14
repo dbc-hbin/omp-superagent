@@ -1,0 +1,431 @@
+{
+  "worktree": "/Users/hanbinnoh/Documents/omp-superagent-debloat",
+  "branch": "debloat/moonshot-20261213",
+  "base_commit": "dc331d33b9abc7e9792945a38dc18e78b1d69874",
+  "scope": "Application SDK ownership transfer and authored-code debloat; no deployment.",
+  "deployment": {
+    "live_bot_login": false,
+    "paid_provider_inference": false,
+    "external_message": false,
+    "push": false,
+    "installed_gateway_restart": false
+  },
+  "versions": {
+    "omp": "19.6.0",
+    "superkit": "0.7.0",
+    "superkit_revision": "6d50692dccf662c62f3fdfb14d3719140692a1b5",
+    "superkit_archive_sha256": "e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f",
+    "bun": "1.4.4",
+    "twilight": "0.18.0",
+    "songbird": "0.6.1",
+    "slack_web_api": "8.8.0",
+    "slack_socket_mode": "3.2.0",
+    "grammy": "1.48.0",
+    "openai": "7.74.0",
+    "pulldown_cmark": "0.13.6"
+  },
+  "review": [
+    {
+      "scope": "Shared Rust/TypeScript SDK transport and Slack readiness handoff",
+      "mode": "Independent read-only review; no additional tests",
+      "result": "No blocking finding",
+      "boundaries": [
+        "SDK readiness receipt before intake",
+        "Per-envelope arrival eligibility plus native admission check",
+        "Original SDK callback for Socket Mode ACK",
+        "No replay of uncertain sends on child replacement",
+        "Bounded transport, pending-call failure and owned child cleanup",
+        "Credentials on private stdin with cleared child environment"
+      ]
+    },
+    {
+      "scope": "SDK ownership audit report versus Slack/Telegram/shared bridge implementation",
+      "mode": "Independent read-only documentation review",
+      "result": "Corrected broad ACK wording: admitted work requires durable admission before acceptance; ignored/rejected/UI events can receive a transport ACK without new work. No other blocking factual issue.",
+      "source": "docs/debloat-sdk-surface-2026-12-13.md"
+    }
+  ],
+  "limitations": [
+    "Synthetic loopback service consumers do not prove live Discord/Slack/Telegram/Kakao/provider operation.",
+    "No measured claim of lower latency, lower RSS or smaller dependency graph.",
+    "Songbird now owns voice encryption/DAVE; the removed extra application-level wire/membership attestation is not claimed as preserved.",
+    "Ordinary native worker memory remains enabled. Legacy cross-worker memory synchronization is explicitly unavailable, not represented as an SDK-implemented equivalent.",
+    "Legacy persisted receipt/profile compatibility fields remain only where current data can contain them.",
+    "The original 50 percent authored-source reduction target remains unmet."
+  ],
+  "dependency_files": [
+    {
+      "path": "package.json",
+      "sha256": "dd3426169877acb898401df3593ec844bff8350d5b653383ded738b5af64d1e4"
+    },
+    {
+      "path": "bun.lock",
+      "sha256": "f8326413766efa1fd38b5fdbe928e0eca97f938a542e10e73855936b916fd29b"
+    },
+    {
+      "path": "gateway/Cargo.toml",
+      "sha256": "5015f54c97a47779755d66f02e82187bc35f38fb9e6c4b57733f65bda0b1fa43"
+    },
+    {
+      "path": "gateway/Cargo.lock",
+      "sha256": "8ceadaa7725ea7504c8d6c61c80cafe6122c71e974718f9112b5db19f900f5bd"
+    },
+    {
+      "path": "host-owner/Cargo.toml",
+      "sha256": "55c0db5b7d9110327a91595995a2db51df763bfef11f155e72038c4fc4ec9bfe"
+    },
+    {
+      "path": "host-owner/Cargo.lock",
+      "sha256": "a3d3de0f1be3b86c33521b31125ef7a73e687ae8999d53723c49231f69518c86"
+    },
+    {
+      "path": "config.example.json",
+      "sha256": "5a83fd7901865e4378c477f873935a8a9172d3ea7982eb7de52523e8d0a67b1f"
+    }
+  ],
+  "previous_attempts": [
+    {
+      "command": "bash scripts/test-omp.sh --latest",
+      "log": "/tmp/omp-sdk-surface-full-gate.log",
+      "result": "failed at TypeScript check",
+      "reason": "Readonly Config assignment in native-memory status fixture; corrected with Object.assign before later tests.",
+      "counts": null,
+      "log_identity": {
+        "sha256": "0a226b5375fe00b1cc0203e2c7bea1988ee7c5a2bb93e324ba6f5e6fb8cfdbd2",
+        "bytes": 1543
+      }
+    },
+    {
+      "command": "bash scripts/test-omp.sh --latest",
+      "log": "/tmp/omp-sdk-surface-final-gate.log",
+      "result": "failed",
+      "counts": {
+        "rust_passed": 407,
+        "rust_failed": 0,
+        "rust_ignored": 7,
+        "bun_passed": 2829,
+        "bun_failed": 66,
+        "bun_skipped": 10,
+        "bun_assertions": 47352
+      },
+      "reason": "This process started before corrected lane-only capability guard and other integration fixes. Retained failures led to the Slack arrival readiness fix and fixture corrections for SDK import boundaries, presence queue status and Telegram token shape. The closed-Store error was secondary diagnostic cleanup after startup failure.",
+      "log_identity": {
+        "sha256": "b5d68888ff9af24ed26a555e3092d0c60b65455737dead756ed125f3aad0d202",
+        "bytes": 2838602
+      }
+    },
+    {
+      "command": "bash scripts/test-omp.sh --latest",
+      "log": "/tmp/omp-sdk-surface-immutable-gate.log",
+      "status": "completed",
+      "source_sha256": "58c34e7e9611e148f30cf2a50cff0c1f5bfda22d14bf525a42c77ec1b1673ff0",
+      "session": 84830,
+      "exit_code": 101,
+      "failure": "Discord Gateway fixture expected IDENTIFY opcode2 as first frame; stock Twilight emitted heartbeat opcode1 during login queue wait. Root-cause fix pending; no Bun suite reached.",
+      "result": "failed",
+      "counts": {
+        "head_core_passed": 5,
+        "host_owner_passed": 37,
+        "gateway_passed": 364,
+        "gateway_failed": 1,
+        "gateway_ignored": 7
+      },
+      "reason": "Discord fixture assumed first client frame was IDENTIFY. Normal SDK heartbeat occurred during IDENTIFY queue wait; shared fixture now ACKs heartbeats and still asserts exact login/resume identity.",
+      "log_identity": {
+        "sha256": "708bd922fa877973206dbe95c2149cb4e8667f4184df10240e86a027630dedd1",
+        "bytes": 48757
+      }
+    },
+    {
+      "command": "bash scripts/test-omp.sh --latest",
+      "log": "/tmp/omp-sdk-surface-verified-gate.log",
+      "status": "completed",
+      "source_sha256": "10126be724638a0fb231b387f8688f72eb616d395947f1c9235d90b075eded3a",
+      "session": 87130,
+      "exit_code": 1,
+      "counts": {
+        "head_core_passed": 5,
+        "host_owner_passed": 37,
+        "gateway_passed": 365,
+        "gateway_failed": 0,
+        "gateway_ignored": 7,
+        "bun_passed": 2841,
+        "bun_failed": 58,
+        "bun_skipped": 10,
+        "bun_assertions": 49067,
+        "bun_total": 2909,
+        "bun_files": 100,
+        "bun_duration_seconds": 567.78
+      },
+      "reason": "Only four shared fake Host implementations lacked current journal cursor capability; all58 failed cases belong to those fixtures. Targeted rerun after seven-line fixture migration passed74 tests/0fail. Production untouched.",
+      "log_identity": {
+        "sha256": "def85e62bd753e323e5aa39b25ad78795c2a212e57d218dab50238cc142a1caf",
+        "bytes": 2814627
+      }
+    }
+  ],
+  "verified_at_utc": "2026-12-13T16:12:23.222039+00:00",
+  "source": {
+    "before_sha256": "6716e5f3b7f1125ddd9cd8d9098094cfeef17727fc2a4803c7e97640aa0f7b2e",
+    "after_sha256": "6716e5f3b7f1125ddd9cd8d9098094cfeef17727fc2a4803c7e97640aa0f7b2e",
+    "unchanged_during_final_gate": true,
+    "files": 579,
+    "lines": 170003,
+    "unassigned": [],
+    "count_method": "See sdk-surface-inventory.json; includes inline and external tests; excludes dependencies, lockfiles, documents and generated build outputs."
+  },
+  "dependency_hashes_unchanged": true,
+  "final_gate": {
+    "command": "bash scripts/test-omp.sh --latest",
+    "log": "/tmp/omp-sdk-surface-final-ci.log",
+    "status": "completed",
+    "source_sha256": "6716e5f3b7f1125ddd9cd8d9098094cfeef17727fc2a4803c7e97640aa0f7b2e",
+    "session": 62335,
+    "exit_code": 0,
+    "counts": {
+      "head_core_passed": 5,
+      "host_owner_passed": 37,
+      "gateway_passed": 365,
+      "rust_failed": 0,
+      "rust_ignored": 7,
+      "bun_passed": 2899,
+      "bun_failed": 0,
+      "bun_skipped": 10,
+      "bun_assertions": 49529,
+      "bun_total": 2909,
+      "bun_files": 100,
+      "bun_duration_seconds": 558.3
+    },
+    "phases": {
+      "latest_release_selection": "passed",
+      "frozen_dependency_install": "passed",
+      "managed_superkit_preparation": "passed",
+      "native_build_and_install_into_worktree": "passed",
+      "stock_cli_checksum_and_version": "passed",
+      "typescript": "passed",
+      "rust": "passed",
+      "bun": "passed"
+    },
+    "log_sha256": "68c590a78ca2927e168c14b2ebcc8bcc3d8c0b488bc1996c23868b33f3eea525",
+    "log_bytes": 2754372,
+    "selected_release": [
+      "Testing stock OMP v19.6.0 (omp-darwin-arm64)",
+      "CI: Bun 1.4.4; ULW /private/var/folders/v5/z8dnxwrn5zl6tql92cn1y4_c0000gn/T/omp-sa-test-cli.ZW8FQgtJ/managed/releases/e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f/package"
+    ],
+    "rust_summaries": [
+      "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.22s",
+      "test result: ok. 365 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 43.61s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+    ],
+    "ignored": [
+      "test lifecycle::repair_session::tests::a_prepared_daemon_token_without_a_pid_does_not_confirm_close ... ignored, requires pinned stock OMP packages and OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::authenticated_daemon_shutdown_can_be_reconciled_without_a_listening_endpoint ... ignored, requires pinned stock OMP packages, OMP_SUPERAGENT_REPAIR_TEST_BUN and an outbound-denied sandbox",
+      "test lifecycle::repair_session::tests::owner_profile_references_original_model_settings_without_copying_credentials ... ignored, requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::owner_profile_rejects_legacy_and_relative_selectors_without_changing_sources ... ignored, requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::project_config_preflight_never_quarantines_or_runs_project_preloads ... ignored, requires a trusted Bun executable in OMP_SUPERAGENT_REPAIR_TEST_BUN",
+      "test lifecycle::repair_session::tests::stock_omp_opens_fresh_project_and_home_sessions_without_ambient_resources ... ignored, requires OMP_SUPERAGENT_REPAIR_TEST_BUN and an outbound-denied sandbox",
+      "test server::repair::tests::repair_diagnoses_reports_recovers_verifies_and_closes_without_head ... ignored, requires disposable HOME/agent, stock OMP, and loopback-only networking"
+    ],
+    "skipped": [
+      "(skip) HEAD initializes and verifies a new direct worker and runs an owner-selected non-Git folder",
+      "(skip) a direct worker serves an enrolled checkout over an ordinary SSH alias without a forced command",
+      "(skip) an owner can open and reopen a fresh remote empty workspace for the exact lane",
+      "(skip) direct directory SSH preserves native memory across different Git revisions and native reopen",
+      "(skip) direct path bootstrap refuses an existing native profile even with a compound SSH command",
+      "(skip) direct path-only SSH bootstrap runs two disjoint lanes and recovers their capacity",
+      "(skip) enroll stock OMP over SSH, reconnect, and preserve native worker memory",
+      "(skip) explicit direct path SSH loads stock project dotenv and extensions on the original native session",
+      "(skip) opt-in direct SSH opens a non-Git directory, refuses its replacement, and reopens its original session",
+      "(skip) stock OMP without restricted launch capabilities cannot request the provider"
+    ]
+  },
+  "supplemental_verification": [
+    {
+      "label": "native_model_switching",
+      "command": "bun test test/native-model-selection.test.ts",
+      "env": {
+        "OMP_SUPERAGENT_NATIVE_TEST": "1",
+        "OMP_TEST_EXPECTED_VERSION": "19.6.0",
+        "OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed",
+        "OMP_TEST_ULW_PACKAGE": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed/releases/e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f/package"
+      },
+      "log": "/tmp/omp-native-model-selection-final-code.log",
+      "exit_code": 0,
+      "passed": 1,
+      "failed": 0,
+      "assertions": 523,
+      "duration_seconds": 22.1,
+      "notes": "Real installed stock OMP19.6.0 and Superkit0.7.0, private deterministic inference; completed before removal of dead capability type declarations, subsequently covered by final full gate.",
+      "log_identity": {
+        "sha256": "bf20452d0d235374768f211e9f59c095f3ef21fc1fa3105114a5b409fba2a2fa",
+        "bytes": 724
+      }
+    },
+    {
+      "label": "native_runtime_thread_isolation",
+      "command": "bun test test/native-runtime.test.ts",
+      "env": {
+        "OMP_SUPERAGENT_NATIVE_TEST": "1",
+        "OMP_TEST_EXPECTED_VERSION": "19.6.0",
+        "OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed",
+        "OMP_TEST_ULW_PACKAGE": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed/releases/e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f/package"
+      },
+      "log": "/tmp/omp-native-runtime-final-code.log",
+      "exit_code": 0,
+      "passed": 1,
+      "failed": 0,
+      "assertions": 87,
+      "duration_seconds": 69.43,
+      "notes": "Real installed stock OMP19.6.0 and Superkit0.7.0, private deterministic inference; completed before removal of dead capability type declarations, subsequently covered by final full gate.",
+      "log_identity": {
+        "sha256": "5b16bfa3de60290889734e6a7aefd80a9b34287016edfc85b3462bd35dc3b423",
+        "bytes": 327
+      }
+    },
+    {
+      "label": "private_setup_pty",
+      "command": "bun --no-env-file test test/setup-pty.test.ts --test-name-pattern 'actual traced setup wrapper'",
+      "env": {
+        "OMP_SUPERAGENT_SETUP_PTY_TEST": "1",
+        "OMP_TEST_EXPECTED_VERSION": "19.6.0"
+      },
+      "log": "/tmp/omp-setup-pty-sdk-retest.log",
+      "exit_code": 0,
+      "passed": 1,
+      "failed": 0,
+      "assertions": 1052,
+      "duration_seconds": 8.47,
+      "notes": "Real native setup loopback consumer. Corrected malformed Telegram fixture token; shell-literal, storage mode0600, argv/output redaction, profile readback ordering and inert doctor assertions retained. No production change.",
+      "log_identity": {
+        "sha256": "f38ca0a80780f58f072b559f64b91297f505985658eab665bc9bcbb7007dc28e",
+        "bytes": 332
+      }
+    },
+    {
+      "label": "slack_readiness_regression",
+      "command": "cargo test --manifest-path gateway/Cargo.toml --lib slack::socket::tests::commands::slack_repair_claims_only_original_text_and_authorized_slash -- --exact --nocapture",
+      "log": "/tmp/omp-slack-readiness-snapshot-test.log",
+      "exit_code": 0,
+      "passed": 1,
+      "failed": 0,
+      "notes": "Original readiness assertion kept unchanged; snapshot of eligibility when SDK receives envelope prevents child pipe delay from promoting pre-ready repair command.",
+      "log_identity": {
+        "sha256": "2654cf5fdc54b192a4eec6d298ae6736d7e35d661d20a4fb421979e0d957bb1e",
+        "bytes": 509
+      }
+    },
+    {
+      "label": "slack_contracts_after_readiness_fix",
+      "command": "cargo test --manifest-path gateway/Cargo.toml --lib slack:: -- --nocapture",
+      "log": "/tmp/omp-slack-readiness-contracts.log",
+      "exit_code": 0,
+      "passed": 67,
+      "failed": 0,
+      "duration_seconds": 18.35,
+      "notes": "All Slack contracts including durable admission, original SDK ACK callback, upload bytes, auth/readiness and child crash/recovery.",
+      "log_identity": {
+        "sha256": "7417bd7488473971e263d78bea8bb54c5d2f951e4bb0febdf7bdb9871d88633f",
+        "bytes": 10086
+      }
+    },
+    {
+      "label": "native_worker_memory_cold_ssh",
+      "command": "bun test test/native-worker-ssh.test.ts --test-name-pattern 'direct directory SSH preserves native memory'",
+      "env": {
+        "OMP_SUPERAGENT_WORKER_SSH_TEST": "1",
+        "OMP_SUPERAGENT_NATIVE_TEST": "1",
+        "OMP_TEST_EXPECTED_VERSION": "19.6.0",
+        "OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed"
+      },
+      "log": "/tmp/omp-worker-memory-native-cold.log",
+      "exit_code": 0,
+      "passed": 1,
+      "failed": 0,
+      "assertions": 44,
+      "duration_seconds": 16.32,
+      "notes": "Private loopback sshd, isolated homes/profiles and real OMP19.6.0/Superkit0.7.0. Native retain/learn/eval-tool.learn, bank selection, three facts after child exit, Git revision change and cold reopen. Legacy cross-worker export refused. No OMP_TEST_ULW_PACKAGE override. Preceding bun run build:owner passed.",
+      "log_identity": {
+        "sha256": "b07a68a1bf315e16365371cf55ab672b85c345aa2800a680610d67a16cfba515",
+        "bytes": 262
+      }
+    },
+    {
+      "label": "native_repair_authority_and_lifecycle",
+      "command": null,
+      "test": "server::repair::tests::repair_diagnoses_reports_recovers_verifies_and_closes_without_head",
+      "log": "/tmp/omp-sdk-repair-native.log",
+      "exit_code": 0,
+      "passed": 1,
+      "failed": 0,
+      "duration_seconds": 8.07,
+      "notes": "Full original shell/environment was not retained; test name and result reread from log. Executed with disposable HOME /tmp/omp-repair-sdk-home.kRpwup, env-i and /tmp/omp-repair-loopback-only.sb denying external network; real native OMP with loopback fixtures. This test is ignored by the default final gate and is recorded separately.",
+      "log_identity": {
+        "sha256": "cfcbf5e8ccfd2c473f04f9e71340d0931d99e7950a6fdde1667c246e5792701c",
+        "bytes": 343
+      }
+    },
+    {
+      "label": "native_repair_profile_isolation",
+      "command": null,
+      "test": "lifecycle::repair_session::tests::stock_omp_opens_fresh_project_and_home_sessions_without_ambient_resources",
+      "log": "/tmp/omp-sdk-repair-profile.log",
+      "exit_code": 0,
+      "passed": 1,
+      "failed": 0,
+      "duration_seconds": 1.98,
+      "notes": "Full original shell/environment was not retained; test name and result reread from log. Same disposable-home and loopback-only sandbox setup as native_repair_authority_and_lifecycle. Default gate ignores this test; separately executed proof is not counted in gate totals.",
+      "log_identity": {
+        "sha256": "659a51f5c9285a4912122be7d7db85e4942a33d0c5a5f4f944be26e4ca633a54",
+        "bytes": 234
+      }
+    },
+    {
+      "label": "discord_history_recovery_after_fixture_fix",
+      "command": "cargo test --manifest-path gateway/Cargo.toml discord::tests::history_gap_tests",
+      "log": "/tmp/omp-discord-login-history-retest.log",
+      "exit_code": 0,
+      "passed": 3,
+      "failed": 0,
+      "duration_seconds": 11.23,
+      "notes": "Fixture acknowledges normal Twilight heartbeat before IDENTIFY. Existing saturation, source ordering and READY/RESUMED history recovery assertions preserved.",
+      "log_identity": {
+        "sha256": "50e7c793213b22aa4589e168963e909b6fd5ef58d1b2f65f918eaff9f9bef764",
+        "bytes": 999
+      }
+    },
+    {
+      "label": "discord_presence_after_fixture_fix",
+      "command": "cargo test --manifest-path gateway/Cargo.toml discord::tests::presence_tests",
+      "log": "/tmp/omp-discord-login-presence-retest.log",
+      "exit_code": 0,
+      "passed": 4,
+      "failed": 0,
+      "duration_seconds": 14.41,
+      "notes": "Presence fixture reuses same SDK-compatible login helper. Original route, durable intent, reconnect and ordering assertions retained.",
+      "log_identity": {
+        "sha256": "04ff867b882d3a2dfebc40ebf14910e500063910b807f2331449c759e9d902fa",
+        "bytes": 1005
+      }
+    },
+    {
+      "label": "current_sdk_host_fixtures",
+      "command": "bun test test/default-steering.test.ts test/discord-context.test.ts test/gateway-approval-recovery.test.ts test/lane-watch.test.ts",
+      "log": "/tmp/omp-current-host-fixtures.log",
+      "exit_code": 0,
+      "passed": 74,
+      "failed": 0,
+      "assertions": 553,
+      "duration_seconds": 1.6,
+      "notes": "Four shared fake Host implementations now expose the current SDK journal cursor and lane model capability; same empty native journal semantics. Production checks and existing behavior assertions unchanged.",
+      "log_identity": {
+        "sha256": "fc10f3459dde07726d96ac3dca5c18544851df260b7839a88fd101ed896e9259",
+        "bytes": 9533
+      }
+    }
+  ],
+  "result": "passed",
+  "git_diff_check": "passed",
+  "counting_note": "Suite counts are kept separate. Supplemental tests overlap full-suite scopes and are not added to claim a unique aggregate test count. Default ignored/skipped entries are not passes; separately executed opt-in consumers are listed explicitly."
+}
