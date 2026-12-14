@@ -1,0 +1,397 @@
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import type { AgentCapabilities, SessionConfigOption } from "@agentclientprotocol/sdk";
+import { type Config, hostPaths } from "../src/config/config";
+import type { AgentEngine, Inbound, Route } from "../src/contracts";
+import { AgyUncertainError, type AgyInput, type AgyOpenOptions, type AgyPermission, type AgyPromptResult } from "../src/engines/agy";
+import type { AgyDriver } from "../src/runtime/agy";
+import { Superagent } from "../src/runtime/controller";
+import { Store } from "../src/storage/store";
+import { executionModel, otherModel, HostTransport, MessengerTransport } from "./fixtures/runtime-transports";
+import { waitForNativeCondition } from "./fixtures/native-subprocess";
+
+const nativeModels = new Map<string, string>();
+class AgyTransport implements AgyDriver {
+  readonly sessionId: string;
+  readonly configOptions: SessionConfigOption[];
+  readonly capabilities: AgentCapabilities = { loadSession: true };
+  readonly inputs: AgyInput[] = [];
+  readonly configWrites: Array<{ id: string; value: string }> = [];
+  beforeConfig?: () => void;
+  loseConfigAck?: "before" | "after";
+  private faulted = false;
+  private readonly permissionSignals = new Set<AbortController>();
+  private readonly completion = Promise.withResolvers<void>();
+  readonly exited = this.completion.promise;
+  private turn?: ReturnType<typeof Promise.withResolvers<AgyPromptResult>> & { inputs: AgyInput[] };
+  constructor(readonly options: AgyOpenOptions) {
+    this.sessionId = options.sessionId ?? crypto.randomUUID();
+    this.configOptions = [{ id: "model", name: "Model", category: "model", type: "select",
+      currentValue: nativeModels.get(this.sessionId) ?? "fixture-agy",
+      options: ["fixture-agy", "fixture-agy-alternate"].map(value => ({ value, name: value })) }];
+  }
+  get model(): string { return String(this.configOptions[0]!.currentValue); }
+  get busy(): boolean { return !!this.turn; }
+  prompt(input: AgyInput): Promise<AgyPromptResult> {
+    if (this.faulted) throw new Error("Fixture native transport requires exact-session reconnect");
+    if (this.turn) throw new Error("Fixture AGY turn is busy");
+    this.turn = { ...Promise.withResolvers<AgyPromptResult>(), inputs: [] };
+    return this.steer(input);
+  }
+  steer(input: AgyInput): Promise<AgyPromptResult> {
+    if (!this.turn) throw new Error("Fixture AGY turn is absent");
+    this.inputs.push(input); this.turn.inputs.push(input);
+    return this.turn.promise;
+  }
+  complete(text: string, stopReason: AgyPromptResult["stopReason"] = "end_turn"): AgyPromptResult {
+    const turn = this.turn;
+    if (!turn) throw new Error("No admitted AGY request");
+    const sourceId = turn.inputs[0]!.sourceId;
+    const result = { sessionId: this.sessionId, turnId: sourceId, sourceId,
+      acceptedSourceIds: turn.inputs.map(input => input.sourceId), text, stopReason };
+    this.turn = undefined; turn.resolve(result); return result;
+  }
+  loseResponse(): void {
+    const turn = this.turn;
+    if (!turn) throw new Error("No admitted AGY request");
+    this.turn = undefined;
+    this.faulted = true;
+    turn.reject(new AgyUncertainError(this.sessionId, turn.inputs.map(input => input.sourceId), [], "Fixture transport disconnected"));
+  }
+  async permission(): Promise<string | null> {
+    if (!this.turn || !this.options.onPermission) throw new Error("No active native permission source");
+    const controller = new AbortController(); this.permissionSignals.add(controller);
+    const sourceId = this.turn.inputs[0]!.sourceId;
+    const request: AgyPermission = { sessionId: this.sessionId, sourceId, turnId: sourceId,
+      toolCall: { toolCallId: "fixture-tool", title: "Fixture native permission" },
+      options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }], signal: controller.signal };
+    try { return await this.options.onPermission(request); }
+    finally { this.permissionSignals.delete(controller); }
+  }
+  async cancel(): Promise<AgyPromptResult | null> {
+    for (const controller of this.permissionSignals) controller.abort();
+    return this.turn ? this.complete("", "cancelled") : null;
+  }
+  async setConfigOption(id: string, value: string | boolean): Promise<SessionConfigOption[]> {
+    if (this.faulted) throw new Error("Fixture native transport requires exact-session reconnect");
+    if (id !== "model" || typeof value !== "string") throw new Error("Invalid native fixture configuration");
+    this.beforeConfig?.(); this.configWrites.push({ id, value });
+    if (this.loseConfigAck !== "before") nativeModels.set(this.sessionId, value);
+    if (this.loseConfigAck) { this.faulted = true; throw new AgyUncertainError(this.sessionId, [], [], "Fixture config acknowledgment lost"); }
+    this.configOptions[0]!.currentValue = value;
+    this.options.onEvent?.({ type: "config", sessionId: this.sessionId, configOptions: this.configOptions });
+    return this.configOptions;
+  }
+  exit(): void { this.completion.resolve(); }
+  async close(): Promise<void> { await this.cancel(); this.completion.resolve(); }
+}
+
+const fixtures: Array<{ runtime: Superagent; directory: string }> = [];
+afterEach(async () => {
+  const owned = fixtures.splice(0);
+  for (const { runtime } of owned) await runtime.stop();
+  for (const directory of new Set(owned.map(fixture => fixture.directory))) rmSync(directory, { recursive: true, force: true });
+  nativeModels.clear();
+});
+const route = (threadId = "10"): Route => ({ platform: "discord", accountId: "2", authorityId: "1",
+  guildId: "3", channelId: "4", threadId });
+const input = (id: string, text: string, destination = route()): Inbound => ({
+  id, messageId: id, route: destination, text, receivedAt: Date.now(), attachments: [],
+});
+const until = (predicate: () => boolean, label: string) => waitForNativeCondition(predicate, 2_000, label);
+
+async function fixture(engine: AgentEngine, reuse?: string, prepareDriver?: (driver: AgyTransport) => void) {
+  const directory = reuse ?? realpathSync(mkdtempSync("/tmp/sa-hybrid-"));
+  const config: Config = { path: join(directory, "config.json"), stateDir: directory, headCwd: directory,
+    command: [process.execPath], maxHosts: 4, maxSubagents: 6, idleMs: 60_000,
+    discord: { tokenEnv: "TEST_DISCORD_TOKEN", ownerId: "1", allowedGuildIds: ["3"], allowedChannelIds: ["4"] } };
+  const store = new Store(join(directory, "coordination.sqlite"));
+  if (!reuse) store.setMeta("head:engine", engine);
+  const messenger = new MessengerTransport();
+  messenger.assertRoute = source => {
+    if (source.accountId !== "2" || source.authorityId !== "1") throw new Error("Foreign fixture route");
+  };
+  const mainPaths = hostPaths(config, "main");
+  const hosts = new Map([[mainPaths.socketPath, new HostTransport(mainPaths.sessionFile, "omp-head-session")]]);
+  const drivers: AgyTransport[] = [];
+  const errors: unknown[] = [];
+  const switches: AgentEngine[] = [];
+  const runtime = new Superagent(config, store, messenger, join(directory, "extension.ts"), error => errors.push(error), {
+    ompModels: async () => [executionModel, otherModel],
+    connect: async endpoint => {
+      const host = hosts.get(endpoint);
+      if (!host) throw new Error("No fixture OMP Host");
+      return host;
+    },
+    startHost: async options => {
+      const host = new HostTransport(options.sessionFile, "omp-" + basename(options.socketPath));
+      hosts.set(options.socketPath, host);
+      if (!existsSync(options.sessionFile)) writeFileSync(options.sessionFile,
+        JSON.stringify({ type: "session", version: 3, id: host.state.sessionId, cwd: options.cwd }) + "\n");
+      return { pid: process.pid };
+    },
+    agyOptions: async id => ({ env: { FIXTURE_AGY_ID: id } }),
+    openAgy: async options => { const driver = new AgyTransport(options); prepareDriver?.(driver); drivers.push(driver); return driver; },
+    switchHeadEngine: async selected => {
+      switches.push(selected);
+      if (selected === "omp") hosts.set(mainPaths.socketPath, new HostTransport(mainPaths.sessionFile, "omp-head-session"));
+      return { engine: selected, ...(selected === "omp" ? { sessionId: "omp-head-session" } : {}) };
+    },
+  });
+  fixtures.push({ runtime, directory });
+  await runtime.start();
+  const head = () => runtime.headEngine() === "omp" ? hosts.get(mainPaths.socketPath)!
+    : drivers.findLast(driver => driver.sessionId === runtime.getHeadBinding()?.sessionId)!;
+  return { runtime, store, messenger, hosts, drivers, errors, switches, directory, head };
+}
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+async function receive(f: Fixture, source: Inbound): Promise<void> {
+  await f.runtime.receive(source); await f.runtime.routingSettled(); await f.runtime.kick();
+}
+async function source(f: Fixture, id: string, text: string, destination = route()): Promise<Inbound> {
+  const owner = input(id, text, destination);
+  await receive(f, owner);
+  await until(() => f.head() instanceof AgyTransport ? (f.head() as AgyTransport).inputs.some(item => item.sourceId === id)
+    : (f.head() as HostTransport).prompts.some(item => item.command.message?.toString().includes(id)), "HEAD source admission");
+  f.head().complete("HEAD accepted the original request");
+  await until(() => f.store.input(id)?.state === "done", "HEAD source settlement");
+  return owner;
+}
+async function startLane(f: Fixture, id: string, engine: AgentEngine, destination = route(),
+  request = engine === "agy" ? "AGY 레인으로 작업해 주세요." : "독립 레인으로 작업해 주세요.") {
+  const owner = await source(f, id, request, destination);
+  const lane = await f.runtime.startLane({ sourceId: owner.id, title: id, cwd: f.directory,
+    kickoff: "원래 주제에서 작업을 시작합니다.", ...(engine === "agy" ? { engine } : { model: executionModel }) });
+  await until(() => f.store.inputs(lane.id, "submitted").length === 1, "Lane source admission");
+  const transport = () => engine === "agy" ? f.drivers.find(driver => driver.sessionId === f.store.lane(lane.id)?.sessionId)!
+    : f.hosts.get(lane.socketPath)!;
+  await until(() => transport() instanceof AgyTransport ? (transport() as AgyTransport).busy
+    : (transport() as HostTransport).prompts.length === 1, "Lane native prompt");
+  return { lane: f.store.lane(lane.id)!, transport: transport() };
+}
+
+test("four HEAD/lane engine combinations keep owner intake and lane results with HEAD", async () => {
+  for (const headEngine of ["omp", "agy"] as const) for (const laneEngine of ["omp", "agy"] as const) {
+    const f = await fixture(headEngine);
+    const { lane, transport } = await startLane(f, `${headEngine}-${laneEngine}`, laneEngine);
+    expect(lane.engine).toBe(laneEngine);
+    expect(f.runtime.headEngine()).toBe(headEngine);
+    if (laneEngine === "agy") expect(f.hosts.has(lane.socketPath)).toBe(false);
+    else expect(lane.sessionId).toBe("omp-" + basename(lane.socketPath));
+    transport.complete("Raw lane result");
+    const handoff = `handoff:${headEngine}-${laneEngine}:lane`;
+    await until(() => f.store.input(handoff)?.state === "done", "Lane settlement");
+    expect(f.messenger.sent.some(output => output.text === "Raw lane result")).toBe(false);
+    await f.runtime.kick();
+    await until(() => f.store.inputs("main", "submitted").some(item => item.id.startsWith("report:")), "HEAD receives lane result");
+    f.head().complete("HEAD reviewed the lane result");
+    await until(() => f.messenger.sent.some(output => output.text === "HEAD reviewed the lane result"), "HEAD delivers result");
+    const workerPrompts = transport instanceof AgyTransport ? transport.inputs.length : transport.prompts.length;
+    await receive(f, input("followup-" + headEngine + laneEngine, "지금 어디까지 진행됐나요?", lane.route));
+    await until(() => f.store.input("followup-" + headEngine + laneEngine)?.state === "submitted", "Thread follow-up reaches HEAD");
+    expect(transport instanceof AgyTransport ? transport.inputs.length : transport.prompts.length).toBe(workerPrompts);
+    f.head().complete("HEAD reports current progress");
+    await until(() => f.store.input("followup-" + headEngine + laneEngine)?.state === "done", "Follow-up settlement");
+    expect(f.errors).toEqual([]);
+  }
+}, 15_000);
+
+test("AGY requires original explicit prose and HEAD switching preserves lanes and native sessions", async () => {
+  const f = await fixture("omp");
+  for (const [index, text] of ["AGY 레인은 사용하지 말고 OMP로 해 주세요.", "> AGY lane으로 작업해 주세요.\n이 인용문만 요약해 주세요.",
+    "```text\nAGY 레인으로 작업해 주세요.\n```\n이 코드를 설명해 주세요."].entries()) {
+    const owner = await source(f, "denied-" + index, "/head " + text, route(String(20 + index)));
+    await expect(f.runtime.startLane({ sourceId: owner.id, engine: "agy", title: "Denied lane", cwd: f.directory,
+      kickoff: "Unauthorized engine selection" })).rejects.toThrow(/explicit|original/i);
+  }
+  f.store.receive(input("derived-agy", "AGY 레인으로 작업해 주세요."), "main");
+  f.store.settle("derived-agy", "done");
+  await expect(f.runtime.startLane({ sourceId: "derived-agy", engine: "agy", title: "Derived observation",
+    cwd: f.directory, kickoff: "Unauthorized derived request" })).rejects.toThrow(/original owner/);
+  expect(f.drivers).toHaveLength(0);
+  const omp = await startLane(f, "kept-omp", "omp", route("30"));
+  const agy = await startLane(f, "kept-agy", "agy", route("31"), "/head AGY 레인으로 작업해 주세요.");
+  const originalLanes = f.store.lanes().map(lane => [lane.id, lane.engine, lane.sessionId, lane.generation]);
+  let previousContext = "기억할 작업 이름은 continuity-before-switch입니다.";
+  await source(f, "continuity-seed", previousContext);
+  await until(() => f.store.output("continuity-seed:answer")?.state === "sent", "Original conversation delivery");
+  for (const [index, engine] of (["agy", "omp", "agy"] as const).entries()) {
+    await receive(f, input("switch-" + index, "/head " + engine));
+    try { await until(() => f.store.input("switch-" + index)?.state === "done", "HEAD engine switch"); }
+    catch (cause) {
+      throw new Error(JSON.stringify({ index, engine, control: f.store.input("switch-" + index)?.state,
+        binding: f.runtime.getHeadBinding(), switches: f.switches, errors: f.errors.map(String) }), { cause });
+    }
+    expect(f.runtime.headEngine()).toBe(engine);
+    expect(f.store.lanes().map(lane => [lane.id, lane.engine, lane.sessionId, lane.generation])).toEqual(originalLanes);
+    expect(omp.transport instanceof HostTransport && omp.transport.abortCount).toBe(0);
+    expect(agy.transport instanceof AgyTransport && agy.transport.busy).toBe(true);
+    const id = "continuity-" + index;
+    const text = "새 엔진에서도 기억할 작업 이름은 continuity-" + index + "입니다.";
+    await receive(f, input(id, text));
+    const head = f.head();
+    await until(() => head instanceof AgyTransport ? head.inputs.some(item => item.sourceId === id)
+      : head.prompts.some(item => String(item.command.message).includes(id)), "New engine context admission");
+    const prompt = head instanceof AgyTransport ? JSON.stringify(head.inputs.at(-1)) : String(head.prompts.at(-1)?.command.message);
+    expect(prompt).toContain("Recent same-conversation exchanges");
+    expect(prompt).toContain(previousContext);
+    head.complete("HEAD kept the conversation across the switch");
+    await until(() => f.store.output(id + ":answer")?.state === "sent", "New engine context delivery");
+    previousContext = text;
+  }
+  await source(f, "steady-engine", "계속 진행해 주세요.");
+  expect(JSON.stringify((f.head() as AgyTransport).inputs.at(-1))).not.toContain("Recent same-conversation exchanges");
+  const heads = f.drivers.filter(driver => driver.options.env?.FIXTURE_AGY_ID === "main");
+  expect(heads).toHaveLength(2);
+  expect(heads[1]!.options.sessionId).toBe(heads[0]!.sessionId);
+  expect(f.store.getMeta("head:omp:sessionId")).toBe("omp-head-session");
+  expect(f.switches).toEqual(["agy", "omp", "agy"]);
+  expect(f.errors).toEqual([]);
+}, 15_000);
+
+test("a lost AGY response stays uncertain across coordinator restart without prompt replay", async () => {
+  const first = await fixture("agy");
+  const owner = input("lost-agy", "/head 원래 작업을 진행해 주세요.");
+  await receive(first, owner);
+  const driver = first.head() as AgyTransport;
+  await until(() => driver.busy, "AGY original prompt");
+  driver.loseResponse();
+  await until(() => first.store.input(owner.id)?.state === "uncertain", "Uncertain AGY receipt");
+  await receive(first, owner); await first.runtime.kick();
+  expect(driver.inputs).toHaveLength(1);
+  const sessionId = driver.sessionId;
+  first.store.putApproval({ id: "orphan-agy-permission", target: "main", generation: first.runtime.getHeadBinding()!.epoch,
+    requestId: "orphan-tool", route: owner.route, state: "pending", remoteId: "stale-card",
+    request: { engine: "agy", sessionId, method: "select", options: ["Allow once"] } });
+  await first.runtime.stop();
+  const resumed = await fixture("agy", first.directory);
+  expect(resumed.runtime.getHeadBinding()?.sessionId).toBe(sessionId);
+  expect((resumed.head() as AgyTransport).options.sessionId).toBe(sessionId);
+  expect(resumed.store.approval("orphan-agy-permission")?.state).toBe("cancelled");
+  expect(resumed.store.getMeta("native-approval-held:orphan-agy-permission")).toBe("true");
+  await receive(resumed, owner);
+  await receive(resumed, input("held-after-loss", "계속 진행해 주세요."));
+  expect(resumed.store.input(owner.id)?.state).toBe("uncertain");
+  expect(resumed.store.input("held-after-loss")?.state).toBe("pending");
+  expect((resumed.head() as AgyTransport).inputs).toEqual([]);
+  expect(first.errors).toHaveLength(1);
+  expect(resumed.errors).toEqual([]);
+});
+
+test("AGY native model holds, permissions and lifecycle survive uncertain acknowledgments", async () => {
+  let observedInitialHold = false;
+  const lanes = await fixture("omp", undefined, driver => {
+    driver.beforeConfig = () => {
+      observedInitialHold = !!lanes.store.getMeta("agy:config-hold:" + driver.options.env?.FIXTURE_AGY_ID);
+      expect(driver.inputs).toEqual([]);
+    };
+  });
+  const owner = await source(lanes, "selected-model", "/head AGY 레인으로 작업해 주세요.");
+  const lane = await lanes.runtime.startLane({ sourceId: owner.id, title: "Selected native model", cwd: lanes.directory,
+    kickoff: "선택한 AGY 모델로 시작합니다.", engine: "agy", model: { provider: "agy", id: "fixture-agy-alternate" } });
+  await until(() => lanes.drivers[0]?.busy === true, "Initial native model before prompt");
+  const worker = lanes.drivers[0]!;
+  expect(observedInitialHold).toBe(true);
+  expect(worker.configWrites).toEqual([{ id: "model", value: "fixture-agy-alternate" }]);
+  expect(lanes.store.lane(lane.id)?.model).toEqual({ provider: "agy", id: "fixture-agy-alternate" });
+  expect(lanes.store.lane(lane.id)?.runtimeState).toBe("running");
+  worker.options.onEvent?.({ type: "config", sessionId: worker.sessionId, configOptions: worker.configOptions });
+  expect(lanes.store.lane(lane.id)?.runtimeState).toBe("running");
+  worker.complete("Selected native model completed");
+  await until(() => lanes.store.input("handoff:selected-model:lane")?.state === "done", "Selected model completion");
+  worker.exit();
+  await until(() => lanes.store.lane(lane.id)?.runtimeState === "unloaded", "Exited idle AGY lane is unloaded");
+
+  const failed = await fixture("omp", undefined, driver => { if (!driver.options.sessionId) driver.loseConfigAck = "before"; });
+  const failedOwner = await source(failed, "initial-config-failed", "/head AGY 레인으로 작업해 주세요.");
+  const failedLane = await failed.runtime.startLane({ sourceId: failedOwner.id, title: "Held initial model", cwd: failed.directory,
+    kickoff: "지정한 모델을 확인한 뒤 작업을 시작합니다.", engine: "agy", model: { provider: "agy", id: "fixture-agy-alternate" } });
+  await until(() => failed.errors.length === 1 && failed.store.lane(failedLane.id)?.runtimeState === "interrupted", "Initial AGY model held");
+  const initial = failed.drivers[0]!;
+  expect(initial.inputs).toEqual([]);
+  expect(failed.store.input("handoff:initial-config-failed:lane")?.state).toBe("pending");
+  expect(failed.store.getMeta("agy:config-hold:" + failedLane.id)).toBeTruthy();
+  await receive(failed, input("repair-initial-model", "/model --lane agy/fixture-agy-alternate", failedLane.route));
+  await until(() => failed.store.input("repair-initial-model")?.state === "done", "Explicit initial model repair");
+  const repaired = failed.drivers.at(-1)!;
+  expect(repaired).not.toBe(initial);
+  expect(repaired.sessionId).toBe(initial.sessionId);
+  expect(repaired.configWrites).toEqual([{ id: "model", value: "fixture-agy-alternate" }]);
+  await until(() => repaired.busy, "Previously blocked lane dispatches after explicit configuration");
+  expect(repaired.inputs).toHaveLength(1);
+  repaired.complete("Held initial model recovered");
+  await until(() => failed.store.input("handoff:initial-config-failed:lane")?.state === "done", "Repaired lane completion");
+  await until(() => failed.store.input("report:handoff:initial-config-failed:lane")?.state === "submitted", "HEAD reviews repaired lane");
+  failed.head().complete("HEAD reviewed the repaired lane");
+  await until(() => failed.store.input("report:handoff:initial-config-failed:lane")?.state === "done", "Repaired lane report completed");
+  repaired.loseConfigAck = "before";
+  await receive(failed, input("idle-config-hold", "/model --lane agy/fixture-agy", failedLane.route));
+  await until(() => failed.store.input("idle-config-hold")?.state === "uncertain", "Idle lane config hold");
+  expect(failed.store.inputs(failedLane.id)).toEqual([]);
+  const heldConfig = failed.store.getMeta("agy:config-hold:" + failedLane.id);
+  let released = false;
+  void repaired.exited.then(() => { released = true; });
+  failed.store.updateLane(failedLane.id, failedLane.generation, { lastActivityAt: Date.now() - 61_000 });
+  await until(() => released, "Idle AGY process release");
+  expect(failed.store.lane(failedLane.id)?.runtimeState).toBe("interrupted");
+  expect(failed.store.getMeta("agy:config-hold:" + failedLane.id)).toBe(heldConfig);
+
+  const f = await fixture("agy");
+  const first = f.head() as AgyTransport;
+  await receive(f, input("agy-native-status", "/status"));
+  await until(() => f.messenger.sent.some(output => output.sourceId === "agy-native-status"), "AGY native status delivery");
+  const status = f.messenger.sent.filter(output => output.sourceId === "agy-native-status").map(output => output.text).join("\n");
+  expect(status).toContain("Native HEAD: AGY");
+  expect(status).toContain(first.sessionId);
+  expect(status).not.toMatch(/unavailable|unverified/i);
+  expect(first.inputs).toEqual([]);
+  first.loseConfigAck = "after";
+  await receive(f, input("config-lost-after", "/model agy/fixture-agy-alternate"));
+  await until(() => f.store.input("config-lost-after")?.state === "uncertain", "Lost config acknowledgment");
+  expect(first.configWrites).toHaveLength(1);
+  expect(f.store.getMeta("agy:config-hold:main")).toBeTruthy();
+  await receive(f, input("config-resolve-after", "/resolve config-lost-after"));
+  await until(() => f.store.input("config-resolve-after")?.state === "done", "Exact config readback");
+  const second = f.head() as AgyTransport;
+  expect(second).not.toBe(first);
+  expect(second.sessionId).toBe(first.sessionId);
+  expect(second.model).toBe("fixture-agy-alternate");
+  expect(second.configWrites).toEqual([]);
+  expect(f.store.getMeta("agy:config-hold:main")).toBe("");
+  second.loseConfigAck = "before";
+  await receive(f, input("config-lost-before", "/model agy/fixture-agy"));
+  await until(() => f.store.input("config-lost-before")?.state === "uncertain", "Unapplied config acknowledgment");
+  await receive(f, input("config-resolve-before", "/resolve config-lost-before"));
+  await until(() => f.store.input("config-resolve-before")?.state === "done", "Unapplied config readback");
+  expect(f.store.getMeta("agy:config-hold:main")).toBeTruthy();
+  await receive(f, input("config-new-choice", "/model agy/fixture-agy"));
+  await until(() => f.store.input("config-new-choice")?.state === "done", "New explicit native selection");
+  const restored = f.head() as AgyTransport;
+  expect(restored.sessionId).toBe(first.sessionId);
+  expect(restored.configWrites).toEqual([{ id: "model", value: "fixture-agy" }]);
+  expect(f.store.input("config-lost-before")?.state).toBe("cancelled");
+  await receive(f, input("model-tool-owner", "답변을 마치고 모델을 바꿔 주세요."));
+  await until(() => restored.busy, "HEAD model tool source");
+  await receive(f, input("model-tool-followup", "다음 요청에는 다른 AGY 모델을 써 주세요."));
+  await until(() => restored.inputs.some(item => item.sourceId === "model-tool-followup"), "Admitted model follow-up");
+  expect(f.runtime.requestHeadModel({ sourceId: "model-tool-followup", model: { provider: "agy", id: "fixture-agy-alternate" } }))
+    .toMatchObject({ status: "scheduled" });
+  expect(restored.model).toBe("fixture-agy");
+  restored.complete("The admitted request completed before the model change");
+  await until(() => f.store.input("head-model:model-tool-followup")?.state === "done", "Deferred AGY model control");
+  expect(restored.model).toBe("fixture-agy-alternate");
+  expect(restored.configWrites).toHaveLength(2);
+  await receive(f, input("permission-source", "승인이 필요한 작업을 진행해 주세요."));
+  await until(() => restored.busy, "Native permission source");
+  const permission = restored.permission().then(value => ({ value }), error => ({ error }));
+  await until(() => f.store.approvals("main").length === 1, "Native permission card");
+  const approval = f.store.approvals("main")[0]!;
+  await receive(f, input("permission-stop", "/stop head"));
+  expect(await permission).toEqual({ value: null });
+  await until(() => f.store.input("permission-source")?.state === "cancelled", "Permission source cancelled");
+  expect(f.store.approval(approval.id)?.state).toBe("cancelled");
+  await expect(f.messenger.handlers!.answer(approval.id, { value: (approval.request.options as string[])[0]! }, route())).rejects.toThrow();
+  expect(f.store.input("permission-source")?.state).toBe("cancelled");
+}, 15_000);

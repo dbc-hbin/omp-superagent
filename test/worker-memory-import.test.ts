@@ -9,7 +9,7 @@ import { AuthStorage, ModelRegistry, SessionManager, Settings, createAgentSessio
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { Lane } from "../src/contracts";
 import { Store } from "../src/storage/store";
-import { createWorkerMemorySync, registerWorkerMemoryNotes, WORKER_MEMORY_NOTE_TYPE } from "../src/omp/worker-memory-notes";
+import { createWorkerMemorySync, registerWorkerMemoryNotes, WORKER_MEMORY_NOTE_TYPE, type WorkerMemoryTarget } from "../src/omp/worker-memory-notes";
 
 test("SDK worker notes preserve existing facts, source scope, once-only delivery and destination forget", async () => {
   await using root = await mkdtempDisposable(join(realpathSync(tmpdir()), "worker-memory-current-"));
@@ -81,8 +81,18 @@ test("SDK worker notes preserve existing facts, source scope, once-only delivery
         sessionId: "worker-native-session", sessionFile: "/worker/session.jsonl", socketPath: "/worker/owner.sock",
         generation: 1, pid: null, createdAt: 1, lastActivityAt: 1, result: null,
       };
-      const ctx = runner.createContext();
-      const sync = createWorkerMemorySync(api, ctx, store);
+      const headSessionId = session.sessionId;
+      const memoryTarget = async (): Promise<WorkerMemoryTarget> => {
+        await state.opened();
+        return {
+          current: () => session.sessionId === headSessionId,
+          remember: (text, metadata) => state.rememberScoped(text, {
+            source: "superagent-worker-note", scope: "bank", trustTier: "IMPORTED", memoryType: "fact",
+            extract: false, extractEntities: false, metadata,
+          }, state.getScopedRetainTarget()),
+        };
+      };
+      const sync = createWorkerMemorySync(store, memoryTarget);
       expect(await sync(lane, sessionManager.getEntriesView(), () => true))
         .toEqual({ status: "synced", imported: 2, skipped: 0, uncertain: 0 });
       expect(await state.memory.get(id)).toEqual(original);
@@ -97,7 +107,7 @@ test("SDK worker notes preserve existing facts, source scope, once-only delivery
       expect(JSON.parse(first[0]!.metadata)).toMatchObject({ owner: ["discord", "2", "1"], workerId: "ssh-worker",
         project: { directory: "/worker/other-project", identity: "12:34" }, sessionId: lane.sessionId,
         tool: "retain", toolCallId: "retain-project" });
-      expect(await createWorkerMemorySync(api, ctx, store)(lane, sessionManager.getEntriesView(), () => true))
+      expect(await createWorkerMemorySync(store, memoryTarget)(lane, sessionManager.getEntriesView(), () => true))
         .toEqual({ status: "synced", imported: 0, skipped: 2, uncertain: 0 });
       await state.memory.forget(first[0]!.id);
       await emit("new-call-same-fact", { memory: original!.content });
@@ -106,13 +116,13 @@ test("SDK worker notes preserve existing facts, source scope, once-only delivery
       expect(await state.memory.get(first[0]!.id)).toBeNull();
       expect(imported.all()).toHaveLength(1);
       await emit("lost-ack", { memory: "A note whose native write acknowledgement is lost." });
-      const failedReceipt = createWorkerMemorySync(api, ctx, {
+      const failedReceipt = createWorkerMemorySync({
         getMeta: key => store.getMeta(key),
         setMeta: (key, value) => {
           if (JSON.parse(value).state === "stored") throw new Error("Receipt persistence unavailable");
           store.setMeta(key, value);
         },
-      });
+      }, memoryTarget);
       expect(await failedReceipt(lane, sessionManager.getEntriesView(), () => true))
         .toMatchObject({ status: "uncertain", imported: 0, skipped: 3, uncertain: 1, reason: "Receipt persistence unavailable" });
       expect(imported.all()).toHaveLength(2);
@@ -124,7 +134,7 @@ test("SDK worker notes preserve existing facts, source scope, once-only delivery
       expect(await state.memory.get(id)).toEqual(original);
       await emit("stop-during-transfer", { memory: "A native memory write may finish after the manager stops." });
       let current = true;
-      const stopping = createWorkerMemorySync(api, ctx, {
+      const stopping = createWorkerMemorySync({
         getMeta: key => store.getMeta(key),
         setMeta: (key, value) => {
           store.setMeta(key, value);
@@ -134,7 +144,7 @@ test("SDK worker notes preserve existing facts, source scope, once-only delivery
             storeClosed = true;
           });
         },
-      });
+      }, memoryTarget);
       expect(await stopping(lane, sessionManager.getEntriesView(), () => current))
         .toMatchObject({ status: "unavailable", imported: 0, uncertain: 2 });
       expect(imported.all()).toHaveLength(3);

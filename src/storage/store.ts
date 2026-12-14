@@ -177,6 +177,7 @@ export class Store {
       this.db = db;
       this.writerLock = lock;
       migrateStoredWork(this, db);
+      db.run("UPDATE lanes SET data = json_set(data, '$.engine', 'omp') WHERE json_extract(data, '$.engine') IS NULL");
     } catch (error) {
       db?.close(true);
       lock?.close(true);
@@ -275,6 +276,34 @@ export class Store {
   input(id: string): InputRecord | null {
     const row = this.db.query("SELECT * FROM inputs WHERE id = ?").get(id) as InputRow | null;
     return row ? toInput(row) : null;
+  }
+
+  /** Bounded visible exchanges for an original HEAD request, never new execution authority. */
+  recentHeadConversation(sourceId: string) {
+    const source = this.input(sourceId);
+    if (!source || source.target !== "main" || this.getMeta(`user-source:${sourceId}`) !== "true") return [];
+    const route = source.route;
+    return this.db.query<{ sourceId: string; engine: "omp" | "agy"; owner: string; head: string }, (string | null)[]>(`
+      SELECT prior.id AS sourceId, CASE WHEN agy.key IS NULL THEN 'omp' ELSE 'agy' END AS engine,
+        substr(json_extract(prior.data, '$.text'), 1, 1000) AS owner, substr(answer.text, 1, 1000) AS head
+      FROM inputs AS prior
+      JOIN metadata AS original ON original.key = 'user-source:' || prior.id AND original.value = 'true'
+      JOIN outputs AS answer ON answer.id = prior.id || ':answer' AND answer.source_id = prior.id
+      LEFT JOIN metadata AS agy ON agy.key = 'agy:request:' || prior.id
+      WHERE prior.target = 'main' AND prior.state = 'done' AND prior.request_id IS NOT NULL
+        AND prior.sequence < (SELECT sequence FROM inputs WHERE id = ?)
+        AND json_extract(prior.data, '$.route.platform') = ?
+        AND json_extract(prior.data, '$.route.accountId') = ?
+        AND json_extract(prior.data, '$.route.authorityId') = ?
+        AND json_extract(prior.data, '$.route.guildId') IS ?
+        AND json_extract(prior.data, '$.route.channelId') = ?
+        AND json_extract(prior.data, '$.route.threadId') IS ?
+        AND json_extract(prior.data, '$.route.topicId') IS ?
+        AND answer.physical_route = ? AND json_extract(answer.route, '$.topicId') IS ?
+        AND answer.state = 'sent' AND answer.remote_id IS NOT NULL AND trim(answer.text) <> ''
+        AND answer.status = 0 AND answer.picker IS NULL AND answer.result_attachment IS NULL
+      ORDER BY prior.sequence DESC LIMIT 6`).all(sourceId, route.platform, route.accountId, route.authorityId,
+      route.guildId, route.channelId, route.threadId, route.topicId ?? null, physicalRouteKey(route), route.topicId ?? null).reverse();
   }
 
   ownerSource(id: string): InputRecord | null {
@@ -1375,14 +1404,20 @@ export class Store {
         const topic = native && this.resultAttachmentDelivery(native.id);
         const runId = native && this.getMeta(`steering-owner:${native.id}`);
         const run = runId && this.input(runId);
-        const ownership = run && this.getMeta(`${native?.target === "main" ? "head-native-owner" : "lane-observation-owner"}:${run.id}`);
+        const agy = attachment.engine === "agy";
+        const ownership = run && this.getMeta(agy ? `agy:request:${run.id}`
+          : `${native?.target === "main" ? "head-native-owner" : "lane-observation-owner"}:${run.id}`);
         const owner = ownership && JSON.parse(ownership);
+        const sessionMatches = agy ? native?.target === "main" && attachment.sessionFile === undefined
+          && this.getMeta("head:engine") === "agy" && this.getMeta("main:sessionId") === attachment.sessionId
+          && Number(this.getMeta("main:generation")) === attachment.generation
+          : owner && owner.sessionFile === attachment.sessionFile;
         if (output.id !== `result-attachment:${attachment.sourceId}` || output.text || output.picker
           || !original || original.id !== attachment.sourceId || !native || native.state !== "submitted"
           || native.requestId !== attachment.requestId || native.generation !== attachment.generation
           || !run || !owner || run.target !== native.target || owner.requestId !== run.requestId
           || owner.generation !== attachment.generation || owner.sessionId !== attachment.sessionId
-          || owner.sessionFile !== attachment.sessionFile
+          || !sessionMatches
           || (topic ? topic.source.id !== original.id || topic.outputSourceId !== output.sourceId || routeKey(topic.route) !== routeKey(output.route)
             : native.target !== "main" || native.id !== original.id || native.id !== output.sourceId || workerPlacementDirectiveKind(original.text))) {
           throw new Error(`Result attachment does not match its original native request: ${output.id}`);
@@ -1662,8 +1697,11 @@ export class Store {
     this.db.query("DELETE FROM metadata WHERE key = ?").run(key);
   }
 
-  createLane(lane: Lane & { model: LaneModel }, sourceId: string): Lane {
-    if (!isLaneModel(lane.model)
+  createLane(lane: Lane, sourceId: string): Lane {
+    const agy = lane.engine === "agy";
+    if (agy && (lane.remote || lane.sessionFile || lane.socketPath || lane.modelPreset !== null || lane.modelPresetSnapshot !== null))
+      throw new Error("AGY lanes use a native ACP session, not an OMP Host or preset");
+    if (!(agy && lane.model === null) && !isLaneModel(lane.model)
       || (lane.modelPreset !== null && (typeof lane.modelPreset !== "string" || !lane.modelPreset.trim() || !lane.modelPresetSnapshot))
       || (lane.modelPreset === null && lane.modelPresetSnapshot !== null)) {
       throw new Error("A new lane requires an exact model and a matching preset snapshot when using a preset");
@@ -1675,6 +1713,7 @@ export class Store {
         .get(sourceId) as { lane_id: string } | null;
       const existing = prior ? this.requireLane(prior.lane_id) : this.laneForRoute(lane.route);
       const idOwner = this.lane(lane.id);
+      if (existing && (existing.engine ?? "omp") !== (lane.engine ?? "omp")) throw new Error("An existing lane keeps its execution engine");
       if (idOwner && (!existing || idOwner.id !== existing.id)) throw new Error(`Lane ID conflict: ${lane.id}`);
       if (existing && (routeKey(existing.route) !== routeKey(lane.route)
         || existing.cwd !== lane.cwd || existing.repoRoot !== lane.repoRoot)) {
@@ -1697,7 +1736,8 @@ export class Store {
       if (!existing) {
         this.db.query("INSERT INTO lanes(id, route_key, generation, data, remote) VALUES (?, ?, ?, ?, ?)")
           .run(lane.id, routeKey(lane.route), lane.generation, laneData({
-            ...lane, model: { provider: lane.model.provider, id: lane.model.id }, modelReason: lane.modelReason?.trim() || null,
+            ...lane, engine: lane.engine ?? "omp", model: lane.model ? { provider: lane.model.provider, id: lane.model.id } : null,
+            modelReason: lane.modelReason?.trim() || null,
           }), lane.remote ? JSON.stringify(lane.remote) : null);
       }
       this.db.query("INSERT INTO lane_sources(source_id, lane_id) VALUES (?, ?)").run(sourceId, selected.id);
@@ -1709,6 +1749,17 @@ export class Store {
   lane(id: string): Lane | null {
     const row = this.db.query<LaneRow, [string]>("SELECT data, remote FROM lanes WHERE id = ?").get(id);
     return row ? toLane(row) : null;
+  }
+
+  bindAgySession(id: string, generation: number, sessionId: string, model: LaneModel | null): boolean {
+    if (!sessionId || model && (model.provider !== "agy" || !model.id)) throw new Error("Invalid ACP session identity");
+    return this.db.transaction(() => {
+      const lane = this.lane(id);
+      if (!lane || lane.engine !== "agy" || lane.generation !== generation
+        || lane.sessionId !== null && lane.sessionId !== sessionId) return false;
+      return this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?")
+        .run(laneData({ ...lane, sessionId, model }), id, generation).changes === 1;
+    }).immediate();
   }
 
   laneForRoute(route: Route): Lane | null {

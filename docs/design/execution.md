@@ -571,11 +571,12 @@ measured performance/cost tiers.
 Each lane records a resolved model, any selection note, and the complete native
 role/thinking preset snapshot if a preset was selected. A later preset/global
 change does not change that snapshot. The public SDK owns preset validation,
-role replacement, model/auth selection and effort precedence through a
-nonpersistent Settings overlay. Snapshot capture uses `saveModelPreset` on an
-overlay; application uses `applyModelPresetOverrides` and `applyModelPreset`.
+role inheritance/unsets, model/auth selection and effort precedence through
+`previewSessionModelPreset` and `applyModelPreset`. The coordinator freezes the
+effective roles. The Host keeps that full selection in its private launch
+overlay and records the named, frozen selection through native `setModelPreset`.
 The thin setter retains temporary-model journal semantics and the implicit
-startup preserve-active-model path. Only the private launch config is persisted.
+startup preserve-active-model path; native journal flush confirms the selection.
 Resume and reconnect use the authenticated native owner's current available
 model. OMP owns ordinary model changes, retry fallback, context promotion and
 cooldown; the coordinator does not scan fallback journal rows or maintain a

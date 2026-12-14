@@ -325,9 +325,10 @@ impl<'a> PreparedHost<'a> {
         }
         let restoring = journal.is_some();
         let mut expected_id = if restoring { session_id(config, &session_file).await? } else { None };
-        if let Some(expected) = store
-            .get_meta("main:sessionId")?
-            .filter(|id| !id.is_empty())
+        let agy_id = store.get_meta("head:agy:sessionId")?;
+        let legacy_omp = store.get_meta("main:sessionId")?.filter(|id| Some(id) != agy_id.as_ref());
+        if let Some(expected) = store.get_meta("head:omp:sessionId")?
+            .or(legacy_omp).filter(|id| !id.is_empty())
         {
             ensure!(
                 expected_id.as_deref() == Some(expected.as_str()),

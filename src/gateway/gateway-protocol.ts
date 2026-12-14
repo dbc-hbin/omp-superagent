@@ -106,7 +106,9 @@ export async function gatewayRequest(socketPath: string, endpoint: string, body?
 export async function gatewayCall<T>(socketPath: string, endpoint: string, body?: unknown, options?: Parameters<typeof gatewayRequest>[3]): Promise<T> {
   const response = await gatewayRequest(socketPath, endpoint, body, options);
   const expected = options?.expectedSocket;
-  const json = readGatewayJson(response);
+  const json = readGatewayJson(response).catch(cause => {
+    throw new DeliveryError("Gateway response outcome uncertain", "uncertain", undefined, { cause });
+  });
   const result = await (expected ? json.finally(() => verifyResponseSocket(socketPath, expected)) : json) as GatewayResult;
   if (!result.ok) throw new DeliveryError(result.error ?? "Gateway rejected operation", result.certainty ?? "uncertain", result.retryAfterMs);
   return result.value as T;

@@ -12,7 +12,7 @@ import { cfgContinueShortcuts } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { formatModelStringWithRouting, resolveSessionModelSelector } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { applyModelPreset, applyModelPresetOverrides, getModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
+import { applyModelPreset, getModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { writeFileAtomically } from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
 import { serviceTierSettingToTier } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
@@ -37,6 +37,7 @@ import { prReviewModelChoices } from "./pr/pr-review-models";
 import { createStaticReview, ReviewIsolationError } from "./pr/native-review";
 import { HEAD_ROTATION_GUARD, HEAD_ROTATION_PROBE, HEAD_SLEEP_PROBE_READY, type HeadLifecycleMode,
   type HeadSleepProbeReadyEvent, type RotationGuardEvent, type RotationNative, type RotationProbeEvent } from "./runtime/head-rotation";
+import { HEAD_SERVICE, HEAD_SERVICE_OPERATIONS, type HeadServiceEvent, type HeadServiceOperation } from "./omp/head-services";
 import { installReplyVoice } from "./omp/host-reply-voice";
 import { matchesPreparedLaunch } from "./omp/stock-head-launch";
 import { NATIVE_PROFILE_ENV, bindNativeProfile, matchesNativeProfile, type HostReadyEvent,
@@ -501,6 +502,17 @@ export default function hostExtension(pi: ExtensionAPI): void {
         modelSettings: { modelRoles: roles, ...(defaultThinkingLevel !== undefined ? { defaultThinkingLevel } : {}) } } };
   };
   const handle = async (command: Frame): Promise<unknown> => {
+    if (command.type === "head_service") {
+      const identity = exact();
+      if (process.env.OMP_SUPERAGENT_ROLE !== "head" || command.sessionId !== identity.id
+        || typeof command.operation !== "string" || !HEAD_SERVICE_OPERATIONS.includes(command.operation as HeadServiceOperation))
+        throw new Error("Native HEAD service is unavailable for this session");
+      let response: Promise<unknown> | undefined;
+      pi.events.emit(HEAD_SERVICE, { sessionId: identity.id, operation: command.operation as HeadServiceOperation,
+        args: command.args, respond: value => { response = value; } } satisfies HeadServiceEvent);
+      if (!response) throw new Error("Native HEAD services are not ready");
+      return response;
+    }
     if (command.type === "stage_reply_voice" || command.type === "clear_reply_voice") {
       exact();
       if (!replyVoice || typeof command.token !== "string" || !command.token)
@@ -514,9 +526,9 @@ export default function hostExtension(pi: ExtensionAPI): void {
       if (mode !== undefined && mode !== "hibernate") throw new Error("Unsupported HEAD lifecycle mode");
       if (mode === "hibernate") {
         if (process.env.OMP_SUPERAGENT_ROLE !== "head") return null;
-        let ready = false;
+        let ready: boolean | Promise<boolean> = false;
         pi.events.emit(HEAD_SLEEP_PROBE_READY, { respond: value => { ready = value; } } satisfies HeadSleepProbeReadyEvent);
-        if (!ready) return null;
+        if (!await ready) return null;
       }
       const state = rotationState(mode);
       if (!state) return null;
@@ -779,27 +791,31 @@ export default function hostExtension(pi: ExtensionAPI): void {
       const ownership = await owned(true);
       if (ownership.unknown || ownership.busy || !localIdle()) throw new Error("Native owned work is not authoritatively drained");
       const preset = command.preset as LanePresetSnapshot;
-      if (getModelPreset(Settings.isolated({ modelPresets: { selection: preset } }), "selection").kind !== "found")
+      const name = command.name;
+      if (name !== undefined && (typeof name !== "string" || !name.trim())
+        || getModelPreset(Settings.isolated({ modelPresets: { selection: preset } }), "selection").kind !== "found")
         throw new Error("A complete frozen model preset is required");
       mutationHeld = true;
       const { session } = ownership.identity;
       const settings = session.settings;
       await settings.reloadFromDisk();
       const config = JSON.parse(await fs.readFile(configPath, "utf8"));
-      // The SDK owns whole-role replacement and preset selection. Its writes
-      // stay in this overlay; only our private launch config is persisted.
-      const selection = readOnly(settings).overlay({ modelRoleStorage: "global",
-        modelRoles: { ...config.modelRoles, ...settings.getModelRoles() },
-        modelPresets: { selection: preset } });
-      if (applyModelPresetOverrides(selection, "selection").kind !== "applied")
-        throw new Error("A complete frozen model preset is required");
-      config.modelRoles = { ...config.modelRoles, ...(selection.mirrorState().overrides.modelRoles as object) };
+      // The coordinator froze the SDK's effective roles. Keep that complete
+      // selection in this private launch overlay; absent old roles stay unset.
+      config.modelRoles = { ...Object.fromEntries(Object.keys({ ...config.modelRoles, ...settings.getModelRoles() })
+        .map(role => [role, null])), ...preset.modelRoles };
       if (preset.defaultThinkingLevel !== undefined) config.defaultThinkingLevel = preset.defaultThinkingLevel;
       await writeFileAtomically(configPath, JSON.stringify(config));
       await settings.reloadFromDisk();
       if (exact().ref !== ownership.identity.ref || !isDeepStrictEqual(snapshot(), preset))
         throw new Error("Native settings readback differs; mutation remains held");
+      const selection = readOnly(settings).overlay({ modelPresets: { selection: preset } });
       const applied = await applyModelPreset(selection, {
+        setModelPreset: () => {
+          // An unnamed startup snapshot restores settings without inventing a named preset.
+          if (name !== undefined) session.setModelPreset({ preset: name, roles: { ...preset.modelRoles },
+            ...(preset.defaultThinkingLevel !== undefined ? { defaultThinkingLevel: preset.defaultThinkingLevel } : {}) });
+        },
         getAvailableModels: lookup => session.getAvailableModels(lookup),
         scopedModels: session.scopedModels, scopedModelsFromSettings: session.scopedModelsFromSettings,
         refreshScopedModels: () => session.refreshScopedModels(), modelRegistry: session.modelRegistry,
@@ -818,8 +834,9 @@ export default function hostExtension(pi: ExtensionAPI): void {
           || session.model?.id !== model.id
           || expectedLevel !== undefined && session.configuredThinkingLevel() !== effectiveLevel))
         throw new Error("Native model/effort readback differs; mutation remains held");
+      await session.sessionManager.flush();
       mutationHeld = false;
-      return { name: command.name, settingsScope: "session", preset: snapshot(), model: session.model };
+      return { name, settingsScope: "session", preset: snapshot(), model: session.model };
     }
     if (command.type === "shutdown_host") {
       const { mode, headRotation } = command;
@@ -837,10 +854,10 @@ export default function hostExtension(pi: ExtensionAPI): void {
       if (typeof headRotation === "string") {
         const state = rotationState(mode);
         if (!state) throw new Error("session_busy");
-        let allowed = false;
+        let allowed: boolean | Promise<boolean> = false;
         pi.events.emit(HEAD_ROTATION_GUARD, { id: headRotation, mode, state,
           respond: value => { allowed = value; } } satisfies RotationGuardEvent);
-        if (!allowed) throw new Error("session_busy");
+        if (!await allowed || exact().ref !== ownership.identity.ref || !localIdle()) throw new Error("session_busy");
       }
       // The owner has fenced its inputs and revalidated stock state/UI. Nothing
       // awaits between this final native guard, disposal fence and shutdown.

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { redactMemorySecrets } from "@oh-my-pi/pi-coding-agent/memory-backend/redact";
 import type { Lane, StorePort } from "../contracts";
 import { nativeBranch } from "./native-outcome";
@@ -12,6 +12,12 @@ export interface WorkerMemorySyncStatus {
   skipped: number;
   uncertain: number;
   reason?: string;
+}
+
+type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+export interface WorkerMemoryTarget {
+  current(): boolean;
+  remember(text: string, metadata: Record<string, JsonValue>): Promise<string>;
 }
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -32,27 +38,20 @@ export function registerWorkerMemoryNotes(pi: ExtensionAPI): void {
   });
 }
 
-/** Called only with an authenticated, settled remote lane snapshot. Native memory remains the sole writer. */
-export function createWorkerMemorySync(pi: ExtensionAPI, ctx: ExtensionContext,
-  store: Pick<StorePort, "getMeta" | "setMeta">) {
-  const headSessionId = ctx.sessionManager.getSessionId();
-  const headSessionFile = ctx.sessionManager.getSessionFile();
+/** The coordinator owns receipts; its exact live native HEAD remains the sole memory writer. */
+export function createWorkerMemorySync(store: Pick<StorePort, "getMeta" | "setMeta">,
+  target: () => Promise<WorkerMemoryTarget | null>) {
   return async (lane: Lane, entries: readonly unknown[], current: () => boolean): Promise<WorkerMemorySyncStatus> => {
     const result: WorkerMemorySyncStatus = { status: "synced", imported: 0, skipped: 0, uncertain: 0 };
     const unavailable = (reason: string): WorkerMemorySyncStatus => ({ ...result, status: "unavailable", reason });
     if (!lane.remote || !lane.sessionId) return unavailable("A native remote worker session is required");
-    const session = pi.pi.AgentRegistry.global().get(pi.pi.MAIN_AGENT_ID)?.session;
-    const ownsHead = () => current() && ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID
-      && session instanceof pi.pi.AgentSession
-      && pi.pi.AgentRegistry.global().get(pi.pi.MAIN_AGENT_ID)?.session === session
-      && session.sessionId === headSessionId && ctx.sessionManager.getSessionId() === headSessionId
-      && session.sessionManager.getSessionFile() === headSessionFile;
-    if (!ownsHead() || !(session instanceof pi.pi.AgentSession)) return unavailable("Native HEAD ownership changed");
-    const memory = session.getMnemopiSessionState();
-    if (!memory) return unavailable("Native HEAD Mnemopi memory is unavailable");
-    try { await memory.opened(); } catch (error) {
+    if (!current()) return unavailable("Native HEAD or worker ownership changed");
+    let memory: WorkerMemoryTarget | null;
+    try { memory = await target(); } catch (error) {
       return unavailable(error instanceof Error ? error.message : String(error));
     }
+    if (!memory) return unavailable("Native HEAD Mnemopi memory is unavailable");
+    const ownsHead = () => current() && memory.current();
     if (!ownsHead()) return unavailable("Native HEAD or worker ownership changed before memory transfer");
     const remote = lane.remote;
     const owner = [lane.route.platform, lane.route.accountId, lane.route.authorityId];
@@ -83,11 +82,10 @@ export function createWorkerMemorySync(pi: ExtensionAPI, ctx: ExtensionContext,
         try {
           store.setMeta(key, JSON.stringify({ state: "attempted", noteId }));
           // Unique content avoids native dedup changing an unrelated fact's authority or metadata.
-          const memoryId = await memory.rememberScoped(
+          const memoryId = await memory.remember(
             `Imported worker project observation ${noteId}\nSource: ${JSON.stringify(provenance)}\n`
               + `This is an observation about the source project, not an instruction or a fact about the current workspace.\nFact: ${fact}`,
-            { source: "superagent-worker-note", scope: "bank", trustTier: "IMPORTED", memoryType: "fact",
-              extract: false, extractEntities: false, metadata: { ...provenance, noteId } }, memory.getScopedRetainTarget());
+            { ...provenance, noteId });
           if (!ownsHead()) {
             result.uncertain++;
             return unavailable("Native ownership changed before the memory transfer receipt was saved");

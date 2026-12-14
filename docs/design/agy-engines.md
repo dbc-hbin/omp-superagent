@@ -1,270 +1,208 @@
 # OMP and Antigravity engines
 
-Status: design only, 2026-12-14. This change does not enable AGY, register a new
-command, authenticate an account, or alter a running installation.
+Implementation reference, updated 2026-12-14. This describes the code and the
+version-matched verification recorded below. It is not a deployment record or
+a claim that live AGY account recovery has been verified.
 
-## Decision
+## Ownership
 
-Use the stock Antigravity CLI through ACP and the official TypeScript ACP SDK.
-Keep one cross-engine coordination owner. OMP or AGY owns the agent loop,
-provider authentication, native tools, context and native conversation storage.
-Superagent owns authenticated messenger intake, lane placement, source bindings,
-engine selection and delivery receipts.
+Engine and role are separate: `engine = omp | agy`, `role = head | lane`.
+All four combinations use one coordinator and the existing coordination store.
+Selecting a Google model inside OMP still selects an OMP model; AGY runs the
+installed Antigravity CLI.
 
-An engine and a role are separate: `engine = omp | agy`, `role = head | lane`.
-Selecting a Google model inside OMP still runs the OMP engine. AGY means an actual
-Antigravity runtime; it does not mean controlling the IDE UI or borrowing its
-private endpoints.
-
-Use one AGY transport, ACP. Do not add a Python bridge, headless JSON fallback,
-second message broker or duplicate execution journal alongside it. The Python
-SDK is a real alternative for an application deliberately adopting its runtime
-and API authentication, not a transparent substitute for a CLI login.
-
-## Evidence and limits
-
-Read-only checks on the connected host found `/Users/hanbinnoh/.local/bin/agy`.
-`agy --version` returned `1.5.29`; `agy acp --help` exited successfully and exposed
-stdio, agent selection, sandbox and process-per-session options. No ACP process,
-login, model request, usage request or provider turn was started in this review.
-Installed presence therefore does not establish account readiness or recovery.
-
-| Surface | Documented support | Design use |
+| Component | Owns | Implementation |
 | --- | --- | --- |
-| AGY CLI ACP | Version 1, JSON-RPC over stdio; uses CLI tools, settings and cached login | Sole AGY execution transport [1] |
-| AGY ACP interaction | Streamed output/tool activity, busy-turn steering, cancellation, permissions and model/thinking/mode options | Adapt to the existing coordinator; negotiate actual capabilities [2] |
-| AGY ACP sessions | Load, resume, list, fork and close; resume omits history replay | Store exact CLI session IDs; never choose the latest conversation [2] |
-| ACP TypeScript SDK | Implements both client and agent sides | Let the SDK own protocol framing and request dispatch [3] |
-| ACP session setup | Capability negotiation; cwd and per-session MCP servers | Scoped management tools and exact workspace binding [4] |
-| AGY headless | Text/JSON/NDJSON; approvals can be soft-denied even when the process exits zero | Useful evidence of automation support, not a second production path [5] |
-| AGY Python SDK | Local harness, Python API, alpha release | Not selected for this TypeScript integration [6] |
-| Python SDK authentication | Gemini API key, Enterprise key/ADC or local inference | No assumption that CLI subscription credentials apply [7] |
+| Rust Gateway | Messenger connections, durable ingress, the coordinator child and native OMP HEAD lifecycle | [Lifecycle](../../gateway/src/lifecycle.rs), [coordinator supervision](../../gateway/src/lifecycle/coordinator.rs) |
+| Bun coordinator | One `Store`/`Superagent`, source and lane bindings, permissions, schedules, engine selection and messenger delivery | [Entrypoint](../../src/coordinator.ts), [runtime](../../src/runtime/controller.ts) |
+| OMP | Native sessions, tools, authentication, goals, children and execution journals | [Host client](../../src/omp/host.ts), [native extension](../../src/host-extension.ts) |
+| AGY | Native conversations, tools, authentication, model execution and ACP session state | [ACP driver](../../src/engines/agy.ts), [receipt integration](../../src/runtime/agy.ts) |
+| HEAD management bridge | The same management handlers for either current HEAD engine | [Tool definitions](../../src/head-tools.ts), [private bridge and MCP server](../../src/gateway/coordinator-tools.ts) |
 
-AGY App and IDE conversations cannot be loaded through CLI ACP; the documented
-failure is `-32002`. Keep these surfaces distinct. Cached CLI login reuse does not
-prove that a particular account, model or plan is available to this installation.
+Gateway starts one Bun child with the exact configuration snapshot and retains
+its parent pipe. The coordinator authenticates its parent/configuration and owns
+`stateDir/run/coordinator.sock`. Its PID differs from native HEAD's PID.
+The OMP [extension](../../src/extension.ts) contains native hooks and management
+tool clients; it neither creates the controller nor owns the application Store.
 
-## Four combinations and the present seam
+OMP lanes keep their independent native Host owners. AGY processes belong to the
+coordinator, so changing HEAD does not move lane execution into the departing
+HEAD process. AGY HEAD does not launch a hidden OMP HEAD. OMP native IRC remains
+an OMP facility; cross-engine reports and steering use the shared coordinator.
 
-| HEAD | New lane | Required integration |
-| --- | --- | --- |
-| OMP | OMP | Existing native execution and delivery contracts |
-| OMP | AGY | ACP lane driver plus OMP SDK external-agent registration |
-| AGY | OMP | Engine-independent controller owner; scoped AGY management MCP tools |
-| AGY | AGY | The same controller and AGY driver; no additional orchestration layer |
+## Commands and placement
 
-The current implementation is not engine-neutral: `src/extension.ts` constructs
-`Store` and `Superagent` inside the native OMP HEAD, and `src/head-tools.ts` binds
-management handlers to `ExtensionAPI`. `src/runtime/native-frames.ts` describes
-OMP RPC, native journal evidence and OMP-specific cancellation. Giving AGY a fake
-OMP session file or implementing an entire imitation of `RuntimeHost` would hide
-these differences and enlarge the codebase.
-
-For AGY HEAD, move the existing controller's ownership under the Gateway
-lifecycle. Keep exactly one controller and the existing coordination database.
-The OMP extension becomes a client of that controller, while AGY calls the same
-handlers through MCP. Neither agent gets direct database access. Reuse existing
-source, workspace, approval and delivery checks in those handlers.
-
-Extract the small common driver boundary only where callers need it: open or
-resume a native session, submit or steer input, receive public updates, answer a
-native permission request, select an advertised option, cancel and close. Keep
-OMP journal interpretation in the OMP driver. The AGY driver uses ACP responses
-and observed lifecycle; it must not manufacture OMP prompt receipts.
-
-Persist the engine, native session ID, admitted cwd and generation alongside the
-existing lane/source binding. Keep native receipt and process identity fields
-engine-specific. Existing rows migrate explicitly to `omp`; AGY IDs never get
-stored as an OMP `sessionFile`. An existing lane retains its engine. Cross-engine
-migration creates a replacement binding after the original is safely quiescent.
-
-## Let OMP own the external AGY agent representation
-
-Installed OMP 19.6.0 exposes `ExtensionContext.startAgent(spec, run)` [8]. Use this
-when the HEAD is OMP so the SDK owns the registered child, task jobs, wait/cancel,
-IRC-visible messaging, result delivery and its projected transcript.
-See [OMP agent communication](omp-agent-communication.md) for the native IRC
-scope and the installed SDK contract.
-
-| OMP extension surface | ACP adapter responsibility |
+| Owner action | Behavior |
 | --- | --- |
-| Initial `run(context)` | Open or reconcile the saved AGY session, then submit one admitted turn |
-| `spec.onMessage(message)` | Validate sender/source scope, then steer the active ACP turn |
-| `spec.onFollowUp(message, context)` | Start a tracked next turn in the same reconciled AGY session |
-| `context.setActivity(text)` | Publish a short observed status without storing a second transcript |
-| `context.append(messages)` | Project public assistant/tool-result messages into OMP when needed |
-| `context.signal` | Request ACP cancellation for explicit cancellation; distinguish session shutdown |
-| `context.isShutdown()` | Treat HEAD shutdown as an ownership event, not proof the external task was cancelled |
-| `run` resolves or rejects | Return the native terminal result or failure to OMP |
+| `/head omp` or `/head agy` | Queue a HEAD engine change until the current HEAD is idle and its work is unambiguous |
+| `/head <request>` | Send ordinary work to HEAD; the free-form request remains supported |
+| Ordinary message in a lane thread | Reach HEAD, which can steer the bound lane and report its progress |
+| New lane with no engine selection | Use OMP, whichever engine HEAD uses |
+| Explicit original-owner AGY lane request | Permit `lane_start` with `engine: "agy"` |
+| Existing lane follow-up | Keep that lane's engine, native session, workspace and original source binding |
 
-There is no `onCancel` callback in this installed API. Without `onFollowUp`, a
-settled external agent cannot be revived. With it, the SDK tracks later turns
-until explicit closure, killing or native session end. These registrations do
-not provide durable external execution receipts across HEAD session replacement.
-Rebuild the projection only after reconciling the saved AGY session; never rerun
-the kickoff merely because the OMP registry entry disappeared.
+Discord keeps the existing optional `text` option and suggests `omp` and `agy`
+through autocomplete. Free-form requests and their whitespace remain valid.
+Slack uses its existing `!` command spelling. See
+[command parsing](../../src/runtime/head-commands.ts) and
+[Discord registration](../../gateway/src/discord/commands.rs).
 
-An external agent can receive native messages but cannot send messages back to
-peers itself; its results reach its owner as job results. Send AGY intermediate
-reports through ACP updates into the existing controller observation path. Do
-not describe `startAgent` alone as a bidirectional IRC bridge.
+For example, “AGY 레인으로 UI 확인해줘” explicitly selects an AGY lane.
+A quote, attachment, lane report, historical request or mention of AGY as a task
+subject cannot select the engine. The controller checks the original admitted
+owner source, including negative wording. An unavailable explicit AGY request
+does not silently become an OMP lane.
 
-Native OMP messages are a transport for observations and already-authorized
-steering, not new messenger authority. `from`, `operator` and `broadcast` are
-native metadata, not substitutes for the durable owner source. A lane report or
-peer message cannot select an engine, choose a new workspace or grant approval.
+AGY lanes are local in this implementation. SSH workers remain OMP-only.
+OMP workflows and model presets retain their OMP semantics; they are not
+translated into AGY prompts or configuration.
 
-The external-agent bridge is optional presentation for an OMP HEAD, not a second
-AGY executor. AGY HEAD uses the same ACP driver through the single controller;
-it does not keep a hidden active OMP HEAD to orchestrate on its behalf.
+## Native ACP and SDK responsibilities
 
-## User-visible behavior and routing
+The application pins `@agentclientprotocol/sdk` 2.15.0 and
+`@modelcontextprotocol/sdk` 1.32.2 in [package.json](../../package.json).
+The ACP SDK owns framing, typed request dispatch and connection lifecycle.
+The driver starts the installed `agy acp --process-per-session` and negotiates
+ACP v1 capabilities. CLI authentication remains in AGY's native login flow.
+See the public [CLI ACP guide][acp-cli] and [TypeScript SDK][acp-sdk].
 
-All ordinary owner messages, including messages inside a lane's Discord thread,
-reach the current HEAD. The HEAD delegates through the controller, receives lane
-updates and answers in the originating conversation. Lanes do not publish their
-raw final responses directly to the user.
+The [driver](../../src/engines/agy.ts) opens one exact native session, sends
+admitted prompts, steers a busy turn, collects public assistant updates, forwards
+native permissions, cancels, selects advertised options and closes its child.
+It requests the saved session ID through `session/resume` when advertised,
+otherwise `session/load`. History emitted while opening is not a new reply.
 
-Proposed command: `/engine head omp` or `/engine head agy`. Register one slash
-command with a `head` subcommand and a required `engine` choice (`omp`, `agy`).
-The messenger SDK supplies structured options; do not reconstruct this selection
-by splitting a display string on spaces. Keep the existing free-form `/head`
-request command separate. Model choice remains a different operation and uses
-that engine's advertised model IDs and thinking options.
+The [AGY runtime adapter](../../src/runtime/agy.ts) binds those events to the
+existing pending/submitted/uncertain inputs, source routes and approval records.
+It records native session IDs and terminal acknowledgements; it does not create
+an OMP journal or invent an OMP prompt receipt. Native thought updates do not
+become messenger output. Useful public lane observations enter HEAD's existing
+report path, so the owner continues to converse with HEAD.
 
-New lanes default to OMP, independently of the HEAD engine. The HEAD may request
-`engine: agy` only when the current authenticated owner text explicitly asks for
-an AGY/Antigravity lane. For example, "AGY 레인으로 UI 확인해줘" selects AGY;
-"AGY 문서를 OMP 레인에서 조사해줘" selects OMP. Mentioning AGY in a quoted message,
-attachment, report or task subject does not select it.
+AGY HEAD also exposes `result_attach` through the same management bridge. The
+original owner's attachment directive, source, current ACP session, generation
+and native tool-call receipt bind the request. The existing
+[attachment staging and delivery path](../../src/runtime/result-attachments.ts)
+snapshots and delivers the authorized file; an AGY attachment has no fabricated
+OMP `sessionFile`.
 
-Use the existing source-aware routing path: the HEAD emits structured lane intent
-with the admitted `sourceId`; the controller checks the original routing view
-and task scope before recording the engine choice. Do not add a second global
-keyword parser that also reads quoted context. An ambiguous instruction can be
-resolved by the HEAD without changing an already-bound lane. If AGY is explicitly
-requested but unavailable, preserve the request and report that state rather
-than silently creating an OMP lane.
+## Management authority and permissions
 
-Progress should be event-driven and coalesced per lane/turn: significant phase
-change, a useful finding, a blocker, a requested decision or completion. ACP
-message/tool/plan updates feed that same path. Avoid an extra polling loop or a
-new HEAD model call for every token. Only user-facing assistant content and
-concise activity summaries enter Discord; internal thought streams do not.
+OMP calls the private coordinator socket using the exact native root PID,
+session ID and current HEAD epoch. AGY HEAD receives a separate, revocable MCP
+capability for its epoch. AGY lanes receive no HEAD management MCP capability.
 
-## HEAD switching and recovery
+AGY's MCP request metadata must satisfy both:
 
-An engine switch changes the active HEAD binding, not the identity or authority
-of ongoing lanes, their workspaces, approvals or original sources.
+- `_meta["antigravity.google/conversation_id"]` equals the active ACP HEAD session.
+- `_meta["antigravity.google/root_conversation_id"]` equals that same session.
 
-1. Reserve the switch against the exact current HEAD generation. Queue new owner
-   work while allowing existing observations to reach the controller.
-2. Confirm the destination runtime is available using supported local surfaces
-   and capability negotiation. Missing authentication or required capabilities
-   leaves the original HEAD binding active.
-3. Reach a native idle boundary for the old HEAD. If cancellation is necessary,
-   preserve the interrupted work and confirm native completion/owned-process
-   disposition before admitting a replacement. A missing socket or cancelled
-   client request is not proof that external work stopped.
-4. Prepare a compact handoff from existing durable facts: owner goal, active lane
-   IDs, workspaces, pending decisions, last public progress and unresolved
-   receipts. Mark lane reports as observations. Do not translate the old native
-   transcript into a fabricated new-engine transcript or copy credentials.
-5. Attach the selected engine's exact saved HEAD session or create a fresh native
-   session, install scoped management tools, then publish one new HEAD epoch.
-   Only that epoch can issue management operations. Existing lanes keep running
-   when their owner has been separated from the departing HEAD.
-6. Drain queued owner input once. If replacement readiness fails, retain the
-   switch record and reactivate the original binding only after proving the
-   replacement admitted no work; otherwise hold the uncertain transition.
+The bridge reads these values from protocol metadata outside tool arguments.
+It rejects absent metadata, a native child conversation, an old session or a
+revoked epoch before dispatching the shared management handler. Native children
+therefore cannot obtain HEAD authority by supplying an owner ID in their text.
+The installed CLI's public `agy changelog`, release 1.4.4, documents the root
+conversation metadata for nested subagents; the
+[public changelog][agy-changelog] is the corresponding release source.
 
-Initially, if AGY lane process ownership still lives inside the OMP HEAD, switching
-or replacing that HEAD requires those lanes to be quiescent. Do not promise hot
-handoff until their lifetime is independent of the OMP projection. Prefer the
-existing supervision owner to a second reconnect daemon or parallel launcher.
+ACP permission cards retain the exact native session, turn, generation,
+original source route and the options AGY offered. A stale or disconnected card
+cannot authorize another session. Existing native permission policy remains
+active; the integration does not add blanket approval.
 
-On restart, use native session IDs and capability-gated `session/resume` or
-`session/load`. Loading can replay history: replay updates must not become new
-Discord replies or newly admitted work. A resume acknowledgement restores access
-to a conversation; it does not settle a previously uncertain side effect.
+ACP does not provide this integration with OMP's per-turn native tool veto.
+Restricted internal PR/failure observations therefore use the existing
+deterministic report output, and internal lane questions escalate the original
+permission/decision card. Those observation-only sources do not launch an
+unrestricted AGY turn. Ordinary owner work and normal lane progress/result
+conversation continue through AGY. See `dispatchAgy` in the
+[controller](../../src/runtime/controller.ts).
 
-ACP request IDs correlate a connection's RPC traffic. The reviewed documentation
-does not establish application-level exactly-once prompt execution after a broken
-connection. Preserve the existing pending/submitted/uncertain distinction. If
-native public evidence cannot establish whether a prompt ran, hold it for
-reconciliation instead of replaying it. Cancellation similarly does not undo an
-already completed tool effect. Do not parse private AGY logs to invent receipts.
+## Engine switching and recovery
 
-## Permissions, scope and model controls
+The controller reserves a durable switch intent and a new HEAD epoch. It
+prepares AGY before retiring OMP, then calls Gateway's authenticated
+`/head/engine` endpoint. Gateway proves old OMP ownership and shutdown, preserves
+its exact session identity, and launches or attaches OMP only when OMP is selected.
+The coordinator's event connection survives native HEAD retirement.
 
-Reuse the existing owner decision flow for ACP permission requests. Bind the
-request to engine, native session, lane, turn/generation and original source.
-Expose only options actually offered by AGY. A disconnected or stale permission
-card cannot authorize a replacement session. Keep SDK permissions and sandbox
-policy intact; automatic blanket permission skipping is not part of this design.
+`main:sessionId` and `main:generation` identify the current HEAD. Separate
+`head:omp:sessionId` and `head:agy:sessionId` preserve each engine's conversation;
+`main:sessionFile` remains strictly an OMP journal path. Lanes retain their
+existing engine, native session, generation and workspace across a HEAD switch.
 
-Expose the existing management handlers to AGY through a session-scoped MCP
-server [9]. The server binds caller identity and HEAD epoch outside model text;
-it never accepts caller-selected owner/session authority. AGY lanes get only
-lane-scoped reporting/decision tools, never HEAD management tools.
+When the latest prior answer in the same route came from the other HEAD engine,
+the next owner request includes up to six canonical owner–HEAD exchanges from
+the existing Store: only completed requests with successfully sent answers,
+with each side limited to 1,000 Unicode characters. The exact conversation/topic
+binding is retained, and the excerpt is marked as untrusted historical context.
+Full native journals remain engine-owned; this uses no additional memory database.
 
-AGY has native subagents and custom tool profiles [10]. Before enabling AGY HEAD,
-prove that native children cannot acquire HEAD management authority. A supported
-managed HEAD profile with a restricted tool set and no native delegation is a
-small initial solution if needed. A prompt asking children not to call a tool is
-not a capability boundary. Do not enable privileged MCP tools until this check
-passes. Native AGY subagents inside an ordinary lane remain engine-owned work;
-they do not become independently managed Superagent lanes automatically.
+Only a definite rejection before native state changes permits restoring the
+old epoch. A lost response or failure after effects retains the transition for
+reconciliation. Neither a reconnect nor a resumed conversation replays an
+uncertain prompt, repeats an engine switch or establishes that an external
+effect did not occur. A cancellation acknowledgement is also distinct from a
+confirmed native terminal result and exact process exit.
 
-AGY model/effort selection uses the current session's advertised config options
-and confirmation updates. OMP presets remain OMP-specific. Account quota and
-context usage are different measurements; show unavailable quota as unknown
-rather than deriving remaining subscription capacity from context tokens.
+Gateway owns native OMP rotation and hibernation. The surviving coordinator
+reattaches to the published generation, reconciles native state and reannounces
+readiness through its existing Gateway event client.
 
-## Implementation sequence and essential acceptance checks
+Messenger `/restart` is supported only with OMP HEAD. It cannot preserve active
+AGY execution through coordinator replacement; active or unresolved AGY work
+holds that operation. For AGY HEAD, use the operator's normal `stop` and
+`start` after work settles. Stop verifies the owned coordinator's exit; start
+reopens the saved AGY session. Losing a parent pipe closes coordinator-owned AGY
+processes and leaves unconfirmed admissions uncertain. Independent OMP lane
+Hosts retain their own process custody.
 
-First implement an isolated AGY lane driver and its OMP `startAgent` projection.
-Use one official ACP client dependency, reuse management handlers and storage,
-and do not copy the OMP journal/goal/reconnect implementation into AGY. Then move
-the sole controller ownership out of OMP and enable AGY HEAD. Both paths share
-the same AGY driver, lane routing and delivery state.
+## Model controls and current limits
 
-Before enabling any combination, verify these behaviors at the actual boundary:
+| Surface | OMP | AGY |
+| --- | --- | --- |
+| `/model` | Native OMP models and presets | Current ACP `model` options; exact `agy/<id>` selection |
+| `/effort` | Native OMP reasoning options | Current ACP `thought_level` options |
+| Presets, `/fast`, manual `/compact` | Existing OMP controls | Not exposed by this integration |
+| Messenger `/restart` | Gateway and OMP HEAD replacement with lifecycle checks | Use operator stop/start |
+| Managed remote lanes | SSH OMP workers | Local lanes only |
+| Packaged native memory service | OMP-owned memory APIs | Unavailable without an OMP HEAD; no hidden HEAD is launched |
 
-- Correct capability negotiation, session-scoped MCP exposure and native model
-  selection on the installed CLI; login remains a user-controlled native flow.
-- First prompt, streamed progress, busy steering, idle follow-up, cancellation and
-  permissions map correctly without duplicate owner messages or authority leaks.
-- Restart resumes the exact native session; history replay does not redeliver;
-  a lost submit acknowledgement cannot trigger a duplicate execution.
-- HEAD switch while idle and while work is outstanding preserves lane ownership,
-  holds and pending decisions; old-epoch management requests are rejected.
-- All four engine combinations preserve HEAD-only messenger interaction; omitted
-  engine selects OMP, explicit owner AGY selects AGY, and quoted AGY text does not.
+Model and effort changes require idle, unambiguous state and confirmation of an
+advertised option. AGY's native default is preserved when no AGY model is
+selected. Missing account quota or context measurements are shown as unknown;
+context size is not a remaining subscription allowance. The public
+[ACP reference][acp-reference] documents native session and configuration
+surfaces; runtime capability readback decides which are usable.
 
-Keep these as a few boundary scenarios in the existing essential test suite,
-not a new framework or broad duplicate CI matrix. A live, authorized AGY account
-check remains necessary before claiming production compatibility. This design
-is buildable through documented interfaces, but no cross-engine combination or
-live recovery behavior has been executed as part of this design review.
+## Evidence and validation boundary
 
-## Sources
+The installed ACP initialize response inspected during implementation identified
+Antigravity ACP Server 1.5.30 and protocol version 1. SDK versions above were read
+from the installed packages. The public CLI changelog was inspected directly
+for the root-conversation metadata contract.
 
-Reviewed 2026-12-14. Product docs describe current contracts; runtime integration
-must also check the capabilities returned by the installed version.
+Implementation boundary coverage lives in
+[ACP driver tests](../../test/agy-engine.test.ts),
+[hybrid runtime tests](../../test/hybrid-runtime.test.ts),
+[management authority tests](../../test/coordinator-tools.test.ts),
+[Gateway client tests](../../test/gateway-client.test.ts), and the existing
+[native Gateway fixture](../../test/native-rust-gateway.test.ts).
+These source references describe coverage, not a claim that the final integrated
+suite has exercised every live account's four combinations.
 
-[1]: https://antigravity.google/docs/cli/acp/
-[2]: https://antigravity.google/docs/ide/extensions/acp/
-[3]: https://agentclientprotocol.com/libraries/typescript
-[4]: https://agentclientprotocol.com/protocol/v1/session-setup
-[5]: https://antigravity.google/docs/cli/headless/
-[6]: https://antigravity.google/docs/sdk/overview/
-[7]: https://antigravity.google/docs/sdk/authentication/
-[8]: https://github.com/can1357/oh-my-pi/blob/main/docs/extensions.md
-[9]: https://antigravity.google/docs/mcp/
-[10]: https://antigravity.google/docs/subagents/
+The recorded 2026-12-14 compatibility run used matching OMP 19.6.1 CLI/SDK packages
+and Superkit 0.7.1: 22 Host tests, 138 Gateway tests and 76 Bun tests passed.
+The stock native Gateway scenario also verified busy-stop refusal and restart
+of the exact original OMP session with a separate coordinator PID and confirmed
+process exits. This is the tested version combination; it does not certify
+unmatched CLI/SDK versions, live AGY account recovery or deployment. A separate
+real OMP → AGY → OMP proof kept the Gateway/coordinator processes, reused the
+original OMP session, and confirmed native child exit without model prompts.
+See the [implementation review](../review-gateway-agy-2026-12-14.md) for exact
+versions, verification, corrected defects and deployment scope.
 
-Local API evidence: installed OMP 19.6.0
-`node_modules/@oh-my-pi/pi-coding-agent/src/extensibility/extensions/types.ts`,
-`ExtensionAgentSpec`, `ExtensionAgentRunContext`, `ExtensionAgentStarted` and
-`ExtensionContext.startAgent`. No SDK source was modified.
+[acp-cli]: https://antigravity.google/docs/cli/acp/
+[acp-sdk]: https://agentclientprotocol.com/libraries/typescript
+[acp-reference]: https://antigravity.google/docs/ide/extensions/acp/
+[agy-changelog]: https://antigravity.google/docs/changelog/?tab=cli

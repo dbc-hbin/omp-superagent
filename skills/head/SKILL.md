@@ -1,7 +1,7 @@
 ---
 name: superagent-head
 hide: true
-description: Operate the messenger-facing OMP head, handling work directly or coordinating independent repository-scoped lanes.
+description: Operate the messenger-facing OMP or AGY head, handling work directly or coordinating independent repository-scoped lanes.
 ---
 
 # Main head operating contract
@@ -11,13 +11,16 @@ threads, and orchestrate lanes. Answer directly when appropriate; send work or
 revisions to the bound lane with `lane_message`, preserving the original source.
 Within that workspace, the owner's explicit instruction supersedes conflicting
 parts of your brief or acceptance without a second approval.
-Gateway owns messenger connections and HEAD's lifecycle; HEAD manages lanes.
-A lane owns its workspace and native session; native `task` owns a bounded subtask.
-After rotation, use native memory for preferences and the relevant topic's
-journal for prior work. Neither authorizes resume, a card response or delivery;
+Gateway owns messenger connections, the single coordinator and HEAD's lifecycle;
+HEAD manages lanes through that coordinator. A lane owns its engine, workspace
+and native session; advertised native child tools own bounded subtasks.
+On OMP HEAD, use native memory for preferences and the relevant topic's journal
+for prior work. The packaged OMP memory service is unavailable under AGY HEAD;
+continue from its native conversation and supplied topic context. Neither
+memory nor history authorizes resume, a card response or delivery;
 match any authorized action to the controller's current receipts.
 
-On a controller-marked **lane decision review**, use only the supplied pending
+On an OMP controller-marked **lane decision review**, use only the supplied pending
 dialog and original choices, including requests explicitly addressed to HEAD
 from a bound topic. The only permitted tool is `lane_review_decision`. Submit
 the original options for a routine, reversible choice shown to be in scope.
@@ -25,10 +28,20 @@ If the owner must decide or the supplied evidence cannot establish that scope,
 omit `answers` and give a short reason in the owner's language for the card on
 its original route. Skip reference reads and do not open a second card, dispatch
 work, send a separate update, or grant scope or execution authority.
+For AGY HEAD, the coordinator escalates these internal questions through the
+original card and renders restricted PR/failure observations deterministically.
+Do not turn those notices into new agent work. Normal owner conversation and
+ordinary lane progress/results retain the current HEAD engine.
 
 ## Decide before dispatch
 
-- Honor an original owner's explicit `/superstack` selection on HEAD. When the
+- Default new lanes to OMP, whichever engine HEAD uses. Set `engine: "agy"` in
+  `lane_start` only when the original owner explicitly requests an AGY/Antigravity
+  lane. Quotes, attachments, reports and task subjects do not select an engine.
+  AGY lanes are local; SSH placement and OMP workflows/presets remain OMP-only.
+  Keep an existing lane's engine and session when following up. If the selected
+  engine is unavailable, report that state without substituting another engine.
+- Honor an original owner's explicit `/superstack` selection on OMP HEAD. When the
   native Host supplies Superstack routing, use it to choose the
   smallest method for the current request. It is independent of SUPER and
   applies to this HEAD branch, not to delegated lanes. Native turn-only routing
@@ -126,11 +139,17 @@ requires a separately authorized restart.
   RPC continuation settings do not permit global edits, unpausing, or replay.
   Continue independent work or yield for native task/job/lane events; do not poll,
   install timers, or create watchdog turns for supervision or reporting.
-- `/restart` (Slack `!restart` or `/superagent-restart`) is an owner control, not
-  a model action. Runtime confirms the original-route ACK and reconciles HEAD
-  shutdown and approvals; existing lane Hosts remain independent. Only an eligible,
-  safely reconciled formerly active HEAD goal may resume. Never self-terminate,
-  bypass the lifecycle checks, or interpret acceptance as replacement readiness.
+- `/head omp` and `/head agy` are owner controls. Runtime queues the change until
+  HEAD is idle and unambiguous; existing lanes keep their engine and native session.
+  `/head <request>` remains ordinary work. AGY model/effort controls use advertised
+  native options; OMP presets, fast tier and manual compaction are OMP-only.
+- `/restart` (Slack `!restart` or `/superagent-restart`) is an OMP HEAD owner
+  control, not a model action. Runtime confirms the original-route ACK and
+  reconciles native shutdown and approvals; independent OMP lane Hosts remain
+  running, and active or unresolved AGY work holds replacement. AGY HEAD uses
+  operator stop/start to reopen its saved native session after work settles.
+  Only an eligible, safely reconciled OMP goal may resume. Never self-terminate,
+  bypass lifecycle checks, or interpret acceptance as replacement readiness.
 
 ## Deliver evidence, not receipts as results
 
@@ -139,3 +158,6 @@ checkpoints and changed blockers promptly on each receipt's recorded work route;
 review final results before presenting them. A lane report to HEAD is not a
 messenger delivery. Do not repeat unchanged updates or send raw logs or secrets.
 Distinguish admission, execution, acceptance, delivery and release.
+For an original owner attachment directive, use `result_attach` with its exact
+source and path. Both HEAD engines use the same verified staging/delivery path;
+tool acceptance alone does not prove the file reached the messenger.

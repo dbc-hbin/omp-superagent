@@ -113,11 +113,13 @@ fn rotation_keeps_later_input_durable_without_redelivering_preceding_input() -> 
     let store = Store::open(&root.0)?;
     assert_eq!(store.pending()?, 1);
     assert!(store.next(None)?.is_none());
+    store.set_meta("head:omp:sessionId", "old")?;
     store.finish_rotation(
         &json!({"sessionId":"new"}),
         &json!({"stage":"complete","original":{"sessionId":"old"},
             "attestation":{"selection":{"modelSettings":{}}}}).to_string(),
     )?;
+    assert_eq!(store.get_meta("head:omp:sessionId")?.as_deref(), Some("new"));
     let event = store.next(None)?.context("Durable rotation input was lost")?;
     assert_eq!(event.event["approvalId"], "during-rotation");
     store.receipt(event.sequence, GatewayReceipt::Accepted)?;

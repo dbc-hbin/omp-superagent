@@ -21,6 +21,7 @@ async fn discord_repair_preserves_live_route_without_using_normalized_text_as_au
             assert_eq!(option["name"], "text");
             assert_eq!(option["type"], 3);
             assert_eq!(option["required"], false);
+            assert_eq!(option["autocomplete"].as_bool().unwrap_or(false), row["name"] == "head");
         }
     }
     assert_eq!(super::super::commands::command(&json!({"type":1,"name":"collab",
@@ -29,6 +30,7 @@ async fn discord_repair_preserves_live_route_without_using_normalized_text_as_au
         json!({"type":1,"name":"model","options":[{"type":3,"name":"model","value":"preset high"}]}),
         json!({"type":1,"name":"model","options":[{"type":4,"name":"text","value":1}]}),
         json!({"type":1,"name":"head","options":[{"type":3,"name":"text","value":"one"},{"type":3,"name":"text","value":"two"}]}),
+        json!({"type":1,"name":"head","options":[{"type":3,"name":"text","value":"agy","focused":true}]}),
         json!({"type":1,"name":"usage","options":[{"type":3,"name":"text","value":"reset"}]}),
         json!({"type":1,"name":"dashboard"}),
     ] {
@@ -123,7 +125,28 @@ async fn discord_repair_preserves_live_route_without_using_normalized_text_as_au
     assert_eq!(claimed["route"]["channelId"], "99");
     assert!(store.next(None).unwrap().is_none());
 
+    for (index, (prefix, expected)) in [
+        ("", json!([{"name":"OMP","value":"omp"},{"name":"AGY","value":"agy"}])),
+        ("AG", json!([{"name":"AGY","value":"agy"}])),
+        ("compare  two topics", json!([])),
+    ].into_iter().enumerate() {
+        let invocation = id(5 + index as u64);
+        dispatch(&mut socket, 8 + index as u64, "INTERACTION_CREATE", interaction(&invocation, 4,
+            json!({"type":1,"name":"head","options":[{"type":3,"name":"text","value":prefix,"focused":true}]}))).await;
+        let path = format!("/interactions/{invocation}/offline-interaction/callback");
+        let callback = time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (target, body) = observed.recv().await.expect("Discord REST recorder");
+                if target == path { break body; }
+            }
+        }).await.unwrap();
+        assert_eq!(callback, json!({"type":8,"data":{"choices":expected}}));
+        assert!(store.next(None).unwrap().is_none(), "autocomplete never admits a request");
+    }
+
     for (index, (name, argument, expected)) in [
+        ("head", "omp", "/head omp"),
+        ("head", "agy", "/head agy"),
         ("head", "  compare  two topics\n  keep this line  ", "/head compare  two topics\n  keep this line"),
         ("cron", "add \"every 2h\" Check  the inbox", "/cron add \"every 2h\" Check  the inbox"),
         ("resolve", "--lane  lane-one", "/resolve --lane  lane-one"),
@@ -135,7 +158,7 @@ async fn discord_repair_preserves_live_route_without_using_normalized_text_as_au
         ("head", " \u{85}retain this\u{85} ", "/head \u{85}retain this\u{85}"),
     ].into_iter().enumerate() {
         let invocation = id(10 + index as u64);
-        dispatch(&mut socket, 8 + index as u64, "INTERACTION_CREATE", interaction(&invocation, 2,
+        dispatch(&mut socket, 11 + index as u64, "INTERACTION_CREATE", interaction(&invocation, 2,
             json!({"type":1,"name":name,"options":[{"type":3,"name":"text","value":argument}]}))).await;
         let input = event(&hub, &store).await["input"].clone();
         assert_eq!(input["text"], expected, "{name}");

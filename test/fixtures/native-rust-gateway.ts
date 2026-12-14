@@ -12,7 +12,7 @@ import { isolatedNativeEnvironment, within } from "./native-subprocess";
 
 export type Head = { readonly pid: number; readonly ownerPid: number; readonly sessionId: string;
   readonly sessionFile: string; readonly dev: number; readonly ino: number };
-type Instance = { readonly head: Head; readonly gatewayPid: number };
+type Instance = { readonly head: Head; readonly gatewayPid: number; readonly coordinatorPid: number };
 const packageRoot = resolve(import.meta.dir, "../..");
 
 export async function until<T>(check: () => T | undefined | Promise<T | undefined>, label: string): Promise<T> {
@@ -77,7 +77,7 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
   });
 
   async function ready(gatewayPid: number): Promise<Instance> {
-    await until(async () => {
+    const readyStatus = await until(async () => {
       if (gateway?.pid === gatewayPid) assert.equal(gateway.exitCode, null, "Native daemon exited during startup");
       const socket = statSync(gatewaySocket, { throwIfNoEntry: false });
       if (!socket?.isSocket() || (socket.mode & 0o777) !== 0o600) return;
@@ -92,9 +92,13 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
         if (owner?.pid !== gatewayPid || owner.dev !== socket.dev || owner.ino !== socket.ino) return;
       } finally { db.close(); }
       const current = await status();
-      if (current.gateway.pid === gatewayPid && current.head.ready && current.gateway.admissionReady) return current;
+      if (current.gateway.pid === gatewayPid && current.head.ready && current.gateway.admissionReady
+        && current.coordinator?.ready && current.coordinator.coordinatorPid) return current;
     }, "attached, preset-ready HEAD and durable intake readiness");
     const head = await snapshot("settled");
+    const coordinatorPid = readyStatus.coordinator!.coordinatorPid!;
+    assert.notEqual(coordinatorPid, gatewayPid, "Gateway must own a separate coordinator child");
+    assert.notEqual(coordinatorPid, head.pid, "The native HEAD extension must not own the coordinator");
     await assertResidentFixtureOwner(root, { nativePid: head.pid, ownerPid: head.ownerPid });
     const operatorStatus = await cliStatus();
     assert(operatorStatus, "The operator could not see the native fixture daemon");
@@ -102,10 +106,12 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
     assert.equal(operatorStatus.gateway.admissionReady, true);
     assert.equal(operatorStatus.head.ready, true);
     assert.equal(operatorStatus.head.pid, head.pid);
+    assert.equal(operatorStatus.head.engine, "omp");
+    assert.equal(operatorStatus.coordinator?.coordinatorPid, coordinatorPid);
     assert.equal(operatorStatus.head.loadedSuperkitPath, env.OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH);
     assert.equal(operatorStatus.head.initialization?.sessionId, head.sessionId);
     assert.equal(head.sessionFile, sessionFile);
-    return { head, gatewayPid };
+    return { head, gatewayPid, coordinatorPid };
   }
 
   function launchGateway(): number {
@@ -132,12 +138,13 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
     });
   }
 
-  async function stop({ head, gatewayPid }: Instance): Promise<void> {
+  async function stop({ head, gatewayPid, coordinatorPid }: Instance): Promise<void> {
     assert.equal((await cliStatus())?.gateway.pid, gatewayPid, "Operator stop must target the exact fixture Gateway");
     await cli("stop");
     if (gateway?.pid === gatewayPid) await initialExit();
     else await waitForFixtureProcessExit([gatewayPid]);
     await headExit(head);
+    await waitForFixtureProcessExit([coordinatorPid]);
     assert.equal(await cliStatus(), null);
     assert.equal(existsSync(hostSocket), false);
   }

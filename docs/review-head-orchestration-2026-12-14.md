@@ -1,5 +1,9 @@
 # HEAD orchestration review — 2026-12-14
 
+Historical snapshot. The AGY proposal and `/engine head` syntax below are
+superseded by the [implemented OMP/AGY integration](design/agy-engines.md), which
+uses `/head omp` and `/head agy`. The original review is preserved here.
+
 ## Scope and status
 
 Implemented on `debloat/moonshot-20261213`, based on commit

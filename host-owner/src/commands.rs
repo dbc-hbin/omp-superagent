@@ -60,7 +60,8 @@ impl WorkerDispatchRefusal {
 
 impl Command {
     fn read_only(&self) -> bool {
-        self.name.starts_with("get_")
+        self.name.starts_with("get_") || (self.name == "head_service"
+            && matches!(self.frame["operation"].as_str(), Some("models" | "memory_status" | "memory_search" | "read_quota")))
     }
 
     fn interrupt(&self) -> bool {
@@ -87,7 +88,7 @@ impl Command {
     }
 
     fn priority_query(&self) -> bool {
-        matches!(self.name.as_str(), "get_state" | "get_session_stats" | "get_head_rotation")
+        matches!(self.name.as_str(), "get_state" | "get_session_stats" | "get_head_rotation" | "head_service")
     }
 
     fn goal_stop(&self) -> bool {
@@ -664,7 +665,7 @@ async fn execute(
             response["data"] = owner.snapshot().await?;
             return Ok(response);
         }
-        "get_session_stats" | "get_head_rotation" => {
+        "get_session_stats" | "get_head_rotation" | "head_service" => {
             let mut response = owner
                 .control()?
                 .request(std::mem::take(&mut command.frame))

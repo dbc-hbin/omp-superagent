@@ -159,6 +159,18 @@ async fn dispatch(hub: &Arc<Hub>, finish: OnFinish, request: Request) -> WireRes
         return Err(rejected("Invalid Gateway request"));
     };
     match endpoint {
+        "/head/engine" => {
+            hub.state()?.controller(revision)?;
+            hub.service.authorize_head(pid).await?;
+            let engine = data.get("engine").and_then(Value::as_str)
+                .filter(|engine| data.len() == 1 && matches!(*engine, "omp" | "agy"))
+                .ok_or_else(|| rejected("Invalid HEAD engine selection"))?.to_owned();
+            let service = Arc::clone(&hub.service);
+            let (send, selected) = oneshot::channel();
+            drop(hub.effects.spawn(async move { drop(send.send(service.head_engine(&engine).await)); }));
+            let value = selected.await.map_err(anyhow::Error::from)??;
+            return Ok(Json(json!({"ok": true, "value": value})).into_response());
+        }
         "/ready" => {
             hub.service.controller_ready(pid, revision).await?;
             hub.mark_ready(revision)?;

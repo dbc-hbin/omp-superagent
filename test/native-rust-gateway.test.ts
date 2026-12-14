@@ -17,7 +17,7 @@ nativeTest("native Gateway refuses a busy stop and restarts the original session
     await fixture.deliver(headInput("207"));
     await until(() => existsSync(join(fixture.root, "entered-207")) || undefined, "the held native turn");
     assert.deepEqual(await fixture.snapshot("streaming"), first.head);
-    assert.match((await fixture.cli("stop", 1)).stderr, /Host is busy\b/);
+    assert.match((await fixture.cli("stop", 1)).stderr, /busy\b/i);
     assert.equal((await fixture.cliStatus())?.gateway.pid, first.gatewayPid);
     await fixture.releaseBusy();
     assert.equal(await verifyDelivery(fixture, "207"), "HEAD:207");
@@ -27,6 +27,7 @@ nativeTest("native Gateway refuses a busy stop and restarts the original session
     assert.match(await verifyDelivery(fixture, restart.id, "211:restart-ack"), /ACK, not restart completion/);
     await fixture.initialExit();
     await fixture.headExit(first.head);
+    await waitForFixtureProcessExit([first.coordinatorPid]);
     const handoff = await until(() => ledger(fixture, db => {
       const saved = meta(db, "gateway:restart");
       if (!saved) return;
@@ -41,6 +42,7 @@ nativeTest("native Gateway refuses a busy stop and restarts the original session
     const successor = await fixture.ready(handoff.successorPid);
     assert.equal(successor.head.pid, handoff.replacementPid);
     assert.notEqual(successor.head.pid, first.head.pid);
+    assert.notEqual(successor.coordinatorPid, first.coordinatorPid);
     assert.equal(successor.head.sessionId, first.head.sessionId);
     assert.match(await verifyDelivery(fixture, restart.id, "211:restart-result"), /replacement HEAD is initialized and ready/);
     const detached = await fixture.detached();

@@ -31,7 +31,7 @@ export interface NativePresetStatus {
   globalEntry: boolean;
   available: boolean;
   resolvedDefault?: LaneModel;
-  modelRoles?: Record<string, string>;
+  modelRoles?: LanePresetSnapshot["modelRoles"];
   defaultThinkingLevel?: LanePresetSnapshot["defaultThinkingLevel"];
 }
 
@@ -108,15 +108,13 @@ export class NativePresetManager {
     name: string, preset: LanePresetSnapshot, models: NativeModel[],
     thinkingContext?: Pick<LanePresetSnapshot, "defaultThinkingLevel">,
   ): ResolvedLanePreset {
-    const selector = preset.modelRoles.default;
+    // Native preview owns inherited roles, explicit unsets and config-overlay
+    // precedence without changing the active session or persistent settings.
+    const preview = this.settings.previewSessionModelPreset({ preset: name, roles: preset.modelRoles,
+      defaultThinkingLevel: preset.defaultThinkingLevel ?? thinkingContext?.defaultThinkingLevel });
+    const selector = preview.getModelRole("default");
     const resolved = selector ? resolveModelRoleValue(selector, models, {
-      settings: this.settings,
-      // Native preset application resolves aliases against the whole preset first,
-      // falling through to configured roles only when that role is absent.
-      roleLookup: {
-        getModelRole: role => Object.hasOwn(preset.modelRoles, role)
-          ? preset.modelRoles[role] : this.settings.getModelRole(role),
-      },
+      settings: this.settings, roleLookup: preview,
     }) : undefined;
     const model = selector ? resolved?.model : pickDefaultAvailableModel(models, this.hasConcreteAuth);
     if (!model) throw new Error(selector
@@ -127,13 +125,10 @@ export class NativePresetManager {
     const suffix = resolved?.explicitThinkingLevel && resolved.thinkingLevel !== undefined
       ? `:${resolved.thinkingLevel}` : "";
     const snapshot: LanePresetSnapshot = {
-      ...preset,
-      modelRoles: { ...preset.modelRoles, default: `${formatModelStringWithRouting(model)}${suffix}` },
-      // Native omission keeps the current level. A supplied HEAD context owns
-      // that policy even when undefined; lanes freeze the persistent base now
-      // rather than reading a changed level when the lane is reopened.
-      defaultThinkingLevel: preset.defaultThinkingLevel ?? (thinkingContext !== undefined
-        ? thinkingContext.defaultThinkingLevel : cfgDefaultThinkingLevel.get(this.settings)),
+      // Freeze the complete effective roles, including inherited roles and
+      // removed null roles, for the Host's whole-role replacement/readback.
+      modelRoles: { ...preview.getModelRoles(), default: `${formatModelStringWithRouting(model)}${suffix}` },
+      defaultThinkingLevel: cfgDefaultThinkingLevel.get(preview),
     };
     return { preset: name, model: { provider: model.provider, id: model.id }, snapshot };
   }
@@ -237,7 +232,7 @@ export class NativePresetManager {
           // role's model. An unrelated/manual preset is not ours to replace.
           const { default: _old, ...oldRoles } = preset.modelRoles;
           const { default: _base, ...baseRoles } = base.modelRoles;
-          const old = resolveModelRoleValue(preset.modelRoles.default, models, { settings });
+          const old = resolveModelRoleValue(preset.modelRoles.default ?? undefined, models, { settings });
           if (!Bun.deepEquals(oldRoles, baseRoles) || !routedModelsAreEqual(old?.model, model)) continue;
           ownership[name] = { preset, roles };
           continue;

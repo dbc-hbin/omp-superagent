@@ -289,8 +289,12 @@ export interface LocalHostIdentity {
   readonly ctimeMs: number;
 }
 
+export type AgentEngine = "omp" | "agy";
+
 export interface Lane {
   id: string;
+  /** Missing only in pre-migration callers; persisted lanes always select an engine. */
+  readonly engine?: AgentEngine;
   title: string;
   route: Route;
   cwd: string;
@@ -307,6 +311,7 @@ export interface Lane {
   modelPresetSnapshot: LanePresetSnapshot | null;
   workState: WorkState;
   runtimeState: RuntimeState;
+  /** OMP journal path; empty for AGY, whose exact sessionId is owned by ACP. */
   sessionFile: string;
   sessionId: string | null;
   socketPath: string;

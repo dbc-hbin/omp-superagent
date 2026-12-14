@@ -1,0 +1,363 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
+import { Readable, Writable } from "node:stream";
+import { withTimeout as bounded } from "@oh-my-pi/pi-utils/async";
+import {
+  client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError,
+  type AgentCapabilities, type ClientConnection, type ContentBlock, type McpServer, type NewSessionRequest,
+  type PermissionOption, type PromptResponse, type RequestPermissionRequest,
+  type RequestPermissionResponse, type SessionConfigOption, type SessionNotification,
+  type StopReason,
+} from "@agentclientprotocol/sdk";
+
+export type AgyInput = { sourceId: string; text: string } | { sourceId: string; content: ContentBlock[] };
+export interface AgyPermission {
+  sessionId: string;
+  sourceId: string;
+  turnId: string;
+  toolCall: RequestPermissionRequest["toolCall"];
+  options: PermissionOption[];
+  signal: AbortSignal;
+}
+export type AgyEvent =
+  | { type: "progress" | "activity"; sessionId: string; sourceId: string; turnId: string; text: string }
+  | { type: "config"; sessionId: string; configOptions: SessionConfigOption[] };
+export interface AgyOpenOptions {
+  cwd: string;
+  sessionId?: string;
+  command?: string[];
+  /** A complete child environment; omitted credentials are never inherited again. */
+  env?: Record<string, string | undefined>;
+  mcpServers?: McpServer[];
+  onEvent?: (event: AgyEvent) => void;
+  onPermission?: (permission: AgyPermission) => Promise<string | null>;
+}
+export interface AgyPromptResult {
+  sessionId: string;
+  turnId: string;
+  sourceId: string;
+  /** Native prompt responses, not proof of semantic consumption or external delivery. */
+  acceptedSourceIds: string[];
+  stopReason: StopReason;
+  text: string;
+}
+
+export class AgyUncertainError extends Error {
+  constructor(readonly sessionId: string, readonly sourceIds: string[], readonly acceptedSourceIds: string[],
+    message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "AgyUncertainError";
+  }
+}
+
+interface Turn {
+  id: string;
+  sourceId: string;
+  sources: string[];
+  responses: Map<string, PromptResponse>;
+  pending: number;
+  text: string;
+  lastText: string;
+  messageId?: string;
+  lastActivity: string;
+  tools: Map<string, { title: string; status?: string }>;
+  abort: AbortController;
+  done: ReturnType<typeof Promise.withResolvers<AgyPromptResult>>;
+  error?: unknown;
+}
+
+/** One owned AGY process and one exact native session. The caller owns durable receipts. */
+export class AgySession {
+  readonly exited: Promise<void>;
+  readonly #child: ChildProcessWithoutNullStreams;
+  readonly #connection: ClientConnection;
+  readonly #lifetime = new AbortController();
+  #sessionId = "";
+  #capabilities: AgentCapabilities = {};
+  #configOptions: SessionConfigOption[] = [];
+  #opening = true;
+  #turn?: Turn;
+  #fault?: AgyUncertainError;
+  #closing?: Promise<void>;
+
+  private constructor(readonly options: AgyOpenOptions) {
+    if (!isAbsolute(options.cwd)) throw new Error("AGY requires an absolute admitted workspace");
+    const command = options.command ?? ["agy", "acp"];
+    if (!command[0]) throw new Error("AGY command is empty");
+    this.#child = spawn(command[0], command.slice(1), {
+      cwd: options.cwd, env: options.env, stdio: "pipe",
+    });
+    this.exited = new Promise(resolve => this.#child.once("close", () => resolve()));
+    this.#child.stderr.resume();
+    const app = client({ name: "omp-superagent" })
+      .onNotification(methods.client.session.update, ({ params }) => this.#update(params))
+      .onRequest(methods.client.session.requestPermission, ({ params, signal }) => this.#permission(params, signal));
+    this.#connection = app.connect(ndJsonStream(
+      Writable.toWeb(this.#child.stdin) as WritableStream<Uint8Array>,
+      Readable.toWeb(this.#child.stdout) as ReadableStream<Uint8Array>,
+    ));
+    this.#child.once("error", error => this.#connection.close(error));
+    void this.#connection.closed.then(() => this.#lifetime.abort());
+  }
+
+  static async open(options: AgyOpenOptions): Promise<AgySession> {
+    const session = new AgySession(options);
+    try {
+      await bounded(session.#open(), 30_000, "AGY ACP initialization timed out");
+      return session;
+    } catch (error) {
+      await session.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  get sessionId(): string { return this.#sessionId; }
+  get capabilities(): AgentCapabilities { return structuredClone(this.#capabilities); }
+  get configOptions(): SessionConfigOption[] { return structuredClone(this.#configOptions); }
+  get busy(): boolean { return this.#turn !== undefined; }
+  get model(): string | null {
+    const option = this.#configOptions.find(option => option.id === "model" || option.category === "model");
+    return option?.type === "select" ? option.currentValue : null;
+  }
+
+  async #open(): Promise<void> {
+    const agent = this.#connection.agent;
+    const initialized = await agent.request(methods.agent.initialize, {
+      protocolVersion: PROTOCOL_VERSION,
+      clientInfo: { name: "omp-superagent", version: "0.2.2" },
+      clientCapabilities: {},
+    });
+    if (initialized.protocolVersion !== PROTOCOL_VERSION) throw new Error("AGY does not support ACP v1");
+    this.#capabilities = initialized.agentCapabilities ?? {};
+    const mcpServers = this.options.mcpServers ?? [];
+    for (const server of mcpServers) {
+      if ("type" in server && !this.#capabilities.mcpCapabilities?.[server.type])
+        throw new Error(`AGY does not advertise ${server.type} MCP transport`);
+    }
+    const request: NewSessionRequest = { cwd: this.options.cwd, mcpServers };
+    let response: { configOptions?: SessionConfigOption[] | null };
+    if (this.options.sessionId) {
+      this.#sessionId = this.options.sessionId;
+      if (this.#capabilities.sessionCapabilities?.resume) {
+        response = await agent.request(methods.agent.session.resume, { ...request, sessionId: this.#sessionId });
+      } else if (this.#capabilities.loadSession) {
+        response = await agent.request(methods.agent.session.load, { ...request, sessionId: this.#sessionId });
+      } else {
+        throw new Error("AGY cannot reopen the recorded native session");
+      }
+    } else {
+      const created = await agent.request(methods.agent.session.new, request);
+      this.#sessionId = created.sessionId;
+      response = created;
+    }
+    this.#configOptions = response.configOptions ?? this.#configOptions;
+    this.#opening = false;
+    this.options.onEvent?.({ type: "config", sessionId: this.sessionId, configOptions: this.configOptions });
+  }
+
+  #ready(): void {
+    if (this.#fault) throw this.#fault;
+    if (this.#opening || this.#closing || this.#connection.signal.aborted)
+      throw new Error("AGY session is not available");
+  }
+
+  prompt(input: AgyInput): Promise<AgyPromptResult> {
+    this.#ready();
+    if (this.#turn) throw new Error("AGY is busy; use steer for an authorized follow-up");
+    const turn: Turn = {
+      id: randomUUID(), sourceId: input.sourceId, sources: [], responses: new Map(), pending: 0,
+      text: "", lastText: "", lastActivity: "", tools: new Map(), abort: new AbortController(),
+      done: Promise.withResolvers<AgyPromptResult>(),
+    };
+    this.#turn = turn;
+    try { this.#submit(turn, input); }
+    catch (error) { this.#turn = undefined; throw error; }
+    return turn.done.promise;
+  }
+
+  /** AGY's documented busy session/prompt steers the active native turn. */
+  steer(input: AgyInput): Promise<AgyPromptResult> {
+    this.#ready();
+    const turn = this.#turn;
+    if (!turn || turn.abort.signal.aborted) throw new Error("AGY has no active turn eligible for steering");
+    this.#submit(turn, input);
+    return turn.done.promise;
+  }
+
+  #submit(turn: Turn, input: AgyInput): void {
+    if (!input.sourceId || turn.sources.includes(input.sourceId)) throw new Error("AGY source is missing or already submitted");
+    const prompt = "text" in input ? [{ type: "text" as const, text: input.text }] : input.content;
+    if (!prompt.length) throw new Error("AGY prompt is empty");
+    for (const block of prompt) {
+      const supported = block.type === "text" || block.type === "resource_link"
+        || (block.type === "image" && this.#capabilities.promptCapabilities?.image)
+        || (block.type === "audio" && this.#capabilities.promptCapabilities?.audio)
+        || (block.type === "resource" && this.#capabilities.promptCapabilities?.embeddedContext);
+      if (!supported) throw new Error(`AGY does not advertise ${block.type} prompt content`);
+    }
+    turn.sources.push(input.sourceId);
+    turn.pending++;
+    void this.#connection.agent.request(methods.agent.session.prompt, { sessionId: this.sessionId, prompt })
+      .then(response => { turn.responses.set(input.sourceId, response); }, error => { turn.error ??= error; })
+      .finally(() => {
+        turn.pending--;
+        if (!turn.pending) this.#settle(turn);
+      });
+  }
+
+  #uncertain(turn: Turn, message: string, cause?: unknown): AgyUncertainError {
+    return this.#fault ??= new AgyUncertainError(this.sessionId, [...turn.sources], [...turn.responses.keys()],
+      message, cause === undefined ? undefined : { cause });
+  }
+
+  #settle(turn: Turn): void {
+    if (this.#turn !== turn) return;
+    this.#turn = undefined;
+    turn.abort.abort();
+    if (turn.error !== undefined) {
+      const rejection = turn.error instanceof RequestError
+        && [-32601, -32602, -32000, -32002].includes(turn.error.code)
+        && turn.sources.length === 1 && !turn.text && !turn.lastText && !turn.tools.size;
+      turn.done.reject(rejection ? turn.error : this.#uncertain(turn, "AGY submission has no complete native settlement", turn.error));
+      return;
+    }
+    const responses = turn.sources.map(source => turn.responses.get(source)!);
+    turn.done.resolve({
+      sessionId: this.sessionId, turnId: turn.id, sourceId: turn.sourceId,
+      acceptedSourceIds: [...turn.sources],
+      stopReason: responses.findLast(response => response.stopReason !== "end_turn")?.stopReason ?? "end_turn",
+      text: (turn.text || turn.lastText).trim(),
+    });
+  }
+
+  async cancel(): Promise<AgyPromptResult | null> {
+    const turn = this.#turn;
+    if (!turn) return null;
+    turn.abort.abort();
+    try {
+      return await bounded((async () => {
+        await this.#connection.agent.notify(methods.agent.session.cancel, { sessionId: this.sessionId });
+        return await turn.done.promise;
+      })(), 15_000, "AGY cancellation has not reached a native terminal response");
+    } catch (error) {
+      throw this.#uncertain(turn, "AGY cancellation is unconfirmed", error);
+    }
+  }
+
+  async setConfigOption(id: string, value: string | boolean): Promise<SessionConfigOption[]> {
+    this.#ready();
+    const option = this.#configOptions.find(option => option.id === id);
+    const allowed = option?.type === "boolean" ? typeof value === "boolean"
+      : option?.type === "select" && typeof value === "string"
+        && option.options.some(choice => "group" in choice
+          ? choice.options.some(candidate => candidate.value === value) : choice.value === value);
+    if (!allowed) throw new Error("AGY configuration value was not advertised by this session");
+    const selection = typeof value === "boolean" ? { type: "boolean" as const, value } : { value };
+    const response = await bounded(this.#connection.agent.request(methods.agent.session.setConfigOption, {
+      sessionId: this.sessionId, configId: id, ...selection,
+    }), 10_000, "AGY configuration change was not confirmed").catch(error => {
+      if (error instanceof RequestError && [-32601, -32602, -32000, -32002].includes(error.code)) throw error;
+      throw this.#fault ??= new AgyUncertainError(this.sessionId, this.#turn?.sources ?? [],
+        [...this.#turn?.responses.keys() ?? []], "AGY configuration change is unconfirmed", { cause: error });
+    });
+    this.#configOptions = response.configOptions;
+    this.options.onEvent?.({ type: "config", sessionId: this.sessionId, configOptions: this.configOptions });
+    if (this.#configOptions.find(option => option.id === id)?.currentValue !== value)
+      throw new Error("AGY did not confirm the selected configuration value");
+    return this.configOptions;
+  }
+
+  async #permission(request: RequestPermissionRequest, signal: AbortSignal): Promise<RequestPermissionResponse> {
+    const turn = this.#turn;
+    if (this.#opening || this.#closing || request.sessionId !== this.sessionId || !turn || !this.options.onPermission)
+      return { outcome: { outcome: "cancelled" } };
+    const lifetime = AbortSignal.any([signal, turn.abort.signal, this.#lifetime.signal]);
+    if (lifetime.aborted) return { outcome: { outcome: "cancelled" } };
+    const cancelled = Promise.withResolvers<null>();
+    const abort = () => cancelled.resolve(null);
+    lifetime.addEventListener("abort", abort, { once: true });
+    try {
+      const selected = await Promise.race([
+        this.options.onPermission({ ...request, sourceId: turn.sourceId, turnId: turn.id, signal: lifetime }),
+        cancelled.promise,
+      ]);
+      if (lifetime.aborted || this.#turn !== turn || selected === null)
+        return { outcome: { outcome: "cancelled" } };
+      if (!request.options.some(option => option.optionId === selected))
+        throw new Error("AGY permission option was not offered by the native request");
+      return { outcome: { outcome: "selected", optionId: selected } };
+    } finally { lifetime.removeEventListener("abort", abort); }
+  }
+
+  #progress(turn: Turn): void {
+    const text = turn.text.trim();
+    turn.text = "";
+    if (!text) return;
+    turn.lastText = text;
+    this.options.onEvent?.({ type: "progress", sessionId: this.sessionId, sourceId: turn.sourceId, turnId: turn.id, text });
+  }
+
+  #activity(turn: Turn, text: string): void {
+    if (!text || text === turn.lastActivity) return;
+    turn.lastActivity = text;
+    this.options.onEvent?.({ type: "activity", sessionId: this.sessionId, sourceId: turn.sourceId, turnId: turn.id, text });
+  }
+
+  #update(notification: SessionNotification): void {
+    if (notification.sessionId !== this.sessionId) return;
+    const update = notification.update;
+    if (update.sessionUpdate === "config_option_update") {
+      this.#configOptions = update.configOptions;
+      if (!this.#opening) this.options.onEvent?.({ type: "config", sessionId: this.sessionId, configOptions: this.configOptions });
+    }
+    const turn = this.#turn;
+    if (this.#opening || !turn) return;
+    switch (update.sessionUpdate) {
+      case "agent_message_chunk":
+        if (update.content.type !== "text") return;
+        if (update.messageId && turn.messageId && update.messageId !== turn.messageId) this.#progress(turn);
+        turn.messageId = update.messageId ?? turn.messageId;
+        turn.text += update.content.text;
+        break;
+      case "tool_call": case "tool_call_update": {
+        this.#progress(turn);
+        const prior = turn.tools.get(update.toolCallId);
+        const tool = { title: update.title ?? prior?.title ?? "Tool", status: update.status ?? prior?.status };
+        turn.tools.set(update.toolCallId, tool);
+        this.#activity(turn, tool.status ? `${tool.title}: ${tool.status}` : tool.title);
+        break;
+      }
+      case "plan":
+        this.#progress(turn);
+        this.#activity(turn, update.entries.filter(entry => entry.status === "in_progress").map(entry => entry.content).join("; "));
+        break;
+    }
+  }
+
+  close(): Promise<void> {
+    return this.#closing ??= this.#close();
+  }
+
+  async #close(): Promise<void> {
+    try {
+      if (this.#turn) await this.cancel();
+      if (this.sessionId && !this.#connection.signal.aborted && this.#capabilities.sessionCapabilities?.close)
+        await bounded(this.#connection.agent.request(methods.agent.session.close, { sessionId: this.sessionId }),
+          5_000, "AGY session close was not confirmed");
+    } finally {
+      this.#lifetime.abort();
+      this.#connection.close();
+      this.#child.stdin.end();
+      try { await bounded(this.exited, 1_000, "AGY process has not exited"); }
+      catch {
+        this.#child.kill("SIGTERM");
+        try { await bounded(this.exited, 5_000, "AGY process has not exited"); }
+        catch {
+          this.#child.kill("SIGKILL");
+          await bounded(this.exited, 5_000, "AGY process exit could not be confirmed");
+        }
+      }
+    }
+  }
+}

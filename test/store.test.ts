@@ -76,6 +76,49 @@ test("settlement and one source-bound answer commit atomically and remain durabl
   expect(() => reopened.queueOutput({ id: "request:answer", sourceId: input.id, route, text: "Replacement" })).toThrow();
 });
 
+test("HEAD continuity reuses bounded visible owner exchanges without crossing routes or reviving work", () => {
+  const { store, path } = fixture();
+  const answer = (id: string, options: { route?: Route; original?: boolean; sent?: boolean;
+    state?: "done" | "uncertain"; control?: boolean; long?: boolean; agy?: boolean } = {}) => {
+    const input = { ...inbound(id), route: options.route ?? route, text: options.long ? "O".repeat(1500) : `owner ${id}` };
+    store.receive(input, "main", options.original === false ? { [`activity-source:${id}`]: "omp" } : { [`user-source:${id}`]: "true" });
+    store.submit(id, `native-${id}`, 0);
+    if (options.agy) store.setMeta(`agy:request:${id}`, JSON.stringify({ sessionId: "agy-session", generation: 0, requestId: `native-${id}` }));
+    const outputId = `${id}:${options.control ? "head-control" : "answer"}`;
+    store.settle(id, options.state ?? "done", { id: outputId, text: options.long ? "H".repeat(1500) : `head ${id}` });
+    if (options.sent !== false) { store.claimOutput(outputId); store.finishOutput(outputId, "sent", `remote-${id}`); }
+  };
+  answer("omp");
+  answer("agy", { agy: true });
+  answer("internal", { original: false });
+  answer("control", { control: true });
+  answer("unsent", { sent: false });
+  answer("uncertain", { state: "uncertain" });
+  answer("other-owner", { route: { ...route, authorityId: "someone-else" } });
+  answer("other-thread", { route: { ...route, threadId: "another-thread" } });
+  answer("other-topic", { route: { ...route, topicId: "another-topic" } });
+  store.receive(inbound("current"), "main", { "user-source:current": "true" });
+  answer("later");
+  const expected: ReturnType<Store["recentHeadConversation"]> = [
+    { sourceId: "omp", engine: "omp", owner: "owner omp", head: "head omp" },
+    { sourceId: "agy", engine: "agy", owner: "owner agy", head: "head agy" },
+  ];
+  expect(store.recentHeadConversation("current")).toEqual(expected);
+  expect(store.recentHeadConversation("internal")).toEqual([]);
+  expect(store.recentHeadConversation("missing")).toEqual([]);
+  expect(store.input("current")?.state).toBe("pending");
+  expect(store.input("uncertain")?.state).toBe("uncertain");
+  for (let i = 0; i < 8; i++) answer(`long-${i}`, { long: true, agy: i === 7 });
+  store.receive(inbound("next"), "main", { "user-source:next": "true" });
+  store.close();
+  const reopened = open(path);
+  expect(reopened.recentHeadConversation("current")).toEqual(expected);
+  const bounded = reopened.recentHeadConversation("next");
+  expect(bounded.map(item => item.sourceId)).toEqual(["long-2", "long-3", "long-4", "long-5", "long-6", "long-7"]);
+  expect(bounded.every(item => item.owner.length === 1000 && item.head.length === 1000)).toBe(true);
+  expect(bounded.at(-1)?.engine).toBe("agy");
+});
+
 test("delivery recovery preserves sent receipts and quarantines ambiguity without replay", () => {
   const { store, path } = fixture();
   store.receive(inbound("running"), "main");

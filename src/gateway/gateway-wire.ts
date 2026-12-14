@@ -1,4 +1,4 @@
-import type { DialogResponse, GatewayRestartNotice, GatewayRestartRecord, HistoryPlatform, Inbound, Route } from "../contracts";
+import type { AgentEngine, DialogResponse, GatewayRestartNotice, GatewayRestartRecord, HistoryPlatform, Inbound, Route } from "../contracts";
 import type { HeadRotation } from "../runtime/head-rotation";
 import type { ManagedUlwStatus } from "../omp/managed-super";
 import type { GroupRequest } from "../group/group-policy";
@@ -22,12 +22,14 @@ export type GatewayStatus = {
     readonly stopping: boolean;
   };
   readonly head: {
+    readonly engine?: AgentEngine;
+    readonly sessionId?: string;
     readonly pid: number | null;
     readonly ready: boolean;
     readonly connected: boolean;
     /** Verified by this Host's root session at startup, not the next-launch package. */
     readonly loadedSuperkitPath?: string | null;
-    readonly socketPath: string;
+    readonly socketPath?: string;
     readonly error: string | null;
     readonly initialization?: HeadInitialization;
     readonly rotation?: Pick<HeadRotation, "id" | "replacementSessionId"> & {
@@ -37,6 +39,14 @@ export type GatewayStatus = {
     readonly hibernation?: Pick<HeadRotation, "id" | "stage"> & {
       readonly sessionId: string;
     };
+  };
+  readonly coordinator?: {
+    readonly coordinatorPid?: number;
+    readonly ready: boolean;
+    readonly engine?: AgentEngine;
+    readonly sessionId?: string;
+    readonly pid?: number | null;
+    readonly busy?: boolean;
   };
   readonly ulw?: ManagedUlwStatus;
   readonly restart?: Omit<GatewayRestartRecord, "sessionFile">;

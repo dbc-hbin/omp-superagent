@@ -92,11 +92,11 @@ export interface RotationGuardEvent {
   readonly id: string;
   readonly mode: HeadLifecycleMode | undefined;
   readonly state: RotationNative;
-  readonly respond: (allowed: boolean) => void;
+  readonly respond: (allowed: boolean | Promise<boolean>) => void;
 }
 
 export interface HeadSleepProbeReadyEvent {
-  readonly respond: (ready: boolean) => void;
+  readonly respond: (ready: boolean | Promise<boolean>) => void;
 }
 
 export function readHeadRotation(encoded: string | null): HeadRotation | null {

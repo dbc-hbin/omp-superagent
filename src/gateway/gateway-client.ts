@@ -2,7 +2,7 @@ import type { IncomingMessage } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Config } from "../config/config";
 import { createHash } from "node:crypto";
-import type { Approval, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, GatewayRestartRecord, GatewayRestartRequest, Inbound, InboundAttachmentBatch, InboundAttachmentReceipt, MessageActivity, MessageReference, Messenger, OutputRecord, Route, ThreadInfo, ThreadUpdate } from "../contracts";
+import type { AgentEngine, Approval, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, GatewayRestartRecord, GatewayRestartRequest, Inbound, InboundAttachmentBatch, InboundAttachmentReceipt, MessageActivity, MessageReference, Messenger, OutputRecord, Route, ThreadInfo, ThreadUpdate } from "../contracts";
 import { validDiscordNameMessage, validDiscordPeerMessage } from "../contracts";
 import { DeliveryError } from "../messaging/delivery";
 import {
@@ -13,9 +13,15 @@ import type { GatewayReceipt, QueuedEvent } from "./gateway-wire";
 import type { GroupReply } from "../group/group-policy";
 import type { DiscordPresenceStatus, MessengerPresenceRequest, SlackContext, SlackContextRequest, SlackPurposeNote, SlackPurposeRequest } from "../contracts";
 
+export type GatewayHeadEngineSelection =
+  | { engine: "omp"; pid: number; sessionId: string; sessionFile: string; socketPath: string }
+  | { engine: "agy" };
+
 export interface GatewayHeadMessenger extends Messenger {
   assertRoute(route: Route, purpose?: "history" | "bound-work"): Promise<void>;
   requestRestart(request: GatewayRestartRequest): Promise<GatewayRestartRecord>;
+  switchHeadEngine(engine: AgentEngine): Promise<GatewayHeadEngineSelection>;
+  reannounceReady(): Promise<void>;
 }
 
 function retryableHandshake(error: unknown): boolean {
@@ -64,6 +70,13 @@ class GatewayMessenger implements GatewayHeadMessenger {
 
   private markReady(expectedSocket: GatewaySocketIdentity): Promise<void> {
     return gatewayCall(this.socketPath, "/ready", {}, { ...this.options(), expectedSocket, signal: this.detach.signal });
+  }
+
+  async reannounceReady(): Promise<void> {
+    const events = this.events;
+    if (this.stopped || !this.intakeReady || !events)
+      throw new DeliveryError("Gateway event stream is not ready", "rejected");
+    await this.markReady(events.socket);
   }
 
   async start(handlers: Parameters<Messenger["start"]>[0]): Promise<void> {
@@ -234,6 +247,7 @@ class GatewayMessenger implements GatewayHeadMessenger {
     return this.effect("sendGroup", [reply], stableEffectId(["group-reply", reply.sourceId, reply.outcome]));
   }
   requestRestart(request: GatewayRestartRequest): Promise<GatewayRestartRecord> { return this.call("/restart", request); }
+  switchHeadEngine(engine: AgentEngine): Promise<GatewayHeadEngineSelection> { return this.call("/head/engine", { engine }); }
   send(output: OutputRecord): Promise<string> {
     const { resultAttachment } = output;
     if (!resultAttachment) return this.effect("send", [output]);

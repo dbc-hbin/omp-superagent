@@ -5,7 +5,7 @@
 <h1 align="center">omp-superagent</h1>
 
 <p align="center">
-  <strong>One OMP head in your messenger. Independent sessions for work that needs its own context.</strong>
+  <strong>One OMP or AGY head in your messenger. Independent sessions for work that needs its own context.</strong>
 </p>
 
 <p align="center">
@@ -33,9 +33,9 @@
 
 ## What it does
 
-- **Work directly or split by topic.** Talk to HEAD in the main conversation or a work thread. HEAD coordinates lanes with their own repository, OMP session, and model, and relays their progress and results in the work topic.
-- **Keep chat connected without keeping a model busy.** The Gateway persists intake and manages HEAD's lifecycle. OMP still owns sessions, tools, authentication, and approvals; no core fork is required.
-- **Run lanes locally or on an [enrolled SSH worker](#add-a-remote-worker)**, reached through a dedicated forced-command key or your ordinary SSH login (such as Tailscale SSH). All configured owners are treated as one trusted operator. This is not a multitenant service or an OS sandbox.
+- **Work directly or split by topic.** Talk to HEAD in the main conversation or a work thread. Choose OMP or Antigravity (AGY) for HEAD and individual lanes. Each lane keeps its own repository, native session, and model; HEAD relays its progress and results in the work topic.
+- **Keep chat connected without keeping a model busy.** Gateway persists intake and owns one coordinator plus HEAD's lifecycle. The selected stock OMP or AGY engine owns native sessions, tools, authentication, and execution. Switching HEAD preserves the coordinator and existing lanes.
+- **Run lanes locally or on an [enrolled SSH worker](#add-a-remote-worker).** AGY lanes are currently local; OMP lanes support local and SSH execution, through a dedicated forced-command key or your ordinary SSH login (such as Tailscale SSH). All configured owners are treated as one trusted operator. This is not a multitenant service or an OS sandbox.
 
 ## Architecture
 
@@ -51,6 +51,8 @@
 **Already installed?** Follow the [update procedure](docs/OPERATIONS.en.md#update-an-existing-installation): capture live owners, stop the verified processes before replacing files, and restart only previously running Gateways using the upgraded CLI. A shutdown ACK alone is not enough.
 
 Use macOS or Linux (arm64 or x64) and [Bun 1.4.4+](https://bun.sh). Superagent uses the [stock `omp`](https://github.com/can1357/oh-my-pi#install) already on your `PATH`; it does not install or pin the OMP CLI. Authenticate your model provider in OMP.
+
+To select AGY, install `agy` on the same runtime's `PATH` and authenticate through its native CLI. Superagent uses the [public ACP interface](https://antigravity.google/docs/cli/acp/). See the [OMP and AGY implementation](docs/design/agy-engines.md) for supported behavior and recovery limits.
 
 ```sh
 bun add --global --trust omp-superagent
@@ -87,15 +89,21 @@ omp-sa status --config ./config.local.json
 | --- | --- |
 | Start or continue work | Send a request in chat; follow up in the same work topic. |
 | Ask the global HEAD | `/head <request>` |
+| Switch HEAD engine | `/head omp` or `/head agy` — queued until HEAD reaches an idle, unambiguous boundary. |
+| Request an AGY lane | Explicitly ask for an “AGY lane” in the original request. New lanes otherwise default to OMP. |
 | Choose an exact workspace | Put `cwd: /absolute/path` on the first line. |
 | Start a separate topic | `/new <request>` |
 | Inspect or pause work | `/status` shows HEAD and the bound lane. `/stop` prioritizes HEAD work on this route; `/stop <lane-id>` pauses that lane. Use `/resume` to continue a paused lane. |
 
 Use `/help` for commands. See the [operations guide](docs/OPERATIONS.en.md#4-commands-and-daily-use) for model selection, usage resets, approvals, scheduling, and safe shutdown. [Discord voice](docs/discord-voice.md) (Korean guide) is optional and off by default.
 
+AGY `/model` and `/effort` use the options advertised by its native session. OMP presets, `/fast`, manual `/compact`, and messenger `/restart` are OMP-only. With AGY HEAD, use operator `stop` and `start` after work settles to reopen its saved session. Reconnection or engine switching never automatically repeats an uncertain request.
+
+AGY can return result files using the original owner's attachment directive. The packaged OMP memory service is unavailable under AGY HEAD; it does not launch another OMP HEAD for memory. Restricted internal PR/failure notices use the existing report path, and internal lane questions reach the owner on their original choice card.
+
 ## Add a remote worker
 
-Follow the [SSH worker enrollment guide](docs/OPERATIONS.en.md#add-a-remote-worker). Only HEAD needs messenger credentials.
+Follow the [SSH worker enrollment guide](docs/OPERATIONS.en.md#add-a-remote-worker). Gateway uses messenger credentials; lane and remote-worker environments exclude those tokens.
 
 ## Documentation & credits
 

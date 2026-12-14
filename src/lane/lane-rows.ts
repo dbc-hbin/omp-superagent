@@ -51,7 +51,8 @@ export function laneData({ remote: _placement, ...lane }: Lane): string {
 
 export function toLane(row: LaneRow): Lane {
   const { remote: _placement, ...lane } = JSON.parse(row.data) as Lane;
-  return { ...lane, ...(row.remote == null ? {} : { remote: parseRemote(row.remote, lane.id) }),
+  if (lane.engine !== undefined && lane.engine !== "omp" && lane.engine !== "agy") throw new Error("Invalid durable lane engine");
+  return { ...lane, engine: lane.engine ?? "omp", ...(row.remote == null ? {} : { remote: parseRemote(row.remote, lane.id) }),
     model: lane.model ?? null, modelReason: lane.modelReason ?? null,
     modelPreset: lane.modelPreset ?? null, modelPresetSnapshot: lane.modelPresetSnapshot ?? null };
 }

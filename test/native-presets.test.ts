@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 
 const root = process.env.OMP_NATIVE_PRESET_TEST_ROOT;
 if (!root) {
@@ -40,17 +41,38 @@ if (!root) {
     await Promise.all([fs.mkdir(agentDir), fs.mkdir(cwd)]);
     const config = path.join(agentDir, "config.yml"), auth = path.join(agentDir, "auth.json");
     const routedSelector = "openrouter/z-ai/glm-4.7@cerebras:high";
-    const original = JSON.stringify({ customFixture: { untouched: true }, memory: { backend: "off" }, modelRoles: { slow: routedSelector },
-      modelPresets: { routed: { modelRoles: { default: routedSelector } } } });
+    const modelSelector = `${model.provider}/${model.id}`;
+    const original = JSON.stringify({ customFixture: { untouched: true }, memory: { backend: "off" },
+      modelRoles: { default: routedSelector, slow: routedSelector, judge: modelSelector },
+      modelPresets: { routed: { modelRoles: { default: routedSelector } },
+        inherited: { modelRoles: { slow: null } }, cleared: { modelRoles: { default: null, slow: null } },
+        blocked: { modelRoles: { default: "@slow", slow: null } },
+        aliased: { modelRoles: { default: "@slow", slow: routedSelector }, defaultThinkingLevel: "high" } } });
     await fs.writeFile(config, original);
     await fs.writeFile(auth, "private test sentinel", { mode: 0o600 });
     const settings = await Settings.loadReadOnly({ cwd, agentDir });
     try {
       const manager = new NativePresetManager(settings, async () => [model, routed], () => true);
-      await manager.inspect();
+      const inspection = await manager.inspect();
+      expect(inspection.presets.find(preset => preset.name === "inherited")?.modelRoles).toEqual({ slow: null });
       expect((await manager.resolve("routed")).snapshot.modelRoles.default).toBe(routedSelector);
+      const inherited = await manager.resolve("inherited");
+      expect(inherited.model).toEqual({ provider: routed.provider, id: routed.id });
+      expect(inherited.snapshot.modelRoles).toEqual({ default: routedSelector, judge: modelSelector });
+      const cleared = await new NativePresetManager(settings, async () => [model], () => true).resolve("cleared");
+      expect(cleared.snapshot.modelRoles).toEqual({ default: modelSelector, judge: modelSelector });
+      await expect(manager.resolve("blocked")).rejects.toThrow("Default model selector");
       expect(await fs.readFile(config, "utf8")).toBe(original);
       expect(await Bun.file(getAgentDbPath(agentDir)).exists()).toBe(false);
+      const overlayFile = path.join(root, "preset-overlay.yml");
+      await fs.writeFile(overlayFile, JSON.stringify({ modelRoles: { slow: modelSelector }, defaultThinkingLevel: "low" }));
+      const overlaid = await Settings.loadReadOnly({ cwd, agentDir, configFiles: [overlayFile] });
+      try {
+        const selection = await new NativePresetManager(overlaid, async () => [model, routed], () => true).resolve("aliased");
+        expect(selection.model).toEqual({ provider: model.provider, id: model.id });
+        expect(selection.snapshot.modelRoles.slow).toBe(modelSelector);
+        expect(selection.snapshot.defaultThinkingLevel).toBe(Effort.Low);
+      } finally { overlaid.cancelPendingSaves(); }
       const metadata = new Map<string, string>();
       const receipts = { getMeta: (key: string) => metadata.get(key) ?? null,
         setMeta: (key: string, value: string) => { metadata.set(key, value); } };
@@ -79,6 +101,9 @@ if (!root) {
         expect(await manager.syncRoles(receipts, () => true)).toBe("applied");
       }
       expect((await manager.resolve("high")).snapshot.modelRoles.default).toBe(manualSelector);
+      expect(await manager.persistSelection(cleared)).toEqual(cleared.snapshot);
+      expect(Bun.YAML.parse(await fs.readFile(config, "utf8")))
+        .toHaveProperty("modelRoles", { default: modelSelector, judge: modelSelector });
     } finally { settings.cancelPendingSaves(); AgentStorage.close(); }
 
     const repair = path.join(root, "repair"), overlay = path.join(root, "owner-overlay.yml");
