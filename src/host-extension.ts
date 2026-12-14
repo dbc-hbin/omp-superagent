@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { Value } from "@sinclair/typebox/value";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import type { UnitScope } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
+import type { UnitScope, UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgContinueShortcuts } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -21,7 +21,8 @@ import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-l
 import { SESSION_ACTIVATION_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { isSessionSettled } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import { readCompletionProof } from "./omp/head-completion-index";
-import { HostChannel, LANE_MODEL_PROMOTION_RECEIPT, PR_REVIEW_GITHUB_ENV, PR_REVIEW_SYSTEM_PROMPT, indexServiceCompletions, serviceGenerationKey, terminalService, type FastModeState, type Frame, type ServiceUnit } from "./omp/host-protocol";
+import { listServiceUnits } from "./omp/host-services";
+import { HostChannel, LANE_MODEL_PROMOTION_RECEIPT, PR_REVIEW_GITHUB_ENV, PR_REVIEW_SYSTEM_PROMPT, indexServiceCompletions, serviceGenerationKey, terminalService, type FastModeState, type Frame } from "./omp/host-protocol";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { MAX_RPC_REASSEMBLED_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { fitAbortAndRestoreQueueResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
@@ -46,7 +47,7 @@ import { WorkerResultAttachments } from "./worker/worker-result-attachments";
 import { attestWorkerCheckout, workerCheckoutPinSchema,
   type WorkerCheckoutPin, type WorkerCheckoutProof } from "./worker/worker-checkout";
 
-const serviceGeneration = ({ owner, id, generation, startedAt, restartCount }: ServiceUnit) =>
+const serviceGeneration = ({ owner, id, generation, startedAt, restartCount }: UnitSnapshot) =>
   ({ owner, id, generation, startedAt, restartCount });
 const serviceName = (value: unknown) => typeof value === "string" ? value.trim() || undefined : undefined;
 const serviceOwner = ({ agent, sessionManager }: ExtensionContext) => {
@@ -59,12 +60,9 @@ class DescendantOwnershipChanged extends Error {}
 // Root and subagent extension factories in one native process share this pipe owner.
 let ownerChannel: HostChannel | undefined;
 const serviceReservations = new Set<string>();
-async function observeServices(scope?: UnitScope, name?: string): Promise<ServiceUnit[]> {
+async function observeServices(scope?: UnitScope, name?: string): Promise<UnitSnapshot[]> {
   if (!ownerChannel || scope && scope.kind !== "project") throw new Error("No native service observation channel");
-  const response = await ownerChannel.request({ type: "list_service_units", projectDir: scope?.dir, serviceName: name });
-  const data = response.data as { units?: ServiceUnit[] } | undefined;
-  if (!response.success || !Array.isArray(data?.units)) throw new Error("Native service ownership is unavailable");
-  return data.units;
+  return listServiceUnits(scope?.dir, name);
 }
 
 /** Runs inside the installed native host. All native objects come from injected pi.pi. */
@@ -72,6 +70,12 @@ export default function hostExtension(pi: ExtensionAPI): void {
   const socketPath = process.env.OMP_SUPERAGENT_NATIVE_SOCKET;
   const configPath = process.env.OMP_SUPERAGENT_HOST_CONFIG;
   if (!socketPath || !configPath) return;
+  // Honor stock OMP's explicit daemon setting; otherwise share its prepared SDK default.
+  if (!process.env.OMP_DAEMON_DIR) {
+    const directory = process.env.OMP_SUPERAGENT_DEFAULT_DAEMON_DIR;
+    if (!directory) throw new Error("Native daemon directory was not prepared");
+    process.env.OMP_DAEMON_DIR = directory;
+  }
   const goalEnabled = lookupSetting("goal.enabled");
   if (!goalEnabled) throw new Error("Installed OMP lacks the public goal.enabled setting");
   let context: ExtensionContext | undefined;
@@ -400,7 +404,10 @@ export default function hostExtension(pi: ExtensionAPI): void {
       || terminalService(unit.state) && !byOwner.get(String(unit.owner))?.hasCompletion(unit));
     if (drain) {
       const refreshed = await scopedServices();
-      if (!isDeepStrictEqual(services, refreshed))
+      // Output counters and leases are not changes to the observed lifecycle.
+      const lifecycle = (unit: UnitSnapshot) => [serviceGeneration(unit), unit.key, unit.state,
+        unit.exitedAt, unit.pids, unit.supervised];
+      if (!isDeepStrictEqual(services.map(lifecycle), refreshed.map(lifecycle)))
         throw new Error("Native services changed while their durable completion evidence was drained");
     }
     assertSameRoot(identity);

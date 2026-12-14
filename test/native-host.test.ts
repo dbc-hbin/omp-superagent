@@ -6,7 +6,7 @@ import { nativeDisabledProviders } from "./fixtures/native-extension";
 import { stopHostFixtures, waitForFixtureProcessExit } from "./fixtures/host-fixture-processes";
 import { nativeTestUlwPackage } from "./fixtures/native-command";
 import { offlineMnemopi } from "./fixtures/native-memory";
-import { fixtureManagedUlw, nativeRuntimeFixture, within, writeNativeSettings } from "./fixtures/native-subprocess";
+import { fixtureManagedUlw, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./fixtures/native-subprocess";
 
 const nativeTest = process.env.OMP_SUPERAGENT_NATIVE_TEST === "1" ? test : test.skip;
 
@@ -26,18 +26,24 @@ function notification(frame: HostFrame) {
   }
 }
 
-nativeTest("native approval survives transport reconnect and accepts its original answer exactly once", async () => {
+nativeTest("native approval reconnects once and resident SDK inventory stays fresh and bounded", async () => {
   const { command, root, env, agentDir } = await nativeRuntimeFixture("osn-");
   const cwd = path.join(root, "workspace");
   await fs.mkdir(cwd, { mode: 0o700 });
+  const daemonDir = path.join(root, "project-daemon");
   await writeNativeSettings(agentDir, JSON.stringify({ ...offlineMnemopi, disabledProviders: nativeDisabledProviders }));
   const socketPath = path.join(root, "run", "host.sock"), sessionFile = path.join(root, "sessions/main/session.jsonl");
   const connections: HostConnection[] = [];
+  const { processStartTime } = await import("@oh-my-pi/pi-coding-agent/daemon/children");
+  let daemon: { pid: number; start: number } | undefined;
+  const signalDaemon = (signal: NodeJS.Signals) => {
+    if (daemon && processStartTime(daemon.pid) === daemon.start) process.kill(daemon.pid, signal);
+  };
   let succeeded = false;
   try {
     const child = await startHost({ command, socketPath, sessionFile, cwd,
       extensionPath: path.join(import.meta.dir, "fixtures/native-extension.ts"), logPath: path.join(root, "native.log"),
-      env: { ...env, OMP_TEST_HOST_FIXTURE_ROOT: root, OMP_SUPERAGENT_ROLE: "lane" },
+      env: { ...env, OMP_DAEMON_DIR: daemonDir, OMP_TEST_HOST_FIXTURE_ROOT: root, OMP_SUPERAGENT_ROLE: "lane" },
       managedUlwPath: nativeTestUlwPackage() ?? fixtureManagedUlw,
       model: "socket-host-smoke/local", subagentConcurrency: 1 });
     const first = await HostConnection.connect(socketPath);
@@ -69,11 +75,46 @@ nativeTest("native approval survives transport reconnect and accepts its origina
     const completion = observe(second, frame => frame.type === "prompt_result" && frame.id === "checkpoint");
     try {
       expect(await second.request({ type: "prompt", message: "/fixture-state after-answer" }, "checkpoint")).toMatchObject({ success: true });
-      expect(notification(await checkpoint.promise)).toMatchObject({
+      const observed = notification(await checkpoint.promise);
+      expect(observed).toMatchObject({
         agentStarts: 0, networkAttempts: 0, answers: [expect.objectContaining({ token: "original-token", confirmed: true })],
       });
+      expect(observed.daemon.directory).toBe(daemonDir);
+      expect(Number.isSafeInteger(observed.daemon.pid)).toBe(true);
+      expect(observed.daemon.pid).toBeGreaterThan(1);
+      const info = await fs.stat(daemonDir);
+      const uid = process.getuid?.();
+      if (uid === undefined) throw new Error("The native daemon fixture requires a Unix owner identity");
+      expect({ uid: info.uid, mode: info.mode & 0o777 }).toEqual({ uid, mode: 0o700 });
+      const start = processStartTime(observed.daemon.pid);
+      if (start === undefined) throw new Error("The native fixture daemon process is unavailable");
+      daemon = { pid: observed.daemon.pid, start };
       expect(await completion.promise).toMatchObject({ status: "completed", agentInvoked: false, sessionSettled: true });
     } finally { checkpoint.cancel(); completion.cancel(); }
+    const service = observe(second, frame => frame.type === "tool_execution_end" && frame.toolCallId === "native-inventory-service");
+    const serviceReply = observe(second, frame => frame.type === "prompt_result" && frame.id === "service");
+    try {
+      expect(await second.request({ type: "prompt", message: "[fixture-inventory-service]" }, "service"))
+        .toMatchObject({ success: true });
+      expect(await service.promise).toMatchObject({ isError: false });
+      expect(await second.client.getState()).toMatchObject({ hasOwnedRunningWork: true });
+      await fs.writeFile(path.join(cwd, ".native-inventory-release"), "", { mode: 0o600 });
+      expect(await serviceReply.promise).toMatchObject({ status: "completed" });
+      await waitForNativeCondition(async () => {
+        const state = await second.client.getState().catch(error => {
+          if (error instanceof Error && error.message ===
+            "Native owned work cannot be authoritatively established; residency remains held") return undefined;
+          throw error;
+        });
+        return state?.isSettled === true && state.hasOwnedRunningWork === false;
+      }, 10_000, "Native service completion did not settle");
+    } finally { service.cancel(); serviceReply.cancel(); }
+    signalDaemon("SIGSTOP");
+    try {
+      const unavailable = await within(second.client.getState().catch(() => undefined), 15_000, "Inventory deadline was not enforced");
+      expect(unavailable?.hasOwnedRunningWork).toBeUndefined();
+    } finally { signalDaemon("SIGCONT"); }
+    expect(await second.client.getState()).toMatchObject({ isSettled: true, hasOwnedRunningWork: false });
     const journal = await second.request({ type: "get_entries" });
     expect(journal).toMatchObject({ command: "get_entries", success: true });
     if (!journal.success || journal.command !== "get_entries") throw new Error("Native journal is unavailable");
@@ -87,8 +128,11 @@ nativeTest("native approval survives transport reconnect and accepts its origina
     });
     succeeded = true;
   } finally {
+    signalDaemon("SIGCONT");
     for (const connection of connections) await connection.close();
     await stopHostFixtures(root, path.join(root, "run"));
+    signalDaemon("SIGTERM");
+    if (daemon) await waitForFixtureProcessExit([daemon.pid]);
     if (succeeded) await fs.rm(root, { recursive: true, force: true });
     else console.error(`Native approval fixture retained: ${root}`);
   }

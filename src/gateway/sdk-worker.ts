@@ -72,32 +72,19 @@ export async function serve(factory: (config: any, peer: Peer) => Driver): Promi
 
 /** Bound SDK responses without logging credentials, URLs or provider response bodies. */
 export async function boundedFetch(url: string | URL, init: RequestInit = {}, lifetime?: AbortSignal): Promise<Response> {
-  const controller = new AbortController();
-  const signals = [init.signal, lifetime].filter(signal => signal != null);
-  const abort = () => controller.abort();
-  for (const signal of signals) {
-    if (signal.aborted) abort();
-    else signal.addEventListener("abort", abort, { once: true });
-  }
-  try {
-  const response = await fetch(url, { ...init, signal: controller.signal, redirect: "manual" });
-  const bytes: Uint8Array[] = [];
+  const signal = AbortSignal.any([init.signal, lifetime].filter(signal => signal != null));
+  const response = await fetch(url, { ...init, signal, redirect: "manual" });
   let length = 0;
-  const reader = response.body?.getReader();
-  if (reader) for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    length += value.byteLength;
-    if (length > 16 * 1024 * 1024) {
-      await reader.cancel();
-      throw new Error("Messenger SDK response exceeded its size bound");
-    }
-    bytes.push(value);
-  }
-  return new Response(Buffer.concat(bytes), { status: response.status, statusText: response.statusText, headers: response.headers });
-  } finally {
-    for (const signal of signals) signal.removeEventListener("abort", abort);
-  }
+  const body = response.body?.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      length += chunk.byteLength;
+      if (length > 16 * 1024 * 1024) throw new Error("Messenger SDK response exceeded its size bound");
+      controller.enqueue(chunk);
+    },
+  }));
+  // Read every status before exposing it: Slack consumes 429 headers without its body.
+  return new Response(body ? await new Response(body).arrayBuffer() : null,
+    { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
 export function testRoot(value: unknown): string | undefined {

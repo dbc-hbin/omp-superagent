@@ -1,5 +1,5 @@
 // Short-lived SDK operations. The Rust owner, not this process, owns native stdin and the reconnectable socket.
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { chmod, lstat, rename, writeFile } from "node:fs/promises";
 import type { RpcAbortAndRestoreQueueResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
@@ -142,16 +142,13 @@ async function run(operation: string | undefined, manifest: Manifest, input: unk
           && matchesNativeProfile(sdkNativeProfilePaths(), manifest.workerMemoryProfile))
           workerMemoryProfileBinding = { profile: manifest.workerMemoryProfile, discoveryEntry };
       }
-      return { toolsExplicitlySelected: parsed.tools !== undefined, noTools: parsed.noTools === true,
+      const { getDaemonDir } = await import("@oh-my-pi/pi-utils/dirs");
+      return { defaultDaemonDir: resolve(getDaemonDir()), toolsExplicitlySelected: parsed.tools !== undefined, noTools: parsed.noTools === true,
+        daemonClientModule: Bun.resolveSync("@oh-my-pi/pi-coding-agent/daemon/client", import.meta.dir),
         nativeProfileBinding, workerMemoryProfileBinding,
         replayableArgvHash: argv.argv[0] === "launch" && !stockReplayRefusal(parsed, options.sessionFile)
           ? launchArgvHash(launchArgs) : undefined,
         ...(options.prReviewOnly ? { emptyToolSelection } : {}) };
-    }
-    case "inventory": {
-      const { projectDir, serviceName } = input as { projectDir?: string; serviceName?: string };
-      const { listServiceUnits } = await import("./omp/host-services");
-      return { units: await listServiceUnits(projectDir ?? undefined, serviceName ?? undefined) };
     }
     case "fit": {
       const { id, restored, remaining, maxResponseBytes } = input as { id: string; restored: RpcAbortAndRestoreQueueResult;
@@ -229,7 +226,7 @@ try {
     process.stdout.write(`\nMANAGED_HEAD_RESUME ${JSON.stringify(result)}\n`);
   }
   else if (operation === "prepare") throw new Error("Session preparation follows launch discovery");
-  else if (operation === "inventory" || operation === "fit") {
+  else if (operation === "fit") {
     if (!path) throw new Error("Host manifest is required");
     const input = await Bun.stdin.json();
     const manifest: Manifest = await Bun.file(path).json();

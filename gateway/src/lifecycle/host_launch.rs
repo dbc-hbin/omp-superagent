@@ -88,6 +88,8 @@ struct DiscoveryProfilePaths {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Preparation {
+    default_daemon_dir: PathBuf,
+    daemon_client_module: PathBuf,
     tools_explicitly_selected: bool,
     no_tools: bool,
     native_profile_binding: Option<Value>,
@@ -413,6 +415,10 @@ impl<'a> PreparedHost<'a> {
         let discovered_profile = serde_json::to_value(discovered_profile)?;
         let payload = serde_json::to_vec(&manifest)?;
         let (deadline, flags) = launch_helper.prepare(&payload, START_TIMEOUT).await?;
+        ensure!(flags.default_daemon_dir.is_absolute() && flags.daemon_client_module.is_absolute(),
+            "Native preparation did not resolve its daemon SDK paths");
+        manifest["defaultDaemonDir"] = json!(flags.default_daemon_dir);
+        manifest["daemonClientModule"] = json!(flags.daemon_client_module);
         manifest["toolsExplicitlySelected"] = json!(flags.tools_explicitly_selected);
         manifest["replayableArgvHash"] = json!(flags.replayable_argv_hash);
         manifest["noTools"] = json!(flags.no_tools);

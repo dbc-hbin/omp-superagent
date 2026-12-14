@@ -1,4 +1,4 @@
-//! Native RPC state, authenticated peers, and bounded SDK inventory requests.
+//! Native RPC state and authenticated peers.
 
 use std::{
     collections::HashMap,
@@ -15,7 +15,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
     net::UnixStream,
     process::Command,
-    sync::{Semaphore, watch},
+    sync::watch,
     task::JoinHandle,
     time::timeout,
 };
@@ -35,8 +35,6 @@ pub(crate) use lifecycle::{Termination, report_worker_failure, run};
 #[cfg(test)]
 pub(crate) use lifecycle::bound_worker_cleanup;
 
-const INVENTORY_QUERIES: usize = 64;
-const INVENTORY_CONCURRENCY: usize = 8;
 const PEER_LIMIT: usize = 64;
 const NATIVE_PROFILE_ENV: &str = "OMP_SUPERAGENT_NATIVE_PROFILE";
 
@@ -48,6 +46,8 @@ struct Manifest {
     config_path: PathBuf,
     native_socket: PathBuf,
     helper_path: PathBuf,
+    default_daemon_dir: PathBuf,
+    daemon_client_module: PathBuf,
     tools_explicitly_selected: bool,
     no_tools: bool,
     #[serde(default)]
@@ -88,7 +88,6 @@ pub(crate) struct Owner {
     identity: OnceLock<Identity>,
     native_pid: u32,
     state: Mutex<State>,
-    inventory_slots: Semaphore,
 }
 
 struct Identity {
@@ -130,7 +129,6 @@ pub(crate) struct State {
     child_exited: bool,
     native_failed: bool,
     pub(crate) run_ordinal: u64,
-    inventory_waiters: usize,
 }
 
 struct WorkerResultPrompt {
@@ -221,15 +219,6 @@ pub(crate) struct ReplyVoice {
     pub(crate) claimable: bool,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct InventoryQuery {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    project_dir: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    service_name: Option<String>,
-}
-
 pub(crate) struct Helper {
     bun: OsString,
     script: PathBuf,
@@ -239,7 +228,6 @@ pub(crate) struct Helper {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Operation {
-    Inventory,
     Fit,
     Exit,
 }
@@ -247,7 +235,6 @@ pub(crate) enum Operation {
 impl Helper {
     pub(crate) async fn call(&self, operation: Operation, input: &impl Serialize) -> Result<Value> {
         let (name, message) = match operation {
-            Operation::Inventory => ("inventory", "Native service ownership is unavailable"),
             Operation::Fit => ("fit", "Native restored queue response is unavailable"),
             Operation::Exit => ("verify-exit", "Native exit journal is unavailable"),
         };
@@ -287,9 +274,7 @@ impl Helper {
             serde_json::from_slice(&output).map_err(|_| unavailable)
         };
         match operation {
-            // inventory_request already bounds the whole operation, including
-            // queueing, SDK startup and the daemon query.
-            Operation::Inventory | Operation::Exit => invoke.await,
+            Operation::Exit => invoke.await,
             Operation::Fit => timeout(REQUEST_TIMEOUT, invoke)
                 .await
                 .map_err(|_| unavailable)?,
@@ -709,51 +694,6 @@ impl Owner {
                 "data": {"claimed": claimed},
             }));
         }
-        self.inventory_request(frame, control)
-    }
-
-    fn inventory_request(self: &Arc<Self>, frame: Value, control: &Channel) -> Result<()> {
-        let (Some("list_service_units"), Some(id)) = (frame["type"].as_str(), frame["id"].as_str())
-        else {
-            return Ok(());
-        };
-        let query = InventoryQuery {
-            project_dir: frame["projectDir"].as_str().map(str::to_owned),
-            service_name: frame["serviceName"].as_str().map(str::to_owned),
-        };
-        {
-            let mut state = self.state()?;
-            if state.inventory_waiters >= INVENTORY_QUERIES {
-                return control.send(inventory_response(id, None));
-            }
-            state.inventory_waiters += 1;
-        }
-        let id = id.to_owned();
-        let owner = Arc::clone(self);
-        let control = control.clone();
-        tokio::spawn(async move {
-            let result = async {
-                let _slot = owner
-                    .inventory_slots
-                    .acquire()
-                    .await
-                    .map_err(|_| Error::Disconnected)?;
-                owner.helper.call(Operation::Inventory, &query).await
-            };
-            let inventory = tokio::select! {
-                () = control.closed() => None,
-                result = timeout(REQUEST_TIMEOUT, result) => match result {
-                    Ok(Ok(value)) if value["units"].is_array() => Some(value),
-                    _ => None,
-                }
-            };
-            let retired = owner.state().map(|mut state| {
-                state.inventory_waiters = state.inventory_waiters.saturating_sub(1);
-            });
-            if retired.is_err() || control.send(inventory_response(&id, inventory.as_ref())).is_err() {
-                control.close();
-            }
-        });
         Ok(())
     }
 
@@ -815,15 +755,6 @@ impl Owner {
             }
         });
         Ok(())
-    }
-}
-
-fn inventory_response(id: &str, data: Option<&Value>) -> Value {
-    if let Some(data) = data {
-        json!({"type": "response", "command": "list_service_units", "id": id, "success": true, "data": data})
-    } else {
-        json!({"type": "response", "command": "list_service_units", "id": id, "success": false,
-            "error": "Native service ownership is unavailable"})
     }
 }
 

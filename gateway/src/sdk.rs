@@ -116,8 +116,8 @@ impl Client {
         self.0.pending.lock().unwrap().insert(id, sender);
         let result = async {
             self.write(json!({"id":id,"method":method,"body":body})).await?;
-            let reply = receiver.await.map_err(|_| failure())?;
-            if reply["ok"] == true { Ok(reply["value"].clone()) } else { Err(reply["error"].clone()) }
+            let mut reply = receiver.await.map_err(|_| failure())?;
+            if reply["ok"] == true { Ok(reply["value"].take()) } else { Err(reply["error"].take()) }
         };
         let answer = tokio::time::timeout(Duration::from_secs(90), result).await.unwrap_or_else(|_| Err(failure()));
         self.0.pending.lock().unwrap().remove(&id);

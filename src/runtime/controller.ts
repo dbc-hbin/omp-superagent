@@ -16,7 +16,7 @@ import { codeHandledControl, headAdmissionCountsAsActivity, headHelp, headPreset
   readOnlyHeadCommand, usageResetHint, type HeadCommand } from "./head-commands";
 import { contextStatus, fastModes, fastModeStatus, headStatus, isEffortLevel, nativeStatus, selectableEfforts } from "./native-status";
 import type { PresenceAction } from "../contracts";
-import { deferredRecoveryCandidate, HEAD_MODEL_CONTROL, headRecoveryEffectsSettled, isRetiredScopeInput, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, routingConversation, validDiscordNameMessage, validDiscordPeerMessage, type HeadModelChange, type HeadPicker } from "../contracts";
+import { deferredRecoveryCandidate, HEAD_MODEL_CONTROL, isRetiredScopeInput, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, routingConversation, validDiscordNameMessage, validDiscordPeerMessage, type HeadModelChange, type HeadPicker } from "../contracts";
 import { authorizeRoute, credentialEnvNames, DEFAULT_HEAD_IDLE_MS, type Config, hostPaths, privateDirectory } from "../config/config";
 import { DeliveryError } from "../messaging/delivery";
 import { GroupAccess } from "../group/group-access";
@@ -1107,7 +1107,7 @@ export class Superagent {
         const quota = evidence.quotaFailure;
         quotaHold = true;
         if (!checkQuota || this.headUsageResetActive
-          || !headRecoveryEffectsSettled(this.store.headRecoveryEffects(input.id))) continue;
+          || !this.store.headRecoveryEffectsSettled(input.id)) continue;
         const stopBoundary = this.store.getMeta("head:stop-boundary");
         const signal = AbortSignal.any([this.stopSignal.signal, AbortSignal.timeout(15_000)]);
         // A failed or unavailable read is not a recovery signal. Native auth
@@ -1128,7 +1128,7 @@ export class Superagent {
           || this.store.getMeta(ownerKey) !== ownerRecord || !authorizeRoute(this.config, input.route)
           || held?.target !== "main" || held.state !== "uncertain" || held.requestId !== owner.requestId
           || held.generation !== owner.generation
-          || !headRecoveryEffectsSettled(this.store.headRecoveryEffects(input.id))) return;
+          || !this.store.headRecoveryEffectsSettled(input.id)) return;
         if (this.store.settle(input.id, "cancelled", { id: `${input.id}:quota-recovered`,
           text: "Codex 사용량 회복을 확인해 실패한 요청의 보류를 자동으로 해제했습니다. 원래 요청을 다시 실행하거나 완료로 처리하지 않았습니다." })) {
           this.nextHeadQuotaCheck = undefined;
@@ -1150,7 +1150,7 @@ export class Superagent {
       if (!evidence || !evidence.outcome || !Number.isSafeInteger(state.hostPid) || state.hostPid! <= 0) continue;
       if (this.store.inputs("main").some(member => (member.id === input.id
         || member.generation === owner.generation && owner.requestIds?.includes(member.requestId ?? ""))
-        && !headRecoveryEffectsSettled(this.store.headRecoveryEffects(member.id)))) continue;
+        && !this.store.headRecoveryEffectsSettled(member.id))) continue;
       if (!authorizeRoute(this.config, input.route)) continue;
       const openingId = this.store.getMeta(`steering-owner:${input.id}`);
       const joined = !!openingId && openingId !== input.id;
@@ -1192,7 +1192,7 @@ export class Superagent {
   private toolFreeHeadFailure(inputId: string, evidence: ReturnType<typeof headRecoveryEvidence>): boolean {
     return !!evidence?.toolFreeFailure
       && !evidence.quotaFailure
-      && headRecoveryEffectsSettled(this.store.headRecoveryEffects(inputId));
+      && this.store.headRecoveryEffectsSettled(inputId);
   }
 
   /**
@@ -1224,7 +1224,7 @@ export class Superagent {
     const proof = this.store.getMeta(`head:conversation-hold:${held.id}`);
     const verified = cursor === undefined ? proof !== null
       : proof === held.requestId || proof === JSON.stringify([held.requestId, cursor]);
-    return !verified || !headRecoveryEffectsSettled(this.store.headRecoveryEffects(held.id));
+    return !verified || !this.store.headRecoveryEffectsSettled(held.id);
   }
 
   private ownsSubmittedHeadTurn(head: Live): boolean {
@@ -8992,7 +8992,7 @@ export class Superagent {
         || this.store.input(input.id)?.state === "cancelled") return;
       toolFree = !!evidence?.settledToolFreeError && confirmed.hostPid === state.hostPid
         && this.recoveryIdle(confirmed, live.id) && !this.restartFence()
-        && headRecoveryEffectsSettled(this.store.headRecoveryEffects(input.id));
+        && this.store.headRecoveryEffectsSettled(input.id);
     }
     if (live.id === "main" && input && outcome === "error" && !result!.goalResume && admissions.length === 1) {
       let confirmed: RuntimeState | null = state;

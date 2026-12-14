@@ -72,6 +72,19 @@ async fn native_slack_revalidates_each_destination_and_preserves_read_rejections
     fixture.hub.effect("send", &[json!({"id":"restored","route":parent,"text":"restored"})]).await.unwrap();
     assert_eq!(fixture.state.posts.load(Ordering::Relaxed), 4);
     assert_eq!(fixture.state.card.lock().await["text"], "restored");
+    while fixture.traces.try_recv().is_ok() {}
+    fixture.state.hold_channel.add_permits(1);
+    fixture.state.api_overrides.lock().await.insert("chat.postMessage", (
+        StatusCode::TOO_MANY_REQUESTS, [("retry-after", "2")],
+        vec![b'x'; 16 * 1024 * 1024 + 1],
+    ).into_response());
+    let oversized = fixture.hub.effect("send",
+        &[json!({"id":"oversized-429","route":parent,"text":"bounded response"})]).await.unwrap_err();
+    assert_eq!(oversized.certainty, "uncertain");
+    assert_eq!(oversized.retry_after_ms, None);
+    fixture.called("conversations.info").await;
+    fixture.called("chat.postMessage").await;
+    assert!(fixture.traces.try_recv().is_err(), "an oversized mutation response must not be retried");
     fixture.hub.stop().await.unwrap();
 }
 

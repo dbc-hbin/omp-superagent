@@ -279,10 +279,6 @@ impl Channel {
         let _closed = status.wait_for(|value| value.closed).await;
     }
 
-    pub(crate) async fn closed(&self) {
-        Self::wait_closed(&mut self.0.status.subscribe()).await;
-    }
-
     pub(crate) fn is_closed(&self) -> bool {
         self.0.status.borrow().closed
     }

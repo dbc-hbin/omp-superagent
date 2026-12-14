@@ -440,17 +440,6 @@ export interface ApprovalResolution {
   headSelection?: { readonly reviewId: string; readonly reason: string };
 }
 
-export interface HeadRecoveryEffect {
-  id: string;
-  kind: string;
-  state: string;
-}
-
-/** A known failure is terminal; an unrecognized state is not evidence of settlement. */
-export function headRecoveryEffectsSettled(effects: readonly HeadRecoveryEffect[]): boolean {
-  return effects.every(({ state }) => state === "sent" || state === "complete" || state === "failed");
-}
-
 /** Public ledger surfaces are derived from their sole implementation. */
 export type DeferredRoutingPort = Omit<DeferredRoutingQueue, "choices">;
 export type StorePort = Omit<Store, "deferredRouting"> & {

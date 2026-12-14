@@ -495,12 +495,16 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
     const flags = JSON.parse(prepared);
     if (typeof flags?.toolsExplicitlySelected !== "boolean" || typeof flags.noTools !== "boolean")
       throw new Error("Native session preparation did not confirm tool selection");
+    if (typeof flags.defaultDaemonDir !== "string" || !path.isAbsolute(flags.defaultDaemonDir)
+      || typeof flags.daemonClientModule !== "string" || !path.isAbsolute(flags.daemonClientModule))
+      throw new Error("Native session preparation did not resolve its daemon SDK paths");
     if (options.prReviewOnly && (flags.emptyToolSelection !== true || flags.noTools || !flags.toolsExplicitlySelected))
       throw new Error("Native launch did not resolve an explicit empty tool selection");
     if (!options.prReviewOnly && (!options.worker || options.worker.nativeProfile) && (!composition.nativeProfile
       || !isDeepStrictEqual(flags.nativeProfileBinding?.profile, composition.nativeProfile)))
       throw new Error("Native preparation did not bind the local Host's discovery profile");
     await fs.writeFile(manifestPath, JSON.stringify({ ...manifest, toolsExplicitlySelected: flags.toolsExplicitlySelected,
+      defaultDaemonDir: flags.defaultDaemonDir, daemonClientModule: flags.daemonClientModule,
       noTools: flags.noTools, ...(options.prReviewOnly ? { emptyToolSelection: true } : {}),
       nativeProfileBinding: flags.nativeProfileBinding, replayableArgvHash: flags.replayableArgvHash }), { flag: "wx", mode: 0o600 });
     if (performance.now() >= deadline) throw new Error("Native Host startup timed out before launch");

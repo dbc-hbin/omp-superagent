@@ -18,13 +18,12 @@ use tokio::{
     fs,
     net::{UnixListener, UnixStream},
     process::Command,
-    sync::Semaphore,
     task::JoinHandle,
     time::timeout,
 };
 
 use super::{
-    Helper, Identity, Manifest, Operation, Owner, INVENTORY_CONCURRENCY,
+    Helper, Identity, Manifest, Operation, Owner,
     NATIVE_PROFILE_ENV, data, native_exec, require_success,
 };
 use crate::{
@@ -171,6 +170,8 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
         .env("OMP_SUPERAGENT_HOST_SOCKET", &options.socket_path)
         .env("OMP_SUPERAGENT_NATIVE_SOCKET", &manifest.native_socket)
         .env("OMP_SUPERAGENT_HOST_CONFIG", &manifest.config_path)
+        .env("OMP_SUPERAGENT_DEFAULT_DAEMON_DIR", &manifest.default_daemon_dir)
+        .env("OMP_SUPERAGENT_DAEMON_CLIENT_MODULE", &manifest.daemon_client_module)
         .env(NATIVE_PROFILE_ENV, serde_json::to_string(&manifest.native_profile_binding)?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -194,7 +195,6 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
         state: Mutex::default(),
         control: OnceLock::new(),
         identity: OnceLock::new(),
-        inventory_slots: Semaphore::new(INVENTORY_CONCURRENCY),
     });
     let drain = owner.start_native(pump, stdout, stdin);
 

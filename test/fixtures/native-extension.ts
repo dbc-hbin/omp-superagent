@@ -5,6 +5,7 @@ import { getBundledProviders } from "@oh-my-pi/pi-catalog/models";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { recordHostFixture } from "./host-fixture-processes";
 import { observeNativeWorkerMemoryBank, memoryFixture, nativeWorkerMemoryTurn } from "./native-worker-memory-provider";
+import { nativeToolExchanges, nativeToolTurn } from "./native-tool-transport";
 
 const RECORD_TYPE = "omp-superagent-native-test";
 
@@ -21,7 +22,20 @@ export default function nativeFixture(pi: ExtensionAPI): void {
   if (headHome && memoryHead) observeNativeWorkerMemoryBank(pi, headHome);
   const mock = createMockModel({ provider: "socket-host-smoke", id: "local",
     ...(memoryHead && { contextWindow: 65_536 }),
-    handler: context => nativeWorkerMemoryTurn(pi, context) ?? { content: ["Socket host smoke response"] },
+    handler: context => {
+      const user = context.messages.findLastIndex(message => message.role === "user");
+      const message = context.messages[user];
+      const text = message?.role === "user" ? typeof message.content === "string" ? message.content
+        : message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n") : "";
+      if (text.includes("[fixture-inventory-service]")) {
+        const turn = nativeToolTurn(pi, context, nativeToolExchanges(context.messages.slice(user + 1)));
+        if (turn.failed.length) throw new Error(`Native inventory service failed: ${JSON.stringify(turn.failed)}`);
+        if (!turn.succeeded("bash")) return turn.invoke("bash", { name: "native-inventory-proof", pty: false,
+          command: "while [ ! -f .native-inventory-release ]; do sleep 0.05; done; printf 'inventory released\\n'",
+        }, "native-inventory-service");
+      }
+      return nativeWorkerMemoryTurn(pi, context) ?? { content: ["Socket host smoke response"] };
+    },
   });
   pi.registerProvider("socket-host-smoke", {
     baseUrl: "mock://socket-host-smoke", apiKey: "offline-native-fixture", api: "socket-host-smoke",
@@ -52,7 +66,15 @@ export default function nativeFixture(pi: ExtensionAPI): void {
         entry.type === "custom" && entry.customType === RECORD_TYPE &&
         (entry.data as { phase?: string } | undefined)?.phase === "answer",
       ).map(entry => entry.type === "custom" ? entry.data : undefined);
-      ctx.ui.notify(JSON.stringify({ fixture: RECORD_TYPE, ...checkpoint, answers }), "info");
+      const { loadLegacyPiModule } = await import("@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat");
+      const modulePath = process.env.OMP_SUPERAGENT_DAEMON_CLIENT_MODULE;
+      if (!modulePath) throw new Error("Native daemon SDK module was not prepared");
+      const { daemonClient } = await loadLegacyPiModule(
+        modulePath, { reload: false },
+      ) as typeof import("@oh-my-pi/pi-coding-agent/daemon/client");
+      const daemon = (await daemonClient()).welcome.daemon;
+      ctx.ui.notify(JSON.stringify({ fixture: RECORD_TYPE, ...checkpoint, answers,
+        daemon: { ...daemon, directory: process.env.OMP_DAEMON_DIR } }), "info");
     },
   });
   pi.registerCommand("fixture-ask", {

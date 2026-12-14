@@ -450,16 +450,19 @@ where available, or the older public `hasPendingAsyncWork()` where appropriate;
 owned services, child work and unconfirmed completions still need separate
 checks. The configured CLI must advertise the OMP 19 daemon process interface.
 The [SDK daemon observation](../../src/omp/host-services.ts) uses the public
-`daemonClient("startup-only")` and closes that connection after its inventory
-request. OMP owns daemon startup, upgrades and service restoration under the
-native profile. Inventory or authentication failure never becomes an empty result.
+process-shared `daemonClient()` inside the resident native extension. OMP owns
+connection reuse, reconnection, shutdown, daemon startup, upgrades and service
+restoration. Each observation requests a fresh list; no inventory is cached.
+Launch preparation binds the SDK's default daemon directory so compiled OMP
+and extension SDK imports agree, and resolves the public daemon-client export
+for OMP's own module loader to bind its native dependencies. An explicit launcher
+daemon directory still takes precedence. Inventory or authentication
+failure never becomes an empty result.
 The retired OMP 18 broker interface is refused before launch.
-The existing SDK helper owns each inventory query; there is no separate native
-daemon-protocol shortcut or inventory manifest.
-The SDK owns daemon connection retries. The Host bounds the entire inventory
-request, including queueing, helper startup and daemon connection, to its existing
-ten-second budget; a connection or upgrade exceeding that budget leaves ownership
-unconfirmed.
+There is no inventory helper process, private observation command, or separate
+daemon-protocol implementation. Public SDK cancellation bounds connection waiting
+and the list request to ten seconds; an unavailable or late observation leaves
+ownership unconfirmed.
 A terminal service row is not confirmation that its native completion was
 delivered. Reconcile exact ownership and matching completion journal evidence
 with the yield queue. Name collision checks do not make service launch atomic

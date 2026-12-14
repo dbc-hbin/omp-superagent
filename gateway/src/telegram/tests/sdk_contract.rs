@@ -23,6 +23,16 @@ async fn transport_substitutions_preserve_api_outcome_certainty() -> anyhow::Res
     let mut cases: Vec<Case> = serde_json::from_str(include_str!(
         "../../../../test/fixtures/telegram-api-contract.json"
     ))?;
+    cases.push(Case {
+        name: "bodyless HTTP response has no authoritative mutation result".into(), status: 204,
+        body: String::new(), expected: json!({"certainty":"uncertain","retryAfterMs":null}),
+    });
+    cases.push(Case {
+        name: "oversized error body cannot authorize a mutation retry".into(), status: 429,
+        body: json!({"ok":false,"error_code":429,"parameters":{"retry_after":2},
+            "description":"x".repeat(16 * 1024 * 1024)}).to_string(),
+        expected: json!({"certainty":"uncertain","retryAfterMs":null}),
+    });
     for retry in ["18446744073709551615", "18446744073709551616"] {
         cases.push(Case {
             name: format!("SDK does not schedule an unrepresentable retry delay: {retry}"), status: 429,

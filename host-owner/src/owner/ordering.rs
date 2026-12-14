@@ -68,11 +68,7 @@ impl Fixture {
     }
 
     async fn with_helper(identity: OnceLock<Identity>, helper: Option<Helper>) -> Self {
-        let (owner, pump, control) = Self::start_control(
-            identity,
-            helper,
-            INVENTORY_CONCURRENCY,
-        );
+        let (owner, pump, control) = Self::start_control(identity, helper);
         let (stock, fake_native) = UnixStream::pair().unwrap();
         let (input, output) = stock.into_split();
         let native_drain = owner.start_native(pump, input, output);
@@ -89,7 +85,6 @@ impl Fixture {
     pub(super) fn start_control(
         identity: OnceLock<Identity>,
         helper: Option<Helper>,
-        inventory_slots: usize,
     ) -> (Arc<Owner>, Pump, Wire) {
         let (native, pump) = Channel::new(Link::Stdio);
         let (control, control_pump) = Channel::new(Link::Control);
@@ -105,7 +100,6 @@ impl Fixture {
             identity,
             native_pid: 1,
             state: Mutex::default(),
-            inventory_slots: Semaphore::new(inventory_slots),
         });
         let (lifecycle, fake_control) = UnixStream::pair().unwrap();
         let (input, output) = lifecycle.into_split();

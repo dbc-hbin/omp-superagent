@@ -48,11 +48,6 @@ export type HostState = RpcSessionState & {
   pendingUiRequests: Record<string, unknown>[];
 };
 export type Frame = Record<string, unknown>;
-/** Only lifecycle evidence crosses the private socket, never command lines or service logs. */
-export type ServiceUnit = Pick<UnitSnapshot, "id" | "key" | "owner" |
-  "startedAt" | "restartCount" | "state" | "exitedAt" | "pids" | "supervised"> & {
-    readonly generation?: UnitSnapshot["generation"];
-  };
 export type Response = Frame & { success: boolean; data?: unknown; error?: string };
 export type WorkerDispatchRefusal = "worker_rpc_forbidden" | "worker_attachments_rejected"
   | "worker_checkout_unverified" | "worker_admission_fenced" | "worker_reply_voice_unavailable";
@@ -86,10 +81,10 @@ export class HostRequestTimeout extends Error {
   constructor() { super("Host request timed out; its outcome may be unknown"); }
 }
 
-export const serviceGenerationKey = (value: Frame | ServiceUnit) =>
+export const serviceGenerationKey = (value: Frame | UnitSnapshot) =>
   JSON.stringify([value.owner, value.id, value.generation, value.startedAt, value.restartCount]);
 
-const hasValidGeneration = (daemon: Frame | ServiceUnit) =>
+const hasValidGeneration = (daemon: Frame | UnitSnapshot) =>
   !("generation" in daemon) || typeof daemon.generation === "string" && daemon.generation.length > 0;
 const isFrame = (value: unknown): value is Frame => value !== null && typeof value === "object";
 export const terminalService = (state: unknown): state is "exited" | "failed" => state === "exited" || state === "failed";
@@ -99,7 +94,7 @@ function launchCompletions(value: unknown): readonly unknown[] | undefined {
   return isFrame(value.details) && Array.isArray(value.details.daemons) ? value.details.daemons : undefined;
 }
 
-function serviceExitKey({ owner, id, generation, startedAt, restartCount, exitedAt }: Frame | ServiceUnit): string | undefined {
+function serviceExitKey({ owner, id, generation, startedAt, restartCount, exitedAt }: Frame | UnitSnapshot): string | undefined {
   if (typeof owner !== "string" || typeof id !== "string"
     || generation !== undefined && (typeof generation !== "string" || !generation)
     || typeof startedAt !== "number" || typeof restartCount !== "number" || typeof exitedAt !== "number"
@@ -129,7 +124,7 @@ export function indexServiceCompletions(entries: readonly unknown[]) {
   }
   return {
     hasGeneration: (key: string) => byGeneration.has(key),
-    hasCompletion: (daemon: Frame | ServiceUnit) => {
+    hasCompletion: (daemon: Frame | UnitSnapshot) => {
       if (!terminalService(daemon.state) || !hasValidGeneration(daemon)) return false;
       const key = serviceExitKey(daemon);
       return key !== undefined && exact[daemon.state].has(key);

@@ -26,7 +26,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   HEAD_MODEL_CONTROL, WORKFLOW_NAMES, isRetiredScopeInput, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, validDiscordNameMessage, validDiscordPeerMessage, type Approval, type Inbound, type InputRecord, type Lane, type LaneModel, type ModelPreset, type LanePresetSnapshot,
   type ActiveInputState, type KickoffHold, type OutputRecord, type Route, type SettlementOutput, type WorkflowActivation,
-  type HeadModelChange, type HeadRecoveryEffect, type LaneRecoveryScope, type LocalHostIdentity,
+  type HeadModelChange, type LaneRecoveryScope, type LocalHostIdentity,
 } from "../contracts.ts";
 import type { ApprovalResolution } from "../contracts";
 import { captureDecision, resolveDecision } from "../lane/decisions";
@@ -1267,46 +1267,44 @@ export class Store {
     }).immediate();
   }
 
-  headRecoveryEffects(inputId: string): HeadRecoveryEffect[] {
+  headRecoveryEffectsSettled(inputId: string): boolean {
     const input = this.requireInput(inputId);
     const related = new Set([inputId]);
     for (const candidate of this.inputs()) {
       if (this.getMeta(`handoff-source:${candidate.id}`) === inputId) related.add(candidate.id);
     }
-    const effects: HeadRecoveryEffect[] = [];
-    const outputIds = new Set<string>();
-    // Compare decoded IDs exactly, including legacy malformed TEXT and NUL strings.
-    const rows = this.db.query<{ id: string; source_id: string; state: string }, []>(
-      "SELECT id,source_id,state FROM outputs ORDER BY sequence",
-    ).iterate();
-    for (const row of rows) {
-      if (!related.has(row.source_id)) continue;
-      effects.push({ id: row.id, kind: "output", state: row.state });
-      outputIds.add(row.id);
+    // Read only unsettled rows, retaining decoded-ID equality for legacy TEXT.
+    for (const row of this.db.query<{ source_id: string }, []>(`SELECT source_id FROM outputs INDEXED BY outputs_queue
+      WHERE state NOT IN ('sent','complete','failed') OR state IS NULL`).iterate()) {
+      if (related.has(row.source_id)) return false;
     }
+    const targets = new Set<string>();
     if (hasTable(this.db, "gateway_effects")) {
-      // Never select arguments/results into a model-visible snapshot. The SQL
-      // projection reads only identity and delivery certainty, not credentials.
-      const rows = this.db.query(`SELECT id,operation,state,
+      const rows = this.db.query<{
+        operation: string; source: string | null; target: string | null; message: string | null;
+      }, []>(`SELECT operation,
         json_extract(arguments,'$[0].sourceId') AS source,
         json_extract(arguments,'$[0].id') AS target,
-        json_extract(arguments,'$[2]') AS message,
-        json_extract(result,'$.certainty') AS certainty,
-        json_extract(result,'$.ok') AS ok
-        FROM gateway_effects WHERE operation IN ('send','createThread','showApproval','dismissApproval')`).all() as
-        Array<{ id: string; operation: string; state: string; source: string | null; target: string | null;
-          message: string | null; certainty: string | null; ok: number | null }>;
+        json_extract(arguments,'$[2]') AS message
+        FROM gateway_effects WHERE operation IN ('send','createThread','showApproval','dismissApproval')
+          AND (state = 'attempted' OR json_extract(result,'$.certainty') = 'uncertain'
+            OR json_extract(result,'$.ok') IS NULL)`).iterate();
       for (const row of rows) {
-        const relevant = related.has(row.source ?? "") || (row.target !== null && outputIds.has(row.target))
+        if (related.has(row.source ?? "")
           || row.operation === "createThread" && input.messageId !== null && row.message === input.messageId
           || (row.operation === "showApproval" || row.operation === "dismissApproval")
-            && row.target !== null && this.approval(row.target)?.target === "main";
-        if (relevant) effects.push({ id: row.id, kind: row.operation,
-          state: row.state === "attempted" || row.certainty === "uncertain" || row.ok === null ? "uncertain"
-            : row.ok === 0 ? "failed" : "sent" });
+            && row.target !== null && this.approval(row.target)?.target === "main") return false;
+        if (row.target !== null) targets.add(row.target);
       }
     }
-    return effects;
+    // An unresolved effect can name an output without carrying its source.
+    // Stream that relationship only when needed, including old decoded ID aliases.
+    if (targets.size) {
+      for (const row of this.db.query<{ id: string; source_id: string }, []>("SELECT id,source_id FROM outputs").iterate()) {
+        if (related.has(row.source_id) && targets.has(row.id)) return false;
+      }
+    }
+    return true;
   }
 
   /** Manager handoff's verified reply route, pinned for a parent-origin thread handoff or a joined bound reply. */
