@@ -67,6 +67,7 @@ impl Entry {
             }
         };
         let title = match (self.picker.kind, group) {
+            (Kind::Effort, _) if dashboard => "추론 수준 선택".to_owned(),
             (Kind::Effort, _) => "Choose thinking effort".to_owned(),
             (Kind::UsageReset, _) => "Choose an account for a usage reset".to_owned(),
             (Kind::Fast, _) => "Choose fast mode for the shared HEAD".to_owned(),

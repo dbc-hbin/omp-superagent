@@ -85,6 +85,17 @@ import type { AgyMemoryArguments, AgyMemoryBinding, AgyMemoryOperation } from ".
 
 const key = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 24);
 const dashboardTopic = (route: Route) => route.platform === "discord" && route.topicId?.startsWith("dashboard:");
+const dashboardId = (id: unknown) => typeof id === "string" && /^\d{1,20}$/.test(id) && BigInt(id) <= 0xffff_ffff_ffff_ffffn;
+const staleDashboardEffort = "추론 메뉴가 만료되었습니다. 추론 변경을 다시 눌러 주세요.";
+function dashboardEffortMenu(engine: "OMP" | "AGY", current: string | null | undefined, available: boolean): string {
+  return `${engine} HEAD · 현재 추론 수준: ${current || "미확인"}\n${available
+    ? "추론 수준을 선택하세요. 현재 HEAD 세션에만 적용됩니다." : "선택할 수 있는 추론 수준이 없습니다."}`;
+}
+function dashboardOmpEffort({ configuredThinkingLevel, thinkingLevel }: RuntimeState): string {
+  const effective = isEffortLevel(thinkingLevel) ? thinkingLevel : thinkingLevel === undefined ? "모델 기본값" : "미확인";
+  return isEffortLevel(configuredThinkingLevel) && configuredThinkingLevel !== thinkingLevel
+    ? `${configuredThinkingLevel} (실제 적용: ${effective})` : effective;
+}
 const restoreModelKey = (id: string) => `lane-model:${id}:restore-boundary`;
 const initialModelKey = (id: string) => `lane-model:${id}:initial-selection`;
 const pinnedWorkerWorkspace = (remote: RemotePlacement | null | undefined) => !!remote && ("directory" in remote || !!remote.workerCheckout);
@@ -871,6 +882,7 @@ export class Superagent {
         if (!this.ordinaryHeadInput(input) || !this.ordinaryHeadInput(owner) && !this.agyHeadCommand(owner)) return;
       } else if (!this.laneSteerMatches(id, owner, input)) return;
     }
+    if (command) await live.driver.waitForCommands?.();
     const attachments = await this.attachments(input, false);
     if (this.stopped || this.engineSwitch || this.restartFence() || this.store.input(input.id)?.state !== "pending" || !this.agy.current(live)
       || this.store.input(source.id)?.state === "cancelled" || this.store.input(source.id)?.state === "uncertain"
@@ -2945,27 +2957,31 @@ export class Superagent {
     if (!saved) return false;
     let board: Record<string, unknown>;
     try { board = record(JSON.parse(saved)); } catch { return false; }
-    if (board.channel !== route.channelId || typeof board.message !== "string" || !/^\d{1,20}$/.test(board.message)
-      || route.topicId !== `dashboard:${board.message}`) return false;
-    if (!selection) return !!input.interactionId && /^\d{1,20}$/.test(input.interactionId)
+    const binding = board.binding ?? board.message;
+    if (board.channel !== route.channelId || !dashboardId(board.message) || !dashboardId(binding)
+      || route.topicId !== `dashboard:${binding}`) return false;
+    if (!selection) return dashboardId(input.interactionId)
       && input.id === `discord:${route.accountId}:interaction:${input.interactionId}`
-      && ["/model", "/head omp", "/head agy"].includes(input.text);
+      && ["/model", "/effort", "/head omp", "/head agy"].includes(input.text);
     if (selection.target === "lane" || selection.confirmed !== undefined) return false;
     const choice = this.pickerOption(input);
-    if (choice?.picker.kind !== "model" || (input.text !== "" && input.text !== `/model ${choice.argument}`)) return false;
+    if (!choice || (choice.picker.kind !== "model" && choice.picker.kind !== "effort")) return false;
+    const command = `/${choice.picker.kind}`;
+    if (input.text !== "" && input.text !== `${command} ${choice.argument}`) return false;
     const opener = this.store.input(choice.output.sourceId);
-    return !!opener && !opener.pickerSelection && opener.text === "/model" && opener.state === "done"
+    return !!opener && !opener.pickerSelection && opener.text === command && opener.state === "done"
       && choice.output.id === `${opener.id}:head-control` && routeKey(opener.route) === routeKey(route)
       && this.dashboardControl(opener);
   }
 
   private dashboardReply(output: OutputRecord): boolean {
-    if (output.resultAttachment || output.picker && output.picker.kind !== "model") return false;
+    if (output.resultAttachment) return false;
     const source = this.store.input(output.sourceId);
     if (!source || source.target !== "main" || routeKey(output.route) !== routeKey(source.route)
       || !this.dashboardControl(source)) return false;
+    if (output.picker) return output.id === `${source.id}:head-control` && !source.pickerSelection
+      && (output.picker.kind === "model" || output.picker.kind === "effort") && source.text === `/${output.picker.kind}`;
     if (output.id === `${source.id}:head-control`) return true;
-    if (output.picker) return false;
     return output.id === `${source.id}:interrupted` || output.id === `${source.id}:resolved`
       || output.id === `${source.id}:engine-uncertain` && this.headCommand(source)?.name === "head";
   }
@@ -6736,8 +6752,9 @@ export class Superagent {
       const work = lane?.workState === "paused" ? "일시정지" : lane?.workState === "completed" ? "완료"
         : lane?.workState === "cancelled" ? "취소" : "";
       const model = agy ? this.agy.model(agy) : live ? this.modelChanges.has(id) || this.modelHolds.has(id) ? null : live.observedModel : lane?.model;
+      const effort = lane || !model ? undefined : agy ? this.agyConfig(agy, "thought_level")?.native.currentValue : live?.observedThinkingLevel;
       return { signal, state: [(lane?.engine ?? this.headEngine()).toUpperCase(), work, state, pending ? `대기열 ${pending}` : "", uncertain ? `미확인 ${uncertain}` : ""].filter(Boolean).join(" · "),
-        model: model ? `${live || agy ? "" : "설정: "}${laneModelArgument(model)}` : "모델 미확인" };
+        model: model ? `${live || agy ? "" : "설정: "}${laneModelArgument(model)}${effort ? ` · 추론 ${effort}` : ""}` : "모델 미확인" };
     };
     const lanes = this.store.lanes().filter(lane => this.workRoute(lane.route))
       .sort((a, b) => Number(a.workState === "completed" || a.workState === "cancelled")
@@ -7488,29 +7505,37 @@ export class Superagent {
       return true;
     }
     const category = command.name === "model" ? "model" : "thought_level";
-    const selection = this.agyConfig(live, category);
-    if (!selection) { this.controlReply(input, "AGY가 이 세션에서 해당 설정을 제공하지 않습니다.", "cancelled"); return true; }
-    if (!command.argument || command.argument === "list") {
-      const values = selection.options.map(option => (command.name === "model" ? "agy/" : "") + option.value);
-      const picker: HeadPicker | undefined = command.name === "model" && values.length ? {
-        kind: "model", sessionId: live.sessionId, generation: live.generation, expiresAt: Date.now() + headPickerLifetimeMs,
-        current: "agy/" + selection.native.currentValue, currentProvider: "agy",
-        groups: [{ label: "AGY", options: values }],
-      } : undefined;
-      const text = dashboardTopic(input.route) && picker
-        ? `AGY HEAD · ${selection.native.currentValue}\n현재 HEAD 세션에만 적용됩니다.`
-        : "AGY " + command.name + ": " + selection.native.currentValue + "\n" + values.join("\n");
-      this.store.settle(input.id, "done", { id: input.id + ":head-control", text, ...(picker ? { picker } : {}) });
-      return true;
-    }
+    const boardEffort = dashboardTopic(input.route) && command.name === "effort";
     if (input.pickerSelection) {
       await this.awaitSendingOutput(input.pickerSelection.outputId);
       const selected = this.pickerOption(input);
       if (!selected || selected.output.state !== "sent" || selected.output.remoteId !== input.pickerSelection.cardId
         || selected.picker.sessionId !== live.sessionId || selected.picker.generation !== live.generation
-        || selected.picker.expiresAt <= Date.now()) {
-        this.controlReply(input, "모델 메뉴가 만료되었습니다. /model을 다시 열어 주세요.", "cancelled"); return true;
+        || selected.picker.expiresAt <= Date.now() || !this.agy.current(live)
+        || boardEffort && (selected.picker.kind !== "effort" || selected.argument !== command.argument
+          || !sameLaneModel(selected.picker.forModel, this.agy.model(live)) || this.store.getMeta("agy:config-hold:main"))) {
+        this.controlReply(input, boardEffort ? staleDashboardEffort
+          : "모델 메뉴가 만료되었습니다. /model을 다시 열어 주세요.", "cancelled"); return true;
       }
+    }
+    const selection = this.agyConfig(live, category);
+    if (!selection) { this.controlReply(input, "AGY가 이 세션에서 해당 설정을 제공하지 않습니다.", "cancelled"); return true; }
+    if (!command.argument || command.argument === "list" && !boardEffort) {
+      const values = selection.options.map(option => (command.name === "model" ? "agy/" : "") + option.value);
+      const menu = {
+        sessionId: live.sessionId, generation: live.generation, expiresAt: Date.now() + headPickerLifetimeMs,
+        groups: [{ label: "AGY", options: values }],
+      };
+      const model = boardEffort && !this.store.getMeta("agy:config-hold:main") ? this.agy.model(live) : null;
+      const picker: HeadPicker | undefined = !values.length ? undefined : command.name === "model"
+        ? { ...menu, kind: "model", current: "agy/" + selection.native.currentValue, currentProvider: "agy" }
+        : model ? { ...menu, kind: "effort", forModel: model, current: selection.native.currentValue } : undefined;
+      const text = boardEffort ? dashboardEffortMenu("AGY", selection.native.currentValue, !!picker)
+        : dashboardTopic(input.route) && picker
+        ? `AGY HEAD · ${selection.native.currentValue}\n현재 HEAD 세션에만 적용됩니다.`
+        : "AGY " + command.name + ": " + selection.native.currentValue + "\n" + values.join("\n");
+      this.store.settle(input.id, "done", { id: input.id + ":head-control", text, ...(picker ? { picker } : {}) });
+      return true;
     }
     const value = command.name === "model" ? command.argument.replace(/^agy\//, "") : command.argument;
     if (!selection.options.some(option => option.value === value)) {
@@ -7521,7 +7546,8 @@ export class Superagent {
     if (!this.store.submit(input.id, "agy-config-" + key(input.id), live.generation)) return true;
     try {
       await this.setAgyConfig(live, category, value, input.id);
-      this.controlReply(input, "AGY HEAD " + command.name + "을 " + value + "로 변경했습니다.");
+      this.controlReply(input, boardEffort ? `AGY HEAD · 현재 추론 수준: ${value}`
+        : "AGY HEAD " + command.name + "을 " + value + "로 변경했습니다.");
     } catch (error) {
       this.report(error);
       this.controlReply(input, "AGY 설정 변경을 확인하지 못했습니다. 자동으로 반복하지 않았습니다.", "uncertain");
@@ -7535,7 +7561,7 @@ export class Superagent {
     } finally {
       if (headAdmissionCountsAsActivity(command) && this.store.input(input.id)?.state !== input.state)
         this.headCoordinationActivityAt = performance.now();
-      if ((command.name === "head" || command.name === "model") && !readOnlyHeadCommand(command)
+      if ((command.name === "head" || command.name === "model" || command.name === "effort") && !readOnlyHeadCommand(command)
         && this.store.input(input.id)?.state === "done") this.dashboard.next = 0;
     }
   }
@@ -7644,13 +7670,14 @@ export class Superagent {
           const levels = selectableEfforts(state.thinkingLevels);
           const { model, configuredThinkingLevel, thinkingLevel } = state;
           const current = configuredThinkingLevel === undefined ? thinkingLevel : configuredThinkingLevel;
-          reply(`${headStatus(state)}. Selectable effort levels: ${levels.join(", ") || "none"}.`, "done",
-            levels.length && isLaneModel(model) ? {
-              kind: "effort", forModel: { provider: model.provider, id: model.id }, sessionId: state.sessionId,
-              generation: live.generation, expiresAt: Date.now() + headPickerLifetimeMs,
-              ...(isEffortLevel(current) && levels.includes(current) ? { current } : {}),
-              groups: [{ label: "Effort", options: levels }],
-            } : undefined);
+          const picker: HeadPicker | undefined = levels.length && isLaneModel(model) ? {
+            kind: "effort", forModel: { provider: model.provider, id: model.id }, sessionId: state.sessionId,
+            generation: live.generation, expiresAt: Date.now() + headPickerLifetimeMs,
+            ...(isEffortLevel(current) && levels.includes(current) ? { current } : {}),
+            groups: [{ label: "Effort", options: levels }],
+          } : undefined;
+          reply(board ? dashboardEffortMenu("OMP", dashboardOmpEffort(state), !!picker)
+            : `${headStatus(state)}. Selectable effort levels: ${levels.join(", ") || "none"}.`, "done", picker);
         } else if (command.name === "model") {
           if (scopedOpening && !this.originalOwnerControl(input)) {
             reply(`Open ${prefix}model from an original owner command in this conversation.`, "cancelled");
@@ -7718,8 +7745,10 @@ export class Superagent {
           || picker.current !== current.fastMode?.mode)
         || picker.kind === "model" && picker.modelTargets !== undefined
           && (!this.scopedModelSelection(input, "head") || !this.currentModelPickerHead(picker)));
+      const staleMessage = board && command.name === "effort" ? staleDashboardEffort
+        : `This menu is stale. Open ${prefix}${command.name} again; nothing was changed.`;
       if (stalePicker(state)) {
-        reply(`This menu is stale. Open ${prefix}${command.name} again; nothing was changed.`, "cancelled");
+        reply(staleMessage, "cancelled");
         return;
       }
       const busy = (current: RuntimeState) => !!this.restartFence() || earlierMain || this.initializationHoldsHead() || this.headStopping > 0 || !!this.headCompaction || this.blocked.has("main") || !!live.input || live.busy
@@ -7764,7 +7793,7 @@ export class Superagent {
       // durably admitting the effect. A pending/uncertain receipt is never replayed.
       state = await this.state(live);
       if (stalePicker(state)) {
-        reply(`This menu is stale. Open ${prefix}${command.name} again; nothing was changed.`, "cancelled");
+        reply(staleMessage, "cancelled");
         return;
       }
       if (busy(state)) { reply("HEAD became busy; no change was made. Send a new command after it is idle.", "cancelled"); return; }
@@ -7783,7 +7812,8 @@ export class Superagent {
         }
         const levels = selectableEfforts(state.thinkingLevels);
         if (!levels.includes(command.argument)) {
-          reply(`Unsupported effort. Selectable effort levels: ${levels.join(", ") || "none"}. Use /effort <level> exactly.`, "cancelled");
+          reply(board ? staleDashboardEffort
+            : `Unsupported effort. Selectable effort levels: ${levels.join(", ") || "none"}. Use /effort <level> exactly.`, "cancelled");
           return;
         }
       }
@@ -7873,7 +7903,8 @@ export class Superagent {
           throw new Error("Native effort readback did not verify the requested selector");
         }
         const difference = !automatic && effective !== command.argument ? " (native effective effort differs from the requested level)" : "";
-        reply(`Changed effort; ${headStatus(actual)}${difference}.`);
+        reply(board ? `OMP HEAD · 현재 추론 수준: ${dashboardOmpEffort(actual)}${difference ? ` (요청: ${command.argument})` : ""}`
+          : `Changed effort; ${headStatus(actual)}${difference}.`);
         return;
       }
       if (model) {

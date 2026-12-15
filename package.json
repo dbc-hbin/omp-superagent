@@ -25,6 +25,7 @@
     "host-owner/bin/notices/",
     "gateway/bin/",
     "upstream/super.json",
+    "upstream/agy-super.json",
     "assets/",
     "docs/",
     "config.example.json",

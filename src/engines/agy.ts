@@ -84,6 +84,7 @@ export class AgySession {
   #capabilities: AgentCapabilities = {};
   #configOptions: SessionConfigOption[] = [];
   #commands?: { sessionId: string; available: AvailableCommand[] };
+  readonly #firstCommands = Promise.withResolvers<void>();
   #opening = true;
   #turn?: Turn;
   #fault?: AgyUncertainError;
@@ -125,6 +126,14 @@ export class AgySession {
   get configOptions(): SessionConfigOption[] { return structuredClone(this.#configOptions); }
   get availableCommands(): AvailableCommand[] {
     return structuredClone(this.#commands?.sessionId === this.#sessionId ? this.#commands.available : []);
+  }
+  // AGY can answer session/new before advertising skills. An explicit empty
+  // inventory is authoritative; a peer that never advertises cannot block HEAD.
+  async waitForCommands(): Promise<void> {
+    if (this.#commands?.sessionId === this.#sessionId) return;
+    const deadline = setTimeout(this.#firstCommands.resolve, 5_000);
+    try { await Promise.race([this.#firstCommands.promise, this.exited]); }
+    finally { clearTimeout(deadline); }
   }
   get busy(): boolean { return this.#turn !== undefined; }
   get model(): string | null {
@@ -329,8 +338,10 @@ export class AgySession {
     const update = notification.update;
     if (update.sessionUpdate === "available_commands_update") {
       // session/new can advertise before its response supplies the session id.
-      if (notification.sessionId === this.sessionId || this.#opening && !this.sessionId)
+      if (notification.sessionId === this.sessionId || this.#opening && !this.sessionId) {
         this.#commands = { sessionId: notification.sessionId, available: update.availableCommands };
+        if (notification.sessionId === this.sessionId) this.#firstCommands.resolve();
+      }
       return;
     }
     if (notification.sessionId !== this.sessionId) return;

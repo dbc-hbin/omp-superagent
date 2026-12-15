@@ -133,13 +133,13 @@ impl State {
                 result
             }
             Change::Cancel => {
-                let text = if board.is_some() { "모델 선택을 취소했습니다." } else { CANCELLED };
+                let text = if board.is_some() { "선택을 취소했습니다." } else { CANCELLED };
                 edit(text, json!([])).await
             }
             Change::Select(selection) => {
                 self.ctx.admit_picker(&selection).await?;
                 let accepted = match selection.target {
-                    Some(ModelTarget::Head) | None if board.is_some() => "모델 변경을 요청했습니다.",
+                    Some(ModelTarget::Head) | None if board.is_some() => "변경을 요청했습니다.",
                     Some(ModelTarget::Lane) => "Selection accepted. The lane result will appear in this conversation.",
                     Some(ModelTarget::Head) | None => ACCEPTED,
                 };

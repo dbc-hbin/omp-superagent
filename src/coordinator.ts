@@ -4,6 +4,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { hostPaths, loadConfigSnapshot } from "./config/config";
 import { parseNativeLaunch } from "./omp/native-launch-profile";
 import { readAgyUsage } from "./engines/agy-usage";
+import { AgySession } from "./engines/agy";
+import { managedAgyCommand, managedAgyStatus } from "./omp/managed-super";
 import type { Store as CoordinatorStore } from "./storage/store";
 import type { Superagent as Coordinator } from "./runtime/controller";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend";
@@ -81,7 +83,8 @@ try {
       runtime.authorizeHeadTool(name, input !== null && typeof input === "object" && !Array.isArray(input)
         ? input as Record<string, unknown> : {}, sessionId, kind);
     },
-    health: () => runtime?.coordinatorHealth() ?? { ready: false, engine: "omp", busy: false },
+    health: () => runtime ? { ...runtime.coordinatorHealth(), agySuperkit: managedAgyStatus() }
+      : { ready: false, engine: "omp", busy: false },
     shutdown: async () => {
       if (runtime?.coordinatorHealth().busy) throw new DeliveryError("Coordinator is busy or holds uncertain work", "rejected");
       // Let the HTTP response finish before closing its server.
@@ -115,11 +118,16 @@ try {
       }
     },
     readAgyUsage: compact => readAgyUsage(config.headCwd, agyEnvironment("main"), compact),
-    agyOptions: async (id, epoch) => {
-      const command = Bun.which("agy");
-      if (!command) throw new Error("Install and authenticate the native AGY CLI before selecting it");
+    agyOptions: async (id, _epoch, signal) => ({
+      command: await managedAgyCommand(AbortSignal.any([shutdown.signal, signal])), env: agyEnvironment(id),
+    }),
+    openAgy: async (options, id, epoch) => {
+      shutdown.signal.throwIfAborted();
+      if (process.ppid !== parent || process.stdin.readableEnded || process.stdin.destroyed)
+        throw new Error("Gateway ownership ended before AGY startup");
       bridge.revokeAgyMcp(id);
-      return { command: [command, "acp", "--process-per-session"], env: agyEnvironment(id), mcpServers: [bridge.agyMcp(id, epoch)] };
+      try { return await AgySession.open({ ...options, mcpServers: [bridge.agyMcp(id, epoch)] }); }
+      catch (error) { bridge.revokeAgyMcp(id); throw error; }
     },
     switchHeadEngine: engine => messenger.switchHeadEngine(engine),
     headReady: () => messenger.reannounceReady(),

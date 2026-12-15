@@ -40,7 +40,7 @@ impl Lifecycle {
             let Some(ulw) = owner.0.ulw.get() else {
                 return;
             };
-            let update = ulw.update(&owner.0.config).await;
+            let update = ulw.update(&owner.0.config, owner.shutdown_requested()).await;
             let result = ulw.status();
             if update.is_err() || result.is_err() {
                 eprintln!("Managed ULW update or status failed; inspect private package state");

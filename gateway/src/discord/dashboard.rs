@@ -20,7 +20,7 @@ const INTERVAL: Duration = Duration::from_secs(30);
 const STALE: Duration = Duration::from_secs(90);
 
 #[derive(Default)]
-pub(super) struct Dashboard(Mutex<Option<(Instant, Value)>>, Notify);
+pub(super) struct Dashboard(Mutex<Option<(Instant, Value)>>, Notify, tokio::sync::RwLock<()>);
 
 impl Dashboard {
     pub(super) fn update(&self, text: &str) -> Effect<()> {
@@ -31,11 +31,9 @@ impl Dashboard {
         {
             return Err(EffectError::rejected("Dashboard requires one image-free dashboard card"));
         }
-        let mut current = self.0.lock().map_err(|_| metadata())?;
-        let card = cards.remove(0);
-        let changed = current.as_ref().is_none_or(|(at, prior)| at.elapsed() >= STALE || *prior != card);
-        *current = Some((Instant::now(), card));
-        if changed { self.1.notify_one(); }
+        *self.0.lock().map_err(|_| metadata())? = Some((Instant::now(), cards.remove(0)));
+        // An identical snapshot can still have a new message below it.
+        self.1.notify_one();
         Ok(())
     }
 
@@ -62,6 +60,11 @@ impl Dashboard {
 struct Publication {
     channel: Option<String>,
     message: Option<String>,
+    // A move preserves open menus, but a deleted board starts a new binding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retired: Option<String>,
     #[serde(default)]
     creating_channel: bool,
     pending: Option<Pending>,
@@ -189,6 +192,40 @@ impl State {
             .map_err(|_| metadata())
     }
 
+    async fn commit_board(
+        &self, key: &str, saved: &mut Publication, message: &Value,
+    ) -> Effect<()> {
+        let _guard = self.dashboard.2.write().await;
+        let id = message["id"].as_str().filter(|id| snowflake(id)).ok_or_else(metadata)?;
+        if let Some(previous) = saved.message.replace(id.to_owned()) {
+            if previous == id || saved.retired.is_some() { return Err(metadata()); }
+            saved.binding.get_or_insert_with(|| previous.clone());
+            saved.retired = Some(previous);
+        }
+        saved.pending = None;
+        self.save_dashboard(key, saved)
+    }
+
+    async fn retire_board(
+        &self, key: &str, saved: &mut Publication, guild: &str, account: &str, cancel: &CancellationToken,
+    ) -> Effect<()> {
+        let Some(old) = &saved.retired else { return Ok(()) };
+        let channel = saved.channel.as_deref().ok_or_else(metadata)?;
+        if !snowflake(old) || saved.message.as_ref() == Some(old) { return Err(metadata()); }
+        let path = format!("channels/{channel}/messages/{old}");
+        // If a DELETE receipt was lost, first check that this exact board
+        // still exists. Never remove other messages from the channel.
+        if let Lookup::Found(previous) = self.rest.lookup::<Value>(&path).await? {
+            if previous["id"] != *old || board(&previous, account, guild, channel).is_none() {
+                return Err(broken("Discord dashboard retirement could not verify the previous board"));
+            }
+            self.dashboard_active(cancel)?;
+            self.rest.empty(self.rest.request(Method::Delete, &path)).await?;
+        }
+        saved.retired = None;
+        self.save_dashboard(key, saved)
+    }
+
     async fn dashboard_channel(
         &self, guild: &str, account: &str, key: &str, saved: &mut Publication, cancel: &CancellationToken,
     ) -> Effect<String> {
@@ -269,13 +306,32 @@ impl State {
             .map(|text| serde_json::from_str(&text).map_err(|_| metadata())).transpose()?.unwrap_or_default();
         let channel = self.dashboard_channel(guild, account, &key, &mut saved, cancel).await?;
         self.dashboard_active(cancel)?;
-        let mut message = if let Some(id) = saved.message.as_deref() {
+        // last_message_id can refer to a deleted message. Read the newest
+        // visible one, normally the board itself.
+        let newest = async || -> Effect<Option<Value>> {
+            let messages: Vec<Value> = self.rest.get(&format!("channels/{channel}/messages?limit=1")).await?;
+            Ok(messages.into_iter().next())
+        };
+        let newer_than = |latest: Option<Value>, id: &str| latest.is_some_and(|message|
+            message["channel_id"] == channel && message["id"].as_str().and_then(|s| s.parse::<u64>().ok()) > id.parse::<u64>().ok());
+        let mut move_to_end = false;
+        let mut message = if let Some(id) = saved.message.as_deref() && saved.pending.is_none() {
             if !snowflake(id) { return Err(metadata()); }
-            match self.rest.lookup::<Value>(&format!("channels/{channel}/messages/{id}")).await? {
+            let lookup = match newest().await? {
+                Some(message) if message["id"] == id => Lookup::Found(message),
+                other => {
+                    move_to_end = newer_than(other, id);
+                    self.rest.lookup::<Value>(&format!("channels/{channel}/messages/{id}")).await?
+                }
+            };
+            match lookup {
                 Lookup::Found(message) if message["id"] == id => Some(message),
                 Lookup::Found(_) => return Err(broken("Discord dashboard message identity changed")),
                 Lookup::Missing => {
                     saved.message = None;
+                    saved.binding = None;
+                    // A failed retirement still owns its cleanup receipt. It
+                    // must never become the current board again via history.
                     self.save_dashboard(&key, &saved)?;
                     None
                 }
@@ -286,15 +342,26 @@ impl State {
             let history: Vec<Value> = self.rest.get(&format!("channels/{channel}/messages?limit=100")).await?;
             let complete = history.len() < 100;
             let mut candidates = history.into_iter().filter(|message| {
-                board(message, account, guild, &channel).is_some_and(|embed| saved.pending.as_ref()
+                saved.message.as_ref().is_none_or(|old| message["id"] != *old)
+                && saved.retired.as_ref().is_none_or(|old| message["id"] != *old)
+                && board(message, account, guild, &channel).is_some_and(|embed| saved.pending.as_ref()
                     .is_none_or(|pending| message["nonce"] == pending.nonce || fingerprint(embed) == pending.fingerprint))
             });
             message = candidates.next();
             if candidates.next().is_some() { return Err(broken("Discord dashboard message ownership is ambiguous")); }
             if let Some(message) = &message {
-                saved.message = message["id"].as_str().map(str::to_owned);
-                saved.pending = None;
-                self.save_dashboard(&key, &saved)?;
+                self.commit_board(&key, &mut saved, message).await?;
+                // commit_board waits for replies using the previous board.
+                // Their receipts may be newer than the recovery snapshot.
+                move_to_end = newer_than(newest().await?, saved.message.as_deref().ok_or_else(metadata)?);
+            } else if let Some(id) = saved.message.as_deref() {
+                // An unconfirmed move must not freeze the last verified board.
+                // Keep the pending receipt intact and only edit the known ID.
+                if !snowflake(id) { return Err(metadata()); }
+                let Lookup::Found(current) = self.rest.lookup::<Value>(&format!("channels/{channel}/messages/{id}")).await?
+                else { return Err(broken("Discord dashboard move is awaiting reconciliation")) };
+                if current["id"] != id { return Err(broken("Discord dashboard message identity changed")); }
+                message = Some(current);
             } else if saved.pending.is_some() || !complete {
                 return Err(broken("Discord dashboard message creation is awaiting reconciliation"));
             }
@@ -312,14 +379,17 @@ impl State {
         if let Some(message) = message {
             board(&message, account, guild, &channel)
                 .ok_or_else(|| broken("Discord dashboard message is not owned by this bot"))?;
-            if matches(&message) { return Ok(()); }
-            self.dashboard_active(cancel)?;
-            let receipt: Value = self.rest.response(self.rest.request(Method::Patch,
-                &format!("channels/{channel}/messages/{}", saved.message.as_deref().ok_or_else(metadata)?))
-                .json(&payload)).await?;
-            if !matches(&receipt) || receipt["id"] != message["id"]
-            { return Err(broken("Discord dashboard edit receipt could not be verified")); }
-            return Ok(());
+            let cleanup = self.retire_board(&key, &mut saved, guild, account, cancel).await;
+            if cleanup.is_err() || saved.pending.is_some() || !move_to_end {
+                if matches(&message) { return cleanup; }
+                self.dashboard_active(cancel)?;
+                let receipt: Value = self.rest.response(self.rest.request(Method::Patch,
+                    &format!("channels/{channel}/messages/{}", saved.message.as_deref().ok_or_else(metadata)?))
+                    .json(&payload)).await?;
+                if !matches(&receipt) || receipt["id"] != message["id"]
+                { return Err(broken("Discord dashboard edit receipt could not be verified")); }
+                return cleanup;
+            }
         }
         self.dashboard_active(cancel)?;
         let nonce = Uuid::new_v4().simple().to_string()[..24].to_owned();
@@ -343,9 +413,8 @@ impl State {
         if !matches(&receipt) {
             return Err(broken("Discord dashboard creation receipt could not be verified"));
         }
-        saved.message = receipt["id"].as_str().map(str::to_owned);
-        saved.pending = None;
-        self.save_dashboard(&key, &saved)
+        self.commit_board(&key, &mut saved, &receipt).await?;
+        self.retire_board(&key, &mut saved, guild, account, cancel).await
     }
 }
 

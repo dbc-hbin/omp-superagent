@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/dbc-hbin/agy-superkit.git",
+  "releaseApi": "https://api.github.com/repos/dbc-hbin/agy-superkit/releases/latest",
+  "directory": ".upstream/ulw-agy",
+  "checkIntervalMs": 600000,
+  "commandTimeoutMs": 180000,
+  "probeTimeoutMs": 30000
+}

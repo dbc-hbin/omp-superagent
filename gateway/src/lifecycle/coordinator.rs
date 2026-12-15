@@ -54,6 +54,11 @@ impl Lifecycle {
         ensure!(config.matches_config_hash(&config.source_hash), "Gateway configuration changed before coordinator startup");
         let log = fs::log(&config.state_dir.join("logs/coordinator.log"))?;
         let mut environment = config.head_environment();
+        // The coordinator changes cwd. Pass the same absolute fixture root
+        // that maintenance supplies to the installer with --root.
+        if let Some(root) = self.0.ulw.get().and_then(|ulw| ulw.fixture_root()) {
+            environment.insert(super::managed_super::FIXTURE_ROOT.into(), root.into());
+        }
         environment.insert("OMP_SUPERAGENT_GATEWAY_TOKEN".into(), self.0.store.token()?.into());
         environment.insert("OMP_SUPERAGENT_COORDINATOR_PARENT_PID".into(), std::process::id().to_string().into());
         environment.insert("OMP_SUPERAGENT_COORDINATOR_CONFIG_SHA256".into(), config.source_hash.clone().into());

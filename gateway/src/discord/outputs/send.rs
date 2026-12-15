@@ -30,7 +30,7 @@ impl Output {
             let Some(origin) = card.strip_suffix(":head-control") else { return false };
             origin
         } else {
-            if self.picker.is_some() && (raw["picker"]["kind"] != "model"
+            if self.picker.is_some() && (!matches!(raw["picker"]["kind"].as_str(), Some("model" | "effort"))
                 || !raw["picker"]["modelTargets"]["lane"].is_null())
             { return false; }
             source
@@ -62,14 +62,14 @@ impl State {
         let label = output.model_label()?;
         let not_started =
             || EffectError::rejected("Discord output deadline expired before sending");
-        let channel = if board.is_some() {
-            let Some((channel, _)) = timeout_at(deadline, self.live_dashboard(&output.route))
+        let (channel, reply_board, _publication) = if board.is_some() {
+            let Some((channel, message, guard)) = timeout_at(deadline, self.live_dashboard(&output.route))
                 .await.map_err(|_| not_started())?? else {
                 return Err(EffectError::rejected("Discord dashboard is no longer current or private"));
             };
-            channel
+            (channel, Some(message["id"].clone()), Some(guard))
         } else {
-            timeout_at(deadline, self.work_output_destination(&output.route)).await.map_err(|_| not_started())??
+            (timeout_at(deadline, self.work_output_destination(&output.route)).await.map_err(|_| not_started())??, None, None)
         };
         let first_nonce = nonce(&output.id, &output.route, 0);
         let _delivery = match &output.picker {
@@ -92,7 +92,7 @@ impl State {
         let mut sent_ids = Vec::with_capacity(payloads.len());
         for (part, mut payload) in payloads.into_iter().enumerate() {
             payload.create(&nonce(&output.id, &output.route, part));
-            if let Some(id) = board {
+            if let Some(id) = &reply_board {
                 let route = &output.route;
                 if self.saved_dashboard(route.guild_id.as_deref(), &route.channel_id)?.as_ref() != Some(route) {
                     return Err(if sent_ids.is_empty() {

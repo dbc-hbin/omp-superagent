@@ -42,6 +42,8 @@ export type GatewayStatus = {
   };
   readonly coordinator?: {
     readonly coordinatorPid?: number;
+    /** Managed selection for the next local AGY launch, not a session receipt. */
+    readonly agySuperkit?: ManagedUlwStatus | { error: string };
     readonly ready: boolean;
     readonly engine?: AgentEngine;
     readonly sessionId?: string;

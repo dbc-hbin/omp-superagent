@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use nix::{errno::Errno, sys::signal::{Signal, killpg}, unistd::Pid};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -8,7 +9,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::process::Command;
+use tokio::{process::Command, time::timeout};
 
 use super::{
     LifecycleConfig,
@@ -16,7 +17,7 @@ use super::{
 };
 
 const FIXTURE_PACKAGE: &str = "OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH";
-const FIXTURE_ROOT: &str = "OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT";
+pub(super) const FIXTURE_ROOT: &str = "OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,6 +104,10 @@ impl Ulw {
 
     pub fn fixture(&self) -> bool {
         self.package_fixture.is_some() || self.root_fixture
+    }
+
+    pub(super) fn fixture_root(&self) -> Option<&Path> {
+        self.root_fixture.then_some(&self.root)
     }
 
     pub fn can_update(&self) -> bool {
@@ -196,7 +201,7 @@ impl Ulw {
         )
     }
 
-    pub async fn update(&self, config: &LifecycleConfig) -> Result<()> {
+    pub async fn update(&self, config: &LifecycleConfig, shutdown: impl Future<Output = ()>) -> Result<()> {
         // The existing installer is a one-shot source maintenance job. It
         // owns the immutable-revision transaction, never a Gateway or HEAD.
         let mut command = Command::new(&config.bun);
@@ -214,12 +219,32 @@ impl Ulw {
         if self.root_fixture || env::var_os(crate::release::ULW_ROOT_ENV).is_some() {
             command.arg("--root").arg(&self.root);
         }
-        ensure!(
-            command.status().await?.success(),
-            "Managed ULW update failed"
-        );
-        Ok(())
+        run_update(&mut command, shutdown).await
     }
+}
+
+// Maintenance owns no HEAD work. Never let its network or lock deadlines
+// consume the successor's predecessor-exit window. Signal only our own group.
+async fn run_update(command: &mut Command, shutdown: impl Future<Output = ()>) -> Result<()> {
+    let mut child = command.process_group(0).spawn()?;
+    let group = Pid::from_raw(i32::try_from(child.id().context("Missing installer PID")?)?);
+    tokio::select! {
+        status = child.wait() => ensure!(status?.success(), "Managed ULW update failed"),
+        () = shutdown => {
+            for signal in [Signal::SIGTERM, Signal::SIGKILL] {
+                match killpg(group, signal) {
+                    Ok(()) | Err(Errno::ESRCH) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                if let Ok(status) = timeout(Duration::from_secs(3), child.wait()).await {
+                    status?;
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("Managed Superkit installer exit was not confirmed");
+        }
+    }
+    Ok(())
 }
 
 fn validate_package(path: &Path) -> Result<PathBuf> {

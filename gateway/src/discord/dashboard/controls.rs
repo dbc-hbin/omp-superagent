@@ -23,7 +23,8 @@ pub(super) fn components(engine: &str) -> Value {
     json!([{"type":1,"components":[
         {"type":2,"style":1,"custom_id":format!("{PREFIX}refresh"),"label":"새로고침"},
         {"type":2,"style":2,"custom_id":format!("{PREFIX}{target}"),"label":label},
-        {"type":2,"style":2,"custom_id":format!("{PREFIX}model"),"label":"모델 변경"}
+        {"type":2,"style":2,"custom_id":format!("{PREFIX}model"),"label":"모델 변경"},
+        {"type":2,"style":2,"custom_id":format!("{PREFIX}effort"),"label":"추론 변경"}
     ]}])
 }
 
@@ -44,6 +45,14 @@ impl State {
     pub(in crate::discord) fn saved_dashboard(
         &self, guild: Option<&str>, channel: &str,
     ) -> Effect<Option<Route>> {
+        Ok(self.dashboard_publication(guild, channel)?.map(|(route, _)| route))
+    }
+
+    // Open menus keep their logical route across a move. Only the current
+    // physical message can admit a new dashboard button interaction.
+    fn dashboard_publication(
+        &self, guild: Option<&str>, channel: &str,
+    ) -> Effect<Option<(Route, String)>> {
         let Some(guild) = guild.filter(|id| self.allowed_guild(Some(id))) else { return Ok(None) };
         if !snowflake(channel) || self.ctx.group_room(Some(guild), channel).is_some() {
             return Ok(None);
@@ -54,21 +63,27 @@ impl State {
         let saved: Publication = serde_json::from_str(&text).map_err(|_| metadata())?;
         let Some(message) = saved.message.filter(|id| snowflake(id)) else { return Ok(None) };
         if saved.channel.as_deref() != Some(channel) { return Ok(None); }
-        Ok(Some(Route {
+        let binding = saved.binding.as_ref().unwrap_or(&message);
+        if !snowflake(binding) { return Err(metadata()); }
+        Ok(Some((Route {
             platform: "discord".into(), account_id: identity.account.clone(),
             authority_id: self.config.owner_id.clone(), guild_id: Some(guild.into()),
-            channel_id: channel.into(), thread_id: None, topic_id: Some(format!("dashboard:{message}")),
-        }))
+            channel_id: channel.into(), thread_id: None, topic_id: Some(format!("dashboard:{binding}")),
+        }, message)))
     }
 
-    pub(in crate::discord) async fn live_dashboard(&self, route: &Route) -> Effect<Option<(Channel, Value)>> {
-        let (Some(guild), Some(id)) = (route.guild_id.as_deref(), route.dashboard_message()) else {
-            return Ok(None);
-        };
+    // A verified route can outlive a move, but its physical reply target cannot.
+    // Keep the read guard through lookup and, for replies, through delivery.
+    pub(in crate::discord) async fn live_dashboard(
+        &self, route: &Route,
+    ) -> Effect<Option<(Channel, Value, tokio::sync::RwLockReadGuard<'_, ()>)>> {
+        let Some(guild) = route.guild_id.as_deref() else { return Ok(None) };
         let channel = &route.channel_id;
         let account = &route.account_id;
-        let current = || self.saved_dashboard(Some(guild), channel).map(|saved| saved.as_ref() == Some(route));
-        if !current()? { return Ok(None); }
+        let current = || self.dashboard_publication(Some(guild), channel);
+        let guard = self.dashboard.2.read().await;
+        let Some((saved, id)) = current()? else { return Ok(None) };
+        if saved != *route { return Ok(None); }
         let Lookup::Found(live) = self.rest.lookup::<Value>(&format!("channels/{channel}")).await?
         else { return Ok(None) };
         if live["id"] != *channel || live["type"] != 0 || live["guild_id"] != guild || live["name"] != NAME
@@ -77,10 +92,10 @@ impl State {
         { return Ok(None); }
         let Lookup::Found(message) = self.rest.lookup::<Value>(&format!("channels/{channel}/messages/{id}")).await?
         else { return Ok(None) };
-        if message["id"] != id || board(&message, account, guild, channel).is_none() || !current()? {
+        if message["id"] != id || board(&message, account, guild, channel).is_none() || current()? != Some((saved, id)) {
             return Ok(None);
         }
-        Ok(Some((read(&live)?, message)))
+        Ok(Some((read(&live)?, message, guard)))
     }
 
     pub(in crate::discord) async fn dashboard_interaction(
@@ -92,7 +107,7 @@ impl State {
             || raw["data"]["component_type"] != 2 || !raw["data"]["values"].is_null()
             || interaction.user().is_none_or(|user| user.bot || user.id != self.config.owner_id)
             || interaction.user.as_ref().is_some_and(|user| user.bot || user.id != self.config.owner_id)
-            || !matches!(action, "refresh" | "agy" | "omp" | "model")
+            || !matches!(action, "refresh" | "agy" | "omp" | "model" | "effort")
         { return Ok(()); }
         let Some(deadline) = interaction_deadline(&interaction) else { return Ok(()) };
         let Some(identity) = self.identity.get().filter(|id| id.application == interaction.application_id) else { return Ok(()) };
@@ -120,8 +135,8 @@ impl State {
         if !ready {
             return self.rest.ephemeral(&interaction, "아직 연결 중입니다. 잠시 후 다시 시도해 주세요.").await;
         }
-        let Some(route) = self.saved_dashboard(Some(guild), channel)?
-            .filter(|route| route.dashboard_message() == Some(source.id.as_str()))
+        let Some((route, _)) = self.dashboard_publication(Some(guild), channel)?
+            .filter(|(_, id)| *id == source.id)
         else { return self.rest.ephemeral(&interaction, stale).await };
         if !current_target()? { return self.rest.ephemeral(&interaction, stale).await; }
         if Instant::now() >= deadline { return Ok(()); }
@@ -129,8 +144,8 @@ impl State {
         timeout_at(deadline, self.rest.callback(&interaction, json!({"type":5,"data":{"flags":64}})))
             .await.map_err(|_| broken("Discord dashboard callback deadline elapsed"))??;
         let outcome: Effect<&str> = async {
-            let Some((live, message)) = self.live_dashboard(&route).await? else { return Ok(stale) };
-            if !same_controls(&message["components"], &raw["message"]["components"]) || !current_target()?
+            let Some((live, message, _guard)) = self.live_dashboard(&route).await? else { return Ok(stale) };
+            if message["id"] != source.id || !same_controls(&message["components"], &raw["message"]["components"]) || !current_target()?
             { return Ok(stale); }
             let (text, notice) = match action {
                 "refresh" => {
@@ -140,6 +155,7 @@ impl State {
                 "agy" => ("/head agy", "AGY 전환을 요청했습니다."),
                 "omp" => ("/head omp", "OMP 전환을 요청했습니다."),
                 "model" => ("/model", "모델 선택 메뉴를 요청했습니다."),
+                "effort" => ("/effort", "추론 수준 선택 메뉴를 요청했습니다."),
                 _ => unreachable!(),
             };
             self.admit_command(&interaction, &live, &route, text, snowflake_time(&interaction.id).ok_or_else(metadata)?, false).await?;

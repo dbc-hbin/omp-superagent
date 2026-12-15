@@ -7,7 +7,7 @@ import type { AgyMemory } from "../omp/agy-memory";
 import { answerModelLabel } from "../messaging/answer-model";
 
 export type AgyDriver = Pick<AgySession, "sessionId" | "model" | "configOptions" | "availableCommands" | "capabilities" | "busy" | "exited"
-  | "prompt" | "steer" | "cancel" | "setConfigOption" | "close">;
+  | "prompt" | "steer" | "cancel" | "setConfigOption" | "close"> & Partial<Pick<AgySession, "waitForCommands">>;
 export interface AgyLive {
   readonly id: string;
   readonly generation: number;
@@ -20,8 +20,8 @@ export interface AgyLive {
   cancelling: boolean;
 }
 export interface AgyRuntimeAdapters {
-  openAgy?: (options: AgyOpenOptions) => Promise<AgyDriver>;
-  agyOptions?: (id: string, generation: number) => Promise<Partial<AgyOpenOptions>>;
+  openAgy?: (options: AgyOpenOptions, id: string, generation: number) => Promise<AgyDriver>;
+  agyOptions?: (id: string, generation: number, signal: AbortSignal) => Promise<Partial<AgyOpenOptions>>;
   agyMemory?: AgyMemory;
 }
 const digest = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 24);
@@ -38,7 +38,8 @@ export class AgyRuntime {
   private readonly configuring = new Set<string>();
   private readonly permissions = new Map<string, { live: AgyLive; source: InputRecord; approval: Approval;
     options: Map<string, string>; resolve: (option: string | null) => void; abort(): void; done: Promise<void> }>();
-  private closing = false;
+  private readonly shutdown = new AbortController();
+  private get closing(): boolean { return this.shutdown.signal.aborted; }
   private memorySync?: Promise<void>;
   private memoryRevision?: string;
   private memoryRetryAt = 0;
@@ -164,7 +165,12 @@ export class AgyRuntime {
     }
     const requestedModel = sessionId ? null : lane?.model;
     if (requestedModel && requestedModel.provider !== "agy") throw new Error("An AGY lane requires a native AGY model");
-    const options = await this.adapters.agyOptions?.(id, generation) ?? {};
+    const options = await this.adapters.agyOptions?.(id, generation, this.shutdown.signal) ?? {};
+    // Preparation can wait on an installation. Check ownership again before
+    // issuing the native session's capabilities or starting its ACP child.
+    this.shutdown.signal.throwIfAborted();
+    if (lane && this.store.lane(id)?.generation !== generation)
+      throw new Error("AGY lane ownership changed during preparation");
     let live: AgyLive | undefined;
     const driver = await (this.adapters.openAgy ?? AgySession.open)({ ...options, cwd, sessionId,
       onEvent: event => {
@@ -179,7 +185,7 @@ export class AgyRuntime {
           false, id === "main" ? answerModelLabel("agy", event.model ? { provider: "agy", id: event.model } : null, event.thoughtLevel) : undefined)) this.changed();
       },
       onPermission: permission => live ? this.permission(live, permission) : Promise.resolve(null),
-    });
+    }, id, generation);
     if (this.closing) { await driver.close(); throw new Error("AGY coordinator stopped during session startup"); }
     if (sessionId && driver.sessionId !== sessionId) { await driver.close(); throw new Error("AGY reopened a different native session"); }
     if (id !== "main" && this.store.lane(id)?.generation !== generation) {
@@ -479,7 +485,7 @@ export class AgyRuntime {
   }
 
   async stop(): Promise<void> {
-    this.closing = true;
+    this.shutdown.abort();
     await Promise.allSettled([...this.opening.values()]);
     const results = await Promise.allSettled([...this.live.keys()].map(id => this.close(id)));
     const failures = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
