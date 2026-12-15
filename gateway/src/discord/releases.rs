@@ -20,7 +20,7 @@ use super::{
 mod publication;
 mod selection;
 use publication::{NoticeDelivery, Publications};
-use selection::interaction_deadline;
+pub(super) use selection::interaction_deadline;
 
 const INSTALLED: &str = env!("OMP_SUPERAGENT_VERSION");
 const GITHUB_API: &str = "https://api.github.com/repos/dbc-hbin/omp-superagent/releases/latest";

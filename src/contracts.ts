@@ -542,6 +542,8 @@ export interface Messenger {
     reconnect?(history: number | false, platform?: HistoryPlatform): Promise<void>;
     /** Owned Gateway lifecycle outcome; never a user instruction or model turn. */
     restart?(notice: GatewayRestartNotice): Promise<void>;
+    /** Refresh the display and masked quotas, without dispatching a model turn. */
+    refreshDashboard?(): void;
   }): Promise<void>;
   send(output: OutputRecord): Promise<string>;
   /** Display snapshot only; the Gateway owns the private channel and message. */
@@ -549,8 +551,10 @@ export interface Messenger {
   sendGroup?(reply: GroupReply): Promise<string>;
   /** Read-only checks for history and already-admitted bound work do not require a drained Gateway queue. */
   assertRoute?(route: Route, purpose?: "history" | "bound-work"): void | Promise<void>;
+  /** Verify the current private board before applying a queued control. Only a confirmed mismatch is rejected. */
+  assertDashboard?(route: Route): Promise<void>;
   /** Cosmetic own reactions on the original message; never an admission or completion receipt. */
-  setActivity?(message: MessageReference, activity: MessageActivity): Promise<void>;
+  setActivity?(message: MessageReference & { inputId?: string }, activity: MessageActivity): Promise<void>;
   showApproval(approval: Approval): Promise<string>;
   dismissApproval(approval: Approval): Promise<void>;
   /** Read-only authenticated capability probe; false is unsupported, not a failed creation. */

@@ -203,6 +203,19 @@ impl Adapter for Discord {
     async fn effect(&self, operation: &str, args: &[Value]) -> Effect<Value> {
         let state = &self.state;
         match (operation, args) {
+            ("assertDashboard", [route]) => {
+                let route = read(route)?;
+                let connected = || {
+                    if state.stopping.load(Ordering::Acquire) || !state.presence.connected() {
+                        return Err(broken("Discord dashboard connection is not ready"));
+                    }
+                    Ok(())
+                };
+                connected()?;
+                let current = state.live_dashboard(&route).await?.is_some();
+                connected()?;
+                Ok(Value::Bool(current))
+            }
             ("assertRoute", [route]) => {
                 let route: Route = read(route)?;
                 state.assert_route(&route)?;
@@ -211,7 +224,7 @@ impl Adapter for Discord {
                 }
                 Ok(Value::Null)
             }
-            ("send", [output]) => state.send(&read(output)?).await.map(Value::String),
+            ("send", [output]) => state.send(output).await.map(Value::String),
             ("sendGroup", [output]) => state.send_group(read(output)?).await.map(Value::String),
             ("setActivity", [message, activity]) => {
                 state.activity(&read(message)?, read(activity)?).await?;

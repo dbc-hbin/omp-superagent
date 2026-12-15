@@ -4,7 +4,7 @@ use crate::picker::{ACCEPTED, CANCELLED, Change, EXPIRED, Menu, ModelTarget};
 
 use super::model::{Interaction, Route, read, snowflake};
 use super::responses::Callback;
-use super::rest::no_mentions;
+use super::rest::{Rest, no_mentions};
 use super::{Effect, State};
 
 pub(super) fn components(menu: &Menu) -> Value {
@@ -54,6 +54,7 @@ impl State {
         interaction: &Interaction,
         callback: &Callback,
         ready: bool,
+        fresh: bool,
     ) -> Effect<()> {
         if interaction.kind != 3
             || !ready
@@ -67,51 +68,83 @@ impl State {
             (Some(3), [value]) => Some(value.as_str()),
             _ => return self.rest.ephemeral(interaction, EXPIRED).await,
         };
+        // Verify privacy outside the shared picker lock. The registry must still
+        // match the exact card and publication, even on an allowlisted channel.
+        let guild = interaction.guild_id.as_deref();
+        let Some(channel) = interaction.channel_id() else {
+            return self.rest.ephemeral(interaction, EXPIRED).await;
+        };
+        let board = self.saved_dashboard(guild, channel)?;
+        if let Some(route) = &board {
+            if !fresh || !Rest::valid_receipt(interaction)
+                || interaction.user.as_ref().is_some_and(|user| user.bot || user.id != self.config.owner_id)
+                || interaction.message.as_ref().is_none_or(|source| !source.author.bot || !source.belongs(route))
+            {
+                return self.rest.ephemeral(interaction, EXPIRED).await;
+            }
+            // A deferred component update acknowledges the click without changing
+            // the card. Only a verified registry match may edit @original.
+            self.rest.callback(interaction, json!({"type":6})).await?;
+            if self.live_dashboard(route).await?.is_none() { return Ok(()); }
+        }
         // The next interaction may arrive before the HTTP receipt for either
         // the initial send or a just-displayed page. Check after that receipt.
         let _delivery = self.ctx.pickers.delivery().await;
+        if board.is_some() && self.saved_dashboard(guild, channel)? != board {
+            return Ok(());
+        }
         let change = self.ctx.pickers.choose(&callback.custom_id, value, |route, id| {
-                let Ok(route) = read::<Route>(route) else {
-                    return false;
-                };
-                !self.group_route(&route)
-                    && self.assert_route(&route).is_ok()
-                    && interaction.guild_id == route.guild_id
-                    && interaction.channel_id() == Some(route.destination())
-                    && interaction.message.as_ref().is_some_and(|source| {
-                        source.id == id
-                            && source.belongs(&route)
-                            && source.components.iter().flat_map(|row| &row.components).any(|component| {
-                                component.custom_id.as_deref() == Some(callback.custom_id.as_str())
-                            })
-                    })
+            let Ok(route) = read::<Route>(route) else {
+                return false;
+            };
+            let authorized = if route.dashboard_message().is_some() {
+                board.as_ref() == Some(&route)
+            } else {
+                !self.group_route(&route) && self.assert_route(&route).is_ok()
+            };
+            authorized
+                && interaction.guild_id == route.guild_id
+                && channel == route.destination()
+                && interaction.message.as_ref().is_some_and(|source| {
+                    source.id == id
+                        && source.belongs(&route)
+                        && source.components.iter().flat_map(|row| &row.components).any(|component| {
+                            component.custom_id.as_deref() == Some(callback.custom_id.as_str())
+                        })
+                })
         })?;
         let Some(change) = change else {
+            if board.is_some() { return Ok(()); }
             return self.rest.ephemeral(interaction, EXPIRED).await;
+        };
+        let edit = async |content: &str, controls: Value| {
+            let data = json!({"content": content, "components": controls, "allowed_mentions": no_mentions()});
+            if board.is_some() {
+                self.rest.edit_original(interaction, data).await
+            } else {
+                self.rest.callback(interaction, json!({"type": 7, "data": data})).await
+            }
         };
         match change {
             Change::Show(navigation) => {
                 let menu = &navigation.menu;
-                let result = self.edit_picker(interaction, &menu.text, components(menu)).await;
+                let result = edit(&menu.text, components(menu)).await;
                 self.ctx.pickers.navigated(&navigation, &result)?;
                 result
             }
-            Change::Cancel => self.edit_picker(interaction, CANCELLED, json!([])).await,
+            Change::Cancel => {
+                let text = if board.is_some() { "모델 선택을 취소했습니다." } else { CANCELLED };
+                edit(text, json!([])).await
+            }
             Change::Select(selection) => {
                 self.ctx.admit_picker(&selection).await?;
                 let accepted = match selection.target {
+                    Some(ModelTarget::Head) | None if board.is_some() => "모델 변경을 요청했습니다.",
                     Some(ModelTarget::Lane) => "Selection accepted. The lane result will appear in this conversation.",
                     Some(ModelTarget::Head) | None => ACCEPTED,
                 };
-                self.edit_picker(interaction, accepted, json!([])).await
+                edit(accepted, json!([])).await
             }
         }
-    }
-
-    async fn edit_picker(&self, interaction: &Interaction, content: &str, controls: Value) -> Effect<()> {
-        self.rest.callback(interaction, json!({
-            "type": 7,
-            "data": {"content": content, "components": controls, "allowed_mentions": no_mentions()}
-        })).await
     }
 }

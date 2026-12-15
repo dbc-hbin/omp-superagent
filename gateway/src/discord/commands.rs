@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::commands::discord_accepts_text;
 
 use super::{
-    Effect, State,
+    Channel, Effect, Route, State,
     model::{Interaction, snowflake, snowflake_time},
 };
 
@@ -84,14 +84,10 @@ impl State {
         fresh: bool,
     ) -> Effect<()> {
         let deny = |message| self.rest.ephemeral(interaction, message);
-        let Some(identity) = self
-            .identity
-            .get()
-            .filter(|identity| identity.application == interaction.application_id)
-        else {
+        if self.identity.get().is_none_or(|identity| identity.application != interaction.application_id) {
             return deny("This command does not belong to the connected Superagent application.")
                 .await;
-        };
+        }
         if interaction
             .user()
             .is_none_or(|user| user.id != self.config.owner_id || user.bot)
@@ -145,16 +141,21 @@ impl State {
         if repair && !(fresh && i64::try_from(received_at).is_ok_and(crate::commands::fresh_repair)) {
             return deny("This repair command expired; nothing was admitted.").await;
         }
-        let context = self.context_snapshot(&route, Some(&channel)).await;
-        let event = json!({"kind": "message", "input": {
-            "id": format!("discord:{}:interaction:{}", identity.account, interaction.id),
-            "route": route, "messageId": null, "interactionId": interaction.id, "text": text,
-            "receivedAt": received_at, "attachments": [], "discordContext": context
-        }});
-        if self.admit_event(event, repair).is_err() {
+        if self.admit_command(interaction, &channel, &route, &text, received_at, repair).await.is_err() {
             return deny("Superagent could not confirm acceptance. This command may already have been recorded; no automatic retry was made. Check this conversation and service status before taking further action.").await;
         }
         deny("Superagent accepted this command. Its result will be sent to this conversation.")
             .await
+    }
+
+    pub(super) async fn admit_command(
+        &self, interaction: &Interaction, channel: &Channel, route: &Route, text: &str, received_at: u64, repair: bool,
+    ) -> Effect<()> {
+        let context = self.context_snapshot(route, Some(channel)).await;
+        self.admit_event(json!({"kind": "message", "input": {
+            "id": format!("discord:{}:interaction:{}", route.account_id, interaction.id),
+            "route": route, "messageId": null, "interactionId": interaction.id, "text": text,
+            "receivedAt": received_at, "attachments": [], "discordContext": context
+        }}), repair)
     }
 }

@@ -143,6 +143,7 @@ impl Store {
         let key = match kind {
             "message" | "discord-peer-message" | "discord-name-message" => format!("message:{}", string(&event["input"], "id")?),
             "answer" => format!("answer:{}", string(event, "approvalId")?),
+            "dashboard-refresh" => format!("dashboard-refresh:{}", string(event, "interactionId")?),
             "group" if matches!(admission, Admission::Group(_)) => {
                 format!("group:{}", string(&event["request"], "id")?)
             }

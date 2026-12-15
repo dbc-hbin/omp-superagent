@@ -3,20 +3,24 @@ use std::{sync::{Arc, Mutex, atomic::Ordering}, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::time::{self, Instant};
+use tokio::{sync::Notify, time::{self, Instant}};
 use tokio_util::sync::CancellationToken;
 use twilight_http::request::Method;
 use twilight_model::guild::Permissions;
 use uuid::Uuid;
 
-use super::{Effect, EffectError, State, embeds, model::{hash, snowflake}, rest::{Lookup, broken, no_mentions}};
+use super::{Effect, EffectError, State, embeds, model::{hash, snowflake, utf16}, rest::{Lookup, broken, no_mentions}};
+
+mod controls;
+pub(super) use controls::PREFIX;
 
 const NAME: &str = "sa-dashboard";
+const HEAD_TITLE: &str = "Superagent · HEAD";
 const INTERVAL: Duration = Duration::from_secs(30);
 const STALE: Duration = Duration::from_secs(90);
 
 #[derive(Default)]
-pub(super) struct Dashboard(Mutex<Option<(Instant, Value)>>);
+pub(super) struct Dashboard(Mutex<Option<(Instant, Value)>>, Notify);
 
 impl Dashboard {
     pub(super) fn update(&self, text: &str) -> Effect<()> {
@@ -27,7 +31,11 @@ impl Dashboard {
         {
             return Err(EffectError::rejected("Dashboard requires one image-free dashboard card"));
         }
-        *self.0.lock().map_err(|_| metadata())? = Some((Instant::now(), cards.remove(0)));
+        let mut current = self.0.lock().map_err(|_| metadata())?;
+        let card = cards.remove(0);
+        let changed = current.as_ref().is_none_or(|(at, prior)| at.elapsed() >= STALE || *prior != card);
+        *current = Some((Instant::now(), card));
+        if changed { self.1.notify_one(); }
         Ok(())
     }
 
@@ -40,8 +48,8 @@ impl Dashboard {
         Ok(json!({"title":"dashboard","color":if sleeping { 5_797_493 } else { 15_844_367 },
             "description":if sleeping { "HEAD 절전 대기" } else { "HEAD 연결 확인 중" },
             "fields":[
-                {"name":"HEAD","value":if sleeping { "메시지를 받으면 HEAD 복구를 시작합니다." }
-                    else { "최근 상태를 받지 못했습니다. 연결을 확인하고 있습니다." },"inline":false},
+                {"name":"HEAD","value":if sleeping { "⚪ 메시지를 받으면 HEAD 복구를 시작합니다." }
+                    else { "🟡 최근 상태를 받지 못했습니다. 연결을 확인하고 있습니다." },"inline":false},
                 {"name":"레인","value":refresh,"inline":false},
                 {"name":"남은 사용량","value":"확인 중","inline":false},
                 {"name":"예약 작업","value":refresh,"inline":false},
@@ -64,10 +72,48 @@ struct Pending { nonce: String, fingerprint: String }
 
 fn metadata() -> EffectError { broken("Discord dashboard receipt is unavailable") }
 
-fn fingerprint(embed: &Value) -> String {
+fn embed_fingerprint(embed: &Value) -> String {
     let fields: Vec<_> = embed["fields"].as_array().into_iter().flatten()
         .map(|field| json!([field["name"], field["value"], field["inline"] == true])).collect();
     hash(&json!([embed["title"], embed["description"], embed["color"], fields, embed["image"], embed["thumbnail"]]))
+}
+
+// Keep one message. Native embed titles are larger than field labels, including
+// on mobile clients that do not render Markdown headings inside an embed.
+fn sections(card: &Value) -> Vec<Value> {
+    let Some(fields) = card["fields"].as_array().filter(|items| items.len() == 5
+        && items[0]["name"] == "HEAD" && items[1]["name"].as_str().is_some_and(|name| name.starts_with("레인 (")))
+    else { return vec![card.clone()] };
+    let footer = card["description"].as_str().unwrap_or_default();
+    let mut size = utf16(footer);
+    let mut result = Vec::with_capacity(fields.len());
+    for (field, color) in fields.iter().zip([0x5865F2, 0x5297EF, 0x21AD92, 0x9983E6, 0x9983E6]) {
+        let title = if result.is_empty() { HEAD_TITLE } else { field["name"].as_str().unwrap_or_default() };
+        size += utf16(title) + utf16(field["value"].as_str().unwrap_or_default());
+        result.push(json!({"title":title, "description":field["value"], "color":color}));
+    }
+    if size > 6000 || utf16(footer) > 2048 { return vec![card.clone()]; }
+    if !footer.is_empty() { result[4]["footer"] = json!({"text":footer}); }
+    result
+}
+
+fn fingerprint(cards: &[Value]) -> String {
+    // Pending publication receipts from the previous single-embed board
+    // must still reconcile before the existing message is updated in place.
+    if let [card] = cards { return embed_fingerprint(card); }
+    hash(&Value::Array(cards.iter().map(|card| json!([embed_fingerprint(card), card["footer"]["text"]])).collect()))
+}
+
+fn same_controls(actual: &Value, expected: &Value) -> bool {
+    // Discord assigns numeric component IDs and can materialize defaults.
+    let buttons = |rows: &Value| {
+        let [row] = rows.as_array()?.as_slice() else { return None };
+        if row["type"] != 1 { return None; }
+        Some(row["components"].as_array()?.iter().map(|button| json!([
+            button["type"], button["custom_id"], button["style"], button["label"], button["disabled"] == true
+        ])).collect::<Vec<_>>())
+    };
+    buttons(actual) == buttons(expected)
 }
 
 fn permissions(guild: &str, account: &str, owner: &str) -> Value {
@@ -86,14 +132,15 @@ fn private(channel: &Value, expected: &Value) -> bool {
     actual.len() == expected.len() && expected.iter().all(|entry| actual.contains(entry))
 }
 
-fn board<'a>(message: &'a Value, account: &str, guild: &str, channel: &str) -> Option<&'a Value> {
+fn board<'a>(message: &'a Value, account: &str, guild: &str, channel: &str) -> Option<&'a [Value]> {
     let cards = message["embeds"].as_array()?;
     (message["id"].as_str().is_some_and(snowflake) && message["channel_id"] == channel
         && (message["guild_id"].is_null() || message["guild_id"] == guild)
         && message["author"]["id"] == account && message["author"]["bot"] == true
         && message["webhook_id"].is_null() && message["content"] == ""
-        && cards.len() == 1 && cards[0]["title"] == "dashboard")
-        .then(|| &cards[0])
+        && (cards.len() == 1 && cards[0]["title"] == "dashboard"
+            || cards.len() == 5 && cards[0]["title"] == HEAD_TITLE))
+        .then_some(cards.as_slice())
 }
 
 impl State {
@@ -108,6 +155,7 @@ impl State {
                 biased;
                 () = cancel.cancelled() => return,
                 _ = interval.tick() => {},
+                _ = self.dashboard.1.notified() => interval.reset(),
             }
             for guild in &guilds {
                 if cancel.is_cancelled() { return; }
@@ -251,28 +299,33 @@ impl State {
                 return Err(broken("Discord dashboard message creation is awaiting reconciliation"));
             }
         }
-        let payload = json!({"content":"","embeds":[card],"allowed_mentions":no_mentions(),"components":[],"attachments":[]});
+        let engine = self.ctx.get_meta("head:engine").map_err(|_| metadata())?.unwrap_or_else(|| "omp".into());
+        let cards = sections(card);
+        let expected = fingerprint(&cards);
+        let payload = json!({"content":"","embeds":cards,"allowed_mentions":no_mentions(),
+            "components":controls::components(&engine),"attachments":[]});
+        let matches = |message: &Value| {
+            board(message, account, guild, &channel).is_some_and(|current| fingerprint(current) == expected)
+                && same_controls(&message["components"], &payload["components"])
+                && message["attachments"].as_array().is_none_or(Vec::is_empty)
+        };
         if let Some(message) = message {
-            let current = board(&message, account, guild, &channel)
+            board(&message, account, guild, &channel)
                 .ok_or_else(|| broken("Discord dashboard message is not owned by this bot"))?;
-            if fingerprint(current) == fingerprint(card)
-                && [&message["components"], &message["attachments"]].iter().all(|value| value.as_array().is_none_or(Vec::is_empty)) {
-                return Ok(());
-            }
+            if matches(&message) { return Ok(()); }
             self.dashboard_active(cancel)?;
             let receipt: Value = self.rest.response(self.rest.request(Method::Patch,
                 &format!("channels/{channel}/messages/{}", saved.message.as_deref().ok_or_else(metadata)?))
                 .json(&payload)).await?;
-            if board(&receipt, account, guild, &channel).is_none_or(|embed| fingerprint(embed) != fingerprint(card))
-                || receipt["id"] != message["id"]
+            if !matches(&receipt) || receipt["id"] != message["id"]
             { return Err(broken("Discord dashboard edit receipt could not be verified")); }
             return Ok(());
         }
         self.dashboard_active(cancel)?;
         let nonce = Uuid::new_v4().simple().to_string()[..24].to_owned();
-        saved.pending = Some(Pending { nonce: nonce.clone(), fingerprint: fingerprint(card) });
+        saved.pending = Some(Pending { nonce: nonce.clone(), fingerprint: expected.clone() });
         self.save_dashboard(&key, &saved)?;
-        let mut payload = payload;
+        let mut payload = payload.clone();
         payload["nonce"] = json!(nonce);
         payload["enforce_nonce"] = json!(true);
         // Do not cancel this bounded POST or its receipt write during shutdown.
@@ -287,7 +340,7 @@ impl State {
                 return Err(error);
             }
         };
-        if board(&receipt, account, guild, &channel).is_none_or(|embed| fingerprint(embed) != fingerprint(card)) {
+        if !matches(&receipt) {
             return Err(broken("Discord dashboard creation receipt could not be verified"));
         }
         saved.message = receipt["id"].as_str().map(str::to_owned);

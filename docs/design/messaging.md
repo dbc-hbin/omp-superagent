@@ -861,13 +861,22 @@ creation outcomes are reconciled before any new post. Stale or absent controller
 snapshots display a connection check; a current, identity-matched hibernation
 checkpoint instead displays verified sleep without waking HEAD. The board includes authorized work across
 conversations; ordinary `/cron` commands retain their exact original-source route
-scope. Unknown quota or schedule reads stay unknown. The board is not a command
-and is not duplicated in other messenger command catalogs.
+scope. Unknown quota or schedule reads stay unknown. The adapter renders the
+five sections as native embed titles above one action row. Only the owner can
+use the buttons on the saved private message. Refresh admits a deduplicated
+`dashboard-refresh` event, not a chat input. Engine selection and the model
+picker reuse command admission with the original interaction ID. Their route
+binds `dashboard:<message ID>` to the saved bot, guild and channel. Only the
+two button commands, a matching HEAD picker selection and their control
+replies use this binding. The board channel does not gain general command access.
 The text-section layout follows [Cataly's ops panel at ebccd489](https://github.com/vntrevx/Cataly/blob/ebccd489596f56b140651d5f617aaf780c737f9c/src/jobs/ops/render.rs),
 independently implemented with this project's existing card renderer.
 [`/usage`](../../src/omp/omp-usage.ts) invokes the configured executable and
 profile with `usage --json --redact`, so OMP discovers built-in and extension-provided
-usage sources. Both usage and reset preserve explicit `--no-extensions`,
+usage sources. The coordinator also reads `agy usage --json` using the same
+filtered environment as AGY sessions, without opening a session or granting
+MCP access. Only recognized quota fields and reset timestamps are displayed.
+Both OMP usage and reset preserve explicit `--no-extensions`,
 `--extension`, `--hook` and `--config` inputs from the configured launch command.
 Neither subprocess receives the Gateway bearer or configured messenger credentials.
 The reply includes safe OMP-masked account names when available, never full

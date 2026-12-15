@@ -19,6 +19,7 @@ export type GatewayHeadEngineSelection =
 
 export interface GatewayHeadMessenger extends Messenger {
   assertRoute(route: Route, purpose?: "history" | "bound-work"): Promise<void>;
+  assertDashboard(route: Route): Promise<void>;
   requestRestart(request: GatewayRestartRequest): Promise<GatewayRestartRecord>;
   switchHeadEngine(engine: AgentEngine): Promise<GatewayHeadEngineSelection>;
   reannounceReady(): Promise<void>;
@@ -215,6 +216,9 @@ class GatewayMessenger implements GatewayHeadMessenger {
                 ? await this.handlers.reconcileAnswer?.(event.approvalId, event.route) ?? "unresolved" : "retry";
               if (reconciled === "retry") await this.handlers.answer(event.approvalId, event.response, event.route);
               else outcome = reconciled;
+            } else if (event.kind === "dashboard-refresh") {
+              if (!this.handlers.refreshDashboard) throw new DeliveryError("Dashboard is unavailable", "rejected");
+              this.handlers.refreshDashboard();
             } else if (event.kind === "restart") {
               if (!this.handlers.restart) throw new Error("Gateway restart outcome handler is unavailable");
               const { kind: _, ...notice } = event;
@@ -264,8 +268,20 @@ class GatewayMessenger implements GatewayHeadMessenger {
   assertRoute(route: Route, purpose?: "history" | "bound-work"): Promise<void> {
     return this.call(purpose === "history" || purpose === "bound-work" ? "/history/route" : "/route", { route }, AbortSignal.timeout(1000));
   }
-  setActivity(message: MessageReference, activity: MessageActivity): Promise<void> {
-    return this.effect("setActivity", [{ route: message.route, messageId: message.messageId }, activity]);
+  async assertDashboard(route: Route): Promise<void> {
+    // An unavailable Gateway (including an older one) cannot establish that the board is stale.
+    const current = await this.call<unknown>("/dashboard/route", { route }, AbortSignal.timeout(10_000)).catch(cause => {
+      throw new DeliveryError("Could not verify Discord dashboard", "uncertain",
+        cause instanceof DeliveryError ? cause.retryAfterMs : undefined, { cause });
+    });
+    if (current === false) throw new DeliveryError("Discord dashboard is no longer current or private", "rejected");
+    if (current !== true) throw new DeliveryError("Invalid Discord dashboard verification response", "uncertain");
+  }
+  setActivity(message: MessageReference & { inputId?: string }, activity: MessageActivity): Promise<void> {
+    const { route, messageId, inputId } = message;
+    return this.effect("setActivity", [{ route, messageId,
+      ...(route.platform === "discord" && activity === "answered" && inputId !== undefined ? { inputId } : {}),
+    }, activity]);
   }
   publishDashboard(text: string): Promise<void> {
     return this.call("/dashboard", { text }, AbortSignal.timeout(3_000));

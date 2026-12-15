@@ -184,6 +184,11 @@ fn requested(pending: &Pending, action: &str, callback: &Callback, kind: u8) -> 
 
 impl State {
     pub(super) async fn interaction(self: &Arc<Self>, raw: Value, ready: bool, fresh: bool) -> Effect<()> {
+        if let Some(id) = raw["data"]["custom_id"].as_str()
+            && let Some(action) = id.strip_prefix(super::dashboard::PREFIX)
+        {
+            return self.dashboard_interaction(&raw, action, ready, fresh).await;
+        }
         let Ok(interaction) = serde_json::from_value::<Interaction>(raw) else {
             return Ok(());
         };
@@ -231,7 +236,7 @@ impl State {
             return Ok(());
         };
         if callback.custom_id.starts_with(PREFIX) {
-            return self.picker_interaction(&interaction, &callback, ready).await;
+            return self.picker_interaction(&interaction, &callback, ready, fresh).await;
         }
         if callback.custom_id.starts_with(super::collaboration::PREFIX) {
             return self.peer_interaction(&interaction, &callback).await;

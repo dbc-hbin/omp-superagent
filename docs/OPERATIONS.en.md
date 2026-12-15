@@ -1879,11 +1879,23 @@ show only the requesting conversation. Each list shows up to six rows within the
 card's size budget and reports omissions. An idle session does not imply completed
 work. After 90 seconds without a fresh snapshot, the next board refresh shows a
 connection check, or "HEAD 절전 대기" when the current durable hibernation record
-positively proves sleep. The board never wakes HEAD. The existing runtime
+positively proves sleep. Passive updates never wake HEAD. The existing runtime
 maintenance pass publishes a snapshot every 30 seconds without model turns,
-dormant-lane wakeups or schedule advancement. Quota reads use stock OMP at most
-once every five minutes, with a three-second deadline and an explicit unknown
-result on failure; `/usage` retains the detailed view. The Gateway owns channel
+dormant-lane wakeups or schedule advancement. Every five minutes the board
+checks OMP and, when installed, `agy usage --json` independently. AGY shows
+remaining account quota and the next reset when reported, not ACP context
+usage. `/usage` retrieves details from both CLIs regardless of the current HEAD
+engine. An unavailable provider does not hide the other provider's limits.
+
+Green means normal, yellow means waiting or low quota (20% or less), red
+means attention is needed, and white means inactive or unknown. Only the
+owner can use the buttons below the board. **새로고침** refreshes the snapshot
+and quotas. **AGY로 전환** or **OMP로 전환** requests the displayed HEAD engine
+without changing lane engines. **모델 변경** opens the HEAD model picker.
+The picker and the results of both changes appear as replies to the dashboard
+message, not in a DM. The channel does not accept general commands.
+
+The Gateway owns channel
 and message receipts, edits the same message when content changes, and reconciles
 uncertain creation before attempting another post.
 

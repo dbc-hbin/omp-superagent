@@ -152,14 +152,16 @@ impl Rest {
     }
 
     pub(super) async fn finish_ephemeral(&self, interaction: &Interaction, text: &str) -> Effect<()> {
+        self.edit_original(interaction, json!({"content": text, "allowed_mentions": no_mentions()})).await
+    }
+
+    pub(super) async fn edit_original(&self, interaction: &Interaction, data: Value) -> Effect<()> {
         if !Self::valid_receipt(interaction) || !snowflake(&interaction.application_id) {
             return Err(EffectError::rejected("Invalid Discord interaction receipt"));
         }
         self.empty_before(self.request(Method::Patch, &format!(
             "webhooks/{}/{}/messages/@original", interaction.application_id, interaction.token,
-        )).use_authorization_token(false).json(&json!({
-            "content": text, "allowed_mentions": no_mentions(),
-        })), Instant::now() + Duration::from_secs(5)).await
+        )).use_authorization_token(false).json(&data), Instant::now() + Duration::from_secs(5)).await
     }
 }
 

@@ -42,8 +42,11 @@ impl Entry {
         }
         let group = group.and_then(|index| self.picker.groups.get(index));
         let lane = self.picker.model_targets.as_ref().and_then(|targets| targets.lane.as_ref());
+        let dashboard = self.route["platform"] == "discord"
+            && self.route["topicId"].as_str().is_some_and(|topic| topic.starts_with("dashboard:"));
         let target_select = match screen.scope {
             ModelScope::Unscoped => None,
+            ModelScope::Selected(ModelTarget::Head) if dashboard && lane.is_none() => None,
             ModelScope::AwaitingTarget | ModelScope::Selected(_) => Some(TargetSelect {
                 control: control("t"),
                 lane_label: lane.map(|lane| shorten(&format!("Lane: {}", lane.id), LABEL_LIMIT)),
@@ -67,6 +70,8 @@ impl Entry {
             (Kind::Effort, _) => "Choose thinking effort".to_owned(),
             (Kind::UsageReset, _) => "Choose an account for a usage reset".to_owned(),
             (Kind::Fast, _) => "Choose fast mode for the shared HEAD".to_owned(),
+            (Kind::Model, Some(group)) if dashboard => format!("{} 모델 선택", shorten(&group.label, LABEL_LIMIT)),
+            (Kind::Model, None) if dashboard => "모델 제공자 선택".to_owned(),
             (Kind::Model, Some(group)) => {
                 format!("Choose a model from {}", shorten(&group.label, LABEL_LIMIT))
             }
@@ -101,17 +106,19 @@ impl Entry {
         let pages = count.div_ceil(PAGE);
         let mut buttons = Vec::new();
         if page > 0 {
-            buttons.push(button("p", "Previous"));
+            buttons.push(button("p", if dashboard { "이전" } else { "Previous" }));
         }
         if page < pages.saturating_sub(1) {
-            buttons.push(button("n", "Next"));
+            buttons.push(button("n", if dashboard { "다음" } else { "Next" }));
         }
         if self.picker.kind == Kind::Model && group.is_some() {
-            buttons.push(button("b", "Back"));
+            buttons.push(button("b", if dashboard { "뒤로" } else { "Back" }));
         }
-        buttons.push(button("x", "Cancel"));
+        buttons.push(button("x", if dashboard { "취소" } else { "Cancel" }));
         let mut footer = if count == 0 {
             "\n\nNo compatible models are available for this lane. Select HEAD to browse its catalogue.".to_owned()
+        } else if dashboard {
+            if pages > 1 { format!("\n\n{title} · {}/{pages}", page + 1) } else { format!("\n\n{title}") }
         } else {
             format!("\n\n{title} · page {}/{pages}", page + 1)
         };

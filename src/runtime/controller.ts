@@ -84,6 +84,7 @@ import { AgyRuntime, type AgyLive, type AgyRuntimeAdapters } from "./agy";
 import type { AgyMemoryArguments, AgyMemoryBinding, AgyMemoryOperation } from "../gateway/coordinator-tools";
 
 const key = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 24);
+const dashboardTopic = (route: Route) => route.platform === "discord" && route.topicId?.startsWith("dashboard:");
 const restoreModelKey = (id: string) => `lane-model:${id}:restore-boundary`;
 const initialModelKey = (id: string) => `lane-model:${id}:initial-selection`;
 const pinnedWorkerWorkspace = (remote: RemotePlacement | null | undefined) => !!remote && ("directory" in remote || !!remote.workerCheckout);
@@ -929,6 +930,11 @@ export class Superagent {
         answer: (id, response, route) => this.intake(() => this.answer(id, response, route)),
         reconcileAnswer: (id, route) => this.intake(() => this.reconcileAnswer(id, route)),
         restart: notice => this.intake(() => this.restartNotice(notice)),
+        refreshDashboard: () => {
+          this.dashboard.usageAfter = 0;
+          this.dashboard.next = 0;
+          this.updateDashboard();
+        },
         reserveStartupHistory: () => { if (!this.stopped) this.history.reserve(); },
         reconnect: (history, platform) => this.intake(async () => {
           if (this.stopped) throw new Error("Controller is stopped");
@@ -2924,6 +2930,62 @@ export class Superagent {
       throw new Error("Unauthorized messenger route");
   }
 
+  // The board is not an authorized work channel. Only the Gateway's exact
+  // publication, button commands and their own HEAD picker can use this topic.
+  private dashboardControl(input: Inbound): boolean {
+    const { route, pickerSelection: selection } = input;
+    const policy = this.config.discord;
+    if (!dashboardTopic(route) || !policy
+      || !route.guildId || !policy.allowedGuildIds.includes(route.guildId) || route.authorityId !== policy.ownerId
+      || route.threadId !== null || groupRoom(this.config, route) || input.messageId !== null
+      || input.attachments.length || input.reply || input.unresolvedReply || input.invocationId || input.releaseUpdate
+      || input.discordOriginalText !== undefined || input.discordPeerBotId !== undefined || input.discordNameAddressed
+      || input.routingText !== undefined || messengerEdit(input)) return false;
+    const saved = this.store.getMeta(`discord:dashboard:${route.accountId}:${route.guildId}`);
+    if (!saved) return false;
+    let board: Record<string, unknown>;
+    try { board = record(JSON.parse(saved)); } catch { return false; }
+    if (board.channel !== route.channelId || typeof board.message !== "string" || !/^\d{1,20}$/.test(board.message)
+      || route.topicId !== `dashboard:${board.message}`) return false;
+    if (!selection) return !!input.interactionId && /^\d{1,20}$/.test(input.interactionId)
+      && input.id === `discord:${route.accountId}:interaction:${input.interactionId}`
+      && ["/model", "/head omp", "/head agy"].includes(input.text);
+    if (selection.target === "lane" || selection.confirmed !== undefined) return false;
+    const choice = this.pickerOption(input);
+    if (choice?.picker.kind !== "model" || (input.text !== "" && input.text !== `/model ${choice.argument}`)) return false;
+    const opener = this.store.input(choice.output.sourceId);
+    return !!opener && !opener.pickerSelection && opener.text === "/model" && opener.state === "done"
+      && choice.output.id === `${opener.id}:head-control` && routeKey(opener.route) === routeKey(route)
+      && this.dashboardControl(opener);
+  }
+
+  private dashboardReply(output: OutputRecord): boolean {
+    if (output.resultAttachment || output.picker && output.picker.kind !== "model") return false;
+    const source = this.store.input(output.sourceId);
+    if (!source || source.target !== "main" || routeKey(output.route) !== routeKey(source.route)
+      || !this.dashboardControl(source)) return false;
+    if (output.id === `${source.id}:head-control`) return true;
+    if (output.picker) return false;
+    return output.id === `${source.id}:interrupted` || output.id === `${source.id}:resolved`
+      || output.id === `${source.id}:engine-uncertain` && this.headCommand(source)?.name === "head";
+  }
+
+  private async dashboardMutationReady(input: InputRecord): Promise<boolean> {
+    if (!this.messenger.assertDashboard) return false;
+    try {
+      await this.messenger.assertDashboard(input.route);
+    } catch (error) {
+      // A transient lookup failure is not evidence that the binding was revoked.
+      if (error instanceof DeliveryError && error.certainty === "rejected") {
+        this.store.settle(input.id, "cancelled");
+        this.report(error);
+      } else if (!(error instanceof DeliveryError)) this.report(error);
+      return false;
+    }
+    return !this.stopped && !this.restartFence() && this.store.input(input.id)?.state === "pending"
+      && this.dashboardControl(input);
+  }
+
   private placementOnlyReportOwner(input: InputRecord): InputRecord | null {
     if (this.store.getMeta(`user-source:${input.id}`) === "true") return null;
     const source = discordWorkThreadSource(this.config, this.store, input.route);
@@ -3325,7 +3387,9 @@ export class Superagent {
     if (groupRoom(this.config, input.route)) {
       throw new DeliveryError("Operator intake is not authorized in a restricted group room", "rejected");
     }
-    this.authorized(input.route);
+    if (dashboardTopic(input.route)) {
+      if (!this.dashboardControl(input)) throw new DeliveryError("Invalid dashboard control", "rejected");
+    } else this.authorized(input.route);
     if (input.pickerSelection) {
       const choice = this.pickerOption(input);
       if (!choice || input.text !== "") {
@@ -6652,38 +6716,39 @@ export class Superagent {
       const approvals = this.store.approvals(id).length;
       const holds = lane ? this.laneQueueHolds(id, undefined, queue) : null;
       const working = agy ? agy.driver.busy || agy.input : live && (live.busy || live.running || live.preparing || live.input || live.admitted.size || live.finishing || live.headJobOwners?.size);
-      const state = uncertain || this.blocked.has(id) || holds?.runtimeBlocked || this.modelHolds.has(id)
-        || lane?.engine === "agy" && this.store.getMeta("agy:config-hold:" + id) ? "확인 필요"
-        : holds?.quota ? "한도 소진으로 보류" : approvals ? `승인 대기 ${approvals}`
-        : holds?.kickoff ? "시작 알림 확인 필요" : holds?.capacity ? "실행 슬롯 대기"
-        : !lane && this.restartFence() ? "재시작 대기" : !lane && this.headStopping ? "정지 처리 중"
-        : !lane && this.headCompaction ? "컨텍스트 정리 중" : !lane && this.initializationHoldsHead() ? "초기화 대기"
-        : working ? "작업 중" : submitted ? "응답 확인 중"
-        : !lane ? live || agy ? "대기" : "연결 확인 필요"
-        : lane.runtimeState === "interrupted" ? "연결 확인 필요"
-        : lane.runtimeState === "starting" ? "시작 중" : lane.runtimeState === "running" ? "실행 확인 중"
-        : this.store.hasPendingLaneResult(id) ? "결과 전달 확인 중"
-        : this.store.hasPendingLanePlacement(id) ? "작업 배정 확인 중" : null;
-      if (!state) return null;
+      const status: ["ok" | "wait" | "alert", string] | null =
+        uncertain || this.blocked.has(id) || holds?.runtimeBlocked || this.modelHolds.has(id)
+        || (lane?.engine ?? this.headEngine()) === "agy" && this.store.getMeta("agy:config-hold:" + id) ? ["alert", "확인 필요"]
+        : holds?.quota ? ["alert", "한도 소진으로 보류"] : approvals ? ["wait", `승인 대기 ${approvals}`]
+        : holds?.kickoff ? ["alert", "시작 알림 확인 필요"] : holds?.capacity ? ["wait", "실행 슬롯 대기"]
+        : !lane && this.restartFence() ? ["wait", "재시작 대기"] : !lane && this.headStopping ? ["wait", "정지 처리 중"]
+        : !lane && this.headCompaction ? ["ok", "컨텍스트 정리 중"] : !lane && this.initializationHoldsHead() ? ["wait", "초기화 대기"]
+        : working ? ["ok", "작업 중"] : submitted ? ["wait", "응답 확인 중"]
+        : !lane ? live || agy ? ["ok", "대기"] : ["alert", "연결 확인 필요"]
+        : lane.runtimeState === "interrupted" ? ["alert", "연결 확인 필요"]
+        : lane.runtimeState === "starting" ? ["ok", "시작 중"] : lane.runtimeState === "running" ? ["wait", "실행 확인 중"]
+        : this.store.hasPendingLaneResult(id) ? ["wait", "결과 전달 확인 중"]
+        : this.store.hasPendingLanePlacement(id) ? ["wait", "작업 배정 확인 중"]
+        : pending ? ["wait", "실행 대기"] : null;
+      if (!status) return null;
+      const [signal, state] = status;
       const work = lane?.workState === "paused" ? "일시정지" : lane?.workState === "completed" ? "완료"
         : lane?.workState === "cancelled" ? "취소" : "";
       const model = agy ? this.agy.model(agy) : live ? this.modelChanges.has(id) || this.modelHolds.has(id) ? null : live.observedModel : lane?.model;
-      return { state: [(lane?.engine ?? this.headEngine()).toUpperCase(), work, state, pending ? `대기열 ${pending}` : "", uncertain ? `미확인 ${uncertain}` : ""].filter(Boolean).join(" · "),
+      return { signal, state: [(lane?.engine ?? this.headEngine()).toUpperCase(), work, state, pending ? `대기열 ${pending}` : "", uncertain ? `미확인 ${uncertain}` : ""].filter(Boolean).join(" · "),
         model: model ? `${live || agy ? "" : "설정: "}${laneModelArgument(model)}` : "모델 미확인" };
     };
     const lanes = this.store.lanes().filter(lane => this.workRoute(lane.route))
       .sort((a, b) => Number(a.workState === "completed" || a.workState === "cancelled")
         - Number(b.workState === "completed" || b.workState === "cancelled") || b.lastActivityAt - a.lastActivityAt);
+    const priority = { alert: 0, wait: 1, ok: 2 };
     const visible = lanes.flatMap(lane => {
       const status = activity(lane.id, lane);
       return status ? [{ title: lane.title, ...status }] : [];
-    });
+    }).sort((a, b) => priority[a.signal] - priority[b.signal]);
     let jobs: ReturnType<CronJobs["snapshot"]> | null = null;
     try { jobs = this.cronJobs.snapshot(); } catch { /* Other sections remain readable. */ }
-    return renderDashboard({ head: activity("main")!,
-      lanes: visible.slice(0, 6),
-      laneCount: visible.length, usage: usage + (this.headEngine() === "agy" || lanes.some(lane => lane.engine === "agy")
-        ? "\nAGY 남은 한도 미확인 · ACP에서 제공하지 않음" : ""), jobs });
+    return renderDashboard({ head: activity("main")!, lanes: visible.slice(0, 6), laneCount: visible.length, usage, jobs });
   }
 
   private submittedHeadHint(input: InputRecord): string {
@@ -7431,8 +7496,10 @@ export class Superagent {
         current: "agy/" + selection.native.currentValue, currentProvider: "agy",
         groups: [{ label: "AGY", options: values }],
       } : undefined;
-      this.store.settle(input.id, "done", { id: input.id + ":head-control",
-        text: "AGY " + command.name + ": " + selection.native.currentValue + "\n" + values.join("\n"), ...(picker ? { picker } : {}) });
+      const text = dashboardTopic(input.route) && picker
+        ? `AGY HEAD · ${selection.native.currentValue}\n현재 HEAD 세션에만 적용됩니다.`
+        : "AGY " + command.name + ": " + selection.native.currentValue + "\n" + values.join("\n");
+      this.store.settle(input.id, "done", { id: input.id + ":head-control", text, ...(picker ? { picker } : {}) });
       return true;
     }
     if (input.pickerSelection) {
@@ -7467,10 +7534,13 @@ export class Superagent {
     } finally {
       if (headAdmissionCountsAsActivity(command) && this.store.input(input.id)?.state !== input.state)
         this.headCoordinationActivityAt = performance.now();
+      if ((command.name === "head" || command.name === "model") && !readOnlyHeadCommand(command)
+        && this.store.input(input.id)?.state === "done") this.dashboard.next = 0;
     }
   }
 
   private async applyHeadControl(input: InputRecord, command: HeadCommand, earlierMain: boolean, stopTarget?: string): Promise<void> {
+    if (dashboardTopic(input.route) && input.pickerSelection && !await this.dashboardMutationReady(input)) return;
     if (command.name === "head") {
       if (command.argument !== "omp" && command.argument !== "agy") {
         this.controlReply(input, "/head omp 또는 /head agy로 HEAD 엔진을 선택해 주세요. 일반 요청은 명령어 없이 메시지로 보내면 됩니다.", "cancelled");
@@ -7478,6 +7548,7 @@ export class Superagent {
       }
       if (this.engineSwitch) return;
       if (!this.headEngineIdle()) return;
+      if (dashboardTopic(input.route) && (!await this.dashboardMutationReady(input) || !this.headEngineIdle())) return;
       this.engineSwitch = this.switchEngine(input, command.argument).finally(() => { this.engineSwitch = undefined; });
       await this.engineSwitch;
       return;
@@ -7510,10 +7581,11 @@ export class Superagent {
     // head_set_model is a deferred session request, not a slash command.
     const global = (presetCommand?.global ?? direct?.global) && this.store.getMeta(HEAD_MODEL_CONTROL) !== input.id;
     const modelOpening = command.name === "model" && !command.argument && !command.picker;
+    const board = dashboardTopic(input.route);
     const scopedOpening = (input.route.platform === "discord" || input.route.platform === "slack") && modelOpening;
     const reply = (text: string, outcome: "done" | "cancelled" | "uncertain" = "done", picker?: HeadPicker) => {
       const scope = global ? "HEAD and OMP global default (existing lanes unchanged)." : "HEAD session only (not lanes or global defaults).";
-      this.store.settle(input.id, outcome, { id: `${input.id}:head-control`, text: modelOpening ? text : `${scope} ${text}`, ...(picker ? { picker } : {}) });
+      this.store.settle(input.id, outcome, { id: `${input.id}:head-control`, text: modelOpening || board ? text : `${scope} ${text}`, ...(picker ? { picker } : {}) });
     };
     if (command.name === "stop") { await this.stopControl(input, stopTarget ?? this.stopTarget(input, command)); return; }
     if (command.name === "resolve") { await this.resolveControl(input, command); return; }
@@ -7608,7 +7680,10 @@ export class Superagent {
           const summary = scopedOpening ? `HEAD ${headStatus(state)}.${providers.size ? lane
             ? " Choose a destination, then a provider and model."
             : " Choose a provider and model for HEAD." : ""}` : `${headStatus(state)}.`;
-          reply(`${summary} HEAD selections also save the OMP global default. For a session-only change use ${prefix}model provider/id --session. Use ${prefix}model list to view exact model IDs.`, "done", providers.size ? {
+          const text = board
+            ? `OMP HEAD · ${isLaneModel(state.model) ? laneModelArgument(state.model) : "모델 미확인"}\n${providers.size ? "HEAD와 OMP 전역 기본값에 적용됩니다. 기존 레인은 유지됩니다." : "선택할 수 있는 모델이 없습니다."}`
+            : `${summary} HEAD selections also save the OMP global default. For a session-only change use ${prefix}model provider/id --session. Use ${prefix}model list to view exact model IDs.`;
+          reply(text, "done", providers.size ? {
             kind: "model", sessionId: state.sessionId, generation: live.generation, expiresAt: Date.now() + headPickerLifetimeMs,
             ...(isLaneModel(state.model) ? { current: laneModelArgument(state.model), currentProvider: state.model.provider } : {}),
             groups: [...providers].map(([label, models]) => ({ label, options: models.map(laneModelArgument) })),
@@ -7821,7 +7896,8 @@ export class Superagent {
           reply(`${change} Session applied; global save unconfirmed/failed. The session change remains applied; future/default settings are unconfirmed. Existing lanes unchanged. This request was not repeated; inspect global settings before issuing a new save.`, "uncertain");
           return;
         }
-        reply(`${change} Session applied; global saved (future/default settings). Existing lanes unchanged.`);
+        reply(board ? `HEAD와 OMP 전역 기본 모델을 ${laneModelArgument(model)}로 변경했습니다. 기존 레인은 유지됩니다.`
+          : `${change} Session applied; global saved (future/default settings). Existing lanes unchanged.`);
       }
     } catch {
       reply(submitted
@@ -7838,7 +7914,7 @@ export class Superagent {
 
   private originalOwnerControl(input: InputRecord): boolean {
     if (input.discordPeerBotId !== undefined || input.pickerSelection || input.attachments.length || input.route.platform === "slack" && input.unresolvedReply
-      || messengerEdit(input) || !authorizeRoute(this.config, input.route)) return false;
+      || messengerEdit(input) || !(authorizeRoute(this.config, input.route) || this.dashboardControl(input))) return false;
     return matchesWrittenCommand(input);
   }
 
@@ -8518,7 +8594,10 @@ export class Superagent {
           if (this.stopped) continue;
           try {
             const work = input.target && input.target !== "main" || this.placementOnlyReportOwner(input);
-            this.authorized(input.route, work ? "work" : undefined);
+            if (dashboardTopic(input.route)) {
+              if (input.target !== "main" || !this.dashboardControl(input) || !this.headCommand(input))
+                throw new Error("Invalid queued dashboard control");
+            } else this.authorized(input.route, work ? "work" : undefined);
           }
           catch {
             this.store.settle(input.id, "cancelled");
@@ -10645,7 +10724,8 @@ export class Superagent {
           if (groupRoom(this.config, output.route)) {
             throw new DeliveryError("Owner output is not authorized in a restricted group room", "rejected");
           }
-          if (output.route.platform === "discord" && !this.workRoute(output.route))
+          if (output.route.platform === "discord" && !(dashboardTopic(output.route)
+            ? this.dashboardReply(output) : this.workRoute(output.route)))
             throw new DeliveryError("Discord output route is no longer authorized", "rejected");
           if (output.resultAttachment) {
             try { this.resultAttachments.authorizeOwner(output.route); }

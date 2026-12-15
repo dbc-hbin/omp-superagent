@@ -188,6 +188,23 @@ async fn dispatch(hub: &Arc<Hub>, finish: OnFinish, request: Request) -> WireRes
             }
             hub.adapters.dashboard(text)?;
         }
+        "/dashboard/route" => {
+            let route = data.get("route").filter(|route| route["platform"] == "discord")
+                .ok_or_else(|| rejected("Invalid Discord dashboard route"))?;
+            // This probe can run inside the control's own pending ingress receipt.
+            let ready = || -> WireResult<()> {
+                let mut state = hub.state()?;
+                let client = state.controller(revision)?;
+                if !hub.admission_ready() || !client.head_ready() || !client.reconciled || state.closing {
+                    return Err(uncertain("Dashboard controller is not ready"));
+                }
+                Ok(())
+            };
+            ready()?;
+            let current = hub.adapters.effect("assertDashboard", std::slice::from_ref(route)).await?;
+            ready()?;
+            return Ok(Json(json!({"ok": true, "value": current})).into_response());
+        }
         "/route" | "/history/route" => {
             hub.assert_route(revision, &data, endpoint == "/route").await?;
         }

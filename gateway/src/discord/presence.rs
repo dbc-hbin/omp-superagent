@@ -49,6 +49,10 @@ pub(super) struct Presence {
 }
 
 impl Presence {
+    pub(super) fn connected(&self) -> bool {
+        matches!(*self.connection.borrow(), Connection::Connected { .. })
+    }
+
     pub(super) fn link(&self) -> ConnectionScope<'_> {
         ConnectionScope {
             presence: self,

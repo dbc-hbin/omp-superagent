@@ -9,16 +9,15 @@ use tokio::time::{Instant, timeout_at};
 use crate::picker::Picker;
 use crate::result_attachment::VerifiedResultAttachment;
 
-use super::picker::components as picker_components;
 use super::rest::{FILE_LIMIT, broken, no_mentions};
 use super::{
     Effect, EffectError, State, embeds, markdown,
     model::{RemoteAttachment, RemoteMessage, Route, hash, snowflake, utf16},
 };
 
+mod send;
+
 const MESSAGE_LIMIT: usize = 2_000;
-/// More parts than this are sent as one text attachment instead.
-const MESSAGE_PARTS: usize = 5;
 // Leave time to persist and return the receipt before the head's 30 s IPC timeout.
 pub(super) const OUTPUT_SEND_BUDGET: Duration = Duration::from_secs(25);
 
@@ -244,7 +243,7 @@ impl State {
 
     pub(super) async fn send_result_attachment(&self, output: &Output, file: VerifiedResultAttachment) -> Effect<String> {
         let deadline = Instant::now() + OUTPUT_SEND_BUDGET;
-        if output.route.authority_id != self.config.owner_id || output.picker.is_some()
+        if output.route.authority_id != self.config.owner_id || output.route.dashboard_message().is_some() || output.picker.is_some()
             || output.status || output.edit_of.is_some() || !output.text.is_empty()
         {
             return Err(EffectError::rejected("Discord result attachments require owner authority and a standalone file"));
@@ -281,115 +280,6 @@ impl State {
             return Err(broken("Discord result attachment receipt could not be verified"));
         }
         Ok(sent.message.id)
-    }
-
-    pub(super) async fn send(&self, output: &Output) -> Effect<String> {
-        let deadline = Instant::now() + OUTPUT_SEND_BUDGET;
-        if let Some(target) = &output.edit_of {
-            return self.edit_status(output, target, deadline).await;
-        }
-        if output.picker.is_some() {
-            self.assert_route(&output.route)?;
-        }
-        if output.status && output.picker.is_some() {
-            return Err(EffectError::rejected(
-                "Discord status requires a plain message",
-            ));
-        }
-        output.validate_reply()?;
-        let label = output.model_label()?;
-        let not_started =
-            || EffectError::rejected("Discord output deadline expired before sending");
-        let channel = timeout_at(deadline, self.work_output_destination(&output.route))
-            .await
-            .map_err(|_| not_started())??;
-        let first_nonce = nonce(&output.id, &output.route, 0);
-        let _delivery = match &output.picker {
-            Some(_) => Some(self.ctx.pickers.delivery().await),
-            None => None,
-        };
-        let opening = match &output.picker {
-            Some(spec) => self.ctx.pickers.open(&output.id, json!(output.route), &output.text, spec)?,
-            None => None,
-        };
-        let payloads = match &opening {
-            Some(card) => vec![self.control_payload(
-                &output.route, &card.menu.text, &first_nonce, picker_components(&card.menu), deadline,
-            ).await?],
-            None => self.output_payloads(
-                &output.route, &output.text, &first_nonce,
-                if output.status { 1 } else { MESSAGE_PARTS }, &label, deadline,
-            ).await?,
-        };
-        let mut sent_ids = Vec::with_capacity(payloads.len());
-        for (part, mut payload) in payloads.into_iter().enumerate() {
-            payload.create(&nonce(&output.id, &output.route, part));
-            if part == 0
-                && let Some(reply) = &output.reply_to
-            {
-                payload.body["message_reference"] =
-                    json!({"message_id": reply.message_id, "fail_if_not_exists": reply.require_existing});
-            }
-            let request = payload.apply(
-                self.rest
-                    .request(Method::Post, &format!("channels/{}/messages", channel.id)),
-            );
-            if Instant::now() >= deadline {
-                return Err(if !sent_ids.is_empty() {
-                    broken("Discord output deadline expired after partial delivery")
-                } else {
-                    not_started()
-                });
-            }
-            let sent = match self.rest.response_before::<RemoteMessage>(request, deadline).await {
-                Ok(sent)
-                    if sent.belongs(&output.route)
-                        && snowflake(&sent.id)
-                        && !sent_ids.contains(&sent.id) =>
-                {
-                    sent
-                }
-                Ok(_) => {
-                    return Err(broken(
-                        "Discord message receipt identity could not be verified",
-                    ));
-                }
-                // Earlier parts are already visible: never report a definite
-                // rejection that would invite sending the whole output again.
-                Err(_) if !sent_ids.is_empty() => {
-                    return Err(broken("Discord delivered only part of a split message"));
-                }
-                Err(error) => return Err(error),
-            };
-            if let Some(card) = &opening {
-                let controls = sent.components.iter().flat_map(|row| &row.components)
-                    .filter_map(|component| component.custom_id.as_deref());
-                let expected = card.menu.target_select.iter().map(|select| select.control.as_str())
-                    .chain(std::iter::once(card.menu.select_id.as_str()))
-                    .chain(card.menu.buttons.iter().map(|item| item.control.as_str()));
-                if !controls.eq(expected) {
-                    // Discord can return an older message for an enforced nonce.
-                    // Do not register controls that were not actually posted.
-                    return Err(broken("Discord picker send did not confirm these controls"));
-                }
-            }
-            sent_ids.push(sent.id);
-        }
-        let mut sent_ids = sent_ids.into_iter();
-        let first = sent_ids
-            .next()
-            .ok_or_else(|| broken("Discord message was not sent"))?;
-        if let Some(card) = opening {
-            self.ctx.pickers.posted(card, first.clone())?;
-        }
-        // Later receipts only identify an output after the entire split is verified.
-        if !sent_ids.as_slice().is_empty() {
-            let entries = sent_ids.map(|id| (format!("discord:output-part:{id}"), output.id.as_str()));
-            self.ctx
-                .insert_meta_if_absent(entries)
-                .map_err(|_| broken("Discord output part receipts could not be saved"))?;
-        }
-        Ok(first)
     }
 
     /// Replace a status message in place. A rejected edit fails this output;

@@ -343,6 +343,12 @@ impl Context {
                 event["input"]["messageId"].as_str(),
             ),
             Some("answer") => (&event["route"], None),
+            Some("dashboard-refresh") => {
+                ensure!(self.platform == "discord" && *self.ready.borrow(), "Dashboard is not ready");
+                let fresh = self.store.admit(&event)?;
+                hub.changed.notify_one();
+                return Ok(fresh);
+            }
             Some("reconnect") => {
                 if !hub.started.load(Ordering::Acquire) {
                     return Ok(false);
@@ -562,7 +568,7 @@ impl Hub {
             "send" | "showApproval" | "dismissApproval" | "discordPurpose" | "inspectSlackContext"
             | "slackPurpose" | "setActivity"
             | PRESENCE => &arg["route"],
-            "assertRoute" | "canCreateThread" | "createThread" | "inspectThread" | "updateThread"
+            "assertRoute" | "assertDashboard" | "canCreateThread" | "createThread" | "inspectThread" | "updateThread"
             | "inspectDiscordContext" | "fetchAfter" => arg,
             _ => return Err(EffectError::rejected("Unknown messenger operation")),
         };
@@ -614,7 +620,7 @@ impl Hub {
                     .activity(&args[0], args.get(1).and_then(Value::as_str).unwrap_or(""))
                     .await;
             }
-            "assertRoute" if !self.started.load(Ordering::Acquire) => {
+            "assertRoute" | "assertDashboard" if !self.started.load(Ordering::Acquire) => {
                 return Err(EffectError::rejected("Messenger not ready"));
             }
             _ => {}

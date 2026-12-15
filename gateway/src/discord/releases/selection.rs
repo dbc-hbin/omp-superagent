@@ -13,7 +13,7 @@ use crate::discord::{
     rest::{Rest, broken, no_mentions},
 };
 
-pub(super) fn interaction_deadline(interaction: &Interaction) -> Option<Instant> {
+pub(in crate::discord) fn interaction_deadline(interaction: &Interaction) -> Option<Instant> {
     const WINDOW: Duration = Duration::from_secs(3);
     const CLOCK_SKEW: Duration = Duration::from_secs(5);
     let started = Instant::now();
