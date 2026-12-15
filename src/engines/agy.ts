@@ -63,9 +63,10 @@ interface Turn {
   responses: Map<string, PromptResponse>;
   pending: number;
   text: string;
-  lastText: string;
+  progressOffset: number;
+  emittedProgress: boolean;
+  awaitingReply: boolean;
   textModel?: Pick<AgyPromptResult, "model" | "thoughtLevel">;
-  lastTextModel?: Pick<AgyPromptResult, "model" | "thoughtLevel">;
   messageId?: string;
   lastActivity: string;
   tools: Map<string, { title: string; status?: string }>;
@@ -195,7 +196,8 @@ export class AgySession {
     if (this.#turn) throw new Error("AGY is busy; use steer for an authorized follow-up");
     const turn: Turn = {
       id: randomUUID(), sourceId: input.sourceId, sources: [], responses: new Map(), pending: 0,
-      text: "", lastText: "", lastActivity: "", tools: new Map(), abort: new AbortController(),
+      text: "", progressOffset: 0, emittedProgress: false, awaitingReply: false,
+      lastActivity: "", tools: new Map(), abort: new AbortController(),
       done: Promise.withResolvers<AgyPromptResult>(),
     };
     this.#turn = turn;
@@ -246,18 +248,17 @@ export class AgySession {
     if (turn.error !== undefined) {
       const rejection = turn.error instanceof RequestError
         && [-32601, -32602, -32000, -32002].includes(turn.error.code)
-        && turn.sources.length === 1 && !turn.text && !turn.lastText && !turn.tools.size;
+        && turn.sources.length === 1 && !turn.text && !turn.emittedProgress && !turn.tools.size;
       turn.done.reject(rejection ? turn.error : this.#uncertain(turn, "AGY submission has no complete native settlement", turn.error));
       return;
     }
     const responses = turn.sources.map(source => turn.responses.get(source)!);
-    const text = turn.text.trim();
+    const text = turn.awaitingReply ? "" : turn.text.trim();
     turn.done.resolve({
       sessionId: this.sessionId, turnId: turn.id, sourceId: turn.sourceId,
       acceptedSourceIds: [...turn.sources],
       stopReason: responses.findLast(response => response.stopReason !== "end_turn")?.stopReason ?? "end_turn",
-      text: text || turn.lastText,
-      ...(text ? turn.textModel : turn.lastTextModel),
+      text, ...(text && turn.textModel),
     });
   }
 
@@ -304,6 +305,7 @@ export class AgySession {
       return { outcome: { outcome: "cancelled" } };
     const lifetime = AbortSignal.any([signal, turn.abort.signal, this.#lifetime.signal]);
     if (lifetime.aborted) return { outcome: { outcome: "cancelled" } };
+    if (!turn.tools.has(request.toolCall.toolCallId)) this.#progress(turn, true);
     const cancelled = Promise.withResolvers<null>();
     const abort = () => cancelled.resolve(null);
     lifetime.addEventListener("abort", abort, { once: true });
@@ -320,16 +322,16 @@ export class AgySession {
     } finally { lifetime.removeEventListener("abort", abort); }
   }
 
-  #progress(turn: Turn): void {
-    const text = turn.text.trim();
-    const selection = turn.textModel;
-    turn.text = "";
-    turn.textModel = undefined;
+  #progress(turn: Turn, startsWork = false): void {
+    // Progress delivery never consumes the assistant message. A new action
+    // needs subsequent prose before the message can be a terminal answer.
+    if (startsWork) turn.awaitingReply = true;
+    const text = turn.text.slice(turn.progressOffset).trim();
+    turn.progressOffset = turn.text.length;
     if (!text) return;
-    turn.lastText = text;
-    turn.lastTextModel = selection;
+    turn.emittedProgress = true;
     this.options.onEvent?.({ type: "progress", sessionId: this.sessionId, sourceId: turn.sourceId, turnId: turn.id, text,
-      ...selection });
+      ...turn.textModel });
   }
 
   #activity(turn: Turn, text: string): void {
@@ -356,15 +358,26 @@ export class AgySession {
     const turn = this.#turn;
     if (this.#opening || !turn) return;
     switch (update.sessionUpdate) {
-      case "agent_message_chunk":
+      case "agent_message_chunk": {
         if (update.content.type !== "text") return;
-        if (update.messageId && turn.messageId && update.messageId !== turn.messageId) this.#progress(turn);
+        const continuation = update.messageId && update.messageId === turn.messageId;
+        if (!continuation && (turn.awaitingReply || update.messageId && turn.messageId)) {
+          this.#progress(turn);
+          turn.text = "";
+          turn.textModel = undefined;
+          turn.progressOffset = 0;
+          turn.messageId = undefined;
+        }
         turn.messageId = update.messageId ?? turn.messageId;
-        if (update.content.text.trim()) turn.textModel ??= { model: this.model, thoughtLevel: this.thoughtLevel };
+        if (update.content.text.trim()) {
+          turn.awaitingReply = false;
+          turn.textModel ??= { model: this.model, thoughtLevel: this.thoughtLevel };
+        }
         turn.text += update.content.text;
         break;
+      }
       case "tool_call": case "tool_call_update": {
-        this.#progress(turn);
+        this.#progress(turn, update.sessionUpdate === "tool_call");
         const prior = turn.tools.get(update.toolCallId);
         const tool = { title: update.title ?? prior?.title ?? "Tool", status: update.status ?? prior?.status };
         turn.tools.set(update.toolCallId, tool);
@@ -372,7 +385,7 @@ export class AgySession {
         break;
       }
       case "plan":
-        this.#progress(turn);
+        this.#progress(turn, true);
         this.#activity(turn, update.entries.filter(entry => entry.status === "in_progress").map(entry => entry.content).join("; "));
         break;
     }

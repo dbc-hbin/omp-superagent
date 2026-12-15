@@ -944,7 +944,7 @@ export class Superagent {
       title: item.title, cwd: item.cwd, workState: item.workState, runtimeState: item.runtimeState, observation: item.observation }))) : "";
     const message = [
       `Request ID: ${input.id}\nOriginal source ID: ${source.id}\nOriginal authorized conversation: ${routeKey(source.route)}`,
-      lane ? `You are an independent AGY lane ${id}. Work only in ${JSON.stringify(lane.cwd)}. Report useful checkpoints, blockers and results to HEAD through public assistant messages. HEAD alone talks to the messenger owner.\nBrief: ${lane.brief}\nAcceptance: ${JSON.stringify(lane.acceptance)}`
+      lane ? `You are an independent AGY lane ${id}. Work only in ${JSON.stringify(lane.cwd)}. Report useful checkpoints, blockers and results to HEAD in English through public assistant messages. HEAD alone talks to the messenger owner.\nBrief: ${lane.brief}\nAcceptance: ${JSON.stringify(lane.acceptance)}`
         : [
           "You are AGY HEAD. Handle conversation, status and controls directly. For authorized assignments delegate substantive work to OMP first, coordinate and relay verified results.",
           `Use lane_message for a bound open lane or lane_start for new work with sourceId ${JSON.stringify(input.id)}. Preserve existing bindings.`,
@@ -953,6 +953,7 @@ export class Superagent {
           "Only for blocked ordinary work, explain why and finish and verify the remaining authorized steps yourself when safe. Never duplicate queued or active work or bypass constraints, holds or uncertain effects.",
         ].join(" "),
       id === "main" && this.store.getMeta(`user-source:${input.id}`) === "true" ? headSteering : "",
+      id === "main" && input.route.platform === "discord" ? "Write the final answer in the owner's language. Summarize results and blockers in natural language. Do not narrate tool calls or paste tool arguments, raw outputs or execution logs." : "",
       steering ? "Incorporate this steering update into the active request and return one consolidated result." : "",
       this.store.getMeta(`topic-cwd:${input.id}`) ? `Selected workspace: ${JSON.stringify(this.store.getMeta(`topic-cwd:${input.id}`))}` : "",
       bound ? `Bound lane reference: ${JSON.stringify({ id: bound.id, engine: bound.engine, cwd: bound.cwd, workState: bound.workState, sessionId: bound.sessionId })}` : "",

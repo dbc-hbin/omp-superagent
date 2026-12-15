@@ -77,8 +77,12 @@ The [AGY runtime adapter](../../src/runtime/agy.ts) binds those events to the
 existing pending/submitted/uncertain inputs, source routes and approval records.
 It records native session IDs and terminal acknowledgements; it does not create
 an OMP journal or invent an OMP prompt receipt. Native thought updates do not
-become messenger output. Useful public lane observations enter HEAD's existing
-report path, so the owner continues to converse with HEAD.
+become messenger output. Discord receives the settled assistant answer, not
+intermediate messages flushed by tool calls or plan updates. Tool status updates
+do not split an assistant answer. A pre-tool checkpoint is not a final answer.
+Lane checkpoints and results reach HEAD in English. The resolved owner route,
+not the lane's workspace thread, determines whether progress goes to Discord.
+Other messengers keep public progress updates.
 
 AGY HEAD also exposes `result_attach` through the same management bridge. The
 original owner's attachment directive, source, current ACP session, generation

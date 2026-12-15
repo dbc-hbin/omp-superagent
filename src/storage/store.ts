@@ -1069,6 +1069,10 @@ export class Store {
     stream: string,
     editInPlace = false,
   ): boolean {
+    // Lane checkpoints go to HEAD even when their workspace thread is on
+    // Discord. Only the resolved outbound route determines public delivery.
+    if (output.route.platform === "discord" && (this.getMeta(`agy:request:${stream}`) !== null
+      || stream !== output.sourceId && this.getMeta(`agy:request:${output.sourceId}`) !== null)) return false;
     if (!editInPlace || output.route.platform !== "discord" && output.route.platform !== "slack") return this.queueOutput(output);
     const text = /^(?:`{3,}|~{3,})/.test(output.text.trimStart()) ? `⏳\n${output.text}` : `⏳ ${output.text}`;
     // The Slack status marker is a single 3,000 UTF-16 unit section. Let the
