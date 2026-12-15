@@ -1536,6 +1536,14 @@ export class Store {
     }).immediate();
   }
 
+  // Reconciliation compares the two records byte for byte, including after a crash.
+  saveRestartState(inputId: string, record: string, hold: boolean): void {
+    this.db.transaction(() => {
+      this.setMeta(`head:restart:${inputId}`, record);
+      this.setMeta("head:restart-fence", hold ? record : "");
+    }).immediate();
+  }
+
   recordRestartCheckpointFailure(expectedFence: string, stopBoundary: string | null, failedFence: string,
     output: Pick<OutputRecord, "id" | "sourceId" | "route" | "text">): boolean {
     return this.db.transaction(() => {
@@ -1543,8 +1551,7 @@ export class Store {
       // Do not reserve the only result ID if that operator stop already won.
       if (this.getMeta("head:restart-fence") !== expectedFence
         || this.getMeta("gateway:operator-stop") !== stopBoundary) return false;
-      this.setMeta(`head:restart:${output.sourceId}`, failedFence);
-      this.setMeta("head:restart-fence", failedFence);
+      this.saveRestartState(output.sourceId, failedFence, true);
       if (!this.output(output.id)) this.queueOutput(output);
       return true;
     }).immediate();

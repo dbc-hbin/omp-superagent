@@ -9,7 +9,7 @@ use super::{
     fs::{alive, remove_dead_socket},
     host_launch::PreparedHost,
     host_rpc::{Head, PROBE_TIMEOUT, Probe, ShutdownRefused, confirmed_exit},
-    restart_record::{self, ACTIVE, FENCE, Fence, HEAD, Plan, Record, STOP, Stage},
+    restart_record::{self, ACTIVE, FENCE, Fence, HEAD, Plan, Record, RestartHead, STOP, Stage},
     rotation::{self, Mode, Rotation, Stage as RotationStage},
 };
 
@@ -317,7 +317,7 @@ impl Lifecycle {
         if *self.0.closing.borrow() {
             return Ok(());
         }
-        let generation = {
+        let (generation, shutdown) = {
             let mut state = self.state()?;
             let store = &self.0.store;
             store.set_meta(STOP, &Uuid::new_v4().to_string())?;
@@ -339,11 +339,15 @@ impl Lifecycle {
                 restart_record::save(store, &record)?;
                 store.set_meta(ACTIVE, "")?;
             }
-            state.stop_generation
+            // Snapshot under the stop boundary, before the superseded
+            // shutdown can publish its outcome or another stop can start.
+            (state.stop_generation, state.shutdown_snapshot())
         };
         let result = async {
-            self.shutdown_coordinator().await?;
-            self.shutdown_owned_head(None).await?;
+            if self.head_engine()? == "omp" {
+                self.shutdown_coordinator(None).await?;
+            }
+            self.shutdown_owned_head_since(None, shutdown).await?;
             self.0.store.set_meta(super::coordinator::TRANSITION, "null")
         }.await;
         if result.as_ref().is_err_and(is_refusal) {
@@ -367,13 +371,15 @@ impl Lifecycle {
         &self,
         restart: Option<(&Plan, &Record)>,
     ) -> Result<()> {
-        let (attempt, pending) = {
-            let state = self.state()?;
-            (
-                state.shutdown_attempt,
-                state.shutdown_attempt > 0 && state.shutdown_result.is_none(),
-            )
-        };
+        let shutdown = self.state()?.shutdown_snapshot();
+        self.shutdown_owned_head_since(restart, shutdown).await
+    }
+
+    async fn shutdown_owned_head_since(
+        &self,
+        restart: Option<(&Plan, &Record)>,
+        (attempt, pending): (u64, bool),
+    ) -> Result<()> {
         let _shutdown = self.0.shutdown_head.lock().await;
         let _supervising = self.0.supervision.lock().await;
         if *self.0.closing.borrow() {
@@ -381,17 +387,39 @@ impl Lifecycle {
         }
         let head = {
             let state = self.state()?;
-            // A simultaneous operator-stop shares the exact native shutdown's
-            // outcome, including uncertainty. It cannot send the request again.
             if pending || state.shutdown_attempt > attempt {
-                return state
+                let outcome = state
                     .shutdown_result
                     .as_ref()
-                    .context("Owned shutdown outcome is unresolved")?
-                    .result();
+                    .context("Owned shutdown outcome is unresolved")?;
+                // A superseded AGY update can be rejected before any effect.
+                // Only then may the operator perform its own guarded shutdown.
+                if restart.is_some() || state.phase != Phase::OperatorStopping
+                    || !matches!(outcome, ShutdownOutcome::Refused { agy_update: true, .. })
+                {
+                    return outcome.result();
+                }
             }
             state.head.clone()
         };
+        if self.head_engine()? == "agy" {
+            let release = if let Some((plan, record)) = restart {
+                if !self.restart_still_authorized(plan, record)? {
+                    return Ok(());
+                }
+                let RestartHead::Agy(expected) = &plan.head else {
+                    return Err(EffectError::rejected("Restart HEAD engine changed").into());
+                };
+                ensure!(head.is_none(), EffectError::rejected("OMP HEAD ownership is unresolved"));
+                Some((expected, record.request.request_id.as_str()))
+            } else {
+                None
+            };
+            self.begin_shutdown_attempt()?;
+            let received = self.shutdown_coordinator(release).await;
+            self.state()?.shutdown_result = Some(ShutdownOutcome::from_result(&received, release.is_some()));
+            return received;
+        }
         if restart.is_none() && let Some(mut rotation) = self.rotation()? {
             if rotation.mode == Mode::Hibernate && self.stop_hibernation(&mut rotation).await? {
                 return Ok(());
@@ -443,7 +471,8 @@ impl Lifecycle {
                 return Ok(());
             }
             ensure!(
-                head.as_ref().is_some_and(|head| head.same(&expected.head)),
+                matches!(&expected.head, RestartHead::Omp(expected)
+                    if head.as_ref().is_some_and(|head| head.same(expected))),
                 EffectError::rejected(
                     "Native HEAD ownership changed; restart was refused without a shutdown"
                 )
@@ -466,14 +495,7 @@ impl Lifecycle {
                         EffectError::rejected("Native HEAD must still be idle for a Superagent update")
                     );
                 }
-                {
-                    let mut state = self.state()?;
-                    state.shutdown_attempt = state
-                        .shutdown_attempt
-                        .checked_add(1)
-                        .context("Shutdown attempt exhausted")?;
-                    state.shutdown_result = None;
-                }
+                self.begin_shutdown_attempt()?;
                 let received = async {
                     if let Err(error) = probe.shutdown().await {
                         if let Some(refused) = error.downcast_ref::<ShutdownRefused>() {
@@ -488,7 +510,7 @@ impl Lifecycle {
                     self.clear_head()
                 }
                 .await;
-                self.state()?.shutdown_result = Some(ShutdownOutcome::from_result(&received));
+                self.state()?.shutdown_result = Some(ShutdownOutcome::from_result(&received, false));
                 return received;
             } else if restart.is_some() {
                 // Restart cannot treat an unrelated crash as a clean shutdown.
@@ -509,6 +531,14 @@ impl Lifecycle {
         Ok(())
     }
 
+    fn begin_shutdown_attempt(&self) -> Result<()> {
+        let mut state = self.state()?;
+        state.shutdown_attempt = state.shutdown_attempt.checked_add(1)
+            .context("Shutdown attempt exhausted")?;
+        state.shutdown_result = None;
+        Ok(())
+    }
+
     fn restart_still_authorized(&self, plan: &Plan, record: &Record) -> Result<bool> {
         let state = self.state()?;
         if state.phase != Phase::Accepted {
@@ -524,10 +554,14 @@ impl Lifecycle {
         let stop = store.get_meta(STOP)?;
         ensure!(
             fence.is_some_and(
-                |fence| fence.matches(&record.request, &plan.head) && fence.stop_boundary == stop
+                |fence| fence.matches(record, &plan.head) && fence.stop_boundary == stop
             ),
             EffectError::rejected("HEAD restart fence changed before native shutdown")
         );
+        if matches!(&plan.head, RestartHead::Agy(_)) {
+            restart_record::validate_identity(&self.0.config, record, plan, |key| store.get_meta(key))
+                .map_err(|_| EffectError::rejected("AGY restart identity changed before shutdown"))?;
+        }
         let prepared = restart_record::plan(store, &record.request.request_id)?;
         ensure!(
             prepared.is_some_and(|ready| ready.runner_ready == Some(true)
@@ -539,6 +573,12 @@ impl Lifecycle {
     }
 }
 
+impl State {
+    fn shutdown_snapshot(&self) -> (u64, bool) {
+        (self.shutdown_attempt, self.shutdown_attempt > 0 && self.shutdown_result.is_none())
+    }
+}
+
 pub(super) fn is_refusal(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<EffectError>()
@@ -547,15 +587,15 @@ pub(super) fn is_refusal(error: &anyhow::Error) -> bool {
 
 pub(super) enum ShutdownOutcome {
     Confirmed,
-    Refused(String),
+    Refused { error: String, agy_update: bool },
     Uncertain,
 }
 
 impl ShutdownOutcome {
-    fn from_result(result: &Result<()>) -> Self {
+    fn from_result(result: &Result<()>, agy_update: bool) -> Self {
         match result {
             Ok(()) => Self::Confirmed,
-            Err(error) if is_refusal(error) => Self::Refused(error.to_string()),
+            Err(error) if is_refusal(error) => Self::Refused { error: error.to_string(), agy_update },
             Err(_) => Self::Uncertain,
         }
     }
@@ -563,7 +603,7 @@ impl ShutdownOutcome {
     fn result(&self) -> Result<()> {
         match self {
             Self::Confirmed => Ok(()),
-            Self::Refused(error) => Err(EffectError::rejected(error).into()),
+            Self::Refused { error, .. } => Err(EffectError::rejected(error).into()),
             Self::Uncertain => {
                 Err(EffectError::uncertain("Owned shutdown outcome is unresolved").into())
             }

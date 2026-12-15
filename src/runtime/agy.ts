@@ -7,7 +7,7 @@ import type { AgyMemory } from "../omp/agy-memory";
 import { answerModelLabel } from "../messaging/answer-model";
 
 export type AgyDriver = Pick<AgySession, "sessionId" | "model" | "configOptions" | "availableCommands" | "capabilities" | "busy" | "exited"
-  | "prompt" | "steer" | "cancel" | "setConfigOption" | "close"> & Partial<Pick<AgySession, "waitForCommands">>;
+  | "prompt" | "steer" | "cancel" | "setConfigOption" | "close"> & Partial<Pick<AgySession, "waitForCommands" | "pid">>;
 export interface AgyLive {
   readonly id: string;
   readonly generation: number;
@@ -64,6 +64,22 @@ export class AgyRuntime {
 
   model(live: AgyLive): LaneModel | null {
     return live.driver.model ? { provider: "agy", id: live.driver.model } : null;
+  }
+
+  /** Only ACP can attest the native selection; a saved session ID alone is not a live owner. */
+  updateIdentity() {
+    const head = this.live.get("main");
+    if (!head || !this.current(head) || this.closing || this.store.getMeta("head:agy:sessionId") !== head.sessionId
+      || this.store.getMeta("main:sessionId") !== head.sessionId
+      || !head.driver.model || !head.driver.pid || !(head.driver.capabilities.loadSession || head.driver.capabilities.sessionCapabilities?.resume)
+      || this.store.getMeta(configHold("main"))) return null;
+    return { pid: head.driver.pid, sessionId: head.sessionId,
+      agySelection: JSON.stringify([head.driver.model, this.configuration(head, "thought_level")?.native.currentValue ?? null]) };
+  }
+
+  updateBusy(): boolean {
+    return !!(this.opening.size || this.configuring.size || this.permissions.size)
+      || [...this.live.values()].some(live => live.input || live.admitted.size || live.driver.busy || live.cancelling);
   }
 
   private modelLabel(live: AgyLive): string | undefined {
@@ -451,20 +467,23 @@ export class AgyRuntime {
     finally { live.cancelling = false; }
   }
 
-  async close(id: string): Promise<void> {
+  async close(id: string, gracefulOnly = false): Promise<void> {
     const opening = this.opening.get(id);
     if (opening) await opening.catch(() => {}); // Failed configuration can still leave an owned process.
     const live = this.live.get(id);
     if (!live) return;
+    if (gracefulOnly && (live.input || live.admitted.size || live.driver.busy || live.cancelling))
+      throw new Error("Cannot close a busy AGY session for update");
     let failure: unknown;
     try { if (live.input || live.driver.busy) await this.cancel(id); }
     catch (error) { failure = error; }
     for (const pending of this.permissions.values()) if (pending.live === live) pending.abort();
-    try { await live.driver.close(); } catch (error) { failure ??= error; }
+    try { await live.driver.close(gracefulOnly); } catch (error) { failure ??= error; }
     await withTimeout(live.driver.exited, 1_000, "AGY child process closure is unconfirmed");
     this.unload(live);
     await withTimeout(Promise.all([...this.permissions.values()].filter(pending => pending.live === live).map(pending => pending.done)),
       5_000, "AGY permission card cleanup is unconfirmed");
+    if (failure && gracefulOnly) throw failure;
     if (failure) this.report(failure);
   }
 
@@ -485,10 +504,10 @@ export class AgyRuntime {
     this.changed();
   }
 
-  async stop(): Promise<void> {
+  async stop(gracefulOnly = false): Promise<void> {
     this.shutdown.abort();
     await Promise.allSettled([...this.opening.values()]);
-    const results = await Promise.allSettled([...this.live.keys()].map(id => this.close(id)));
+    const results = await Promise.allSettled([...this.live.keys()].map(id => this.close(id, gracefulOnly)));
     const failures = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
     try { await withTimeout(Promise.all([...this.permissions.values()].map(pending => pending.done)), 5_000, "AGY permission cleanup is unconfirmed"); }
     catch (error) { failures.push(error); }

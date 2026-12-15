@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::{release::{Target, ULW_ROOT_ENV}, store::Store};
 
@@ -52,12 +52,69 @@ impl Request {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Engine {
+    #[default]
+    Omp,
+    Agy,
+}
+
+impl Engine {
+    fn is_omp(&self) -> bool {
+        *self == Self::Omp
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AgyHead {
+    pub coordinator_pid: u32,
+    pub pid: u32,
+    pub session_id: String,
+    pub agy_selection: String,
+}
+
+impl AgyHead {
+    pub fn valid(&self) -> bool {
+        self.pid > 0 && self.coordinator_pid > 0 && self.pid != self.coordinator_pid
+            && !self.session_id.trim().is_empty() && !self.agy_selection.trim().is_empty()
+    }
+}
+
+// Existing OMP plans contain the native Host identity directly.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum RestartHead {
+    Omp(Head),
+    Agy(AgyHead),
+}
+
+impl RestartHead {
+    pub fn owner_pid(&self) -> u32 {
+        match self {
+            Self::Omp(head) => head.owner_pid,
+            Self::Agy(head) => head.coordinator_pid,
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Omp(a), Self::Omp(b)) => a.same(b),
+            (Self::Agy(a), Self::Agy(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Record {
     #[serde(flatten)]
     pub request: Request,
     pub gateway_pid: u32,
+    #[serde(default, skip_serializing_if = "Engine::is_omp")]
+    pub engine: Engine,
     pub head_pid: u32,
     pub session_id: String,
     pub session_file: PathBuf,
@@ -73,13 +130,18 @@ pub(super) struct Record {
 }
 
 impl Record {
-    pub fn accept(request: Request, head: &Head, release_update: Option<Target>) -> Self {
+    pub fn accept(request: Request, head: &RestartHead, release_update: Option<Target>) -> Self {
+        let (engine, head_pid, session_id, session_file) = match head {
+            RestartHead::Omp(head) => (Engine::Omp, head.pid, head.session_id.clone(), head.session_file.clone()),
+            RestartHead::Agy(head) => (Engine::Agy, head.pid, head.session_id.clone(), PathBuf::new()),
+        };
         Self {
             request,
             gateway_pid: std::process::id(),
-            head_pid: head.pid,
-            session_id: head.session_id.clone(),
-            session_file: head.session_file.clone(),
+            engine,
+            head_pid,
+            session_id,
+            session_file,
             state: Stage::Accepted,
             release_update,
             successor_pid: None,
@@ -97,7 +159,7 @@ pub(super) struct Plan {
     pub config_hash: String,
     pub normalized_config_hash: String,
     pub socket: Endpoint,
-    pub head: Head,
+    pub head: RestartHead,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_ulw_root: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -167,15 +229,17 @@ pub(super) async fn validate_plan(
     config: &LifecycleConfig,
     record: &Record,
     plan: &Plan,
-    session_file: &Path,
+    get: impl Fn(&str) -> Result<Option<String>>,
 ) -> Result<()> {
-    validate_identity(config, record, plan, session_file)?;
+    validate_identity(config, record, plan, get)?;
     validate_config(config, plan)?;
-    ensure!(
-        session_id(config, &record.session_file).await?.as_deref()
-            == Some(record.session_id.as_str()),
-        "Restart session identity changed; no replacement is authorized"
-    );
+    if record.engine == Engine::Omp {
+        ensure!(
+            session_id(config, &record.session_file).await?.as_deref()
+                == Some(record.session_id.as_str()),
+            "Restart session identity changed; no replacement is authorized"
+        );
+    }
     validate_config(config, plan)
 }
 
@@ -183,20 +247,40 @@ pub(super) fn validate_identity(
     config: &LifecycleConfig,
     record: &Record,
     plan: &Plan,
-    session_file: &Path,
+    get: impl Fn(&str) -> Result<Option<String>>,
 ) -> Result<()> {
+    let engine = get(super::coordinator::ENGINE)?;
+    let owns_session = match &plan.head {
+        RestartHead::Omp(head) => {
+            let file = super::rotation::session_file_from_meta(config, get(crate::store::HEAD_SESSION_FILE)?)?;
+            record.engine == Engine::Omp && engine.as_deref().unwrap_or("omp") == "omp"
+                && record.head_pid == head.pid && head.owner_pid > 0
+                && record.session_id == head.session_id
+                && same_path(&record.session_file, &head.session_file)
+                && same_path(&record.session_file, &file)
+        }
+        RestartHead::Agy(head) => {
+            let raw = get(FENCE)?.context("Missing AGY release fence")?;
+            let fence: Fence = serde_json::from_str(&raw)?;
+            record.engine == Engine::Agy && engine.as_deref() == Some("agy")
+                && record.head_pid == head.pid && head.valid()
+                && head.pid != record.gateway_pid && head.coordinator_pid != record.gateway_pid
+                && record.session_id == head.session_id && record.session_file.as_os_str().is_empty()
+                && get("head:agy:sessionId")?.as_deref() == Some(&head.session_id)
+                && get("main:sessionId")?.as_deref() == Some(&head.session_id)
+                && get(HEAD)?.is_none_or(|value| value == "null")
+                && get(&format!("head:restart:{}", record.request.input_id))?.as_ref() == Some(&raw)
+                && fence.matches(record, &plan.head) && fence.stop_boundary == get(STOP)?
+        }
+    };
     ensure!(
         same_path(&plan.config_path, &config.path)
             && same_path(&plan.state_dir, &config.state_dir)
             && record.gateway_pid == plan.socket.pid
-            && record.head_pid == plan.head.pid
-            && plan.head.owner_pid > 0
-            && plan.head.pid > 0
+            && record.head_pid > 0
             && plan.socket.pid > 0
-            && record.session_id == plan.head.session_id
             && !record.session_id.is_empty()
-            && same_path(&record.session_file, &plan.head.session_file)
-            && same_path(&record.session_file, session_file),
+            && owns_session,
         "Restart durable ownership does not match the original configuration and session"
     );
     Ok(())
@@ -217,6 +301,12 @@ pub(super) fn validate_config(config: &LifecycleConfig, plan: &Plan) -> Result<(
 pub(super) struct Fence {
     #[serde(flatten)]
     pub request: Request,
+    #[serde(default)]
+    pub engine: Engine,
+    pub release_update: Option<Target>,
+    pub state: Option<String>,
+    #[serde(default)]
+    pub checkpoint: Value,
     pub owner_pid: u32,
     pub session_id: String,
     pub session_file: PathBuf,
@@ -224,11 +314,18 @@ pub(super) struct Fence {
 }
 
 impl Fence {
-    pub fn matches(&self, request: &Request, head: &Head) -> bool {
-        self.request.same(request)
-            && self.owner_pid == head.pid
-            && self.session_id == head.session_id
-            && same_path(&self.session_file, &head.session_file)
+    pub fn matches(&self, record: &Record, head: &RestartHead) -> bool {
+        self.request.same(&record.request)
+            && self.engine == record.engine
+            && self.owner_pid == record.head_pid
+            && self.session_id == record.session_id
+            && match head {
+                RestartHead::Omp(head) => same_path(&self.session_file, &head.session_file),
+                RestartHead::Agy(head) => self.session_file.as_os_str().is_empty()
+                    && self.release_update.is_some() && self.release_update == record.release_update
+                    && matches!(self.state.as_deref(), Some("handoff" | "accepted" | "uncertain"))
+                    && self.checkpoint["agySelection"] == head.agy_selection,
+            }
     }
 }
 

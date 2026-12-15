@@ -5,7 +5,7 @@ use tokio::time::{Instant, sleep};
 
 use crate::adapter::EffectError;
 
-use super::{Lifecycle, Phase, fs, restart_record};
+use super::{Lifecycle, Phase, fs, restart_record::{self, AgyHead, Engine, Fence, Stage}};
 
 pub(super) const ENGINE: &str = "head:engine";
 pub(super) const TRANSITION: &str = "gateway:head-engine-transition";
@@ -39,16 +39,53 @@ impl Lifecycle {
         }))
     }
 
+    fn unconfirmed_agy_replacement(&self) -> Result<bool> {
+        let store = &self.0.store;
+        let Some(raw) = store.get_meta(restart_record::FENCE)?.filter(|raw| !raw.is_empty()) else {
+            return Ok(false);
+        };
+        let fence: Fence = serde_json::from_str(&raw)?;
+        if fence.engine != Engine::Agy || fence.release_update.is_none() { return Ok(false); }
+        // Before acceptance the latest restart can still be the previous update.
+        let id = &fence.request.request_id;
+        let Some(record) = restart_record::record(store, Some(id))? else { return Ok(false) };
+        if record.successor_pid != Some(std::process::id())
+            || !matches!(record.state, Stage::HeadStopped | Stage::Started | Stage::Failed)
+            || !fence.request.same(&record.request) || record.engine != fence.engine
+            || record.head_pid != fence.owner_pid || record.session_id != fence.session_id
+            || record.session_file != fence.session_file || record.release_update != fence.release_update
+        {
+            return Ok(false);
+        }
+        // Started proves the original replacement, not release activation.
+        let active: Option<Value> = restart_record::meta(store.get_meta(crate::release::ACTIVE_RELEASE)?)?;
+        Ok(record.state != Stage::Started || !active.is_some_and(|selected|
+            selected["requestId"] == *id && selected["target"] == json!(record.release_update)))
+    }
+
     pub(super) fn ensure_coordinator(&self) -> Result<()> {
-        let state = self.state()?;
+        let mut state = self.state()?;
         let mut owned = self.0.coordinator.lock().map_err(|_| anyhow::anyhow!("Coordinator ownership is unavailable"))?;
         if let Some(owner) = owned.as_mut() {
             if owner.child.try_wait()?.is_none() { return Ok(()); }
             if let Some(hub) = self.0.controller.get().and_then(std::sync::Weak::upgrade) {
                 hub.retire_head(owner.child.id())?;
             }
-            *owned = None;
         }
+        if (state.phase == Phase::Held || state.phase == Phase::Running && owned.is_some())
+            && self.head_engine()? == "agy"
+            && (self.unconfirmed_agy_replacement()?
+                || state.phase == Phase::Held && restart_record::active_record(&self.0.store)?
+                    .is_some_and(|record| record.state == Stage::Uncertain))
+        {
+            if state.phase == Phase::Running {
+                state.phase = Phase::Held;
+                state.head_error = Some("AGY release coordinator exited before confirmation");
+            }
+            *owned = None;
+            return Ok(());
+        }
+        *owned = None;
         if !matches!(state.phase, Phase::Running | Phase::Held) || *self.0.closing.borrow() { return Ok(()); }
         let config = &self.0.config;
         ensure!(config.matches_config_hash(&config.source_hash), "Gateway configuration changed before coordinator startup");
@@ -72,52 +109,87 @@ impl Lifecycle {
         Ok(())
     }
 
-    async fn coordinator_request(&self, method: reqwest::Method, endpoint: &str) -> Result<Value> {
+    async fn coordinator_request(
+        &self, method: reqwest::Method, endpoint: &str, release: Option<(&AgyHead, &str)>,
+    ) -> Result<Value> {
         let pid = self.0.coordinator.lock().map_err(|_| anyhow::anyhow!("Coordinator ownership is unavailable"))?
-            .as_ref().map(|owner| owner.child.id()).context("Gateway coordinator is unavailable")?;
+            .as_ref().map(|owner| owner.child.id()).context(EffectError::rejected("Gateway coordinator is unavailable"))?;
         self.authorize_coordinator(pid)?;
         let socket = self.0.config.state_dir.join("run/coordinator.sock");
-        fs::socket_stat(&socket, true)?;
+        fs::socket_stat(&socket, true).context(EffectError::rejected("Coordinator socket is unavailable"))?;
         let client = reqwest::Client::builder().unix_socket(socket).no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30)).build()?;
         let token = self.0.store.token()?;
+        let mut body = json!({});
         if method == reqwest::Method::POST {
             let health: Value = client.get("http://coordinator/health").bearer_auth(&token)
-                .send().await?.json().await?;
+                .send().await.and_then(reqwest::Response::error_for_status)
+                .map_err(|_| EffectError::rejected("Coordinator health is unavailable"))?
+                .json().await.map_err(|_| EffectError::rejected("Coordinator health is invalid"))?;
             ensure!(health["ok"] == true && health["value"]["coordinatorPid"].as_u64() == Some(u64::from(pid)),
                 EffectError::rejected("Coordinator endpoint belongs to another process; no shutdown was sent"));
+            if let Some((head, id)) = release {
+                ensure!(self.agy_identity(&health["value"]).is_ok_and(|actual| actual == *head),
+                    EffectError::rejected("AGY HEAD changed or is busy; no shutdown was sent"));
+                body = serde_json::to_value(head)?;
+                body["engine"] = json!("agy");
+                body["requestId"] = json!(id);
+            }
             self.authorize_coordinator(pid)?;
         }
         let request = client.request(method.clone(), format!("http://coordinator{endpoint}")).bearer_auth(token);
-        let request = if method == reqwest::Method::POST { request.json(&json!({})) } else { request };
-        let response: Value = request.send().await?.json().await?;
+        let request = if method == reqwest::Method::POST { request.json(&body) } else { request };
+        let response = request.send().await?;
+        let success = response.status().is_success();
+        let response: Value = response.json().await?;
         if response["ok"] != true {
             let message = response["error"].as_str().unwrap_or("Coordinator operation failed");
             return Err(if response["certainty"] == "rejected" {
                 EffectError::rejected(message)
             } else { EffectError::uncertain(message) }.into());
         }
+        ensure!(success, "Unconfirmed coordinator response");
         Ok(response["value"].clone())
     }
 
-    pub(super) async fn refresh_coordinator(&self) -> Result<()> {
-        let health = self.coordinator_request(reqwest::Method::GET, "/health").await?;
+    pub(super) fn agy_identity(&self, health: &Value) -> Result<AgyHead> {
+        let head: AgyHead = serde_json::from_value(health.clone())?;
+        ensure!(health["engine"] == "agy" && health["ready"] == true && health["busy"] == false
+            && head.valid() && head.pid != std::process::id() && fs::alive(head.pid)?,
+            "AGY HEAD is not ready and idle");
+        self.authorize_coordinator(head.coordinator_pid)?;
+        Ok(head)
+    }
+
+    pub(super) async fn refresh_coordinator(&self) -> Result<Value> {
+        let health = self.coordinator_request(reqwest::Method::GET, "/health", None).await?;
         let mut owned = self.0.coordinator.lock().map_err(|_| anyhow::anyhow!("Coordinator ownership is unavailable"))?;
         let owner = owned.as_mut().context("Coordinator exited during its health read")?;
         ensure!(health["coordinatorPid"].as_u64() == Some(u64::from(owner.child.id()))
             && owner.child.try_wait()?.is_none(), "Coordinator health belongs to another process");
-        owner.health = health;
-        Ok(())
+        owner.health = health.clone();
+        Ok(health)
     }
 
-    pub(super) async fn shutdown_coordinator(&self) -> Result<()> {
+    pub(super) async fn shutdown_coordinator(&self, release: Option<(&AgyHead, &str)>) -> Result<()> {
         {
             let mut owned = self.0.coordinator.lock().map_err(|_| anyhow::anyhow!("Coordinator ownership is unavailable"))?;
+            if let Some((head, _)) = release {
+                ensure!(owned.as_mut().is_some_and(|owner| owner.child.id() == head.coordinator_pid
+                    && owner.child.try_wait().is_ok_and(|exit| exit.is_none())),
+                    EffectError::rejected("AGY coordinator ownership changed; no shutdown was sent"));
+            }
             let Some(owner) = owned.as_mut() else { return Ok(()) };
-            if owner.child.try_wait()?.is_some() { *owned = None; return Ok(()); }
+            if release.is_none() && owner.child.try_wait()?.is_some() { *owned = None; return Ok(()); }
         }
-        self.coordinator_request(reqwest::Method::POST, "/shutdown").await?;
-        self.wait_coordinator_exit().await
+        self.coordinator_request(reqwest::Method::POST, "/shutdown", release).await?;
+        self.wait_coordinator_exit().await?;
+        if let Some((head, _)) = release {
+            ensure!(!fs::alive(head.pid)? && !fs::alive(head.coordinator_pid)?,
+                "AGY HEAD or its coordinator has not exited");
+        }
+        Ok(())
     }
 
     pub(crate) async fn finish_coordinator(&self) -> Result<()> {

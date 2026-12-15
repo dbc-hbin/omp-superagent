@@ -25,7 +25,7 @@ let stopping: Promise<void> | undefined;
 let closeTools: (() => Promise<void>) | undefined;
 let closeNative: (() => Promise<void>) | undefined;
 const report = (error: unknown) => console.error("Coordinator:", error instanceof Error ? error.message : String(error));
-const stopRuntime = () => runtime ? runtimeStopping ??= runtime.stop() : Promise.resolve();
+const stopRuntime = (updatingAgy = false) => runtime ? runtimeStopping ??= runtime.stop(updatingAgy) : Promise.resolve();
 const stop = () => stopping ??= (async () => {
   shutdown.abort();
   await startupFinished.promise;
@@ -85,11 +85,15 @@ try {
     },
     health: () => runtime ? { ...runtime.coordinatorHealth(), agySuperkit: managedAgyStatus() }
       : { ready: false, engine: "omp", busy: false },
-    shutdown: async () => {
-      if (runtime?.coordinatorHealth().busy) throw new DeliveryError("Coordinator is busy or holds uncertain work", "rejected");
+    shutdown: async request => {
+      const updatingAgy = Object.keys(request).length > 0;
+      if (updatingAgy) {
+        if (!runtime || runtimeStopping) throw new DeliveryError("Coordinator is unavailable for update", "rejected");
+        runtime.assertAgyUpdateShutdown(request);
+      } else if (runtime?.coordinatorHealth(false).busy) throw new DeliveryError("Coordinator is busy or holds uncertain work", "rejected");
       // Let the HTTP response finish before closing its server.
-      await stopRuntime();
-      setTimeout(() => { void stop(); }, 0);
+      try { await stopRuntime(updatingAgy); }
+      finally { setTimeout(() => { void stop(); }, 0); }
     },
   });
   closeTools = bridge.close;

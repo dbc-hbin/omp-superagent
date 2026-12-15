@@ -73,14 +73,14 @@ export function managedAgyStatus(): ManagedUlwStatus | { error: string } {
   catch (error) { return { error: error instanceof Error ? error.message : String(error) }; }
 }
 
-export async function managedAgyLaunch(signal?: AbortSignal) {
+export async function managedAgyLaunch(signal?: AbortSignal, preparation: "if-missing" | "installed-only" = "if-missing") {
   signal?.throwIfAborted();
   const command = Bun.which("agy");
   if (!command) throw new Error("Install and authenticate the native AGY CLI before selecting it");
   const options = managedAgyOptions();
   // AGY may have been installed after SA. An existing installation never
   // waits on a remote check, and no live ACP process follows a moving pointer.
-  if (!readActive(rootFor(options))) await prepareManagedUlw(options, signal, "if-missing");
+  if (preparation === "if-missing" && !readActive(rootFor(options))) await prepareManagedUlw(options, signal, "if-missing");
   signal?.throwIfAborted();
   // ACP discovery and the MCP role must use the same immutable release.
   const { directory, packagePath } = activeInstallation(options);

@@ -14,12 +14,12 @@ use super::{
     config::{GATEWAY_START_CONFIG_ENV, RUNNER_CONFIG_ENV},
     fs::{EXIT_TIMEOUT, Endpoint, WAIT_SLICE, alive, log, metadata, socket_stat},
     host_launch::ensure_launchable_memory,
-    managed_super::Ulw,
+    managed_super::{FIXTURE_ROOT, Ulw},
     process::{ChildKind, detached},
     restart_record::{
-        self as restart, ACTIVE, FENCE, Fence, HEAD, Plan, Record, SOCKET, STOP, Stage, plan_key,
+        self as restart, ACTIVE, Engine, FENCE, Fence, HEAD, Plan, Record, SOCKET, STOP, Stage, plan_key,
     },
-    stock_ops::inspect_omp,
+    stock_ops::{bun, capture, inspect_omp},
 };
 
 // Budget for serial session, stock CLI and memory probes (130s combined),
@@ -109,10 +109,12 @@ pub fn record_runner_failure(dir: &Path, id: &str) -> Result<()> {
     let Some(mut record) = restart::meta::<Record>(get_meta(&transaction, &key)?)? else {
         return Ok(());
     };
-    let plan = restart::meta::<Plan>(get_meta(&transaction, &plan_key(id))?)?;
+    // A malformed HEAD identity (e.g. missing AGY selection) may be the
+    // preparation failure. Only the exact runner may publish that failure.
+    let plan = restart::meta::<Value>(get_meta(&transaction, &plan_key(id))?)?;
     if record.request.request_id != id
         || !record.state.pending()
-        || plan.and_then(|plan| plan.runner_pid) != Some(std::process::id())
+        || plan.and_then(|plan| plan["runnerPid"].as_u64()) != Some(u64::from(std::process::id()))
     {
         return Ok(());
     }
@@ -153,9 +155,10 @@ fn validate_preparation(
         "Successor preparation lost request ownership"
     );
     restart::validate_config(config, &plan)?;
+    restart::validate_identity(config, &record, &plan, |key| get_meta(db, key))?;
     let fence: Fence = restart::meta(get_meta(db, FENCE)?)?.context("Missing restart fence")?;
     ensure!(
-        fence.matches(&record.request, &plan.head) && get_meta(db, STOP)? == fence.stop_boundary,
+        fence.matches(&record, &plan.head) && get_meta(db, STOP)? == fence.stop_boundary,
         "Successor preparation lost the original restart fence"
     );
     let predecessor: Option<Endpoint> = restart::meta(get_meta(db, SOCKET)?)?;
@@ -190,10 +193,7 @@ pub async fn restart_runner(config: &LifecycleConfig, id: &str) -> Result<()> {
         if !record.state.pending() {
             return Ok(());
         }
-        let session_file = super::rotation::session_file_from_meta(
-            config, get_meta(&db, crate::store::HEAD_SESSION_FILE)?,
-        )?;
-        restart::validate_identity(config, &record, &plan, &session_file)?;
+        restart::validate_identity(config, &record, &plan, |key| get_meta(&db, key))?;
         restart::validate_config(config, &plan)?;
         restart::validate_runtime(config, &record, &plan)?;
         ensure!(
@@ -206,13 +206,26 @@ pub async fn restart_runner(config: &LifecycleConfig, id: &str) -> Result<()> {
             "Restart runner identity changed"
         );
         if plan.runner_pid == Some(std::process::id()) && plan.runner_ready != Some(true) {
-            restart::validate_plan(config, &record, &plan, &session_file).await?;
-            Ulw::load(config)?.package()?;
+            restart::validate_plan(config, &record, &plan, |key| get_meta(&db, key)).await?;
+            let ulw = Ulw::load(config)?;
+            ulw.package()?;
             inspect_omp(config, &config.head_environment()).await?;
             // Predecessor stop and durable intake remain independent of native
             // settings writes. Publish only a read-only preflight, under the
             // same short transaction that verifies the request still owns it.
             config.preflight_memory().await?;
+            if record.engine == Engine::Agy && record.release_update.is_some() {
+                // Match coordinator startup, including its absolute fixture override.
+                let mut environment = config.head_environment();
+                if let Some(root) = ulw.fixture_root() {
+                    environment.insert(FIXTURE_ROOT.into(), root.into());
+                }
+                let mut helper = bun(config, &environment);
+                helper.arg(config.root.join("src/host-sdk-helper.ts")).arg("agy-preflight");
+                let result = capture(helper, None, Duration::from_secs(10)).await
+                    .context("Staged AGY executable or managed Superkit preflight failed")?;
+                ensure!(result == b"true", "Staged AGY preflight did not confirm readiness");
+            }
             mark_ready(&mut db, config, id, &plan)?;
             deadline = Instant::now() + PREDECESSOR_EXIT_TIMEOUT;
         }
@@ -224,7 +237,7 @@ pub async fn restart_runner(config: &LifecycleConfig, id: &str) -> Result<()> {
             if plan.runner_pid == Some(std::process::id())
                 && plan.runner_ready == Some(true)
                 && !alive(record.gateway_pid)?
-                && !alive(plan.head.owner_pid)?
+                && !alive(plan.head.owner_pid())?
             {
                 match Store::open(&config.state_dir) {
                     Ok(store) => break store,
@@ -245,8 +258,7 @@ pub async fn restart_runner(config: &LifecycleConfig, id: &str) -> Result<()> {
     };
     let record = restart::record(&store, Some(id))?.context("Missing durable restart record")?;
     let plan = restart::plan(&store, id)?.context("Missing durable restart plan")?;
-    let session_file = super::rotation::session_file(config, &store)?;
-    restart::validate_plan(config, &record, &plan, &session_file).await?;
+    restart::validate_plan(config, &record, &plan, |key| store.get_meta(key)).await?;
     if record.state != Stage::HeadStopped
         || plan.runner_pid != Some(std::process::id())
         || plan.runner_ready != Some(true)
@@ -255,13 +267,14 @@ pub async fn restart_runner(config: &LifecycleConfig, id: &str) -> Result<()> {
         || record.successor_pid.is_some()
         || alive(record.gateway_pid)?
         || alive(record.head_pid)?
-        || alive(plan.head.owner_pid)?
+        || alive(plan.head.owner_pid())?
     {
         return Ok(());
     }
     let socket: Option<Endpoint> = restart::meta(store.get_meta(SOCKET)?)?;
     ensure!(
-        socket == Some(plan.socket) && store.get_meta(HEAD)?.as_deref() == Some("null"),
+        socket == Some(plan.socket) && (record.engine == Engine::Agy
+            || store.get_meta(HEAD)?.as_deref() == Some("null")),
         "Predecessor endpoint ownership changed"
     );
     // Hold the same lifetime lock through launch and exact PID receipt, so an
@@ -297,6 +310,7 @@ async fn spawn_successor(
     // the lifetime lock, not a coordination.sqlite write transaction.
     ensure_launchable_memory(config, &Ulw::load(config)?).await?;
     restart::validate_config(config, &plan)?;
+    restart::validate_identity(config, &record, &plan, |key| store.get_meta(key))?;
     let child = spawn_gateway(config, Some(&record.request.request_id))?;
     let pid = child.id().context("Restart successor PID is unavailable")?;
     plan.launch_pid = Some(pid);

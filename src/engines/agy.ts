@@ -122,6 +122,10 @@ export class AgySession {
   }
 
   get sessionId(): string { return this.#sessionId; }
+  get pid(): number | undefined {
+    return this.#opening || this.#closing || this.#fault || this.#connection.signal.aborted
+      || this.#child.exitCode !== null || this.#child.signalCode !== null ? undefined : this.#child.pid;
+  }
   get capabilities(): AgentCapabilities { return structuredClone(this.#capabilities); }
   get configOptions(): SessionConfigOption[] { return structuredClone(this.#configOptions); }
   get availableCommands(): AvailableCommand[] {
@@ -374,11 +378,11 @@ export class AgySession {
     }
   }
 
-  close(): Promise<void> {
-    return this.#closing ??= this.#close();
+  close(gracefulOnly = false): Promise<void> {
+    return this.#closing ??= this.#close(gracefulOnly);
   }
 
-  async #close(): Promise<void> {
+  async #close(gracefulOnly: boolean): Promise<void> {
     try {
       if (this.#turn) await this.cancel();
       if (this.sessionId && !this.#connection.signal.aborted && this.#capabilities.sessionCapabilities?.close)
@@ -388,13 +392,19 @@ export class AgySession {
       this.#lifetime.abort();
       this.#connection.close();
       this.#child.stdin.end();
-      try { await bounded(this.exited, 1_000, "AGY process has not exited"); }
-      catch {
-        this.#child.kill("SIGTERM");
-        try { await bounded(this.exited, 5_000, "AGY process has not exited"); }
+      if (gracefulOnly) {
+        await bounded(this.exited, 10_000, "AGY update requires a confirmed graceful process exit");
+        if (this.#child.exitCode !== 0 || this.#child.signalCode !== null)
+          throw new Error("AGY exited abnormally during update; shutdown is unconfirmed");
+      } else {
+        try { await bounded(this.exited, 1_000, "AGY process has not exited"); }
         catch {
-          this.#child.kill("SIGKILL");
-          await bounded(this.exited, 5_000, "AGY process exit could not be confirmed");
+          this.#child.kill("SIGTERM");
+          try { await bounded(this.exited, 5_000, "AGY process has not exited"); }
+          catch {
+            this.#child.kill("SIGKILL");
+            await bounded(this.exited, 5_000, "AGY process exit could not be confirmed");
+          }
         }
       }
     }

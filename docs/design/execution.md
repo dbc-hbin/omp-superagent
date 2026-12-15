@@ -503,11 +503,16 @@ it does not restart the predecessor or activate adapters. Head and lane extensio
 composition must be valid before either launch can persist a fallback.
 
 For a release update, the native `started` receipt identifies the replacement
-Gateway and Host but does not select a version for the next launch. HEAD
-records separate readiness evidence only after checking the original session,
-presets and model/effort checkpoint. The same Gateway commits the version
+Gateway and HEAD but does not select a version for the next launch. HEAD
+records separate readiness evidence only after checking the original session
+and model/effort checkpoint. OMP checks the native journal and presets. An
+AGY release binds the coordinator and its actual ACP child instead, with an
+empty session file and the exact ACP selection. The same Gateway commits the version
 pointer against that receipt, the live controller, and the unsuperseded stop
 boundary. HEAD reports completion only after reading back the exact pointer.
+After an interruption, a matching committed AGY release and its original
+readiness receipt let the coordinator finish the notification without
+requiring the old PIDs to be live or issuing another restart.
 
 The [guarded native writer](../../src/omp/native-settings.ts) rechecks the expected
 configuration under the native lock, preserves unrelated settings, and reads

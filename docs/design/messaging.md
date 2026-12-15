@@ -81,7 +81,9 @@ within the bounded request. The per-version publication claim remains durable;
 an interrupted or uncertain request is never reposted after restart. There is
 no separate persisted release cooldown or retry scheduler.
 Typed `/restart` carries no release authority. A successful interaction
-response or delivered acknowledgement is not update completion.
+response or delivered acknowledgement is not update completion. The same
+owner-DM selection works with OMP or AGY HEAD. Completion requires the
+selected Gateway to confirm the restored session and native settings.
 
 An ordinary message from the configured owner in an allowed guild but excluded
 parent channel is not admitted or answered. Once routing identifies the

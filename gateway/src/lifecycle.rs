@@ -44,7 +44,7 @@ use self::{
     launch_files::LaunchFiles,
     maintenance::Maintenance,
     managed_super::Ulw,
-    restart_record::{ACTIVE, HEAD, SOCKET, Stage},
+    restart_record::{ACTIVE, HEAD, RestartHead, SOCKET, Stage},
     wake_retry::{WakeRefusal, WakeRetry},
 };
 
@@ -235,7 +235,8 @@ impl Lifecycle {
         self.ensure_coordinator()?;
         if self.state()?.phase == Phase::Held { return Ok(()); }
         if self.head_engine()? == "agy" {
-            ensure!(request.is_none(), "An OMP restart receipt cannot launch an AGY HEAD");
+            // The coordinator attaches asynchronously. Its connected stream
+            // and fresh ACP identity are verified by monitor before Started.
             return Ok(());
         }
         if request.is_none() && self.rotation()?.is_some_and(|plan| plan.stage.active() || plan.stopped_hibernation())
@@ -249,47 +250,71 @@ impl Lifecycle {
         }
         self.ensure_head(request, true).await?;
         if let Some(id) = request {
-            let store = &self.0.store;
-            let state = self.state()?;
-            let head = state
-                .head
-                .as_ref()
-                .context("Replacement native HEAD is unavailable")?;
-            let mut record =
-                restart_record::record(store, Some(id))?.context("Missing replacement receipt")?;
-            let plan = restart_record::plan(store, id)?.context("Missing replacement plan")?;
-            restart_record::validate_config(&self.0.config, &plan)?;
-            restart_record::validate_runtime(&self.0.config, &record, &plan)?;
-            ensure!(
-                record.state == Stage::HeadStopped
-                    && record.successor_pid == Some(os_process::id())
-                    && state.phase == Phase::Running
-                    && head.pid != record.head_pid
-                    && head.session_id == record.session_id
-                    && config::same_path(&head.session_file, &record.session_file)
-                    && store.get_meta(ACTIVE)?.as_deref() == Some(id),
-                "Replacement native head identity did not match the restart request"
-            );
-            record.state = Stage::Started;
-            record.replacement_pid = Some(head.pid);
-            // Started is the native handoff receipt, not the controller's
-            // preset/selection verification or the default for a future launch.
-            restart_record::save(store, &record)?;
-            store.set_meta(ACTIVE, "")?;
+            self.record_started(id, None)?;
         }
+        Ok(())
+    }
+
+    fn record_started(&self, id: &str, agy_health: Option<&Value>) -> Result<()> {
+        let store = &self.0.store;
+        let state = self.state()?;
+        let mut record = restart_record::record(store, Some(id))?.context("Missing replacement receipt")?;
+        let plan = restart_record::plan(store, id)?.context("Missing replacement plan")?;
+        restart_record::validate_config(&self.0.config, &plan)?;
+        restart_record::validate_runtime(&self.0.config, &record, &plan)?;
+        let replacement = match (&plan.head, &state.head, agy_health) {
+            (RestartHead::Omp(_), Some(head), None) => {
+                ensure!(head.session_id == record.session_id
+                    && config::same_path(&head.session_file, &record.session_file),
+                    "Replacement native HEAD session changed");
+                head.pid
+            }
+            (RestartHead::Agy(previous), None, Some(health)) => {
+                restart_record::validate_identity(&self.0.config, &record, &plan, |key| store.get_meta(key))?;
+                let head = self.agy_identity(health)?;
+                ensure!(head.session_id == previous.session_id && head.agy_selection == previous.agy_selection
+                    && head.coordinator_pid != previous.coordinator_pid,
+                    "Replacement AGY session or selection changed");
+                head.pid
+            }
+            _ => anyhow::bail!("Replacement HEAD engine changed"),
+        };
+        ensure!(record.state == Stage::HeadStopped && record.request.request_id == id
+            && record.successor_pid == Some(os_process::id()) && plan.launch_pid == record.successor_pid
+            && state.phase == Phase::Running && !*self.0.closing.borrow()
+            && replacement != record.head_pid && store.get_meta(ACTIVE)?.as_deref() == Some(id),
+            "Replacement native head identity did not match the restart request");
+        // Started is the native handoff receipt, not the controller's
+        // selection verification or the default for a future launch.
+        record.state = Stage::Started;
+        record.replacement_pid = Some(replacement);
+        restart_record::save(store, &record)?;
+        store.set_meta(ACTIVE, "")?;
         Ok(())
     }
 
     pub(crate) async fn monitor(&self, controller_ready: bool, admission_ready: bool) -> Result<()> {
         self.schedule_maintenance()?;
         self.ensure_coordinator()?;
-        let _ = self.refresh_coordinator().await;
-        if self.head_engine()? == "agy" || self.state()?.phase == Phase::Held { return Ok(()); }
-        self.reconcile_head(controller_ready, !admission_ready).await?;
+        let health = self.refresh_coordinator().await;
+        if self.state()?.phase == Phase::Held { return Ok(()); }
+        let agy_health = if self.head_engine()? == "agy" {
+            let Ok(health) = health else { return Ok(()) };
+            if self.state()?.phase != Phase::Running { return Ok(()); }
+            if let Some(id) = self.0.store.get_meta(ACTIVE)?.filter(|id| !id.is_empty())
+                && self.0.controller.get().and_then(Weak::upgrade).is_some_and(|hub| hub.connected())
+            {
+                self.record_started(&id, Some(&health))?;
+            }
+            Some(health)
+        } else {
+            self.reconcile_head(controller_ready, !admission_ready).await?;
+            None
+        };
         if self.0.controller.get().and_then(Weak::upgrade).is_some_and(|hub| {
             hub.head_ready() && hub.admission_ready()
         }) {
-            self.confirm_release_restart()?;
+            self.confirm_release_restart(agy_health.as_ref())?;
         }
         Ok(())
     }

@@ -152,7 +152,16 @@ Gateway owns native OMP rotation and hibernation. The surviving coordinator
 reattaches to the published generation, reconciles native state and reannounces
 readiness through its existing Gateway event client.
 
-Messenger `/restart` is supported only with OMP HEAD. It cannot preserve active
+An enabled Discord owner-DM release selection can replace an idle AGY HEAD.
+The Gateway checks its owned coordinator and the ACP child PID, session ID,
+model and thought level. Before shutdown, the staged runner checks that it
+can find the AGY executable and validate the installed AGY Superkit without
+installing anything or opening another session. The successor reopens the same session with ACP
+resume or load. An OMP socket, journal or preset is not an AGY credential.
+The release becomes the default only after the replacement confirms that
+selection. No engine switch or model turn is part of the update.
+
+Typed `/restart` is supported only with OMP HEAD. It cannot preserve active
 AGY execution through coordinator replacement; active or unresolved AGY work
 holds that operation. For AGY HEAD, use the operator's normal `stop` and
 `start` after work settles. Stop verifies the owned coordinator's exit; start
@@ -205,6 +214,7 @@ drains admitted memory operations before closing SDK handles.
 | `/effort` | Native OMP reasoning options | Current ACP `thought_level` options |
 | Presets, `/fast`, manual `/compact` | Existing OMP controls | Not exposed by this integration |
 | Messenger `/restart` | Gateway and OMP HEAD replacement with lifecycle checks | Use operator stop/start |
+| Discord owner DM `/update` | Idle OMP HEAD and Gateway | Idle AGY HEAD and Gateway, with a resumable ACP session |
 | Managed remote lanes | SSH OMP workers | Local lanes only |
 | Mnemopi memory | Native OMP memory tools | Shared native SDK banks, automatic activity records and scoped MCP search/read |
 

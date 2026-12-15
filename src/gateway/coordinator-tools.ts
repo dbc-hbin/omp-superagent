@@ -30,6 +30,7 @@ export interface AgyMemoryArguments { readonly query?: string; readonly id?: str
 export interface CoordinatorHealth {
   readonly ready: boolean;
   readonly engine: "omp" | "agy";
+  readonly agySelection?: string;
   readonly sessionId?: string;
   readonly pid?: number;
   readonly busy: boolean;
@@ -42,7 +43,7 @@ interface CoordinatorToolOwner {
   nativeServices(binding: HeadBinding): HeadToolServices | Promise<HeadToolServices>;
   authorize(name: string, input: unknown, sessionId: string, agentKind?: string): void | Promise<void>;
   health(): CoordinatorHealth | Promise<CoordinatorHealth>;
-  shutdown(): Promise<void>;
+  shutdown(request: Record<string, unknown>): Promise<void>;
 }
 export interface CoordinatorMcpServer {
   readonly name: string;
@@ -128,8 +129,9 @@ export async function startCoordinatorTools(config: Pick<Config, "stateDir">, ow
       if (administrative && request.method === "GET" && request.url === "/health")
         return { ...await owner.health(), coordinatorPid: process.pid };
       if (administrative && request.method === "POST" && request.url === "/shutdown") {
+        const body = object(await readGatewayJson(request));
         dispatched = true;
-        await owner.shutdown();
+        await owner.shutdown(body);
         return undefined;
       }
       if (request.method !== "POST" || request.url !== "/bind" && request.url !== "/call")

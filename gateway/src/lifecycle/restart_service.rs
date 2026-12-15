@@ -10,9 +10,9 @@ use super::{
     Lifecycle, LifecycleConfig, Phase,
     fs::{Endpoint, WAIT_SLICE, alive, socket_stat},
     handoff::{preparation_timeout, spawn_runner},
-    host_rpc::Head,
     restart_record::{
-        self as restart, ACTIVE, FENCE, Fence, Plan, Record, Request, SOCKET, STOP, Stage, plan_key,
+        self as restart, ACTIVE, Engine, FENCE, Fence, Plan, Record, Request, RestartHead, SOCKET,
+        STOP, Stage, plan_key,
     },
     supervision::is_refusal,
 };
@@ -30,7 +30,7 @@ const RUNNER_REJECTED: &str =
     "Successor configuration, credentials, native profile, or ownership could not be prepared; no process was stopped.";
 
 impl Lifecycle {
-    pub(super) fn confirm_release_restart(&self) -> Result<()> {
+    pub(super) fn confirm_release_restart(&self, agy_health: Option<&Value>) -> Result<()> {
         let store = &self.0.store;
         let Some(record) = restart::record(store, None)? else { return Ok(()) };
         let Some(target) = &record.release_update else { return Ok(()) };
@@ -39,11 +39,7 @@ impl Lifecycle {
             return Ok(());
         }
         let state = self.state()?;
-        let Some(head) = &state.head else { return Ok(()) };
         if state.phase != Phase::Running || !state.transport_ready || *self.0.closing.borrow()
-            || Some(head.pid) != record.replacement_pid
-            || head.session_id != record.session_id || head.session_file != record.session_file
-            || head.loaded_superkit_path.is_none()
         {
             return Ok(());
         }
@@ -57,12 +53,34 @@ impl Lifecycle {
         let plan = restart::plan(store, id)?.context("Missing release restart plan")?;
         restart::validate_config(&self.0.config, &plan)?;
         restart::validate_runtime(&self.0.config, &record, &plan)?;
-        if !alive(head.pid)? {
-            return Ok(());
-        }
+        let selection = match (&plan.head, record.engine, agy_health) {
+            (RestartHead::Omp(_), Engine::Omp, None) => {
+                let Some(head) = &state.head else { return Ok(()) };
+                if Some(head.pid) != record.replacement_pid
+                    || head.session_id != record.session_id || head.session_file != record.session_file
+                    || head.loaded_superkit_path.is_none() || !alive(head.pid)?
+                {
+                    return Ok(());
+                }
+                None
+            }
+            (RestartHead::Agy(previous), Engine::Agy, Some(health)) => {
+                restart::validate_identity(&self.0.config, &record, &plan, |key| store.get_meta(key))?;
+                let head = self.agy_identity(health)?;
+                if Some(head.pid) != record.replacement_pid || head.pid == previous.pid
+                    || head.session_id != previous.session_id || head.agy_selection != previous.agy_selection
+                    || state.head.is_some() || plan.launch_pid != Some(pid)
+                {
+                    return Ok(());
+                }
+                Some(previous.agy_selection.as_str())
+            }
+            _ => return Ok(()),
+        };
         store.confirm_release_restart(
             &serde_json::to_value(&record)?,
             &json!({"requestId": id, "target": target, "ulwRoot": plan.release_ulw_root}),
+            selection,
         )
     }
 
@@ -70,8 +88,7 @@ impl Lifecycle {
         let store = &self.0.store;
         let record = restart::record(store, Some(id))?.context("Missing durable restart record")?;
         let plan = restart::plan(store, id)?.context("Missing durable restart plan")?;
-        let session_file = super::rotation::session_file(&self.0.config, store)?;
-        restart::validate_plan(&self.0.config, &record, &plan, &session_file).await?;
+        restart::validate_plan(&self.0.config, &record, &plan, |key| store.get_meta(key)).await?;
         restart::validate_runtime(&self.0.config, &record, &plan)?;
         let pid = Some(process::id());
         ensure!(
@@ -81,7 +98,7 @@ impl Lifecycle {
                 && store.get_meta(ACTIVE)?.as_deref() == Some(id)
                 && !alive(record.gateway_pid)?
                 && !alive(record.head_pid)?
-                && !alive(plan.head.owner_pid)?,
+                && !alive(plan.head.owner_pid())?,
             "Replacement Gateway has no exact durable launch authority"
         );
         Ok(())
@@ -91,9 +108,6 @@ impl Lifecycle {
         &self,
         value: Value,
     ) -> std::result::Result<Value, EffectError> {
-        if self.head_engine().map_err(wire_error)? != "omp" {
-            return Err(EffectError::rejected("Gateway restart requires OMP HEAD; stop and start safely to resume AGY"));
-        }
         let request = Request::deserialize(&value)
             .map_err(|_| EffectError::rejected("Invalid Gateway restart request"))?;
         let source = self.0.store.validate_restart(&value).map_err(wire_error)?;
@@ -104,6 +118,15 @@ impl Lifecycle {
                 return Err(EffectError::rejected("Release updates are disabled or this release is no longer newer"));
             }
             Some(target)
+        } else {
+            None
+        };
+        let agy = if self.head_engine().map_err(wire_error)? == "agy" {
+            if update.is_none() {
+                return Err(EffectError::rejected("Gateway restart requires OMP HEAD; stop and start safely to resume AGY"));
+            }
+            let health = self.refresh_coordinator().await.map_err(|_| EffectError::rejected(OWNERSHIP_PROBE))?;
+            Some(self.agy_identity(&health).map_err(|_| EffectError::rejected(OWNERSHIP_PROBE))?)
         } else {
             None
         };
@@ -119,9 +142,11 @@ impl Lifecycle {
                 return serde_json::to_value(existing)
                     .map_err(|_| EffectError::uncertain("Restart record is unavailable"));
             }
-            let head = state.head.clone().ok_or_else(|| {
-                EffectError::rejected("Owned HEAD is unavailable; restart was not authorized")
-            })?;
+            let head = match (&state.head, agy) {
+                (Some(head), None) => RestartHead::Omp(head.clone()),
+                (None, Some(head)) => RestartHead::Agy(head),
+                _ => return Err(EffectError::rejected("Owned HEAD is unavailable; restart was not authorized")),
+            };
             let record = Record::accept(request, &head, update);
             if *self.0.closing.borrow()
                 || state.phase != Phase::Running
@@ -154,7 +179,7 @@ impl Lifecycle {
                 || state.phase != Phase::Accepting
                 || store.get_meta(STOP)? != fence.stop_boundary
                 || !current.is_some_and(|current| {
-                    current.matches(&record.request, &head)
+                    current.matches(&record, &head)
                         && current.stop_boundary == fence.stop_boundary
                 })
             {
@@ -163,6 +188,11 @@ impl Lifecycle {
             }
             if !self.0.config.matches_config_hash(&plan.config_hash) {
                 return self.outcome(record, Stage::Refused, CONFIG_CHANGED);
+            }
+            if record.engine == Engine::Agy && restart::validate_identity(
+                &self.0.config, &record, &plan, |key| store.get_meta(key),
+            ).is_err() {
+                return self.outcome(record, Stage::Refused, OWNERSHIP_PROBE);
             }
             // A partially persisted acceptance cannot later be retried.
             store.set_meta(
@@ -181,7 +211,7 @@ impl Lifecycle {
         decision.map_err(wire_error)
     }
 
-    async fn inspect_restart(&self, record: &Record, head: &Head) -> Result<(Plan, Fence)> {
+    async fn inspect_restart(&self, record: &Record, head: &RestartHead) -> Result<(Plan, Fence)> {
         let _supervising = self.0.supervision.lock().await;
         let config = &self.0.config;
         let store = &self.0.store;
@@ -189,24 +219,26 @@ impl Lifecycle {
             "HEAD restart fence does not match the owned request; no process was stopped.",
         ))?;
         ensure!(
-            fence.matches(&record.request, head),
+            fence.matches(record, head),
             Refusal("HEAD restart fence does not match the owned request; no process was stopped.")
         );
         ensure!(
             store.get_meta(STOP)? == fence.stop_boundary,
             Refusal(STOP_SUPERSEDED)
         );
-        let actual = self.probe().await?;
-        ensure!(
-            actual.head.same(head),
-            Refusal("Native HEAD ownership changed; no process was stopped.")
-        );
-        ensure!(
-            actual.idle_for_restart(),
-            Refusal(
-                "Native HEAD is busy or its idle ownership state is incomplete; no process was stopped."
-            )
-        );
+        if let RestartHead::Omp(head) = head {
+            let actual = self.probe().await?;
+            ensure!(
+                actual.head.same(head),
+                Refusal("Native HEAD ownership changed; no process was stopped.")
+            );
+            ensure!(
+                actual.idle_for_restart(),
+                Refusal(
+                    "Native HEAD is busy or its idle ownership state is incomplete; no process was stopped."
+                )
+            );
+        }
         let socket: Endpoint = restart::meta(store.get_meta(SOCKET)?)?.context(Refusal(
             "Gateway endpoint ownership could not be verified; no process was stopped.",
         ))?;
@@ -293,15 +325,19 @@ impl Lifecycle {
         let config = &self.0.config;
         let store = &self.0.store;
         let id = &record.request.request_id;
-        let actual = self.probe().await?.head;
         let Some(mut plan) = restart::plan(store, id)? else {
             return Err(EffectError::rejected(
                 "Native HEAD ownership changed; restart was refused without a shutdown",
             )
             .into());
         };
+        let owns_head = match &plan.head {
+            RestartHead::Omp(head) => self.probe().await?.head.same(head),
+            RestartHead::Agy(head) => self.refresh_coordinator().await
+                .and_then(|health| self.agy_identity(&health)).is_ok_and(|actual| actual == *head),
+        };
         ensure!(
-            actual.same(&plan.head),
+            owns_head,
             EffectError::rejected(
                 "Native HEAD ownership changed; restart was refused without a shutdown"
             )
@@ -347,8 +383,11 @@ impl Lifecycle {
             );
             ensure!(runner.try_wait()?.is_none(), Refusal(RUNNER_REJECTED));
             if prepared.runner_ready == Some(true) {
-                let session_file = super::rotation::session_file(config, store)?;
-                restart::validate_identity(config, &saved, &prepared, &session_file)?;
+                let identity = restart::validate_identity(config, &saved, &prepared, |key| store.get_meta(key));
+                if record.engine == Engine::Agy && identity.is_err() {
+                    return Err(Refusal(RUNNER_REJECTED).into());
+                }
+                identity?;
                 break;
             }
             ensure!(

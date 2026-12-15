@@ -94,6 +94,7 @@ impl Store {
                     "inputId",
                     "ackOutputId",
                     "gatewayPid",
+                    "engine",
                     "headPid",
                     "sessionId",
                     "sessionFile",
@@ -126,7 +127,9 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn confirm_release_restart(&self, record: &Value, active: &Value) -> Result<()> {
+    pub(crate) fn confirm_release_restart(
+        &self, record: &Value, active: &Value, agy_selection: Option<&str>,
+    ) -> Result<()> {
         let id = string(record, "requestId")?;
         let input_id = string(record, "inputId")?;
         let mut db = self.db()?;
@@ -150,9 +153,32 @@ impl Store {
             Some(raw) => serde_json::from_str(&raw)?,
             None => return Ok(()),
         };
-        let bootstrap: Value = match get_meta(&tx, "head:preset-bootstrap")? {
-            Some(raw) => serde_json::from_str(&raw)?,
-            None => return Ok(()),
+        let initialized = if let Some(selection) = agy_selection {
+            let input = validate_restart(&tx, record)?;
+            let socket: Value = match get_meta(&tx, "gateway:socket")? {
+                Some(raw) => serde_json::from_str(&raw)?,
+                None => return Ok(()),
+            };
+            record["engine"] == "agy" && fence["engine"] == "agy"
+                && record["sessionFile"] == "" && record["sessionId"].as_str().is_some_and(|s| !s.trim().is_empty())
+                && ["gatewayPid", "headPid", "successorPid", "replacementPid"].iter()
+                    .all(|key| record[key].as_u64().is_some_and(|pid| pid > 0))
+                && record["successorPid"] != record["gatewayPid"] && record["replacementPid"] != record["headPid"]
+                && socket["pid"] == record["successorPid"] && fence["checkpoint"]["agySelection"] == selection
+                && input["releaseUpdate"] == record["releaseUpdate"]
+                && get_restart(&tx, Some(id))?.as_ref() == Some(record)
+                && get_meta(&tx, &format!("gateway:restart-source:{input_id}"))?.as_deref() == Some(id)
+                && get_meta(&tx, "head:engine")?.as_deref() == Some("agy")
+                && get_meta(&tx, "head:agy:sessionId")?.as_deref() == record["sessionId"].as_str()
+                && get_meta(&tx, "main:sessionId")?.as_deref() == record["sessionId"].as_str()
+        } else {
+            let bootstrap: Value = match get_meta(&tx, "head:preset-bootstrap")? {
+                Some(raw) => serde_json::from_str(&raw)?,
+                None => return Ok(()),
+            };
+            record["engine"].as_str().unwrap_or("omp") == "omp"
+                && fence["engine"].as_str().unwrap_or("omp") == "omp"
+                && bootstrap["sessionId"] == record["sessionId"] && bootstrap["state"] == "complete"
         };
         let stop = get_meta(&tx, "gateway:operator-stop")?;
         if ["requestId", "inputId", "ackOutputId", "sessionId", "sessionFile", "releaseUpdate"]
@@ -163,7 +189,7 @@ impl Store {
             && ready["gatewayPid"] == record["successorPid"]
             && ready["headPid"] == record["replacementPid"]
             && fence["stopBoundary"].as_str() == stop.as_deref()
-            && bootstrap["sessionId"] == record["sessionId"] && bootstrap["state"] == "complete"
+            && initialized
         {
             set_meta(&tx, ACTIVE_RELEASE, &serde_json::to_string(active)?)?;
         }

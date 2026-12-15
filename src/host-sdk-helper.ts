@@ -209,6 +209,11 @@ async function launch() {
 const [, , operation, path] = process.argv;
 try {
   if (operation === "launch") await launch();
+  else if (operation === "agy-preflight") {
+    const { managedAgyLaunch } = await import("./omp/managed-super");
+    await managedAgyLaunch(undefined, "installed-only");
+    process.stdout.write("true");
+  }
   else if (operation === "journal") {
     const { readNativeSessionId, visitNativeJournal } = await import("./omp/native-journal");
     const input: { path: string; sessionId?: string | null } = await Bun.stdin.json();

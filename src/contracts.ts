@@ -475,6 +475,8 @@ export interface GatewayRestartRequest {
 
 /** Durable lifecycle receipt, bound to the original owner input and owned processes. */
 export interface GatewayRestartRecord extends GatewayRestartRequest {
+  /** Legacy records identify OMP. AGY uses the ACP child PID and no journal path. */
+  engine?: "agy";
   /** Absent for ordinary restart; selected release is immutable for this request. */
   releaseUpdate?: Inbound["releaseUpdate"];
   /** Original Gateway and native HEAD, never the one-shot runner. */

@@ -265,9 +265,13 @@ update stock OMP. It verifies the official archive and stages it under
 `stateDir/releases`, keeping the original CLI and its managed Superkit cache
 in place. The original `omp-sa start --config FILE` and login launcher follow
 the selected release; keep the original installation and state directory.
-The next start retains the previous version until the replacement HEAD verifies
-the same native session, presets, and model/effort checkpoint. Only then does
-the DM report a completed update.
+Both OMP and AGY HEAD support this update. AGY must be idle and able to
+resume or load its ACP session. The next start retains the previous version
+until the replacement verifies the same session, model and reasoning effort,
+and, for OMP, the native presets. Only then does the DM report completion.
+On 0.3.2 or earlier, wait for AGY HEAD to become idle and run `/head omp`.
+Confirm that OMP HEAD is ready before requesting a fresh `/update` card.
+After the update completes, use `/head agy` to return to AGY.
 If staging or shutdown is refused, address the reason before selecting again.
 If ownership or shutdown is uncertain, inspect status and follow the runbook
 below; don't retry a selection blindly.
@@ -285,6 +289,10 @@ Do not read process environments or print credential files. If you cannot accoun
 an affected process, machine or installation, do not replace that copy.
 
 #### Capture before stopping
+
+Manual capture requires an OMP HEAD socket or a verified sleeping OMP HEAD.
+For each running AGY HEAD, wait for idle, run `/head omp` and confirm OMP
+readiness before capture. If the switch fails, keep the existing installation.
 
 Keep [`upgrade-evidence.mjs`](../scripts/upgrade-evidence.mjs) and its two helpers,
 [`upgrade-host-wire.mjs`](../scripts/upgrade-host-wire.mjs) and
