@@ -98,6 +98,12 @@ AGY HEAD handles conversation, status, and controls directly. It delegates eligi
 to OMP first. Scheduled prompts run in dedicated OMP lanes without further delegation
 or Moonshot. If OMP is blocked on interactive work, AGY HEAD explains why and may finish and verify only
 safe, authorized ordinary work. It cannot duplicate pending work or bypass holds or uncertain effects.
+
+Superagent starts AGY HEAD and lanes with `--dangerously-skip-permissions`.
+AGY can run commands and edit files without asking for each tool call. This does
+not change standalone AGY settings or OMP approvals. Discord receives the final
+AGY answer without tool cards or intermediate messages.
+
 A workflow is selected only when the user explicitly chooses it or the head determines
 it is appropriate within the authorized goal. In a messenger, start the work request
 with `super`, `super-plan`, `super-run`, `super-research`, or `super-graph`.

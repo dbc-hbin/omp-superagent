@@ -38,7 +38,6 @@ if (!root) {
     const { startCoordinatorTools } = await import("../src/gateway/coordinator-tools");
     const { AgyRuntime } = await import("../src/runtime/agy");
     const { Store } = await import("../src/storage/store");
-    const { MessengerTransport } = await import("./fixtures/runtime-transports");
     const { waitForNativeCondition } = await import("./fixtures/native-subprocess");
     const cwd = join(root, "head-project"), otherCwd = join(root, "other-project"), agentDir = join(root, "profile");
     await Promise.all([fs.mkdir(cwd), fs.mkdir(otherCwd), fs.mkdir(agentDir)]);
@@ -120,7 +119,7 @@ if (!root) {
         authorize: () => { throw new Error("A lane cannot acquire HEAD authority"); },
         health: () => ({ ready: true, engine: "agy", busy: false }), shutdown: async () => {},
       });
-      const createActivity = () => new AgyRuntime(activityStore, new MessengerTransport(), {
+      const createActivity = () => new AgyRuntime(activityStore, {
         agyOptions: async (target, generation) => ({
           command: [process.execPath, "--no-env-file", join(import.meta.dir, "fixtures/agy-acp-peer.ts"), join(root, "acp.jsonl")],
           env: process.env, mcpServers: [bridge.agyMcp(target, generation)],

@@ -379,6 +379,7 @@ test("a lost AGY response stays uncertain across coordinator restart without pro
   expect((resumed.head() as AgyTransport).options.sessionId).toBe(sessionId);
   expect(resumed.store.approval("orphan-agy-permission")?.state).toBe("cancelled");
   expect(resumed.store.getMeta("native-approval-held:orphan-agy-permission")).toBe("true");
+  await expect(resumed.messenger.handlers!.answer("orphan-agy-permission", { value: "Allow once" }, owner.route)).rejects.toThrow();
   await receive(resumed, owner);
   await receive(resumed, input("held-after-loss", "계속 진행해 주세요."));
   expect(resumed.store.input(owner.id)?.state).toBe("uncertain");
@@ -493,15 +494,11 @@ test("AGY native model holds, permissions and lifecycle survive uncertain acknow
   expect(restored.configWrites).toHaveLength(2);
   await receive(f, input("permission-source", "승인이 필요한 작업을 진행해 주세요."));
   await until(() => restored.busy, "Native permission source");
-  const permission = restored.permission().then(value => ({ value }), error => ({ error }));
-  await until(() => f.store.approvals("main").length === 1, "Native permission card");
-  const approval = f.store.approvals("main")[0]!;
+  expect(await restored.permission()).toBe("allow");
+  expect(f.store.approvals("main")).toHaveLength(0);
+  expect(f.messenger.shown.size).toBe(0);
   await receive(f, input("permission-stop", "/stop head"));
-  expect(await permission).toEqual({ value: null });
   await until(() => f.store.input("permission-source")?.state === "cancelled", "Permission source cancelled");
-  expect(f.store.approval(approval.id)?.state).toBe("cancelled");
-  await expect(f.messenger.handlers!.answer(approval.id, { value: (approval.request.options as string[])[0]! }, route())).rejects.toThrow();
-  expect(f.store.input("permission-source")?.state).toBe("cancelled");
 
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
   const imagePath = join(f.directory, "native-image.png");

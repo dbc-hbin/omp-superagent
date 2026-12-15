@@ -84,7 +84,7 @@ export async function managedAgyLaunch(signal?: AbortSignal, preparation: "if-mi
   signal?.throwIfAborted();
   // ACP discovery and the MCP role must use the same immutable release.
   const { directory, packagePath } = activeInstallation(options);
-  return { command: [command, "acp", "--process-per-session", "--add-dir", join(directory, "workspace")],
+  return { command: [command, "acp", "--process-per-session", "--dangerously-skip-permissions", "--add-dir", join(directory, "workspace")],
     managedSuperkitPath: packagePath };
 }
 

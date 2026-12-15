@@ -590,7 +590,7 @@ export class Superagent {
     });
     this.adapters = { connect: HostConnection.connectManaged, startHost, readOmpUsage,
       selectWorkerPlacement, workerPlacementReady, lookupWorker, workerProbe, workerOpen, workerConnect, ...adapters };
-    this.agy = new AgyRuntime(store, messenger, this.adapters, () => {
+    this.agy = new AgyRuntime(store, this.adapters, () => {
       this.headActivityAt = performance.now();
       if (!this.agy.live.get("main")?.input && this.headEngine() === "agy") this.markActiveLaneReview(undefined);
       if (this.ready && !this.stopped) this.background(this.kick());
@@ -871,7 +871,7 @@ export class Superagent {
   private async dispatchAgy(input: InputRecord): Promise<"route-deferred" | void> {
     const id = input.target!;
     const lane = id === "main" ? undefined : this.requireLane(id);
-    if (this.restartFence() || lane && lane.workState !== "open" || this.store.hasInput(id, "uncertain")
+    if (this.restartFence() || this.agy.live.get(id)?.closing || lane && lane.workState !== "open" || this.store.hasInput(id, "uncertain")
       || this.store.getMeta("agy:config-hold:" + id)) return;
     const sourceId = this.store.getMeta(`handoff-source:${input.id}`);
     const source = sourceId ? this.store.input(sourceId) : input;
@@ -908,6 +908,7 @@ export class Superagent {
       return;
     }
     if (!await this.dispatchRouteReady(source.route, "bound-work")) return "route-deferred";
+    if (this.agy.live.get(id)?.closing || id === "main" && (this.engineSwitch || this.headStopping)) return;
     const generation = lane?.generation ?? Number(this.store.getMeta("main:generation") ?? "0");
     const live = lane ? await this.openAgyLane(lane) : await this.agy.open("main", generation, this.config.headCwd,
       this.store.getMeta("head:agy:sessionId") ?? undefined);
@@ -1001,6 +1002,8 @@ export class Superagent {
           if (typeof history === "number") return this.history.recover(history, platform);
           // A transport reconnect may lose card caches. Re-register only native
           // pending dialogs with their durable original identity and receipt.
+          const agy = this.agy.live.get("main");
+          if (agy) await this.dismissRetiredApprovals(agy);
           for (const live of this.live.values()) if (this.current(live)) await this.reconcileUi(live);
         }),
       });
@@ -1104,6 +1107,7 @@ export class Superagent {
             : "연결이 중단되어 요청 결과가 불확실합니다. 실행을 반복하지 않았습니다. 원래 세션을 확인해 주세요.",
         } : undefined);
       }
+      if ("driver" in head) await this.dismissRetiredApprovals(head);
       for (const live of this.live.values()) {
         if (!this.current(live)) continue;
         try { await this.reconcileUi(live); }
@@ -10517,24 +10521,25 @@ export class Superagent {
       await this.frame(lane, approval.request);
   }
 
-  private async reconcileUi(live: Live): Promise<void> {
-    if (live.id === "main") {
-      // Remote retirement belongs to the original card, not to a currently
-      // resident lane, nor to any native dialog still waiting on that Host.
-      for (const id of this.store.retiredApprovalDismissals()) {
-        if (!this.current(live)) return;
-        const saved = this.store.approval(id);
-        if (!saved || !authorizeRoute(this.config, saved.route) || groupRoom(this.config, saved.route)) continue;
-        const approval = this.store.claimRetiredApprovalDismissal(id);
-        if (!approval) continue;
-        try {
-          await this.messenger.dismissApproval(approval);
-          this.store.finishRetiredApprovalDismissal(id);
-        } catch {
-          this.report(new Error(`Retired approval ${id} dismissal was not confirmed; it will not be repeated`));
-        }
+  // Retirement belongs to the original card, independent of the HEAD engine.
+  private async dismissRetiredApprovals(head: Live | AgyLive): Promise<void> {
+    for (const id of this.store.retiredApprovalDismissals()) {
+      if (!this.currentHeadWork(head)) return;
+      const saved = this.store.approval(id);
+      if (!saved || !authorizeRoute(this.config, saved.route) || groupRoom(this.config, saved.route)) continue;
+      const approval = this.store.claimRetiredApprovalDismissal(id);
+      if (!approval) continue;
+      try {
+        await this.messenger.dismissApproval(approval);
+        this.store.finishRetiredApprovalDismissal(id);
+      } catch {
+        this.report(new Error(`Retired approval ${id} dismissal was not confirmed; it will not be repeated`));
       }
     }
+  }
+
+  private async reconcileUi(live: Live): Promise<void> {
+    if (live.id === "main") await this.dismissRetiredApprovals(live);
     const state = await this.state(live);
     if (!Array.isArray(state.pendingUiRequests)) {
       if (this.store.approvals(live.id).length) throw new Error("Native host lacks pending UI reconciliation");
@@ -10814,9 +10819,8 @@ export class Superagent {
     if (this.restartFence()) throw new DeliveryError("Gateway AND HEAD restart is held; no approval response was submitted", "rejected");
     try { this.authorized(route); }
     catch (error) { throw new DeliveryError("Unauthorized approval route", "rejected", undefined, { cause: error }); }
-    if (await this.agy.answer(id, response, route)) return;
     const approval = this.store.approval(id);
-    if (!approval || approval.state !== "pending" || routeKey(approval.route) !== routeKey(route))
+    if (!approval || approval.request.engine === "agy" || approval.state !== "pending" || routeKey(approval.route) !== routeKey(route))
       throw new DeliveryError("Stale or foreign approval", "rejected");
     const reviewId = `${laneDecisionReview}${id}`;
     if (!headSelection && this.store.input(reviewId) && !this.store.getMeta(`${reviewId}:owner`))

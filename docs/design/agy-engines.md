@@ -63,7 +63,7 @@ translated into AGY prompts or configuration.
 The application pins `@agentclientprotocol/sdk` 2.15.0 and
 `@modelcontextprotocol/sdk` 1.32.2 in [package.json](../../package.json).
 The ACP SDK owns framing, typed request dispatch and connection lifecycle.
-The driver starts the installed `agy acp --process-per-session` and negotiates
+The coordinator starts `agy acp --process-per-session --dangerously-skip-permissions` and negotiates
 ACP v1 capabilities. CLI authentication remains in AGY's native login flow.
 See the public [CLI ACP guide][acp-cli] and [TypeScript SDK][acp-sdk].
 
@@ -112,10 +112,13 @@ The installed CLI's public `agy changelog`, release 1.4.4, documents the root
 conversation metadata for nested subagents; the
 [public changelog][agy-changelog] is the corresponding release source.
 
-ACP permission cards retain the exact native session, turn, generation,
-original source route and the options AGY offered. A stale or disconnected card
-cannot authorize another session. Existing native permission policy remains
-active; the integration does not add blanket approval.
+Superagent enables automatic tool approval for its AGY HEAD and lane processes
+without changing global AGY settings. If ACP still requests permission for a
+current tool call, the coordinator selects the offered `allow_once` option once
+per turn and tool call. It cancels duplicates and requests without that option.
+It never sends the tool title to a messenger as an approval card. Either HEAD
+engine can retire old cards without replay. This does not grant MCP
+authority, resolve owner decisions or change OMP approvals.
 
 ACP does not provide this integration with OMP's per-turn native tool veto.
 Restricted internal PR/failure observations therefore use the existing

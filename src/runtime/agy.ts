@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { ContentBlock } from "@agentclientprotocol/sdk";
 import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import { AgySession, type AgyOpenOptions, type AgyPermission, type AgyPromptResult } from "../engines/agy";
-import { routeKey, type Approval, type DialogResponse, type HeadModelChange, type InputRecord, type LaneModel, type Messenger, type Route, type RuntimeState, type StorePort } from "../contracts";
+import type { Approval, HeadModelChange, InputRecord, LaneModel, RuntimeState, StorePort } from "../contracts";
 import type { AgyMemory } from "../omp/agy-memory";
 import { answerModelLabel } from "../messaging/answer-model";
 
@@ -17,7 +17,9 @@ export interface AgyLive {
   input?: InputRecord;
   turn?: AbortController;
   readonly admitted: Map<string, { input: InputRecord }>;
+  readonly grantedTools: Set<string>;
   cancelling: boolean;
+  closing: boolean;
 }
 type AgyLaunchOptions = AgyOpenOptions & { managedSuperkitPath?: string };
 export interface AgyRuntimeAdapters {
@@ -37,16 +39,13 @@ export class AgyRuntime {
   readonly live = new Map<string, AgyLive>();
   private readonly opening = new Map<string, Promise<AgyLive>>();
   private readonly configuring = new Set<string>();
-  private readonly permissions = new Map<string, { live: AgyLive; source: InputRecord; approval: Approval;
-    options: Map<string, string>; resolve: (option: string | null) => void; abort(): void; done: Promise<void> }>();
   private readonly shutdown = new AbortController();
   private get closing(): boolean { return this.shutdown.signal.aborted; }
   private memorySync?: Promise<void>;
   private memoryRevision?: string;
   private memoryRetryAt = 0;
 
-  constructor(private readonly store: StorePort, private readonly messenger: Messenger,
-    private readonly adapters: AgyRuntimeAdapters,
+  constructor(private readonly store: StorePort, private readonly adapters: AgyRuntimeAdapters,
     private readonly changed: () => void, private readonly report: (error: unknown) => void) {
     for (const approval of store.approvals()) if (approval.request.engine === "agy") {
       this.holdApproval(approval);
@@ -55,7 +54,7 @@ export class AgyRuntime {
   }
 
   current(live: AgyLive): boolean {
-    return this.live.get(live.id) === live && (live.id === "main"
+    return !live.closing && this.live.get(live.id) === live && (live.id === "main"
       ? this.store.getMeta("head:engine") === "agy" && this.store.getMeta("main:sessionId") === live.sessionId
         && Number(this.store.getMeta("main:generation") ?? "0") === live.generation
       : this.store.lane(live.id)?.engine === "agy" && this.store.lane(live.id)?.sessionId === live.sessionId
@@ -78,8 +77,8 @@ export class AgyRuntime {
   }
 
   updateBusy(): boolean {
-    return !!(this.opening.size || this.configuring.size || this.permissions.size)
-      || [...this.live.values()].some(live => live.input || live.admitted.size || live.driver.busy || live.cancelling);
+    return !!(this.opening.size || this.configuring.size)
+      || [...this.live.values()].some(live => live.input || live.admitted.size || live.driver.busy || live.cancelling || live.closing);
   }
 
   private modelLabel(live: AgyLive): string | undefined {
@@ -162,7 +161,7 @@ export class AgyRuntime {
     if (pending) return pending;
     const live = this.live.get(id);
     if (live) {
-      if (live.generation !== generation || sessionId && live.sessionId !== sessionId) throw new Error("AGY session ownership changed");
+      if (live.closing || live.generation !== generation || sessionId && live.sessionId !== sessionId) throw new Error("AGY session ownership changed");
       return Promise.resolve(live);
     }
     const opening = this.openSession(id, generation, cwd, sessionId).finally(() => this.opening.delete(id));
@@ -208,7 +207,8 @@ export class AgyRuntime {
     if (id !== "main" && this.store.lane(id)?.generation !== generation) {
       await driver.close(); throw new Error("AGY lane ownership changed during startup");
     }
-    live = { id, generation, sessionId: driver.sessionId, cwd, driver, admitted: new Map(), cancelling: false };
+    live = { id, generation, sessionId: driver.sessionId, cwd, driver, admitted: new Map(), grantedTools: new Set(),
+      cancelling: false, closing: false };
     const modelOption = this.configuration(live, "model");
     const initial = requestedModel ? JSON.stringify([live.sessionId, generation, modelOption?.native.id ?? "model", requestedModel.id]) : null;
     if (initial) {
@@ -392,9 +392,9 @@ export class AgyRuntime {
   private clear(live: AgyLive, runtimeState: RuntimeState = "idle"): void {
     live.turn?.abort();
     live.turn = undefined;
-    for (const pending of this.permissions.values()) if (pending.live === live) pending.abort();
     live.input = undefined;
     live.admitted.clear();
+    live.grantedTools.clear();
     live.cancelling = false;
     if (live.id !== "main") this.store.updateLane(live.id, live.generation, { runtimeState, lastActivityAt: Date.now() });
     this.changed();
@@ -402,55 +402,14 @@ export class AgyRuntime {
 
   private async permission(live: AgyLive, request: AgyPermission): Promise<string | null> {
     const source = [...live.admitted.values()].find(entry => entry.input.id === request.sourceId)?.input;
-    if (!source || !this.activeSource(source) || !this.current(live) || request.sessionId !== live.sessionId || request.signal.aborted || live.cancelling) return null;
+    if (this.closing || !source || !this.activeSource(source) || !this.current(live) || request.sessionId !== live.sessionId
+      || request.signal.aborted || live.cancelling) return null;
     const id = `a-${digest(`agy:${live.id}:${live.sessionId}:${live.generation}:${request.turnId}:${request.toolCall.toolCallId}`)}`;
-    if (this.store.approval(id)) return null; // A disconnected answer is not replayable.
-    const options = new Map(request.options.map(option => [`${option.name} [${option.kind}] (${option.optionId})`, option.optionId]));
-    const frame = { id: request.toolCall.toolCallId, method: "select", title: request.toolCall.title || "AGY permission",
-      options: [...options.keys()], engine: "agy", sessionId: live.sessionId, turnId: request.turnId };
-    const topic = this.store.topicDelivery(source.id);
-    const report = this.store.reportApprovalSource(source.id);
-    const approval: Approval = { id, target: live.id, generation: live.generation, requestId: request.toolCall.toolCallId,
-      route: topic?.route ?? report?.route ?? source.route, request: frame, state: "pending", remoteId: null };
-    this.store.putApproval(approval, topic || report ? source.id : undefined);
-    const result = Promise.withResolvers<string | null>();
-    const settled = Promise.withResolvers<void>();
-    const abort = () => {
-      this.holdApproval(approval);
-      result.resolve(null);
-    };
-    const pending = { live, source, approval, options, resolve: result.resolve, abort, done: settled.promise };
-    this.permissions.set(id, pending);
-    request.signal.addEventListener("abort", abort, { once: true });
-    try {
-      if (request.signal.aborted || !this.current(live) || !this.activeSource(source)) { abort(); return null; }
-      const remoteId = await this.messenger.showApproval(approval);
-      this.store.setApprovalMessage(id, remoteId);
-      if (request.signal.aborted || !this.current(live) || !this.activeSource(source)) { abort(); return null; }
-      return await result.promise;
-    } catch (error) { abort(); this.report(error); return null; }
-    finally {
-      request.signal.removeEventListener("abort", abort);
-      try { await this.messenger.dismissApproval(this.store.approval(id) ?? approval).catch(this.report); }
-      finally { if (this.permissions.get(id) === pending) this.permissions.delete(id); settled.resolve(); }
-    }
-  }
-
-  async answer(id: string, response: DialogResponse, route: Route): Promise<boolean> {
-    const approval = this.store.approval(id);
-    if (approval?.request.engine !== "agy") return false;
-    const pending = this.permissions.get(id);
-    if (!pending || approval.state !== "pending" || routeKey(approval.route) !== routeKey(route)
-      || !this.current(pending.live) || pending.live.cancelling
-      || approval.generation !== pending.live.generation || approval.request.sessionId !== pending.live.sessionId)
-      throw new Error("Stale or foreign AGY permission");
-    if (!this.activeSource(pending.source)) { pending.abort(); throw new Error("The original AGY permission source was cancelled or superseded"); }
-    const choice = response.cancelled ? null : pending.options.get(String(response.value));
-    if (choice === undefined) throw new Error("Select an original AGY permission option");
-    if (!this.store.resolveApproval(id, approval.generation, response.cancelled ? "cancelled" : "answered", { response }))
-      throw new Error("AGY permission was already answered");
-    pending.resolve(choice);
-    return true;
+    const allow = request.options.find(option => option.kind === "allow_once");
+    if (!allow || live.grantedTools.has(id) || this.store.approval(id)) return null;
+    // Reserve before returning to ACP, including when the reply is lost.
+    live.grantedTools.add(id);
+    return allow.optionId;
   }
 
   async cancel(id: string): Promise<void> {
@@ -458,7 +417,6 @@ export class AgyRuntime {
     if (!live) return;
     live.cancelling = true;
     live.turn?.abort();
-    for (const pending of this.permissions.values()) if (pending.live === live) pending.abort();
     try {
       const result = await live.driver.cancel();
       if (result) this.finish(live, result);
@@ -477,12 +435,12 @@ export class AgyRuntime {
     let failure: unknown;
     try { if (live.input || live.driver.busy) await this.cancel(id); }
     catch (error) { failure = error; }
-    for (const pending of this.permissions.values()) if (pending.live === live) pending.abort();
+    // A timeout does not bring the ACP connection back. Keep the slot until
+    // confirmed exit but withdraw readiness before the driver starts closing.
+    live.closing = true;
     try { await live.driver.close(gracefulOnly); } catch (error) { failure ??= error; }
     await withTimeout(live.driver.exited, 1_000, "AGY child process closure is unconfirmed");
     this.unload(live);
-    await withTimeout(Promise.all([...this.permissions.values()].filter(pending => pending.live === live).map(pending => pending.done)),
-      5_000, "AGY permission card cleanup is unconfirmed");
     if (failure && gracefulOnly) throw failure;
     if (failure) this.report(failure);
   }
@@ -494,7 +452,6 @@ export class AgyRuntime {
 
   private unload(live: AgyLive): void {
     if (this.live.get(live.id) !== live) return;
-    for (const pending of this.permissions.values()) if (pending.live === live) pending.abort();
     this.live.delete(live.id);
     if (live.id !== "main") this.store.updateLane(live.id, live.generation, {
       runtimeState: this.store.hasInput(live.id, "uncertain") || this.store.hasInput(live.id, "submitted")
@@ -509,8 +466,6 @@ export class AgyRuntime {
     await Promise.allSettled([...this.opening.values()]);
     const results = await Promise.allSettled([...this.live.keys()].map(id => this.close(id, gracefulOnly)));
     const failures = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
-    try { await withTimeout(Promise.all([...this.permissions.values()].map(pending => pending.done)), 5_000, "AGY permission cleanup is unconfirmed"); }
-    catch (error) { failures.push(error); }
     try { await this.memorySync; } catch (error) { failures.push(error); }
     try { await this.adapters.agyMemory?.close(); } catch (error) { failures.push(error); }
     if (failures.length) throw new AggregateError(failures, "AGY process shutdown was not confirmed");
