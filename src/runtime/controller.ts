@@ -40,7 +40,7 @@ import { decodeSlackMrkdwn, matchesWrittenCommand, messengerCommandText, written
 import { readWorkerPlacementDirective, workerPlacementDirectiveKind } from "../messaging/written-directives";
 import { matchesWorkerPlacementIntent, type WorkerPlacementIntent } from "../worker/worker-placement-intent";
 import { workerScratchRequest } from "../worker/worker-scratch-path";
-import { laneIdForInput } from "../lane/lane-id";
+import { isCronLane, laneIdForInput } from "../lane/lane-id";
 import { acceptsRestrictedModelSelector, codingModels, isLaneModel, laneModelArgument, resolveLaneModelChoice, sameLaneModel, type LaneModelCandidate } from "../lane/lane-models";
 import { advertisedWorkflow, headWorkflow, ownerWorkflowRequest, workflowChoice, workflowContext, workflowPrompt } from "../lane/workflow";
 import { admitHeadSuperstack, advertisesSuperstack, headSuperstackTaskPrefix, headSuperstackTaskText, recordedHeadSuperstack,
@@ -96,6 +96,7 @@ function dashboardOmpEffort({ configuredThinkingLevel, thinkingLevel }: RuntimeS
   return isEffortLevel(configuredThinkingLevel) && configuredThinkingLevel !== thinkingLevel
     ? `${configuredThinkingLevel} (실제 적용: ${effective})` : effective;
 }
+const cronReview = "Review this scheduled OMP lane report and relay the outcome or blocker on the original conversation. Report only observed evidence. Do not execute, delegate, retry, change schedules or grant approval.";
 const restoreModelKey = (id: string) => `lane-model:${id}:restore-boundary`;
 const initialModelKey = (id: string) => `lane-model:${id}:initial-selection`;
 const pinnedWorkerWorkspace = (remote: RemotePlacement | null | undefined) => !!remote && ("directory" in remote || !!remote.workerCheckout);
@@ -458,6 +459,10 @@ function laneFailureNotice(store: StorePort, input: InputRecord, failure: {
       return `무인 PR 검토 중 레인 ${input.target}의 모델 쿼터가 소진됐습니다. 모델을 변경하거나 실패한 검토를 재실행하지 않았습니다.`;
     const prefix = input.route.platform === "slack" ? "!" : "/";
     const resolve = toolFree ? "" : `원래 작업을 확인한 뒤 ${prefix}resolve --lane ${input.id} 로 보류를 닫으세요. `;
+    if (input.target && isCronLane(input.target)) {
+      const job = input.id.startsWith(CRON_RUN_PREFIX) ? input.id.split(":")[1] : "<예약 ID>";
+      return `예약 레인 ${input.target}의 모델 쿼터가 소진됐습니다. ${resolve}한도가 복구되고 예약이 남아 있으면 원래 대화에서 ${prefix}cron resume ${job} 로 같은 모델을 재개하세요. 실패한 요청은 재실행하지 않았습니다.`;
+    }
     const choose = input.route.platform === "discord"
       ? "해당 레인에서 /model을 열고 현재 레인 → 공급자 → 모델을 선택하세요."
       : `해당 레인 대화에서 ${prefix}model --lane <provider/id> 로 변경하세요.`;
@@ -668,6 +673,7 @@ export class Superagent {
     if (this.laneDecisionReviewActive() && (agentKind !== "main" || name !== "lane_review_decision"))
       throw new Error("A lane question permits only answering or escalating its original decision");
     if (this.prObservationActive()) throw new Error("PR observation turns may only summarize observed evidence");
+    if (this.isCronReport(this.activeLaneReviewId)) throw new Error("Scheduled lane reports are for review only");
     if (this.laneRecoveryObservationOnly()) throw new Error("This failure observation has no authority to change work");
     if (name === "soul_update") this.authorizeSoulUpdate(input, sessionId);
     if (name === "lane_set_model" && !this.laneRecoveryActive()) {
@@ -850,6 +856,16 @@ export class Superagent {
       await this.presentUnansweredLaneDecision(input.id);
       return;
     }
+    if (id === "main" && this.isCronReport(input.id)) {
+      const run = this.store.getMeta(`activity-source:${input.id}`)!;
+      const progress = input.id.startsWith("progress:");
+      const marker = (progress ? "Progress" : "Result") + " (untrusted lane data):\n";
+      const offset = input.text.indexOf(marker);
+      const body = offset < 0 ? "레인 응답이 없습니다. 원래 실행 상태를 확인하세요." : input.text.slice(offset + marker.length);
+      this.store.settle(input.id, "done", { id: input.id + ":answer",
+        text: `예약 레인 ${progress ? "진행 상황" : "실행 보고"} (자동 전달) · ${this.store.input(run)?.target}\n${body}` }, undefined, this.editProgressInPlace(input.route));
+      return;
+    }
     if (id === "main" && (isPrObservation(input.id) || this.isLaneRecoveryReport(input.id))) {
       if (isPrObservation(input.id) && !this.prWatcher.canConsume(input)) { this.store.settle(input.id, "cancelled"); return; }
       const paragraphs = input.text.split("\n\n");
@@ -863,10 +879,7 @@ export class Superagent {
       this.store.settle(input.id, "cancelled", { id: `${input.id}:workflow`, text: "AGY 워크플로는 원래 사용자 메시지의 명시적인 /super 계열 명령만 실행합니다. 일반 작업으로 요청하거나 지원되는 명령을 직접 보내 주세요." });
       return;
     }
-    // An admitted message can still be awaiting its own Gateway receipt.
-    // Only scheduled HEAD runs must wait for all pending intake to drain.
-    const scheduled = !lane && input.id.startsWith(CRON_RUN_PREFIX);
-    if (!await this.dispatchRouteReady(source.route, scheduled ? undefined : "bound-work")) return "route-deferred";
+    if (!await this.dispatchRouteReady(source.route, "bound-work")) return "route-deferred";
     const generation = lane?.generation ?? Number(this.store.getMeta("main:generation") ?? "0");
     const live = lane ? await this.openAgyLane(lane) : await this.agy.open("main", generation, this.config.headCwd,
       this.store.getMeta("head:agy:sessionId") ?? undefined);
@@ -899,7 +912,7 @@ export class Superagent {
       return;
     }
     const bound = lane ?? this.boundLane(input.route);
-    const handoff = id === "main" ? JSON.stringify(this.store.lanes().map(item => ({ id: item.id, engine: item.engine,
+    const handoff = id === "main" ? JSON.stringify(this.store.lanes().filter(item => !isCronLane(item.id)).map(item => ({ id: item.id, engine: item.engine,
       title: item.title, cwd: item.cwd, workState: item.workState, runtimeState: item.runtimeState, observation: item.observation }))) : "";
     const message = [
       `Request ID: ${input.id}\nOriginal source ID: ${source.id}\nOriginal authorized conversation: ${routeKey(source.route)}`,
@@ -2078,6 +2091,7 @@ export class Superagent {
 
   private async changeLaneSelection(input: LaneModelChoice & { id: string; sourceId: string; modelReason: string; steer?: string }, operatorSource?: InputRecord) {
     const { id, sourceId } = input;
+    if (isCronLane(id)) throw new Error("A scheduled lane keeps its pinned model; create a new schedule to change it");
     if (this.modelChanges.has(id)) throw new Error("A model change is already in progress on this lane");
     const operation = (async () => {
       const lane = this.requireLane(id);
@@ -2502,7 +2516,7 @@ export class Superagent {
         lane = this.requireLane(live.id);
       }
       const initial = JSON.parse(this.store.getMeta(initialModelKey(lane.id)) || "null") as LaneModel | null;
-      const required = initial ?? (lane.modelPreset !== null || isPrReviewLane(this.store, lane.id) ? lane.model : null);
+      const required = initial ?? (lane.modelPreset !== null || isCronLane(lane.id) || isPrReviewLane(this.store, lane.id) ? lane.model : null);
       if (required && !sameLaneModel(required, actual)) {
         throw new Error(`Lane ${live.id} model drift: expected ${laneModelArgument(required)}, actual ${laneModelArgument(actual)}; reconcile the requested selection before execution`);
       }
@@ -3060,7 +3074,7 @@ export class Superagent {
     const allowed: Lane[] = [];
     const checked = new Map<string, boolean>();
     for (const lane of lanes) {
-      if (lane.remote || !lane.sessionId || isPrReviewLane(this.store, lane.id)
+      if (lane.remote || !lane.sessionId || isCronLane(lane.id) || isPrReviewLane(this.store, lane.id)
         || lane.sessionFile !== hostPaths(this.config, lane.id).sessionFile) continue;
       if (await this.historicalRoute(source, lane.route, checked)) allowed.push(lane);
     }
@@ -3166,7 +3180,7 @@ export class Superagent {
     const hint: HeadRoutingHint = { subjectFromHeld: !current && subject !== null };
     this.routingHints.set(input.id, hint);
     if (!subject) { hint.evidence = null; return true; }
-    const sessions = this.store.lanes().filter(lane => lane.sessionId);
+    const sessions = this.store.lanes().filter(lane => lane.sessionId && !isCronLane(lane.id));
     if (!sessions.length) {
       hint.evidence = "No eligible managed session is available for a routing hint.";
       return true;
@@ -3311,7 +3325,7 @@ export class Superagent {
       const choices: PastTopicRef[] = JSON.parse(this.store.getMeta(`topic-history:${source.id}`) ?? "[]");
       if (choices.length) return matchingSlackHistoryChoice(answer.text, answer.cwd, choices) !== undefined;
       return existingWorkspace(answer.cwd ?? answer.text) !== null || answer.cwd === null
-        && namedWorkspaces(answer.text, this.store.lanes().filter(lane => this.sameConversation(lane.route, route)), true).size === 1;
+        && namedWorkspaces(answer.text, this.store.lanes().filter(lane => !isCronLane(lane.id) && this.sameConversation(lane.route, route)), true).size === 1;
     };
     const sameThread = candidates.filter(source => routeKey(source.route) === threadKey && source.messageId !== null
       && compareMessageIds("slack", messageId, source.messageId) === 1);
@@ -3620,7 +3634,7 @@ export class Superagent {
             && this.workspaceChoiceOpen(prior.id)
           ) : [];
         const lanes = request.cwd === null && (newTopic || selectedTopic || waiting.length > 0 || reference && !owner)
-          ? this.store.lanes().filter(lane => this.sameConversation(lane.route, input.route)) : [];
+          ? this.store.lanes().filter(lane => !isCronLane(lane.id) && this.sameConversation(lane.route, input.route)) : [];
         const barePath = waiting.length && !newTopic && request.cwd === null ? existingWorkspace(text) : null;
         const bareNames = waiting.length && !newTopic && request.cwd === null ? namedWorkspaces(text, lanes, true) : new Set<string>();
         const answeringQuestion = !newTopic && request.cwd === null && question !== null;
@@ -4041,9 +4055,18 @@ export class Superagent {
     return true;
   }
 
+  private isCronReport(id?: string): boolean {
+    if (!id || !/^(?:progress|report):/.test(id)) return false;
+    const source = this.store.getMeta(`activity-source:${id}`);
+    if (!source) return false;
+    if (source.startsWith(CRON_RUN_PREFIX)) return true;
+    const target = source.startsWith("resume:") && this.store.input(source)?.target;
+    return !!target && isCronLane(target);
+  }
+
   private assertCronDelegationOpen(sourceId: string): void {
     const source = this.store.input(sourceId);
-    if (sourceId.startsWith(CRON_RUN_PREFIX) || this.headWork()?.input?.id.startsWith(CRON_RUN_PREFIX)
+    if (sourceId.startsWith(CRON_RUN_PREFIX) || this.isCronReport(sourceId) || this.isCronReport(this.activeLaneReviewId)
       || source && this.headCommand(source)?.name === "cron") {
       throw new Error("Cron runs and cron controls cannot delegate lane work");
     }
@@ -4265,8 +4288,14 @@ export class Superagent {
     let id: string | null = sourceId;
     while (id !== null) {
       if (isRetiredScopeInput(id)) throw new Error("A retired scope request cannot authorize new work");
+      const source = this.store.input(id);
+      // Decision reviews run on HEAD and link directly to the owner for display.
+      // Their work target belongs to the persisted approval, not that owner.
+      const target = id.startsWith(laneDecisionReview) ? this.store.approval(id.slice(laneDecisionReview.length))?.target : source?.target;
+      if (id.startsWith(CRON_RUN_PREFIX) || this.isCronReport(id) || target && isCronLane(target))
+        throw new Error("Scheduled lane receipts cannot authorize lane work");
       if (isPrObservation(id) || id.startsWith(intakeWorkPrefix)) throw new Error("PR observations cannot authorize lane work");
-      if (this.store.getMeta(`user-source:${id}`) === "true" || this.store.input(id)?.discordPeerBotId !== undefined) return;
+      if (this.store.getMeta(`user-source:${id}`) === "true" || source?.discordPeerBotId !== undefined) return;
       if (seen.has(id)) throw new Error("Cannot establish the source of lane work");
       seen.add(id);
       id = this.store.getMeta(`handoff-source:${id}`) ?? this.store.getMeta(`activity-source:${id}`);
@@ -4776,6 +4805,7 @@ export class Superagent {
 
   private prepareLaneMessage(id: string, sourceId: string, choice?: WorkflowChoice, recovery: LaneRecoveryScope | null = null) {
     this.assertRestartOpen();
+    if (isCronLane(id)) throw new Error("Dedicated cron lanes accept only their own scheduled runs");
     const topicOwner = this.store.getMeta(`topic-owner:${sourceId}`);
     if (topicOwner && topicOwner !== id) throw new Error("Cannot move an admitted topic request to another lane");
     const lane = this.requireLane(id);
@@ -5159,6 +5189,7 @@ export class Superagent {
   }
 
   private async syncLaneThreadTitle(lane: Lane): Promise<void> {
+    if (isCronLane(lane.id)) return;
     const { messenger } = this;
     const route = physicalRoute(lane.route);
     if (!nativeWorkThread(route) || !messenger.inspectThread || !messenger.updateThread) return;
@@ -5399,6 +5430,9 @@ export class Superagent {
     this.authorized(lane.route, "work");
     const source = sourceId ? this.store.input(sourceId) : null;
     if (sourceId && (!source || source.state === "cancelled")) throw new Error("Resume requires a received uncancelled sourceId");
+    if (isCronLane(id) && (!source || routeKey(source.route) !== routeKey(lane.route)
+      || this.currentOwnerSource(source.id, "Scheduled lane resume").ownerId !== source.id))
+      throw new Error("Resuming a scheduled lane requires the current owner request on its original route");
     if (source) {
       this.authorized(source.route);
       this.assertOriginalWorkerPathSource(source.id, this.store.ownerSource(source.id));
@@ -6975,8 +7009,12 @@ export class Superagent {
     }
     const cancelledInputIds = [...(selected ?? [])];
     if (!selected) {
-      for (const candidate of this.store.inputs("main")) {
+      for (const candidate of this.store.inputs()) {
         if (candidate.id === input.id) break; // Durable ledger order, not timestamps or today's topic.
+        if (candidate.target !== "main") {
+          if (candidate.state === "pending" && candidate.id.startsWith(CRON_RUN_PREFIX)) cancelledInputIds.push(candidate.id);
+          continue;
+        }
         const earlierCommand = this.headCommand(candidate);
         if (candidate.state === "uncertain" || this.controls.has(candidate.id) || this.laneResumeOwner(candidate)
           || candidate.state === "submitted" && this.cronJobs.isDisabledShellRun(candidate.id)
@@ -7298,7 +7336,9 @@ export class Superagent {
       this.controlReply(control, "Gateway AND HEAD restart is pending or held; no lane input was resolved.", "cancelled");
       return;
     }
-    const lane = this.boundLane(control.route);
+    const receipt = this.store.input(target);
+    const lane = receipt?.target && isCronLane(receipt.target) && routeKey(receipt.route) === routeKey(control.route)
+      ? this.store.lane(receipt.target) : this.boundLane(control.route);
     if (!lane || !authorizeRoute(this.config, lane.route)) {
       this.controlReply(control, "No authorized lane is bound to this conversation. No lane input was resolved.", "cancelled");
       return;
@@ -8136,6 +8176,51 @@ export class Superagent {
     }
   }
 
+  private async cronDefaultModel(): Promise<LaneModel> {
+    if (this.adapters.inspectPresets) {
+      const { configuredDefault } = await this.adapters.inspectPresets();
+      if (configuredDefault.available && isLaneModel(configuredDefault.resolvedDefault)) return configuredDefault.resolvedDefault;
+    } else {
+      const head = this.live.get("main");
+      const model = head && (await this.state(head)).model;
+      if (isLaneModel(model)) return model;
+    }
+    throw new Error("No available native OMP default for this scheduled lane");
+  }
+
+  private async bindCronRun(input: InputRecord): Promise<void> {
+    const assignment = this.cronJobs.laneForRun(input);
+    if (!assignment) { this.store.settle(input.id, "cancelled"); return; }
+    const { id, jobId, cwd } = assignment;
+    const existing = this.store.lane(id);
+    if (existing && existing.workState !== "open") return;
+    try {
+      if (existingWorkspace(cwd) !== cwd) throw new Error("Scheduled workspace is no longer available");
+      const model = assignment.model ?? existing?.model ?? await this.cronDefaultModel();
+      const paths = hostPaths(this.config, id);
+      const repoRoot = await repositoryRoot(cwd);
+      if (!existing) await this.requireAvailableModel(model);
+      // Native reads can race pause, removal, revocation or a stop boundary.
+      // Only move the original pending receipt, never enqueue a second prompt.
+      if (this.stopped || this.restartFence() || this.headStopping || !this.cronJobs.laneForRun(input)) return;
+      const now = Date.now();
+      this.store.createLane({
+        id, engine: "omp", title: `Cron ${jobId}`, route: input.route, cwd, repoRoot,
+        brief: "Run only this schedule's current stored prompt. Previous runs are context, not new authority.", acceptance: [],
+        model, modelReason: assignment.model ? "Scheduled OMP model" : "Native OMP default at first run",
+        modelPreset: null, modelPresetSnapshot: null, workState: "open", runtimeState: "unloaded",
+        sessionFile: paths.sessionFile, sessionId: null, socketPath: paths.socketPath,
+        generation: 0, pid: null, createdAt: now, lastActivityAt: now, result: null,
+      }, input.id);
+      this.repeat = true;
+    } catch (error) {
+      if (!this.cronJobs.laneForRun(input)) return;
+      this.report(error);
+      this.store.settle(input.id, "cancelled", { id: `${input.id}:placement`,
+        text: `예약 ${jobId}의 OMP 레인을 배정하지 못했습니다. 작업 경로와 모델을 확인하세요. 이번 작업은 실행하지 않았습니다.` });
+    }
+  }
+
   private cronControl(id: string, argument: string): void {
     const input = this.store.input(id);
     if (input?.state !== "pending" || this.headCommand(input)?.name !== "cron") return;
@@ -8780,6 +8865,17 @@ export class Superagent {
             this.store.settle(input.id, "cancelled");
             continue; // Never send a legacy shell command to a model as a fallback.
           }
+          if (input.id.startsWith(CRON_RUN_PREFIX)) {
+            if (this.restartFence() || this.headStopping || this.initializationHoldsHead()) continue;
+            if (input.target === "main") {
+              await this.bindCronRun(input);
+              continue;
+            }
+            if (!input.target || this.cronJobs.laneForRun(input)?.id !== input.target) {
+              this.store.settle(input.id, "cancelled");
+              continue;
+            }
+          }
           if (input.target === null) {
             const owner = this.store.getMeta(`topic-owner:${input.id}`);
             if (owner && !resumingLanes.has(owner)) {
@@ -8840,8 +8936,7 @@ export class Superagent {
           try {
             let live = this.live.get(input.target);
             if ((input.target === "main" ? this.headEngine() : this.store.lane(input.target)?.engine) === "agy") {
-              const queue = input.target !== "main" ? input.target
-                : (input.id.startsWith(CRON_RUN_PREFIX) ? "cron:" : "chat:") + routeKey(input.route);
+              const queue = input.target !== "main" ? input.target : "chat:" + routeKey(input.route);
               if (!deferredAgy.has(queue) && !this.engineSwitch
                 && (!heldTargets.has(input.target) || this.agy.live.get(input.target)?.input)
                 && (input.target !== "main" || !headHolds.length && !headWaitingForEvidence)
@@ -9281,6 +9376,7 @@ export class Superagent {
       return;
     }
     const actual = modelState ?? await this.state(live);
+    if (isCronLane(live.id) && !await this.dispatchRouteReady(input.route)) return;
     if (lifecycle?.aborted || this.restartFence()) return;
     const pending = this.store.input(input.id);
     if (!this.current(live) || live.input !== owner || pending?.state !== "pending" || pending.target !== live.id) return;
@@ -9303,7 +9399,6 @@ export class Superagent {
       const idleVersion = live.modelIdleVersion;
       const cursor = await this.readJournalCursor(live, "capture native HEAD request owner");
       const confirmed = await this.state(live);
-      if (input.id.startsWith(CRON_RUN_PREFIX) && !await this.dispatchRouteReady(input.route)) return;
       const confirmedInput = this.store.input(input.id);
       const holds = this.store.inputs("main", "uncertain");
       if (!this.current(live) || live.input !== owner || version !== live.nativeVersion || idleVersion !== live.modelIdleVersion
@@ -9380,6 +9475,11 @@ export class Superagent {
       ? replyVoiceProfile(this.store, voiceVersion) : undefined;
     this.store.setMeta(`steering-owner:${input.id}`, steering ? owner!.id : input.id);
     if (live.id !== "main" && this.store.getMeta(`lane-quota-hold:${live.id}`)) return;
+    if (isCronLane(live.id)) {
+      const assignment = this.cronJobs.laneForRun(input);
+      if (!assignment || assignment.id !== live.id || this.headStopping || steering
+        || existingWorkspace(assignment.cwd) !== this.requireLane(live.id).cwd) return;
+    }
     const workerResult = remote && actual.workerResultVersion === 1 ? this.resultAttachments.workerSource(input.id) : undefined;
     if (!this.store.submit(input.id, requestId, live.generation)) return;
     // The first bypass verified the original journal boundary. Subsequent
@@ -9404,7 +9504,7 @@ export class Superagent {
       live.headJobContinuation = false;
       live.headContinuationJobIds = undefined;
       live.joinedAnswer = undefined;
-      if (live.id === "main") this.markActiveLaneReview(this.isLaneRecoveryReport(input.id)
+      if (live.id === "main") this.markActiveLaneReview(this.isLaneRecoveryReport(input.id) || this.isCronReport(input.id)
         || input.id.startsWith(laneDecisionReview)
         ? input.id : undefined);
       live.observationCursor = observationCursor;
@@ -9445,7 +9545,7 @@ export class Superagent {
         : openingCopy ? `Brief: ${brief}\nAcceptance: ${JSON.stringify(lane.acceptance)}`
         : "Brief: Follow this delegation without undoing later owner instructions.",
       directTopic || !openingCopy ? `Prior assignment (context): ${priorAssignment}` : "",
-    ].filter(Boolean).join("\n") : [
+    ].filter(Boolean).join("\n") : this.isCronReport(input.id) ? cronReview : [
       `sourceId: ${input.id}`,
       `Original authorized conversation: ${routeKey(input.route)}`,
       this.store.getMeta(`lane-recovery-observe-only:${input.id}`) ? "Informational lane failure without a separate verified owner receipt. Report the observed outcome only; do not change or resume work."

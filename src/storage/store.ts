@@ -31,6 +31,7 @@ import {
 import type { ApprovalResolution } from "../contracts";
 import { captureDecision, resolveDecision } from "../lane/decisions";
 import { isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
+import { cronLaneId, isCronLane } from "../lane/lane-id";
 import { laneData, readLaneRows, toLane, type LaneRow } from "../lane/lane-rows";
 import { compareMessageIds, slackOutputTimestamp, slackWorkspaceQuestionTimestamp } from "../routing/message-order";
 import { readWorkerPlacementDirective, workerPlacementDirectiveKind } from "../messaging/written-directives";
@@ -40,7 +41,7 @@ import { laneWatchReplySource } from "../lane/lane-watch";
 import { discordWorkThreadOwnerKey, recordedDiscordWorkThreadSource } from "../messaging/discord-work-thread";
 import { isOriginalAttachmentMessage, isResultAttachmentSnapshot } from "../messaging/result-attachment";
 import { existingWorkspace, matchingSlackHistoryChoice, slackWorkspaceAnswer, TOPIC_CHOICE_WAIT_MS, topicRequest } from "../routing/topic-request";
-import type { CronUpdate } from "../cron/cron-jobs";
+import { CRON_RUN_PREFIX, type CronUpdate } from "../cron/cron-jobs";
 import { unattendedSource, hasIntakeReplyRoute, intakeThreadKey, intakeWorkId } from "../pr/pr-intake-work";
 import { isPrReviewLane, type ReviewRound } from "../pr/pr-intake-review";
 import { matchesWorkerPlacementIntent } from "../worker/worker-placement-intent";
@@ -269,6 +270,7 @@ export class Store {
           }
         } else throw new Error("Invalid workflow provenance");
       }
+      if (target !== null && isCronLane(target)) throw new Error("Only the scheduler can bind a dedicated cron lane");
       if (target !== null) this.checkTarget(target, input.route);
       this.db.query("INSERT INTO inputs(id, data, target) VALUES (?, ?, ?)")
         .run(input.id, JSON.stringify({ ...inboundData(input), workflow }), target);
@@ -920,6 +922,7 @@ export class Store {
       if (input.target !== null && input.target !== "main" && input.target !== target) {
         throw new Error(`Input already belongs to ${input.target}: ${id}`);
       }
+      if (isCronLane(target)) throw new Error("Only the scheduler can bind a dedicated cron lane");
       this.checkTarget(target, input.route);
       this.db.query("UPDATE inputs SET target = ? WHERE id = ? AND state = 'pending'").run(target, id);
     }).immediate();
@@ -975,11 +978,23 @@ export class Store {
           })) throw new Error("The original lane changed before goal resume");
       }
       // Separate from prompt ownership: an interrupted goal resume must never replay as a prompt.
-      if (!this.receive(input, target, {
+      const scheduled = isCronLane(target);
+      if (scheduled) {
+        const source = this.input(sourceId);
+        this.checkTarget(target, input.route);
+        if (source?.state !== "submitted" || source.target !== "main" || this.getMeta(`user-source:${sourceId}`) !== "true"
+          || routeKey(source.route) !== routeKey(input.route) || input.id !== `resume:${sourceId}:${target}`
+          || !owner.goalId || this.requireLane(target).sessionFile !== owner.sessionFile)
+          throw new Error("Scheduled goal resume requires the original owner and native session");
+      }
+      if (!this.receive(input, scheduled ? null : target, {
         [`handoff-source:${input.id}`]: sourceId,
         [`native-goal-resume-owner:${input.id}`]: JSON.stringify(owner),
         ...(owner.scopedWorkOwnerId === undefined ? {} : { [discordWorkThreadOwnerKey(input.id)]: owner.scopedWorkOwnerId }),
       })) throw new Error("Native goal resume was not admitted");
+      // Only this verified transaction can assign a non-prompt goal receipt
+      // to a dedicated lane. It is submitted before the transaction commits.
+      if (scheduled) this.db.query("UPDATE inputs SET target = ? WHERE id = ?").run(target, input.id);
       if (owner.scopedWorkOwnerId !== undefined) this.scopedWorkSource(this.requireInput(input.id));
       if (!this.submit(input.id, owner.requestId, owner.generation)) throw new Error("Native goal resume was not admitted");
       return this.requireInput(input.id);
@@ -1019,7 +1034,7 @@ export class Store {
   private laneReportSources(receiptId: string, input: InputRecord, source: InputRecord): Readonly<Record<string, string>> {
     const approvalSource = this.parentThreadReply(input, source) ? source : this.reportApprovalSource(input.id);
     return {
-      [`activity-source:${receiptId}`]: source.id,
+      [`activity-source:${receiptId}`]: input.target && isCronLane(input.target) ? input.id : source.id,
       // Redirect the mediated report, not native approvals raised during review.
       ...(approvalSource ? { [`report-approval-source:${receiptId}`]: approvalSource.id } : {}),
     };
@@ -1375,6 +1390,9 @@ export class Store {
 
   /** Manager handoff's verified reply route, pinned for a parent-origin thread handoff or a joined bound reply. */
   laneReplyRoute(input: InputRecord, source: InputRecord): Route {
+    // A goal resume may share its owner with an ordinary thread handoff.
+    // Its scheduler-verified route is independent of that owner's delivery choice.
+    if (input.target && isCronLane(input.target)) return input.route;
     const scoped = this.scopedWorkSource(input);
     if (scoped) {
       if (scoped.sourceId !== source.id) throw new Error(`Invalid scoped Discord reply source: ${input.id}`);
@@ -1494,8 +1512,13 @@ export class Store {
         || physicalRouteKey(output.replyTo.route) !== physicalRouteKey(replyTo.route))) {
         throw new Error(`Output reply differs from its source: ${output.id}`);
       }
-      const laneModel = output.answerModel && output.route.platform === "discord" && output.route.threadId
-        ? this.laneForRoute(output.route)?.modelLabel ?? null : null;
+      let laneModel: string | null = null;
+      if (output.answerModel && output.route.platform === "discord" && output.route.threadId) {
+        const runId = this.getMeta(`activity-source:${output.sourceId}`);
+        const target = runId ? this.input(runId)?.target : null;
+        const lane = target && isCronLane(target) ? this.lane(target) : this.laneForRoute(output.route);
+        laneModel = lane?.modelLabel ?? null;
+      }
       return this.db.query("INSERT INTO outputs(id, source_id, route, physical_route, text, reply_to, picker, result_attachment, status, answer_model, lane_model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(output.id, output.sourceId, JSON.stringify(output.route), physicalRouteKey(output.route), output.text, replyTo ? JSON.stringify(replyTo) : null,
           output.picker ? JSON.stringify(output.picker) : null, attachment ? JSON.stringify(attachment) : null, output.status ? 1 : 0,
@@ -1772,8 +1795,16 @@ export class Store {
       if (routeKey(source.route) !== routeKey(lane.route)) throw new Error("Lane/source route mismatch");
       const prior = this.db.query("SELECT lane_id FROM lane_sources WHERE source_id = ?")
         .get(sourceId) as { lane_id: string } | null;
-      const existing = prior ? this.requireLane(prior.lane_id) : this.laneForRoute(lane.route);
+      // A schedule owns a native session, not the conversation's topic binding.
+      // Retain the actual route in lane.data for approvals and report delivery.
+      const scheduled = isCronLane(lane.id);
+      if (scheduled && (agy || lane.remote || !sourceId.startsWith(CRON_RUN_PREFIX)
+        || cronLaneId(sourceId.split(":")[1]!) !== lane.id || this.getMeta(`user-source:${sourceId}`) === "true")) {
+        throw new Error("Invalid cron lane ownership");
+      }
       const idOwner = this.lane(lane.id);
+      const existing = prior ? this.requireLane(prior.lane_id) : scheduled ? idOwner : this.laneForRoute(lane.route);
+      if (existing && isCronLane(existing.id) !== scheduled) throw new Error("Cannot change lane ownership");
       if (existing && (existing.engine ?? "omp") !== (lane.engine ?? "omp")) throw new Error("An existing lane keeps its execution engine");
       if (idOwner && (!existing || idOwner.id !== existing.id)) throw new Error(`Lane ID conflict: ${lane.id}`);
       if (existing && (routeKey(existing.route) !== routeKey(lane.route)
@@ -1796,7 +1827,7 @@ export class Store {
       const selected = existing ?? lane;
       if (!existing) {
         this.db.query("INSERT INTO lanes(id, route_key, generation, data, remote) VALUES (?, ?, ?, ?, ?)")
-          .run(lane.id, routeKey(lane.route), lane.generation, laneData({
+          .run(lane.id, scheduled ? lane.id : routeKey(lane.route), lane.generation, laneData({
             ...lane, engine: lane.engine ?? "omp", model: lane.model ? { provider: lane.model.provider, id: lane.model.id } : null, modelLabel: null,
             modelReason: lane.modelReason?.trim() || null,
           }), lane.remote ? JSON.stringify(lane.remote) : null);

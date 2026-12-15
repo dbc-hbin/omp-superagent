@@ -1,7 +1,10 @@
 // allow: SIZE_OK — prompt and PR intake jobs share one atomic schedule/control ledger.
 import { createHash, randomUUID } from "node:crypto";
 import { authorizeRoute, type Config } from "../config/config";
-import { routeKey, type Inbound, type InputRecord, type Route, type StorePort } from "../contracts";
+import { routeKey, type Inbound, type InputRecord, type LaneModel, type Route, type StorePort } from "../contracts";
+import { cronLaneId } from "../lane/lane-id";
+import { acceptsRestrictedModelSelector, isLaneModel, laneModelArgument } from "../lane/lane-models";
+import { existingWorkspace } from "../routing/topic-request";
 import { describePrIntake, normalizeIntakeRepository } from "./cron-pr-intake";
 import { describeCronSchedule, nextCronTime, parseCronSchedule, type CronSchedule } from "./cron-schedule";
 import { messengerCommandText } from "../messaging/messenger-commands";
@@ -11,13 +14,14 @@ import { prCronCommand } from "../pr/pr-intake-work";
 
 const jobsKey = "cron:jobs";
 export const CRON_RUN_PREFIX = "cron-run:";
-const shellDisabled = "Direct shell cron jobs are disabled. Use /cron add with a scheduled HEAD prompt, which keeps the usual approval checks.";
+const shellDisabled = "Direct shell cron jobs are disabled. Use /cron add with a scheduled OMP lane prompt, which keeps the usual approval checks.";
 const manualPrEffects = "manual: discovery only; use the explicit owner commands for review, fix, or merge when the native checks allow";
 const approvalFallback = "Work above the selected mode still needs an explicit owner command and must pass the native checks.";
 const stalePrOrder = "This PR intake command predates a newer control. No PR intake settings were changed.";
 const slackPrOriginal = "Slack PR controls require an original written message. Send !cron in the allowed channel or the specified thread; a slash invocation has no message timestamp.";
 const usage = [
   '/cron add "every 2h" Check the build', '/cron add "in 30m" Remind me',
+  '/cron add "schedule" [--cwd "/absolute/path"] [--model provider/id] prompt',
   '/cron add "TZ=Asia/Seoul 0 9 * * 1-5" Summarize CI',
   '/cron list | show ID | pause ID | resume ID | run ID | remove ID',
   '/cron edit ID "schedule" [prompt] | /cron edit ID prompt NEW_PROMPT',
@@ -38,7 +42,12 @@ interface JobTiming {
   readonly lastRunId: string | null;
 }
 
-interface PromptJob extends JobTiming {
+interface CronPlacement {
+  readonly cwd?: string;
+  readonly model?: LaneModel;
+}
+
+interface PromptJob extends JobTiming, CronPlacement {
   readonly kind?: "prompt"; // Older prompt jobs have no discriminant.
   readonly schedule: CronSchedule;
   readonly prompt: string;
@@ -74,7 +83,7 @@ interface CronState {
   readonly registrations: Readonly<Record<string, { readonly fingerprint: string; readonly jobId: string }>>;
 }
 
-export interface CronCreate {
+export interface CronCreate extends CronPlacement {
   readonly sourceId: string;
   readonly schedule: string;
   readonly prompt: string;
@@ -158,6 +167,36 @@ function promptText(text: string): string {
     if (error instanceof SyntaxError) return text;
     throw error;
   }
+}
+
+class CronPlacementError extends Error {}
+
+function placement({ cwd, model }: CronPlacement, defaultCwd: string) {
+  const workspace = cwd === undefined ? defaultCwd
+    : typeof cwd === "string" && !/[\r\n\0]/u.test(cwd) && existingWorkspace(cwd);
+  if (!workspace) throw new CronPlacementError("Cron cwd must be an existing absolute directory.");
+  if (model === undefined) return { cwd: workspace };
+  if (!isLaneModel(model) || !acceptsRestrictedModelSelector(model) || model.provider.includes("/")) {
+    throw new CronPlacementError("Use one exact OMP model: provider/id.");
+  }
+  return { cwd: workspace, model: { provider: model.provider, id: model.id } };
+}
+
+function promptRegistration(body: string, defaultCwd: string) {
+  let cwd: string | undefined;
+  let model: LaneModel | undefined;
+  while (/^--(?:cwd|model)(?:\s|$)/u.test(body)) {
+    const path = /^--cwd\s+"([^"\r\n]+)"(?:\s+|$)/u.exec(body);
+    const selector = /^--model\s+([^/\s]+)\/(\S+)(?:\s+|$)/u.exec(body);
+    if (path?.[1] && !cwd) {
+      cwd = path[1];
+      body = body.slice(path[0].length);
+    } else if (selector?.[1] && selector[2] && !model) {
+      model = { provider: selector[1], id: selector[2] };
+      body = body.slice(selector[0].length);
+    } else throw new CronPlacementError(usage);
+  }
+  return { ...placement({ ...(cwd && { cwd }), ...(model && { model }) }, defaultCwd), prompt: promptText(body) };
 }
 
 export class CronJobs {
@@ -349,38 +388,82 @@ export class CronJobs {
       && live.interactionId === active.source.interactionId && live.invocationId === active.source.invocationId ? active : null;
   }
 
+  private assignment(job: PromptJob) {
+    const laneId = cronLaneId(job.id);
+    const lane = this.store.lane(laneId);
+    return { laneId, cwd: job.cwd ?? lane?.cwd ?? this.config.headCwd, model: lane?.model ?? job.model ?? null };
+  }
+
+  private laneHold(job: PromptJob): string | null {
+    const id = cronLaneId(job.id);
+    if (this.store.getMeta(`lane-quota-hold:${id}`))
+      return `Lane ${id} is held for quota. After checking the original run and quota, use /cron resume ${job.id} to keep the same model.`;
+    const lane = this.store.lane(id);
+    if (!lane || lane.workState === "open") return null;
+    return lane.workState === "paused" ? `Lane ${id} is paused. Use lane_resume to resume the lane separately.`
+      : `Lane ${id} is ${lane.workState}. Register a new job to use a new lane.`;
+  }
+
+  laneForRun(input: InputRecord): { id: string; cwd: string; model?: LaneModel; jobId: string } | null {
+    if (!input.id.startsWith(CRON_RUN_PREFIX) || this.isDisabledShellRun(input.id)
+      || this.store.getMeta(prRunKey(input.id)) !== null || this.store.getMeta(`user-source:${input.id}`) === "true") return null;
+    const [jobId, trigger] = input.id.slice(CRON_RUN_PREFIX.length).split(":", 2);
+    if (!jobId || !trigger) return null;
+    const job = this.state().jobs.find(job => job.id === jobId);
+    if (!job || job.kind === "pr-intake" || job.shell || job.lastRunId !== input.id
+      || job.stopBoundary !== this.store.getMeta("head:stop-boundary")) return null;
+    const source = this.source(job);
+    const live = this.store.input(input.id);
+    const id = cronLaneId(job.id);
+    // Pause cancels queued receipts atomically. An explicit run while paused is still valid.
+    if (!source || !this.originalMessage(source) || live?.state !== "pending" || input.state !== "pending"
+      || live.target !== "main" && live.target !== id || live.target !== input.target
+      || routeKey(input.route) !== routeKey(live.route) || input.text !== live.text || input.messageId !== live.messageId
+      || input.interactionId !== live.interactionId || input.invocationId !== live.invocationId
+      || routeKey(live.route) !== routeKey(source.route) || live.messageId !== source.messageId
+      || live.interactionId !== source.interactionId || live.invocationId !== source.invocationId) return null;
+    return { id, jobId: job.id, cwd: job.cwd ?? this.store.lane(id)?.cwd ?? this.config.headCwd,
+      ...(job.model && { model: job.model }) };
+  }
+
   create(input: InputRecord, request: CronCreate, now: number) {
     if (!this.originalMessage(input)) throw new Error("Send a new owner message to create a cron job; edits do not authorize changes.");
     const scheduleText = request.schedule.trim();
     const prompt = request.prompt.trim();
     const state = this.state();
     const sourceKey = createHash("sha256").update(input.id).digest("hex");
-    const fingerprint = createHash("sha256").update(JSON.stringify([scheduleText, prompt])).digest("hex");
+    // Keep old optionless receipts replayable, independent of later default or filesystem changes.
+    const identity = request.cwd === undefined && request.model === undefined ? [scheduleText, prompt]
+      : [scheduleText, prompt, request.cwd, request.model?.provider, request.model?.id];
+    const fingerprint = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
     const prior = state.registrations[sourceKey];
     if (prior) {
       if (prior.fingerprint !== fingerprint) throw new Error("This owner request already registered a different cron job; use /cron edit.");
       const job = state.jobs.find(job => job.id === prior.jobId);
-      return job ? { id: job.id, status: "already_registered", current: this.status(job) }
+      return job ? { id: job.id, status: "already_registered", current: this.status(job),
+        ...(job.kind !== "pr-intake" && !job.shell && this.assignment(job)) }
         : { id: prior.jobId, status: "removed" };
     }
     const schedule = parseCronSchedule(scheduleText, now);
     if (!schedule || !prompt) throw new Error(`Invalid schedule or missing prompt.\n${usage}`);
     const nextAt = nextCronTime(schedule, now);
-    const job: PromptJob = { id: randomUUID(), sourceId: input.id, schedule, prompt, nextAt,
+    const job: PromptJob = { id: randomUUID(), sourceId: input.id, schedule, prompt, nextAt, ...placement(request, this.config.headCwd),
       paused: false, stopBoundary: this.store.getMeta("head:stop-boundary"), lastRunId: null };
     // The receipt lives in the same write and survives removal of the job.
     const next = { ...state, registrations: { ...state.registrations, [sourceKey]: { jobId: job.id, fingerprint } } };
     this.store.setMeta(jobsKey, jobMetadata(next, job)[jobsKey]);
-    return { id: job.id, status: "created", schedule: describeCronSchedule(schedule), nextAt: new Date(nextAt).toISOString() };
+    return { id: job.id, status: "created", ...this.assignment(job), schedule: describeCronSchedule(schedule), nextAt: new Date(nextAt).toISOString() };
   }
 
   private timing(job: CronJob, restartHeld = Boolean(this.store.getMeta("head:restart-fence"))) {
     const lastRun = job.lastRunId ? this.store.input(job.lastRunId)?.state ?? "missing" : "none";
     const disabled = job.kind !== "pr-intake" && job.shell === true;
-    const nextAt = disabled ? null : job.nextAt;
+    const held = job.kind !== "pr-intake" && !disabled && this.laneHold(job) !== null;
+    const nextAt = disabled || held ? null : job.nextAt;
     const state = disabled ? "disabled" : job.kind === "pr-intake" && job.removed ? "removed"
       : lastRun === "uncertain" || lastRun === "missing" ? "unresolved"
       : job.paused ? "paused" : job.stopBoundary !== this.store.getMeta("head:stop-boundary") ? "head-stopped"
+      : held ? "lane-held"
       : job.nextAt === null ? "finished" : restartHeld ? "restart-held" : "scheduled";
     return { nextAt, state, lastRun } as const;
   }
@@ -400,10 +483,16 @@ export class CronJobs {
 
   private status(job: CronJob, proposedMode?: PrIntakeMode): string {
     const { nextAt, state, lastRun: last } = this.timing(job);
-    const label = { disabled: "shell disabled", removed: "removed", unresolved: "held (reconcile the original HEAD input)",
+    const label = { disabled: "shell disabled", removed: "removed", unresolved: "held (reconcile the original run)", "lane-held": "held by lane",
       paused: "paused", "head-stopped": "held by HEAD stop", "restart-held": "held by HEAD restart", finished: "no next run", scheduled: "scheduled" }[state];
     const intake = job.kind === "pr-intake" ? `; PR intake ${job.repository}` : "";
-    const policy = job.kind === "pr-intake" ? `\n${this.prModeStatus(job, proposedMode)}` : "";
+    let policy = job.kind === "pr-intake" ? `\n${this.prModeStatus(job, proposedMode)}` : "";
+    if (job.kind !== "pr-intake" && !job.shell) {
+      const { laneId, cwd, model } = this.assignment(job);
+      policy = `; OMP lane: ${laneId}; cwd: ${cwd}; model: ${model ? laneModelArgument(model) : "native default pending"}`;
+      const hold = this.laneHold(job);
+      if (hold) policy += `; ${hold}`;
+    }
     return `${job.id} — ${label}${intake}; ${describeCronSchedule(job.schedule)}; next: ${nextAt === null ? "none" : new Date(nextAt).toISOString()}; last: ${last}${job.lastRunId ? ` (${job.lastRunId})` : ""}${policy}`;
   }
 
@@ -588,13 +677,23 @@ export class CronJobs {
       const body = previous ? details : tail;
       const pair = /^"([^"\r\n]+)"(?:\s+([\s\S]+))?$/.exec(body);
       const schedule = pair ? parseCronSchedule((pair[1] ?? "").trim(), now) : previous?.schedule;
-      const prompt = pair ? (pair[2] ? promptText(pair[2]) : previous?.prompt)
-        : previous && /^prompt\s+/.test(body) ? promptText(body.replace(/^prompt\s+/, "")) : undefined;
-      if (!schedule || !prompt) return reject(`Invalid schedule or missing prompt. Recurring intervals must be at least one minute.\n${usage}`);
-      const job = { id: previous?.id ?? randomUUID(), sourceId: previous?.sourceId ?? input.id,
-        schedule, prompt, nextAt: pair ? nextCronTime(schedule, now) : previous?.nextAt ?? null,
-        paused: previous?.paused ?? false, stopBoundary: previous ? previous.stopBoundary : boundary,
-        lastRunId: previous?.lastRunId ?? null };
+      let job: PromptJob;
+      const invalid = `Invalid schedule or missing prompt. Recurring intervals must be at least one minute.\n${usage}`;
+      if (!schedule) return reject(invalid);
+      if (previous) {
+        const prompt = pair ? (pair[2] ? promptText(pair[2]) : previous.prompt)
+          : /^prompt\s+/.test(body) ? promptText(body.replace(/^prompt\s+/, "")) : "";
+        job = { ...previous, prompt, schedule, nextAt: pair ? nextCronTime(schedule, now) : previous.nextAt };
+      } else {
+        try {
+          job = { ...promptRegistration(pair?.[2] ?? "", this.config.headCwd), id: randomUUID(), sourceId: input.id,
+            schedule, nextAt: nextCronTime(schedule, now), paused: false, stopBoundary: boundary, lastRunId: null };
+        } catch (error) {
+          if (error instanceof CronPlacementError) return reject(error.message);
+          throw error;
+        }
+      }
+      if (!job.prompt) return reject(invalid);
       return { text: `${previous ? "Updated" : "Created"} cron job. ${this.status(job)}`, metadata: jobMetadata(state, job) };
     }
     if (!["show", "pause", "resume", "run", "remove", "delete"].includes(action) || !id || details) return reject(usage);
@@ -646,22 +745,53 @@ export class CronJobs {
     }
     if (job.kind !== "pr-intake" && job.shell === true) return reject(shellDisabled);
     if (last?.state === "uncertain" || job.lastRunId && !last) {
-      return reject(`The previous cron run ${job.lastRunId} is uncertain. Inspect it and use /resolve before running again.`);
+      const resolve = last?.target && last.target !== "main" ? `/resolve --lane ${last.id}` : "/resolve";
+      return reject(`The previous cron run ${job.lastRunId} is uncertain. Inspect it and use ${resolve} before running again.`);
     }
     if (action === "resume") {
-      if (job.nextAt === null) return reject("This one-shot has no next run. Edit the schedule or use /cron run.");
-      const resuming = job.paused || job.stopBoundary !== boundary;
-      const nextAt = resuming ? nextCronTime(job.schedule, now) : job.nextAt;
+      const laneId = cronLaneId(job.id);
+      const quotaKey = `lane-quota-hold:${laneId}`;
+      const quota = job.kind !== "pr-intake" && this.store.getMeta(quotaKey);
+      if (quota) {
+        const failed = this.store.input(quota);
+        if (failed?.target !== laneId || failed.state !== "cancelled" || this.store.getMeta(`lane-quota:${quota}`) !== "true"
+          || this.laneBusy(job)) return reject(`Check the original quota failure and resolve outstanding work or approvals on ${laneId} first.`);
+      }
+      if (!quota && job.nextAt === null && job.stopBoundary === boundary) return reject("This one-shot has no next run. Edit the schedule or use /cron run.");
+      const resuming = quota || job.paused || job.stopBoundary !== boundary;
+      const nextAt = resuming && job.nextAt !== null ? nextCronTime(job.schedule, now) : job.nextAt;
       const next = job.kind === "pr-intake" && resuming
         ? { ...job, paused: false, stopBoundary: boundary, nextAt, eligibleAfter: now, epoch: input.id }
         : { ...job, paused: false, stopBoundary: boundary, nextAt };
-      return { text: `Resumed cron job. ${this.status(next)}`, metadata: { ...jobMetadata(state, next), ...orderMetadata } };
+      const stale = job.kind !== "pr-intake" && job.stopBoundary !== boundary ? cancelPending : {};
+      if (quota) return {
+        text: `Quota hold cleared on ${laneId}. The model is unchanged and the failed run was not replayed. `
+          + (nextAt === null ? `Use /cron run ${job.id} for a new run.` : `Next: ${new Date(nextAt).toISOString()}.`),
+        metadata: { ...jobMetadata(state, next), [quotaKey]: "" },
+      };
+      const message = nextAt === null ? `Stop cleared. Use /cron run ${job.id} for another run.` : "Resumed cron job.";
+      return { text: `${message} ${this.status(next)}`, metadata: { ...jobMetadata(state, next), ...orderMetadata }, ...stale };
     }
     if (job.kind === "pr-intake" && !this.activePrEnrollment(job.id)) return reject("Resume this PR intake job before running it.");
+    if (job.stopBoundary !== boundary) return reject(`Held by HEAD stop. Use /cron resume ${job.id} before running it.`);
+    const hold = job.kind !== "pr-intake" && this.laneHold(job);
+    if (hold) return reject(hold);
     if (last?.state === "pending" || last?.state === "submitted") return reject(`Cron run ${last.id} is already queued or running.`);
+    if (this.laneBusy(job)) return reject(`Cron job ${job.id} has outstanding work or an approval.`);
     const run = cronRun(job, source, input.id, now);
     return { text: `Queued cron run ${run.id}. The schedule is unchanged; queued is not completed.`,
-      metadata: { ...jobMetadata(state, { ...job, lastRunId: run.id }), ...runMetadata(job, run) }, run };
+      metadata: { ...jobMetadata(state, this.recordRun(job, run)), ...runMetadata(job, run) }, run };
+  }
+
+  private laneBusy(job: CronJob): boolean {
+    if (job.kind === "pr-intake") return false;
+    const lane = cronLaneId(job.id);
+    return this.store.approvals(lane).length > 0 || this.store.queueStates(lane).length > 0;
+  }
+
+  private recordRun(job: CronJob, run: Inbound): CronJob {
+    if (job.kind === "pr-intake") return { ...job, lastRunId: run.id };
+    return { ...job, cwd: job.cwd ?? this.assignment(job).cwd, lastRunId: run.id };
   }
 
   /** Both legacy marker formats were saved with the run and survive job removal. */
@@ -687,10 +817,10 @@ export class CronJobs {
       this.scheduled(job, boundary) && job.nextAt <= now);
     for (const job of scheduled.sort((left, right) => left.nextAt - right.nextAt)) {
       const source = this.source(job);
-      if (!source) continue;
+      if (!source || job.kind !== "pr-intake" && this.laneHold(job)) continue;
       const last = job.lastRunId ? this.store.input(job.lastRunId) : null;
       if (last?.state === "uncertain" || job.lastRunId && !last) continue;
-      const active = last?.state === "pending" || last?.state === "submitted";
+      const active = last?.state === "pending" || last?.state === "submitted" || this.laneBusy(job);
       if (active && job.schedule.kind === "once") continue;
       const schedule = job.schedule;
       const nextAt = schedule.kind === "once" ? null : schedule.kind === "interval"
@@ -699,7 +829,7 @@ export class CronJobs {
       // The durable next time advances atomically with this receipt. Use a
       // unique execution identity even if an explicit edit revisits a clock slot.
       const run = active ? null : cronRun(job, source, randomUUID(), now);
-      const next = { ...job, nextAt, lastRunId: run?.id ?? job.lastRunId };
+      const next = { ...(run ? this.recordRun(job, run) : job), nextAt };
       state = { ...state, jobs: state.jobs.map(current => current.id === job.id ? next : current) };
       const committed = JSON.stringify(state);
       if (run) this.store.receive(run, "main", { [jobsKey]: committed, ...runMetadata(job, run) });

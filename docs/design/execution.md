@@ -856,8 +856,8 @@ discarding custom commands or enabling disabled extensions.
 
 ## Scheduled work and PR observation
 
-- [Cron jobs](../../src/cron/cron-jobs.ts) run through the head's existing maintenance
-  loop, not a Gateway scheduler or a second agent. `/cron` is a code-handled
+- The head's maintenance loop polls [cron jobs](../../src/cron/cron-jobs.ts).
+  The Gateway does not schedule work. `/cron` is a code-handled
   control scoped to the original owner's full route. `cron_create` requires
   an explicit request in the current admitted owner turn and the native tool
   policy. Edits, lane reports, native children and scheduled runs cannot
@@ -865,14 +865,35 @@ discarding custom commands or enabling disabled extensions.
   receipt, which survives removal; command admission uses the normal input
   identity. During restart holds, list/show remain readable but changes are
   fenced.
-- Persist the due-run ID and schedule advancement together. Check the original
-  route and pending Gateway ingress before native submission; drain recovered
+- Registration stores the prompt job's canonical workspace and optional OMP
+  model. `cron_create` accepts `cwd` and `model: {provider, id}`. The default
+  workspace is `config.headCwd`. Registration starts no work.
+- `CronJobs.poll` atomically stages `cron-run:<jobId>:<trigger>` with schedule
+  advancement. `/cron run` stages the same kind of input without advancing the
+  schedule. The initial target `main` is a scheduler receipt, not a HEAD turn.
+  Before model dispatch, the coordinator uses `store.createLane` to bind that
+  exact pending input to a local OMP lane, including for one-time jobs.
+  The reserved lane ID is `cron-` plus 24 hex digits derived from the job ID.
+  Its virtual `route_key` leaves the original chat thread's binding intact.
+  Approvals return to the original conversation. OMP HEAD summarizes reports
+  under the durable observation-only fence. ACP lacks a per-turn tool veto,
+  so with AGY HEAD the controller relays the report without an agent turn.
+  On quota exhaustion, hold the schedule until the owner resolves any uncertainty
+  and uses `/cron resume ID`. Keep the selected model and never retry the failed run.
+- The first eligible run pins the lane, including for existing prompt jobs.
+  Without a requested model, OMP resolves its native default then. Later runs
+  and edits retain the lane's workspace, journal, session and model. Never
+  migrate an already submitted run.
+- Check the original route and pending Gateway ingress before native submission; drain recovered
   stop/management controls first. Each job has at most one outstanding run;
   coalesce missed recurrences rather than replaying them. Scheduled work is not
   an interactive user source and adds no steering, workflow, delegation or
   approval authority. An unresolved run is not repeated; a head stop fence
-  requires explicit per-job resume. Pause and removal can cancel a queued
-  run, not interrupt submitted or uncertain work. Delivery uses the normal
+  cancels queued runs and holds future runs until explicit per-job resume. Pause and removal
+  cancel queued runs only. A pending approval or uncertain outcome blocks
+  overlap. Stop active work with `/stop LANE_ID`. Resolve an uncertain lane
+  run in the original conversation with `/resolve --lane <exact-run-id>`.
+  Delivery uses the normal
   head outbox. Direct shell schedules are disabled: an authenticated route and
   scrubbed credentials are not a runtime capability boundary. Legacy shell
   jobs remain inspectable and removable; pending runs are cancelled rather

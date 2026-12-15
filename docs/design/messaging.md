@@ -895,7 +895,7 @@ the global control, or name a lane ID to pause it. Once admitted to the
 head, priority controls and approval answers do not wait for an ordinary model
 turn to finish. [Restart](../../DESIGN.md#explicit-restart)
 is distinct from stopping a task or resuming a topic. `/cron` controls
-[head-owned schedules](execution.md#scheduled-work-and-pr-observation).
+[schedules and their dedicated OMP lanes](execution.md#scheduled-work-and-pr-observation).
 
 ## Approvals and owner decisions
 

@@ -6,7 +6,7 @@ const lights = { ok: "🟢", wait: "🟡", alert: "🔴", unknown: "⚪" };
 type Job = ReturnType<CronJobs["snapshot"]>[number];
 const jobStates: Record<Job["state"], string> = {
   disabled: "사용 중지", removed: "삭제됨", unresolved: "실행 확인 필요", paused: "일시정지",
-  "head-stopped": "HEAD 정지로 보류", "restart-held": "재시작 대기", finished: "다음 예약 없음", scheduled: "예약됨",
+  "head-stopped": "HEAD 정지로 보류", "lane-held": "레인 보류", "restart-held": "재시작 대기", finished: "다음 예약 없음", scheduled: "예약됨",
 };
 
 // Stored titles are display data, not Markdown or a second card specification.
@@ -65,7 +65,7 @@ function scheduled(jobs: readonly Job[] | null, once: boolean): string {
     const next = job.nextAt === null ? "" : `<t:${Math.floor(job.nextAt / 1000)}:R>`;
     const schedule = once ? "" : shorten(describeCronSchedule(job.schedule), 120);
     const light = job.state === "unresolved" || job.lastRun === "uncertain" || job.lastRun === "missing" ? lights.alert
-      : job.state === "paused" || job.state === "head-stopped" || job.state === "restart-held" || job.lastRun === "pending" ? lights.wait
+      : job.state === "paused" || job.state === "head-stopped" || job.state === "lane-held" || job.state === "restart-held" || job.lastRun === "pending" ? lights.wait
       : job.state === "scheduled" || job.lastRun === "submitted" ? lights.ok : lights.unknown;
     const timing = [next && `예정 ${next}`, schedule && `\`${schedule}\``].filter(Boolean).join(" · ");
     return `${light} **${label(job.label, 46) || "작업"}** · ${state}${timing ? `\n${timing}` : ""}`;

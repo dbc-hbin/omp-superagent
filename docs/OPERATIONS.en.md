@@ -1654,6 +1654,7 @@ startup; Slack keeps explicit command registration. Ordinary message commands do
 ```text
 /cron add "in 30m" Remind me to check the build
 /cron add "every 2h" Read and summarize the CI status
+/cron add "every 2h" --cwd "/work/my repo" --model provider/id Summarize CI status
 /cron add "TZ=Asia/Seoul 0 9 * * 1-5" Summarize today's schedule on weekday mornings
 /cron add "at 2027-01-09T09:00:00+09:00" Tell me what I need to do today
 /cron list
@@ -1673,28 +1674,41 @@ startup; Slack keeps explicit command registration. Ordinary message commands do
 - Manage a job only from the platform, bot account, conversation, and thread or
   logical topic where it was registered. The owner must send a new message. Editing
   an existing message or producing a model reply cannot change the schedule.
-- Runs use the same queue as HEAD requests on **shared HEAD**, with its current
-  model. Results and approval requests go back only to the original conversation.
-  Scheduling does not create a separate session or lane, reuse attachments, or grant
-  standing approval. It does not by itself authorize tool use that requires approval
-  or any new external effect.
-- Direct shell scheduling (`/cron add shell`) is not supported. Scheduling an
-  ordinary HEAD task still uses the existing approval flow. Shell jobs registered by
+- Put either or both options immediately after the quoted schedule. Use an
+  absolute path for `--cwd` and replace `provider/id` with an available OMP model
+  for `--model`. The workspace defaults to HEAD's working directory. If you omit
+  the model, OMP selects its default on the first run.
+- Registration starts no work. Each prompt job, even a one-time job, gets its
+  own local OMP lane. Later runs and `edit` keep its workspace, journal, session,
+  and model. The job's virtual route leaves the original chat thread's lane
+  binding unchanged. Approval requests return to the original conversation.
+  OMP HEAD summarizes the reports without tools. With AGY HEAD, the controller
+  relays them without an ACP turn. Neither runs or delegates the task again.
+- Quota exhaustion holds that schedule. Resolve any uncertain run first. After
+  quota recovers, use `/cron resume ID` in the original conversation. This keeps
+  the model and does not retry the failed run.
+- Scheduling does not reuse attachments or authorize further delegation,
+  standing approval, or new external effects. Direct shell scheduling
+  (`/cron add shell`) is not supported. Scheduled prompts still use the
+  existing approval flow. Shell jobs registered by
   older builds can be inspected or removed, but cannot be resumed or run. Runs that
   have not started are canceled, and unsent shell output is not posted. If a job had
   already started in an older build, check whether it exited on the original host
   and clear the hold with `/resolve`.
 - `run` queues a one-off run without changing the schedule. `pause` and `remove`
   cancel runs that are queued but have not been submitted. To stop a run that has
-  been submitted, use `/stop head`. After canceling a queued one-time run, use `run`
+  been submitted, use `/stop LANE_ID`. This pauses the lane itself: ask HEAD to
+  resume that lane separately. After canceling a queued one-time run, use `run`
   or `edit` to schedule it again. `edit` affects runs queued from then on; already
   admitted runs keep the previous prompt.
 - Jobs do not run while the service is down. On restart, at most one missed
   occurrence is admitted per job. Recurring jobs skip overlapping occurrences while
-  a previous run is pending or in progress. `/stop head` also holds existing
-  schedules; resume the jobs you want individually with `/cron resume ID`. If the
-  outcome of a previous run is uncertain, check the original session and clear the
-  hold with `/resolve <run-id>` first. Registration, queue admission, and completion
+  a run is queued, active, awaiting approval, or uncertain. `/stop head` cancels
+  queued runs and holds future runs. Resume each schedule with `/cron resume ID`.
+  This does not replay a canceled run or interrupt a submitted lane run. If the
+  outcome of a lane run is uncertain, check the session and actual effects first.
+  Use `/resolve --lane <exact-run-id>` in the original conversation.
+  Registration, queue admission, and completion
   are distinct states.
 
 #### Reviewing New External PRs (`/cron pr-add`)
@@ -1861,7 +1875,7 @@ use `!` instead of `/`.
 | `/stop <lane-id>` | Pauses only the specified lane if it is registered with this instance and authorized. |
 | `/resolve [input-id]` | For a `submitted` HEAD input, verifies the exact original native-session evidence and settles it through the normal result path without replay if that evidence is conclusive; otherwise the input stays held. For an already `uncertain` input, explicitly cancels **one** so later HEAD work can proceed without claiming the original outcome. It never reruns the original task. |
 | `/resolve --stop <input-id>` | Stops only the exact running HEAD turn named by a live `/resolve` offer in the same conversation. It does not cancel later queued HEAD inputs or other lanes, and a stale offer, another conversation, or an input that is no longer that turn has no effect. |
-| `/resolve --lane <input-id>` | Explicitly cancels **one** exact `uncertain` input for the lane connected to the current conversation. It does not rerun the input, unpause the lane, or restart the Host. |
+| `/resolve --lane <input-id>` | Explicitly cancels **one** exact `uncertain` input for a lane tied to this conversation, including a dedicated cron lane. It does not rerun the input, unpause the lane, or restart the Host. |
 
 **Persistent dashboard:** In each allowed Discord server, the Gateway maintains
 one image-free `dashboard` message in its own private `sa-dashboard` channel.
