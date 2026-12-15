@@ -20,21 +20,19 @@ const evidenceReference = Type.Union([
   Type.Object({ kind: Type.Literal("tool"), toolCallId: nonempty }, { additionalProperties: false }),
 ]);
 const evidence = Type.Array(evidenceReference, { maxItems: 32 });
-const requiredEvidence = Type.Array(evidenceReference, { minItems: 1, maxItems: 32 });
 const waiting = Type.Union([
   Type.Object({ kind: Type.Union([Type.Literal("tool"), Type.Literal("approval"), Type.Literal("job")]),
     id: nonempty, target: nonempty }, { additionalProperties: false }),
   Type.Object({ kind: Type.Literal("dependency"), target: nonempty }, { additionalProperties: false }),
 ]);
-const summary = Type.String({ minLength: 1, maxLength: 4000, pattern: "\\S" });
-const parameters = Type.Union([
-  Type.Object({ status: Type.Literal("progress"), summary, evidence: requiredEvidence },
-    { additionalProperties: false }),
-  Type.Object({ status: Type.Literal("waiting"), summary, waiting, evidence: Type.Optional(evidence) },
-    { additionalProperties: false }),
-  Type.Object({ status: Type.Literal("resolved"), summary, waiting, evidence: requiredEvidence },
-    { additionalProperties: false }),
-]);
+// Providers require an object at the tool root. Enforce the status-dependent
+// fields at execution, before inspecting files, tools or the native journal.
+const parameters = Type.Object({
+  status: Type.Union([Type.Literal("progress"), Type.Literal("waiting"), Type.Literal("resolved")]),
+  summary: Type.String({ minLength: 1, maxLength: 4000, pattern: "\\S" }),
+  evidence: Type.Optional(evidence),
+  waiting: Type.Optional(waiting),
+}, { additionalProperties: false });
 // Resumed native journals can still contain retired board tools. They were never work evidence.
 const coordinationTool = (name: string) =>
   name === "lane_report" || name === RESULT_ATTACH_TOOL || name === "decision_ask" || name.startsWith("board_");
@@ -182,7 +180,11 @@ export default function laneExtension(pi: ExtensionAPI): void {
     parameters,
     async execute(id, params, _signal, _onUpdate, ctx) {
       if (ctx.agent.kind !== "main") throw new Error("Lane reporting is restricted to the root lane session");
-      if (!Value.Check(parameters, params)) throw new Error("Invalid lane report parameters");
+      if (!Value.Check(parameters, params)
+        || (params.status !== "waiting" && !params.evidence?.length)
+        || (params.status === "progress" ? Object.hasOwn(params, "waiting") : !params.waiting)) {
+        throw new Error("Invalid lane report parameters");
+      }
       const target = params.status === "waiting" ? params.waiting : undefined;
       if (target?.kind === "approval" && !approvals(ctx).has(target.id)) {
         throw new Error("Lane approval wait requires an observed pending native tool approval");
