@@ -1,6 +1,8 @@
 import { resolveJudge, type JudgeDeps } from "@oh-my-pi/pi-coding-agent/judgment/index";
+import { filterAvailableModelsByEnabledPatterns, getModelMatchPreferences, resolveModelScope, scopeAllowList } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { cfgDisabledProviders, cfgEnabledModels } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import type { ResolvedLanePreset } from "../contracts";
-import type { NativePresetManager } from "./native-presets";
+import { NativePresetManager } from "./native-presets";
 import { readNativeSettings } from "./native-settings";
 
 const rubric = {
@@ -10,13 +12,28 @@ const rubric = {
 };
 
 export function createLaneJudge({ settings: source, registry }: Pick<JudgeDeps, "settings" | "registry">,
-  presets: NativePresetManager) {
+  launchModels?: string[]) {
   const shutdown = new AbortController();
   const pending = new Set<Promise<unknown>>();
 
   async function choose(task: { title: string; brief: string; acceptance: readonly string[] },
     signal: AbortSignal, beforeDispatch: () => void) {
     signal.throwIfAborted();
+    // The registry's read-only settings don't reload in place. Use the current
+    // profile and overlays for both the chat scope and the stock Judge policy.
+    const settings = await readNativeSettings(source);
+    signal.throwIfAborted();
+    const disabled = new Set(cfgDisabledProviders.get(settings));
+    const models = registry.getAvailable().filter(model => !disabled.has(model.provider));
+    // As in OMP's roleModelCandidates, --models takes precedence. An explicit
+    // scope matching nothing must not fall back to the authenticated catalog.
+    const explicit = launchModels?.length ? scopeAllowList(await resolveModelScope(
+      launchModels, { getAvailable: kind => kind === "all" ? registry.getAvailable(kind) : models },
+      getModelMatchPreferences(settings), settings,
+    )) : undefined;
+    const presets = new NativePresetManager(settings, async () => models, provider => registry.hasConcreteAuth(provider),
+      (available, preview) => explicit ?? filterAvailableModelsByEnabledPatterns(
+        available, cfgEnabledModels.get(settings), settings, preview));
     const inspection = await presets.inspect();
     signal.throwIfAborted();
     // Existing OMP profiles use "middle". An explicit med entry takes precedence,
@@ -30,10 +47,6 @@ export function createLaneJudge({ settings: source, registry }: Pick<JudgeDeps, 
     }
     if (!available.length) throw new Error("No native OMP lane tier is available");
 
-    // Read-only settings do not reload in place. Keep launch overrides and let
-    // stock Judge enforce provider restrictions without an AGY session fallback.
-    const settings = await readNativeSettings(source);
-    signal.throwIfAborted();
     if (!settings.getModelRole("judge")?.split(",").some(selector => selector.trim()))
       throw new Error("Configure the native OMP judge role before automatic lane selection");
     const judge = resolveJudge({ settings, registry, purpose: "lane_preset" });

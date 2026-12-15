@@ -100,7 +100,7 @@ export async function createCoordinatorNative(config: Config, store: Pick<StoreP
     };
     const availableModels = async () => (await modelSnapshot()).models;
     const presets = new NativePresetManager(settings, availableModels, provider => registry.hasConcreteAuth(provider));
-    const laneJudge = createLaneJudge({ settings, registry }, presets);
+    const laneJudge = createLaneJudge({ settings, registry }, launch.models);
     const inspectModels = async (selectors?: readonly string[]) => {
       const head = options.head();
       const snapshot = await modelSnapshot(selectors?.filter(selector => !selector.startsWith("preset:")));

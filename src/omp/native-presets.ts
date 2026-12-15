@@ -67,6 +67,7 @@ export class NativePresetManager {
     private settings: Settings,
     private readonly availableModels: () => Promise<NativeModel[]>,
     private readonly hasConcreteAuth: (provider: string) => boolean,
+    private readonly scopeModels?: (available: NativeModel[], preview: Settings) => NativeModel[],
   ) {
     if (settings.overlayParent() || settings.mirrorState().derived) {
       throw new Error("Native presets require the persistent native base settings");
@@ -112,6 +113,9 @@ export class NativePresetManager {
     // precedence without changing the active session or persistent settings.
     const preview = this.settings.previewSessionModelPreset({ preset: name, roles: preset.modelRoles,
       defaultThinkingLevel: preset.defaultThinkingLevel ?? thinkingContext?.defaultThinkingLevel });
+    // Enabled-model aliases follow the preset's roles. Keep the SDK's marked
+    // allow-list intact through resolution, including any upstream route pins.
+    if (this.scopeModels) models = this.scopeModels(models, preview);
     const selector = preview.getModelRole("default");
     const resolved = selector ? resolveModelRoleValue(selector, models, {
       settings: this.settings, roleLookup: preview,

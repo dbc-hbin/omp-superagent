@@ -4446,8 +4446,10 @@ export class Superagent {
     const savedPlacement = this.store.getMeta(placementKey);
     const allocateDirectory = !!emptyLaneId && !savedPlacement && !existingBinding;
     if (input.engine === "omp" && !input.model) {
-      if (boundSource.target && boundSource.target !== "main" && existingBinding?.model) {
-        // A completed handoff already owns its model, including pre-upgrade receipts.
+      if (existingBinding) {
+        // A new request in an existing topic still belongs to its frozen selection.
+        if (existingBinding.engine === "agy" || !existingBinding.model)
+          throw new Error("The bound lane has no reusable OMP selection; inspect it before delegating");
         input = { ...input, model: existingBinding.model, modelPreset: existingBinding.modelPreset,
           modelPresetSnapshot: existingBinding.modelPresetSnapshot, modelReason: existingBinding.modelReason ?? undefined };
       } else {
