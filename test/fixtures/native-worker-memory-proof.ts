@@ -237,6 +237,14 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     expect(status && JSON.parse(status.value)).toMatchObject({ status: "synced", uncertain: 0 });
     expect(imported.all()).toHaveLength(3);
     succeeded = true;
+  } catch (error) {
+    // A busy Gateway can reject teardown and mask the original failure.
+    console.error("SSH memory proof failed before cleanup:", error);
+    if (ledger) {
+      console.error("Fixture inputs:", ledger.query("SELECT id, target, state FROM inputs ORDER BY sequence").all());
+      console.error("Fixture outputs:", ledger.query("SELECT id, state FROM outputs").all());
+    }
+    throw error;
   } finally {
     await writeFile(release, "", { mode: 0o600 });
     try {
