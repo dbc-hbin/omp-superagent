@@ -4,9 +4,7 @@ import type { PresetSyncOutcome } from "../omp/native-presets";
 const presetSyncIntervalMs = 120_000;
 const presetPollIntervalMs = 500;
 const presetSyncDebounceMs = 150;
-const presetSyncRetryBaseMs = 100;
-const presetSyncRetryMaxMs = 1_600;
-const presetSyncMaxRetries = 5;
+export const PRESET_RETRY_DELAYS_MS = [100, 200, 400, 800, 1_600] as const;
 
 export interface PresetRoleSyncAdapters {
   readonly syncPresetRoles?: (canWrite: () => boolean) => Promise<void | PresetSyncOutcome>;
@@ -127,9 +125,8 @@ export class PresetRoleSync {
         if (this.stopped) return;
         if (this.presetSyncDirty) {
           this.observe();
-        } else if (retryable && this.presetSyncRetryCount < presetSyncMaxRetries) {
-          const delay = Math.min(presetSyncRetryBaseMs * 2 ** this.presetSyncRetryCount, presetSyncRetryMaxMs);
-          this.presetSyncRetryCount++;
+        } else if (retryable && this.presetSyncRetryCount < PRESET_RETRY_DELAYS_MS.length) {
+          const delay = PRESET_RETRY_DELAYS_MS[this.presetSyncRetryCount++];
           this.presetSyncRetryTimer = setTimeout(() => {
             this.presetSyncRetryTimer = undefined;
             this.presetSyncDirty = true;

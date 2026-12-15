@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { Value } from "@sinclair/typebox/value";
 import { readSessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
@@ -17,7 +18,7 @@ import { codeHandledControl, headAdmissionCountsAsActivity, headHelp, headModelC
 import { contextStatus, fastModes, fastModeStatus, headStatus, isEffortLevel, nativeStatus, selectableEfforts } from "./native-status";
 import { renderDashboard } from "./dashboard";
 import type { PresenceAction } from "../contracts";
-import { deferredRecoveryCandidate, HEAD_MODEL_CONTROL, isRetiredScopeInput, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, routingConversation, validDiscordNameMessage, validDiscordPeerMessage, type HeadModelChange, type HeadPicker } from "../contracts";
+import { deferredRecoveryCandidate, HEAD_MODEL_CONTROL, isRetiredScopeInput, laneModelPickerRestoreKey, MODEL_PRESET_NAMES, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, routingConversation, validDiscordNameMessage, validDiscordPeerMessage, type HeadModelChange, type HeadPicker } from "../contracts";
 import { authorizeRoute, credentialEnvNames, DEFAULT_HEAD_IDLE_MS, type Config, hostPaths, privateDirectory } from "../config/config";
 import { DeliveryError } from "../messaging/delivery";
 import { answerModelLabel } from "../messaging/answer-model";
@@ -46,7 +47,7 @@ import { advertisedWorkflow, headWorkflow, ownerWorkflowRequest, workflowChoice,
 import { admitHeadSuperstack, advertisesSuperstack, headSuperstackTaskPrefix, headSuperstackTaskText, recordedHeadSuperstack,
   superstackBranchEnabled, superstackControlOutcome } from "./head-superstack";
 import type { NativePresetInspection } from "../omp/native-presets";
-import { PresetRoleSync, type PresetRoleSyncAdapters } from "./preset-sync";
+import { PRESET_RETRY_DELAYS_MS, PresetRoleSync, type PresetRoleSyncAdapters } from "./preset-sync";
 import type { WorkerMemorySyncStatus } from "../omp/worker-memory-notes";
 import type { HeadInitialization } from "../gateway/gateway-wire";
 import { repositoryRoot } from "../operator/repository";
@@ -1335,13 +1336,18 @@ export class Superagent {
     return encoded;
   }
 
-  private presetsComplete(inspection: NativePresetInspection): boolean {
-    return ["high", "middle", "low"].every(name => inspection.presets.some(preset =>
-      preset.name === name && preset.status === "valid" && preset.available));
+  private presetIssues(inspection: NativePresetInspection) {
+    return MODEL_PRESET_NAMES.flatMap(name => {
+      const preset = inspection.presets.find(item => item.name === name);
+      if (preset?.status === "valid" && preset.available) return [];
+      return [{ name, status: preset?.status === "valid" ? "unavailable" : preset?.status ?? "missing" }];
+    });
   }
 
   private async initializeHead(previous: string | null, preserveSelection: boolean): Promise<void> {
     const live = this.live.get("main")!;
+    const checking = this.initialization;
+    const current = () => this.current(live) && this.initialization === checking;
     const recovery = "Inspect /model preset list and the native head log/session. Repair native high/middle/low presets with the existing OMP preset tools, then restart the head to verify; no initializer is automatically replayed.";
     try {
       const sync = this.presetRoles.initialize(preserveSelection, {
@@ -1349,15 +1355,30 @@ export class Superagent {
         canWrite: () => this.current(live) && !this.restartFence() && !this.headStopping,
       });
       if (sync) await sync;
-      const inspection = await this.adapters.inspectPresets!();
+      if (!current()) return;
+      let inspection = await this.adapters.inspectPresets!();
+      let issues = this.presetIssues(inspection);
+      // A connected Host can still be populating its model catalog. Only
+      // repeat readback, never role sync, the setup turn or the restart.
+      for (const ms of PRESET_RETRY_DELAYS_MS) {
+        if (!issues.length || issues.some(issue => issue.status !== "unavailable")) break;
+        if (!current()) return;
+        await delay(ms, undefined, { signal: this.stopSignal.signal });
+        if (!current()) return;
+        inspection = await this.adapters.inspectPresets!();
+        issues = this.presetIssues(inspection);
+      }
+      if (!current()) return;
       const state = await this.state(live);
-      if (this.presetsComplete(inspection)) {
+      if (!current()) return;
+      if (!issues.length) {
         this.setInitialization({ sessionId: live.sessionId, state: "complete", detail: "Native readback verified available high/middle/low presets without a setup model turn." });
         return;
       }
+      const detail = `Native presets: ${issues.map(issue => `${issue.name} ${issue.status}`).join(", ")}.`;
       if (this.restartFence()) {
         this.setInitialization({ sessionId: live.sessionId, state: "blocked",
-          detail: "Restart recovery did not verify existing native presets. No initialization model turn was started while the service-wide restart fence is held." });
+          detail: `${detail} Restart held without starting an initialization model turn.` });
         return;
       }
       const prior = previous ? JSON.parse(previous) as HeadInitialization : undefined;
@@ -1366,7 +1387,7 @@ export class Superagent {
         this.setInitialization({ ...prior!, sessionId: live.sessionId,
           state: prior!.state === "running" || prior!.state === "checking" ? "uncertain"
             : prior!.state === "complete" ? "blocked" : prior!.state,
-          detail: `Earlier initialization did not leave verified presets. ${recovery}` });
+          detail: `${detail} ${recovery}` });
         return;
       }
       const idle = state.isSettled && !state.isStreaming && !state.isCompacting && !state.queuedMessageCount
@@ -1375,10 +1396,9 @@ export class Superagent {
         && !this.store.inputs("main").some(input => input.state === "submitted" || input.state === "uncertain")
         && !this.headStopping && !this.store.getMeta("head:stop-boundary");
       if (!idle || inspection.bootstrap.blocked.length || !inspection.availableModels.length
-        || inspection.presets.some(preset => ["high", "middle", "low"].includes(preset.name)
-          && preset.status === "valid" && !preset.available)) {
+        || issues.some(issue => issue.status === "unavailable")) {
         this.setInitialization({ sessionId: live.sessionId, state: "blocked",
-          detail: `Startup initialization requires an idle, unambiguous native head and unblocked available presets/candidates. Missing: ${inspection.bootstrap.missing.join(", ")}; blocked: ${inspection.bootstrap.blocked.join(", ")}. ${recovery}` });
+          detail: `${detail} Startup requires an idle, unambiguous native head and available candidates. ${recovery}` });
         return;
       }
       // Persist before the native effect. A lost acknowledgement, disconnect or
@@ -1399,7 +1419,7 @@ export class Superagent {
         this.setInitialization({ ...this.initialization!, state: "failed", detail: `Native input handling skipped the initialization model turn. ${recovery}` });
       }
     } catch (error) {
-      if (this.stopped) return;
+      if (!this.current(live) || this.initialization !== checking && !this.bootstrapActive) return;
       this.bootstrapActive = undefined;
       this.setInitialization({ ...this.initialization!, sessionId: live.sessionId,
         state: this.initialization?.requestId ? "uncertain" : "failed",
@@ -1417,7 +1437,7 @@ export class Superagent {
       const actual = await this.state(live);
       if (!this.bootstrapActive) return; // A priority stop/disconnect owns the outcome.
       const complete = this.bootstrapResult.status === "completed" && this.bootstrapResult.agentInvoked
-        && this.presetsComplete(inspection) && actual.isSettled && !actual.isStreaming
+        && !this.presetIssues(inspection).length && actual.isSettled && !actual.isStreaming
         && !actual.hasPendingAsyncWork && !actual.hasOwnedRunningWork && !actual.goal?.enabled
         && !actual.pendingUiRequests?.length && !actual.queuedMessageCount;
       this.setInitialization({ ...this.initialization!, state: complete ? "complete" : "failed",
@@ -6852,7 +6872,8 @@ export class Superagent {
       } else if (receipt.state === "failed" || receipt.state === "started" && this.initialization
         && !["checking", "running", "complete"].includes(this.initialization.state)) {
         this.saveRestart({ ...restart, state: "failed" });
-        this.restartResult(restart, "Gateway AND HEAD replacement readiness failed. The original session and request remain recorded; the service-wide restart fence stays held. Inspect native initialization/ownership; no restart or model turn was automatically replayed.");
+        const reason = receipt.state === "started" ? this.initialization!.detail : "Inspect native initialization/ownership.";
+        this.restartResult(restart, `Gateway AND HEAD replacement readiness failed. ${reason} The original session and request remain recorded; the service-wide restart fence stays held. No restart or model turn was automatically replayed.`);
       }
     })().finally(() => { this.restartReconciliation = undefined; });
     await this.restartReconciliation;
