@@ -45,9 +45,11 @@ function modelScope(flag: string | undefined): boolean | undefined {
 export function headModelCommand(command: HeadCommand): { selector: string; global: boolean; error?: string } {
   if (command.picker) return { selector: command.argument, global: true };
   if (!command.argument || command.argument === "list") return { selector: command.argument, global: false };
-  const [selector = "", flag, extra] = command.argument.split(/\s+/);
-  const global = modelScope(flag);
-  if (global === undefined || extra !== undefined || selector.startsWith("-") || !/^[^/]+\/.+$/.test(selector)) {
+  // Catalogue identities can contain whitespace. Only a flag starts a new argument.
+  const flagAt = command.argument.search(/\s-/);
+  const selector = flagAt < 0 ? command.argument : command.argument.slice(0, flagAt).trimEnd();
+  const global = modelScope(flagAt < 0 ? undefined : command.argument.slice(flagAt + 1));
+  if (global === undefined || selector.startsWith("-") || !/^[^/]+\/[\s\S]+$/.test(selector)) {
     return { selector, global: false, error: "Invalid model syntax. Use /model, /model list, or /model <exact provider/id> [--session|--global]." };
   }
   return { selector, global };

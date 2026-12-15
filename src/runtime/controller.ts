@@ -2074,19 +2074,39 @@ export class Superagent {
       const live = this.live.get(id);
       const active = live?.input;
       const run = live?.ownedRuns;
-      const changed = await this.selectLaneModel(input, operatorSource);
-      if (operatorSource || replay || this.isLaneRecoveryReport(sourceId)) return { changed };
-      if (input.steer) {
-        this.observationSource(sourceId, "A lane steering update");
-        const handoff = this.enqueueLaneMessage(id, input.steer, sourceId, undefined, null, fence);
-        return { changed, handoff };
+      const revisionId = `handoff:${sourceId}:${id}`;
+      if (input.steer && !replay) {
+        this.prepareLaneMessage(id, sourceId);
+        if (this.store.input(revisionId)) throw new Error("This source already delegated work to the lane");
       }
+      const changed = await this.selectLaneModel(input, operatorSource);
+      if (operatorSource || this.isLaneRecoveryReport(sourceId)) return { changed };
+      if (input.steer) {
+        // Model and work admission have distinct durable receipts. Never
+        // replay a missing revision into a later run after a lost response.
+        if (!replay) {
+          try {
+            this.observationSource(sourceId, "A lane steering update");
+            const handoff = this.enqueueLaneMessage(id, input.steer, sourceId, undefined, null, fence);
+            return { changed, handoff };
+          } catch (error) {
+            this.report(error);
+          }
+        }
+        const admitted = this.store.input(revisionId);
+        const matched = admitted?.target === id && admitted.text === input.steer
+          && this.store.getMeta(`handoff-source:${revisionId}`) === sourceId;
+        return { changed: { ...changed, steering: matched
+          ? { inputId: revisionId, state: admitted.state } : { state: "not_joined" } } };
+      }
+      if (replay) return { changed };
       // An ACP configuration update already targets the running session.
       // ACP session/prompt cannot guarantee a live-only join. Never send an
       // invented task there, or to older OMP Hosts without run attestation.
       if (!live || !active || live.input !== active || live.ownedRuns !== run || !this.current(live) || !input.model) return { changed };
       const state = changed.state;
-      if (!state || !("laneModelRun" in state) || state.laneModelRun === undefined || !state.isStreaming)
+      if (!state || !("laneModelRun" in state) || state.laneModelRun === undefined || !state.isStreaming
+        || !this.modelJoinMatches(active, sourceId))
         return { changed: { ...changed, steering: { state: "not_joined" } } };
       this.activeModelSource(this.requireLane(id), sourceId, live);
       this.store.setMeta(fence, active.id);
@@ -4670,8 +4690,7 @@ export class Superagent {
     };
   }
 
-  private enqueueLaneMessage(id: string, text: string, sourceId: string, choice?: WorkflowChoice, recovery: LaneRecoveryScope | null = null,
-    modelFence?: string): string {
+  private prepareLaneMessage(id: string, sourceId: string, choice?: WorkflowChoice, recovery: LaneRecoveryScope | null = null) {
     this.assertRestartOpen();
     const topicOwner = this.store.getMeta(`topic-owner:${sourceId}`);
     if (topicOwner && topicOwner !== id) throw new Error("Cannot move an admitted topic request to another lane");
@@ -4693,6 +4712,12 @@ export class Superagent {
     if (workflow && this.store.getMeta(`user-source:${sourceId}`) !== "true") {
       throw new Error("Workflow selection requires an original authorized user source, not internal data");
     }
+    return { original, lane, workflow, scopedOwner };
+  }
+
+  private enqueueLaneMessage(id: string, text: string, sourceId: string, choice?: WorkflowChoice, recovery: LaneRecoveryScope | null = null,
+    modelFence?: string): string {
+    const { original, lane, workflow, scopedOwner } = this.prepareLaneMessage(id, sourceId, choice, recovery);
     const handoffId = `handoff:${sourceId}:${id}`;
     if (sourceId.startsWith(intakeWorkPrefix)) {
       const round = this.prReviews.laneRound(id);
@@ -5758,10 +5783,10 @@ export class Superagent {
       if (this.stopped || this.restartFence() || beforeLaunch.generation !== lane.generation
         || (beforeLaunch.workState !== "open" && !modelReadback && !restoringResumed(beforeLaunch.workState))) return null;
       scopedReadback?.assertSelected(beforeLaunch);
-      const presetLaunch = explicitRetry?.preset && explicitRetry.snapshot
-        ? { model: explicitRetry.model, name: explicitRetry.preset, snapshot: explicitRetry.snapshot }
-        : !modelReadback && !pendingModelChange && lane.model && lane.modelPreset && lane.modelPresetSnapshot
-          ? { model: lane.model, name: lane.modelPreset, snapshot: lane.modelPresetSnapshot } : null;
+      // An explicit launch preset mutates the native session. Restore the
+      // transcript alone until performModelChange verifies the pending intent.
+      const presetLaunch = !modelReadback && !pendingModelChange && lane.model && lane.modelPreset && lane.modelPresetSnapshot
+        ? { model: lane.model, name: lane.modelPreset, snapshot: lane.modelPresetSnapshot } : null;
       const launch = {
         ...(presetLaunch
           ? { model: laneModelArgument(presetLaunch.model), modelPreset: { name: presetLaunch.name, preset: structuredClone(presetLaunch.snapshot) } }
@@ -8877,6 +8902,19 @@ export class Superagent {
       }
     } else return this.laneSteerMatches(live.id, owner, input);
     return true;
+  }
+
+  private modelJoinMatches(owner: InputRecord, sourceId: string): boolean {
+    const topic = this.store.topicDelivery(owner.id);
+    const activeId = this.store.getMeta(`handoff-source:${owner.id}`);
+    const active = topic?.source ?? (activeId && this.store.input(activeId));
+    const source = this.store.input(sourceId);
+    if (!source || !active || active.state === "cancelled" || active.state === "uncertain"
+      || this.store.getMeta(`user-source:${active.id}`) !== "true") return false;
+    const reply = topic?.route ?? this.store.laneReplyRoute(owner, active);
+    return routeKey(reply) === routeKey(source.route)
+      || routeKey(reply) === routeKey(owner.route) && nativeWorkThread(reply) && reply.topicId === undefined
+        && routeKey(source.route) === routeKey({ ...reply, threadId: null });
   }
 
   private laneSteerMatches(id: string, owner: InputRecord, input: InputRecord): boolean {

@@ -1906,11 +1906,19 @@ export class Store {
             || !pending || typeof pending !== "object" || !("native" in pending) || pending.native !== true
             || !("preset" in pending) || pending.preset !== null
             || !("model" in pending) || !isLaneModel(pending.model)
-            || selected.provider !== pending.model.provider || selected.option !== laneModelArgument(pending.model)
-            || !("operator" in pending) || !pending.operator || typeof pending.operator !== "object"
-            || !("route" in pending.operator) || pending.operator.route !== routeKey(source.route)
-            || !("sessionId" in pending.operator) || pending.operator.sessionId !== lane.sessionId) {
-            throw new Error("Model picker restore requires an exact pending operator selection on the original route and session");
+            || selected.provider !== pending.model.provider || selected.option !== laneModelArgument(pending.model)) {
+            throw new Error("Model picker restore requires the exact pending native model");
+          }
+          if ("operator" in pending) {
+            if (!pending.operator || typeof pending.operator !== "object"
+              || !("route" in pending.operator) || pending.operator.route !== routeKey(source.route)
+              || !("sessionId" in pending.operator) || pending.operator.sessionId !== lane.sessionId)
+              throw new Error("Model picker restore requires an exact pending operator selection on the original route and session");
+          } else if (!("sourceId" in pending) || typeof pending.sourceId !== "string" || pending.sourceId === source.id
+            || !("sessionId" in pending) || pending.sessionId !== lane.sessionId
+            || !("generation" in pending) || pending.generation !== lane.generation
+            || !("observedSettings" in pending) || !pending.observedSettings) {
+            throw new Error("Manager model recovery requires a fresh choice for the original session and generation");
           }
         }
       }
