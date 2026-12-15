@@ -2432,7 +2432,7 @@ export class Superagent {
     if (this.restartFence()) return this.state(live);
     let selectionVersion = live.modelSelectionVersion;
     const assertCurrentSelection = () => {
-      if (!this.current(live) || this.modelChanges.has(live.id) || selectionVersion !== live.modelSelectionVersion)
+      if (live.releasing || !this.current(live) || this.modelChanges.has(live.id) || selectionVersion !== live.modelSelectionVersion)
         throw new SupersededLaneModelCheck(live.id);
     };
     try {
@@ -5678,16 +5678,21 @@ export class Superagent {
     let state: RuntimeState | null = null;
     let stateError: string | null = null;
     if (live) {
+      // A closing Host still owns its slot until verified exit, but its
+      // disconnect is not evidence of model drift. Recheck after each await.
+      const readable = () => !live.releasing && this.current(live);
       try {
-        // If only model validation failed, still return the verified native state.
-        state = !checkModel || this.remoteShutdownPending(lane) ? await this.state(live)
-          : await this.checkLaneModel(live).catch(error => {
+        if (readable() && checkModel && !this.remoteShutdownPending(lane)) {
+          state = await this.checkLaneModel(live).catch(error => {
             // An old response is not drift. If its superseding operation has
             // finished, validate fresh evidence; never wait on the model queue.
-            if (error instanceof SupersededLaneModelCheck && this.current(live) && !this.modelChanges.has(id))
-              return this.checkLaneModel(live).catch(() => this.state(live));
-            return this.state(live);
+            if (error instanceof SupersededLaneModelCheck && readable() && !this.modelChanges.has(id))
+              return this.checkLaneModel(live).catch(() => null);
+            return null;
           });
+        }
+        // If only model validation failed, still return the verified native state.
+        if (!state && readable()) state = await this.state(live);
       } catch {
         stateError = "Native lane state is unavailable or its identity is unverified.";
       }
