@@ -378,10 +378,16 @@ impl Context {
             return Ok(fresh);
         }
         if fresh && let Some(id) = message_id {
-            let target = json!({"route":route, "messageId":id});
+            let mut target = json!({"route":route, "messageId":id});
+            if self.platform == "discord" {
+                target["inputId"] = event["input"]["id"].clone();
+            }
+            // Register before spawning so a fast answer cannot retire this
+            // message's queue while its receipt is still waiting to run.
+            let queue = hub.activity_queue(&target);
             let owner = Arc::clone(&hub);
             hub.reactions.spawn(async move {
-                if owner.activity(&target, "received").await.is_err() {
+                if owner.activity(&target, "received", queue).await.is_err() {
                     eprintln!("Gateway message receipt reaction failed");
                 }
             });
@@ -391,12 +397,24 @@ impl Context {
     }
 }
 
+#[derive(Default)]
+struct ActivityState {
+    thinking: bool,
+    answered: Option<String>,
+}
+
+struct ActivityQueue {
+    key: String,
+    entry: Arc<AsyncMutex<ActivityState>>,
+}
+
 pub struct Hub {
     adapters: Vec<(&'static str, Box<dyn Adapter>)>,
     pub ready: watch::Sender<bool>,
     pub changed: Arc<Notify>,
     started: AtomicBool,
-    activity: Mutex<HashMap<String, Arc<AsyncMutex<bool>>>>,
+    store: Arc<Store>,
+    activity: Mutex<HashMap<String, Arc<AsyncMutex<ActivityState>>>>,
     reactions: TaskTracker,
     pub(crate) rooms: Arc<Rooms>,
 }
@@ -463,6 +481,7 @@ impl Hub {
             ready,
             changed: Arc::new(Notify::new()),
             started: AtomicBool::new(false),
+            store,
             activity: Mutex::default(),
             reactions: TaskTracker::new(),
             rooms,
@@ -513,10 +532,9 @@ impl Hub {
     pub(crate) fn dashboard(&self, text: &str) -> Result<(), EffectError> {
         self.for_route(&json!({"platform": "discord"}))?.dashboard(text)
     }
-    async fn activity(&self, message: &Value, state: &str) -> Result<Value, EffectError> {
+    fn activity_queue(&self, message: &Value) -> Result<ActivityQueue, EffectError> {
         let route = &message["route"];
         self.rooms.owner_route(route)?;
-        let adapter = self.for_route(route)?;
         let key = serde_json::to_string(&[
             &route["platform"],
             &route["accountId"],
@@ -534,21 +552,52 @@ impl Hub {
             .entry(key.clone())
             .or_default()
             .clone();
-        let mut thinking = entry.lock().await;
-        if matches!(state, "received" | "answered") && *thinking {
-            return Ok(Value::Null);
-        }
-        match state {
-            "thinking" => *thinking = true,
-            "idle" => *thinking = false,
-            "received" => (),
-            "answered" if route["platform"] == "discord" => (),
-            _ => return Err(EffectError::rejected("Unknown activity")),
-        }
-        let result = adapter
-            .effect("setActivity", &[message.clone(), json!(state)])
-            .await;
-        if !*thinking {
+        Ok(ActivityQueue { key, entry })
+    }
+
+    async fn activity(
+        &self,
+        message: &Value,
+        state: &str,
+        queue: Result<ActivityQueue, EffectError>,
+    ) -> Result<Value, EffectError> {
+        let ActivityQueue { key, entry } = queue?;
+        let mut current = entry.lock().await;
+        let route = &message["route"];
+        let result = async {
+            let adapter = self.for_route(route)?;
+            let discord = route["platform"] == "discord";
+            let input = message["inputId"].as_str();
+            let edit = discord && input.is_some_and(|id| id.contains(":edit:"));
+            match state {
+                "thinking" => current.thinking = true,
+                "idle" => current.thinking = false,
+                "answered" if current.thinking && discord => return Ok(Value::Null),
+                // Thinking spans revisions. Only a fresh edit must replace
+                // the previous answer while work is still active.
+                "received" if current.thinking && !edit => return Ok(Value::Null),
+                "received" | "answered" if discord => {
+                    if state == "received" && input.is_some() && current.answered.as_deref() == input {
+                        return Ok(Value::Null);
+                    }
+                    if !self.store.discord_activity_current(message)
+                        .map_err(|_| EffectError::uncertain("Discord revision unavailable"))?
+                    {
+                        return Ok(Value::Null);
+                    }
+                }
+                "received" => (),
+                _ => return Err(EffectError::rejected("Unknown activity")),
+            }
+            let result = adapter
+                .effect("setActivity", &[message.clone(), json!(state)])
+                .await?;
+            if state == "answered" {
+                current.answered = input.map(str::to_owned);
+            }
+            Ok(result)
+        }.await;
+        if !current.thinking {
             let mut queues = self
                 .activity
                 .lock()
@@ -616,9 +665,9 @@ impl Hub {
         let route = self.authorize_effect(op, args)?;
         match op {
             "setActivity" => {
-                return self
-                    .activity(&args[0], args.get(1).and_then(Value::as_str).unwrap_or(""))
-                    .await;
+                let queue = self.activity_queue(&args[0]);
+                let state = args.get(1).and_then(Value::as_str).unwrap_or("");
+                return self.activity(&args[0], state, queue).await;
             }
             "assertRoute" | "assertDashboard" if !self.started.load(Ordering::Acquire) => {
                 return Err(EffectError::rejected("Messenger not ready"));

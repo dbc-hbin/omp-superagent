@@ -390,6 +390,34 @@ impl Store {
         bail!("Gateway ingress identity conflict")
     }
 
+    /// A late completion may arrive after the activity queue has drained or
+    /// the Gateway has restarted. Compare against durable edits, not the last
+    /// reaction. History can also have gone straight to HEAD.
+    pub(crate) fn discord_activity_current(&self, message: &Value) -> Result<bool> {
+        let account = string(&message["route"], "accountId")?;
+        let id = string(message, "messageId")?;
+        ensure!(account.bytes().chain(id.bytes()).all(|b| b.is_ascii_digit()), "Invalid Discord identity");
+        let edits = format!("discord:{account}:{id}:edit:*");
+        let db = self.db()?;
+        let mut latest = db.query_row(
+            "SELECT json_extract(data,'$.input.id'), json_extract(data,'$.input.receivedAt')
+             FROM gateway_events WHERE identity GLOB ?
+             ORDER BY 2 DESC, sequence DESC LIMIT 1",
+            [format!("message:{edits}")],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        ).optional()?;
+        if has_head_inputs(&db)? && let Some(head) = db.query_row(
+            "SELECT inputs.id, json_extract(inputs.data,'$.receivedAt') FROM inputs
+             JOIN metadata ON metadata.key='user-source:'||inputs.id AND metadata.value='true'
+             WHERE inputs.id GLOB ? ORDER BY 2 DESC, inputs.sequence DESC LIMIT 1",
+            [edits],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        ).optional()? && latest.as_ref().is_none_or(|live| head.1 > live.1) {
+            latest = Some(head);
+        }
+        Ok(latest.is_none_or(|(input, _)| message["inputId"] == input))
+    }
+
     /// Recover the original admitted representation, not a new policy
     /// projection of that source. History is delivered directly to the head,
     /// so some sources have a head receipt but no Gateway event.
@@ -647,13 +675,16 @@ pub(super) fn recorded_event(db: &Connection, key: &str) -> Result<Option<Value>
     Ok(data.map(|data| serde_json::from_str(&data)).transpose()?)
 }
 
-fn recorded_owner_input(db: &Connection, id: &str) -> Result<Option<Value>> {
-    let has_head: bool = db.query_row(
+fn has_head_inputs(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='inputs' AND type='table')",
         [],
         |row| row.get(0),
-    )?;
-    if !has_head {
+    )?)
+}
+
+fn recorded_owner_input(db: &Connection, id: &str) -> Result<Option<Value>> {
+    if !has_head_inputs(db)? {
         return Ok(None);
     }
     let data = db.query_row(

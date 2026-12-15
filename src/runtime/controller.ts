@@ -2998,7 +2998,8 @@ export class Superagent {
     if (!this.messenger.setActivity || state === "thinking" && this.stopped || input.id.startsWith(laneDecisionReview)) return;
     const source = this.store.ownerSource(input.id);
     if (!source || source.messageId === null) return;
-    const message = { route: source.route, messageId: source.messageId };
+    const message = { route: source.route, messageId: source.messageId,
+      ...(state === "answered" ? { inputId: source.id } : {}) };
     const key = JSON.stringify([physicalRouteKey(source.route), source.messageId]);
     const previouslyThinking = [...this.activeReactions.values()].includes(key);
     if (state === "answered") {

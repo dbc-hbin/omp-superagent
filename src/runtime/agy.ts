@@ -319,8 +319,9 @@ export class AgyRuntime {
   private finish(live: AgyLive, result: AgyPromptResult): void {
     if (!live.input || !this.current(live) || result.sessionId !== live.sessionId) return;
     const owner = live.input;
+    const cohort = [...live.admitted.values()];
     const accepted = new Set(result.acceptedSourceIds);
-    if ([...live.admitted.values()].some(({ input }) => !accepted.has(input.id))) {
+    if (cohort.some(({ input }) => !accepted.has(input.id))) {
       this.fail(live, new Error("An ACP request did not receive a terminal acknowledgement"));
       return;
     }
@@ -331,18 +332,22 @@ export class AgyRuntime {
         const intent = JSON.parse(this.store.getMeta(`head:model-request:${owner.id}`) ?? "null");
         if (intent?.model?.provider === "agy" && typeof intent.model.id === "string" && intent.model.id
           && typeof intent.sourceId === "string" && this.store.ownerSource(intent.sourceId)?.id === intent.sourceId
-          && [...live.admitted.values()].some(({ input }) => input.id === intent.sourceId && accepted.has(input.id)
+          && cohort.some(({ input }) => input.id === intent.sourceId
             && (this.activeSource(input) || this.store.input(input.id)?.state === "done"))) headModel = intent;
       } catch { /* A malformed model request cannot authorize a configuration change. */ }
     }
-    const cohort = [...live.admitted.values()];
+    const headFollowups: string[] = [];
+    const sharedAnswer = live.id === "main" && owner.route.platform === "discord"
+      && result.stopReason === "end_turn" && result.text.trim().length > 0;
     for (const { input } of [...cohort.filter(entry => entry.input.id !== owner.id), ...cohort.filter(entry => entry.input.id === owner.id)]) {
       const withdrawn = cancelled || this.store.input(input.id)?.state === "cancelled" || this.store.ownerSource(input.id)?.state === "cancelled";
-      this.store.settle(input.id, withdrawn ? "cancelled" : "done", !withdrawn && input.id === owner.id ? {
+      const settled = this.store.settle(input.id, withdrawn ? "cancelled" : "done", !withdrawn && input.id === owner.id ? {
         id: `${input.id}:answer`, text: result.text || "AGY 작업이 종료되었습니다. 공개 답변 내용은 없습니다.",
         ...(live.id === "main" ? { answerModel: answerModelLabel("agy", result.model ? { provider: "agy", id: result.model } : null,
           result.thoughtLevel) } : {}),
+        ...(headFollowups.length ? { headFollowups } : {}),
       } : undefined, input.id === owner.id && !withdrawn ? headModel : undefined);
+      if (sharedAnswer && settled && !withdrawn && input.id !== owner.id) headFollowups.push(input.id);
       this.store.setMeta(`agy:request:${input.id}:terminal`, JSON.stringify({ sessionId: live.sessionId,
         stopReason: result.stopReason, turnId: result.turnId, at: Date.now() }));
     }

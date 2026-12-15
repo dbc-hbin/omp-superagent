@@ -81,6 +81,7 @@ fn model_subtext(label: &str) -> String {
 pub(super) struct MessageReference {
     route: Route,
     message_id: String,
+    input_id: Option<String>,
     #[serde(default)]
     require_existing: bool,
 }
@@ -341,6 +342,13 @@ impl State {
         const THOUGHT: &str = "%F0%9F%92%AD";
         const CHECK: &str = "%E2%9C%85";
         let (method, emoji) = match activity {
+            Activity::Received if source.input_id.as_deref().is_some_and(|id| id.contains(":edit:")) => {
+                // The old answer no longer describes the message. Still try
+                // to show receipt if removing our previous check fails.
+                let cleared = self.rest.empty(reaction(Method::Delete, CHECK)).await;
+                let received = self.rest.empty(reaction(Method::Put, EYES)).await;
+                return cleared.and(received);
+            }
             Activity::Received => (Method::Put, EYES),
             Activity::Thinking => (Method::Put, THOUGHT),
             Activity::Idle => (Method::Delete, THOUGHT),
