@@ -35,6 +35,7 @@ an OMP facility; cross-engine reports and steering use the shared coordinator.
 | Owner action | Behavior |
 | --- | --- |
 | `/head omp` or `/head agy` | Queue a HEAD engine change until the current HEAD is idle and its work is unambiguous |
+| `/reset` | Stop the current AGY HEAD turn and start a fresh conversation without restarting the Gateway or its lanes. OMP HEAD refuses this command. |
 | Ordinary owner message | Send work to HEAD with its original whitespace; no `/head` prefix |
 | Ordinary message in a lane thread | Reach HEAD, which can steer the bound lane and report its progress |
 | New lane with no engine selection | Use OMP, whichever engine HEAD uses |
@@ -140,6 +141,17 @@ The coordinator's event connection survives native HEAD retirement.
 `head:omp:sessionId` and `head:agy:sessionId` preserve each engine's conversation;
 `main:sessionFile` remains strictly an OMP journal path. Lanes retain their
 existing engine, native session, generation and workspace across a HEAD switch.
+
+Only a new owner `/reset` can replace the AGY conversation. The coordinator
+records the request before stopping work, verifies native cancellation and
+process exit, then opens a new ACP session. It commits the new session ID,
+epoch, history boundary and reply together. Failure keeps the old binding.
+An exit timeout keeps the process slot occupied but unavailable until exit is
+confirmed. Reattachment must use the recorded session. Reset withdraws earlier
+queued chat, not lane reports, schedules or watches. It does not advance the
+global HEAD stop boundary or release an existing hold.
+The prior conversation and shared memory remain available. The automatic
+cross-engine excerpt excludes exchanges before the reset.
 
 When the latest prior answer in the same route came from the other HEAD engine,
 the next owner request includes up to six canonical owner–HEAD exchanges from

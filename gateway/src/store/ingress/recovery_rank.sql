@@ -15,6 +15,10 @@ CASE
     AND (
       trim(json_extract(data,'$.input.text'), {whitespace}) IN ('/restart','/stop')
       OR (
+        json_type(data,'$.resetCommand')='true'
+        AND trim(json_extract(data,'$.input.text'), {whitespace})='/reset'
+      )
+      OR (
         substr(ltrim(json_extract(data,'$.input.text'), {whitespace}),1,5)='/stop'
         AND trim(substr(ltrim(json_extract(data,'$.input.text'), {whitespace}),6,1), {whitespace})=''
         AND trim(substr(ltrim(json_extract(data,'$.input.text'), {whitespace}),6), {whitespace})='head'

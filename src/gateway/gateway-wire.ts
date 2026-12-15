@@ -56,7 +56,7 @@ export type GatewayStatus = {
 
 export type GatewayEvent =
   | { readonly kind: "dashboard-refresh"; readonly interactionId: string }
-  | { readonly kind: "message"; readonly input: Inbound; readonly historyDeferred?: true }
+  | { readonly kind: "message"; readonly input: Inbound; readonly historyDeferred?: true; readonly resetCommand?: true }
   | { readonly kind: "discord-name-message"; readonly input: Inbound & { readonly discordNameAddressed: true }; readonly historyDeferred?: true }
   | { readonly kind: "discord-peer-message"; readonly input: Inbound & { readonly discordPeerBotId: string }; readonly historyDeferred?: true }
   | { readonly kind: "group"; readonly request: GroupRequest }

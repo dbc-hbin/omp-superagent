@@ -229,7 +229,9 @@ deduplicates the original event and any distinct edit revision. A permanent deni
 may be recorded as rejected; handler, store or transport failures do not turn an
 unresolved event into a denial. Preserve pending order and recover connectivity
 with bounded backoff. A held event does not block the initial approval recovery
-barrier or selected priority owner controls (`/restart`, `/stop`, `/stop head`).
+barrier or selected priority owner controls (`/restart`, `/stop`, `/stop head`,
+and a fresh `/reset`). Only the Gateway's original admission can mark a reset
+command. History, deferred messages and older unmarked receipts cannot reset HEAD.
 During a hold the Gateway selects the barrier first, otherwise the earliest
 eligible control, without reading ordinary message bodies. Ordinary intake
 keeps its order. After the first approval barrier, a head outage

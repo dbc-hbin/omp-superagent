@@ -174,7 +174,9 @@ export class AgyRuntime {
     const lane = id === "main" ? null : this.store.lane(id);
     if (id !== "main" && (!lane || lane.engine !== "agy" || lane.generation !== generation || lane.cwd !== cwd
       || sessionId && lane.sessionId && sessionId !== lane.sessionId)) throw new Error("AGY lane ownership changed before startup");
-    sessionId ??= lane?.sessionId ?? (id === "main" ? this.store.getMeta("head:agy:sessionId") : null) ?? undefined;
+    // HEAD callers pass the recorded session explicitly when resuming. An
+    // omitted HEAD id requests session/new without dropping the old binding.
+    sessionId ??= lane?.sessionId ?? undefined;
     if (!sessionId) {
       const held = this.configurationIntent(id);
       if (held?.[1] === generation) sessionId = held[0];

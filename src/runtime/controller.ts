@@ -573,7 +573,7 @@ export class Superagent {
   ) {
     this.activeLaneReviewId = store.getMeta("main:active-lane-recovery") || undefined;
     this.history = new MessengerHistory(config, store, (route, cursor, sequence) => messenger.fetchAfter(route, cursor, sequence),
-      input => input.discordPeerBotId !== undefined ? this.receiveDiscordPeer(input) : this.receive(input),
+      input => input.discordPeerBotId !== undefined ? this.receiveDiscordPeer(input) : this.receive(input, "history"),
       this.stopSignal.signal, report);
     this.routingDrain = new DeferredRoutingDrain(store.deferredRouting, {
       stopped: () => this.stopped,
@@ -583,7 +583,7 @@ export class Superagent {
       admit: id => this.intake(() => {
         const input = store.deferredRouting.input(id);
         if (!input) throw new Error(`Deferred receipt ${id} disappeared before admission`);
-        return this.admit(input, true);
+        return this.admit(input, "deferred");
       }),
       report,
       background: task => this.background(task),
@@ -1085,7 +1085,9 @@ export class Superagent {
         }
       }
       for (const pending of this.store.inputs("main", "pending")) {
-        if (this.deferredLaneResumeStopped(pending)) this.store.settle(pending.id, "cancelled");
+        if (this.deferredLaneResumeStopped(pending)
+          || this.store.getMeta(`head:reset-deferred:${pending.id}`) && this.shouldCancelDeferredHead(pending))
+          this.store.settle(pending.id, "cancelled");
       }
       for (const input of this.store.inputs(undefined, "submitted")) {
         if (recovered.has(input.id)) continue;
@@ -3321,10 +3323,10 @@ export class Superagent {
    * routed afterwards. Later inputs of the same conversation queue behind it so
    * none overtakes an earlier one whose routing is still pending.
    */
-  async receive(input: Inbound): Promise<void> {
+  async receive(input: Inbound, origin: "live" | "history" = "live"): Promise<void> {
     if (input.discordPeerBotId !== undefined)
       throw new DeliveryError("Discord peer provenance requires a peer receipt", "rejected");
-    await this.receiveMessage(input);
+    await this.receiveMessage(input, origin);
   }
 
   private async receiveDiscordPeer(input: Inbound): Promise<void> {
@@ -3332,7 +3334,7 @@ export class Superagent {
     await this.receiveMessage(input);
   }
 
-  private async receiveMessage(input: Inbound): Promise<void> {
+  private async receiveMessage(input: Inbound, origin: "live" | "history" = "live"): Promise<void> {
     const intake = this.intakeInput(input);
     const queue = this.store.deferredRouting;
     if (queue.reconcile(input)) return;
@@ -3342,7 +3344,7 @@ export class Superagent {
     const bypass = recovery?.priority === "immediate" || recovery?.priority === "retry" && this.routingDrain.blocked(conversation);
     if (waiting ? bypass || this.store.input(input.id) !== null
       : intake.discordPeerBotId !== undefined || this.routingIntent(intake).query === null && !this.awaitingSlackChoiceReceipt(intake)) {
-      await this.admit(input);
+      await this.admit(input, origin);
       return;
     }
     queue.enqueue(input);
@@ -3519,7 +3521,7 @@ export class Superagent {
     return { placement, commandBlocked, editEvent, headAddressed, request, historyText, replyRoute, replyId, discordEdit, slackEdit, slackChoice, query };
   }
 
-  private async admit(original: Inbound, deferred = false): Promise<void> {
+  private async admit(original: Inbound, origin: "live" | "history" | "deferred"): Promise<void> {
     let input = this.intakeInput(original);
     if (input.discordPeerBotId !== undefined) {
       // This is work on the original physical route, not authority to select a
@@ -3562,7 +3564,7 @@ export class Superagent {
       if (this.stopped) throw new Error("Controller stopped during historical topic search");
       this.authorized(input.route);
       // Carry forward any signed attachment URL refresh received during the lookup.
-      const latestQueued = deferred ? this.store.deferredRouting.input(input.id) : null;
+      const latestQueued = origin === "deferred" ? this.store.deferredRouting.input(input.id) : null;
       if (latestQueued) input = { ...input, attachments: latestQueued.attachments };
     }
     const existing = this.store.input(input.id);
@@ -3857,6 +3859,11 @@ export class Superagent {
     }
     const command = commandBlocked ? "" : input.text.trim();
     const control = this.headCommand(this.store.input(input.id)!);
+    if (control?.name === "reset" && origin === "live") {
+      this.beginAgyReset(this.store.input(input.id)!, control);
+      this.wakeOutputs(input.route);
+      return;
+    }
     if (control?.name === "cron") {
       this.cronControl(input.id, control.argument);
       this.wakeOutputs(input.route);
@@ -6195,7 +6202,7 @@ export class Superagent {
 
   private admitRestart(input: InputRecord, command: HeadCommand): boolean {
     if (this.store.getMeta(`head:restart:${input.id}`)) return false;
-    if (this.agy.updateBusy()
+    if (this.engineSwitch || this.agy.updateBusy()
       || this.store.inputs(undefined, "uncertain").some(held => held.target && held.target !== "main" && this.store.lane(held.target)?.engine === "agy")) {
       this.controlReply(input, "AGY 작업이 실행 중이거나 결과 확인을 기다리고 있어 Gateway 재시작을 적용하지 않았습니다. 해당 작업을 먼저 정리해 주세요.", "cancelled");
       return false;
@@ -7103,6 +7110,7 @@ export class Superagent {
   }
 
   private deferredStoppedByBoundary(id: string): boolean {
+    if (this.store.getMeta(`head:reset-deferred:${id}`)) return true;
     const raw = this.store.getMeta("head:stop-boundary");
     if (!raw) return false;
     const boundary = JSON.parse(raw) as { deferredStoppedIds?: string[] };
@@ -7120,6 +7128,75 @@ export class Superagent {
 
   private earlierDeferredLaneStops(resumeId: string): readonly string[] {
     return JSON.parse(this.store.getMeta(`lane:resume-after-stop:${resumeId}`) ?? "[]") as string[];
+  }
+
+  private beginAgyReset(input: InputRecord, command: HeadCommand): void {
+    const unverifiedSlack = input.route.platform === "slack" && (input.unresolvedReply
+      || (input.messageId === null ? !input.invocationId : !input.slackVerifiedRoutingBody));
+    if (command.argument || command.picker || messengerEdit(input) || input.attachments.length || unverifiedSlack || !matchesWrittenCommand(input)) {
+      this.controlReply(input, "새 메시지로 인수 없이 /reset을 보내 주세요. 기존 작업은 유지했습니다.", "cancelled");
+      return;
+    }
+    if (this.headEngine() !== "agy") {
+      this.controlReply(input, "/reset은 AGY HEAD 전용입니다. OMP 세션은 변경하지 않았습니다.", "cancelled");
+      return;
+    }
+    const head = this.agy.live.get("main");
+    if (!head || !this.agy.current(head) || this.store.getMeta("head:agy:sessionId") !== head.sessionId
+      || this.engineSwitch || this.headReattaching || this.headStopping || this.restartFence() || this.headRotationHeld()
+      || this.store.getMeta("agy:config-hold:main") || this.store.getMeta("head:engine-request")
+      || this.store.hasInput("main", "uncertain") || this.store.approvals("main").length
+      || this.store.inputs("main", "submitted").some(item => !item.requestId || !head.admitted.has(item.requestId))) {
+      this.controlReply(input, "AGY HEAD의 연결, 진행 중인 제어 작업 또는 미확정 요청을 먼저 확인해 주세요. 초기화하지 않았습니다.", "cancelled");
+      return;
+    }
+    // A conversation reset withdraws earlier chat, not scheduler receipts,
+    // lane reports, approvals or watches. ACP settles its own running cohort.
+    const withdraw: string[] = [];
+    for (const earlier of this.store.inputs("main", "pending")) {
+      if (earlier.id === input.id) break;
+      if ((earlier.discordPeerBotId !== undefined || this.store.getMeta(`user-source:${earlier.id}`) === "true")
+        && !this.controls.has(earlier.id) && this.shouldCancelDeferredHead(earlier)) withdraw.push(earlier.id);
+    }
+    if (!this.store.submitAgyHeadReset(input.id, `sg-reset-${key(input.id)}`, head.generation, withdraw)) return;
+    this.headStopping++;
+    this.engineSwitch = this.resetAgyHead(input, head).finally(() => {
+      this.engineSwitch = undefined;
+      this.headStopping--;
+      this.wakeOutputs();
+      if (!this.stopped) this.background(this.kick());
+    });
+    this.background(this.engineSwitch);
+  }
+
+  private async resetAgyHead(input: InputRecord, head: AgyLive): Promise<void> {
+    const boundary = this.store.getMeta("head:stop-boundary");
+    const operatorStop = this.store.getMeta("gateway:operator-stop");
+    const current = () => !this.stopped && this.store.getMeta("head:stop-boundary") === boundary
+      && this.store.getMeta("gateway:operator-stop") === operatorStop
+      && this.store.input(input.id)?.state === "submitted" && !this.restartFence() && !this.store.hasInput("main", "uncertain");
+    let fresh: AgyLive | undefined;
+    try {
+      if (head.input || head.driver.busy) await this.agy.cancel("main");
+      if (!current() || !this.agy.current(head) || head.driver.busy || head.input || head.admitted.size)
+        throw new Error("AGY HEAD cancellation or ownership was not confirmed");
+      await this.agy.close("main", true);
+      if (!current()) throw new Error("AGY HEAD reset was superseded");
+      fresh = await this.agy.open("main", head.generation + 1, this.config.headCwd);
+      if (!current() || this.agy.live.get("main") !== fresh || fresh.generation !== head.generation + 1
+        || !this.store.completeAgyHeadReset(input.id, head, fresh.sessionId, operatorStop, boundary,
+          "AGY HEAD를 새 대화로 초기화했습니다. 이전 대화 기록과 기존 레인은 유지했습니다."))
+        throw new Error("Fresh AGY HEAD could not be bound to the original reset request");
+    } catch (error) {
+      this.report(error);
+      if (fresh && this.agy.live.get("main") === fresh) await this.agy.close("main").catch(this.report);
+      if (!this.stopped) this.controlReply(input, "AGY HEAD 중지 또는 새 대화 연결을 확인하지 못했습니다. 기존 세션 연결 정보를 유지했으며 요청을 자동 반복하지 않습니다.", "cancelled");
+      return;
+    }
+    this.blocked.delete("main");
+    this.markActiveLaneReview(undefined);
+    this.dashboard.next = 0;
+    await this.adapters.headReady?.();
   }
 
   private admitStop(input: InputRecord, target: string | null, selected?: readonly string[]): void {
@@ -7756,6 +7833,12 @@ export class Superagent {
   }
 
   private async applyHeadControl(input: InputRecord, command: HeadCommand, earlierMain: boolean, stopTarget?: string): Promise<void> {
+    if (command.name === "reset") {
+      // Only original live admission may replace the current session. Never
+      // promote a pending pre-upgrade message or replay an interrupted reset.
+      this.controlReply(input, "이전 /reset 요청은 실행하지 않았습니다. 현재 HEAD를 확인한 뒤 새 요청을 보내 주세요.", "cancelled");
+      return;
+    }
     if (command.name === "restart") {
       if (this.restartActive === input.id || this.admitRestart(input, command)) await this.runHeadRestart(input);
       return;

@@ -22,7 +22,7 @@ pub(in crate::store) static NEXT: LazyLock<String> =
 pub(in crate::store) static PENDING_BARRIER: LazyLock<String> = LazyLock::new(|| {
     let rank = RANK.as_str();
     format!(
-        "SELECT json_extract(data,'$.barrier') FROM gateway_events INDEXED BY gateway_events_recovery
+        "SELECT json_extract(data,'$.barrier') FROM gateway_events INDEXED BY gateway_events_recovery_v2
          WHERE delivered_at IS NULL AND ({rank}) IS NOT NULL AND ({rank})=0
            AND json_type(data,'$.barrier')='text'
          ORDER BY sequence LIMIT 1"

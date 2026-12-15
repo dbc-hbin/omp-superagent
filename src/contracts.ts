@@ -48,6 +48,7 @@ export function routingConversation(route: Route): string {
 
 /** Syntax only: these candidates still require current receipt and route authority. */
 export function deferredRecoveryCandidate(text: string) {
+  if (text.trim() === "/reset") return { kind: "head-stop" } as const;
   const match = /^\/(restart|stop)(?:\s+(\S+))?$/u.exec(text.trim());
   if (!match) return null;
   const [, name, argument] = match;

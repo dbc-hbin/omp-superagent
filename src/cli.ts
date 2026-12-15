@@ -129,6 +129,8 @@ Owner controls in chat (not shell commands):
                                 Uses the existing OMP login and closes automatically. /repair close interrupts.
   /restart                      Interrupt HEAD work and restart Gateway and HEAD with the same session and
                                 memory profile. Independent lanes stay running; interrupted prompts are not replayed.
+  /reset                        Stop AGY HEAD work and start a fresh conversation without deleting the previous one.
+                                Gateway and lanes keep running. OMP HEAD refuses this command.
   /resolve [INPUT_ID]           Inspect a submitted HEAD request by exact ID in its original chat, without replay.
                                 For uncertain requests, close one as cancelled; specify its ID if several are held.
   /resolve --stop INPUT_ID      Confirm a current offer in this chat to interrupt only that HEAD request.

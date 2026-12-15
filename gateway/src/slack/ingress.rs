@@ -14,7 +14,7 @@ use super::wire::{
 pub(crate) mod commands;
 #[path = "ingress_addressing.rs"]
 mod addressing;
-use self::commands::{control_text, legacy_usage_reset, written_choice, written_control};
+use self::commands::{control_text, written_choice, written_command_name};
 
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
@@ -305,14 +305,18 @@ impl Inner {
         // Dropping untrusted files must not turn attached text into a
         // standalone owner instruction or grant it a routing projection.
         let unresolved_reply = has_file || has_content(&source["attachments"]);
-        let repair_text = crate::commands::repair_text(&text, "!repair").filter(|_| {
+        let standalone = || {
             original && !unresolved_reply && source.get("subtype").is_none()
                 && source["is_bot"] != true && source["is_app_user"] != true
                 && !has_content(&source["bot_profile"])
                 && addressing::verifies_written_body(source, &text)
-        }).map(|text| text.into_owned());
+        };
+        let repair_text = crate::commands::repair_text(&text, "!repair")
+            .filter(|_| standalone()).map(|text| text.into_owned());
         let repair = repair_text.is_some();
-        let old_text = (legacy_usage_reset(&text) || repair).then(|| text.clone());
+        let reset = text.trim_end_matches(crate::store::js_whitespace) == "!reset" && standalone();
+        let control = repair_text.or_else(|| control_text(&text, reset));
+        let old_text = (reset || written_command_name(&text) == Some("usage-reset") || repair).then(|| text.clone());
         let routing = if route.guild_id.is_some() && !unresolved_reply {
             addressing::routing_text(source, &text, &identity.bot_user)
         } else {
@@ -320,8 +324,9 @@ impl Inner {
         };
         let choice = written_choice(&text);
         let addressing_allowed = !self.require_addressing || route.guild_id.is_none()
-            || repair || written_control(&text) || addressing::mentions_bot(source, &text, &identity.bot_user);
-        let verified_body = original && !unresolved_reply && (addressing_allowed || choice)
+            || control.is_some() || addressing::mentions_bot(source, &text, &identity.bot_user);
+        let verified_body = crate::store::js_trim(&text) != "/reset"
+            && original && !unresolved_reply && (addressing_allowed || choice)
             && match &routing {
                 Some(routing) => routing.verified_body,
                 None => (route.thread_id.is_some() || addressing::workspace_placement(text.trim_start()).is_some())
@@ -346,9 +351,9 @@ impl Inner {
             route: route.clone(),
             message_id: Some(message.ts),
             invocation_id: None,
-            text: repair_text.unwrap_or_else(|| control_text(text)),
+            text: control.unwrap_or(text),
             routing_text,
-            slack_verified_routing_body: verified_body.then_some(true),
+            slack_verified_routing_body: (reset || verified_body).then_some(true),
             owner_written_prefix,
             received_at: json!(age),
             attachments,
@@ -359,10 +364,17 @@ impl Inner {
             // not a different plain message already beginning with /repair.
             input["slackOriginalText"] = json!(original);
         }
+        // With files, !reset stays literal: input is the filtered receipt and
+        // legacy reproduces the pre-filter files for comparison only.
         let legacy = (legacy_valid && (old_text.is_some() || old_attachments.is_some())).then(|| {
             let mut legacy = input.clone();
-            if repair && let Some(fields) = legacy.as_object_mut() {
-                fields.remove("slackOriginalText");
+            if let Some(fields) = legacy.as_object_mut() {
+                if repair {
+                    fields.remove("slackOriginalText");
+                }
+                if reset {
+                    fields.remove("slackVerifiedRoutingBody");
+                }
             }
             if let Some(text) = old_text {
                 legacy["text"] = Value::String(text);

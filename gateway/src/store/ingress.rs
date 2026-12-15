@@ -155,7 +155,24 @@ impl Store {
             "reconnect" => format!("reconnect:{}", Uuid::new_v4()),
             _ => bail!("Unknown Gateway event kind"),
         };
-        let serialized = serde_json::to_string(event)?;
+        // Command authority belongs to first admission, not to whichever
+        // version of HEAD later reads the queue. Never upgrade an old row.
+        let input = &event["input"];
+        let serialized = if kind == "message"
+            && input["text"].as_str().is_some_and(|text| super::js_trim(text) == "/reset")
+            && !string(input, "id")?.contains(":edit:")
+            && input["attachments"].as_array().is_some_and(Vec::is_empty)
+            && input["telegramProtectedCommand"] != true
+            && (input["route"]["platform"] != "slack"
+                || input["unresolvedReply"] != true && (input["slackVerifiedRoutingBody"] == true
+                    || input["invocationId"].is_string() && input["messageId"].is_null()))
+        {
+            let mut receipt = event.clone();
+            receipt["resetCommand"] = Value::Bool(true);
+            serde_json::to_string(&receipt)?
+        } else {
+            serde_json::to_string(event)?
+        };
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let history_recovery = kind == "reconnect" && event["historyRecovery"] == true;
@@ -362,6 +379,23 @@ impl Store {
             return Ok(true);
         }
         let original = &saved["input"];
+        // A pre-reset receipt can already have a protected-command verdict.
+        // Compare the old qualified text without discarding that verdict.
+        if !addressed_elsewhere
+            && let Some((text, view)) = legacy
+            && super::js_trim(text).starts_with("/reset@")
+            && input["telegramOriginalText"].as_str() == Some(text)
+            && original["routingText"].as_str() == Some(view)
+            && original.get("telegramOriginalText").is_none()
+            && original.get("telegramProtectedCommand").is_some()
+        {
+            let fields = candidate["input"].as_object_mut().context("Invalid Telegram Gateway input")?;
+            fields.remove("telegramOriginalText");
+            fields.insert("text".into(), Value::String(text.to_owned()));
+            if json_equal(&saved_identity, &candidate, false) {
+                return Ok(true);
+            }
+        }
         if original.get("telegramProtectedCommand").is_none()
             && original.get("telegramOriginalText").is_none()
         {
@@ -728,6 +762,7 @@ fn identity(mut event: Value) -> Result<Value> {
     // Ledger-only ordering does not change a redelivered platform revision.
     if let Some(fields) = event.as_object_mut() {
         fields.remove("historyDeferred");
+        fields.remove("resetCommand");
     }
     let input = event
         .get_mut("input")

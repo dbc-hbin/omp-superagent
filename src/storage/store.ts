@@ -298,6 +298,8 @@ export class Store {
       LEFT JOIN metadata AS agy ON agy.key = 'agy:request:' || prior.id
       WHERE prior.target = 'main' AND prior.state = 'done' AND prior.request_id IS NOT NULL
         AND prior.sequence < (SELECT sequence FROM inputs WHERE id = ?)
+        AND prior.sequence > COALESCE((SELECT sequence FROM inputs WHERE id =
+          (SELECT value FROM metadata WHERE key = 'head:conversation-boundary')), 0)
         AND json_extract(prior.data, '$.route.platform') = ?
         AND json_extract(prior.data, '$.route.accountId') = ?
         AND json_extract(prior.data, '$.route.authorityId') = ?
@@ -1325,6 +1327,39 @@ export class Store {
         }, "main", { [HEAD_MODEL_CONTROL]: controlId, [`activity-source:${controlId}`]: source.id });
       }
       return true;
+    }).immediate();
+  }
+
+  /** Fence only earlier conversational inputs, without advancing the global stop epoch. */
+  submitAgyHeadReset(inputId: string, requestId: string, generation: number, withdraw: readonly string[]): boolean {
+    return this.db.transaction(() => {
+      if (!this.submit(inputId, requestId, generation)) return false;
+      for (const id of withdraw) {
+        const earlier = this.input(id);
+        if (earlier?.target === "main" && earlier.state === "pending") this.settle(id, "cancelled");
+      }
+      for (const id of this.deferredRouting.idsBefore(inputId)) this.setMeta(`head:reset-deferred:${id}`, inputId);
+      return true;
+    }).immediate();
+  }
+
+  /** Publish the fresh native binding and its owner reply in one commit. */
+  completeAgyHeadReset(inputId: string, previous: { sessionId: string; generation: number }, sessionId: string,
+    operatorStop: string | null, stopBoundary: string | null, text: string): boolean {
+    return this.db.transaction(() => {
+      const input = this.input(inputId);
+      if (!sessionId || sessionId === previous.sessionId || input?.target !== "main" || input.state !== "submitted"
+        || !input.requestId?.startsWith("sg-reset-") || input.generation !== previous.generation
+        || this.getMeta(`user-source:${inputId}`) !== "true" || this.getMeta("gateway:operator-stop") !== operatorStop
+        || this.getMeta("head:engine") !== "agy" || this.getMeta("main:sessionId") !== previous.sessionId
+        || this.getMeta("head:agy:sessionId") !== previous.sessionId || Number(this.getMeta("main:generation") ?? "0") !== previous.generation
+        || this.getMeta("head:restart-fence") || this.getMeta("agy:config-hold:main") || this.hasInput("main", "uncertain")
+        || this.getMeta("head:stop-boundary") !== stopBoundary) return false;
+      this.setMeta("head:conversation-boundary", inputId);
+      this.setMeta("main:generation", String(previous.generation + 1));
+      this.setMeta("head:agy:sessionId", sessionId);
+      this.setMeta("main:sessionId", sessionId);
+      return this.settle(inputId, "done", { id: `${inputId}:head-control`, text });
     }).immediate();
   }
 

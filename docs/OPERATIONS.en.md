@@ -1898,6 +1898,7 @@ use `!` instead of `/`.
 | `/head omp` or `/head agy` | Switches only the HEAD engine at an idle, unambiguous boundary. Existing lanes keep their engine and work. Send task requests as ordinary messages. |
 | `/status` | Shows shared HEAD’s execution status, the current topic and connected lane, and pending or unresolved inputs and approvals. |
 | `/restart` | Checkpoints a busy HEAD, then replaces the Gateway and HEAD. Confirms acknowledgement in the original conversation and an actual safe shutdown, restores the same session and model, and resumes eligible goals safely. Keeps lanes running and holds uncertain effects. |
+| `/reset` | Stops work on the shared AGY HEAD and starts a fresh conversation. OMP HEAD refuses this command. |
 | `/context` | Shows HEAD’s native context usage and limit. Estimates and unknown values are labeled as such. |
 | `/usage` | Shows per-provider account limits, usage, and reset times from stock `omp usage` in the configured profile. This is not session token or cost accounting. |
 | `/usage-reset` (Discord), `/usage reset` (Telegram), `!usage reset` (Slack) | Shows the number of reset credits available now by account and in total. Choose an account and press Confirm to use one of that account’s credits. |
@@ -2081,6 +2082,13 @@ automatically. The lookup also shows credits you hold but cannot use right now. 
 use a credit for the same account again, check the remaining credits, clear the
 original hold with the indicated `/resolve` command (`!resolve` on Slack), and
 confirm on a new card.
+
+Only the owner can send `/reset`. Use it without arguments. On Slack, send
+`!reset` in a message or choose `/superagent-reset` outside a thread. AGY keeps
+the previous conversation and does not replay interrupted requests. Reset cancels
+earlier queued chat, not lane reports, schedules or watches. If process exit is
+unconfirmed, HEAD holds new work until the original session reconnects. Send a
+fresh command, not a quote, edit or attachment. Use `/new` to start a topic.
 
 `/restart` takes no arguments. On Slack, use `/superagent-restart` in the command
 picker or `!restart` in an ordinary message. Once the acceptance reply has actually

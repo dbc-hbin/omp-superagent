@@ -130,7 +130,12 @@ pub(super) fn legacy_suffix(
 ) -> Option<Range<usize>> {
     // Older admission recognized an offset-zero entity even inside code or a
     // quote. This projection is for comparing an existing receipt only.
-    command_suffix(QualifiedCommand::at(text, entities, ""), bot)
+    let command = QualifiedCommand::at(text, entities, "");
+    // Before reset joined the catalog, its addressed token kept the suffix.
+    if command.as_ref().is_some_and(|cmd| cmd.name == "reset" && cmd.addressed_to(bot)) {
+        return Some(0..0);
+    }
+    command_suffix(command, bot)
 }
 
 pub(super) fn without_suffix(text: &str, suffix: &Range<usize>) -> String {

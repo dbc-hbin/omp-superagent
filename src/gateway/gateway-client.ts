@@ -199,6 +199,8 @@ class GatewayMessenger implements GatewayHeadMessenger {
                 throw new DeliveryError("Discord peer provenance requires a peer event", "rejected");
               if (event.input?.discordNameAddressed !== undefined)
                 throw new DeliveryError("Name-only addressing requires a Discord name event", "rejected");
+              if (event.input.text.trim() === "/reset" && (event.resetCommand !== true || event.historyDeferred))
+                throw new DeliveryError("Reset requires an original command receipt", "rejected");
               await this.handlers.message(event.input);
             } else if (event.kind === "discord-name-message") {
               if (!validDiscordNameMessage(event.input))

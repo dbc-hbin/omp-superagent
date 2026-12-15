@@ -3,7 +3,7 @@ import { prAction } from "../pr/pr-intake-review";
 import { prModeArgument } from "../pr/pr-intake-mode";
 
 export interface HeadCommand {
-  name: "help" | "status" | "stop" | "restart" | "context" | "compact" | "usage" | "usage-reset" | "model" | "effort" | "fast" | "resolve" | "cron" | "head";
+  name: "help" | "status" | "stop" | "restart" | "reset" | "context" | "compact" | "usage" | "usage-reset" | "model" | "effort" | "fast" | "resolve" | "cron" | "head";
   argument: string;
   readonly picker?: true;
 }
@@ -18,7 +18,7 @@ export function usageResetHint(platform: Route["platform"]): string {
   return platform === "discord" ? "/usage-reset" : platform === "slack" ? "!usage reset" : "/usage reset";
 }
 
-const headControlPattern = /^\/(help|status|stop|restart|context|compact|usage|usage-reset|model|effort|fast|resolve|cron|head)(?:\s+([\s\S]*))?$/;
+const headControlPattern = /^\/(help|status|stop|restart|reset|context|compact|usage|usage-reset|model|effort|fast|resolve|cron|head)(?:\s+([\s\S]*))?$/;
 
 export function matchHeadControl(text: string, platform: Route["platform"]): HeadCommand | null {
   const match = headControlPattern.exec(text.trim());
@@ -107,6 +107,7 @@ export function headHelp(platform: Route["platform"]): string {
     "/cron [help] — schedule and manage one-time or recurring jobs in this conversation.",
     `${platform === "slack" ? '!cron' : '/cron'} pr-add "every 5m" OWNER/REPO — 외부 PR 자동 리뷰와 GitHub 코멘트를 시작합니다. 등록한 부모 채널에서 단계(review, fix, merge)를 선택하세요.`,
     "/stop [head|lane-id] — pause the bound lane or reply to the original request or placement question. Ambiguous targets are not stopped. Use /stop head for the global HEAD stop, or /stop <lane-id> for one managed lane.",
+    "/reset — stop shared AGY HEAD work and start a fresh AGY conversation. Keep the old conversation, Gateway and lanes. Not available for OMP HEAD.",
     "/restart — durably fence intake, confirm the original-route ACK, checkpoint/interrupt busy HEAD and cancel its original approval cards, then safely replace BOTH Gateway AND HEAD. Restore the same native session/model/effort and resume eligible previously active goals without prompt replay. Independent lanes stay running. Uncertain effects or unreconciled owned resources remain held; no forced kill. ACK/acceptance is not completion; explicit stop wins.",
     "/resolve <input-id> — check a submitted HEAD request in its original conversation. Recover a verified terminal receipt or offer to interrupt only that request. For an already-uncertain input, /resolve [input-id] closes it as cancelled without replay; name the exact one if several are held.",
     "/resolve --lane <input-id> — close one exact uncertain input in this conversation's bound lane. Does not replay it, resume a paused lane, or bypass native readiness.",

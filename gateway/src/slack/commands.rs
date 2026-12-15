@@ -18,17 +18,12 @@ fn command_name(text: &str, prefix: char) -> Option<&str> {
     text.strip_prefix(prefix)?.split(js_whitespace).next()
 }
 
-pub(super) fn legacy_usage_reset(text: &str) -> bool {
-    command_name(text, '!') == Some("usage-reset")
-}
-
-pub(super) fn written_control(text: &str) -> bool {
-    // Original-source evidence is required before normalizing !repair.
-    command_name(text, '!').filter(|name| *name != "repair").and_then(accepts_text).is_some()
+pub(super) fn written_command_name(text: &str) -> Option<&str> {
+    command_name(text, '!')
 }
 
 pub(super) fn written_choice(text: &str) -> bool {
-    command_name(text.trim_start_matches(js_whitespace), '!') == Some("choose")
+    written_command_name(text.trim_start_matches(js_whitespace)) == Some("choose")
 }
 
 pub(super) fn bare_workspace_path(text: &str) -> bool {
@@ -36,11 +31,14 @@ pub(super) fn bare_workspace_path(text: &str) -> bool {
         && !text.trim_end_matches(js_whitespace).contains(['\r', '\n', '\u{2028}', '\u{2029}'])
 }
 
-pub(super) fn control_text(text: String) -> String {
-    if written_control(&text) {
-        return format!("/{}", &text[1..]);
+pub(super) fn control_text(text: &str, verified_reset: bool) -> Option<String> {
+    let name = written_command_name(text)?;
+    // !repair has its own original-body parser. !reset needs the same proof.
+    if name == "repair" || name == "reset" && !verified_reset {
+        return None;
     }
-    text
+    accepts_text(name)?;
+    Some(format!("/{}", &text[1..]))
 }
 
 #[derive(Debug, PartialEq, Eq)]

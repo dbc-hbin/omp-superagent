@@ -7,7 +7,7 @@ use super::{
 async fn discord_repair_preserves_live_route_without_using_normalized_text_as_authority() {
     let definitions = crate::operator::discord::definitions();
     let names: Vec<_> = definitions.iter().map(|row| row["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["help", "head", "status", "repair", "restart", "update", "context", "usage",
+    assert_eq!(names, ["help", "head", "status", "repair", "restart", "reset", "update", "context", "usage",
         "cron", "resume", "resolve", "main", "model", "effort", "fast", "compact", "stop", "new",
         "usage-reset", "collab"]);
     for row in &definitions {
