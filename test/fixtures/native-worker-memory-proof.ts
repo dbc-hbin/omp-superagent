@@ -61,12 +61,13 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
 
   const route = { platform: "discord" as const, accountId: "2", authorityId: "1", guildId: "3", channelId: "4", threadId: "50" };
   const outputs = join(home, "adapter-output.jsonl");
-  const sent = (): OutputRecord[] => existsSync(outputs) ? readFileSync(outputs, "utf8").trim().split("\n")
-    .filter(Boolean).map(line => JSON.parse(line).output) : [];
-  const wait = async (check: () => boolean, label: string) => {
+  // The adapter appends a newline after each complete receipt.
+  const sent = (): OutputRecord[] => existsSync(outputs) ? readFileSync(outputs, "utf8").split("\n")
+    .slice(0, -1).map(line => JSON.parse(line).output) : [];
+  const wait = async (check: () => boolean, label: string | (() => string)) => {
     const deadline = performance.now() + 30_000;
     while (!check()) {
-      if (performance.now() >= deadline) throw new Error(label);
+      if (performance.now() >= deadline) throw new Error(typeof label === "string" ? label : label());
       await Bun.sleep(25);
     }
   };
@@ -74,6 +75,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     gateway.deliver({ id: id === f.startId ? `discord:2:${id}:original` : id,
       messageId: id, route, text, receivedAt: Date.now(), attachments: [] });
   const startId = `discord:2:${f.startId}:original`;
+  const firstHandoff = `handoff:${startId}:lane`;
   let head: HostConnection | undefined, worker: HostConnection | undefined, ledger: Database | undefined;
   const laneForRoute = (): Lane | undefined => {
     const row = ledger?.query<LaneRow, [string]>(
@@ -89,10 +91,32 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
   const gateway = gatewayFixture(home, "debug", options.managedUlwPath);
   let started: Awaited<ReturnType<typeof gateway.start>> | undefined;
   let succeeded = false;
+  let proofFailure: unknown;
   try {
     started = await gateway.start();
     ledger = new Database(join(home, "coordination.sqlite"), { readonly: true, strict: true });
     const done = ledger.query<{ state: string }, [string]>("SELECT state FROM inputs WHERE id = ?");
+    const delivery = ledger.query<{ state: string }, [string, string]>(
+      "SELECT state FROM outputs WHERE source_id = ? AND text = ?");
+    const verifyRelay = async (sourceId: string, handoffId: string, expected: string) => {
+      const reportId = `report:${handoffId}`;
+      const receipts = () => sent().filter(output => output.sourceId === reportId);
+      const describe = () => JSON.stringify({ sourceId, owner: done.get(sourceId)?.state ?? "missing",
+        worker: done.get(handoffId)?.state ?? "missing", headReport: done.get(reportId)?.state ?? "missing",
+        delivery: delivery.all(reportId, expected).map(row => row.state), adapterReceipts: receipts().length,
+        generation: laneForRoute()?.generation, runtime: laneForRoute()?.runtimeState });
+      await wait(() => {
+        const states = [sourceId, handoffId, reportId].map(id => done.get(id)?.state);
+        if (states.some(state => state === "cancelled" || state === "uncertain"))
+          throw new Error(`SSH memory relay stopped: ${describe()}`);
+        if (!states.every(state => state === "done")) return false;
+        const output = delivery.get(reportId, expected);
+        if (output?.state === "failed" || output?.state === "uncertain")
+          throw new Error(`SSH memory relay delivery failed: ${describe()}`);
+        return output?.state === "sent" && receipts().some(output => output.text === expected);
+      }, () => `SSH memory relay timed out: ${describe()}`);
+      expect(receipts()).toEqual([expect.objectContaining({ route, text: expected })]);
+    };
     head = await HostConnection.connect(hostPaths(config, "main").socketPath);
     const headState = await head.client.getState();
     expect(headState).toMatchObject({ hostPid: started.head.pid, sessionFile: hostPaths(config, "main").sessionFile });
@@ -113,7 +137,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     const entered = join(workerMarker, f.entered);
     await wait(() => {
       const launch = done.get(startId)?.state;
-      const handoff = done.get(`handoff:${startId}:lane`)?.state;
+      const handoff = done.get(firstHandoff)?.state;
       if (launch === "uncertain" || launch === "cancelled" || handoff === "uncertain" || handoff === "cancelled") {
         throw new Error(`The native memory opening turn failed (HEAD ${launch}, worker handoff ${handoff})`);
       }
@@ -149,14 +173,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     const reopen = async () => {
       options.betweenGenerations();
       await send(f.extendId, `In this same lane, learn the final project fact. ${f.extend}`);
-      const handoffId = `handoff:${f.extendId}:${lane.id}`;
-      const reportId = `report:${handoffId}`;
-      await wait(() => done.get(f.extendId)?.state === "done"
-        && done.get(handoffId)?.state === "done"
-        && sent().some(output => output.sourceId === reportId && output.text === f.laterReport),
-        "HEAD did not relay the bound remote lane's follow-up");
-      expect(sent().filter(output => output.sourceId === reportId && output.text === f.laterReport))
-        .toEqual([expect.objectContaining({ route })]);
+      await verifyRelay(f.extendId, `handoff:${f.extendId}:${lane.id}`, f.laterReport);
       const journal = await head!.request({ type: "get_entries" });
       assert(journal.success && journal.command === "get_entries", "The native HEAD journal is unavailable");
       expect(nativeJournalDispatches(journal.data.entries).filter(call => call.mode === "execute" && call.name === "lane_message")
@@ -185,7 +202,9 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     expect(firstProbe).not.toHaveProperty("memoryPreparedVersion");
     expect(firstProbe).not.toHaveProperty("memorySyncVersion");
     await writeFile(release, "", { mode: 0o600 });
-    await wait(() => done.get(`handoff:${startId}:lane`)?.state === "done", "The ordinary worker memory turn did not settle");
+    // Memory import can finish while HEAD is still processing the first result.
+    // Do not retire the generation or send the follow-up across that boundary.
+    await verifyRelay(startId, firstHandoff, f.firstReport);
     await wait(() => imported.all().length === 2, "Settled remote retain/learn observations did not reach native HEAD memory");
     expect(imported.all().map(row => row.trust)).toEqual(["IMPORTED", "IMPORTED"]);
     expect(imported.all().map(row => row.content).map((content, index) => content.includes([f.retained, f.learned][index]!)))
@@ -239,6 +258,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     succeeded = true;
   } catch (error) {
     // A busy Gateway can reject teardown and mask the original failure.
+    proofFailure = error;
     console.error("SSH memory proof failed before cleanup:", error);
     if (ledger) {
       console.error("Fixture inputs:", ledger.query("SELECT id, target, state FROM inputs ORDER BY sequence").all());
@@ -271,9 +291,13 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     } finally {
       ledger?.close();
       try { if (started) await gateway.stop(started); }
+      catch (error) {
+        if (proofFailure) throw new AggregateError([proofFailure, error], "SSH memory proof and Gateway stop both failed");
+        throw error;
+      }
       finally {
-        await gateway.cleanup(succeeded);
-        await head?.close();
+        try { await gateway.cleanup(succeeded); }
+        finally { await head?.close(); }
       }
     }
   }

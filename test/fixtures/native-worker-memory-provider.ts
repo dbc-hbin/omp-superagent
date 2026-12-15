@@ -87,6 +87,7 @@ export function nativeWorkerMemoryTurn(pi: ExtensionAPI, context: Context): Prom
   const action = role === "head"
     ? (request?.requestId === f.startId || request?.requestId === originalStart) && text.includes(f.start) ? "start"
       : request?.requestId === f.extendId && text.includes(f.extend) ? "forward"
+      : request?.requestId === `report:handoff:${originalStart}:lane` && text.includes(f.firstReport) ? "first-report"
       : request?.requestId.startsWith(`report:handoff:${f.extendId}:`) && text.includes(f.laterReport) ? "report" : undefined
     : role === "lane"
       ? (request?.sourceId === f.startId || request?.sourceId === originalStart) && text.includes(f.start) ? "write"
@@ -131,6 +132,7 @@ export function nativeWorkerMemoryTurn(pi: ExtensionAPI, context: Context): Prom
         text: `Learn the final project fact in this same lane. ${f.extend}` });
       return { content: ["The follow-up was delegated to the existing worker lane."] };
     }
+    if (action === "first-report") return { content: [f.firstReport] };
     if (action === "report") return { content: [f.laterReport] };
     if (action === "seed") {
       if (!turn.succeeded("retain")) return invoke("retain", { items: [{ content: f.unshared }] });
