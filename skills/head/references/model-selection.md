@@ -38,8 +38,10 @@ an active session in response.
 3. Use native judge if advice would change the choice. Share only the relevant
    requirements and candidate metadata. No second opinion or explanation for
    skipping one is required.
-4. For an OMP lane under AGY HEAD, omit both fields unless the owner specified
-   a selection. The coordinator asks OMP Judge to choose high, med or low. If
+4. For a new OMP lane under AGY HEAD, omit both fields for ordinary work unless
+   the owner specified a selection. For Moonshot, AGY HEAD must instead pass
+   exactly one discovered OMP model or preset and `modelReason`. The automatic
+   path asks OMP Judge to choose high, med or low. If
    judgment fails, report it; do not silently pick another model. For OMP HEAD
    pass exactly one `model: {provider,id}` or `preset: <name>`. `lane_start`
    accepts a selection note when useful. An explicit `lane_set_model` change

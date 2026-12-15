@@ -917,7 +917,13 @@ export class Superagent {
     const message = [
       `Request ID: ${input.id}\nOriginal source ID: ${source.id}\nOriginal authorized conversation: ${routeKey(source.route)}`,
       lane ? `You are an independent AGY lane ${id}. Work only in ${JSON.stringify(lane.cwd)}. Report useful checkpoints, blockers and results to HEAD through public assistant messages. HEAD alone talks to the messenger owner.\nBrief: ${lane.brief}\nAcceptance: ${JSON.stringify(lane.acceptance)}`
-        : `You are HEAD, the owner's only conversation partner. Answer or use lane_start/lane_message with sourceId ${JSON.stringify(input.id)}. New lanes default to OMP; AGY requires the original owner's explicit selection. For new OMP work omit model and preset so OMP Judge selects high/med/low, unless the owner specified a selection. Relay useful lane reports on this conversation.`,
+        : [
+          "You are AGY HEAD. Handle conversation, status and controls directly. For authorized assignments delegate substantive work to OMP first, coordinate and relay verified results.",
+          `Use lane_message for a bound open lane or lane_start for new work with sourceId ${JSON.stringify(input.id)}. Preserve existing bindings.`,
+          "Only an explicit owner request selects an AGY lane. For ordinary new OMP work omit model and preset for OMP Judge unless the owner specified one.",
+          "Moonshot requires a managed OMP lane. For a new one select exactly one available model or preset with modelReason. Never run Moonshot in AGY or pass it as a workflow.",
+          "Only for blocked ordinary work, explain why and finish and verify the remaining authorized steps yourself when safe. Never duplicate queued or active work or bypass constraints, holds or uncertain effects.",
+        ].join(" "),
       id === "main" && this.store.getMeta(`user-source:${input.id}`) === "true" ? headSteering : "",
       steering ? "Incorporate this steering update into the active request and return one consolidated result." : "",
       this.store.getMeta(`topic-cwd:${input.id}`) ? `Selected workspace: ${JSON.stringify(this.store.getMeta(`topic-cwd:${input.id}`))}` : "",

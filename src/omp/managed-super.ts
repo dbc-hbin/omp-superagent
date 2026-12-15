@@ -73,7 +73,7 @@ export function managedAgyStatus(): ManagedUlwStatus | { error: string } {
   catch (error) { return { error: error instanceof Error ? error.message : String(error) }; }
 }
 
-export async function managedAgyCommand(signal?: AbortSignal): Promise<string[]> {
+export async function managedAgyLaunch(signal?: AbortSignal) {
   signal?.throwIfAborted();
   const command = Bun.which("agy");
   if (!command) throw new Error("Install and authenticate the native AGY CLI before selecting it");
@@ -82,8 +82,10 @@ export async function managedAgyCommand(signal?: AbortSignal): Promise<string[]>
   // waits on a remote check, and no live ACP process follows a moving pointer.
   if (!readActive(rootFor(options))) await prepareManagedUlw(options, signal, "if-missing");
   signal?.throwIfAborted();
-  const { directory } = activeInstallation(options);
-  return [command, "acp", "--process-per-session", "--add-dir", join(directory, "workspace")];
+  // ACP discovery and the MCP role must use the same immutable release.
+  const { directory, packagePath } = activeInstallation(options);
+  return { command: [command, "acp", "--process-per-session", "--add-dir", join(directory, "workspace")],
+    managedSuperkitPath: packagePath };
 }
 
 export function readUlwManifest(manifestPath = join(projectRoot, "upstream/super.json")): UlwManifest {

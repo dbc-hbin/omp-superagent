@@ -5,7 +5,7 @@ import { hostPaths, loadConfigSnapshot } from "./config/config";
 import { parseNativeLaunch } from "./omp/native-launch-profile";
 import { readAgyUsage } from "./engines/agy-usage";
 import { AgySession } from "./engines/agy";
-import { managedAgyCommand, managedAgyStatus } from "./omp/managed-super";
+import { managedAgyLaunch, managedAgyStatus } from "./omp/managed-super";
 import type { Store as CoordinatorStore } from "./storage/store";
 import type { Superagent as Coordinator } from "./runtime/controller";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend";
@@ -119,14 +119,14 @@ try {
     },
     readAgyUsage: compact => readAgyUsage(config.headCwd, agyEnvironment("main"), compact),
     agyOptions: async (id, _epoch, signal) => ({
-      command: await managedAgyCommand(AbortSignal.any([shutdown.signal, signal])), env: agyEnvironment(id),
+      ...await managedAgyLaunch(AbortSignal.any([shutdown.signal, signal])), env: agyEnvironment(id),
     }),
-    openAgy: async (options, id, epoch) => {
+    openAgy: async ({ managedSuperkitPath, ...options }, id, epoch) => {
       shutdown.signal.throwIfAborted();
       if (process.ppid !== parent || process.stdin.readableEnded || process.stdin.destroyed)
         throw new Error("Gateway ownership ended before AGY startup");
       bridge.revokeAgyMcp(id);
-      try { return await AgySession.open({ ...options, mcpServers: [bridge.agyMcp(id, epoch)] }); }
+      try { return await AgySession.open({ ...options, mcpServers: [bridge.agyMcp(id, epoch, managedSuperkitPath)] }); }
       catch (error) { bridge.revokeAgyMcp(id); throw error; }
     },
     switchHeadEngine: engine => messenger.switchHeadEngine(engine),

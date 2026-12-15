@@ -82,23 +82,34 @@ HEAD에 GitHub PR URL이나 `owner/repo#번호`를 알려 추적을 요청한다
 ### 일반 모델 프로필과 역할 특화
 
 관리형 omp-superkit 설치·일반 프로필 로드만으로 SUPER 워크플로를 선택하거나 goal을 만들지 않는다.
-일반 작업은 직접 처리·native task·일반 레인으로 충분할 수 있다. 사용자의 명시적 선택 또는
+OMP HEAD는 직접 처리하거나 native task 또는 레인을 쓸 수 있다. AGY HEAD는 대화·상태 조회·
+제어를 직접 처리하고 위임 가능한 작업은 먼저 OMP에 맡긴다. 예약 프롬프트는 작업별 전용
+OMP 레인에서 추가 위임이나 Moonshot 없이 실행한다. 대화 중 OMP가 막히면 AGY HEAD는 이유를 알리고
+허가 범위 안에서 안전하게 이어갈 수 있는 일반 작업만 직접 마무리하고 검증한다.
+진행 중인 작업을 중복 실행하거나 보류·효과 불확실 상태를 우회하지 않는다. 사용자의 명시적 선택 또는
 허가 목표 안에서의 헤드 판단으로만 workflow를 선택한다. 메신저에서는 작업 요청을 `super`,
 `super-plan`, `super-run`, `super-research`, `super-graph` 중 하나로 시작한다.
-`/super` 등은 OMP 확장 명령이며 메신저에 등록하는 별도 명령이 아니다.
+OMP HEAD는 Host가 확장 명령을 제공하고 그 출처가 관리형 패키지인지 확인한다.
+AGY HEAD에는 앞에 `/`를 붙여 보낸다. 현재 ACP 세션이 제공하는 명령만 소유자가
+직접 작성한 슬래시 명령 형태로 전달한다. 메신저에 별도로 등록하는 명령은 아니다.
 `lane_start`/`lane_message`의 실제 `workflow: {name, reason}`에는 `jevify` 또는 위 다섯 이름
 중 하나와 비어 있지 않은 이유를 전달한다. 폐기된 ULW와 `super-loop` 이름은 원본 사용자
 요청에서도 워크플로 선택값으로 인식하지 않는다.
 
-메신저에서 `/superstack <작업>`을 보내면 공유 HEAD의 현재 브랜치에서 모드를 켜고
-관리형 Superkit 스킬로 작업의 처리 방식을 고른다. `/superstack`과
-`/superstack off`는 Host가 완전히 유휴 상태가 된 뒤 작업 시작 없이 모드를 켜거나 끈다.
-레인 워크플로 선택값이나 별도로
-등록된 메신저 명령은 아니다. 실행 중인 구버전 Host는 교체 전까지 시작 시 선택한 Superkit을 쓴다.
+Superstack은 레인 `workflow` 값이나 메신저에 별도로 등록하는 명령이 아니다.
+
+- OMP에서는 `superstack.defaultEnabled`가 true가 아니면 기본적으로 꺼져 있다.
+  브랜치에 저장한 선택이 우선한다. `/superstack <작업>`은 현재 브랜치에서 모드를 켜고 작업을 실행한다.
+  `/superstack`과 `/superstack off`는 Host가 완전히 유휴 상태가 된 뒤 작업 시작 없이 모드를 켜거나 끈다.
+  한 턴에만 적용하려면 `superstack`을 요청 첫머리가 아닌 작업 본문에 넣는다.
+- AGY는 새 대화마다 Superstack과 네이티브 코드 모드를 모두 켠다. `/superstack off`는
+  해당 대화의 Superstack만 끈다. `/superstack`으로 다시 켠다.
+  이번 요청에만 지정한 예외는 다음 요청에 적용하지 않는다. `/code-mode`는 선택 사항이다.
 
 기존 source/provenance·dedupe를 유지하며 workflow 선택은 실행 중 steering이 아닌 직렬
 dispatch다. SUPER 워크플로는 더 가벼운 대안보다 유용한 이유를 남기고 선택한 스킬을 읽는다.
-호출 이름과 스킬 ID는 다르다. 예를 들어 `super-run`은 `skill://ulw-execute`를 읽는다.
+예를 들어 OMP는 Host의 관리형 스킬 목록에서 `skill://super-run`에 해당하는 경로를 읽고,
+AGY는 해당 세션의 관리형 플러그인 아래 `skills/super-run/SKILL.md`를 읽는다.
 jevify는 충분히 큰 동질적 자료에 고정 rubric을 독립 적용하여 읽기/context 비용을 줄일 때만
 선택하며 개수·난이도로 고정하지 않는다. 정확한 규칙·작은 묶음·항목 간 추론·실제 검증은
 각각 deterministic 처리·직접 읽기·contextual 조사·테스트/runtime 검증을 쓴다.
@@ -158,9 +169,16 @@ SUPER 스킬 조회·추가 레인·goal·모델 변경·workflow artifact가 �
 다른 프리셋, 상위 설정이 가린 항목은 덮어쓰지 않는다. 이미 실행 중인 헤드와 기존
 레인이 보유한 모델·프리셋 스냅샷은 바뀌지 않는다.
 
-OMP HEAD는 모델이나 프리셋을 직접 고른다. AGY HEAD가 새 OMP 레인에 위임할 때는
-사용자가 모델을 지정하지 않으면 OMP의 `judge` 역할이 사용 가능한 `high`·`med`·`low`
+OMP HEAD는 모델이나 프리셋을 직접 고른다. AGY HEAD가 일반 작업을 새 OMP 레인에 위임할 때는
+소유자가 모델이나 프리셋을 지정하지 않으면 OMP의 `judge` 역할이 사용 가능한 `high`·`med`·`low`
 중 하나를 고른다. `med`가 없는 기존 프로필에서는 `middle`을 쓴다.
+
+AGY HEAD에서 Moonshot은 관리형 OMP 레인에서만 실행한다. 새 레인은 Judge 자동 선택 대신
+`lane_models`에 `engine: "omp"`를 지정해 조회한 네이티브 `model` 또는 `preset` 중
+정확히 하나와 `modelReason`을 `lane_start`에 전달한다. 새 레인의 작업 지시나 기존에
+연결된 OMP 레인에 보내는 메시지에 `skill://moonshot`을 명시하고 두 경우 모두 `workflow`는
+생략한다. OMP가 막히면 사유를 보고하고 AGY에서 대신 실행하지 않는다.
+
 레인 선택은 전체 preset snapshot으로 유지하며 이후 프리셋 편집·재개로 바뀌지 않는다.
 가용성·identity drift는 자동 대체 없이 보류한다. `lane_set_model`은 전역 설정·헤드·다른
 레인·pause/uncertain 상태를 바꾸지 않는다.

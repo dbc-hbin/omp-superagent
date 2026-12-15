@@ -19,9 +19,10 @@ export interface AgyLive {
   readonly admitted: Map<string, { input: InputRecord }>;
   cancelling: boolean;
 }
+type AgyLaunchOptions = AgyOpenOptions & { managedSuperkitPath?: string };
 export interface AgyRuntimeAdapters {
-  openAgy?: (options: AgyOpenOptions, id: string, generation: number) => Promise<AgyDriver>;
-  agyOptions?: (id: string, generation: number, signal: AbortSignal) => Promise<Partial<AgyOpenOptions>>;
+  openAgy?: (options: AgyLaunchOptions, id: string, generation: number) => Promise<AgyDriver>;
+  agyOptions?: (id: string, generation: number, signal: AbortSignal) => Promise<Partial<AgyLaunchOptions>>;
   agyMemory?: AgyMemory;
 }
 const digest = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 24);

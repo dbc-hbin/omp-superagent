@@ -214,9 +214,11 @@ use only ACP session settings. Either HEAD can use `lane_set_model` to switch
 an active ordinary lane and steer it after native readback. An AGY lane uses
 ACP configuration alone for a model-only request: `session/prompt` could start
 a new turn if the previous run just ended. Work revisions may join a busy
-session only when the original and incoming report routes agree. For OMP delegation
-AGY HEAD uses [OMP Judge](execution.md#models-and-presets) by default without
-starting another HEAD. AGY's native default is preserved when no AGY model is
+session only when the original and incoming report routes agree. For ordinary
+OMP delegation, AGY HEAD uses [OMP Judge](execution.md#models-and-presets) by
+default without starting another HEAD. [Moonshot](execution.md#workflow-selection)
+requires an explicit OMP model or preset for a new lane and has no AGY fallback.
+AGY's native default is preserved when no AGY model is
 selected. The dashboard and `/usage` read `agy usage --json` independently
 of ACP and the selected HEAD. Only reported account quota windows, remaining
 fractions and reset times are used. Missing measurements stay unknown;

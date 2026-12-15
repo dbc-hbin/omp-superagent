@@ -221,8 +221,11 @@ This does not scan or mirror existing remote worker banks.
 
 The [head extension](../../src/extension.ts) restricts manager tools to
 the managed root; [tool registration](../../src/head-tools.ts) owns their SDK schemas and handlers.
-Use live tool schemas for arguments and [head role
-references](../../skills/head/SKILL.md) for operating policy.
+Use live tool schemas for arguments. OMP HEAD uses the
+[OMP role](../../skills/head/SKILL.md). AGY HEAD loads the
+[AGY role](../../skills/agy-head/SKILL.md) through MCP. The coordinator supplies
+the plugin directory from the same immutable release it passes to ACP with
+`--add-dir`. It does not re-read the active pointer when MCP starts.
 
 | Tools | Authority and outcome |
 | --- | --- |
@@ -236,8 +239,8 @@ references](../../skills/head/SKILL.md) for operating policy.
 | `thread_inspect`, `lane_thread_update` and the `decision_*` tools | Use the [messaging and authority contract](messaging.md) for scope, original thread/approval identities and readback. |
 
 Send only the original task, relevant evidence, constraints and acceptance
-criteria to a lane; never copy the full head transcript. HEAD chooses the model
-or preset at `lane_start`; subsequent assignments use that lane's saved model
+criteria to a lane; never copy the full head transcript. The model or preset
+is resolved at `lane_start`; subsequent assignments use that lane's saved model
 and session. A bound topic or selected cwd does not create or dispatch a lane.
 HEAD uses `lane_start` or `lane_message` explicitly, and both preserve the
 owner-selected workspace. Internal handoffs and reports use English; HEAD
@@ -546,7 +549,8 @@ availability and exact provider/model IDs. Model capabilities and prices are
 catalogue fields, not measured quality, total cost or permission to spend.
 The [model-selection skill](../../skills/head/references/model-selection.md)
 lets OMP HEAD consult Judge when there is a real tradeoff. AGY HEAD normally
-omits the selection for new OMP work. The coordinator asks the configured
+omits the selection for new ordinary OMP work unless the owner selects a model
+or preset. The coordinator asks the configured
 OMP Judge to select an available high, med (`middle` on existing profiles) or
 low preset from the task description and acceptance checks. With `--offline`
 or `--no-judge` there is no OMP session provider for AGY to fall back to.
@@ -698,7 +702,7 @@ from a CLI version.
 
 ## Workflow selection
 
-The root role extensions add their own role instructions to native context.
+OMP root role extensions add their own role instructions to native context.
 They identify required role references by package path, not by the workspace's
 skill aliases. For managed SUPER work, the roles receive only the native
 skill-command paths from that Host's selected Superkit package. A same-name
@@ -708,8 +712,20 @@ Use the [routing skill](../../skills/head/references/routing.md) and
 procedures. Native children do not inherit manager authority. General model
 profiles can guide methods, not redefine the topology, routing or approvals.
 
-Use direct work, native `task` or an ordinary lane unless a workflow has a
-concrete advantage. `jevify` uses native Eval to classify independent
+OMP HEAD can work directly, use native `task`, or delegate to a lane.
+AGY HEAD handles conversation, status, and controls directly and delegates
+eligible substantive work to OMP first. Scheduled prompts run in dedicated OMP
+lanes without further delegation or Moonshot. If OMP is blocked on interactive work, AGY HEAD explains why and may
+finish and verify safe, authorized ordinary work without duplicating pending
+work or bypassing holds or uncertain effects.
+
+AGY Moonshot requires a managed OMP lane without fallback. For a new lane,
+inspect `lane_models` with `engine: "omp"` and pass exactly one native `model`
+or `preset` plus `modelReason` to `lane_start` instead of automatic Judge selection.
+Include `skill://moonshot` in the brief or in `lane_message` to the bound OMP lane.
+Omit `workflow` in both cases. Moonshot is not a workflow enum value.
+
+`jevify` uses native Eval to classify independent
 homogeneous items under a fixed rubric; it is not a SUPER workflow or a verification
 substitute. Select SUPER only when its specific durable plan, evidence gates,
 dependency handoff, or recovery artifacts justify the extra work. The head
@@ -724,13 +740,22 @@ or report is not the selection field. Preserve the original text and native
 keyword interpretation; keep generated metadata fenced. Selection is
 serialized, not injected as steering. A conflict or missing advertised
 capability does not silently downgrade a selected SUPER request to ordinary work.
-Managed Hosts attest which registered commands actually resolve to a loaded
+Managed OMP Hosts attest which registered commands actually resolve to a loaded
 Superkit module. Dispatch requires that attestation and the native extension
 advertisement. Human help wording cannot substitute for package ownership;
 a Host without the attestation cannot dispatch a selected workflow.
 
-HEAD supports native Superstack as a separate branch-local mode, based on
-[omp-superkit v0.6.3](https://github.com/dbc-hbin/omp-superkit/tree/a973ea21c7f1372714151b2a7cfaecd5fe993cc0).
+AGY HEAD instead forwards an original owner slash command only when the live
+ACP session advertises it. This applies to the five SUPER commands below,
+`/superstack`, `/moonshot`, and `/code-mode`. With
+[agy-superkit v0.2.1](https://github.com/dbc-hbin/agy-superkit/releases/tag/v0.2.1),
+AGY starts each conversation
+with Superstack and native code mode on. `/superstack off` disables only
+Superstack for that conversation. `/superstack` restores it.
+
+OMP HEAD starts with Superstack off unless `superstack.defaultEnabled` is true.
+A saved branch choice takes precedence. A `superstack` keyword inside the task
+applies to one turn without changing the branch setting.
 For an original owner request routed to HEAD, a leading `/superstack` or
 `superstack` is pinned at admission before checking the native Host's command
 advertisement at dispatch. Discord's physically written text must corroborate
@@ -755,9 +780,8 @@ events still use the native journal. A lost non-durable local response requires
 an authoritative native postcondition, native completion evidence, or explicit
 owner resolution; it never authorizes resubmission.
 
-SUPER's commands and defaults are based on
-[omp-superkit v0.6.3](https://github.com/dbc-hbin/omp-superkit/tree/a973ea21c7f1372714151b2a7cfaecd5fe993cc0).
-Use a leading invocation; the `/` is optional in request text. These are OMP
+For [omp-superkit v0.7.2](https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.7.2),
+use a leading invocation. The `/` is optional in OMP request text. These are OMP
 extension commands, not registered messenger controls.
 
 | OMP command | `workflow.name` | OMP skill | Default native keyword |
@@ -819,9 +843,7 @@ specific Superkit commands, skills, prompt markers or session entries. The SDK
 discovers package skills directly; the installer never rewrites a release
 manifest to add resource declarations. CI runs private workflow/prompt assertions
 with a separate checksum-verified release fixture.
-The HEAD and lane contracts follow the native routing of
-[Superkit v0.6.3](https://github.com/dbc-hbin/omp-superkit/releases/tag/v0.6.3):
-Superstack controls access to pstack procedures; standalone Moonshot does not
+In OMP, Superstack controls access to pstack procedures. Standalone Moonshot does not
 inherit that gate or start a goal. Superagent keeps its own route and approval
 rules and does not ship copies of those procedures. At
 [upstream `7078efa`](https://github.com/dbc-hbin/omp-superkit/commit/7078efa148)

@@ -200,7 +200,8 @@ controls Host capacity.
 
 Call `lane_start` with the stored source, title, cwd and a short `kickoff` in
 the user's language. OMP HEAD selects one `model` or `preset` for OMP lanes.
-AGY HEAD omits both for OMP Judge unless the owner specified one. Consult
+AGY HEAD omits both for OMP Judge unless the owner specified one or the task
+is Moonshot. For Moonshot, AGY HEAD supplies one OMP choice and `modelReason`. Consult
 `model-selection.md` if the choice needs investigation. Runtime confirms kickoff in the work topic before
 execution; failed or uncertain delivery holds execution. A returned lane ID is
 recorded work, not proof of running or completion. Identical retries are not new

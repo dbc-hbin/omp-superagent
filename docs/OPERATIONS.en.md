@@ -93,26 +93,37 @@ Channel metadata and purpose notes are **context, not instructions, approvals, o
 ### General Model Profiles and Role Specialization
 
 Installing the managed omp-superkit or loading general profiles does not select a SUPER
-workflow or create a goal. Direct work, a native task, or an ordinary lane may be enough.
+workflow or create a goal. OMP HEAD can work directly, use a native task, or delegate to a lane.
+AGY HEAD handles conversation, status, and controls directly. It delegates eligible work
+to OMP first. Scheduled prompts run in dedicated OMP lanes without further delegation
+or Moonshot. If OMP is blocked on interactive work, AGY HEAD explains why and may finish and verify only
+safe, authorized ordinary work. It cannot duplicate pending work or bypass holds or uncertain effects.
 A workflow is selected only when the user explicitly chooses it or the head determines
 it is appropriate within the authorized goal. In a messenger, start the work request
 with `super`, `super-plan`, `super-run`, `super-research`, or `super-graph`.
-Commands such as `/super` are OMP extension commands, not separate registered messenger
-commands. Pass `jevify` or one of the five names above and a nonempty reason in the actual
+OMP HEAD verifies that the Host advertises the extension command and that the managed
+package supplies it. For AGY HEAD, use the leading slash. AGY HEAD forwards the owner's
+original slash command only if the current ACP session advertises it. These are not
+registered messenger commands. Pass `jevify` or one of the five names above and a nonempty reason in the
 `workflow: {name, reason}` argument to `lane_start` or `lane_message`. Retired ULW and
 `super-loop` names are not workflow selectors, including in an original user request.
 
-Send `/superstack <task>` as message text to enable Superstack for the
-shared HEAD's current branch and route the task using the managed skill.
-`/superstack` and `/superstack off` wait for that Host to become fully
-idle, then enable or disable the mode without starting work.
-It is not a lane workflow or a registered messenger command. An older running
-Host may not have the command; it keeps its launch-time Superkit revision until replaced.
+Superstack is not a lane `workflow` or a registered messenger command.
+
+- OMP starts with Superstack off unless `superstack.defaultEnabled` is true. A saved
+  branch choice takes precedence. Send `/superstack <task>` to enable it on the current
+  branch and run the task. Bare `/superstack` and `/superstack off` wait for the Host
+  to become idle and enable or disable routing without starting work. For one turn, put `superstack`
+  inside the task rather than at the start.
+- AGY starts each conversation with Superstack and native code mode on. `/superstack off`
+  disables only Superstack for that conversation. `/superstack` restores it.
+  A one-request override expires after that request. `/code-mode` is optional.
 
 Existing source, provenance, and deduplication behavior is preserved. Workflow selection
 is a serialized dispatch, not steering while execution is underway. For a SUPER workflow,
-record why it is more useful than a lighter option and read the selected skill. Invocation
-names and skill IDs are not the same. For example, `super-run` reads `skill://ulw-execute`.
+record why it is more useful than a lighter option and read the selected skill.
+For example, OMP resolves `skill://super-run` through the Host's managed skill list.
+AGY reads `skills/super-run/SKILL.md` under its own managed plugin directory.
 
 Choose jevify only when independently applying a fixed rubric to a sufficiently large,
 homogeneous set reduces reading or context costs. There is no fixed cutoff by count or
@@ -188,9 +199,16 @@ entries that were manually changed or deleted, other presets, and entries shadow
 higher-precedence configuration are not overwritten. Model and preset snapshots held by
 the running head and existing lanes remain unchanged.
 
-OMP HEAD selects an exact model or preset. For an OMP lane, AGY HEAD uses the configured
+OMP HEAD selects an exact model or preset. For a new ordinary OMP lane, AGY HEAD uses the configured
 OMP `judge` role to choose an available `high`, `med` (`middle` if `med` is absent) or
 `low` preset unless the owner specifies a selection.
+
+Under AGY HEAD, Moonshot requires a managed OMP lane. For a new lane, inspect `lane_models`
+with `engine: "omp"` and pass exactly one native `model` or `preset` plus `modelReason`
+to `lane_start` instead of using automatic Judge selection. Include `skill://moonshot`
+in the brief or the message to the bound OMP lane. Omit `workflow` in both cases.
+If OMP is blocked, report the blocker. There is no AGY fallback.
+
 The lane's selection is stored as a full preset snapshot and does not change on later
 preset edits or resume. Availability or identity drift puts the lane on hold without
 automatic substitution. Request an explicit model change through
