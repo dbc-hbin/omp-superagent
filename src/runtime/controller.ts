@@ -821,7 +821,7 @@ export class Superagent {
     return { name, text: `/${name}${text.slice(selected[0].length)}` };
   }
 
-  private async dispatchAgy(input: InputRecord): Promise<void> {
+  private async dispatchAgy(input: InputRecord): Promise<"route-deferred" | void> {
     const id = input.target!;
     const lane = id === "main" ? undefined : this.requireLane(id);
     if (this.restartFence() || lane && lane.workState !== "open" || this.store.hasInput(id, "uncertain")
@@ -850,8 +850,10 @@ export class Superagent {
       this.store.settle(input.id, "cancelled", { id: `${input.id}:workflow`, text: "AGY 워크플로는 원래 사용자 메시지의 명시적인 /super 계열 명령만 실행합니다. 일반 작업으로 요청하거나 지원되는 명령을 직접 보내 주세요." });
       return;
     }
-    if (!this.messenger.assertRoute) return;
-    await this.messenger.assertRoute(source.route, lane ? "bound-work" : undefined);
+    // An admitted message can still be awaiting its own Gateway receipt.
+    // Only scheduled HEAD runs must wait for all pending intake to drain.
+    const scheduled = !lane && input.id.startsWith(CRON_RUN_PREFIX);
+    if (!await this.dispatchRouteReady(source.route, scheduled ? undefined : "bound-work")) return "route-deferred";
     const generation = lane?.generation ?? Number(this.store.getMeta("main:generation") ?? "0");
     const live = lane ? await this.openAgyLane(lane) : await this.agy.open("main", generation, this.config.headCwd,
       this.store.getMeta("head:agy:sessionId") ?? undefined);
@@ -1067,7 +1069,9 @@ export class Superagent {
         this.releaseIdleAgy();
         this.reconnectRemoteLane();
         this.resumeRouting();
-        void this.kick().catch(this.report);
+        // A slow route read must not turn every maintenance tick into another
+        // pass of the same drain. Real intake and settlement still wake it.
+        if (!this.pumping) void this.kick().catch(this.report);
         this.observePrs();
         this.presetRoles.tick();
         this.updateDashboard();
@@ -2879,6 +2883,19 @@ export class Superagent {
 
   private workRoute(route: Route): boolean {
     return authorizeRoute(this.config, route) || discordWorkThreadSource(this.config, this.store, route) !== null;
+  }
+
+  private async dispatchRouteReady(route: Route, purpose?: "bound-work"): Promise<boolean> {
+    if (!this.messenger.assertRoute) return false;
+    try {
+      await this.messenger.assertRoute(route, purpose);
+      return true;
+    } catch (error) {
+      // No submission occurred. Leave the input pending for the next pump
+      // rather than faulting the native session or treating a failed read as permission.
+      if (!(error instanceof DeliveryError)) this.report(error);
+      return false;
+    }
   }
 
   private authorized(route: Route, purpose?: "work"): void {
@@ -6680,8 +6697,10 @@ export class Superagent {
     const submitted = inputs.some(candidate => candidate.state === "submitted")
       ? `\n${this.submittedHeadHint(input)}${this.live.has("main") ? ` Time since HEAD attachment or last observed native event: ${Math.floor((performance.now() - this.headActivityAt) / 1000)}s. Silence does not prove failure.` : ""}`
       : "";
+    const agyStatus = this.blocked.has("main") || this.store.getMeta("agy:config-hold:main") || uncertainInputs.length
+      ? "blocked" : agy?.driver.busy || agy?.input ? "working" : inputs.some(item => item.state === "pending") ? "queued" : "idle";
     const actual = state ? nativeStatus(state) : agy && this.agy.current(agy)
-      ? `AGY model ${agy.driver.model ?? "unknown"}; ${agy.driver.busy || agy.input ? "working" : "idle"}` : "unavailable or unverified";
+      ? `AGY model ${agy.driver.model ?? "unknown"}; ${agyStatus}` : "unavailable or unverified";
     const initialization = engine === "agy" ? "native AGY configuration" : this.initialization
       ? `${this.initialization.state}; ${this.initialization.detail}` : "not managed by this runtime";
     const sessionId = state?.sessionId ?? agy?.sessionId;
@@ -8406,6 +8425,9 @@ export class Superagent {
   }
 
   private async pump(): Promise<void> {
+    // Retry a failed preflight on the next drain, not on each internal
+    // repeat. Scheduled work has a stronger intake fence than ordinary chat.
+    const deferredAgy = new Set<string>();
     try {
       do {
         this.repeat = false;
@@ -8663,9 +8685,12 @@ export class Superagent {
           try {
             let live = this.live.get(input.target);
             if ((input.target === "main" ? this.headEngine() : this.store.lane(input.target)?.engine) === "agy") {
-              if (!this.engineSwitch && (!heldTargets.has(input.target) || this.agy.live.get(input.target)?.input)
-                && (input.target !== "main" || !headHolds.length && !headWaitingForEvidence))
-                await this.dispatchAgy(input);
+              const queue = input.target !== "main" ? input.target
+                : (input.id.startsWith(CRON_RUN_PREFIX) ? "cron:" : "chat:") + routeKey(input.route);
+              if (!deferredAgy.has(queue) && !this.engineSwitch
+                && (!heldTargets.has(input.target) || this.agy.live.get(input.target)?.input)
+                && (input.target !== "main" || !headHolds.length && !headWaitingForEvidence)
+                && await this.dispatchAgy(input) === "route-deferred") deferredAgy.add(queue);
               continue;
             }
             if (live?.releasing) continue;
@@ -9047,16 +9072,7 @@ export class Superagent {
       return;
     }
     if (interrupted()) return;
-    if (directTopic) {
-      // A durable receipt proves who sent it then, not which account the
-      // Gateway owns now. An unavailable read is not a rejected owner request.
-      if (!this.messenger.assertRoute) return;
-      try { await this.messenger.assertRoute(source.route, "bound-work"); }
-      catch (error) {
-        if (!(error instanceof DeliveryError)) this.report(error);
-        return;
-      }
-    }
+    if (directTopic && !await this.dispatchRouteReady(source.route, "bound-work")) return;
     const requestId = `sg-${key(input.id)}-${live.generation}`;
     let stagedTransfer: AsyncDisposable | undefined;
     if (attachmentData.workerFiles) {
@@ -9119,16 +9135,7 @@ export class Superagent {
       const idleVersion = live.modelIdleVersion;
       const cursor = await this.readJournalCursor(live, "capture native HEAD request owner");
       const confirmed = await this.state(live);
-      if (input.id.startsWith(CRON_RUN_PREFIX)) {
-        // A stored route is not proof the same bot is still authenticated.
-        if (!this.messenger.assertRoute) return;
-        try { await this.messenger.assertRoute(input.route); }
-        catch (error) {
-          // A socket/response failure is also not proof of the route.
-          if (!(error instanceof Error)) this.report(error);
-          return;
-        }
-      }
+      if (input.id.startsWith(CRON_RUN_PREFIX) && !await this.dispatchRouteReady(input.route)) return;
       const confirmedInput = this.store.input(input.id);
       const holds = this.store.inputs("main", "uncertain");
       if (!this.current(live) || live.input !== owner || version !== live.nativeVersion || idleVersion !== live.modelIdleVersion
