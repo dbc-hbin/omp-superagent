@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { hostPaths, loadConfigSnapshot } from "./config/config";
 import { parseNativeLaunch } from "./omp/native-launch-profile";
+import { readAgyUsage } from "./engines/agy-usage";
 import type { Store as CoordinatorStore } from "./storage/store";
 import type { Superagent as Coordinator } from "./runtime/controller";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend";
@@ -90,6 +91,11 @@ try {
   });
   closeTools = bridge.close;
   shutdown.signal.throwIfAborted();
+  const agyEnvironment = (id: string) => {
+    const env = runtime!.childEnvironment(id);
+    for (const name of Object.keys(env)) if (name.startsWith("OMP_SUPERAGENT_")) delete env[name];
+    return env;
+  };
   let initialAttachment = true;
   runtime = new Superagent(config, store, messenger, fileURLToPath(new URL("./lane-extension.ts", import.meta.url)), report, {
     connect: async path => {
@@ -108,13 +114,12 @@ try {
         }
       }
     },
+    readAgyUsage: compact => readAgyUsage(config.headCwd, agyEnvironment("main"), compact),
     agyOptions: async (id, epoch) => {
-      const env = runtime!.childEnvironment(id);
-      for (const name of Object.keys(env)) if (name.startsWith("OMP_SUPERAGENT_")) delete env[name];
       const command = Bun.which("agy");
       if (!command) throw new Error("Install and authenticate the native AGY CLI before selecting it");
       bridge.revokeAgyMcp(id);
-      return { command: [command, "acp", "--process-per-session"], env, mcpServers: [bridge.agyMcp(id, epoch)] };
+      return { command: [command, "acp", "--process-per-session"], env: agyEnvironment(id), mcpServers: [bridge.agyMcp(id, epoch)] };
     },
     switchHeadEngine: engine => messenger.switchHeadEngine(engine),
     headReady: () => messenger.reannounceReady(),

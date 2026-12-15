@@ -217,7 +217,9 @@ a new turn if the previous run just ended. Work revisions may join a busy
 session only when the original and incoming report routes agree. For OMP delegation
 AGY HEAD uses [OMP Judge](execution.md#models-and-presets) by default without
 starting another HEAD. AGY's native default is preserved when no AGY model is
-selected. Missing account quota or context measurements are shown as unknown;
+selected. The dashboard and `/usage` read `agy usage --json` independently
+of ACP and the selected HEAD. Only reported account quota windows, remaining
+fractions and reset times are used. Missing measurements stay unknown;
 context size is not a remaining subscription allowance. The public
 [ACP reference][acp-reference] documents native session and configuration
 surfaces; runtime capability readback decides which are usable.

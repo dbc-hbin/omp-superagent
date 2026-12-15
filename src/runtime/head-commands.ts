@@ -94,7 +94,7 @@ export function headHelp(platform: Route["platform"]): string {
     "/help; /status; /context — read current shared HEAD, even while busy; no model turn.",
     ...(platform === "discord" ? ["sa-dashboard — private, automatically updated HEAD/lane activity, remaining quotas and schedules in each allowed server."] : []),
     "/repair — Diagnose and report here. A missing private runtime logs directory can be restored and verified; other faults stay held. The session closes automatically. Use /repair answer <ticket> <value> only if prompted, or /repair close to interrupt. In ordinary Slack messages use !repair.",
-    "/usage — view account quotas and reset times from the configured OMP profile; no model turn.",
+    "/usage — view account quotas and reset times from the configured OMP profile and installed AGY CLI; no model turn.",
     `${usageResetHint(platform)}${platform === "slack" ? ", !usage-reset or /superagent-usage-reset" : ""} — list usable saved reset tickets. Choose an account and use Confirm to spend one ticket on it.`,
     ...(platform === "slack" ? ["!model — choose HEAD or the current lane, then choose a provider and model."]
       : platform === "discord" ? ["/model — choose HEAD or the current lane, then choose a provider and model."] : []),

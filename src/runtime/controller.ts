@@ -221,6 +221,7 @@ export interface RuntimeAdapters extends PresetRoleSyncAdapters, AgyRuntimeAdapt
   readIntakePulls?: typeof readIntakePulls;
   prReviewApis?: typeof prReviewApis;
   readOmpUsage: typeof readOmpUsage;
+  readAgyUsage?: (compact: boolean) => Promise<string | null>;
   readHeadQuota?: (failure: HeadQuotaFailure, sessionId: string, signal: AbortSignal) => Promise<boolean>;
 }
 
@@ -6632,8 +6633,7 @@ export class Superagent {
     this.background((async () => {
       if (now >= board.usageAfter) {
         board.usageAfter = now + 300_000;
-        board.usage = await this.adapters.readOmpUsage(this.config, undefined, { compact: true, timeoutMs: 3_000 })
-          .catch(() => "남은 한도 미확인 · 사용량 조회를 완료하지 못했습니다.");
+        board.usage = (await this.accountUsage(true)).text;
       }
       if (!this.stopped) await this.messenger.publishDashboard!(this.dashboardSnapshot(board.usage));
     })().finally(() => { board.publishing = false; }));
@@ -7241,16 +7241,28 @@ export class Superagent {
     return `OMP가 리셋권 사용을 확인하지 못했습니다. 자동으로 재시도하지 않았습니다. \`${usageResetHint(input.route.platform)}\`으로 남은 리셋권을 확인한 뒤 \`${prefix}resolve ${input.id}\`로 보류를 해제할 수 있습니다.`;
   }
 
+  private async accountUsage(compact: boolean) {
+    // The two CLIs have independent credentials and failures. Diagnostics are private.
+    const [omp, agy] = await Promise.allSettled([
+      this.adapters.readOmpUsage(this.config, undefined, compact ? { compact, timeoutMs: 3_000 } : undefined),
+      this.adapters.readAgyUsage?.(compact),
+    ]);
+    const ompText = omp.status === "fulfilled" ? omp.value : compact ? "OMP: 남은 한도 미확인"
+      : "OMP 사용량을 조회할 수 없습니다. 로컬에서 같은 OMP 프로필로 `omp usage`를 확인해 주세요.";
+    const agyText = agy.status === "fulfilled" ? agy.value : null;
+    const showAgy = agy.status === "rejected" || this.headEngine() === "agy"
+      || this.store.lanes().some(lane => lane.engine === "agy" && this.workRoute(lane.route));
+    const other = agyText ?? (showAgy ? compact ? "AGY: 남은 한도 미확인"
+      : "AGY 사용량을 조회할 수 없습니다. 로컬에서 `agy usage`를 확인해 주세요." : null);
+    // Reserve room for AGY before the dashboard truncates a long OMP account list.
+    return { text: (compact ? [other, ompText] : [ompText, other]).filter(Boolean).join(compact ? "\n" : "\n\n"),
+      available: omp.status === "fulfilled" || !!agyText };
+  }
+
   private async usageControl(input: InputRecord, command: HeadCommand): Promise<void> {
     if (command.name === "usage" && !command.argument) {
-      let text: string;
-      try { text = await this.adapters.readOmpUsage(this.config); }
-      catch {
-        // CLI diagnostics may contain provider credentials or account identities.
-        this.controlReply(input, "OMP 사용량을 조회할 수 없습니다. 로컬에서 같은 OMP 프로필로 `omp usage`를 확인해 주세요.", "cancelled");
-        return;
-      }
-      this.controlReply(input, text);
+      const { text, available } = await this.accountUsage(false);
+      this.controlReply(input, text, available ? "done" : "cancelled");
       return;
     }
     const resetCommand = usageResetHint(input.route.platform);
@@ -7402,7 +7414,7 @@ export class Superagent {
     if (!live || !this.agy.current(live)) { this.controlReply(input, "AGY HEAD에 연결되지 않았습니다. 세션을 자동 재실행하지 않습니다.", "cancelled"); return true; }
     if (command.name === "context") {
       this.controlReply(input, "AGY session: " + live.sessionId + "; model: " + (live.driver.model ?? "unknown")
-        + ". ACP가 확인한 설정: " + JSON.stringify(live.driver.configOptions) + "\n컨텍스트 크기와 남은 구독 한도는 이 ACP 응답에서 확인할 수 없습니다.");
+        + ". ACP가 확인한 설정: " + JSON.stringify(live.driver.configOptions) + "\n컨텍스트 크기는 ACP 미제공 · 계정 한도는 /usage에서 확인하세요.");
       return true;
     }
     if (command.name !== "model" && command.name !== "effort" || headPresetCommand(command)) {
