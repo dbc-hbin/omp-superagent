@@ -658,6 +658,60 @@ test("bare stop in a bound thread cancels its HEAD request without stopping unre
   expect(main.abortCount).toBe(1);
 });
 
+function retireUnverifiedHost(store: Store, lane: Lane) {
+  const owner = { pid: 2147483647, ownerPid: 2147483646, sessionId: "lost", sessionFile: lane.sessionFile,
+    dev: 1, ino: 2, ctimeMs: 3 };
+  store.updateLane(lane.id, lane.generation, { pid: owner.pid, sessionId: owner.sessionId, localOwner: owner });
+  expect(store.retireLocalLaneHost(store.lane(lane.id)!, owner)).toBe(true);
+}
+
+test("closing a retired local lane preserves its journal fence", async () => {
+  const { runtime, store, lane, hosts } = laneFixture("retired", route());
+  retireUnverifiedHost(store, lane);
+  await runtime.start();
+  await runtime.pause(lane.id);
+  await expect(runtime.resume(lane.id)).rejects.toThrow("journal is unverified");
+  await runtime.closeLane(lane.id, "completed", "Verified the saved result");
+  expect(await runtime.inspect(lane.id)).toMatchObject({ workState: "completed", pid: null,
+    result: "Verified the saved result", queueHolds: { localFence: "journal-unverified" } });
+  await expect(runtime.resume(lane.id)).rejects.toThrow("journal is unverified");
+  expect(() => store.nextGeneration(lane.id)).toThrow("refusing relaunch");
+  expect(hosts.has(lane.socketPath)).toBe(false);
+});
+
+test("cancelling a retired lane requires exact resolution of its uncertain input", async () => {
+  const { runtime, store, lane } = laneFixture("held", route());
+  await runtime.start();
+  store.receive(message("lost", lane.route), lane.id);
+  expect(store.submit("lost", "native-lost", lane.generation)).toBe(true);
+  store.receive(message("queued", lane.route), lane.id);
+  retireUnverifiedHost(store, lane);
+  const cancel = () => runtime.closeLane(lane.id, "cancelled", "Owner cancelled");
+  await expect(cancel()).rejects.toThrow("submitted or uncertain");
+  expect(store.input("lost")?.state).toBe("submitted");
+  store.settle("lost", "uncertain");
+  await expect(cancel()).rejects.toThrow("submitted or uncertain");
+  expect(store.input("lost")?.state).toBe("uncertain");
+  expect(store.input("queued")?.state).toBe("pending");
+  await admit(runtime, message("resolve-lost", lane.route, "/resolve --lane lost"));
+  expect(store.input("lost")?.state).toBe("cancelled");
+  await cancel();
+  expect(store.input("queued")?.state).toBe("cancelled");
+  expect(store.lane(lane.id)).toMatchObject({ workState: "cancelled", localOwner: { journalHeld: true } });
+});
+
+test("a journal hold cannot override a live PID or a replacement endpoint", async () => {
+  const { runtime, store, lane } = laneFixture("replaced", route());
+  retireUnverifiedHost(store, lane);
+  await runtime.start();
+  store.updateLane(lane.id, lane.generation, { pid: process.pid });
+  await expect(runtime.closeLane(lane.id, "cancelled", "Owner cancelled")).rejects.toThrow("ownership/state is unresolved");
+  store.updateLane(lane.id, lane.generation, { pid: null });
+  writeFileSync(lane.socketPath, "replacement");
+  await expect(runtime.closeLane(lane.id, "completed", "Verified result")).rejects.toThrow("ownership/state is unresolved");
+  expect(store.lane(lane.id)?.workState).toBe("paused");
+});
+
 test("resume controls are settled without being sent as native prompts", async () => {
   const { runtime, store, config, hosts, messenger, lane } = laneFixture("one", route("11"));
   store.updateLane(lane.id, 0, { workState: "paused" });
