@@ -323,7 +323,7 @@ impl Fence {
             && match head {
                 RestartHead::Omp(head) => same_path(&self.session_file, &head.session_file),
                 RestartHead::Agy(head) => self.session_file.as_os_str().is_empty()
-                    && self.release_update.is_some() && self.release_update == record.release_update
+                    && self.release_update == record.release_update
                     && matches!(self.state.as_deref(), Some("handoff" | "accepted" | "uncertain"))
                     && self.checkpoint["agySelection"] == head.agy_selection,
             }

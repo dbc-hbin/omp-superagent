@@ -45,7 +45,7 @@ impl Lifecycle {
             return Ok(false);
         };
         let fence: Fence = serde_json::from_str(&raw)?;
-        if fence.engine != Engine::Agy || fence.release_update.is_none() { return Ok(false); }
+        if fence.engine != Engine::Agy { return Ok(false); }
         // Before acceptance the latest restart can still be the previous update.
         let id = &fence.request.request_id;
         let Some(record) = restart_record::record(store, Some(id))? else { return Ok(false) };
@@ -56,6 +56,9 @@ impl Lifecycle {
             || record.session_file != fence.session_file || record.release_update != fence.release_update
         {
             return Ok(false);
+        }
+        if record.release_update.is_none() {
+            return Ok(record.state != Stage::Started);
         }
         // Started proves the original replacement, not release activation.
         let active: Option<Value> = restart_record::meta(store.get_meta(crate::release::ACTIVE_RELEASE)?)?;

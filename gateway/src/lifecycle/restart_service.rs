@@ -122,9 +122,6 @@ impl Lifecycle {
             None
         };
         let agy = if self.head_engine().map_err(wire_error)? == "agy" {
-            if update.is_none() {
-                return Err(EffectError::rejected("Gateway restart requires OMP HEAD; stop and start safely to resume AGY"));
-            }
             let health = self.refresh_coordinator().await.map_err(|_| EffectError::rejected(OWNERSHIP_PROBE))?;
             Some(self.agy_identity(&health).map_err(|_| EffectError::rejected(OWNERSHIP_PROBE))?)
         } else {
