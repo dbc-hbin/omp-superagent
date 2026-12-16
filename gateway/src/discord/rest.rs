@@ -124,6 +124,10 @@ impl Rest {
         self.empty_before(request, Instant::now() + Duration::from_secs(15)).await
     }
 
+    pub async fn typing(&self, channel_id: &str) -> Effect<()> {
+        self.empty(self.request(Method::Post, &format!("channels/{channel_id}/typing"))).await
+    }
+
     async fn empty_before(&self, request: RequestBuilder, deadline: Instant) -> Effect<()> {
         let request = request.build().map_err(failure)?;
         timeout_at(deadline, self.sdk.request::<()>(request)).await

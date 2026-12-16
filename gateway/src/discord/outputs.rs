@@ -1,15 +1,19 @@
+use std::collections::HashMap;
+use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
 use reqwest::{Response, Url};
 use twilight_http::request::{Form, Method, RequestBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout_at};
+use tokio_util::sync::CancellationToken;
 
 use crate::picker::Picker;
 use crate::result_attachment::VerifiedResultAttachment;
 
-use super::rest::{FILE_LIMIT, broken, no_mentions};
+use super::rest::{FILE_LIMIT, Rest, broken, no_mentions};
 use super::{
     Effect, EffectError, State, embeds, markdown,
     model::{RemoteAttachment, RemoteMessage, Route, hash, snowflake, utf16},
@@ -20,6 +24,99 @@ mod send;
 const MESSAGE_LIMIT: usize = 2_000;
 // Leave time to persist and return the receipt before the head's 30 s IPC timeout.
 pub(super) const OUTPUT_SEND_BUDGET: Duration = Duration::from_secs(25);
+// Discord clears the typing indicator after ~10 s; renew before a gap is visible.
+#[cfg(not(test))]
+const TYPING_INTERVAL: Duration = Duration::from_secs(8);
+#[cfg(test)]
+const TYPING_INTERVAL: Duration = Duration::from_millis(25);
+const TYPING_MAX: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Default)]
+pub(super) struct Typing {
+    channels: HashMap<String, TypingChannel>,
+}
+
+struct TypingChannel {
+    deadlines: HashMap<String, Instant>,
+    cancel: CancellationToken,
+}
+
+impl Typing {
+    fn start(&mut self, channel_id: &str, message_id: &str) -> Option<CancellationToken> {
+        let deadline = Instant::now() + TYPING_MAX;
+        if let Some(entry) = self.channels.get_mut(channel_id) {
+            entry.deadlines.entry(message_id.to_owned()).or_insert(deadline);
+            return None;
+        }
+        let cancel = CancellationToken::new();
+        self.channels.insert(
+            channel_id.to_owned(),
+            TypingChannel {
+                deadlines: HashMap::from([(message_id.to_owned(), deadline)]),
+                cancel: cancel.clone(),
+            },
+        );
+        Some(cancel)
+    }
+
+    fn stop(&mut self, channel_id: &str, message_id: &str) {
+        if let Some(entry) = self.channels.get_mut(channel_id)
+            && entry.deadlines.remove(message_id).is_some()
+            && entry.deadlines.is_empty()
+        {
+            entry.cancel.cancel();
+            self.channels.remove(channel_id);
+        }
+    }
+
+    pub(super) fn stop_all(&mut self) {
+        for (_, entry) in self.channels.drain() {
+            entry.cancel.cancel();
+        }
+    }
+}
+
+async fn typing_loop(
+    rest: Arc<Rest>,
+    typing: Arc<Mutex<Typing>>,
+    channel_id: String,
+    cancel: CancellationToken,
+) {
+    loop {
+        let deadline = {
+            let mut typing = typing.lock().await;
+            // Stop cancels under this lock before a new loop can own the channel.
+            if cancel.is_cancelled() { return; }
+            let Some(entry) = typing.channels.get_mut(&channel_id) else { return };
+            let now = Instant::now();
+            entry.deadlines.retain(|_, deadline| *deadline > now);
+            let Some(&deadline) = entry.deadlines.values().max() else {
+                typing.channels.remove(&channel_id);
+                return;
+            };
+            deadline
+        };
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep_until(deadline) => continue,
+            result = rest.typing(&channel_id) => result,
+        };
+        // Twilight handles 429s inside the cancellable request.
+        if result.is_err_and(|error| error.certainty == "rejected") {
+            let mut typing = typing.lock().await;
+            if !cancel.is_cancelled() {
+                typing.channels.remove(&channel_id);
+            }
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            () = tokio::time::sleep(TYPING_INTERVAL) => (),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -333,13 +430,19 @@ impl State {
                 "Activity requires a Discord message snowflake",
             ));
         }
-        let channel = self.destination(&source.route).await?;
+        if matches!(activity, Activity::Idle | Activity::Answered) {
+            self.assert_route(&source.route)?;
+            self.typing.lock().await.stop(source.route.destination(), &source.message_id);
+        }
+        let channel_id = source.route.destination();
+        if !matches!(activity, Activity::Idle) {
+            self.destination(&source.route).await?;
+        }
         let reaction = |method, emoji: &str| self.rest.request(
             method,
-            &format!("channels/{}/messages/{}/reactions/{emoji}/@me", channel.id, source.message_id),
+            &format!("channels/{channel_id}/messages/{}/reactions/{emoji}/@me", source.message_id),
         );
         const EYES: &str = "%F0%9F%91%80";
-        const THOUGHT: &str = "%F0%9F%92%AD";
         const CHECK: &str = "%E2%9C%85";
         let (method, emoji) = match activity {
             Activity::Received if source.input_id.as_deref().is_some_and(|id| id.contains(":edit:")) => {
@@ -350,8 +453,21 @@ impl State {
                 return cleared.and(received);
             }
             Activity::Received => (Method::Put, EYES),
-            Activity::Thinking => (Method::Put, THOUGHT),
-            Activity::Idle => (Method::Delete, THOUGHT),
+            Activity::Thinking => {
+                let mut typing = self.typing.lock().await;
+                if !self.stopping.load(Ordering::Acquire)
+                    && let Some(cancel) = typing.start(channel_id, &source.message_id)
+                {
+                    self.rest.detach(typing_loop(
+                        Arc::clone(&self.rest),
+                        Arc::clone(&self.typing),
+                        channel_id.to_owned(),
+                        cancel,
+                    ));
+                }
+                return Ok(());
+            }
+            Activity::Idle => return Ok(()),
             Activity::Answered => {
                 // Keep the receipt if Discord refuses the new reaction.
                 self.rest.empty(reaction(Method::Put, CHECK)).await?;

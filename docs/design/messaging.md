@@ -1067,8 +1067,9 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
   prose wrap naturally. Existing code blocks and stored output are unchanged.
   [Delivery classification](../../src/messaging/delivery.ts) distinguishes
   definite rejection from uncertainty across the IPC boundary.
-- Receipt/working reactions are best-effort decorations bound to the real
-  source message. They neither delay nor prove admission, execution or delivery.
+- Receipt/working indicators (message reactions and Discord's per-channel
+  typing indicator) are best-effort decorations bound to the real source
+  message. They neither delay nor prove admission, execution or delivery.
   Progress reports are coalesced before submission where safe; a final result
   takes precedence over undelivered progress. Already started external sends
   cannot be recalled.

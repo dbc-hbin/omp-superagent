@@ -101,6 +101,7 @@ fn native(ctx: Context, rest: Arc<Rest>) -> Arc<State> {
         channels: RwLock::new(HashMap::new()), excluded_owner_log: AsyncMutex::new(None),
         voice: None, cards: Cards::default(), purpose_lock: AsyncMutex::new(()),
         presence: Presence::default(), releases: releases::ReleaseUpdates::new().unwrap(),
+        typing: Arc::default(),
         stopping: AtomicBool::new(false), dashboard: Dashboard::default(),
     })
 }
