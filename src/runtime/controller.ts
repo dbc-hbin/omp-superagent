@@ -5737,15 +5737,23 @@ export class Superagent {
       }
       if (outcome === "cancelled") await this.stopPausedLane(id);
       if (!lane.remote || !live) live = this.live.get(id);
-      if (!live && !lane.remote && this.mayOwnHost(this.requireLane(id)))
-        throw new Error("Cannot close a lane whose native ownership/state is unresolved");
       if (live && (!(await this.state(live)).isSettled || live.input)) throw new Error("Lane still owns unresolved native work");
       this.assertRestartOpen();
       if (this.store.approvals(id).length) throw new Error("Lane has unresolved approvals");
       const current = this.requireLane(id);
       if (current.generation !== lane.generation || outcome === "cancelled" && current.workState === "open")
         throw new Error("Lane was resumed or changed generation before closure");
-      if (outcome === "cancelled") for (const input of this.store.inputs(id)) this.store.settle(input.id, "cancelled");
+      const journalHeld = current.localOwner?.journalHeld;
+      const unresolved = journalHeld
+        ? !!live || this.connecting.has(id) || current.pid !== null || !quarantinedSlotFree(this.config, current)
+        : !live && !current.remote && this.mayOwnHost(current);
+      if (unresolved) throw new Error("Cannot close a lane whose native ownership/state is unresolved");
+      if (outcome === "cancelled") {
+        const inputs = this.store.queueStates(id);
+        if (journalHeld && inputs.some(input => input.state !== "pending"))
+          throw new Error("Resolve submitted or uncertain lane inputs before cancellation");
+        for (const input of inputs) this.store.settle(input.id, "cancelled");
+      }
       if (this.store.inputs(id).length) throw new Error("Resolve queued or uncertain lane inputs before completing work");
       if (!this.store.updateLane(id, lane.generation, { workState: outcome, result: evidence }))
         throw new Error("Lane generation changed before closure");
