@@ -102,8 +102,9 @@ async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> R
         }
         if method == "POST" && matches!(path.as_str(), "/users/@me/channels" | "/channels/99/messages") {
             fixture.emitted.send((path, body)).unwrap();
-        } else if method == "PUT" && (path.contains("/reactions/") || path.contains("/thread-members/"))
-            || method == "POST" && path.ends_with("/threads")
+        } else if matches!(method.as_str(), "PUT" | "DELETE")
+            && (path.contains("/reactions/") || path.contains("/thread-members/"))
+            || method == "POST" && (path.ends_with("/threads") || path.ends_with("/typing"))
             || method == "GET"
                 && (status.is_server_error()
                     || status == StatusCode::TOO_MANY_REQUESTS
@@ -209,7 +210,10 @@ async fn rest(AxumState(fixture): AxumState<RestFixture>, request: Request) -> R
             fixture.emitted.send((path, body)).unwrap();
             card.clone()
         }
-        ("PUT", path) if path.contains("/reactions/") => {
+        ("PUT" | "DELETE", path) if path.contains("/reactions/") => {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        ("POST", path) if path.ends_with("/typing") => {
             return StatusCode::NO_CONTENT.into_response();
         }
         ("PUT", path) if path.contains("/thread-members/") => {
@@ -994,6 +998,87 @@ async fn group_thread_accepts_only_live_member_text_and_replies_without_owner_ef
     assert_eq!(posted["allowed_mentions"]["parse"], json!([]));
     assert!(posted.get("attachments").is_none());
     assert!(posted.get("components").is_none());
+
+    hub.stop().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn discord_typing_indicator_renews_deduplicates_stops_and_isolates_errors() {
+    let temporary = temp();
+    let store = Arc::new(Store::open(&temporary.0).unwrap());
+    let (hub, ws, mut observed, _, server, responses, _) =
+        discord_fixture_with_store(json!({"discord":{}}), &store).await;
+    let _socket = addressing_tests::start(&hub, &ws, false).await;
+
+    let route = json!({
+        "platform": "discord",
+        "accountId": "71",
+        "authorityId": "42",
+        "guildId": "77",
+        "channelId": "88",
+        "threadId": null,
+    });
+    let first = json!({ "route": route, "messageId": "301" });
+    let second = json!({ "route": route, "messageId": "302" });
+
+    let typing_path = "/channels/88/typing";
+    let check_path = "/channels/88/messages/301/reactions/%E2%9C%85/@me";
+    let eyes_path = "/channels/88/messages/301/reactions/%F0%9F%91%80/@me";
+    addressing_tests::respond(&responses, typing_path, StatusCode::NO_CONTENT, Value::Null);
+    addressing_tests::respond(&responses, check_path, StatusCode::NO_CONTENT, Value::Null);
+    addressing_tests::respond(&responses, eyes_path, StatusCode::NO_CONTENT, Value::Null);
+
+    hub.effect("setActivity", &[first.clone(), json!("thinking")])
+        .await
+        .unwrap();
+    hub.effect("setActivity", &[second.clone(), json!("thinking")])
+        .await
+        .unwrap();
+    received(&mut observed, typing_path).await;
+    received(&mut observed, typing_path).await;
+
+    // Stopping one lane keeps the shared channel typing loop running for the second lane.
+    hub.effect("setActivity", &[first.clone(), json!("idle")])
+        .await
+        .unwrap();
+    received(&mut observed, typing_path).await;
+
+    // Stopping the last active lane cancels the loop cleanly.
+    hub.effect("setActivity", &[second.clone(), json!("idle")])
+        .await
+        .unwrap();
+    time::sleep(Duration::from_millis(60)).await;
+    while observed.try_recv().is_ok() {}
+    time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        observed.try_recv().is_err(),
+        "typing renewed after last lane became idle"
+    );
+
+    // Answered swaps the eyes receipt for the completion checkmark.
+    hub.effect("setActivity", &[first.clone(), json!("answered")])
+        .await
+        .unwrap();
+    received(&mut observed, check_path).await;
+    received(&mut observed, eyes_path).await;
+
+    // A permanent 403 rejection stops the typing loop without failing setActivity.
+    addressing_tests::respond(
+        &responses,
+        typing_path,
+        StatusCode::FORBIDDEN,
+        json!({"code": 50013}),
+    );
+    hub.effect("setActivity", &[first.clone(), json!("thinking")])
+        .await
+        .unwrap();
+    received(&mut observed, typing_path).await;
+    time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        observed.try_recv().is_err(),
+        "typing loop retried after permanent 403 rejection"
+    );
 
     hub.stop().await.unwrap();
     server.abort();
