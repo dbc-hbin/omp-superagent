@@ -84,6 +84,7 @@ pub(in crate::store) fn record_history_sequence(tx: &Transaction<'_>) -> Result<
 
 enum Admission<'a> {
     Ordinary,
+    DiscordIntake(i64),
     Group(u64),
     Slack { source: SlackSource<'a>, legacy: Option<&'a Value>, admit_fresh: bool },
 }
@@ -111,6 +112,12 @@ impl Store {
 
     pub fn admit(&self, event: &Value) -> Result<bool> {
         self.admit_event(event, Admission::Ordinary, false)
+    }
+
+    pub(crate) fn admit_discord_intake(&self, event: &Value, sequence: i64) -> Result<bool> {
+        ensure!(matches!(event["kind"].as_str(), Some("message" | "discord-name-message"))
+            && event["input"]["route"]["platform"] == "discord", "Invalid Discord intake event");
+        self.admit_event(event, Admission::DiscordIntake(sequence), false)
     }
 
     pub(crate) fn admit_repair(&self, event: &Value) -> Result<bool> {
@@ -247,6 +254,16 @@ impl Store {
         )?;
         if history_recovery {
             record_history_sequence(&tx)?;
+        }
+        if let Admission::DiscordIntake(sequence) = admission {
+            let route = &input["route"];
+            let retired = tx.execute(
+                "DELETE FROM discord_owner_intake WHERE sequence=? AND account_id=? AND owner_id=?
+                 AND channel_id=? AND json_extract(data, '$.id')=?",
+                params![sequence, string(route, "accountId")?, string(route, "authorityId")?,
+                    route["threadId"].as_str().unwrap_or(string(route, "channelId")?), string(input, "messageId")?],
+            )?;
+            ensure!(retired == 1, "Discord intake no longer matches its admission");
         }
         tx.commit()?;
         if repair {

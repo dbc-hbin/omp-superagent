@@ -69,7 +69,14 @@ impl State {
                         if !repair || fresh_repair {
                             let kind = crate::store::message_event_kind(&input);
                             let event = json!({"kind":kind,"input":input});
-                            retry(|| ready(self.admit_event(event.clone(), fresh_repair))).await;
+                            let intake = (!repair && kind != "discord-peer-message").then_some(sequence);
+                            let fresh = retry(|| ready(self.admit_recorded(event.clone(), fresh_repair, intake))).await;
+                            // Fresh owner admission retired the same journal row
+                            // atomically. Duplicates still need normal retirement.
+                            if fresh && intake.is_some() {
+                                if sequence == through { return; }
+                                continue;
+                            }
                         }
                     }
                     None
@@ -82,6 +89,7 @@ impl State {
             {
                 eprintln!("Discord live group intake was not confirmed; not retrying");
             }
+            if sequence == through { return; }
         }
     }
 }

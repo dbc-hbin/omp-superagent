@@ -166,7 +166,13 @@ impl Hub {
             .and_then(safe_integer)
             .filter(|sequence| Some(*sequence) == outstanding_sequence)
             .ok_or_else(|| rejected("Gateway receipt is not the outstanding event"))?;
-        let frame = self.store.next(Some(sequence))?;
+        // Only startup/reconciliation can consume a barrier. An ordinary ACK
+        // already names the one outstanding event on this controller stream.
+        let frame = if client.reconciliation.is_some() || !self.admission_ready() {
+            self.store.next(Some(sequence))?
+        } else {
+            None
+        };
         let barrier = frame
             .as_ref()
             .and_then(|frame| frame.event.get("barrier"))

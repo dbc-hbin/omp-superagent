@@ -214,6 +214,9 @@ impl Pending {
                 }
             }
             Evidence::Wire { route: expected, source } if *expected == route => {
+                // A create is verified directly from the durable projection or
+                // declined. Only edits can hydrate a different representation.
+                needs_pin = !self.create;
                 state.verify_wire(source, self.create, &route, &channel, addressing).await?
             }
             Evidence::Verified { route: expected, message } if *expected == route => {

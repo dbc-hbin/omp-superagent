@@ -413,12 +413,21 @@ impl State {
     }
 
     fn admit_event(&self, event: Value, repair: bool) -> Effect<()> {
+        self.admit_recorded(event, repair, None).map(|_| ())
+    }
+
+    fn admit_recorded(&self, event: Value, repair: bool, intake: Option<i64>) -> Effect<bool> {
         if self.stopping.load(Ordering::Acquire) {
             return Err(EffectError::rejected("Discord admission is stopping"));
         }
-        let result = if repair { self.ctx.admit_repair(event) } else { self.ctx.admit(event) };
-        result.map(|_| ())
-            .map_err(|_| broken("Discord durable admission could not be confirmed"))
+        let result = if repair {
+            self.ctx.admit_repair(event)
+        } else if let Some(sequence) = intake {
+            self.ctx.admit_discord_intake(event, sequence)
+        } else {
+            self.ctx.admit(event)
+        };
+        result.map_err(|_| broken("Discord durable admission could not be confirmed"))
     }
 
     fn answer(&self, approval_id: &str, route: &Route, response: Value) -> Effect<()> {

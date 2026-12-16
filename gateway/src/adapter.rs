@@ -305,12 +305,17 @@ impl Context {
         .then_some(key)
     }
     pub fn admit(&self, event: Value) -> Result<bool> {
-        self.admit_event(event, None, false)
+        self.admit_event(event, false, Store::admit)
+    }
+
+    pub(crate) fn admit_discord_intake(&self, event: Value, sequence: i64) -> Result<bool> {
+        ensure!(self.platform == "discord", "Discord intake crossed platform boundary");
+        self.admit_event(event, false, |store, event| store.admit_discord_intake(event, sequence))
     }
 
     /// Called only for a fresh original command verified by the transport.
     pub(crate) fn admit_repair(&self, event: Value) -> Result<bool> {
-        self.admit_event(event, None, true)
+        self.admit_event(event, true, Store::admit_repair)
     }
 
     pub(crate) fn admit_slack_message(
@@ -321,7 +326,7 @@ impl Context {
         repair: bool,
     ) -> Result<bool> {
         ensure!(self.platform == "slack", "Slack source crossed platform boundary");
-        self.admit_event(event, Some((legacy, admit_fresh)), repair)
+        self.admit_event(event, repair, |store, event| store.admit_slack_message(event, legacy, admit_fresh, repair))
     }
 
     pub(crate) fn slack_admitted_input(&self, input: &Value, legacy: Option<&Value>) -> Result<Option<Value>> {
@@ -334,7 +339,7 @@ impl Context {
         self.store.slack_admitted_input(input, legacy)
     }
 
-    fn admit_event(&self, event: Value, slack: Option<(Option<&Value>, bool)>, repair: bool) -> Result<bool> {
+    fn admit_event(&self, event: Value, repair: bool, persist: impl FnOnce(&Store, &Value) -> Result<bool>) -> Result<bool> {
         let hub = self.hub()?;
         ensure!(!repair || event["kind"] == "message", "Repair requires an original message or invocation");
         let (route, message_id) = match event["kind"].as_str() {
@@ -369,11 +374,7 @@ impl Context {
             "Adapter event crossed platform boundary"
         );
         self.rooms.owner_route(route)?;
-        let fresh = match slack {
-            Some((legacy, admit_fresh)) => self.store.admit_slack_message(&event, legacy, admit_fresh, repair)?,
-            None if repair => self.store.admit_repair(&event)?,
-            None => self.store.admit(&event)?,
-        };
+        let fresh = persist(&self.store, &event)?;
         if repair {
             return Ok(fresh);
         }
