@@ -292,7 +292,7 @@ export class Store {
     return this.db.query<{ sourceId: string; engine: "omp" | "agy"; owner: string; head: string }, (string | null)[]>(`
       SELECT prior.id AS sourceId, CASE WHEN agy.key IS NULL THEN 'omp' ELSE 'agy' END AS engine,
         substr(json_extract(prior.data, '$.text'), 1, 1000) AS owner, substr(answer.text, 1, 1000) AS head
-      FROM inputs AS prior
+      FROM inputs AS prior INDEXED BY inputs_head_conversation
       JOIN metadata AS original ON original.key = 'user-source:' || prior.id AND original.value = 'true'
       JOIN outputs AS answer ON answer.id = prior.id || ':answer' AND answer.source_id = prior.id
       LEFT JOIN metadata AS agy ON agy.key = 'agy:request:' || prior.id
@@ -315,9 +315,9 @@ export class Store {
   }
 
   /** Existing AGY receipts are the backlog; memory never owns or replays execution. */
-  pendingAgyMemory(limit = 32) {
+  pendingAgyMemory(limit = 32, inputId?: string) {
     const rows = this.db.query<InputRow & { memory_key: string; session_id: string; cwd: string | null; model: string | null;
-      stop_reason: string | null; turn_id: string | null; completed_at: number | null; result_text: string | null; result_state: string | null }, [number]>(`
+      stop_reason: string | null; turn_id: string | null; completed_at: number | null; result_text: string | null; result_state: string | null }, [number] | [string, number]>(`
       SELECT inputs.*, 'agy:memory:receipt:' || json_array(inputs.id, inputs.request_id, inputs.generation, inputs.state) AS memory_key,
         json_extract(native.value, '$.sessionId') AS session_id, json_extract(native.value, '$.cwd') AS cwd,
         CASE WHEN json_type(native.value, '$.model') = 'object' THEN json_extract(native.value, '$.model') END AS model,
@@ -335,14 +335,14 @@ export class Store {
         AND answer.status = 0 AND answer.picker IS NULL AND answer.result_attachment IS NULL
       LEFT JOIN inputs AS resolved ON resolved.id = 'report:' || inputs.id || ':' || inputs.state
       LEFT JOIN inputs AS report ON report.id = 'report:' || inputs.id
-      WHERE inputs.state IN ('done', 'cancelled', 'uncertain') AND inputs.target IS NOT NULL
+      WHERE ${inputId === undefined ? "" : "inputs.id = ? AND "}inputs.state IN ('done', 'cancelled', 'uncertain') AND inputs.target IS NOT NULL
         AND inputs.request_id IS NOT NULL AND inputs.generation IS NOT NULL AND receipt.key IS NULL
         AND json_type(native.value, '$.sessionId') = 'text' AND length(json_extract(native.value, '$.sessionId')) > 0
         AND json_type(native.value, '$.requestId') = 'text' AND length(inputs.request_id) > 0
         AND json_type(native.value, '$.generation') = 'integer' AND inputs.generation >= 0
         AND json_extract(native.value, '$.requestId') = inputs.request_id
         AND json_extract(native.value, '$.generation') = inputs.generation
-      ORDER BY inputs.sequence LIMIT ?`).all(limit);
+      ORDER BY inputs.sequence LIMIT ?`).all(...(inputId === undefined ? [limit] as const : [inputId, limit] as const));
     return rows.map(row => {
       const input = toInput(row);
       const model: unknown = row.model === null ? null : JSON.parse(row.model);
@@ -930,7 +930,7 @@ export class Store {
     }).immediate();
   }
 
-  submit(id: string, requestId: string, generation: number): boolean {
+  submit(id: string, requestId: string, generation: number, metadata: Readonly<Record<string, string>> = {}): boolean {
     return this.db.transaction(() => {
       const input = this.input(id);
       if (!input || input.state !== "pending" || input.target === null || isRetiredScopeInput(id)) return false;
@@ -942,9 +942,11 @@ export class Store {
       if (!Number.isSafeInteger(generation) || generation < 0) throw new Error("Invalid generation");
       const lane = this.lane(input.target);
       if (lane && (lane.generation !== generation || lane.workState !== "open")) return false;
-      const submitted = this.db.query(`UPDATE inputs SET state = 'submitted', request_id = ?, generation = ?
-        WHERE id = ? AND state = 'pending'`).run(requestId, generation, id).changes === 1;
-      const ownerId = submitted && lane ? this.getMeta(`steering-owner:${id}`) : null;
+      if (!this.db.query(`UPDATE inputs SET state = 'submitted', request_id = ?, generation = ?
+        WHERE id = ? AND state = 'pending'`).run(requestId, generation, id).changes) return false;
+      // Recovery must see the native owner and its submitted request together.
+      for (const [key, value] of Object.entries(metadata)) this.setMeta(key, value);
+      const ownerId = lane ? this.getMeta(`steering-owner:${id}`) : null;
       if (ownerId && ownerId !== id) {
         const topic = this.topicDelivery(id);
         if (topic && !this.topicDelivery(ownerId)) {
@@ -958,10 +960,10 @@ export class Store {
           this.setMeta(`steering-topic-reply:${owner.id}`, JSON.stringify(topic.route));
         }
       }
-      if (submitted && lane?.route.threadId && (lane.route.platform === "slack" || lane.route.platform === "discord" && lane.route.guildId)) {
+      if (lane?.route.threadId && (lane.route.platform === "slack" || lane.route.platform === "discord" && lane.route.guildId)) {
         if (ownerId === null || ownerId === id) this.setMeta(`lane-latest-run:${lane.id}`, id);
       }
-      return submitted;
+      return true;
     }).immediate();
   }
 
@@ -1322,10 +1324,11 @@ export class Store {
         }
       }
       this.db.query("UPDATE inputs SET state = ? WHERE id = ?").run(state, id);
-      this.db.query(`INSERT INTO metadata(key, value) SELECT 'agy:memory:revision', '1'
+      const advanced = this.db.query(`INSERT INTO metadata(key, value) SELECT 'agy:memory:revision', '1'
         WHERE EXISTS (SELECT 1 FROM metadata WHERE key = ?)
         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(metadata.value AS INTEGER) + 1 AS TEXT)`)
-        .run(`agy:request:${id}`);
+        .run(`agy:request:${id}`).changes;
+      if (advanced) this.setMeta("agy:memory:latest", id);
       if (headModel && state === "done" && input.state === "submitted" && input.target === "main") {
         const source = this.requireInput(headModel.sourceId);
         if (source.state !== "done" || this.getMeta(`user-source:${source.id}`) !== "true"

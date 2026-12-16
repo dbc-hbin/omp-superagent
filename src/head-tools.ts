@@ -10,7 +10,7 @@ import type { PrWatchCommand } from "./pr/pr-watch";
 import type { Superagent } from "./runtime/controller";
 
 export const headToolResult = (value: unknown) => ({
-  content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }],
+  content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }],
   details: {},
 });
 const workflowSelection = Type.Object({

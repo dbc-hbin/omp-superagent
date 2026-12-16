@@ -55,11 +55,12 @@ export class AgyRuntime {
   }
 
   current(live: AgyLive): boolean {
-    return !live.closing && this.live.get(live.id) === live && (live.id === "main"
-      ? this.store.getMeta("head:engine") === "agy" && this.store.getMeta("main:sessionId") === live.sessionId
-        && Number(this.store.getMeta("main:generation") ?? "0") === live.generation
-      : this.store.lane(live.id)?.engine === "agy" && this.store.lane(live.id)?.sessionId === live.sessionId
-        && this.store.lane(live.id)?.generation === live.generation);
+    if (live.closing || this.live.get(live.id) !== live) return false;
+    if (live.id === "main") return this.store.getMeta("head:engine") === "agy"
+      && this.store.getMeta("main:sessionId") === live.sessionId
+      && Number(this.store.getMeta("main:generation") ?? "0") === live.generation;
+    const lane = this.store.lane(live.id);
+    return lane?.engine === "agy" && lane.sessionId === live.sessionId && lane.generation === live.generation;
   }
 
   model(live: AgyLive): LaneModel | null {
@@ -90,11 +91,21 @@ export class AgyRuntime {
   syncMemory(): Promise<void> | undefined {
     const memory = this.adapters.agyMemory;
     if (this.closing || !memory || this.memorySync || Date.now() < this.memoryRetryAt) return this.memorySync;
-    const revision = this.store.getMeta("agy:memory:revision") ?? "0";
+    let revision = this.store.getMeta("agy:memory:revision") ?? "0";
     if (this.memoryRevision === revision) return;
     this.memorySync = (async () => {
+      // Let the current turn start sending its answer before the synchronous
+      // ledger scan and memory backend initialization. Coalesce intervening work.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (this.closing) return;
+      revision = this.store.getMeta("agy:memory:revision") ?? "0";
       const observedAt = Date.now();
-      const records = this.store.pendingAgyMemory();
+      // Only a single settlement after a fully drained revision can use the
+      // transaction's exact input ID. Restarts and gaps read the full backlog.
+      const limit = 32;
+      const latest = this.memoryRevision !== undefined && Number.isSafeInteger(Number(revision))
+        && Number(revision) === Number(this.memoryRevision) + 1 ? this.store.getMeta("agy:memory:latest") : null;
+      const records = this.store.pendingAgyMemory(limit, latest ?? undefined);
       if (records.length) {
         const status = await memory.status();
         if (this.closing) return;
@@ -137,7 +148,8 @@ export class AgyRuntime {
           this.report(error);
         }
       }
-      const pending = this.store.pendingAgyMemory(1).length > 0;
+      const pending = (records.length === limit || revision !== (this.store.getMeta("agy:memory:revision") ?? "0"))
+        && this.store.pendingAgyMemory(1).length > 0;
       if (!pending) this.memoryRevision = revision;
       this.memoryRetryAt = 0;
       this.memoryStatus(revision, pending ? "pending" : undefined, imported, pending);
@@ -193,12 +205,12 @@ export class AgyRuntime {
     let live: AgyLive | undefined;
     const driver = await (this.adapters.openAgy ?? AgySession.open)({ ...options, cwd, sessionId,
       onEvent: event => {
-        if (!live || !this.current(live)) return;
+        if (event.type === "activity" || !live || !this.current(live)) return;
         if (event.type === "config") {
           if (id !== "main") this.store.bindAgySession(id, generation, live.sessionId, this.model(live), this.modelLabel(live));
           return;
         }
-        if (event.type !== "progress" || !live.input || live.cancelling) return;
+        if (!live.input || live.cancelling) return;
         const input = [...live.admitted.values()].find(entry => entry.input.id === event.sourceId)?.input;
         if (input && this.activeSource(input) && this.store.progress(input.id, generation, live.sessionId, digest(`${event.turnId}:${event.text}`), event.text,
           false, id === "main" ? answerModelLabel("agy", event.model ? { provider: "agy", id: event.model } : null, event.thoughtLevel) : undefined,
@@ -330,11 +342,12 @@ export class AgyRuntime {
     if (live.id !== "main" && this.store.lane(live.id)?.workState !== "open") return;
     if (this.store.ownerSource(input.id)?.state === "cancelled") { this.store.settle(input.id, "cancelled"); this.changed(); return; }
     const requestId = `acp-${digest(input.id)}-${live.generation}`;
-    if (!this.store.submit(input.id, requestId, live.generation)) return;
+    if (!this.store.submit(input.id, requestId, live.generation, {
+      [`agy:request:${input.id}`]: JSON.stringify({ sessionId: live.sessionId, generation: live.generation,
+        requestId, cwd: live.cwd, model: this.model(live) }),
+      [`steering-owner:${input.id}`]: live.input?.id ?? input.id,
+    })) return;
     const submitted = { ...input, requestId, generation: live.generation, state: "submitted" as const };
-    this.store.setMeta(`agy:request:${input.id}`, JSON.stringify({ sessionId: live.sessionId, generation: live.generation,
-      requestId, cwd: live.cwd, model: this.model(live) }));
-    this.store.setMeta(`steering-owner:${input.id}`, live.input?.id ?? input.id);
     live.admitted.set(requestId, { input: submitted });
     if (!live.input && live.id === "main") live.turn = new AbortController();
     live.input ??= submitted;

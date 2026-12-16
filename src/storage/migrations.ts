@@ -25,6 +25,10 @@ const SCHEMA = `
   CREATE INDEX IF NOT EXISTS inputs_state_active_order ON inputs(state, sequence) WHERE ${ACTIVE_INPUTS};
   CREATE INDEX IF NOT EXISTS inputs_lane_run_order ON inputs(target, sequence)
     WHERE request_id IS NOT NULL AND target <> 'main';
+  CREATE INDEX IF NOT EXISTS inputs_head_conversation ON inputs(
+    json_extract(data, '$.route.channelId'), json_extract(data, '$.route.threadId'),
+    json_extract(data, '$.route.topicId'), sequence
+  ) WHERE target = 'main' AND state = 'done' AND request_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS inputs_message_id ON inputs(json_extract(data, '$.messageId'))
     WHERE json_type(data, '$.messageId') = 'text';
   CREATE TABLE IF NOT EXISTS lane_sources (

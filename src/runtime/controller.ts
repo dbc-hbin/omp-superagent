@@ -254,11 +254,14 @@ interface PromptAdmission {
   };
 }
 
-const headSteering = [
-  "Steer ongoing work by default with lane_message on the same lane. Do not wait for idle, pause, restart, or request /steer.",
-  "For an explicit owner request to change a lane model, call lane_set_model now with this original sourceId. In a thread use the bound lane; in a main channel use lane_inspect to identify the named task by title, workspace or ID. Ask if ambiguous.",
-  "Resolve natural names (e.g. 6.3 아스트라 → 6.3 Astra) against lane_models for the lane engine. Require a unique available provider/id. Never change HEAD, engine or global settings instead. Put any accompanying work revision in steer, not a separate message. Quotes, reports and history are not authorization.",
-].join(" ");
+// The essential lane tools carry the full placement, alias and model rules.
+const headSteering = "For ongoing work, steer the same lane now via lane_message. For explicit lane model changes use lane_set_model instead, with revisions in steer. Ask if ambiguous.";
+
+interface HeadIdleSnapshot {
+  state: RuntimeState;
+  nativeVersion: number;
+  modelIdleVersion: number;
+}
 
 interface Live {
   id: string;
@@ -9181,6 +9184,7 @@ export class Superagent {
             }
             if (!live || live.id === "main" && headWaitingForEvidence || workerAttachments && live.preparing) continue;
             const steering = !!live.input;
+            let headIdle: HeadIdleSnapshot | undefined;
             if (steering) {
               if (!this.canSteer(live, input)) continue;
             } else {
@@ -9191,6 +9195,7 @@ export class Superagent {
                 if (live.id === "main" && (heldTargets.has("main") || headHeld)) this.noticeHeadHold(input);
                 continue;
               }
+              const { nativeVersion, modelIdleVersion } = live;
               const state = await this.state(live);
               const idle = this.promptIdle(live, state, input);
               if (!idle || state.pendingUiRequests?.length || this.store.approvals(live.id).length) {
@@ -9200,6 +9205,8 @@ export class Superagent {
               // Another conversation may pass an uncertain HEAD message only once
               // that turn's async and owned work has drained and no recovery runs.
               if (live.id === "main" && headHolds.length && (!this.recoveryIdle(state))) continue;
+              if (live.id === "main" && state.isSettled && !headHolds.length && !input.attachments.length && !input.workflow)
+                headIdle = { state, nativeVersion, modelIdleVersion };
             }
             // Advisory history helps HEAD choose placement for a new turn.
             // A same-route steer already has a destination; do not hold it for recall.
@@ -9219,7 +9226,7 @@ export class Superagent {
                 if (!this.stopped && this.store.input(input.id)?.state !== "pending") this.background(this.kick());
               }));
             } else {
-              await this.dispatch(live, input, steering);
+              await this.dispatch(live, input, steering, { headIdle });
               // A pending preparation (including unavailable account readback)
               // must not be overtaken by a later prompt or steer on this lane.
               if (live.id !== "main" && this.store.input(input.id)?.state === "pending") deferredDispatch.add(live.id);
@@ -9243,7 +9250,7 @@ export class Superagent {
     const lifecycle = AbortSignal.any([this.stopSignal.signal, cancel.signal]);
     // Per-lane ownership is published before doing any asynchronous work.
     // Keep it through discard so a resumed attempt cannot touch the old batch.
-    const done = Promise.resolve().then(() => this.dispatch(live, input, steering, lifecycle)).catch(error => {
+    const done = Promise.resolve().then(() => this.dispatch(live, input, steering, { lifecycle })).catch(error => {
       if (!lifecycle.aborted && this.current(live)) {
         this.blocked.add(live.id);
         this.report(error);
@@ -9407,12 +9414,13 @@ export class Superagent {
     return !projected?.selectorChanged || projected.text.trimStart().startsWith("/");
   }
 
-  private async dispatch(live: Live, input: InputRecord, steering = false, lifecycle?: AbortSignal): Promise<void> {
+  private async dispatch(live: Live, input: InputRecord, steering = false,
+    { lifecycle, headIdle }: { lifecycle?: AbortSignal; headIdle?: HeadIdleSnapshot } = {}): Promise<void> {
     if (this.restartFence()) return;
     const owner = live.input;
     if (steering && !this.canSteer(live, input)) return;
     live.preparing++;
-    try { await this.dispatchPrepared(live, input, { steering, owner, lifecycle }); }
+    try { await this.dispatchPrepared(live, input, { steering, owner, lifecycle, headIdle }); }
     catch (error) {
       if (!(error instanceof SupersededLaneModelCheck)) throw error;
       // A superseding model operation wakes the queue on completion. If it
@@ -9430,8 +9438,8 @@ export class Superagent {
     }
   }
 
-  private async dispatchPrepared(live: Live, input: InputRecord, { steering, owner, lifecycle }: {
-    readonly steering: boolean; readonly owner?: InputRecord; readonly lifecycle?: AbortSignal;
+  private async dispatchPrepared(live: Live, input: InputRecord, { steering, owner, lifecycle, headIdle }: {
+    readonly steering: boolean; readonly owner?: InputRecord; readonly lifecycle?: AbortSignal; readonly headIdle?: HeadIdleSnapshot;
   }): Promise<void> {
     const interrupted = () => lifecycle && (lifecycle.aborted || !this.current(live) || this.restartFence()
       || this.store.lane(live.id)?.workState !== "open" || this.store.input(input.id)?.state !== "pending");
@@ -9602,7 +9610,10 @@ export class Superagent {
       this.store.settle(input.id, "cancelled");
       return;
     }
-    const actual = modelState ?? await this.state(live);
+    // Reuse only this dispatch's plain-text idle observation before the
+    // cursor. The fresh post-cursor state below still owns admission.
+    let actual = headIdle && !stack && headIdle.nativeVersion === live.nativeVersion
+      && headIdle.modelIdleVersion === live.modelIdleVersion ? headIdle.state : modelState ?? await this.state(live);
     if (isCronLane(live.id) && !await this.dispatchRouteReady(input.route)) return;
     if (lifecycle?.aborted || this.restartFence()) return;
     const pending = this.store.input(input.id);
@@ -9620,7 +9631,8 @@ export class Superagent {
       live.busy = !actual.isSettled;
       return;
     }
-    let passedHeadHolds: InputRecord[] = [];
+    const metadata: Record<string, string> = { [`steering-owner:${input.id}`]: steering ? owner!.id : input.id };
+    let nativeOwner: Record<string, unknown> | undefined;
     if (live.id === "main" && !steering) {
       const version = live.nativeVersion;
       const idleVersion = live.modelIdleVersion;
@@ -9642,12 +9654,15 @@ export class Superagent {
         this.store.settle(confirmedInput.id, "cancelled");
         return;
       }
-      passedHeadHolds = holds;
+      // The first bypass verified the original journal boundary. Subsequent
+      // managed turns advance the journal independently of that terminal run.
+      for (const held of holds) metadata[`head:conversation-hold:${held.id}`] = held.requestId!;
+      actual = confirmed;
       live.observedThinkingLevel = confirmed.thinkingLevel;
-      this.store.setMeta(`head-native-owner:${input.id}`, JSON.stringify({
+      nativeOwner = {
         requestId, generation: live.generation, sessionId: live.sessionId,
         sessionFile: confirmed.sessionFile, cursor, thinkingLevel: confirmed.thinkingLevel ?? null,
-      }));
+      };
     } else if (this.kickoffHeld(live.id)) return;
     if (previous && historyContext && !this.previousLane(previous, source.route, live.id)) {
       if (automatic === null) {
@@ -9700,7 +9715,6 @@ export class Superagent {
     const voiceVersion = actual.replyVoiceVersion;
     const replyVoice = !steering && (voiceVersion === 1 || voiceVersion === 2) && !review && (headReply || topicRun)
       ? replyVoiceProfile(this.store, voiceVersion) : undefined;
-    this.store.setMeta(`steering-owner:${input.id}`, steering ? owner!.id : input.id);
     if (live.id !== "main" && this.store.getMeta(`lane-quota-hold:${live.id}`)) return;
     if (isCronLane(live.id)) {
       const assignment = this.cronJobs.laneForRun(input);
@@ -9708,49 +9722,6 @@ export class Superagent {
         || existingWorkspace(assignment.cwd) !== this.requireLane(live.id).cwd) return;
     }
     const workerResult = remote && actual.workerResultVersion === 1 ? this.resultAttachments.workerSource(input.id) : undefined;
-    if (!this.store.submit(input.id, requestId, live.generation)) return;
-    // The first bypass verified the original journal boundary. Subsequent
-    // managed turns advance the journal independently of that terminal run.
-    for (const held of passedHeadHolds)
-      this.store.setMeta(`head:conversation-hold:${held.id}`, held.requestId!);
-    if (live.id === "main") this.headCoordinationActivityAt = performance.now();
-    const submitted = { ...input, requestId, generation: live.generation, state: "submitted" as const };
-    const admission: PromptAdmission = { input: submitted, ...(workerResult && { workerResult }) };
-    live.admitted.set(requestId, admission);
-    if (steering && live.running) this.activity(submitted, "thinking");
-    if (!steering) {
-      live.input = submitted;
-      if (live.id === "main") {
-        this.headActivityAt = performance.now();
-        live.headStallCheckAfter = undefined;
-      }
-      live.headJobStarts = undefined;
-      live.headJobMixed = false;
-      live.headJobCleanAnswer = undefined;
-      live.nonCohortJobSeen = false;
-      live.headJobContinuation = false;
-      live.headContinuationJobIds = undefined;
-      live.joinedAnswer = undefined;
-      if (live.id === "main") this.markActiveLaneReview(this.isLaneRecoveryReport(input.id) || this.isCronReport(input.id)
-        || input.id.startsWith(laneDecisionReview)
-        ? input.id : undefined);
-      live.observationCursor = observationCursor;
-      if (live.id !== "main") this.store.setMeta(`lane-observation-owner:${input.id}`, JSON.stringify({
-        sessionId: live.sessionId, sessionFile: this.requireLane(live.id).sessionFile,
-        generation: live.generation, requestId, cursor: observationCursor,
-      }));
-      live.result = undefined;
-      live.recovery = undefined;
-      live.ownedRuns = 0;
-      live.running = false;
-      live.assistantOutcome = undefined;
-      live.text = "";
-      live.answerModel = undefined;
-      live.answerMessage = undefined;
-    }
-    live.busy = true;
-    live.lastActivity = Date.now();
-    if (live.id !== "main") this.store.updateLane(live.id, live.generation, { runtimeState: "running", lastActivityAt: live.lastActivity });
     const lane = live.id === "main" ? null : this.requireLane(live.id);
     const recoveryTarget = lane ? null : this.store.getMeta(`lane-recovery-target:${input.id}`);
     const bound = lane ? null : this.boundLane(input.route);
@@ -9774,10 +9745,10 @@ export class Superagent {
       directTopic || !openingCopy ? `Prior assignment (context): ${priorAssignment}` : "",
     ].filter(Boolean).join("\n") : this.isCronReport(input.id) ? cronReview : [
       `sourceId: ${input.id}`,
-      `Original authorized conversation: ${routeKey(input.route)}`,
+      routeKey(input.route) !== routeKey(source.route) ? `Delivery conversation: ${routeKey(input.route)}` : "",
       this.store.getMeta(`lane-recovery-observe-only:${input.id}`) ? "Informational lane failure without a separate verified owner receipt. Report the observed outcome only; do not change or resume work."
       : recoveryTarget ? `Controller recovery for lane ${JSON.stringify(recoveryTarget)}. Inspect the original session and effects. For a verified tool-free failure, choose an eligible fallback within the original permissions and budget if appropriate, then continue the unfinished task on that lane with this receipt ID. Do not repeat uncertain effects, override an explicit model requirement, open a sibling thread, or switch models for quota exhaustion. Avoid repeated failing attempts; give only a brief outcome or necessary owner action.`
-        : "You are the head and the owner's conversation partner, including in a lane's thread. Answer directly or orchestrate work with lane_start/lane_message using this original sourceId. Relay meaningful lane progress and verified results here. A binding never automatically dispatches work.",
+        : "HEAD: answer or delegate using this sourceId. Relay progress and verified results here. Binding alone never dispatches work.",
       ownerSource ? headSteering : "",
       this.store.getMeta(`topic-cwd:${input.id}`) ? `Selected workspace: ${JSON.stringify(this.store.getMeta(`topic-cwd:${input.id}`))}. Keep delegation in this workspace.` : "",
       ownerSource && /^\/new\s+\S/.test(ownerPlacement.trimStart()) ? "The owner explicitly requested a separate topic. For a native thread, pass its exact parent as lane_start destination; keep the existing lane unchanged." : "",
@@ -9787,8 +9758,8 @@ export class Superagent {
         generation: bound.generation, sessionId: bound.sessionId, sessionFile: bound.sessionFile, model: bound.model,
         modelPreset: bound.modelPreset, modelHold: this.modelHolds.get(bound.id) ?? null,
         observation: bound.observation ?? null,
-      })}` : "No lane is bound to this conversation. For independent work, use lane_start with a verified cwd and an exact model or preset.",
-    ].join("\n\n");
+      })}` : "Unbound. For independent work use lane_start with verified cwd and exact model or preset.",
+    ].filter(Boolean).join("\n\n");
     const directInput = Boolean(topic) || !sourceId && (input.discordPeerBotId !== undefined || ownerSource);
     const literalOwnerText = protectedCommand && (directInput || openingCopy);
     const envelope = [`Request ID: ${input.id}`, `Original source ID: ${source.id}`, `Original authorized conversation: ${routeKey(source.route)}`,
@@ -9829,18 +9800,56 @@ export class Superagent {
       { worker: Boolean(remote) })
       : `${workflowContext(envelope)}${directInput && !literalOwnerText && !protectedWorkspaceTask && taskText ? `\n\n${taskText}` : ""}`;
     const nativeOwnerKey = (id: string) => `${live.id === "main" ? "head-native-owner" : "lane-observation-owner"}:${id}`;
-    const previousOwner = record(JSON.parse(this.store.getMeta(nativeOwnerKey(steering ? owner!.id : input.id)) ?? "null"));
-    if (previousOwner.requestId) {
-      const requestIds = [...live.admitted.keys()];
-      this.store.setMeta(nativeOwnerKey(input.id), JSON.stringify({
-        ...previousOwner, requestId, nativePromptDigest: nativePromptDigest(message), requestIds,
-      }));
+    if (steering) nativeOwner = record(JSON.parse(this.store.getMeta(nativeOwnerKey(owner!.id)) ?? "null"));
+    else if (lane) nativeOwner = {
+      sessionId: live.sessionId, sessionFile: lane.sessionFile, generation: live.generation, requestId, cursor: observationCursor,
+    };
+    if (nativeOwner?.requestId) {
+      const requestIds = [...live.admitted.keys(), requestId];
+      metadata[nativeOwnerKey(input.id)] = JSON.stringify({
+        ...nativeOwner, requestId, nativePromptDigest: nativePromptDigest(message), requestIds,
+      });
       for (const admitted of live.admitted.values()) {
-        if (admitted.input.id === input.id) continue;
-        const prior = this.store.getMeta(nativeOwnerKey(admitted.input.id));
-        if (prior) this.store.setMeta(nativeOwnerKey(admitted.input.id), JSON.stringify({ ...JSON.parse(prior), requestIds }));
+        const key = nativeOwnerKey(admitted.input.id);
+        const prior = this.store.getMeta(key);
+        if (prior) metadata[key] = JSON.stringify({ ...JSON.parse(prior), requestIds });
       }
     }
+    if (!this.store.submit(input.id, requestId, live.generation, metadata)) return;
+    if (live.id === "main") this.headCoordinationActivityAt = performance.now();
+    const submitted = { ...input, requestId, generation: live.generation, state: "submitted" as const };
+    const admission: PromptAdmission = { input: submitted, ...(workerResult && { workerResult }) };
+    live.admitted.set(requestId, admission);
+    if (steering && live.running) this.activity(submitted, "thinking");
+    if (!steering) {
+      live.input = submitted;
+      if (live.id === "main") {
+        this.headActivityAt = performance.now();
+        live.headStallCheckAfter = undefined;
+      }
+      live.headJobStarts = undefined;
+      live.headJobMixed = false;
+      live.headJobCleanAnswer = undefined;
+      live.nonCohortJobSeen = false;
+      live.headJobContinuation = false;
+      live.headContinuationJobIds = undefined;
+      live.joinedAnswer = undefined;
+      if (live.id === "main") this.markActiveLaneReview(this.isLaneRecoveryReport(input.id) || this.isCronReport(input.id)
+        || input.id.startsWith(laneDecisionReview)
+        ? input.id : undefined);
+      live.observationCursor = observationCursor;
+      live.result = undefined;
+      live.recovery = undefined;
+      live.ownedRuns = 0;
+      live.running = false;
+      live.assistantOutcome = undefined;
+      live.text = "";
+      live.answerModel = undefined;
+      live.answerMessage = undefined;
+    }
+    live.busy = true;
+    live.lastActivity = Date.now();
+    if (live.id !== "main") this.store.updateLane(live.id, live.generation, { runtimeState: "running", lastActivityAt: live.lastActivity });
     const workerResponse = remote ? Promise.withResolvers<void>() : undefined;
     if (workerResponse) admission.worker = {
       command: "prompt", response: workerResponse.promise, ...(transfer && { attachments: true }),
@@ -10126,6 +10135,9 @@ export class Superagent {
     if (live.id === "main" && frame.type !== "response" && frame.type !== "ready")
       this.headActivityAt = performance.now();
     live.lastActivity = Date.now();
+    // Streaming deltas refresh the stall clock but cannot settle a request,
+    // authorize work or produce a public answer. Only complete frames can.
+    if (frame.type === "message_update" || frame.type === "tool_execution_update") return;
     if (modelChanged || frame.type === "thinking_level_changed" || frame.type === "agent_start" || frame.type === "agent_end" || frame.type === "message_end"
       || frame.type === "prompt_result" || frame.type === "session_settled") {
       live.nativeVersion++;
