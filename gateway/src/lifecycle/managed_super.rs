@@ -16,8 +16,8 @@ use super::{
     fs::{metadata, read_json},
 };
 
-const FIXTURE_PACKAGE: &str = "OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH";
-pub(super) const FIXTURE_ROOT: &str = "OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT";
+const FIXTURE_PACKAGE: &str = "OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_PATH";
+pub(super) const FIXTURE_ROOT: &str = "OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_ROOT";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,14 +50,14 @@ struct Revision {
     release: Option<ReleaseIdentity>,
 }
 
-pub(super) struct Ulw {
+pub(super) struct Superkit {
     root: PathBuf,
     package_fixture: Option<PathBuf>,
     root_fixture: bool,
     pub interval: Duration,
 }
 
-impl Ulw {
+impl Superkit {
     pub fn load(config: &LifecycleConfig) -> Result<Self> {
         let fixture = env::var_os(FIXTURE_PACKAGE)
             .filter(|path| !path.is_empty())
@@ -79,15 +79,15 @@ impl Ulw {
                 && manifest.check_interval_ms >= 60_000
                 && manifest.command_timeout_ms >= 1_000
                 && manifest.probe_timeout_ms >= 1_000,
-            "Invalid managed ULW manifest"
+            "Invalid managed Superkit manifest"
         );
         let root_fixture = env::var_os(FIXTURE_ROOT)
             .filter(|path| !path.is_empty())
             .map(PathBuf::from);
-        let release_root = env::var_os(crate::release::ULW_ROOT_ENV).map(PathBuf::from);
+        let release_root = env::var_os(crate::release::SUPERKIT_ROOT_ENV).map(PathBuf::from);
         ensure!(
             release_root.as_ref().is_none_or(|path| path.is_absolute()),
-            "Managed release ULW root must be absolute"
+            "Managed release Superkit root must be absolute"
         );
         let root = match &root_fixture {
             Some(path) if path.is_absolute() => path.clone(),
@@ -120,25 +120,25 @@ impl Ulw {
 
     fn active(&self) -> Result<(Revision, PathBuf)> {
         let owner = fs::symlink_metadata(&self.root)
-            .context("Mandatory managed ULW is not installed; run bun run prepare:ulw")?;
+            .context("Mandatory managed Superkit is not installed; run bun run prepare:superkit")?;
         ensure!(
             owner.is_dir()
                 && owner.uid() == nix::unistd::getuid().as_raw()
                 && owner.mode() & 0o077 == 0,
-            "Managed ULW installation is not a private owned directory"
+            "Managed Superkit installation is not a private owned directory"
         );
         ensure!(
             fs::read(self.root.join("owner.json"))?
-                == br#"{"owner":"omp-superagent-managed-ulw-v1"}"#,
-            "Managed ULW installation has no ownership record"
+                == br#"{"owner":"omp-superagent-managed-superkit-v1"}"#,
+            "Managed Superkit installation has no ownership record"
         );
         let active: Revision = read_json(&self.root.join("active.json"))
-            .context("Mandatory managed ULW is not installed; run bun run prepare:ulw")?;
+            .context("Mandatory managed Superkit is not installed; run bun run prepare:superkit")?;
         ensure!(
             (40..=64).contains(&active.revision.len())
                 && is_hex(&active.revision)
                 && !active.repository.is_empty(),
-            "Invalid managed ULW active pointer"
+            "Invalid managed Superkit active pointer"
         );
         let directory = match &active.release {
             Some(release) => {
@@ -146,7 +146,7 @@ impl Ulw {
                     !release.tag.is_empty()
                         && release.sha256.len() == 64
                         && is_hex(&release.sha256),
-                    "Invalid managed ULW active release pointer"
+                    "Invalid managed Superkit active release pointer"
                 );
                 self.root.join("releases").join(&release.sha256)
             }
@@ -156,7 +156,7 @@ impl Ulw {
                         .branch
                         .as_ref()
                         .is_some_and(|branch| !branch.is_empty()),
-                    "Invalid managed ULW active pointer"
+                    "Invalid managed Superkit active pointer"
                 );
                 self.root.join("revisions").join(&active.revision)
             }
@@ -166,7 +166,7 @@ impl Ulw {
             provenance.revision == active.revision
                 && provenance.repository == active.repository
                 && provenance.release == active.release,
-            "Managed ULW provenance does not match its active pointer"
+            "Managed Superkit provenance does not match its active pointer"
         );
         Ok((active, directory.join("package")))
     }
@@ -216,7 +216,7 @@ impl Ulw {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if self.root_fixture || env::var_os(crate::release::ULW_ROOT_ENV).is_some() {
+        if self.root_fixture || env::var_os(crate::release::SUPERKIT_ROOT_ENV).is_some() {
             command.arg("--root").arg(&self.root);
         }
         run_update(&mut command, shutdown).await
@@ -229,7 +229,7 @@ async fn run_update(command: &mut Command, shutdown: impl Future<Output = ()>) -
     let mut child = command.process_group(0).spawn()?;
     let group = Pid::from_raw(i32::try_from(child.id().context("Missing installer PID")?)?);
     tokio::select! {
-        status = child.wait() => ensure!(status?.success(), "Managed ULW update failed"),
+        status = child.wait() => ensure!(status?.success(), "Managed Superkit update failed"),
         () = shutdown => {
             for signal in [Signal::SIGTERM, Signal::SIGKILL] {
                 match killpg(group, signal) {
@@ -250,30 +250,30 @@ async fn run_update(command: &mut Command, shutdown: impl Future<Output = ()>) -
 fn validate_package(path: &Path) -> Result<PathBuf> {
     ensure!(
         path.is_absolute(),
-        "Managed ULW package must have an absolute path"
+        "Managed Superkit package must have an absolute path"
     );
     let canonical = fs::canonicalize(path)?;
     let package: Value = read_json(&canonical.join("package.json"))?;
     ensure!(
-        matches!(package["name"].as_str(), Some("omp-superkit" | "omp-ulw")),
-        "Managed ULW package has no native extension manifest"
+        package["name"] == "omp-superkit",
+        "Managed Superkit package must be named omp-superkit"
     );
     let entries = package["omp"]["extensions"]
         .as_array()
         .filter(|items| !items.is_empty())
-        .context("Managed ULW package has no native extension manifest")?;
+        .context("Managed Superkit package has no native extension manifest")?;
     for entry in entries {
         let entry = Path::new(
             entry
                 .as_str()
                 .filter(|value| !value.is_empty())
-                .context("Invalid managed ULW extension entry")?,
+                .context("Invalid managed Superkit extension entry")?,
         );
-        ensure!(!entry.is_absolute(), "Invalid managed ULW extension entry");
+        ensure!(!entry.is_absolute(), "Invalid managed Superkit extension entry");
         let resolved = fs::canonicalize(canonical.join(entry))?;
         ensure!(
             resolved.starts_with(&canonical) && resolved.is_file(),
-            "Managed ULW extension leaves its package"
+            "Managed Superkit extension leaves its package"
         );
     }
     Ok(canonical)

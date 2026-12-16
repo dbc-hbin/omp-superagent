@@ -68,6 +68,13 @@ The coordinator starts `agy acp --process-per-session --dangerously-skip-permiss
 ACP v1 capabilities. CLI authentication remains in AGY's native login flow.
 See the public [CLI ACP guide][acp-cli] and [TypeScript SDK][acp-sdk].
 
+For each managed launch, the coordinator selects an immutable AGY Superkit
+release and derives a scoped native workspace for ACP and MCP. The release
+files stay unchanged. AGY uses native file and command tools directly and
+calls MCP tools through the session. Neither route requires the optional
+Python workflow helpers. `/code-mode` remains available for local data
+processing and parallel work.
+
 The [driver](../../src/engines/agy.ts) opens one exact native session, sends
 admitted prompts, steers a busy turn, collects public assistant updates, forwards
 native permissions, cancels, selects advertised options and closes its child.

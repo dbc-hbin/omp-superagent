@@ -30,7 +30,7 @@ import type { RpcAbortAndRestoreQueueResult, RpcSessionState } from "@oh-my-pi/p
 import { calculateTokensPerSecond } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import type { LaneModel, LanePresetSnapshot } from "./contracts";
-import { MANAGED_ULW_ENV } from "./omp/managed-super";
+import { MANAGED_SUPERKIT_ENV } from "./omp/managed-super";
 import { effectiveManagedMemory, memoryBlockReason } from "./omp/managed-memory";
 import { managedSuperkitCommandNames, verifyHostSuperkit } from "./omp/host-superkit";
 import { prReviewModelChoices } from "./pr/pr-review-models";
@@ -84,7 +84,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
   let mutationHeld = false;
   let runOrdinal = 0;
   let instanceKey: string | undefined;
-  const selectedSuperkit = process.env[MANAGED_ULW_ENV];
+  const selectedSuperkit = process.env[MANAGED_SUPERKIT_ENV];
   const workerAttempt = process.env.OMP_SUPERAGENT_WORKER_ATTEMPT;
   if (workerAttempt && process.env.OMP_SUPERAGENT_ROLE === "lane") registerWorkerMemoryNotes(pi);
   const workerWorkspace = process.env.OMP_SUPERAGENT_WORKER_RESULT_WORKSPACE;

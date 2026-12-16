@@ -311,9 +311,9 @@ async function workerCommand(args: string[]): Promise<void> {
       if (process.platform !== "darwin" && process.platform !== "linux") throw new Error("Worker init requires macOS or Linux");
       const { workerPublicKey } = await import("./worker/worker-registration");
       const publicKey = headKey ? workerPublicKey(headKey) : undefined;
-      const { workerManagedUlwPath } = await import("./worker/worker-profile");
+      const { workerManagedSuperkitPath } = await import("./worker/worker-profile");
       await requireHostOwner();
-      await workerManagedUlwPath([]);
+      await workerManagedSuperkitPath([]);
       const checkExecutable = (executable: string, env: Record<string, string>) =>
         inspectInstalledOmp([executable], [], env, "/");
       if (!publicKey) {

@@ -170,7 +170,7 @@ impl LifecycleConfig {
             credentials
                 .iter()
                 .chain(voice_credential.iter())
-                .all(|name| ![GATEWAY_START_CONFIG_ENV, crate::release::TARGET_ENV, crate::release::ULW_ROOT_ENV].contains(&name.as_str())),
+                .all(|name| ![GATEWAY_START_CONFIG_ENV, crate::release::TARGET_ENV, crate::release::SUPERKIT_ROOT_ENV].contains(&name.as_str())),
             "Gateway lifecycle markers cannot be used as credentials"
         );
         let mut restart_context = config.clone();

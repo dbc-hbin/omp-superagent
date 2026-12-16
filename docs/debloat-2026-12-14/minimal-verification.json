@@ -1,4 +1,5 @@
 {
+  "normalization": "Superkit environment names and log labels use current spelling. No rerun. For literal commands, environment names and logs, see git show d4b6842bca6a43f6cc4ecb8129b91ab57465705f:docs/debloat-2026-12-14/minimal-verification.json.",
   "worktree": "/Users/hanbinnoh/Documents/omp-superagent-debloat",
   "branch": "debloat/moonshot-20261213",
   "baseline": "722b7e35b9142f9d5627f7243caae123b266e7de",
@@ -108,7 +109,7 @@
     },
     {
       "label": "actual SSH memory and cold reopen after final lifecycle change",
-      "command": "OMP_SUPERAGENT_WORKER_SSH_TEST=1 OMP_SUPERAGENT_NATIVE_TEST=1 OMP_TEST_EXPECTED_VERSION=19.6.0 OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT=/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed bun --no-env-file test test/native-worker-ssh.test.ts --test-name-pattern 'direct directory SSH preserves native memory'",
+      "command": "OMP_SUPERAGENT_WORKER_SSH_TEST=1 OMP_SUPERAGENT_NATIVE_TEST=1 OMP_TEST_EXPECTED_VERSION=19.6.0 OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_ROOT=/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed bun --no-env-file test test/native-worker-ssh.test.ts --test-name-pattern 'direct directory SSH preserves native memory'",
       "pass": 1,
       "fail": 0,
       "assertions": 53,
@@ -344,7 +345,7 @@
     "upstream_markers": [
       "Testing stock OMP v19.6.0 (omp-darwin-arm64)",
       "omp-darwin-arm64: OK",
-      "CI: Bun 1.4.4; ULW /private/var/folders/v5/z8dnxwrn5zl6tql92cn1y4_c0000gn/T/omp-sa-test-cli.vKBeLYGy/managed/releases/e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f/package"
+      "CI: Bun 1.4.4; Superkit /private/var/folders/v5/z8dnxwrn5zl6tql92cn1y4_c0000gn/T/omp-sa-test-cli.vKBeLYGy/managed/releases/e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f/package"
     ]
   },
   "whitespace_check": {

@@ -7,7 +7,7 @@ import { headToolDefinitions, type headToolResult } from "./head-tools";
 import { registerDecisionAsk } from "./lane/decision-tool";
 import { registerResultAttach, RESULT_ATTACH_TOOL } from "./messaging/result-attachment";
 import { registerHeadServices } from "./omp/head-services";
-import { MANAGED_ULW_ENV } from "./omp/managed-super";
+import { MANAGED_SUPERKIT_ENV } from "./omp/managed-super";
 import { managedSuperkitSkillPaths } from "./omp/superkit-skills";
 import { HEAD_ROTATION_GUARD, HEAD_ROTATION_PROBE, HEAD_SLEEP_PROBE_READY, type HeadSleepProbeReadyEvent,
   type RotationAttestation, type RotationGuardEvent, type RotationProbeEvent } from "./runtime/head-rotation";
@@ -18,7 +18,7 @@ const headReferenceDirectory = fileURLToPath(new URL("../skills/head/references"
 /** Native hooks and tools only. Gateway owns the coordinator and all durable application state. */
 export default function superagentExtension(pi: ExtensionAPI): void {
   if (process.env.OMP_SUPERAGENT_ROLE !== "head") return;
-  const superkitPath = process.env[MANAGED_ULW_ENV];
+  const superkitPath = process.env[MANAGED_SUPERKIT_ENV];
   registerDecisionAsk(pi);
   const stopServices = registerHeadServices(pi);
   let rootContext: ExtensionContext | undefined;

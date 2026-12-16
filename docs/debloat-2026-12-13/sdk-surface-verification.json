@@ -1,4 +1,5 @@
 {
+  "normalization": "Superkit environment names and log labels use current spelling. No rerun. For literal commands, environment names and logs, see git show d4b6842bca6a43f6cc4ecb8129b91ab57465705f:docs/debloat-2026-12-13/sdk-surface-verification.json.",
   "worktree": "/Users/hanbinnoh/Documents/omp-superagent-debloat",
   "branch": "debloat/moonshot-20261213",
   "base_commit": "dc331d33b9abc7e9792945a38dc18e78b1d69874",
@@ -210,7 +211,7 @@
     "log_bytes": 2754372,
     "selected_release": [
       "Testing stock OMP v19.6.0 (omp-darwin-arm64)",
-      "CI: Bun 1.4.4; ULW /private/var/folders/v5/z8dnxwrn5zl6tql92cn1y4_c0000gn/T/omp-sa-test-cli.ZW8FQgtJ/managed/releases/e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f/package"
+      "CI: Bun 1.4.4; Superkit /private/var/folders/v5/z8dnxwrn5zl6tql92cn1y4_c0000gn/T/omp-sa-test-cli.ZW8FQgtJ/managed/releases/e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f/package"
     ],
     "rust_summaries": [
       "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
@@ -248,8 +249,8 @@
       "env": {
         "OMP_SUPERAGENT_NATIVE_TEST": "1",
         "OMP_TEST_EXPECTED_VERSION": "19.6.0",
-        "OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed",
-        "OMP_TEST_ULW_PACKAGE": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed/releases/e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f/package"
+        "OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_ROOT": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed",
+        "OMP_TEST_SUPERKIT_PACKAGE": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed/releases/e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f/package"
       },
       "log": "/tmp/omp-native-model-selection-final-code.log",
       "exit_code": 0,
@@ -269,8 +270,8 @@
       "env": {
         "OMP_SUPERAGENT_NATIVE_TEST": "1",
         "OMP_TEST_EXPECTED_VERSION": "19.6.0",
-        "OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed",
-        "OMP_TEST_ULW_PACKAGE": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed/releases/e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f/package"
+        "OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_ROOT": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed",
+        "OMP_TEST_SUPERKIT_PACKAGE": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed/releases/e1131014eaf587b5544d3ad7355d36e0a69109771ce946a8626fe0a24b32ff3f/package"
       },
       "log": "/tmp/omp-native-runtime-final-code.log",
       "exit_code": 0,
@@ -337,7 +338,7 @@
         "OMP_SUPERAGENT_WORKER_SSH_TEST": "1",
         "OMP_SUPERAGENT_NATIVE_TEST": "1",
         "OMP_TEST_EXPECTED_VERSION": "19.6.0",
-        "OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed"
+        "OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_ROOT": "/private/tmp/omp-sdk-surface-superkit.8jOlJZ/managed"
       },
       "log": "/tmp/omp-worker-memory-native-cold.log",
       "exit_code": 0,
@@ -345,7 +346,7 @@
       "failed": 0,
       "assertions": 44,
       "duration_seconds": 16.32,
-      "notes": "Private loopback sshd, isolated homes/profiles and real OMP19.6.0/Superkit0.7.0. Native retain/learn/eval-tool.learn, bank selection, three facts after child exit, Git revision change and cold reopen. Legacy cross-worker export refused. No OMP_TEST_ULW_PACKAGE override. Preceding bun run build:owner passed.",
+      "notes": "Private loopback sshd, isolated homes/profiles and real OMP19.6.0/Superkit0.7.0. Native retain/learn/eval-tool.learn, bank selection, three facts after child exit, Git revision change and cold reopen. Legacy cross-worker export refused. No OMP_TEST_SUPERKIT_PACKAGE override. Preceding bun run build:owner passed.",
       "log_identity": {
         "sha256": "b07a68a1bf315e16365371cf55ab672b85c345aa2800a680610d67a16cfba515",
         "bytes": 262

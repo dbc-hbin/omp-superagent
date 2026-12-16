@@ -1,7 +1,8 @@
 {
+  "normalization": "The previous managed directory is shown as <previous-root>. No rerun. For literal paths, see git show d4b6842bca6a43f6cc4ecb8129b91ab57465705f:docs/debloat-2026-12-13/superkit-provenance.json.",
   "revision": "e7bec90001aa90dc955970696d8035d8bd04ade9",
   "releaseTag": "v0.3.3",
-  "packagePath": "/Users/hanbinnoh/Documents/omp-superagent-debloat/.upstream/ulw/releases/0f886d940f4f889c575cfc18bf5db3316a9e68b6c670e12d10002118e7309492/package",
+  "packagePath": "/Users/hanbinnoh/Documents/omp-superagent-debloat/.upstream/<previous-root>/releases/0f886d940f4f889c575cfc18bf5db3316a9e68b6c670e12d10002118e7309492/package",
   "upstreamRevision": "e7bec90001aa90dc955970696d8035d8bd04ade9",
   "upstreamReleaseTag": "v0.3.3",
   "checkedAt": "2026-12-13T07:03:14.157Z",

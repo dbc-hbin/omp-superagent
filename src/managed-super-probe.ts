@@ -5,14 +5,14 @@ import { dirname, join, resolve } from "node:path";
 import { getBundledModel, getBundledProviders } from "@oh-my-pi/pi-catalog";
 import { AuthStorage, ModelRegistry, SessionManager, Settings, createAgentSession } from "@oh-my-pi/pi-coding-agent";
 import { verifyHostSuperkit } from "./omp/host-superkit";
-import { readManagedUlwPackage } from "./omp/managed-super";
+import { readManagedSuperkitPackage } from "./omp/managed-super";
 
 const [packageArg] = process.argv.slice(2);
 const home = process.env.HOME;
 const agentDir = process.env.PI_CODING_AGENT_DIR;
 assert(packageArg && home && agentDir && resolve(dirname(agentDir)) === resolve(home) && resolve(process.cwd()) === resolve(home),
   "Managed Superkit probe requires a package path and the updater's isolated HOME, agent directory and working directory");
-const { packagePath } = readManagedUlwPackage(packageArg);
+const { packagePath } = readManagedSuperkitPackage(packageArg);
 let networkAttempts = 0;
 const refuseNetwork = () => { networkAttempts++; throw new Error("Managed Superkit probe forbids network and provider calls"); };
 globalThis.fetch = Object.assign(async () => refuseNetwork(), { preconnect: refuseNetwork });

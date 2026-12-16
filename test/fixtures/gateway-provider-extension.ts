@@ -46,7 +46,7 @@ export default function gatewayProvider(pi: ExtensionAPI): void {
     if (process.env.OMP_NATIVE_GATEWAY_PRESETS === "skipped" && event.text.includes(startup)) return { handled: true };
   });
   // The mandatory head policy alone exceeds a 32k model's native maintenance
-  // threshold. Match the existing native ULW fixture's capacity; keep normal
+  // threshold. Match the existing native Superkit fixture's capacity; keep normal
   // compaction enabled without making this lifecycle proof a summary script.
   const local = createMockModel({ provider, id: model, contextWindow: 65_536, maxTokens: 4096, handler: async context => {
     const users = context.messages.flatMap((message, index) => {

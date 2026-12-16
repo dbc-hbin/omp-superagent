@@ -66,7 +66,7 @@ Removing in-flight destination sharing can issue more concurrent read-only Slack
 
 ## Verification
 
-The final `bash scripts/test-omp.sh --latest` gate exited **0**. It selected and verified stock OMP 19.6.0 and Superkit 0.7.0, built the two native executables, and passed TypeScript checking. Rust: **403 passed, 0 failed, 7 ignored** (Host 37; Gateway 366). Bun: **2,903 passed, 0 failed, 10 skipped, 49,581 assertions** across 100 files in 564.00 seconds. The source and dependency hashes matched before and after the gate. Exact commands, results and log hashes are in [minimal-verification.json](debloat-2026-12-14/minimal-verification.json).
+The final `bash scripts/test-omp.sh --latest` gate exited **0**. It selected and verified stock OMP 19.6.0 and Superkit 0.7.0, built the two native executables, and passed TypeScript checking. Rust: **403 passed, 0 failed, 7 ignored** (Host 37; Gateway 366). Bun: **2,903 passed, 0 failed, 10 skipped, 49,581 assertions** across 100 files in 564.00 seconds. The source and dependency hashes matched before and after the gate. See the [original commands](https://github.com/dbc-hbin/omp-superagent/blob/d4b6842bca6a43f6cc4ecb8129b91ab57465705f/docs/debloat-2026-12-14/minimal-verification.json) for literal environment names. Results, normalized commands and log hashes are in [minimal-verification.json](debloat-2026-12-14/minimal-verification.json).
 
 Completed focused checks on the affected boundaries:
 

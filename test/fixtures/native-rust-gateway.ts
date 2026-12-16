@@ -25,7 +25,7 @@ export async function until<T>(check: () => T | undefined | Promise<T | undefine
   }
 }
 
-export function gatewayFixture(root: string, profile: "debug" | "release" = "debug", managedUlwPath = join(import.meta.dir, "managed-super")) {
+export function gatewayFixture(root: string, profile: "debug" | "release" = "debug", managedSuperkitPath = join(import.meta.dir, "managed-super")) {
   const runDir = join(root, "run");
   const config = join(root, "superagent.json");
   const sessionFile = join(root, "sessions", "main", "session.jsonl");
@@ -35,7 +35,7 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
     ...isolatedNativeEnvironment(root),
     OMP_TEST_HOST_FIXTURE_ROOT: root, OMP_NATIVE_GATEWAY_ROOT: root, OMP_NATIVE_GATEWAY_PRESETS: "valid",
     OMP_SUPERAGENT_ROOT: packageRoot, OMP_SUPERAGENT_BUN: process.execPath,
-    OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH: managedUlwPath,
+    OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_PATH: managedSuperkitPath,
     ...(process.env.OMP_TEST_COMMAND === undefined ? {} : { OMP_TEST_COMMAND: process.env.OMP_TEST_COMMAND }),
     ...(process.env.OMP_TEST_NATIVES_DIR ? { OMP_TEST_NATIVES_DIR: process.env.OMP_TEST_NATIVES_DIR,
       PI_NATIVES_DIR: process.env.OMP_TEST_NATIVES_DIR } : {}),
@@ -108,7 +108,7 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
     assert.equal(operatorStatus.head.pid, head.pid);
     assert.equal(operatorStatus.head.engine, "omp");
     assert.equal(operatorStatus.coordinator?.coordinatorPid, coordinatorPid);
-    assert.equal(operatorStatus.head.loadedSuperkitPath, env.OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH);
+    assert.equal(operatorStatus.head.loadedSuperkitPath, env.OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_PATH);
     assert.equal(operatorStatus.head.initialization?.sessionId, head.sessionId);
     assert.equal(head.sessionFile, sessionFile);
     return { head, gatewayPid, coordinatorPid };

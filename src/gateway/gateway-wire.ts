@@ -1,6 +1,6 @@
 import type { AgentEngine, DialogResponse, GatewayRestartNotice, GatewayRestartRecord, HistoryPlatform, Inbound, Route } from "../contracts";
 import type { HeadRotation } from "../runtime/head-rotation";
-import type { ManagedUlwStatus } from "../omp/managed-super";
+import type { ManagedSuperkitStatus } from "../omp/managed-super";
 import type { GroupRequest } from "../group/group-policy";
 
 export type HeadInitialization = {
@@ -43,14 +43,14 @@ export type GatewayStatus = {
   readonly coordinator?: {
     readonly coordinatorPid?: number;
     /** Managed selection for the next local AGY launch, not a session receipt. */
-    readonly agySuperkit?: ManagedUlwStatus | { error: string };
+    readonly agySuperkit?: ManagedSuperkitStatus | { error: string };
     readonly ready: boolean;
     readonly engine?: AgentEngine;
     readonly sessionId?: string;
     readonly pid?: number | null;
     readonly busy?: boolean;
   };
-  readonly ulw?: ManagedUlwStatus;
+  readonly superkit?: ManagedSuperkitStatus;
   readonly restart?: Omit<GatewayRestartRecord, "sessionFile">;
 };
 

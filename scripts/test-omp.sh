@@ -3,12 +3,8 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-if [[ ${OMP_TEST_ULW_EXTENSION+x} ]]; then
-  echo 'OMP_TEST_ULW_EXTENSION is retired; use OMP_TEST_ULW_PACKAGE with --installed.' >&2
-  exit 2
-fi
 selection=${1-}
-if [[ $# -gt 1 || ( $selection != --installed && ( ${OMP_TEST_COMMAND+x} || ${OMP_TEST_ULW_PACKAGE+x} || ${OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT+x} ) ) ]]; then
+if [[ $# -gt 1 || ( $selection != --installed && ( ${OMP_TEST_COMMAND+x} || ${OMP_TEST_SUPERKIT_PACKAGE+x} || ${OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_ROOT+x} ) ) ]]; then
   echo 'Usage: bash scripts/test-omp.sh [release-tag|--latest|--installed]; use --installed for test input overrides.' >&2
   exit 2
 fi
@@ -38,9 +34,9 @@ directory=$(cd -- "$directory" && pwd -P)
 if [[ $selection != --installed ]]; then
   bun install --frozen-lockfile --ignore-scripts
 fi
-if [[ ! ${OMP_TEST_ULW_PACKAGE+x} && ! ${OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT+x} ]]; then
-  export OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT="$directory/managed"
-  bun --no-env-file scripts/prepare-super.ts --root "$OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT"
+if [[ ! ${OMP_TEST_SUPERKIT_PACKAGE+x} && ! ${OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_ROOT+x} ]]; then
+  export OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_ROOT="$directory/managed"
+  bun --no-env-file scripts/prepare-super.ts --root "$OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_ROOT"
 fi
 # Loading and behavior checks use the same selected latest Superkit release.
 unset OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN OMP_SUPERAGENT_SUPERKIT_TEST_TAG OMP_SUPERAGENT_SUPERKIT_TEST_SHA256

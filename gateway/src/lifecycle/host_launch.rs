@@ -28,7 +28,7 @@ use super::{
     LifecycleConfig, config::RESTART_CONFIG_ENV, fs as owned,
     host_rpc::Probe,
     launch_files::LaunchFiles,
-    managed_super::Ulw,
+    managed_super::Superkit,
     process::{ChildKind, detached, host_owner_executable},
     rotation::{self, Mode, Rotation},
     rotation_plan::NativeProfile,
@@ -136,10 +136,10 @@ impl LaunchHelper {
                     "Stock OMP discovery did not return a launch composition");
                 line.pop();
                 let record = line.strip_suffix(b"\r").unwrap_or(&line);
-                if let Some(payload) = record.strip_prefix(b"MANAGED_ULW_LAUNCH ") {
+                if let Some(payload) = record.strip_prefix(b"MANAGED_SUPERKIT_LAUNCH ") {
                     return Ok::<Discovery, anyhow::Error>(serde_json::from_slice(payload)?);
                 }
-                if let Some(payload) = record.strip_prefix(b"MANAGED_ULW_LAUNCH_ERROR ") {
+                if let Some(payload) = record.strip_prefix(b"MANAGED_SUPERKIT_LAUNCH_ERROR ") {
                     let message: String = serde_json::from_slice(payload)?;
                     return Err(anyhow::anyhow!(message));
                 }
@@ -168,11 +168,11 @@ impl LaunchHelper {
 }
 
 impl HeadLaunch {
-    fn new(config: &LifecycleConfig, ulw: &Ulw) -> Result<Self> {
-        let package = ulw.package()?;
+    fn new(config: &LifecycleConfig, superkit: &Superkit) -> Result<Self> {
+        let package = superkit.package()?;
         let source = config.root.join("src");
         let extension = match env::var_os("OMP_SUPERAGENT_TEST_EXTENSION_PATH") {
-            Some(path) if ulw.fixture() => PathBuf::from(path),
+            Some(path) if superkit.fixture() => PathBuf::from(path),
             _ => source.join("extension.ts"),
         };
         ensure!(
@@ -193,7 +193,7 @@ impl HeadLaunch {
         );
         environment.insert("OMP_SUPERAGENT_ROLE".into(), "head".into());
         environment.insert(
-            "OMP_SUPERAGENT_MANAGED_ULW_PATH".into(),
+            "OMP_SUPERAGENT_MANAGED_SUPERKIT_PATH".into(),
             package.as_os_str().to_os_string(),
         );
         Ok(Self { package, extensions, environment })
@@ -209,7 +209,7 @@ impl HeadLaunch {
         let default_args = host_args(config, files, &self.extensions, false);
         let (_, prefix) = command.split_first().context("No OMP executable provided")?;
         let mut input = json!({
-            "cwd": config.cwd, "managedUlwPath": self.package, "extensionPaths": self.extensions,
+            "cwd": config.cwd, "managedSuperkitPath": self.package, "extensionPaths": self.extensions,
             "commandArgs": prefix, "launchArgs": prefix.iter().chain(default_args.iter()).collect::<Vec<_>>(),
         });
         if let Some(profile) = expected_profile {
@@ -227,9 +227,9 @@ impl HeadLaunch {
 
 /// On the fallback path, validate the same operator flags and extension roots as the
 /// real HEAD launch. Its generated overlay carries model/task/goal settings only.
-pub(super) async fn ensure_launchable_memory(config: &LifecycleConfig, ulw: &Ulw) -> Result<()> {
+pub(super) async fn ensure_launchable_memory(config: &LifecycleConfig, superkit: &Superkit) -> Result<()> {
     if !config.memory_enabled().await? {
-        HeadLaunch::new(config, ulw)?.discover(config, (None, &config.head_session)).await?;
+        HeadLaunch::new(config, superkit)?.discover(config, (None, &config.head_session)).await?;
     }
     Ok(())
 }
@@ -296,11 +296,11 @@ impl<'a> PreparedHost<'a> {
     pub async fn prepare(
         config: &LifecycleConfig,
         store: &'a Store,
-        ulw: &Ulw,
+        superkit: &Superkit,
         rotation: Option<&Rotation>,
         stopped: Option<&Rotation>,
     ) -> Result<Self> {
-        let launch = HeadLaunch::new(config, ulw)?;
+        let launch = HeadLaunch::new(config, superkit)?;
         let source = config.root.join("src");
         let session_file = rotation::session_file(config, store)?;
         if session_file != config.head_session {
@@ -399,7 +399,7 @@ impl<'a> PreparedHost<'a> {
         let native_socket = run_dir.join(format!(".n-{}.sock", &socket_id[..8]));
         let helper = source.join("host-sdk-helper.ts");
         let mut manifest = json!({
-            "options": { "command": command, "cwd": config.cwd, "sessionFile": session_file, "managedUlwPath": package,
+            "options": { "command": command, "cwd": config.cwd, "sessionFile": session_file, "managedSuperkitPath": package,
                 "socketPath": config.head_socket, "modelSettings": settings.as_ref().map(|saved| &saved.settings) },
             "args": args, "configPath": config_path, "memoryWriteDir": launch_helper.discovery.memory_write_dir,
             "helperPath": helper, "nativeSocket": native_socket,

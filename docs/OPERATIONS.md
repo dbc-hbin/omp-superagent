@@ -99,7 +99,7 @@ OMP HEAD는 Host가 확장 명령을 제공하고 그 출처가 관리형 패키
 AGY HEAD에는 앞에 `/`를 붙여 보낸다. 현재 ACP 세션이 제공하는 명령만 소유자가
 직접 작성한 슬래시 명령 형태로 전달한다. 메신저에 별도로 등록하는 명령은 아니다.
 `lane_start`/`lane_message`의 실제 `workflow: {name, reason}`에는 `jevify` 또는 위 다섯 이름
-중 하나와 비어 있지 않은 이유를 전달한다. 폐기된 ULW와 `super-loop` 이름은 원본 사용자
+중 하나와 비어 있지 않은 이유를 전달한다. `super-loop` 등 폐기된 이름은 원본 사용자
 요청에서도 워크플로 선택값으로 인식하지 않는다.
 
 Superstack은 레인 `workflow` 값이나 메신저에 별도로 등록하는 명령이 아니다.
@@ -110,7 +110,9 @@ Superstack은 레인 `workflow` 값이나 메신저에 별도로 등록하는 �
   한 턴에만 적용하려면 `superstack`을 요청 첫머리가 아닌 작업 본문에 넣는다.
 - AGY는 새 대화마다 Superstack과 네이티브 코드 모드를 모두 켠다. `/superstack off`는
   해당 대화의 Superstack만 끈다. `/superstack`으로 다시 켠다.
-  이번 요청에만 지정한 예외는 다음 요청에 적용하지 않는다. `/code-mode`는 선택 사항이다.
+  이번 요청에만 지정한 예외는 다음 요청에 적용하지 않는다. 로컬 데이터 처리나 병렬 작업에는
+  `/code-mode`를 쓸 수 있다. 네이티브 파일·명령 도구와 세션의 MCP 도구는 워크플로용
+  Python 도우미 없이도 동작한다.
 
 기존 source/provenance·dedupe를 유지하며 workflow 선택은 실행 중 steering이 아닌 직렬
 dispatch다. SUPER 워크플로는 더 가벼운 대안보다 유용한 이유를 남기고 선택한 스킬을 읽는다.
@@ -218,6 +220,16 @@ OMP 업데이트는 원래 설치에 사용한 패키지 관리자나 설치 도
 Superagent는 기존 예약 작업이나 설치된 바이너리를 삭제하지 않는다.
 
 ### 기존 설치 업데이트
+
+**새 Superkit 경로로 처음 전환할 때는** 네이티브 실행 필드가 바뀌므로 실행 중인 버전을
+제자리에서 재시작하거나 대기 중인 `/update`를 새 버전으로 넘기지 않는다. 아래 수동 교체 절차를 따른다.
+
+1. 재시작이나 업데이트 인계가 진행 중이 아닌지 확인한다. 기존 설치본으로 관련 레인과 Gateway를
+   중지하고 각 Host를 포함해 모두 종료됐는지 확인한다.
+2. 종료 확인 후에만 새 필드를 쓰는 버전을 설치한다. 선택된 릴리스와 같거나 더 최신인 버전을 쓴다.
+   기존 관리 디렉터리와 포인터는 그대로 둔다.
+3. 새 설치 디렉터리에서 `bun run prepare:superkit`을 실행하고 [새 설치 경로를 확인한다](#필수-관리형-omp-superkit-설치와-갱신).
+4. 이전에 실행 중이던 Gateway만 새 설치본으로 처음부터 시작한다.
 
 **Discord 소유자 DM.** 실행 중인 Discord Gateway는 공식 GitHub Releases에서
 새 정식 릴리즈를 시작 시와 15분마다 확인해 설정된 소유자의 1:1 DM으로 알린다. 서버
@@ -484,10 +496,12 @@ export PATH="$PWD/.upstream/toolchain/node_modules/.bin:$PATH"
 설치에는 공식 [dbc-hbin/omp-superkit](https://github.com/dbc-hbin/omp-superkit)이 항상 포함된다.
 루트 `bun install`의 postinstall이 관리형 패키지를 준비한다. 배포된 OMP SDK가 선언된
 익스텐션을 모두 로드해야 활성화된다. 특정 스킬, 프롬프트 형식, 워크플로 동작은 요구하지 않는다.
-omp-superkit만 다시 준비할 때는 다음을 사용한다.
+새 설치 디렉터리에서 다음 명령을 실행하면 OMP용 `.upstream/superkit`을 준비한다.
+PATH에 `agy`가 있으면 AGY용 `.upstream/superkit-agy`도 준비를 시도한다.
+두 경로 모두 이전 설치의 포인터를 가져오지 않는다.
 
 ```sh
-bun run prepare:ulw
+bun run prepare:superkit
 ```
 
 `upstream/super.json`에 공식 GitHub 릴리스 주소와 `checkIntervalMs: 600000`(10분)이 지정되어 있다.
@@ -505,28 +519,34 @@ GitHub가 익명 API 요청을 제한하면, 패키지 준비 시 `OMP_SUPERAGEN
 조회에만 쓰며 ZIP 다운로드에는 보내지 않는다.
 
 준비와 오프라인 익스텐션 로드 확인을 통과한 불변 리비전만 원자적으로 활성화한다.
-기존 커밋 기반 설치는 그대로 사용할 수 있다. 이후에는 같은 원격에서 기존 활성 커밋이나
-그 후속 커밋을 태그한 릴리스만 활성화한다. 공식 `omp-ulw` → `omp-superkit` 이름 변경에도
-같은 검사를 적용한다. 실패·rewind·divergence는 이전 활성 패키지를 보존한다.
+같은 설치 경로에서는 동일한 원격 저장소의 기존 활성 커밋이나 그 후속 커밋을 태그한 릴리스만
+활성화한다. 실패·rewind·divergence는 이전 활성 패키지를 보존한다.
 상세 lock·staging·probe 계약은 [설계](design/execution.md#managed-omp-superkit-integration)를 따른다.
 관리 pointer/lock을 수동 편집해 우회하지 않는다. active가 없거나 무효면 start는 어댑터
-활성화 전에 실패하므로 `bun run prepare:ulw`로 먼저 복구한다. doctor는 원격 최신성이나
+활성화 전에 실패하므로 `bun run prepare:superkit`으로 먼저 복구한다. doctor는 원격 최신성이나
 loader 성공을 검사하지 않는다. 이전 revision은 자동 삭제하지 않는다.
 
 설치 상태만 네트워크 없이 읽으려면 다음을 사용한다.
 
 ```sh
-bun run prepare:ulw -- --status
+bun run prepare:superkit -- --status
 ```
 
-Gateway 상태 응답의 `ulw`에서 `releaseTag`, `revision`, `packagePath`는 **다음 새 Host가 사용할
+AGY를 사용한다면 `bun run prepare:superkit -- --agy --status`로 별도 설치 상태를 확인한다.
+AGY 준비가 실패해도 OMP 준비는 성공할 수 있다. AGY만 다시 준비하려면 다음 명령을 실행한다.
+
+```sh
+bun run prepare:superkit -- --agy
+```
+
+Gateway 상태 응답의 `superkit`에서 `releaseTag`, `revision`, `packagePath`는 **다음 새 Host가 사용할
 활성 패키지**를 가리키며 실행 중 모든 Host의 버전이 아니다. 이전 커밋 기반 설치의 `releaseTag`는
 `null`이다. 마지막 원격 조회의 `upstreamReleaseTag`·`upstreamRevision`은
 `checkedAt`·`error`·`updating`과 함께 읽는다(`injected`는 테스트용 주입인 경우에만 표시).
 원격 조회 실패·미확인을 최신 일치로 표시하지 않는다. `omp-sa status --config FILE`의
 `gateway.head.loadedSuperkitPath`는 연결된 head의 실제 OMP 세션이 시작할 때 확인한 패키지 경로다.
-이 경로와 `gateway.ulw.packagePath`가 다르면 head는 아직 이전 버전을 쓰고 있다.
-각 새 head·lane은 manifest의 모든 확장 모듈이 그 세션의 활성 목록에 있어야 시작한다.
+이 경로와 `gateway.superkit.packagePath`가 다르면 head는 아직 이전 버전을 쓰고 있다.
+새 OMP head·lane은 manifest의 모든 확장 모듈이 그 세션의 활성 목록에 있어야 시작한다.
 파일이 있어도 import·초기화가 실패하거나 모듈이 비활성이면 준비 완료가 되지 않는다.
 로드 확인을 지원하지 않는 기존 Host는 작업용으로 재연결하지 않는다. 진행 중인 작업을
 확인하고 정상 종료한 뒤 다시 시작한다. 설치·검사는 일반 OMP의 전역 설정을 변경하지 않는다.

@@ -200,9 +200,9 @@ impl Lifecycle {
                 return Ok(());
             }
         }
-        let ulw = self
+        let superkit = self
             .0
-            .ulw
+            .superkit
             .get()
             .context("Gateway lifecycle has not been prepared")?;
         let mut launch_plan = rotation.as_mut().filter(|plan|
@@ -213,7 +213,7 @@ impl Lifecycle {
             (launch_plan.as_deref(), None)
         };
         let prepared = PreparedHost::prepare(
-            config, &self.0.store, ulw, replacement, stopped,
+            config, &self.0.store, superkit, replacement, stopped,
         ).await?;
         let session_file = rotation::session_file(config, &self.0.store)?;
         let mut owner = {

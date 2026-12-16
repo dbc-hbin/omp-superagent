@@ -2,15 +2,15 @@
 import { mkdtempDisposable } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
-import { activeManagedUlw, MANAGED_ULW_FIXTURE_ROOT_ENV, validateManagedUlwPackage } from "../src/omp/managed-super";
-import { nativeTestCommand, nativeTestUlwPackage } from "../test/fixtures/native-command";
+import { activeManagedSuperkit, MANAGED_SUPERKIT_FIXTURE_ROOT_ENV, validateManagedSuperkitPackage } from "../src/omp/managed-super";
+import { nativeTestCommand, nativeTestSuperkitPackage } from "../test/fixtures/native-command";
 
 const root = resolve(import.meta.dir, "..");
-const selectedPackage = nativeTestUlwPackage();
-const selectedRoot = process.env[MANAGED_ULW_FIXTURE_ROOT_ENV];
+const selectedPackage = nativeTestSuperkitPackage();
+const selectedRoot = process.env[MANAGED_SUPERKIT_FIXTURE_ROOT_ENV];
 const install = selectedRoot === undefined ? {} : { root: selectedRoot };
-const ulw = selectedPackage === undefined ? activeManagedUlw(install) : validateManagedUlwPackage(selectedPackage);
-if (selectedPackage !== undefined && activeManagedUlw(install) !== ulw)
+const superkit = selectedPackage === undefined ? activeManagedSuperkit(install) : validateManagedSuperkitPackage(selectedPackage);
+if (selectedPackage !== undefined && activeManagedSuperkit(install) !== superkit)
   throw new Error("SSH worker proof and native OMP tests must use the same active Superkit installation");
 
 const explicitCache = process.env.OMP_TEST_NATIVES_DIR;
@@ -25,9 +25,9 @@ const env = {
   OMP_SUPERAGENT_SETUP_PTY_TEST: "1",
   OMP_TEST_COMMAND: JSON.stringify(command),
   OMP_TEST_NATIVES_DIR: nativesDir,
-  OMP_TEST_ULW_PACKAGE: ulw,
+  OMP_TEST_SUPERKIT_PACKAGE: superkit,
 };
-console.log(`CI: Bun ${Bun.version}; ULW ${ulw}`);
+console.log(`CI: Bun ${Bun.version}; Superkit ${superkit}`);
 const bun = [process.execPath, "--no-env-file"];
 const commands = [
   [...bun, "run", "check"],

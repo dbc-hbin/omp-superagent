@@ -223,9 +223,10 @@ The [head extension](../../src/extension.ts) restricts manager tools to
 the managed root; [tool registration](../../src/head-tools.ts) owns their SDK schemas and handlers.
 Use live tool schemas for arguments. OMP HEAD uses the
 [OMP role](../../skills/head/SKILL.md). AGY HEAD loads the
-[AGY role](../../skills/agy-head/SKILL.md) through MCP. The coordinator supplies
-the plugin directory from the same immutable release it passes to ACP with
-`--add-dir`. It does not re-read the active pointer when MCP starts.
+[AGY role](../../skills/agy-head/SKILL.md) through MCP. The coordinator derives a
+scoped native Superkit workspace from the selected AGY release without changing
+that release. ACP (`--add-dir`) and MCP use the same workspace. MCP startup does
+not read the active pointer again.
 
 | Tools | Authority and outcome |
 | --- | --- |
@@ -805,7 +806,7 @@ the native notice, subject to native settings and Eval availability, with no
 extension-command preflight. Installation, profile load, skill application,
 actual native activation, goal creation, and work completion are separate facts.
 
-Use only these current workflow values or `jevify`. Superkit removed ULW aliases
+Use only these current workflow values or `jevify`. Superkit removed earlier aliases
 in [7078efa](https://github.com/dbc-hbin/omp-superkit/commit/7078efa1488ae7013665425a002cfffbbe8b312a)
 and replaced Super Loop with native Plan/Run ownership and standalone Research
 checkpoints in [e4594fe](https://github.com/dbc-hbin/omp-superkit/commit/e4594fe9294b8597f69f8810fc31e08027b49f63).
@@ -825,9 +826,9 @@ repository's GitHub latest stable release. The installer uses the packaged ZIP,
 not GitHub's source archives or the default branch. It accepts a renamed sole
 ZIP asset and finds the package manifest at the archive root or under one wrapper
 directory. [Managed installation](../../src/omp/managed-super.ts) accepts only the
-current `omp-superkit` package ID. Discovery excludes configured copies of both
-that package and retired `omp-ulw` packages, so an obsolete extension cannot
-reactivate alongside the managed release.
+current `omp-superkit` package ID. Discovery excludes configured copies of that
+package to avoid loading it twice. Remove retired plugins from the configuration
+before upgrading.
 Release metadata is public. CI authenticates only the metadata request to the
 official latest or exact stable tag endpoint to avoid the shared runner's
 anonymous quota. The token is not sent to asset, Git, or dependency downloads,
@@ -837,9 +838,16 @@ once and passes its exact tag and digest to the source and packaged installers.
 Verify the ZIP against the release asset's SHA-256 and stage it in a project-owned
 immutable package keyed by that digest. Record the release tag, digest and tagged
 commit in the active pointer and provenance. Git resolves the tag and verifies
-ancestry but does not provide installed files. Existing commit-based pointers
-remain readable; the first eligible release is prepared separately, even if it
-tags the same commit. Ignore arbitrary dependency lifecycle scripts and run an
+ancestry but does not provide installed files. The managed roots are
+`.upstream/superkit` for OMP and `.upstream/superkit-agy` for AGY. Prepare each
+root afresh rather than importing pointers from earlier installations.
+
+The native launch contract uses `managedSuperkitPath`, `superkitRoot` and
+`releaseSuperkitRoot`. Its launch markers are `MANAGED_SUPERKIT_LAUNCH` and
+`MANAGED_SUPERKIT_LAUNCH_ERROR`. Do not hand off between releases that use
+different field names. Follow the [manual upgrade procedure](../OPERATIONS.en.md#update-an-existing-installation).
+
+Ignore arbitrary dependency lifecycle scripts and run an
 [offline native load probe](../../src/managed-super-probe.ts). One unstarted,
 isolated OMP SDK session loads the package root and verifies that every
 manifest-declared extension binds and is active, using the same check as a
@@ -875,7 +883,7 @@ An import or factory failure, a disabled module, or an unavailable runner cannot
 produce a ready Host. Reattaching a managed session requires its startup receipt,
 not a match against a newer active pointer; an unverified older Host can still
 be inspected and stopped. Gateway status distinguishes `head.loadedSuperkitPath`
-(the attached head's startup receipt) from `ulw.packagePath` (next launch).
+(the attached head's startup receipt) from `superkit.packagePath` (next launch).
 This is not a continuous check of workflow mode or prompt execution. Managed discovery preserves
 unrelated native resources and avoids loading a duplicate omp-superkit instance. Refuse
 configurations the stock CLI cannot express without silently changing scope,

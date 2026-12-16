@@ -93,7 +93,7 @@ impl Lifecycle {
         let mut environment = config.head_environment();
         // The coordinator changes cwd. Pass the same absolute fixture root
         // that maintenance supplies to the installer with --root.
-        if let Some(root) = self.0.ulw.get().and_then(|ulw| ulw.fixture_root()) {
+        if let Some(root) = self.0.superkit.get().and_then(|superkit| superkit.fixture_root()) {
             environment.insert(super::managed_super::FIXTURE_ROOT.into(), root.into());
         }
         environment.insert("OMP_SUPERAGENT_GATEWAY_TOKEN".into(), self.0.store.token()?.into());

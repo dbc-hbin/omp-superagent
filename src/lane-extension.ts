@@ -9,7 +9,7 @@ import { Value } from "@sinclair/typebox/value";
 import { type LaneEvidence, type LaneReportEvent, parseLaneReportResult } from "./lane/lane-report";
 import { registerResultAttach, RESULT_ATTACH_TOOL } from "./messaging/result-attachment";
 import { registerDecisionAsk } from "./lane/decision-tool";
-import { MANAGED_ULW_ENV } from "./omp/managed-super";
+import { MANAGED_SUPERKIT_ENV } from "./omp/managed-super";
 import { managedSuperkitSkillPaths } from "./omp/superkit-skills";
 
 const instructions = readFileSync(new URL("../skills/lane/SKILL.md", import.meta.url), "utf8");
@@ -119,7 +119,7 @@ function transportedCoordination(call: ToolCall, result: ToolResultMessage): boo
 /** A worker role entrypoint, never the head's manager or messenger client. */
 export default function laneExtension(pi: ExtensionAPI): void {
   if (process.env.OMP_SUPERAGENT_ROLE !== "lane") return;
-  const superkitPath = process.env[MANAGED_ULW_ENV];
+  const superkitPath = process.env[MANAGED_SUPERKIT_ENV];
   registerDecisionAsk(pi);
   registerResultAttach(pi);
   let approvalSessionId: string | undefined;

@@ -7,14 +7,14 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-use crate::{release::{TARGET_ENV, ULW_ROOT_ENV}, store::Store};
+use crate::{release::{TARGET_ENV, SUPERKIT_ROOT_ENV}, store::Store};
 
 use super::{
     LifecycleConfig,
     config::{GATEWAY_START_CONFIG_ENV, RUNNER_CONFIG_ENV},
     fs::{EXIT_TIMEOUT, Endpoint, WAIT_SLICE, alive, log, metadata, socket_stat},
     host_launch::ensure_launchable_memory,
-    managed_super::{FIXTURE_ROOT, Ulw},
+    managed_super::{FIXTURE_ROOT, Superkit},
     process::{ChildKind, detached},
     restart_record::{
         self as restart, ACTIVE, Engine, FENCE, Fence, HEAD, Plan, Record, SOCKET, STOP, Stage, plan_key,
@@ -25,8 +25,15 @@ use super::{
 // Budget for serial session, stock CLI and memory probes (130s combined),
 // plus runner bootstrap/config loading. Predecessor exit has its own deadline.
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(150);
+// Local profile only: allow for the installation lock, the 30s native
+// validation and cleanup. The following read-only check has a separate budget.
+const AGY_PROFILE_TIMEOUT: Duration = Duration::from_secs(75);
 pub(super) fn preparation_timeout(record: &Record) -> Duration {
-    if record.release_update.is_some() { PREPARATION_TIMEOUT * 2 } else { PREPARATION_TIMEOUT }
+    match (&record.release_update, &record.engine) {
+        (Some(_), Engine::Agy) => PREPARATION_TIMEOUT * 2 + AGY_PROFILE_TIMEOUT,
+        (Some(_), _) => PREPARATION_TIMEOUT * 2,
+        _ => PREPARATION_TIMEOUT,
+    }
 }
 const PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(90);
 const GATEWAY_TIMEOUT: Duration = Duration::from_secs(45);
@@ -207,8 +214,8 @@ pub async fn restart_runner(config: &LifecycleConfig, id: &str) -> Result<()> {
         );
         if plan.runner_pid == Some(std::process::id()) && plan.runner_ready != Some(true) {
             restart::validate_plan(config, &record, &plan, |key| get_meta(&db, key)).await?;
-            let ulw = Ulw::load(config)?;
-            ulw.package()?;
+            let superkit = Superkit::load(config)?;
+            superkit.package()?;
             inspect_omp(config, &config.head_environment()).await?;
             // Predecessor stop and durable intake remain independent of native
             // settings writes. Publish only a read-only preflight, under the
@@ -217,14 +224,22 @@ pub async fn restart_runner(config: &LifecycleConfig, id: &str) -> Result<()> {
             if record.engine == Engine::Agy && record.release_update.is_some() {
                 // Match coordinator startup, including its absolute fixture override.
                 let mut environment = config.head_environment();
-                if let Some(root) = ulw.fixture_root() {
+                if let Some(root) = superkit.fixture_root() {
                     environment.insert(FIXTURE_ROOT.into(), root.into());
                 }
-                let mut helper = bun(config, &environment);
-                helper.arg(config.root.join("src/host-sdk-helper.ts")).arg("agy-preflight");
-                let result = capture(helper, None, Duration::from_secs(10)).await
-                    .context("Staged AGY executable or managed Superkit preflight failed")?;
-                ensure!(result == b"true", "Staged AGY preflight did not confirm readiness");
+                // Derive the staged adapter's workspace from the installed
+                // release only. Never install or advance the upstream pointer.
+                for (operation, timeout) in [
+                    ("agy-prepare-profile", AGY_PROFILE_TIMEOUT),
+                    ("agy-preflight", Duration::from_secs(10)),
+                ] {
+                    validate_preparation(&db, config, id, &plan)?;
+                    let mut helper = bun(config, &environment);
+                    helper.arg(config.root.join("src/host-sdk-helper.ts")).arg(operation);
+                    let result = capture(helper, None, timeout).await
+                        .with_context(|| format!("Staged AGY {operation} failed"))?;
+                    ensure!(result == b"true", "Staged AGY {operation} did not confirm readiness");
+                }
             }
             mark_ready(&mut db, config, id, &plan)?;
             deadline = Instant::now() + PREDECESSOR_EXIT_TIMEOUT;
@@ -308,7 +323,7 @@ async fn spawn_successor(
     // Only the validated handoff owner may edit native settings. The
     // predecessor and its stop endpoint are gone, but the runner still holds
     // the lifetime lock, not a coordination.sqlite write transaction.
-    ensure_launchable_memory(config, &Ulw::load(config)?).await?;
+    ensure_launchable_memory(config, &Superkit::load(config)?).await?;
     restart::validate_config(config, &plan)?;
     restart::validate_identity(config, &record, &plan, |key| store.get_meta(key))?;
     let child = spawn_gateway(config, Some(&record.request.request_id))?;
@@ -366,10 +381,10 @@ pub(super) fn spawn_runner(
         .current_dir(&config.cwd);
     if let Some(target) = &record.release_update {
         command.env(TARGET_ENV, serde_json::to_string(target)?);
-        if let Some(root) = &plan.release_ulw_root {
-            command.env(ULW_ROOT_ENV, root);
+        if let Some(root) = &plan.release_superkit_root {
+            command.env(SUPERKIT_ROOT_ENV, root);
         } else {
-            command.env_remove(ULW_ROOT_ENV);
+            command.env_remove(SUPERKIT_ROOT_ENV);
         }
     }
     Ok(Command::from(command).spawn()?)

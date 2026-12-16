@@ -111,8 +111,8 @@ OMP HEAD verifies that the Host advertises the extension command and that the ma
 package supplies it. For AGY HEAD, use the leading slash. AGY HEAD forwards the owner's
 original slash command only if the current ACP session advertises it. These are not
 registered messenger commands. Pass `jevify` or one of the five names above and a nonempty reason in the
-`workflow: {name, reason}` argument to `lane_start` or `lane_message`. Retired ULW and
-`super-loop` names are not workflow selectors, including in an original user request.
+`workflow: {name, reason}` argument to `lane_start` or `lane_message`. Retired names such as
+`super-loop` are not workflow selectors, including in an original user request.
 
 Superstack is not a lane `workflow` or a registered messenger command.
 
@@ -123,7 +123,9 @@ Superstack is not a lane `workflow` or a registered messenger command.
   inside the task rather than at the start.
 - AGY starts each conversation with Superstack and native code mode on. `/superstack off`
   disables only Superstack for that conversation. `/superstack` restores it.
-  A one-request override expires after that request. `/code-mode` is optional.
+  A one-request override expires after that request. Use `/code-mode` for local data
+  processing or parallel work. Native file and command tools and the session's MCP
+  tools work without the optional Python workflow helpers.
 
 Existing source, provenance, and deduplication behavior is preserved. Workflow selection
 is a serialized dispatch, not steering while execution is underway. For a SUPER workflow,
@@ -253,6 +255,17 @@ the old `omp-sa omp-update` command, disable that job (`local.omp-sa.omp-update`
 `omp-sa-omp-update.timer` on Linux). Superagent does not delete those jobs or previously installed binaries.
 
 ### Update an Existing Installation
+
+**First upgrade to the new Superkit roots.** The native launch fields changed.
+Do not restart in place or carry a pending `/update` across this change. Use the
+manual procedure below:
+
+1. Confirm no restart or update handoff is in flight. Use the old installation to
+   stop all affected lanes and Gateways. Verify their exit and each Host's exit.
+2. Only then install a version with the new fields, at least as recent as the
+   selected release. Leave the previous managed directories and pointers untouched.
+3. Run `bun run prepare:superkit` in the new installation and [check the fresh roots](#required-managed-omp-superkit-installation-and-updates).
+4. Cold-start only the Gateways that were running, using the new installation.
 
 **Discord owner DM.** A running Discord Gateway checks the official Superagent
 GitHub Releases feed at startup and every 15 minutes and announces a newer stable release in the
@@ -546,10 +559,13 @@ authentication engine.
 Installation always includes the official [dbc-hbin/omp-superkit](https://github.com/dbc-hbin/omp-superkit).
 The root `bun install` postinstall prepares the managed package. OMP's published SDK
 must load every declared extension; activation does not require specific skills,
-prompts, or workflow behavior. To prepare only omp-superkit again, run:
+prompts, or workflow behavior. In the new installation directory, prepare
+`.upstream/superkit` for OMP. If `agy` is on PATH, the same command also attempts
+to prepare `.upstream/superkit-agy` for AGY. Neither root imports the previous
+installation's pointer. To repeat preparation, run:
 
 ```sh
-bun run prepare:ulw
+bun run prepare:superkit
 ```
 
 `upstream/super.json` specifies the official GitHub release source and
@@ -572,23 +588,29 @@ for preparation to a GitHub token with read access to the public release metadat
 It is used only for the official metadata endpoint, not the ZIP download.
 
 Only an immutable revision that passes preparation and the offline extension load check is
-activated, and activation is atomic. An existing commit-based installation remains
-usable. The next release must come from the same remote and tag the active commit or
-a descendant; this also applies across the official `omp-ulw` → `omp-superkit` rename.
+activated, and activation is atomic. Within a prepared root, the next release must
+come from the same remote and tag the active commit or a descendant.
 Failures, rewinds, and divergence leave the previous package active.
 See the [design](design/execution.md#managed-omp-superkit-integration) for the lock, staging,
 and probe contracts. Do not bypass them by manually editing the managed pointer or lock.
 If there is no valid active revision, `start` fails before activating adapters. Recover
-first with `bun run prepare:ulw`. `doctor` does not check remote freshness or whether
+first with `bun run prepare:superkit`. `doctor` does not check remote freshness or whether
 loading succeeds. Older revisions are not deleted automatically.
 
 To check installation status without network access, run:
 
 ```sh
-bun run prepare:ulw -- --status
+bun run prepare:superkit -- --status
 ```
 
-The Gateway status response's `ulw` fields `releaseTag`, `revision`, and `packagePath`
+If you use AGY, check its root separately with `bun run prepare:superkit -- --agy --status`.
+OMP preparation can succeed even if AGY preparation fails. To prepare AGY alone, run:
+
+```sh
+bun run prepare:superkit -- --agy
+```
+
+The Gateway status response's `superkit` fields `releaseTag`, `revision`, and `packagePath`
 identify the **active package the next new Host will use**, not the version of every
 running Host. `releaseTag` is null for a legacy commit-based installation.
 `upstreamReleaseTag` and `upstreamRevision` describe the last remote check; read them
@@ -596,9 +618,9 @@ alongside `checkedAt`, `error`, and `updating`. `injected` appears only for test
 unperformed remote check does not show as a confirmed match with the latest version.
 In `omp-sa status --config FILE`, `gateway.head.loadedSuperkitPath` is the package path
 verified when the connected head's actual OMP session started. If it differs from
-`gateway.ulw.packagePath`, the head is still using the older version.
+`gateway.superkit.packagePath`, the head is still using the older version.
 
-Each new head and lane starts only if the session's active list contains every extension
+Each new OMP head and lane starts only if the session's active list contains every extension
 module in the manifest. Having the files is not enough: an import or initialization
 failure, or an inactive module, prevents readiness. Do not reconnect to an existing Host
 for work if it cannot verify the modules it loaded. Check any running work, shut down

@@ -1,5 +1,5 @@
 ---
-name: managed-ulw-fixture
+name: managed-superkit-fixture
 description: Isolated managed package discovery fixture.
 ---
 This fixture has no workflow behavior or external effects.

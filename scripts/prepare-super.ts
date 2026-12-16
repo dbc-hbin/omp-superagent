@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 import { resolve } from "node:path";
-import { managedAgyOptions, managedUlwLatestIdentity, managedUlwStatus, updateManagedUlw, type ManagedUlwOptions } from "../src/omp/managed-super";
+import { managedAgyOptions, managedSuperkitLatestIdentity, managedSuperkitStatus, updateManagedSuperkit, type ManagedSuperkitOptions } from "../src/omp/managed-super";
 
-const options: ManagedUlwOptions = {};
+const options: ManagedSuperkitOptions = {};
 let agy = false;
 let mode: "install" | "latest" | "status" | "release" = "install";
 for (let index = 2; index < process.argv.length; index++) {
@@ -20,7 +20,7 @@ for (let index = 2; index < process.argv.length; index++) {
 if (agy && options.manifestPath) throw new Error("--agy uses the official AGY Superkit manifest");
 const selected = agy ? managedAgyOptions(options.root) : options;
 if (mode === "release" || mode === "status") {
-  const result = mode === "release" ? await managedUlwLatestIdentity(selected.manifestPath) : managedUlwStatus(selected);
+  const result = mode === "release" ? await managedSuperkitLatestIdentity(selected.manifestPath) : managedSuperkitStatus(selected);
   console.log(JSON.stringify(result, null, 2));
 } else {
   // CI pins only OMP. The Gateway's --latest check follows both stable releases.
@@ -32,8 +32,8 @@ if (mode === "release" || mode === "status") {
   if (mode === "latest") process.on("SIGTERM", cancel);
   try {
     const [primary, secondary] = await Promise.allSettled([
-      updateManagedUlw(install, shutdown.signal),
-      both && updateManagedUlw(managedAgyOptions(options.root), shutdown.signal),
+      updateManagedSuperkit(install, shutdown.signal),
+      both && updateManagedSuperkit(managedAgyOptions(options.root), shutdown.signal),
     ]);
     if (secondary.status === "rejected") console.error("AGY Superkit:", secondary.reason.message);
     if (primary.status === "rejected") throw primary.reason;

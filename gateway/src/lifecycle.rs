@@ -43,7 +43,7 @@ use self::{
     host_rpc::Head,
     launch_files::LaunchFiles,
     maintenance::Maintenance,
-    managed_super::Ulw,
+    managed_super::Superkit,
     restart_record::{ACTIVE, HEAD, RestartHead, SOCKET, Stage},
     wake_retry::{WakeRefusal, WakeRetry},
 };
@@ -61,7 +61,7 @@ struct Owner {
     /// A distinct stop operation must wait for the preceding shutdown outcome.
     shutdown_head: AsyncMutex<()>,
     config_hash: OnceLock<String>,
-    ulw: OnceLock<Ulw>,
+    superkit: OnceLock<Superkit>,
     maintenance: Mutex<Maintenance>,
     closing: watch::Sender<bool>,
     notify: OnceLock<Arc<Notify>>,
@@ -137,7 +137,7 @@ impl Lifecycle {
             supervision: AsyncMutex::new(()),
             shutdown_head: AsyncMutex::new(()),
             config_hash: OnceLock::new(),
-            ulw: OnceLock::new(),
+            superkit: OnceLock::new(),
             maintenance: Mutex::default(),
             closing: watch::channel(false).0,
             notify: OnceLock::new(),
@@ -201,23 +201,23 @@ impl Lifecycle {
                 "An owned restart handoff is pending; ordinary startup cannot adopt it"
             );
         }
-        let ulw = Ulw::load(config)?;
-        ulw.package()?;
-        let status = ulw.status()?;
+        let superkit = Superkit::load(config)?;
+        superkit.package()?;
+        let status = superkit.status()?;
         stock_ops::inspect_omp(config, &config.head_environment()).await?;
         ensure!(
             config.matches_config_hash(&config.source_hash),
             "Gateway configuration changed during startup"
         );
         ensure!(
-            self.0.ulw.set(ulw).is_ok()
+            self.0.superkit.set(superkit).is_ok()
                 && self.0.config_hash.set(config.source_hash.clone()).is_ok(),
             "Gateway lifecycle was already prepared"
         );
         self.0
             .maintenance
             .lock()
-            .map_err(|_| anyhow::anyhow!("ULW status is unavailable"))?
+            .map_err(|_| anyhow::anyhow!("Superkit status is unavailable"))?
             .status = Some(status);
         let old: Option<Endpoint> = restart_record::meta(store.get_meta(SOCKET)?)?;
         remove_dead_socket(&config.gateway_socket, old, None).await?;
@@ -225,7 +225,7 @@ impl Lifecycle {
             // The runner prepared this profile after the predecessor's confirmed exit.
             ensure!(config.memory_enabled().await?, "Prepared restart memory is no longer enabled");
         } else {
-            host_launch::ensure_launchable_memory(config, self.0.ulw.get().context("Missing managed integration")?).await?;
+            host_launch::ensure_launchable_memory(config, self.0.superkit.get().context("Missing managed integration")?).await?;
         }
         self.schedule_maintenance()?;
         Ok(())
@@ -406,9 +406,9 @@ impl Lifecycle {
             .0
             .maintenance
             .lock()
-            .map_err(|_| anyhow::anyhow!("ULW status is unavailable"))?;
-        if let Some(ulw) = &maintenance.status {
-            status["ulw"] = ulw.clone();
+            .map_err(|_| anyhow::anyhow!("Superkit status is unavailable"))?;
+        if let Some(superkit) = &maintenance.status {
+            status["superkit"] = superkit.clone();
         }
         Ok(status)
     }

@@ -13,14 +13,14 @@ pub(super) struct Maintenance {
 
 impl Lifecycle {
     pub(super) fn schedule_maintenance(&self) -> Result<()> {
-        let Some(ulw) = self.0.ulw.get().filter(|ulw| ulw.can_update()) else {
+        let Some(superkit) = self.0.superkit.get().filter(|superkit| superkit.can_update()) else {
             return Ok(());
         };
         let mut maintenance = self
             .0
             .maintenance
             .lock()
-            .map_err(|_| anyhow::anyhow!("ULW maintenance is unavailable"))?;
+            .map_err(|_| anyhow::anyhow!("Superkit maintenance is unavailable"))?;
         let now = Instant::now();
         if *self.0.closing.borrow()
             || maintenance.next.is_some_and(|next| now < next)
@@ -31,19 +31,19 @@ impl Lifecycle {
         {
             return Ok(());
         }
-        maintenance.next = Some(now + ulw.interval);
+        maintenance.next = Some(now + superkit.interval);
         if let Some(status) = maintenance.status.as_mut() {
             status["updating"] = json!(true);
         }
         let owner = self.clone();
         maintenance.task = Some(tokio::spawn(async move {
-            let Some(ulw) = owner.0.ulw.get() else {
+            let Some(superkit) = owner.0.superkit.get() else {
                 return;
             };
-            let update = ulw.update(&owner.0.config, owner.shutdown_requested()).await;
-            let result = ulw.status();
+            let update = superkit.update(&owner.0.config, owner.shutdown_requested()).await;
+            let result = superkit.status();
             if update.is_err() || result.is_err() {
-                eprintln!("Managed ULW update or status failed; inspect private package state");
+                eprintln!("Managed Superkit update or status failed; inspect private package state");
             }
             match owner.0.maintenance.lock() {
                 Ok(mut maintenance) => {
@@ -53,11 +53,11 @@ impl Lifecycle {
                     if let Some(status) = maintenance.status.as_mut() {
                         status["updating"] = json!(false);
                         if update.is_err() && status["error"].is_null() {
-                            status["error"] = json!("Managed ULW update failed");
+                            status["error"] = json!("Managed Superkit update failed");
                         }
                     }
                 }
-                Err(_) => eprintln!("ULW maintenance state is unavailable"),
+                Err(_) => eprintln!("Superkit maintenance state is unavailable"),
             }
         }));
         Ok(())
@@ -67,14 +67,14 @@ impl Lifecycle {
         let task = match self.0.maintenance.lock() {
             Ok(mut maintenance) => maintenance.task.take(),
             Err(_) => {
-                eprintln!("ULW maintenance state is unavailable");
+                eprintln!("Superkit maintenance state is unavailable");
                 return;
             }
         };
         if let Some(task) = task
             && task.await.is_err()
         {
-            eprintln!("ULW maintenance task did not finish normally");
+            eprintln!("Superkit maintenance task did not finish normally");
         }
     }
 }

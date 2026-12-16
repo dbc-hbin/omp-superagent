@@ -64,7 +64,7 @@ struct Manifest {
 struct Options {
     command: Vec<String>,
     cwd: PathBuf,
-    managed_ulw_path: Option<PathBuf>,
+    managed_superkit_path: Option<PathBuf>,
     #[serde(default)]
     pr_review_only: bool,
     session_file: String,

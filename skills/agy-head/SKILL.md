@@ -64,19 +64,17 @@ Use the **Managed AGY Superkit directory** supplied for this ACP session.
 Read `skills/<name>/SKILL.md` there and resolve links from the containing file.
 Reuse a full procedure already supplied by AGY. Do not look up a project copy,
 assume OMP's `skill://` resolver or require an OMP Host's packaged path list.
-If the required procedure or capability is missing, report the limit. Never
+Report a missing capability only if it affects the requested outcome. Never
 replay the owner's command or claim native activation from a skill read.
 
 - Superstack and native code mode default to on for this AGY conversation.
   `/superstack off` disables only Superstack; `/superstack` restores it. Honor
   one-request overrides only for that request. A toggle alone starts no work.
   Do not persist an OMP branch choice or forward these controls as `workflow`.
-- Follow the plugin rule and `skills/code-mode/SKILL.md`. Use `run_workflow`
-  with `await call_tool(...)` for supported operations, even a single read.
-  Use the native file tool (`read_file` when advertised) for packaged references.
-  Discover actual MCP names and schemas; use `call_mcp_tool` for lazy tools only
-  when advertised. Use direct tools for setup, required interaction or tools
-  absent from the bridge, never to bypass denial. `/code-mode` is optional.
+- Use the managed plugin's native tool policy. The session's Superagent MCP
+  server owns management and memory. Use its advertised tools directly.
+  Do not repeat discovery or repository investigation when placement and the
+  authorized handoff are already clear.
 - AGY owns its slash commands. For `super`, `super-plan`, `super-run`,
   `super-research` or `super-graph`, follow the selected AGY procedure. When
   delegating that workflow to OMP, include `workflow: {name, reason}` in

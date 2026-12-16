@@ -64,13 +64,13 @@ The following upstream history determines the removals:
 
 | Upstream change | Meaning |
 | --- | --- |
-| [7078efa](https://github.com/dbc-hbin/omp-superkit/commit/7078efa1488ae7013665425a002cfffbbe8b312a) | Retired ULW aliases |
+| [7078efa](https://github.com/dbc-hbin/omp-superkit/commit/7078efa1488ae7013665425a002cfffbbe8b312a) | Retired workflow aliases |
 | [362f314](https://github.com/dbc-hbin/omp-superkit/commit/362f31427a1a1c72eda8168473cb1d753ae9e5a1) | Removed legacy OMO workflows |
 | [e4594fe](https://github.com/dbc-hbin/omp-superkit/commit/e4594fe9294b8597f69f8810fc31e08027b49f63) | Removed Super Loop; retained native Plan/Run ownership and standalone Research checkpoints |
 
 There is no Loop-to-Research remapping. A pending stored retired activation is cancelled through the existing transaction and produces a user-facing notice. Already submitted work retains its original native ticket and existing completion recovery. Historical JSON and completed records are not rewritten.
 
-The installer accepts only the `omp-superkit` package ID. A configured retired `omp-ulw` copy is still recognized for exclusion, so removing compatibility cannot accidentally load the retired plugin. Persisted ownership markers and immutable directories retain their existing names; they are storage identities, not active workflow aliases.
+At the time of this review, the installer accepted only the `omp-superkit` package ID. Discovery recognized the retired package only to exclude configured copies. Existing ownership markers and immutable directories retained their names.
 
 The old source-URL equivalence is removed. Automatic updates require the same recorded repository. Existing immutable files are not modified or pruned, including files still referenced by running hosts.
 

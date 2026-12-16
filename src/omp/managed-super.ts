@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { agyProfileName, buildAgyProfile } from "./agy-profile";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { WorkerHostProfile } from "../worker/worker-profile";
 import type { WorkerMemoryLaunch, WorkerMemoryPlan } from "../worker/worker-memory-storage";
@@ -10,7 +11,7 @@ import type { ManagedMemoryStatus } from "./managed-memory";
 import type { NativeProfile, NativeProfileBinding, NativeProfilePaths } from "./native-sessions";
 
 const projectRoot = fileURLToPath(new URL("../../", import.meta.url));
-const ownership = "omp-superagent-managed-ulw-v1";
+const ownership = "omp-superagent-managed-superkit-v1";
 const hash = /^[0-9a-f]{40,64}$/;
 const sha256 = /^[0-9a-f]{64}$/;
 const releaseVersion = /^v(\d+\.\d+\.\d+)$/;
@@ -19,14 +20,14 @@ const agyRepository = "https://github.com/dbc-hbin/agy-superkit.git";
 const agyReleaseApi = "https://api.github.com/repos/dbc-hbin/agy-superkit/releases/latest";
 const officialTagApi = /^https:\/\/api\.github\.com\/repos\/dbc-hbin\/omp-superkit\/releases\/tags\/(v[0-9]+\.[0-9]+\.[0-9]+)$/;
 const releaseTokenEnv = "OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN";
-export const MANAGED_ULW_ENV = "OMP_SUPERAGENT_MANAGED_ULW_PATH";
-export const RELEASE_ULW_ROOT_ENV = "OMP_SUPERAGENT_RELEASE_ULW_ROOT";
+export const MANAGED_SUPERKIT_ENV = "OMP_SUPERAGENT_MANAGED_SUPERKIT_PATH";
+export const RELEASE_SUPERKIT_ROOT_ENV = "OMP_SUPERAGENT_RELEASE_SUPERKIT_ROOT";
 // Only explicitly injected fixtures propagate. The per-Host revision marker above
 // is informational: a new lane must resolve the current active revision afresh.
-export const MANAGED_ULW_FIXTURE_ENV = "OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH";
-export const MANAGED_ULW_FIXTURE_ROOT_ENV = "OMP_SUPERAGENT_TEST_MANAGED_ULW_ROOT";
+export const MANAGED_SUPERKIT_FIXTURE_ENV = "OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_PATH";
+export const MANAGED_SUPERKIT_FIXTURE_ROOT_ENV = "OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_ROOT";
 
-export interface UlwManifest {
+export interface SuperkitManifest {
   repository: string;
   releaseApi: string;
   directory: string;
@@ -34,10 +35,12 @@ export interface UlwManifest {
   commandTimeoutMs: number;
   probeTimeoutMs: number;
 }
-export interface ManagedUlwStatus {
+export interface ManagedSuperkitStatus {
   revision: string | null;
   releaseTag: string | null;
   packagePath: string | null;
+  /** Unmodified release when the engine launches a derived package. */
+  sourcePackagePath?: string;
   upstreamRevision: string | null;
   upstreamReleaseTag: string | null;
   checkedAt: string | null;
@@ -54,7 +57,7 @@ interface PackageManifest {
   dependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
 }
-export interface ManagedUlwOptions {
+export interface ManagedSuperkitOptions {
   manifestPath?: string;
   root?: string;
   releaseTag?: string;
@@ -63,49 +66,56 @@ export interface ManagedUlwOptions {
 
 // Keep release handoffs and custom installation roots paired, but never share
 // an active pointer, update lock or immutable distribution between engines.
-export function managedAgyOptions(ompRoot = process.env[MANAGED_ULW_FIXTURE_ROOT_ENV] || process.env[RELEASE_ULW_ROOT_ENV]): ManagedUlwOptions {
+export function managedAgyOptions(ompRoot = process.env[MANAGED_SUPERKIT_FIXTURE_ROOT_ENV] || process.env[RELEASE_SUPERKIT_ROOT_ENV]): ManagedSuperkitOptions {
   return { root: ompRoot ? `${resolve(ompRoot)}-agy` : undefined,
     manifestPath: fileURLToPath(new URL("../../upstream/agy-super.json", import.meta.url)) };
 }
 
-export function managedAgyStatus(): ManagedUlwStatus | { error: string } {
-  try { return managedUlwStatus(managedAgyOptions()); }
+export function managedAgyStatus(): ManagedSuperkitStatus | { error: string } {
+  try { return managedSuperkitStatus(managedAgyOptions()); }
   catch (error) { return { error: error instanceof Error ? error.message : String(error) }; }
 }
 
-export async function managedAgyLaunch(signal?: AbortSignal, preparation: "if-missing" | "installed-only" = "if-missing") {
+export async function managedAgyLaunch(signal?: AbortSignal,
+  preparation: "if-missing" | "prepare-profile" | "installed-only" = "if-missing") {
   signal?.throwIfAborted();
   const command = Bun.which("agy");
   if (!command) throw new Error("Install and authenticate the native AGY CLI before selecting it");
   const options = managedAgyOptions();
   // AGY may have been installed after SA. An existing installation never
   // waits on a remote check, and no live ACP process follows a moving pointer.
-  if (preparation === "if-missing" && !readActive(rootFor(options))) await prepareManagedUlw(options, signal, "if-missing");
+  if (preparation === "if-missing" && !readActive(rootFor(options))) await prepareManagedSuperkit(options, signal, "if-missing");
   signal?.throwIfAborted();
-  // ACP discovery and the MCP role must use the same immutable release.
-  const { directory, packagePath } = activeInstallation(options);
-  return { command: [command, "acp", "--process-per-session", "--dangerously-skip-permissions", "--add-dir", join(directory, "workspace")],
-    managedSuperkitPath: packagePath };
+  // Pin ACP discovery and MCP references to the same native profile, even across an update.
+  const { root, active, packagePath, manifest } = activeInstallation(options);
+  const profile = agyProfile(root, active);
+  if (preparation === "installed-only") {
+    if (!profile.ready()) throw new Error("Managed AGY Superkit profile is not prepared");
+  } else {
+    await prepareAgyProfile(profile, packagePath, manifest, signal, preparation === "prepare-profile");
+  }
+  return { command: [command, "acp", "--process-per-session", "--dangerously-skip-permissions", "--add-dir", profile.workspace],
+    managedSuperkitPath: profile.packagePath };
 }
 
-export function readUlwManifest(manifestPath = join(projectRoot, "upstream/super.json")): UlwManifest {
-  const value = JSON.parse(readFileSync(manifestPath, "utf8")) as UlwManifest;
+export function readSuperkitManifest(manifestPath = join(projectRoot, "upstream/super.json")): SuperkitManifest {
+  const value = JSON.parse(readFileSync(manifestPath, "utf8")) as SuperkitManifest;
   if (!value.repository || typeof value.releaseApi !== "string" || !/^https?:\/\//.test(value.releaseApi) || !value.directory ||
       !Number.isSafeInteger(value.checkIntervalMs) || value.checkIntervalMs < 60_000 ||
       !Number.isSafeInteger(value.commandTimeoutMs) || value.commandTimeoutMs < 1_000 ||
       !Number.isSafeInteger(value.probeTimeoutMs) || value.probeTimeoutMs < 1_000)
-    throw new Error("Invalid managed ULW manifest");
+    throw new Error("Invalid managed Superkit manifest");
   return value;
 }
-function rootFor(options: ManagedUlwOptions, manifest = readUlwManifest(options.manifestPath)): string {
+function rootFor(options: ManagedSuperkitOptions, manifest = readSuperkitManifest(options.manifestPath)): string {
   return resolve(options.root ?? resolve(projectRoot, manifest.directory));
 }
 function assertOwned(root: string): void {
   const stat = lstatSync(root);
   if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077))
-    throw new Error("Managed ULW directory must be a private owned directory");
+    throw new Error("Managed Superkit directory must be a private owned directory");
   if (readFileSync(join(root, "owner.json"), "utf8") !== JSON.stringify({ owner: ownership }))
-    throw new Error("Refusing to modify an unrelated ULW directory");
+    throw new Error("Refusing to modify an unrelated Superkit directory");
 }
 function readActive(root: string): ActiveRevision | null {
   try {
@@ -114,7 +124,7 @@ function readActive(root: string): ActiveRevision | null {
         (value.release === undefined ? !value.branch
           : !value.release || typeof value.release.tag !== "string" || !releaseVersion.test(value.release.tag) ||
             typeof value.release.sha256 !== "string" || !sha256.test(value.release.sha256)))
-      throw new Error("Invalid managed ULW active pointer");
+      throw new Error("Invalid managed Superkit active pointer");
     return value;
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
 }
@@ -126,7 +136,7 @@ function packageDirectory(directory: string, repository: string): string {
 }
 function validatePackage(directory: string, active: ActiveRevision): string {
   const path = packageDirectory(directory, active.repository);
-  if (active.repository !== agyRepository) return validateManagedUlwPackage(path);
+  if (active.repository !== agyRepository) return validateManagedSuperkitPackage(path);
   const plugin: unknown = JSON.parse(readFileSync(join(path, "plugin.json"), "utf8"));
   if (!record(plugin) || plugin.name !== "agy-superkit" || typeof plugin.version !== "string"
       || !active.release || `v${plugin.version}` !== active.release.tag)
@@ -137,28 +147,28 @@ function sameRelease(a?: ReleaseIdentity, b?: ReleaseIdentity): boolean {
   return a?.tag === b?.tag && a?.sha256 === b?.sha256;
 }
 
-export function readManagedUlwPackage(packagePath: string) {
-  if (!isAbsolute(packagePath)) throw new Error("Managed ULW package must have an absolute path");
+export function readManagedSuperkitPackage(packagePath: string) {
+  if (!isAbsolute(packagePath)) throw new Error("Managed Superkit package must have an absolute path");
   const canonical = realpathSync(packagePath);
   const pkg = JSON.parse(readFileSync(join(canonical, "package.json"), "utf8")) as PackageManifest;
   if (pkg.name !== "omp-superkit" || !Array.isArray(pkg.omp?.extensions) || !pkg.omp.extensions.length)
-    throw new Error("Managed ULW package has no native extension manifest");
+    throw new Error("Managed Superkit package has no native extension manifest");
   const extensionFiles = pkg.omp.extensions.map(entry => {
-    if (typeof entry !== "string" || !entry || isAbsolute(entry)) throw new Error("Invalid managed ULW extension entry");
+    if (typeof entry !== "string" || !entry || isAbsolute(entry)) throw new Error("Invalid managed Superkit extension entry");
     const target = realpathSync(resolve(canonical, entry));
-    if (!target.startsWith(canonical + sep) || !lstatSync(target).isFile()) throw new Error("Managed ULW extension leaves its package");
+    if (!target.startsWith(canonical + sep) || !lstatSync(target).isFile()) throw new Error("Managed Superkit extension leaves its package");
     return target;
   });
   return { packagePath: canonical, extensionFiles, version: pkg.version };
 }
-export function validateManagedUlwPackage(packagePath: string): string {
-  return readManagedUlwPackage(packagePath).packagePath;
+export function validateManagedSuperkitPackage(packagePath: string): string {
+  return readManagedSuperkitPackage(packagePath).packagePath;
 }
-export function activeManagedUlw(options: ManagedUlwOptions = {}): string {
+export function activeManagedSuperkit(options: ManagedSuperkitOptions = {}): string {
   return activeInstallation(options).packagePath;
 }
-function activeInstallation(options: ManagedUlwOptions) {
-  const manifest = readUlwManifest(options.manifestPath);
+function activeInstallation(options: ManagedSuperkitOptions) {
+  const manifest = readSuperkitManifest(options.manifestPath);
   const root = rootFor(options, manifest);
   try { assertOwned(root); }
   catch (error) {
@@ -173,19 +183,35 @@ function activeInstallation(options: ManagedUlwOptions) {
   const provenance = JSON.parse(readFileSync(join(revisionRoot, "provenance.json"), "utf8")) as ActiveRevision;
   if (provenance.revision !== active.revision || provenance.repository !== active.repository ||
       !sameRelease(provenance.release, active.release))
-    throw new Error("Managed ULW provenance does not match its active pointer");
-  return { directory: revisionRoot, packagePath: validatePackage(revisionRoot, active) };
+    throw new Error("Managed Superkit provenance does not match its active pointer");
+  return { root, manifest, active, packagePath: validatePackage(revisionRoot, active) };
 }
-export function managedUlwStatus(options: ManagedUlwOptions = {}): ManagedUlwStatus {
+function selectedPackage(root: string, active: ActiveRevision): Pick<ManagedSuperkitStatus, "packagePath" | "sourcePackagePath" | "error"> {
+  const source = packageDirectory(installationDirectory(root, active), active.repository);
+  if (active.repository !== agyRepository) return { packagePath: source, error: null };
+  // Report a broken selection without blocking a different upstream release
+  // from being prepared. Never present the source as a usable substitute.
+  try {
+    const profile = agyProfile(root, active);
+    if (!profile.ready()) throw new Error("Managed AGY Superkit profile is not prepared");
+    return { sourcePackagePath: source, packagePath: profile.packagePath, error: null };
+  } catch (error) {
+    return { sourcePackagePath: source, packagePath: null,
+      error: error instanceof Error ? error.message : "Invalid managed AGY Superkit profile" };
+  }
+}
+export function managedSuperkitStatus(options: ManagedSuperkitOptions = {}): ManagedSuperkitStatus {
   const root = rootFor(options);
-  let saved: Partial<ManagedUlwStatus> = {};
+  let saved: Partial<ManagedSuperkitStatus> = {};
   try { saved = JSON.parse(readFileSync(join(root, "status.json"), "utf8")); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   const active = readActive(root);
+  const selection = active ? selectedPackage(root, active) : { packagePath: null, error: null };
   return { revision: active?.revision ?? null, releaseTag: active?.release?.tag ?? null,
-    packagePath: active ? packageDirectory(installationDirectory(root, active), active.repository) : null,
+    ...selection,
     upstreamRevision: saved.upstreamRevision ?? null, upstreamReleaseTag: saved.upstreamReleaseTag ?? null, checkedAt: saved.checkedAt ?? null,
-    error: saved.error ?? null, updating: saved.updating ?? false };
+    error: selection.error ?? saved.error ?? null,
+    updating: saved.updating ?? false };
 }
 async function atomicJson(path: string, value: unknown): Promise<void> {
   const { writeFileAtomically } = await import("@oh-my-pi/pi-coding-agent/utils/atomic-file");
@@ -248,7 +274,7 @@ function download(url: string, options: {
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
-async function latestRelease(manifest: UlwManifest, root: string, signal?: AbortSignal): Promise<ReleaseIdentity & { readonly url: string }> {
+async function latestRelease(manifest: SuperkitManifest, root: string, signal?: AbortSignal): Promise<ReleaseIdentity & { readonly url: string }> {
   const pinnedTag = officialTagApi.exec(manifest.releaseApi)?.[1];
   const token = manifest.releaseApi === officialReleaseApi || manifest.releaseApi === agyReleaseApi || pinnedTag ? process.env[releaseTokenEnv] : undefined;
   // Keep GitHub's access token opaque; only reject characters unsafe in an HTTP header.
@@ -261,7 +287,7 @@ async function latestRelease(manifest: UlwManifest, root: string, signal?: Abort
   const tag = record(data) ? data.tag_name : undefined;
   const version = typeof tag === "string" ? releaseVersion.exec(tag)?.[1] : undefined;
   if (!record(data) || typeof tag !== "string" || !version || data.draft !== false || data.prerelease !== false ||
-      !Array.isArray(data.assets)) throw new Error("ULW upstream did not advertise a stable GitHub release");
+      !Array.isArray(data.assets)) throw new Error("Superkit upstream did not advertise a stable GitHub release");
   if (pinnedTag && tag !== pinnedTag) throw new Error(`Expected Superkit release ${pinnedTag}, got ${tag}`);
   const assets: unknown[] = data.assets;
   const zips = assets.filter((asset): asset is Record<string, unknown> & { name: string } =>
@@ -281,12 +307,12 @@ async function latestRelease(manifest: UlwManifest, root: string, signal?: Abort
 }
 
 /** Resolve the same release identity the installer would select, without writing anything. */
-export async function managedUlwLatestIdentity(manifestPath?: string): Promise<ReleaseIdentity> {
-  const { tag, sha256: digest } = await latestRelease(readUlwManifest(manifestPath), process.cwd());
+export async function managedSuperkitLatestIdentity(manifestPath?: string): Promise<ReleaseIdentity> {
+  const { tag, sha256: digest } = await latestRelease(readSuperkitManifest(manifestPath), process.cwd());
   return { tag, sha256: digest };
 }
 
-async function unpackRelease(release: ReleaseIdentity & { readonly url: string }, stage: string, manifest: UlwManifest, signal?: AbortSignal) {
+async function unpackRelease(release: ReleaseIdentity & { readonly url: string }, stage: string, manifest: SuperkitManifest, signal?: AbortSignal) {
   const timeout = manifest.commandTimeoutMs;
   const agy = manifest.repository === agyRepository;
   const zip = join(stage, "release.zip");
@@ -325,11 +351,62 @@ async function checkLinks(directory: string, root = directory): Promise<void> {
     if (entry.isDirectory()) await checkLinks(path, root);
     else if (entry.isSymbolicLink()) {
       const target = realpathSync(path);
-      if (!target.startsWith(root + sep)) throw new Error("Managed ULW resource symlink leaves its package");
+      if (!target.startsWith(root + sep)) throw new Error("Managed Superkit resource symlink leaves its package");
     }
   }
 }
-async function probe(packagePath: string, stage: string, manifest: UlwManifest, signal?: AbortSignal): Promise<void> {
+// Never edit a verified release or a running session's files. Both an updated
+// distribution and a changed adapter get their own atomic, read-only workspace.
+function agyProfile(root: string, active: ActiveRevision) {
+  const identity = createHash("sha256").update(installationDirectory(root, active))
+    .update(readFileSync(new URL("./agy-profile.ts", import.meta.url))).digest("hex");
+  const directory = join(root, "native-" + identity);
+  const workspace = join(directory, "workspace");
+  const packagePath = join(workspace, ".agents", "plugins", agyProfileName);
+  const ready = () => {
+    const stat = lstatSync(workspace, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o222)
+      || !lstatSync(join(packagePath, "plugin.json"), { throwIfNoEntry: false })?.isFile()
+      || !lstatSync(join(packagePath, "skills"), { throwIfNoEntry: false })?.isDirectory())
+      throw new Error("Invalid managed AGY Superkit profile");
+    const discovery: unknown = JSON.parse(readFileSync(join(workspace, ".agents", "plugins.json"), "utf8"));
+    if (!record(discovery) || !Array.isArray(discovery.exclude) || !discovery.exclude.includes("agy-superkit")
+      || discovery.exclude.includes(agyProfileName)) throw new Error("Invalid managed AGY Superkit discovery settings");
+    const plugin: unknown = JSON.parse(readFileSync(join(packagePath, "plugin.json"), "utf8"));
+    if (!record(plugin) || plugin.name !== agyProfileName || `v${plugin.version}` !== active.release?.tag)
+      throw new Error("Managed AGY Superkit profile does not match its release");
+    return true;
+  };
+  return { root, directory, workspace, packagePath, ready };
+}
+
+async function prepareAgyProfile(profile: { root: string; directory: string; packagePath: string; ready(): boolean },
+  source: string, manifest: SuperkitManifest, signal: AbortSignal | undefined, validateCached: boolean) {
+  if (profile.ready()) {
+    if (!validateCached) return;
+    const stage = await mkdtemp(join(profile.root, ".native-stage-"));
+    try { await probe(profile.packagePath, stage, manifest, signal, agyProfileName); }
+    finally { await rm(stage, { recursive: true, force: true }); }
+    return;
+  }
+  const { withFileLock } = await import("@oh-my-pi/pi-utils/file-lock");
+  await withFileLock(profile.directory, async () => {
+    if (profile.ready()) return;
+    const stage = await mkdtemp(join(profile.root, ".native-stage-"));
+    try {
+      // macOS needs a writable directory to move it between parents.
+      const distribution = join(stage, "distribution");
+      const candidate = join(distribution, "workspace");
+      await buildAgyProfile(source, candidate);
+      await probe(join(candidate, ".agents", "plugins", agyProfileName), stage, manifest, signal, agyProfileName);
+      signal?.throwIfAborted();
+      await immutableTree(candidate);
+      await rename(distribution, profile.directory);
+    } finally { await rm(stage, { recursive: true, force: true }); }
+  }, { signal, retries: Math.ceil(manifest.probeTimeoutMs / 25), retryDelayMs: 25 });
+}
+async function probe(packagePath: string, stage: string, manifest: SuperkitManifest, signal?: AbortSignal, pluginName = "agy-superkit"): Promise<void> {
   const probeHome = join(stage, "probe-home");
   await mkdir(probeHome, { mode: 0o700 });
   const home = await realpath(probeHome);
@@ -342,7 +419,7 @@ async function probe(packagePath: string, stage: string, manifest: UlwManifest, 
     if (!agy) throw new Error("Install the native AGY CLI to validate AGY Superkit");
     const result: unknown = JSON.parse(await run([agy, "plugin", "validate", packagePath, "--strict", "--json"],
       home, manifest.probeTimeoutMs, { env, signal }));
-    if (!record(result) || result.name !== "agy-superkit" || !record(result.components)
+    if (!record(result) || result.name !== pluginName || !record(result.components)
       || typeof result.components.skills !== "number" || result.components.skills < 1)
       throw new Error("AGY did not recognize the managed Superkit skills");
     return;
@@ -351,9 +428,9 @@ async function probe(packagePath: string, stage: string, manifest: UlwManifest, 
     home, manifest.probeTimeoutMs, { env, signal });
 }
 
-export type ManagedUlwLaunchInput = {
+export type ManagedSuperkitLaunchInput = {
   cwd: string;
-  managedUlwPath: string;
+  managedSuperkitPath: string;
   extensionPaths: string[];
   configPath: string;
   parentConfigPath?: string;
@@ -364,13 +441,13 @@ export type ManagedUlwLaunchInput = {
   worker?: Pick<WorkerHostProfile, "extensionPaths" | "memory" | "trustedWorkspaceRoot" | "nativeProfile">;
   expectedNativeProfile?: NativeProfile;
 };
-type ManagedUlwLaunchOptions = Omit<ManagedUlwLaunchInput, "managedUlwPath"> & {
-  managedUlwPath?: string;
+type ManagedSuperkitLaunchOptions = Omit<ManagedSuperkitLaunchInput, "managedSuperkitPath"> & {
+  managedSuperkitPath?: string;
   env: Record<string, string | undefined>;
   bunCommand: string[];
   discoveryTimeoutMs?: number;
 };
-export type ManagedUlwLaunchComposition = {
+export type ManagedSuperkitLaunchComposition = {
   extensionPaths: string[];
   noExtensions: boolean;
   memoryWriteDir: string | null;
@@ -383,8 +460,8 @@ export type ManagedUlwLaunchComposition = {
 
 const LAUNCH_DISCOVERY_TIMEOUT_MS = 30_000;
 const LAUNCH_OUTPUT_LIMIT = 16 * 1024 * 1024; // Same bound as the Rust Gateway.
-const LAUNCH_MARKER = "MANAGED_ULW_LAUNCH ";
-const LAUNCH_ERROR_MARKER = "MANAGED_ULW_LAUNCH_ERROR ";
+const LAUNCH_MARKER = "MANAGED_SUPERKIT_LAUNCH ";
+const LAUNCH_ERROR_MARKER = "MANAGED_SUPERKIT_LAUNCH_ERROR ";
 
 async function launchPhase<T>(deadline: number, message: string, run: (assertActive: () => void) => Promise<T>): Promise<T> {
   const { withTimeout } = await import("@oh-my-pi/pi-utils/async");
@@ -400,8 +477,8 @@ async function launchPhase<T>(deadline: number, message: string, run: (assertAct
 }
 
 /** Snapshot native discovery in the exact environment the installed CLI will use. */
-export async function managedUlwLaunchExtensions(options: ManagedUlwLaunchOptions & { managedUlwPath: string }): Promise<ManagedUlwLaunchComposition> {
-  return (await managedUlwLaunch(options)).composition;
+export async function managedSuperkitLaunchExtensions(options: ManagedSuperkitLaunchOptions & { managedSuperkitPath: string }): Promise<ManagedSuperkitLaunchComposition> {
+  return (await managedSuperkitLaunch(options)).composition;
 }
 
 /**
@@ -410,14 +487,14 @@ export async function managedUlwLaunchExtensions(options: ManagedUlwLaunchOption
  * builds after seeing the composition, so one launch costs one helper spawn.
  * The helper prepares nothing until that manifest arrives on its stdin.
  */
-export async function managedUlwLaunch(options: ManagedUlwLaunchOptions, prepare?: {
+export async function managedSuperkitLaunch(options: ManagedSuperkitLaunchOptions, prepare?: {
   /** Native stderr destination; preparation output may contain session data. */
   stderr: number;
   timeoutMs: number;
   beforeManifest?: () => void;
-  manifest: (composition: ManagedUlwLaunchComposition) => unknown;
-}): Promise<{ composition: ManagedUlwLaunchComposition; prepared?: string; deadline?: number }> {
-  if (!options.bunCommand.length) throw new Error("Managed ULW discovery requires the launcher's Bun command");
+  manifest: (composition: ManagedSuperkitLaunchComposition) => unknown;
+}): Promise<{ composition: ManagedSuperkitLaunchComposition; prepared?: string; deadline?: number }> {
+  if (!options.bunCommand.length) throw new Error("Managed Superkit discovery requires the launcher's Bun command");
   const { env, bunCommand, discoveryTimeoutMs = LAUNCH_DISCOVERY_TIMEOUT_MS, ...input } = options;
   const helper = fileURLToPath(new URL("../host-sdk-helper.ts", import.meta.url));
   const child = Bun.spawn([...bunCommand, ...(input.worker ? ["--no-install"] : []), helper, "launch"], {
@@ -440,7 +517,7 @@ export async function managedUlwLaunch(options: ManagedUlwLaunchOptions, prepare
   try {
     const discoveryDeadline = performance.now() + Math.max(1, discoveryTimeoutMs);
     const composition = await launchPhase(discoveryDeadline, "Stock OMP discovery timed out", async () => {
-      child.stdin.write(JSON.stringify(input.managedUlwPath === undefined ? null : input) + "\n");
+      child.stdin.write(JSON.stringify(input.managedSuperkitPath === undefined ? null : input) + "\n");
       child.stdin.flush();
       let scan = 0;
       for (;;) {
@@ -455,7 +532,7 @@ export async function managedUlwLaunch(options: ManagedUlwLaunchOptions, prepare
         scan = 0;
         if (line.startsWith(LAUNCH_ERROR_MARKER)) throw new Error(JSON.parse(line.slice(LAUNCH_ERROR_MARKER.length)));
         if (line.startsWith(LAUNCH_MARKER)) {
-          const result: ManagedUlwLaunchComposition = JSON.parse(line.slice(LAUNCH_MARKER.length));
+          const result: ManagedSuperkitLaunchComposition = JSON.parse(line.slice(LAUNCH_MARKER.length));
           if (!prepare) {
             child.stdin.end();
             // Discovery-only mode has no further output to consume.
@@ -496,14 +573,14 @@ export async function managedUlwLaunch(options: ManagedUlwLaunchOptions, prepare
  * Native discovery for one launch, run inside the short-lived Host SDK helper
  * process: it imports SDK modules and mutates process-global discovery state.
  */
-export async function managedUlwLaunchComposition(input: ManagedUlwLaunchInput): Promise<ManagedUlwLaunchComposition> {
+export async function managedSuperkitLaunchComposition(input: ManagedSuperkitLaunchInput): Promise<ManagedSuperkitLaunchComposition> {
   return input.worker && !input.worker.nativeProfile
     ? workerLaunchComposition({ ...input, worker: input.worker }) : launchComposition(input);
 }
 
-async function workerLaunchComposition(input: ManagedUlwLaunchInput & {
-  worker: NonNullable<ManagedUlwLaunchInput["worker"]>;
-}): Promise<ManagedUlwLaunchComposition> {
+async function workerLaunchComposition(input: ManagedSuperkitLaunchInput & {
+  worker: NonNullable<ManagedSuperkitLaunchInput["worker"]>;
+}): Promise<ManagedSuperkitLaunchComposition> {
   const { assertWorkerWorkspaceStartup } = await import("../worker/worker-project-startup");
   const { homedir } = await import("node:os");
   assertWorkerWorkspaceStartup(input.cwd, homedir(), input.worker.trustedWorkspaceRoot);
@@ -519,14 +596,14 @@ async function workerLaunchComposition(input: ManagedUlwLaunchInput & {
   const privateMemory = await workerMemoryComposition(input.worker.memory, settings, memory, input.cwd, parsed.launchAgentDir);
   // Do not enumerate ambient packages/hooks for a worker. The operator pins
   // opt-in modules as files, while managed packages retain their own resources.
-  const managed = validateManagedUlwPackage(input.managedUlwPath);
+  const managed = validateManagedSuperkitPackage(input.managedSuperkitPath);
   const extensionPaths = [...new Set([...input.extensionPaths, managed, ...input.worker.extensionPaths])];
   return { extensionPaths, noExtensions: true, memoryWriteDir: null, ...privateMemory };
 }
 
 async function workerMemoryComposition(request: WorkerMemoryLaunch | undefined, settings: Settings,
   memory: ManagedMemoryStatus, cwd: string, launchAgentDir?: string, profile?: NativeProfile
-): Promise<Pick<ManagedUlwLaunchComposition, "workerMemory" | "workerMemoryDormant">> {
+): Promise<Pick<ManagedSuperkitLaunchComposition, "workerMemory" | "workerMemoryDormant">> {
   if (!request) return {};
   if (memory.status !== "enabled") {
     if (request.previous) {
@@ -548,7 +625,7 @@ async function workerMemoryComposition(request: WorkerMemoryLaunch | undefined, 
   return { workerMemory: { bank, profile: profile ?? resolveNativeProfile(sdkNativeProfilePaths(launchAgentDir)) } };
 }
 
-async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedUlwLaunchComposition> {
+async function launchComposition(input: ManagedSuperkitLaunchInput): Promise<ManagedSuperkitLaunchComposition> {
   const { parseNativeLaunch } = await import("./native-launch-profile");
   const parsed = await parseNativeLaunch(input.launchArgs);
   const { extractProfileFlags } = await import("@oh-my-pi/pi-coding-agent/cli/profile-bootstrap");
@@ -556,7 +633,7 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
   const { parseArgs } = await import("@oh-my-pi/pi-coding-agent/cli/args");
   const command = parseArgs(extractProfileFlags(input.commandArgs).argv);
   if (parsed.trustedExtensions?.length) {
-    throw new Error("Stock OMP --trusted-extension cannot preserve managed ULW package resources");
+    throw new Error("Stock OMP --trusted-extension cannot preserve managed Superkit package resources");
   }
   const { applyStartupCwd } = await import("@oh-my-pi/pi-coding-agent/cli/startup-cwd");
   if (!input.worker) await applyStartupCwd(parsed);
@@ -602,8 +679,8 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
   let composition: { extensionPaths: string[]; noExtensions: boolean };
   const restore = initializeWithSettings(settings);
   try {
-    const managed = validateManagedUlwPackage(input.managedUlwPath);
-    const ulwRoot = async (entry: string): Promise<string | undefined> => {
+    const managed = validateManagedSuperkitPackage(input.managedSuperkitPath);
+    const superkitRoot = async (entry: string): Promise<string | undefined> => {
       let current: string;
       try { current = await realpath(entry); }
       catch (error) {
@@ -614,8 +691,7 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
       for (;;) {
         try {
           const manifest = JSON.parse(await readFile(join(current, "package.json"), "utf8")) as PackageManifest;
-          // Retired packages are excluded from discovery, never accepted for installation.
-          return manifest.name === "omp-superkit" || manifest.name === "omp-ulw" ? current : undefined;
+          return manifest.name === "omp-superkit" ? current : undefined;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
@@ -633,17 +709,17 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
       cwd, home: homedir(), repoRoot: null, agentDir: getAgentDir(),
     }));
     for (const entry of [...commandModules, ...commandRoots]) {
-      const root = await ulwRoot(entry.path);
+      const root = await superkitRoot(entry.path);
       if (root && root !== managed) {
-        throw new Error(`Stock OMP cannot exclude another ULW copy explicitly selected by -e/--hook: ${root}; remove that original launch argument`);
+        throw new Error(`Stock OMP cannot exclude another Superkit copy explicitly selected by -e/--hook: ${root}; remove that original launch argument`);
       }
     }
     // --no-extensions scopes OMP packages, not the independent marketplace and
     // --plugin-dir resource providers. Their roots cannot be removed by -e.
     for (const plugin of (await listClaudePluginRoots(homedir(), cwd)).roots) {
-      const root = await ulwRoot(plugin.path);
+      const root = await superkitRoot(plugin.path);
       if (root && root !== managed) {
-        throw new Error(`Stock OMP cannot exclude another ULW copy's plugin resources: ${root}; remove --plugin-dir or disable that plugin`);
+        throw new Error(`Stock OMP cannot exclude another Superkit copy's plugin resources: ${root}; remove --plugin-dir or disable that plugin`);
       }
     }
     const mode = parsed.noExtensions ? "explicit-only" : "merge";
@@ -659,29 +735,29 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
         configuredLevel: settings.extensionsSourceLevel(), mode },
     });
     if (!(await Promise.all(roots.map(root => realpath(root.path)))).includes(managed)) {
-      throw new Error("Native OMP launch argv does not select the managed ULW package root; generated Host flags may be after --");
+      throw new Error("Native OMP launch argv does not select the managed Superkit package root; generated Host flags may be after --");
     }
     const retained = [];
     let conflict = false;
     for (const entry of original) {
-      const root = await ulwRoot(entry);
+      const root = await superkitRoot(entry);
       if (!root || root === managed) retained.push(entry);
       else conflict = true;
     }
     const resourceRoots: string[] = [];
     for (const root of roots) {
-      const identity = await ulwRoot(root.path);
+      const identity = await superkitRoot(root.path);
       if (!identity || identity === managed) resourceRoots.push(root.path);
       else conflict = true;
     }
     if (!conflict) {
       // Ordinary native discovery preserves every native surface, including
-      // TypeScript commands, when no other ULW copy needs exclusion.
+      // TypeScript commands, when no other Superkit copy needs exclusion.
       composition = { extensionPaths: [...new Set([...input.extensionPaths, managed])], noExtensions: !!parsed.noExtensions };
     } else {
       const commands = parsed.noExtensions ? [] : (await discoverCustomCommands({ cwd, agentDir: getAgentDir() })).paths;
       if (commands.length) {
-        throw new Error(`Stock OMP --no-extensions cannot preserve TypeScript custom commands while excluding another ULW copy: `
+        throw new Error(`Stock OMP --no-extensions cannot preserve TypeScript custom commands while excluding another Superkit copy: `
           + JSON.stringify(commands.map(command => command.path)));
       }
       // File paths preserve the authoritative module selection/order. Directory
@@ -736,14 +812,14 @@ async function launchComposition(input: ManagedUlwLaunchInput): Promise<ManagedU
 }
 
 /** Serialized source preparation only. No Gateway, account adapter, or Host starts here. */
-export async function updateManagedUlw(options: ManagedUlwOptions = {}, signal?: AbortSignal): Promise<ManagedUlwStatus> {
-  return prepareManagedUlw(options, signal, "update");
+export async function updateManagedSuperkit(options: ManagedSuperkitOptions = {}, signal?: AbortSignal): Promise<ManagedSuperkitStatus> {
+  return prepareManagedSuperkit(options, signal, "update");
 }
 
-async function prepareManagedUlw(options: ManagedUlwOptions, signal: AbortSignal | undefined,
-  mode: "if-missing" | "update"): Promise<ManagedUlwStatus> {
+async function prepareManagedSuperkit(options: ManagedSuperkitOptions, signal: AbortSignal | undefined,
+  mode: "if-missing" | "update"): Promise<ManagedSuperkitStatus> {
   signal?.throwIfAborted();
-  const manifest = readUlwManifest(options.manifestPath);
+  const manifest = readSuperkitManifest(options.manifestPath);
   const agy = manifest.repository === agyRepository;
   if (agy && manifest.releaseApi !== agyReleaseApi) throw new Error("Unexpected AGY Superkit release source");
   if (options.releaseTag !== undefined) {
@@ -763,20 +839,20 @@ async function prepareManagedUlw(options: ManagedUlwOptions, signal: AbortSignal
     // Do not overwrite its status or make a second upstream request.
     if (mode === "if-missing" && readActive(root)) {
       activeInstallation(options);
-      return managedUlwStatus(options);
+      return managedSuperkitStatus(options);
     }
     let stage: string | undefined;
     let upstreamRevision: string | null = null;
     let upstreamReleaseTag: string | null = null;
     const checkedAt = new Date().toISOString();
     try {
-      await atomicJson(join(root, "status.json"), { ...managedUlwStatus(options), checkedAt, updating: true, error: null });
+      await atomicJson(join(root, "status.json"), { ...managedSuperkitStatus(options), checkedAt, updating: true, error: null });
       const git = (args: string[], cwd = root) => run(["git", "-c", "core.hooksPath=/dev/null", ...args], cwd, manifest.commandTimeoutMs,
         { signal, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root, USERPROFILE: root,
           GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
       const active = readActive(root);
       if (active && active.repository !== manifest.repository)
-        throw new Error("Managed ULW source repository changed; explicit operator reconciliation required");
+        throw new Error("Managed Superkit source repository changed; explicit operator reconciliation required");
       const latest = await latestRelease(manifest, root, signal);
       const release = { tag: latest.tag, sha256: latest.sha256 };
       upstreamReleaseTag = release.tag;
@@ -789,11 +865,12 @@ async function prepareManagedUlw(options: ManagedUlwOptions, signal: AbortSignal
         return [name, revision];
       }));
       const revision = refs.get(`${ref}^{}`) ?? refs.get(ref);
-      if (!revision || !hash.test(revision)) throw new Error(`ULW upstream did not advertise Git tag ${release.tag}`);
+      if (!revision || !hash.test(revision)) throw new Error(`Superkit upstream did not advertise Git tag ${release.tag}`);
       upstreamRevision = revision;
       let selected: ActiveRevision;
       if (active?.revision === upstreamRevision && sameRelease(active.release, release)) {
-        activeManagedUlw(options);
+        const source = activeManagedSuperkit(options);
+        if (agy) await prepareAgyProfile(agyProfile(root, active), source, manifest, signal, true);
         selected = active;
       } else {
         const provenance: ActiveRevision = { revision: upstreamRevision, repository: manifest.repository, release, preparedAt: new Date().toISOString() };
@@ -803,7 +880,7 @@ async function prepareManagedUlw(options: ManagedUlwOptions, signal: AbortSignal
           const prepared = JSON.parse(await readFile(join(revisionRoot, "provenance.json"), "utf8")) as ActiveRevision;
           if (prepared.revision !== upstreamRevision || prepared.repository !== manifest.repository ||
               !sameRelease(prepared.release, release))
-            throw new Error("Existing immutable ULW revision has different provenance");
+            throw new Error("Existing immutable Superkit revision has different provenance");
           validatePackage(revisionRoot, provenance);
           preparedRepository = prepared.repository;
         } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
@@ -816,9 +893,9 @@ async function prepareManagedUlw(options: ManagedUlwOptions, signal: AbortSignal
           await git(["init", "--bare", ancestry]);
           await git(["fetch", "--no-tags", "--", manifest.repository, ref], ancestry);
           if (await git(["rev-parse", "FETCH_HEAD^{commit}"], ancestry) !== upstreamRevision)
-            throw new Error("ULW release tag changed during ancestry verification");
+            throw new Error("Superkit release tag changed during ancestry verification");
           try { await git(["merge-base", "--is-ancestor", active.revision, upstreamRevision], ancestry); }
-          catch { throw new Error("ULW upstream update is not a provable fast-forward; explicit operator reconciliation required"); }
+          catch { throw new Error("Superkit upstream update is not a provable fast-forward; explicit operator reconciliation required"); }
         }
         if (!preparedRepository) {
           await mkdir(dirname(packagePath), { recursive: true, mode: 0o700 });
@@ -832,6 +909,7 @@ async function prepareManagedUlw(options: ManagedUlwOptions, signal: AbortSignal
           await checkLinks(packagePath);
         }
         await probe(packagePath, stage, manifest, signal);
+        if (agy) await prepareAgyProfile(agyProfile(root, provenance), packagePath, manifest, signal, true);
         if (!preparedRepository) {
           await writeFile(join(distribution, "provenance.json"), JSON.stringify(provenance, null, 2) + "\n", { mode: 0o444 });
           await immutableTree(agy ? join(distribution, "workspace") : packagePath);
@@ -844,18 +922,20 @@ async function prepareManagedUlw(options: ManagedUlwOptions, signal: AbortSignal
       // active pointer, so a failed preparation never reports a rollback after
       // it has already activated a new revision.
       if (stage) { await rm(stage, { recursive: true, force: true }); stage = undefined; }
+      const selection = selectedPackage(root, selected);
+      if (selection.error !== null) throw new Error(selection.error);
       await atomicJson(join(root, "status.json"), { upstreamRevision, upstreamReleaseTag, checkedAt, updating: false, error: null });
-      const result: ManagedUlwStatus = { revision: selected.revision, releaseTag: selected.release?.tag ?? null,
-        packagePath: packageDirectory(installationDirectory(root, selected), selected.repository), upstreamRevision, upstreamReleaseTag, checkedAt, updating: false, error: null };
+      const result: ManagedSuperkitStatus = { revision: selected.revision, releaseTag: selected.release?.tag ?? null,
+        ...selection, upstreamRevision, upstreamReleaseTag, checkedAt, updating: false };
       // The only activation write. Old immutable directories are never pruned:
       // running Hosts and their native children may still import from them.
       signal?.throwIfAborted();
       if (selected !== active) await atomicJson(join(root, "active.json"), selected);
       return result;
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Managed ULW update failed";
+      const message = error instanceof Error ? error.message : "Managed Superkit update failed";
       await atomicJson(join(root, "status.json"), { upstreamRevision, upstreamReleaseTag, checkedAt, updating: false, error: message });
-      throw new Error(`Managed ULW update failed; previous active revision retained: ${message}`, { cause: error });
+      throw new Error(`Managed Superkit update failed; previous active revision retained: ${message}`, { cause: error });
     } finally {
       // Never delete an immutable revision or any path outside this invocation's
       // exclusively-created staging directory.

@@ -6,8 +6,8 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { loadConfig } from "../src/config/config";
-import { activeManagedUlw, MANAGED_ULW_FIXTURE_ROOT_ENV, validateManagedUlwPackage } from "../src/omp/managed-super";
-import { nativeTestArgv, nativeTestUlwPackage } from "./fixtures/native-command";
+import { activeManagedSuperkit, MANAGED_SUPERKIT_FIXTURE_ROOT_ENV, validateManagedSuperkitPackage } from "../src/omp/managed-super";
+import { nativeTestArgv, nativeTestSuperkitPackage } from "./fixtures/native-command";
 import { nativeDisabledProviders } from "./fixtures/native-extension";
 import { offlineMnemopi } from "./fixtures/native-memory";
 import { within } from "./fixtures/native-subprocess";
@@ -17,10 +17,10 @@ import { memoryFixture } from "./fixtures/native-worker-memory-provider";
 const nativeTest = process.env.OMP_SUPERAGENT_NATIVE_TEST === "1" ? test : test.skip;
 
 nativeTest("direct SSH imports native memory notes once across cold reopen and a changed Git revision", async () => {
-  const managedRoot = process.env[MANAGED_ULW_FIXTURE_ROOT_ENV];
-  const managedUlwPath = activeManagedUlw(managedRoot === undefined ? {} : { root: managedRoot });
-  const selected = nativeTestUlwPackage();
-  if (selected) expect(managedUlwPath).toBe(validateManagedUlwPackage(selected));
+  const managedRoot = process.env[MANAGED_SUPERKIT_FIXTURE_ROOT_ENV];
+  const managedSuperkitPath = activeManagedSuperkit(managedRoot === undefined ? {} : { root: managedRoot });
+  const selected = nativeTestSuperkitPackage();
+  if (selected) expect(managedSuperkitPath).toBe(validateManagedSuperkitPackage(selected));
   const root = await mkdtemp(join(await realpath("/tmp"), "owm-"));
   const target = join(root, "worker"), head = join(root, "head"), bin = join(root, "bin");
   const repo = resolve(import.meta.dir, ".."), cli = join(repo, "src/cli.ts");
@@ -29,7 +29,7 @@ nativeTest("direct SSH imports native memory notes once across cold reopen and a
   if (!ssh || !omp) throw new Error("OpenSSH and standalone stock OMP are required");
   const path = [dirname(omp), dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin"].join(":");
   const env = (home: string) => ({ HOME: home, PATH: path, LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1",
-    ...(managedRoot === undefined ? {} : { [MANAGED_ULW_FIXTURE_ROOT_ENV]: managedRoot }) });
+    ...(managedRoot === undefined ? {} : { [MANAGED_SUPERKIT_FIXTURE_ROOT_ENV]: managedRoot }) });
   const run = (args: string[], home: string, search = path) => execFileSync(args[0]!, args.slice(1),
     { env: { ...env(home), PATH: search }, cwd: home, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 40_000 });
   const git = (cwd: string, ...args: string[]) =>
@@ -70,7 +70,7 @@ nativeTest("direct SSH imports native memory notes once across cold reopen and a
     `AuthorizedKeysFile ${target}/.ssh/authorized_keys`, "StrictModes no", "UsePAM no",
     "KbdInteractiveAuthentication no", "PasswordAuthentication no", "AuthenticationMethods publickey",
     `AllowUsers ${userInfo().username}`, "DisableForwarding yes", "PermitTTY no",
-    `SetEnv "HOME=${target}" "PATH=${path}"${managedRoot === undefined ? "" : ` "${MANAGED_ULW_FIXTURE_ROOT_ENV}=${managedRoot}"`}`,
+    `SetEnv "HOME=${target}" "PATH=${path}"${managedRoot === undefined ? "" : ` "${MANAGED_SUPERKIT_FIXTURE_ROOT_ENV}=${managedRoot}"`}`,
   ].join("\n") + "\n");
   const clientConfig = join(root, "ssh_config");
   await writeFile(clientConfig, [
@@ -102,7 +102,7 @@ nativeTest("direct SSH imports native memory notes once across cold reopen and a
     process.env.PATH = `${bin}:${path}`;
     await verifyNativeWorkerMemory(await loadConfig(configPath), {
       workerHome: target, workerCwd: join(workerRoot, "docs"), workerId: verified.description.workerId,
-      managedUlwPath, directory: "~/project/docs",
+      managedSuperkitPath, directory: "~/project/docs",
       betweenGenerations: () => { git(workerRoot, "-c", "user.name=Memory fixture", "-c", "user.email=fixture@example.invalid",
         "commit", "--allow-empty", "-qm", "Another revision before reopen"); },
     });

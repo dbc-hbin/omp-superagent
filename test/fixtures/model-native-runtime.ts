@@ -11,10 +11,10 @@ import { nativeReply, nativeThinkingLevel } from "../../src/runtime/native-frame
 import { Store } from "../../src/storage/store";
 import { nativeDisabledProviders } from "./native-extension";
 import { modelFixtureModels } from "./model-selection-extension";
-import { nativeTestUlwPackage } from "./native-command";
+import { nativeTestSuperkitPackage } from "./native-command";
 import { requestIds } from "./native-request-envelope";
 import { offlineMnemopi } from "./native-memory";
-import { fixtureManagedUlw, nativeProcessAlive, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./native-subprocess";
+import { fixtureManagedSuperkit, nativeProcessAlive, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./native-subprocess";
 import { waitForFixtureProcessExit } from "./host-fixture-processes";
 import { RecordingMessenger as NativeMessenger } from "./recording-messenger";
 
@@ -36,7 +36,7 @@ export class RecordingMessenger extends NativeMessenger {
 
 export async function nativeRuntime(): Promise<void> {
   const { command: nativeCommand, root, env: baseEnv, agentDir: agent } = await nativeRuntimeFixture("osr-");
-  const managedUlwPath = nativeTestUlwPackage() ?? fixtureManagedUlw;
+  const managedSuperkitPath = nativeTestSuperkitPackage() ?? fixtureManagedSuperkit;
   const provider = path.join(import.meta.dir, "model-selection-extension.ts");
   const headCwd = path.join(root, "head"), laneCwd = path.join(root, "topic");
   for (const directory of [headCwd, laneCwd]) privateDirectory(directory);
@@ -45,7 +45,7 @@ export async function nativeRuntime(): Promise<void> {
   const settings = JSON.stringify({ ...offlineMnemopi, disabledProviders: nativeDisabledProviders,
     modelRoles: { default: `${mainModel.provider}/${mainModel.id}` } });
   await writeNativeSettings(agent, settings, "providers: {}\n");
-  const env = { ...baseEnv, OMP_SUPERAGENT_TEST_MANAGED_ULW_PATH: managedUlwPath };
+  const env = { ...baseEnv, OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_PATH: managedSuperkitPath };
   const command = [...nativeCommand, "-e", path.join(import.meta.dir, "native-extension.ts")];
   const config: Config = {
     path: path.join(root, "superagent.json"), stateDir: root, headCwd, command,
@@ -55,13 +55,13 @@ export async function nativeRuntime(): Promise<void> {
   await fs.writeFile(config.path, JSON.stringify(config), { mode: 0o600 });
   const mainPaths = hostPaths(config, "main");
   const headOptions: HostOptions = { ...mainPaths, command, cwd: headCwd,
-    env: { ...env, OMP_SUPERAGENT_ROLE: "head" }, extensionPath: provider, managedUlwPath, model: config.model, subagentConcurrency: 1 };
+    env: { ...env, OMP_SUPERAGENT_ROLE: "head" }, extensionPath: provider, managedSuperkitPath, model: config.model, subagentConcurrency: 1 };
   let store = new Store(path.join(root, "coordination.sqlite"));
   const release = path.join(baseEnv.HOME, "runtime-release");
   const messenger = new RecordingMessenger();
   const errors: unknown[] = [];
   const makeRuntime = () => new Superagent(config, store, messenger, provider, error => errors.push(error), {
-    startHost: options => startHost({ ...options, managedUlwPath, env: { ...env,
+    startHost: options => startHost({ ...options, managedSuperkitPath, env: { ...env,
       ...Object.fromEntries(Object.entries(options.env).filter(([name]) => name.startsWith("OMP_SUPERAGENT_"))) } }),
   });
   let runtime = makeRuntime();

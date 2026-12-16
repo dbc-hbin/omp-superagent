@@ -496,7 +496,7 @@ fn diagnosis_snapshot_copies_only_allowed_status_values() {
         "head": {"connected": false, "ready": false, "error": "private account error",
             "socketPath": "/private/socket", "hibernation": {"stage": "sleeping", "sessionId": "private"},
             "initialization": {"state":"blocked", "detail":"private"}},
-        "ulw": {"logPath": "/private/log"},
+        "superkit": {"logPath": "/private/log"},
     })));
     assert_eq!(status, json!({
         "statusAvailable": true,

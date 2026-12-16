@@ -69,8 +69,8 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
     let worker_attempt = env::var("OMP_SUPERAGENT_WORKER_ATTEMPT").ok();
     ensure!(
         options.cwd.is_absolute()
-            && (options.pr_review_only && options.managed_ulw_path.is_none()
-                || !options.pr_review_only && options.managed_ulw_path.as_deref().is_some_and(Path::is_absolute))
+            && (options.pr_review_only && options.managed_superkit_path.is_none()
+                || !options.pr_review_only && options.managed_superkit_path.as_deref().is_some_and(Path::is_absolute))
             && Path::new(&options.session_file).is_absolute()
             && options.socket_path.is_absolute()
             && manifest.config_path.is_absolute()
@@ -423,7 +423,7 @@ async fn initialize(owner: &Arc<Owner>, manifest: &Manifest) -> anyhow::Result<(
     } else {
         ensure!(
             identity["loadedSuperkitPath"].as_str().map(Path::new)
-                == manifest.options.managed_ulw_path.as_deref()
+                == manifest.options.managed_superkit_path.as_deref()
                 && identity["prReviewPolicy"].is_null(),
             "Native session did not confirm loading the selected omp-superkit package"
         );

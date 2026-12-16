@@ -21,7 +21,7 @@ export function isolatedNativeEnvironment(root: string) {
     CODEX_HOME: join(root, "codex"), CLAUDE_CONFIG_DIR: join(root, "claude"), COPILOT_HOME: join(root, "copilot") };
 }
 
-export const fixtureManagedUlw = join(import.meta.dir, "managed-super");
+export const fixtureManagedSuperkit = join(import.meta.dir, "managed-super");
 
 /** Private native Host roots; scenarios retain responsibility for their process and directory cleanup. */
 export async function nativeRuntimeFixture(prefix: string) {

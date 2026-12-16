@@ -13,7 +13,7 @@ export interface WorkerHostProfile {
   readonly config: Readonly<Record<string, unknown> & ReturnType<typeof assertWorkerWorkspaceStartup>>;
   readonly flags: readonly string[];
   readonly extensionPaths: readonly string[];
-  readonly managedUlwPath: string;
+  readonly managedSuperkitPath: string;
   readonly nativeProfile?: true;
   readonly trustedWorkspaceRoot?: string;
   readonly memory?: WorkerMemoryLaunch;
@@ -141,7 +141,7 @@ function workerProfileInputs(agent: string, repos: WorkerTrustRoots, nativeProfi
 /** Project checks and target profile checks run before either OMP or the SDK preparation process starts. */
 export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: NodeJS.ProcessEnv = process.env,
   directoryRoot?: string): { readonly executable: string; readonly env: Record<string, string>;
-    readonly profile: Omit<WorkerHostProfile, "managedUlwPath"> } {
+    readonly profile: Omit<WorkerHostProfile, "managedSuperkitPath"> } {
   const { stateDir, command } = policy;
   const repos = directoryRoot ? [...policy.repos, { cwd: directoryRoot }] : policy.repos;
   const executable = command[0];
@@ -221,13 +221,13 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
   return { env, profile: { config: { ...projectSettings, ...config, disabledProviders }, flags, extensionPaths, trustedWorkspaceRoot }, executable };
 }
 
-export async function workerManagedUlwPath(repos: WorkerTrustRoots): Promise<string> {
-  const { activeManagedUlw, MANAGED_ULW_FIXTURE_ROOT_ENV } = await import("../omp/managed-super");
+export async function workerManagedSuperkitPath(repos: WorkerTrustRoots): Promise<string> {
+  const { activeManagedSuperkit, MANAGED_SUPERKIT_FIXTURE_ROOT_ENV } = await import("../omp/managed-super");
   try {
     // Only the local process environment can select an isolated installation.
     // Neither a worker request nor workspace/profile discovery supplies it.
-    const root = process.env[MANAGED_ULW_FIXTURE_ROOT_ENV];
-    return trustedWorkerPath(activeManagedUlw(root === undefined ? {} : {
+    const root = process.env[MANAGED_SUPERKIT_FIXTURE_ROOT_ENV];
+    return trustedWorkerPath(activeManagedSuperkit(root === undefined ? {} : {
       root: trustedWorkerPath(root, repos, "directory"),
     }), repos, "directory");
   } catch (cause) { throw new WorkerRefusal("Worker requires an active operator-installed managed superkit outside enrolled checkouts", { cause }); }

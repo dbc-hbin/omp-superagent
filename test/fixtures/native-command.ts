@@ -1,12 +1,10 @@
 import { isAbsolute } from "node:path";
 import { discoverInstalledOmp, inspectInstalledOmp, resolveOmpCommand } from "../../src/omp/installed-omp";
 
-export function nativeTestUlwPackage(environment: NodeJS.ProcessEnv = process.env): string | undefined {
-  if (environment.OMP_TEST_ULW_EXTENSION !== undefined)
-    throw new TypeError("OMP_TEST_ULW_EXTENSION is retired; use OMP_TEST_ULW_PACKAGE instead");
-  const path = environment.OMP_TEST_ULW_PACKAGE;
+export function nativeTestSuperkitPackage(environment: NodeJS.ProcessEnv = process.env): string | undefined {
+  const path = environment.OMP_TEST_SUPERKIT_PACKAGE;
   if (path !== undefined && !isAbsolute(path))
-    throw new TypeError("OMP_TEST_ULW_PACKAGE must be an absolute package directory");
+    throw new TypeError("OMP_TEST_SUPERKIT_PACKAGE must be an absolute package directory");
   return path;
 }
 

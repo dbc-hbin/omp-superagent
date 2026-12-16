@@ -16,7 +16,7 @@ import type { DialogResponse, LanePresetSnapshot, LocalHostIdentity } from "../c
 import type { WorkerHostProfile } from "../worker/worker-profile";
 import { matchesWorkerCheckoutDirectory, matchesWorkerCheckoutProof, type WorkerCheckoutPin } from "../worker/worker-checkout";
 import { WORKER_MEMORY_PROFILE_ENV, type WorkerMemoryBinding } from "../worker/worker-memory-storage";
-import { activeManagedUlw, managedUlwLaunch, MANAGED_ULW_ENV, MANAGED_ULW_FIXTURE_ENV, MANAGED_ULW_FIXTURE_ROOT_ENV, RELEASE_ULW_ROOT_ENV, validateManagedUlwPackage } from "./managed-super";
+import { activeManagedSuperkit, managedSuperkitLaunch, MANAGED_SUPERKIT_ENV, MANAGED_SUPERKIT_FIXTURE_ENV, MANAGED_SUPERKIT_FIXTURE_ROOT_ENV, RELEASE_SUPERKIT_ROOT_ENV, validateManagedSuperkitPackage } from "./managed-super";
 
 const CONNECT_TIMEOUT_MS = 5_000;
 const START_TIMEOUT_MS = 30_000;
@@ -59,9 +59,9 @@ export interface HostOptions {
   cwd: string;
   extensionPath: string;
   /** Explicit isolated fixture package; production always resolves the active managed revision. */
-  managedUlwPath?: string;
+  managedSuperkitPath?: string;
   /** Isolated managed-installation root; unlike package injection, follows its active pointer. */
-  managedUlwRoot?: string;
+  managedSuperkitRoot?: string;
   /** Complete child environment; omitted credentials must never be inherited again. */
   env: Record<string, string>;
   logPath: string;
@@ -317,9 +317,9 @@ export async function buildHostArgs(options: HostOptions, configPath = `${option
     if (!isValidModelPresetName(options.modelPreset.name))
       throw new Error("A native model preset must have a valid name");
   }
-  const managedUlwPath = selectManagedUlw(options);
+  const managedSuperkitPath = selectManagedSuperkit(options);
   const extensions = composition?.extensionPaths ?? [
-    fileURLToPath(new URL("../../", import.meta.url)), managedUlwPath, options.extensionPath,
+    fileURLToPath(new URL("../../", import.meta.url)), managedSuperkitPath, options.extensionPath,
     fileURLToPath(new URL("../host-extension.ts", import.meta.url)),
   ];
   return [
@@ -333,11 +333,11 @@ export async function buildHostArgs(options: HostOptions, configPath = `${option
   ];
 }
 
-function selectManagedUlw(options: HostOptions): string {
-  if (options.worker) return validateManagedUlwPackage(options.worker.managedUlwPath);
-  const fixture = options.managedUlwPath ?? options.env[MANAGED_ULW_FIXTURE_ENV];
-  const root = options.managedUlwRoot ?? options.env[MANAGED_ULW_FIXTURE_ROOT_ENV] ?? options.env[RELEASE_ULW_ROOT_ENV];
-  return fixture ? validateManagedUlwPackage(fixture) : activeManagedUlw(root ? { root } : {});
+function selectManagedSuperkit(options: HostOptions): string {
+  if (options.worker) return validateManagedSuperkitPackage(options.worker.managedSuperkitPath);
+  const fixture = options.managedSuperkitPath ?? options.env[MANAGED_SUPERKIT_FIXTURE_ENV];
+  const root = options.managedSuperkitRoot ?? options.env[MANAGED_SUPERKIT_FIXTURE_ROOT_ENV] ?? options.env[RELEASE_SUPERKIT_ROOT_ENV];
+  return fixture ? validateManagedSuperkitPackage(fixture) : activeManagedSuperkit(root ? { root } : {});
 }
 
 /** Launch only a new host. Existing endpoints require the caller's explicit adoption decision. */
@@ -384,23 +384,23 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
     assertWorkerWorkspaceStartup(cwd, options.env.HOME ?? "");
     const env = { ...options.env };
     for (const name of [...PR_REVIEW_GITHUB_ENV,
-      MANAGED_ULW_ENV, MANAGED_ULW_FIXTURE_ENV, MANAGED_ULW_FIXTURE_ROOT_ENV, RELEASE_ULW_ROOT_ENV]) delete env[name];
-    options = { ...options, cwd, env, managedUlwPath: undefined, managedUlwRoot: undefined };
+      MANAGED_SUPERKIT_ENV, MANAGED_SUPERKIT_FIXTURE_ENV, MANAGED_SUPERKIT_FIXTURE_ROOT_ENV, RELEASE_SUPERKIT_ROOT_ENV]) delete env[name];
+    options = { ...options, cwd, env, managedSuperkitPath: undefined, managedSuperkitRoot: undefined };
   }
   // Do not discover, load or preflight Superkit (or persist a global memory
   // fallback) for isolated review lanes.
-  const managedUlwPath = options.prReviewOnly ? undefined : selectManagedUlw(options);
-  const fixture = options.managedUlwPath ?? options.env[MANAGED_ULW_FIXTURE_ENV];
+  const managedSuperkitPath = options.prReviewOnly ? undefined : selectManagedSuperkit(options);
+  const fixture = options.managedSuperkitPath ?? options.env[MANAGED_SUPERKIT_FIXTURE_ENV];
   const hostOwnerExecutable = await requireHostOwner();
-  const fixtureRoot = options.managedUlwRoot ?? options.env[MANAGED_ULW_FIXTURE_ROOT_ENV];
+  const fixtureRoot = options.managedSuperkitRoot ?? options.env[MANAGED_SUPERKIT_FIXTURE_ROOT_ENV];
   const bun = options.env.OMP_SUPERAGENT_BUN ?? (path.basename(process.execPath) === "bun" ? process.execPath
     : Bun.which("bun", { PATH: options.env.PATH ?? process.env.PATH }));
   if (!bun || !path.isAbsolute(bun)) throw new Error("Managed Host launch requires an explicit installed Bun executable");
-  options = { ...options, command: resolveOmpCommand(options.command, options.env.PATH ?? ""), managedUlwPath,
-    env: { ...options.env, ...(managedUlwPath ? { [MANAGED_ULW_ENV]: managedUlwPath } : {}),
+  options = { ...options, command: resolveOmpCommand(options.command, options.env.PATH ?? ""), managedSuperkitPath,
+    env: { ...options.env, ...(managedSuperkitPath ? { [MANAGED_SUPERKIT_ENV]: managedSuperkitPath } : {}),
     OMP_SUPERAGENT_BUN: bun,
-    ...(fixture ? { [MANAGED_ULW_FIXTURE_ENV]: fixture } : {}),
-    ...(fixtureRoot ? { [MANAGED_ULW_FIXTURE_ROOT_ENV]: fixtureRoot } : {}) } };
+    ...(fixture ? { [MANAGED_SUPERKIT_FIXTURE_ENV]: fixture } : {}),
+    ...(fixtureRoot ? { [MANAGED_SUPERKIT_FIXTURE_ROOT_ENV]: fixtureRoot } : {}) } };
   await buildHostArgs(options);
   await fs.mkdir(path.dirname(options.socketPath), { recursive: true, mode: 0o700 });
   await privateDirectory(path.dirname(options.socketPath));
@@ -452,17 +452,17 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
     const helperPath = fileURLToPath(new URL("../host-sdk-helper.ts", import.meta.url));
     let manifest: Record<string, unknown> | undefined;
     let workerMemory: { binding: WorkerMemoryBinding; env: Record<string, string> } | undefined;
-    const extensionPaths = managedUlwPath === undefined ? [] : [fileURLToPath(new URL("../../", import.meta.url)),
-      managedUlwPath, options.extensionPath,
+    const extensionPaths = managedSuperkitPath === undefined ? [] : [fileURLToPath(new URL("../../", import.meta.url)),
+      managedSuperkitPath, options.extensionPath,
       fileURLToPath(new URL("../host-extension.ts", import.meta.url))];
     // The same helper discovers composition and then prepares the session.
     // The worker launch fence is committed only immediately before the manifest
     // is sent. Preparation and owner startup share the same deadline.
-    const { composition, prepared, deadline } = await managedUlwLaunch({ cwd: options.cwd, managedUlwPath,
+    const { composition, prepared, deadline } = await managedSuperkitLaunch({ cwd: options.cwd, managedSuperkitPath,
       extensionPaths, configPath, parentConfigPath: process.env.OMP_SUPERAGENT_HOST_CONFIG, commandArgs: options.command.slice(1),
       ...(options.worker ? { worker: { extensionPaths: options.worker.extensionPaths, memory: options.worker.memory,
         trustedWorkspaceRoot: options.worker.trustedWorkspaceRoot, nativeProfile: options.worker.nativeProfile } } : {}),
-      launchArgs: managedUlwPath === undefined ? [] : [...options.command.slice(1), ...await buildHostArgs(options, configPath)],
+      launchArgs: managedSuperkitPath === undefined ? [] : [...options.command.slice(1), ...await buildHostArgs(options, configPath)],
       env: options.env, bunCommand: [bun, "--no-env-file"] }, {
       stderr: log.fd, timeoutMs: START_TIMEOUT_MS, beforeManifest: () => {
         requirePinnedDirectory();

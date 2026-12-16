@@ -13,7 +13,7 @@ import { workerDirectoryBinding, type WorkerDirectoryBinding } from "./worker-di
 import { WORKER_MEMORY_WIRE_ENV } from "./worker-memory-storage";
 import { workerDirectoryMemoryCheckout } from "./worker-repository";
 import { assertWorkerGitStartup } from "./worker-git-startup";
-import { requireWorkerStartupFlags, workerLaunchProfile, workerManagedUlwPath } from "./worker-profile";
+import { requireWorkerStartupFlags, workerLaunchProfile, workerManagedSuperkitPath } from "./worker-profile";
 import { parseWorkerPolicy, parseWorkerRequest, WorkerRefusal } from "./worker-request";
 import { allocateWorkerScratch } from "./worker-scratch";
 import { workerScratchLaneId } from "./worker-scratch-path";
@@ -294,7 +294,7 @@ class WorkerService {
       ? { gitDir, checkoutIdentity: previous.checkoutIdentity } : undefined;
     let cwd = selected;
     let target: ReturnType<typeof workerLaunchProfile>;
-    let managedUlwPath: string;
+    let managedSuperkitPath: string;
     let directoryMemory: Awaited<ReturnType<typeof workerDirectoryMemoryCheckout>>;
     try {
       if (gitDir) reserveCheckout({ gitDir, attempt: reservation.attempt });
@@ -306,7 +306,7 @@ class WorkerService {
         if (!lane.ref.workerCheckout && !continuation) await assertWorkerGitStartup(lane.repo);
       }
       target = workerLaunchProfile(this.#policy, cwd, process.env, directory?.repoRoot);
-      managedUlwPath = await workerManagedUlwPath(directory
+      managedSuperkitPath = await workerManagedSuperkitPath(directory
         ? [...this.#policy.repos, { cwd: directory.repoRoot }] : this.#policy.repos);
       if (!target.profile.nativeProfile)
         await requireWorkerStartupFlags(target.executable, this.#policy.stateDir, target.env);
@@ -357,7 +357,7 @@ class WorkerService {
         ...hostLaunch, cwd, command: [target.executable], socketPath: lane.paths.socketPath,
         sessionFile: lane.paths.sessionFile, logPath: lane.paths.logPath,
         extensionPath: fileURLToPath(new URL("../lane-extension.ts", import.meta.url)),
-        worker: { ...target.profile, managedUlwPath,
+        worker: { ...target.profile, managedSuperkitPath,
           ...(memoryKey && memoryCheckout && { memory: { key: memoryKey, previous: previous?.memory, checkout: memoryCheckout } }) },
         ...(checkoutPin ? { workerCheckoutPin: checkoutPin } : { workerResultWorkspace }),
         env: { ...target.env, OMP_SUPERAGENT_ROLE: "lane", OMP_SUPERAGENT_LANE: launching.laneId,

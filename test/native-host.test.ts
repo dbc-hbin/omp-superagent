@@ -4,9 +4,9 @@ import * as path from "node:path";
 import { startHost, HostConnection, type HostFrame } from "../src/omp/host";
 import { nativeDisabledProviders } from "./fixtures/native-extension";
 import { stopHostFixtures, waitForFixtureProcessExit } from "./fixtures/host-fixture-processes";
-import { nativeTestUlwPackage } from "./fixtures/native-command";
+import { nativeTestSuperkitPackage } from "./fixtures/native-command";
 import { offlineMnemopi } from "./fixtures/native-memory";
-import { fixtureManagedUlw, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./fixtures/native-subprocess";
+import { fixtureManagedSuperkit, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./fixtures/native-subprocess";
 
 const nativeTest = process.env.OMP_SUPERAGENT_NATIVE_TEST === "1" ? test : test.skip;
 
@@ -44,7 +44,7 @@ nativeTest("native approval reconnects once and resident SDK inventory stays fre
     const child = await startHost({ command, socketPath, sessionFile, cwd,
       extensionPath: path.join(import.meta.dir, "fixtures/native-extension.ts"), logPath: path.join(root, "native.log"),
       env: { ...env, OMP_DAEMON_DIR: daemonDir, OMP_TEST_HOST_FIXTURE_ROOT: root, OMP_SUPERAGENT_ROLE: "lane" },
-      managedUlwPath: nativeTestUlwPackage() ?? fixtureManagedUlw,
+      managedSuperkitPath: nativeTestSuperkitPackage() ?? fixtureManagedSuperkit,
       model: "socket-host-smoke/local", subagentConcurrency: 1 });
     const first = await HostConnection.connect(socketPath);
     connections.push(first);

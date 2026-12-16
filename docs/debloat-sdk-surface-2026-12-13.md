@@ -6,7 +6,7 @@ Follow-up: [minimal native memory and structural debloat](debloat-minimal-memory
 
 Move mechanisms already provided by maintained SDKs to those SDKs while retaining fast messenger answers, recovery, model switching, and reliable delivery state. The implementation is on `debloat/moonshot-20261213` in an isolated checkout. It does not replace the running installation.
 
-This pass starts at `dc331d3`. The original debloat baseline is `9b831e82b1d773530657f7dc40eecb1fc2b2e719`. The companion [source inventory](debloat-2026-12-13/sdk-surface-inventory.json) enumerates authored source files, hashes, ownership families, and verification files. It is a coverage index, not a claim that a line count proves correctness. The [verification record](debloat-2026-12-13/sdk-surface-verification.json) records exact commands, exit states, and limitations. Counts use the same source extensions as the earlier [ownership pass](debloat-sdk-ownership-2026-12-13.md); lockfiles and dependencies are not counted as authored code.
+This pass starts at `dc331d3`. The original debloat baseline is `9b831e82b1d773530657f7dc40eecb1fc2b2e719`. The companion [source inventory](debloat-2026-12-13/sdk-surface-inventory.json) enumerates authored source files, hashes, ownership families, and verification files. It is a coverage index, not a claim that a line count proves correctness. The [verification record](debloat-2026-12-13/sdk-surface-verification.json) records commands, exit states, and limitations. See the [original record](https://github.com/dbc-hbin/omp-superagent/blob/d4b6842bca6a43f6cc4ecb8129b91ab57465705f/docs/debloat-2026-12-13/sdk-surface-verification.json) for literal environment names and log labels. Counts use the same source extensions as the earlier [ownership pass](debloat-sdk-ownership-2026-12-13.md); lockfiles and dependencies are not counted as authored code.
 
 The decisions below use the installed public APIs, upstream source, and the history of the affected structures. No OMP, messenger SDK, or provider package is patched.
 
@@ -160,7 +160,7 @@ The public API and the content/session update behavior were checked in installed
 
 Native OMP discovery, extension loading and settings remain authoritative. Superkit's managed release installer retains immutable release provenance and an atomic active-revision pointer; the generic plugin installer does not own that deployment transaction.
 
-Retired Superkit commands/observers were removed in the preceding debloat commits. Some `ULW` names remain in persistent ownership markers, managed-install paths and environment contracts. They identify current installations; they are not executable copies of removed commands. An ambient retired package name is recognized only to exclude a duplicate package from native discovery.
+The preceding debloat commits removed retired Superkit commands and observers. At the time of this review, ownership markers, managed paths and environment variables still used earlier names. Native discovery recognized the retired package name only to exclude duplicates.
 
 ## Dependency and resource tradeoff
 

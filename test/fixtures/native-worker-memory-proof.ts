@@ -29,7 +29,7 @@ function projectBank(root: string): Promise<string> {
 /** Actual stock HEAD and SSH worker transfer scoped observations through native memory and session APIs. */
 export async function verifyNativeWorkerMemory(config: Config, options: {
   readonly workerHome: string; readonly workerCwd: string; readonly workerId: string;
-  readonly managedUlwPath: string;
+  readonly managedSuperkitPath: string;
   readonly directory: string;
   readonly betweenGenerations: () => void;
 }): Promise<void> {
@@ -88,7 +88,7 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     discord: { ...config.discord, tokenEnv: "ISOLATED_GATEWAY_DISCORD_TOKEN" } }), { mode: 0o600 });
   await writeFile(join(home, ".native-rust-gateway"), "offline-native-rust-gateway\n", { mode: 0o600, flag: "wx" });
   await writeFile(join(home, ".native-chat-observation"), "", { mode: 0o600, flag: "wx" });
-  const gateway = gatewayFixture(home, "debug", options.managedUlwPath);
+  const gateway = gatewayFixture(home, "debug", options.managedSuperkitPath);
   let started: Awaited<ReturnType<typeof gateway.start>> | undefined;
   let succeeded = false;
   let proofFailure: unknown;

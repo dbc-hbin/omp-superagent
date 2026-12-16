@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const COMMAND: &str = "/restart superagent-release";
 pub(crate) const TARGET_ENV: &str = "OMP_SUPERAGENT_RELEASE_TARGET";
-pub(crate) const ULW_ROOT_ENV: &str = "OMP_SUPERAGENT_RELEASE_ULW_ROOT";
+pub(crate) const SUPERKIT_ROOT_ENV: &str = "OMP_SUPERAGENT_RELEASE_SUPERKIT_ROOT";
 pub(crate) const ACTIVE_RELEASE: &str = "gateway:active-release";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

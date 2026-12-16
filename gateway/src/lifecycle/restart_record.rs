@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 
-use crate::{release::{Target, ULW_ROOT_ENV}, store::Store};
+use crate::{release::{Target, SUPERKIT_ROOT_ENV}, store::Store};
 
 use super::{
     LifecycleConfig, config::same_path, fs::Endpoint, host_rpc::Head, stock_ops::session_id,
@@ -151,8 +151,9 @@ impl Record {
     }
 }
 
+// An unrecognized release root must never become an absent root at handoff.
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Plan {
     pub config_path: PathBuf,
     pub state_dir: PathBuf,
@@ -161,7 +162,7 @@ pub(super) struct Plan {
     pub socket: Endpoint,
     pub head: RestartHead,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release_ulw_root: Option<PathBuf>,
+    pub release_superkit_root: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -183,18 +184,18 @@ impl Plan {
             && self.state_dir == prepared.state_dir
             && self.config_hash == prepared.config_hash
             && self.normalized_config_hash == prepared.normalized_config_hash
-            && self.release_ulw_root == prepared.release_ulw_root
+            && self.release_superkit_root == prepared.release_superkit_root
     }
 }
 
 pub(super) fn validate_runtime(config: &LifecycleConfig, record: &Record, plan: &Plan) -> Result<()> {
     if let Some(target) = &record.release_update {
-        let ulw_root = std::env::var_os(ULW_ROOT_ENV).map(PathBuf::from);
+        let superkit_root = std::env::var_os(SUPERKIT_ROOT_ENV).map(PathBuf::from);
         ensure!(
             config.release_updates
                 && target.version == env!("OMP_SUPERAGENT_VERSION")
                 && same_path(&target.root(&config.state_dir), &config.root)
-                && plan.release_ulw_root == ulw_root,
+                && plan.release_superkit_root == superkit_root,
             "Release process does not match the exact authorized staged installation"
         );
     }

@@ -32,7 +32,7 @@ nativeTest("stock OMP resumes a managed session by ID, respects a live native wr
   const options = {
     command, cwd, env, socketPath: path.join(root, "lane.sock"), sessionFile: path.join(root, "session.jsonl"),
     logPath: path.join(root, "native.log"), extensionPath: path.join(import.meta.dir, "fixtures/native-extension.ts"),
-    managedUlwPath: path.join(import.meta.dir, "fixtures/managed-super"),
+    managedSuperkitPath: path.join(import.meta.dir, "fixtures/managed-super"),
     model: "socket-host-smoke/local", subagentConcurrency: 1,
   };
   let host: { pid: number } | undefined;

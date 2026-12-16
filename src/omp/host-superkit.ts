@@ -1,13 +1,13 @@
 import { realpathSync } from "node:fs";
 import { sep } from "node:path";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent";
-import { readManagedUlwPackage } from "./managed-super";
+import { readManagedSuperkitPackage } from "./managed-super";
 import { superkitWorkflows } from "./superkit-skills";
 
 const supportedCommands = [
   "super", "superstack", ...superkitWorkflows,
 ] as const;
-type ManagedPackage = ReturnType<typeof readManagedUlwPackage>;
+type ManagedPackage = ReturnType<typeof readManagedSuperkitPackage>;
 type ExtensionRunner = NonNullable<AgentSession["extensionRunner"]>;
 type LoadedExtension = ReturnType<ExtensionRunner["getLoadedExtensions"]>[number];
 
@@ -19,7 +19,7 @@ const resolvedFiles = new WeakMap<LoadedExtension, string>();
 function sessionPackage(session: AgentSession, path: string): ManagedPackage {
   const previous = selectedPackages.get(session);
   if (previous?.packagePath === path) return previous;
-  const selected = readManagedUlwPackage(path);
+  const selected = readManagedSuperkitPackage(path);
   selectedPackages.set(session, selected);
   return selected;
 }

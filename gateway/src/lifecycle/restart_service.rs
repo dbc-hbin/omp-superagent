@@ -79,7 +79,7 @@ impl Lifecycle {
         };
         store.confirm_release_restart(
             &serde_json::to_value(&record)?,
-            &json!({"requestId": id, "target": target, "ulwRoot": plan.release_ulw_root}),
+            &json!({"requestId": id, "target": target, "superkitRoot": plan.release_superkit_root}),
             selection,
         )
     }
@@ -262,8 +262,8 @@ impl Lifecycle {
                 normalized_config_hash: candidate.normalized_hash,
                 socket,
                 head: head.clone(),
-                release_ulw_root: if record.release_update.is_some() {
-                    self.0.ulw.get().context("Managed Superkit root is unavailable")?
+                release_superkit_root: if record.release_update.is_some() {
+                    self.0.superkit.get().context("Managed Superkit root is unavailable")?
                         .release_root().map(ToOwned::to_owned)
                 } else {
                     None

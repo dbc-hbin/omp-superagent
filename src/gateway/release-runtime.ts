@@ -6,7 +6,7 @@ import { version as bundledVersion } from "../../package.json" with { type: "jso
 import { installedReleaseRoot, parseReleaseTarget, type ReleaseTarget } from "./release-stage";
 
 const releaseKey = "gateway:active-release";
-const rootEnv = "OMP_SUPERAGENT_RELEASE_ULW_ROOT";
+const rootEnv = "OMP_SUPERAGENT_RELEASE_SUPERKIT_ROOT";
 const handoffEnv = "OMP_SUPERAGENT_RELEASE_CLI_HANDOFF";
 
 interface ConfigIdentity {
@@ -18,10 +18,10 @@ interface ConfigIdentity {
 interface Handoff extends ConfigIdentity {
   target: ReleaseTarget;
   root: string;
-  ulwRoot: string | null;
+  superkitRoot: string | null;
 }
 
-function readActiveRelease(stateDir: string): { target?: unknown; ulwRoot?: unknown } | null {
+function readActiveRelease(stateDir: string): { target?: unknown; superkitRoot?: unknown } | null {
   const dbPath = join(stateDir, "coordination.sqlite");
   if (!existsSync(dbPath)) return null;
   using db = new Database(dbPath, { readonly: true });
@@ -54,11 +54,11 @@ export async function useActiveRelease(identity: ConfigIdentity, args: string[])
   const target = parseReleaseTarget(active.target);
   if (handoff) {
     if (target.version !== bundledVersion || handoff.target?.version !== target.version ||
-        handoff.target.sha256 !== target.sha256 || handoff.ulwRoot !== active.ulwRoot ||
-        process.env[rootEnv] !== (handoff.ulwRoot ?? undefined))
+        handoff.target.sha256 !== target.sha256 || handoff.superkitRoot !== active.superkitRoot ||
+        process.env[rootEnv] !== (handoff.superkitRoot ?? undefined))
       throw new Error("The selected Superagent release changed during CLI handoff");
   } else if (Bun.semver.order(target.version, bundledVersion) <= 0) return false;
-  if (active.ulwRoot !== null && (typeof active.ulwRoot !== "string" || !isAbsolute(active.ulwRoot)))
+  if (active.superkitRoot !== null && (typeof active.superkitRoot !== "string" || !isAbsolute(active.superkitRoot)))
     throw new Error("The selected Superagent release has an invalid managed Superkit root");
   const root = await installedReleaseRoot(stateDir, target);
   if (handoff) {
@@ -67,9 +67,9 @@ export async function useActiveRelease(identity: ConfigIdentity, args: string[])
     return true;
   }
   if (!process.execve) throw new Error("Starting the selected Superagent release requires Bun execve support");
-  const continuation: Handoff = { ...identity, target, root, ulwRoot: active.ulwRoot };
+  const continuation: Handoff = { ...identity, target, root, superkitRoot: active.superkitRoot };
   const environment: NodeJS.ProcessEnv = { ...process.env, [handoffEnv]: JSON.stringify(continuation) };
-  if (active.ulwRoot !== null) environment[rootEnv] = active.ulwRoot;
+  if (active.superkitRoot !== null) environment[rootEnv] = active.superkitRoot;
   else delete environment[rootEnv];
   return process.execve(process.execPath, [process.execPath, "--no-env-file", "--no-install", join(root, "src/cli.ts"), ...args], environment);
 }

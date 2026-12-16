@@ -5,7 +5,7 @@ import { chmod, lstat, rename, writeFile } from "node:fs/promises";
 import type { RpcAbortAndRestoreQueueResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { HostOptions } from "./omp/host";
 import type { RotationSelection } from "./runtime/head-rotation";
-import type { ManagedUlwLaunchComposition, ManagedUlwLaunchInput } from "./omp/managed-super";
+import type { ManagedSuperkitLaunchComposition, ManagedSuperkitLaunchInput } from "./omp/managed-super";
 import type { NativeProfile, NativeProfileBinding } from "./omp/native-sessions";
 import { launchArgvHash, stockReplayRefusal } from "./omp/stock-head-launch";
 
@@ -181,22 +181,22 @@ async function launch() {
     buffered += decoder.decode(chunk.value, { stream: true });
   }
   const newline = buffered.indexOf("\n");
-  const input: ManagedUlwLaunchInput | null = JSON.parse(buffered.slice(0, newline));
+  const input: ManagedSuperkitLaunchInput | null = JSON.parse(buffered.slice(0, newline));
   let rest = buffered.slice(newline + 1);
-  let composition: ManagedUlwLaunchComposition;
+  let composition: ManagedSuperkitLaunchComposition;
   if (input === null) {
     composition = { extensionPaths: [], noExtensions: true, memoryWriteDir: null };
   } else {
-    const { managedUlwLaunchComposition } = await import("./omp/managed-super");
-    try { composition = await managedUlwLaunchComposition(input); }
+    const { managedSuperkitLaunchComposition } = await import("./omp/managed-super");
+    try { composition = await managedSuperkitLaunchComposition(input); }
     catch (error) {
       // Discovery refusals name the launch argument or package the operator must change.
-      process.stdout.write(`\nMANAGED_ULW_LAUNCH_ERROR ${JSON.stringify(error instanceof Error ? error.message : String(error))}\n`);
+      process.stdout.write(`\nMANAGED_SUPERKIT_LAUNCH_ERROR ${JSON.stringify(error instanceof Error ? error.message : String(error))}\n`);
       process.exitCode = 1;
       return;
     }
   }
-  process.stdout.write(`\nMANAGED_ULW_LAUNCH ${JSON.stringify(composition)}\n`);
+  process.stdout.write(`\nMANAGED_SUPERKIT_LAUNCH ${JSON.stringify(composition)}\n`);
   for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) rest += decoder.decode(chunk.value, { stream: true });
   rest += decoder.decode();
   if (!rest) return;
@@ -209,9 +209,12 @@ async function launch() {
 const [, , operation, path] = process.argv;
 try {
   if (operation === "launch") await launch();
-  else if (operation === "agy-preflight") {
+  else if (operation === "agy-prepare-profile" || operation === "agy-preflight") {
     const { managedAgyLaunch } = await import("./omp/managed-super");
-    await managedAgyLaunch(undefined, "installed-only");
+    if (operation === "agy-prepare-profile") {
+      // Keep time for staging cleanup before the Gateway's outer deadline.
+      await managedAgyLaunch(AbortSignal.timeout(65_000), "prepare-profile");
+    } else await managedAgyLaunch(undefined, "installed-only");
     process.stdout.write("true");
   }
   else if (operation === "journal") {
