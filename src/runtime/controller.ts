@@ -10385,7 +10385,12 @@ export class Superagent {
       || admissions.length !== live.admitted.size || live.nativeVersion !== nativeVersion) return;
     const settled = state.isSettled;
     const jobs = settled ? undefined : this.headJobPause(live, state);
-    if (!settled && !jobs) return;
+    if (!settled && !jobs) {
+      // A concurrent HEAD service can make get_state busy after the last
+      // session_settled frame. Recheck on the next pump without replaying the prompt.
+      if (live.id === "main" && input && live.result?.status === "completed") live.settlementReadPending = true;
+      return;
+    }
     if (live.id === "main" && !input) this.markActiveLaneReview(undefined);
     if (live.recovery) {
       // Reconcile every recovered settlement, even with an earlier completed
