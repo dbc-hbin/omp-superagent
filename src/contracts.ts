@@ -419,6 +419,8 @@ export interface OutputRecord {
 }
 
 export type SettlementOutput = Pick<OutputRecord, "id" | "text" | "picker" | "answerModel"> & {
+  /** ACP continued the same message after its public opening. */
+  readonly includesOpening?: true;
   /** Physically distinct HEAD steers proved to precede this shared answer. */
   readonly headFollowups?: readonly string[];
   /** Controller-only lane failure routing, never derived from output text. */

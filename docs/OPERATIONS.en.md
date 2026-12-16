@@ -101,8 +101,9 @@ safe, authorized ordinary work. It cannot duplicate pending work or bypass holds
 
 Superagent starts AGY HEAD and lanes with `--dangerously-skip-permissions`.
 AGY can run commands and edit files without asking for each tool call. This does
-not change standalone AGY settings or OMP approvals. Discord receives the final
-AGY answer without tool cards or intermediate messages.
+not change standalone AGY settings or OMP approvals. For work requests, AGY HEAD
+briefly states what it understood before it starts. Discord shows that opening
+and the final answer, without tool cards or other intermediate messages.
 
 A workflow is selected only when the user explicitly chooses it or the head determines
 it is appropriate within the authorized goal. In a messenger, start the work request

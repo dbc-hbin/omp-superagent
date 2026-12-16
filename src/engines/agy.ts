@@ -23,7 +23,7 @@ export interface AgyPermission {
 }
 export type AgyEvent =
   | { type: "progress" | "activity"; sessionId: string; sourceId: string; turnId: string; text: string;
-    model?: string | null; thoughtLevel?: string | null }
+    model?: string | null; thoughtLevel?: string | null; opening?: boolean }
   | { type: "config"; sessionId: string; configOptions: SessionConfigOption[] };
 export interface AgyOpenOptions {
   cwd: string;
@@ -43,6 +43,8 @@ export interface AgyPromptResult {
   acceptedSourceIds: string[];
   stopReason: StopReason;
   text: string;
+  /** The selected assistant message still contains the pre-action opening. */
+  includesOpening?: true;
   /** Native selection readback recorded with the selected public response text. */
   model?: string | null;
   thoughtLevel?: string | null;
@@ -65,6 +67,8 @@ interface Turn {
   text: string;
   progressOffset: number;
   emittedProgress: boolean;
+  includesOpening?: true;
+  startedWork?: boolean;
   awaitingReply: boolean;
   textModel?: Pick<AgyPromptResult, "model" | "thoughtLevel">;
   messageId?: string;
@@ -258,7 +262,7 @@ export class AgySession {
       sessionId: this.sessionId, turnId: turn.id, sourceId: turn.sourceId,
       acceptedSourceIds: [...turn.sources],
       stopReason: responses.findLast(response => response.stopReason !== "end_turn")?.stopReason ?? "end_turn",
-      text, ...(text && turn.textModel),
+      text, ...(text && turn.textModel), ...(text && turn.includesOpening && { includesOpening: true as const }),
     });
   }
 
@@ -325,13 +329,20 @@ export class AgySession {
   #progress(turn: Turn, startsWork = false): void {
     // Progress delivery never consumes the assistant message. A new action
     // needs subsequent prose before the message can be a terminal answer.
-    if (startsWork) turn.awaitingReply = true;
+    // Only the first action confirms that the preceding public message was
+    // an opening, not an answer flushed by a later tool status update.
+    const opening = startsWork && !turn.startedWork && !turn.emittedProgress;
+    if (startsWork) {
+      turn.startedWork = true;
+      turn.awaitingReply = true;
+    }
     const text = turn.text.slice(turn.progressOffset).trim();
     turn.progressOffset = turn.text.length;
     if (!text) return;
+    if (opening) turn.includesOpening = true;
     turn.emittedProgress = true;
     this.options.onEvent?.({ type: "progress", sessionId: this.sessionId, sourceId: turn.sourceId, turnId: turn.id, text,
-      ...turn.textModel });
+      ...turn.textModel, opening });
   }
 
   #activity(turn: Turn, text: string): void {
@@ -364,6 +375,7 @@ export class AgySession {
         if (!continuation && (turn.awaitingReply || update.messageId && turn.messageId)) {
           this.#progress(turn);
           turn.text = "";
+          turn.includesOpening = undefined;
           turn.textModel = undefined;
           turn.progressOffset = 0;
           turn.messageId = undefined;

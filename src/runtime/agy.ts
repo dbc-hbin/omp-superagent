@@ -46,7 +46,8 @@ export class AgyRuntime {
   private memoryRetryAt = 0;
 
   constructor(private readonly store: StorePort, private readonly adapters: AgyRuntimeAdapters,
-    private readonly changed: () => void, private readonly report: (error: unknown) => void) {
+    private readonly changed: () => void, private readonly report: (error: unknown) => void,
+    private readonly activity?: (input: InputRecord, state: "thinking" | "idle") => void) {
     for (const approval of store.approvals()) if (approval.request.engine === "agy") {
       this.holdApproval(approval);
       store.setMeta(`retired-approval-dismissal:${approval.id}`, "pending");
@@ -200,7 +201,8 @@ export class AgyRuntime {
         if (event.type !== "progress" || !live.input || live.cancelling) return;
         const input = [...live.admitted.values()].find(entry => entry.input.id === event.sourceId)?.input;
         if (input && this.activeSource(input) && this.store.progress(input.id, generation, live.sessionId, digest(`${event.turnId}:${event.text}`), event.text,
-          false, id === "main" ? answerModelLabel("agy", event.model ? { provider: "agy", id: event.model } : null, event.thoughtLevel) : undefined)) this.changed();
+          false, id === "main" ? answerModelLabel("agy", event.model ? { provider: "agy", id: event.model } : null, event.thoughtLevel) : undefined,
+          event.opening)) this.changed();
       },
       onPermission: permission => live ? this.permission(live, permission) : Promise.resolve(null),
     }, id, generation);
@@ -337,6 +339,7 @@ export class AgyRuntime {
     if (!live.input && live.id === "main") live.turn = new AbortController();
     live.input ??= submitted;
     if (live.id !== "main") this.store.updateLane(live.id, live.generation, { runtimeState: "running", lastActivityAt: Date.now() });
+    this.activity?.(submitted, "thinking");
     const result = Promise.resolve().then(() => steer ? live.driver.steer({ sourceId: input.id, content }) : live.driver.prompt({ sourceId: input.id, content }));
     void result.then(value => this.finish(live, value), error => this.fail(live, error));
   }
@@ -368,6 +371,7 @@ export class AgyRuntime {
       const withdrawn = cancelled || this.store.input(input.id)?.state === "cancelled" || this.store.ownerSource(input.id)?.state === "cancelled";
       const settled = this.store.settle(input.id, withdrawn ? "cancelled" : "done", !withdrawn && input.id === owner.id ? {
         id: `${input.id}:answer`, text: result.text || "AGY 작업이 종료되었습니다. 공개 답변 내용은 없습니다.",
+        ...(sharedAnswer && result.includesOpening && { includesOpening: true as const }),
         ...(live.id === "main" ? { answerModel: answerModelLabel("agy", result.model ? { provider: "agy", id: result.model } : null,
           result.thoughtLevel) } : {}),
         ...(headFollowups.length ? { headFollowups } : {}),
@@ -395,6 +399,7 @@ export class AgyRuntime {
     live.turn?.abort();
     live.turn = undefined;
     live.input = undefined;
+    for (const { input } of live.admitted.values()) this.activity?.(input, "idle");
     live.admitted.clear();
     live.grantedTools.clear();
     live.cancelling = false;

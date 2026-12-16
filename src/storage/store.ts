@@ -1085,20 +1085,28 @@ export class Store {
   }
 
   /** Nonterminal native assistant observation; never settles or dispatches its owner. */
-  progress(id: string, generation: number, sessionId: string, eventId: string, text: string, editInPlace = false, answerModel?: string): boolean {
+  progress(id: string, generation: number, sessionId: string, eventId: string, text: string, editInPlace = false,
+    answerModel?: string, agyOpening = false): boolean {
     if (!text.trim()) return false;
     return this.db.transaction(() => {
       const context = { inputId: id, generation, sessionId };
       if (!this.progressOpen(context)) return false;
       const input = this.requireInput(id);
       if (unattendedSource(this, input)) return false; // Static review has one final answer, not a HEAD progress prompt.
-      const receiptId = `progress:${id}:${eventId}`;
+      const opening = agyOpening && input.target === "main" && input.route.platform === "discord"
+        && input.discordPeerBotId === undefined && this.getMeta(`user-source:${id}`) === "true" && this.getMeta(`agy:request:${id}`) !== null;
+      const receiptId = `progress:${id}:${opening ? "agy-opening" : eventId}`;
       const seen = `progress-seen:${receiptId}`;
       if (this.getMeta(seen)) return false;
       this.setMeta(seen, "true");
       if (input.target === "main") {
         this.setMeta(`progress-output:${receiptId}`, JSON.stringify(context));
-        return this.queueStatus({ id: receiptId, sourceId: id, route: input.route, text, answerModel }, this.progressStream(id), editInPlace);
+        const output = { id: receiptId, sourceId: id, route: input.route, text, answerModel };
+        if (opening) {
+          const line = text.trim().split(/\r?\n/, 1)[0]!;
+          return line.length <= 200 && this.queueOutput({ ...output, text: line });
+        }
+        return this.queueStatus(output, this.progressStream(id), editInPlace);
       }
       const topic = this.topicDelivery(id);
       const lane = this.requireLane(input.target!);
@@ -1292,6 +1300,12 @@ export class Store {
           });
         }
       } else if (output) {
+        if (settlement?.includesOpening && input.target === "main" && input.route.platform === "discord"
+          && output.id === `${id}:answer`) {
+          // Delivery may still be in flight. Resolve the prefix only when
+          // this route's worker claims the answer, after the preceding send.
+          this.setMeta(`agy-opening-prefix:${output.id}`, `progress:${id}:agy-opening`);
+        }
         if (progress) {
           this.setMeta(`progress-output:${output.id}`, progress);
           if (!output.picker) {
@@ -1677,6 +1691,19 @@ export class Store {
       if (this.laneRecoveryObsolete(output.sourceId)) {
         this.suppressLaneReport(output.sourceId, "Lane recovery report no longer has current owner authority");
         return false;
+      }
+      if (output.route.platform === "discord" && id === `${output.sourceId}:answer`) {
+        const key = `agy-opening-prefix:${id}`;
+        const openingId = this.getMeta(key);
+        if (openingId) {
+          const opening = this.output(openingId);
+          if (opening?.state === "sent" && opening.remoteId && opening.sourceId === output.sourceId
+            && routeKey(opening.route) === routeKey(output.route) && output.text.startsWith(opening.text)) {
+            const answer = output.text.slice(opening.text.length).trimStart();
+            if (answer) this.db.query("UPDATE outputs SET text = ? WHERE id = ?").run(answer, id);
+          }
+          this.deleteMeta(key);
+        }
       }
       const stream = editInPlace ? this.getMeta(`status-stream:${id}`) : null;
       const anchorId = stream && !output.editOf ? this.getMeta(`status-anchor:${stream}`) : null;
