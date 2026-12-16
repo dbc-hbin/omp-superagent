@@ -58,7 +58,9 @@ impl Lifecycle {
             return Ok(false);
         }
         if record.release_update.is_none() {
-            return Ok(record.state != Stage::Started);
+            // Started binds the replacement ACP PID. Until that coordinator
+            // clears the fence, a new child cannot confirm the original handoff.
+            return Ok(true);
         }
         // Started proves the original replacement, not release activation.
         let active: Option<Value> = restart_record::meta(store.get_meta(crate::release::ACTIVE_RELEASE)?)?;
@@ -83,7 +85,7 @@ impl Lifecycle {
         {
             if state.phase == Phase::Running {
                 state.phase = Phase::Held;
-                state.head_error = Some("AGY release coordinator exited before confirmation");
+                state.head_error = Some("AGY coordinator exited before restart confirmation");
             }
             *owned = None;
             return Ok(());

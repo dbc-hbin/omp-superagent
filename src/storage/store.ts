@@ -2370,7 +2370,8 @@ export class Store {
       && "requestId" in fence && typeof fence.requestId === "string" && !!fence.requestId
       && "ownerPid" in fence && typeof fence.ownerPid === "number" && Number.isSafeInteger(fence.ownerPid) && fence.ownerPid > 0
       && "sessionId" in fence && typeof fence.sessionId === "string" && !!fence.sessionId
-      && "sessionFile" in fence && typeof fence.sessionFile === "string" && !!fence.sessionFile
+      && "sessionFile" in fence && typeof fence.sessionFile === "string"
+      && ("engine" in fence ? fence.engine === "agy" && fence.sessionFile === "" : !!fence.sessionFile)
       && (("stopBoundary" in fence ? fence.stopBoundary : null) ?? null) === this.getMeta("gateway:operator-stop");
   }
 

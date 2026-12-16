@@ -1920,7 +1920,7 @@ use `!` instead of `/`.
 | `/help` | Lists the supported commands and their targets. |
 | `/head omp` or `/head agy` | Switches only the HEAD engine at an idle, unambiguous boundary. Existing lanes keep their engine and work. Send task requests as ordinary messages. |
 | `/status` | Shows shared HEAD’s execution status, the current topic and connected lane, and pending or unresolved inputs and approvals. |
-| `/restart` | Checkpoints a busy HEAD, then replaces the Gateway and HEAD. Confirms acknowledgement in the original conversation and an actual safe shutdown, restores the same session and model, and resumes eligible goals safely. Keeps lanes running and holds uncertain effects. |
+| `/restart` | Replaces the Gateway and HEAD and restores the same session and model. OMP can checkpoint a busy HEAD. AGY must be idle. Independent OMP lanes stay running. |
 | `/reset` | Stops work on the shared AGY HEAD and starts a fresh conversation. OMP HEAD refuses this command. |
 | `/context` | Shows HEAD’s native context usage and limit. Estimates and unknown values are labeled as such. |
 | `/usage` | Shows per-provider account limits, usage, and reset times from stock `omp usage` in the configured profile. This is not session token or cost accounting. |
@@ -2118,8 +2118,14 @@ picker or `!restart` in an ordinary message. Once the acceptance reply has actua
 been delivered, the Gateway handles graceful shutdown and launches a one-shot
 successor. The new HEAD verifies that it is ready in the same session and reports
 the result to the original conversation. Do not treat the acceptance notification
-alone as proof that the restart completed. You do not need to send `/stop head`
-first. The restart cancels the busy HEAD’s original approval cards, withdraws queued
+alone as proof that the restart completed.
+
+With AGY HEAD, wait for active work to finish and resolve uncertain work before
+sending `/restart`. The Gateway checks the installed AGY executable and profile
+before shutdown. The new HEAD must confirm the original session, model and thought level.
+
+With OMP HEAD, you do not need to send `/stop head` first.
+The restart cancels the busy HEAD’s original approval cards, withdraws queued
 inputs, and stops any in-progress turn and goal. It also cancels native background
 work owned by HEAD and waits for actual exit. The new HEAD reuses the same session,
 working directory, and existing native profile, and checks memory configuration

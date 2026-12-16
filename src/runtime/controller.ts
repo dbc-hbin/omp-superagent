@@ -734,7 +734,7 @@ export class Superagent {
     const sessionId = this.store.getMeta("head:agy:sessionId");
     const restart = this.restartFence();
     if (restart && (restart.engine !== "agy" || restart.sessionId !== sessionId || this.store.getMeta("main:sessionId") !== sessionId))
-      throw new Error("AGY update cannot reopen the original HEAD session; no new session was started");
+      throw new Error("AGY restart cannot reopen the original HEAD session; no new session was started");
     const head = await this.agy.open("main", generation, this.config.headCwd, sessionId ?? undefined);
     this.store.setMeta("head:agy:sessionId", head.sessionId);
     this.store.setMeta("main:sessionId", head.sessionId);

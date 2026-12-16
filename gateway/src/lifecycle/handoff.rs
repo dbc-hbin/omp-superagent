@@ -28,10 +28,12 @@ const PREPARATION_TIMEOUT: Duration = Duration::from_secs(150);
 // Local profile only: allow for the installation lock, the 30s native
 // validation and cleanup. The following read-only check has a separate budget.
 const AGY_PROFILE_TIMEOUT: Duration = Duration::from_secs(75);
+const AGY_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) fn preparation_timeout(record: &Record) -> Duration {
     match (&record.release_update, &record.engine) {
         (Some(_), Engine::Agy) => PREPARATION_TIMEOUT * 2 + AGY_PROFILE_TIMEOUT,
         (Some(_), _) => PREPARATION_TIMEOUT * 2,
+        (None, Engine::Agy) => PREPARATION_TIMEOUT + AGY_PREFLIGHT_TIMEOUT,
         _ => PREPARATION_TIMEOUT,
     }
 }
@@ -221,24 +223,22 @@ pub async fn restart_runner(config: &LifecycleConfig, id: &str) -> Result<()> {
             // settings writes. Publish only a read-only preflight, under the
             // same short transaction that verifies the request still owns it.
             config.preflight_memory().await?;
-            if record.engine == Engine::Agy && record.release_update.is_some() {
+            if record.engine == Engine::Agy {
                 // Match coordinator startup, including its absolute fixture override.
                 let mut environment = config.head_environment();
                 if let Some(root) = superkit.fixture_root() {
                     environment.insert(FIXTURE_ROOT.into(), root.into());
                 }
-                // Derive the staged adapter's workspace from the installed
-                // release only. Never install or advance the upstream pointer.
-                for (operation, timeout) in [
-                    ("agy-prepare-profile", AGY_PROFILE_TIMEOUT),
-                    ("agy-preflight", Duration::from_secs(10)),
-                ] {
+                // Only a staged release needs a new profile. A plain restart
+                // must verify the installed executable and profile without writing.
+                let prepare = record.release_update.as_ref().map(|_| ("agy-prepare-profile", AGY_PROFILE_TIMEOUT));
+                for (operation, timeout) in prepare.into_iter().chain([("agy-preflight", AGY_PREFLIGHT_TIMEOUT)]) {
                     validate_preparation(&db, config, id, &plan)?;
                     let mut helper = bun(config, &environment);
                     helper.arg(config.root.join("src/host-sdk-helper.ts")).arg(operation);
                     let result = capture(helper, None, timeout).await
-                        .with_context(|| format!("Staged AGY {operation} failed"))?;
-                    ensure!(result == b"true", "Staged AGY {operation} did not confirm readiness");
+                        .with_context(|| format!("AGY {operation} failed"))?;
+                    ensure!(result == b"true", "AGY {operation} did not confirm readiness");
                 }
             }
             mark_ready(&mut db, config, id, &plan)?;

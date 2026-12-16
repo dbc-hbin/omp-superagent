@@ -261,7 +261,7 @@ pub(super) fn validate_identity(
                 && same_path(&record.session_file, &file)
         }
         RestartHead::Agy(head) => {
-            let raw = get(FENCE)?.context("Missing AGY release fence")?;
+            let raw = get(FENCE)?.context("Missing AGY restart fence")?;
             let fence: Fence = serde_json::from_str(&raw)?;
             record.engine == Engine::Agy && engine.as_deref() == Some("agy")
                 && record.head_pid == head.pid && head.valid()
