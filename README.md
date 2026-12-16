@@ -112,7 +112,7 @@ For one task, ask "Review this PR in an AGY lane" in your first message. New lan
 
 Superagent connects through [ACP](https://antigravity.google/docs/cli/acp/). See [OMP and AGY engines](docs/design/agy-engines.md) for supported behavior and recovery limits.
 
-AGY `/model` and `/effort` use the options advertised by its native session. OMP presets, `/fast`, manual `/compact`, and messenger `/restart` are OMP-only. With AGY HEAD, use operator `stop` and `start` after work settles to reopen its saved session. Reconnection or engine switching never automatically repeats an uncertain request.
+AGY `/model` and `/effort` use the options advertised by its native session. OMP presets, `/fast`, and manual `/compact` are OMP-only. With AGY HEAD, send `/restart` after work settles. The replacement verifies the same AGY session, model and thought level before accepting work. Reconnection or engine switching never automatically repeats an uncertain request.
 
 AGY HEAD and lanes automatically retain settled work observations in the configured Mnemopi banks and can search/read those memories through `memory_search` and `memory_read`. `memory_status` reports availability and synchronization. This uses the public OMP memory SDK without another HEAD; native profile settings and bank boundaries remain effective. A missing write acknowledgment is held for inspection, never automatically repeated.
 

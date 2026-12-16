@@ -711,7 +711,7 @@ export class Superagent {
     const actual = this.coordinatorHealth();
     const raw = restart && this.store.getMeta(`gateway:restart:${restart.requestId}`);
     const receipt: GatewayRestartRecord | null = raw ? JSON.parse(raw) : null;
-    if (restart?.engine !== "agy" || !restart.releaseUpdate || !restart.checkpoint?.agySelection
+    if (restart?.engine !== "agy" || !restart.checkpoint?.agySelection
       || !["handoff", "accepted"].includes(restart.state) || request.engine !== "agy" || request.coordinatorPid !== process.pid
       || request.requestId !== restart.requestId || request.sessionId !== restart.sessionId || request.pid !== restart.ownerPid
       || request.agySelection !== restart.checkpoint.agySelection || actual.agySelection !== request.agySelection
@@ -719,7 +719,7 @@ export class Superagent {
       || receipt?.state !== "accepted" || !this.matchingRestart(restart, receipt) || receipt.gatewayPid !== process.ppid
       || this.store.getMeta("gateway:restart-active") !== restart.requestId
       || this.store.getMeta("gateway:operator-stop") !== (restart.stopBoundary ?? null))
-      throw new DeliveryError("AGY update lost its idle owner, selection or accepted release request", "rejected");
+      throw new DeliveryError("AGY restart lost its idle owner, selection or accepted restart request", "rejected");
   }
 
   private headEngineIdle(): boolean {
@@ -734,7 +734,7 @@ export class Superagent {
     const sessionId = this.store.getMeta("head:agy:sessionId");
     const restart = this.restartFence();
     if (restart && (restart.engine !== "agy" || restart.sessionId !== sessionId || this.store.getMeta("main:sessionId") !== sessionId))
-      throw new Error("AGY update cannot reopen the original HEAD session; no new session was started");
+      throw new Error("AGY restart cannot reopen the original HEAD session; no new session was started");
     const head = await this.agy.open("main", generation, this.config.headCwd, sessionId ?? undefined);
     this.store.setMeta("head:agy:sessionId", head.sessionId);
     this.store.setMeta("main:sessionId", head.sessionId);
@@ -6136,7 +6136,7 @@ export class Superagent {
     const restart = JSON.parse(value) as HeadRestart;
     if (!restart.inputId || !restart.requestId || !restart.ackOutputId || !Number.isSafeInteger(restart.ownerPid)
       || restart.ownerPid <= 0 || !restart.sessionId || (restart.engine === "agy"
-        ? !restart.releaseUpdate || restart.sessionFile !== "" : restart.engine !== undefined || restart.sessionFile !== this.headSessionFile())) {
+        ? restart.sessionFile !== "" : restart.engine !== undefined || restart.sessionFile !== this.headSessionFile())) {
       throw new Error("Invalid durable service restart fence; reconcile the original request before dispatching work");
     }
     return restart;
@@ -6223,9 +6223,12 @@ export class Superagent {
     // Only a *new* owner command can supersede a restart that stopped before
     // handoff: a checkpoint whose final idle readback was negative, or one that
     // failed before any Gateway receipt. Never repeat an ambiguous handoff.
+    const agy = this.headEngine() === "agy";
+    const identity = agy ? this.agy.updateIdentity() : live && this.current(live) ? { pid: live.nativePid, sessionId: live.sessionId } : null;
     const supersedable = (prior?.state === "checkpoint-blocked" && !!prior.checkpoint
       || prior?.state === "failed") && !this.restartActive
-      && prior.ownerPid === live?.nativePid && prior.sessionId === live?.sessionId
+      && prior.engine === (agy ? "agy" : undefined)
+      && prior.ownerPid === identity?.pid && prior.sessionId === identity?.sessionId
       && prior.stopBoundary === this.store.getMeta("gateway:operator-stop")
       && !this.store.getMeta(`gateway:restart:${prior.requestId}`);
     const blockedCheckpoint = supersedable ? prior?.checkpoint : undefined;
@@ -6234,15 +6237,11 @@ export class Superagent {
         : !this.adapters.requestRestart ? "The managed Gateway restart transport is unavailable." : "An earlier restart is still held; inspect its original checkpoint/lifecycle receipt."} No process was stopped.`, "cancelled");
       return false;
     }
-    const agy = this.headEngine() === "agy";
-    if (agy && !update) {
-      this.controlReply(input, "AGY HEAD에서는 /restart를 지원하지 않습니다. 릴리스 업데이트는 소유자 DM에서 /update를 사용하세요.", "cancelled");
-      return false;
-    }
-    const identity = agy ? this.agy.updateIdentity() : live && this.current(live) ? { pid: live.nativePid, sessionId: live.sessionId } : null;
     if (!identity?.pid || !Number.isSafeInteger(identity.pid) || identity.pid <= 0) {
       this.controlReply(input, agy
-        ? "AGY 업데이트 보류: ACP 프로세스, 세션 재개 지원 또는 모델 설정을 확인할 수 없습니다. 실행 중인 프로세스는 중지하지 않았습니다."
+        ? (update
+          ? "AGY 업데이트 보류: ACP 프로세스, 세션 재개 지원 또는 모델 설정을 확인할 수 없습니다. 실행 중인 프로세스는 중지하지 않았습니다."
+          : "Gateway AND HEAD restart held: AGY ACP process, session resume support, or model selection is unavailable. No process was stopped.")
         : "Gateway AND HEAD restart held: native HEAD ownership is unavailable. Inspect its native socket/session identity; no process was stopped.", "cancelled");
       return false;
     }
@@ -6434,7 +6433,9 @@ export class Superagent {
       if (restart.engine === "agy") {
         const before = this.coordinatorHealth();
         if (!before.ready || before.busy || !before.agySelection || before.pid !== restart.ownerPid || before.sessionId !== restart.sessionId) {
-          this.refuseRestart(restart, "AGY HEAD is busy or its session cannot be verified. After work settles, use /update in the owner DM.");
+          this.refuseRestart(restart, restart.releaseUpdate
+            ? "AGY HEAD is busy or its session cannot be verified. After work settles, use /update in the owner DM."
+            : "AGY HEAD is busy or its session cannot be verified. After work settles, send a new /restart.");
           return;
         }
         const residents = await this.checkpointResidents(restart);
@@ -6442,7 +6443,9 @@ export class Superagent {
         const current = this.coordinatorHealth();
         if (!current.ready || current.busy || current.pid !== before.pid || current.sessionId !== before.sessionId
           || current.agySelection !== before.agySelection) {
-          this.refuseRestart(restart, "AGY HEAD changed during the update check. Use /update to select the release again.");
+          this.refuseRestart(restart, restart.releaseUpdate
+            ? "AGY HEAD changed during the update check. Use /update to select the release again."
+            : "AGY HEAD changed during the restart check. Send a new /restart.");
           return;
         }
         restart = { ...restart, checkpoint: { agySelection: before.agySelection, goalActive: false, model: null, residents } };
@@ -6746,12 +6749,14 @@ export class Superagent {
     if (this.store.getMeta(key) !== ready) this.store.setMeta(key, ready);
   }
 
-  private reconcileAgyUpdate(restart: HeadRestart, receipt: GatewayRestartRecord | null): void {
-    if (!restart.releaseUpdate) return;
+  private reconcileAgyRestart(restart: HeadRestart, receipt: GatewayRestartRecord | null): void {
+    const update = !!restart.releaseUpdate;
     if (!receipt) {
       if ((restart.state === "checking" || restart.state === "acknowledging") && !this.pidAlive(restart.ownerPid)
         && this.getHeadBinding()?.sessionId === restart.sessionId)
-        this.refuseRestart(restart, "The predecessor exited before accepting the update. Use /update to select the release again.");
+        this.refuseRestart(restart, update
+          ? "The predecessor exited before accepting the update. Use /update to select the release again."
+          : "The predecessor exited before accepting the restart. Send a new /restart.");
       return;
     }
     if (!["handoff", "accepted", "uncertain"].includes(restart.state)) return;
@@ -6760,7 +6765,9 @@ export class Superagent {
     if (this.pidAlive(restart.ownerPid) || this.pidAlive(receipt.gatewayPid)) return;
     const head = this.agy.updateIdentity();
     if (receipt.state === "failed" || receipt.state === "started" && head && head.agySelection !== restart.checkpoint?.agySelection) {
-      const output = this.restartOutput(restart, "AGY update held: replacement readiness or original model/effort could not be confirmed. No prompt was replayed.");
+      const output = this.restartOutput(restart, update
+        ? "AGY update held: replacement readiness or original model/effort could not be confirmed. No prompt was replayed."
+        : "AGY restart held: replacement readiness or original model/effort could not be confirmed. No prompt was replayed.");
       this.store.recordRestartCheckpointFailure(JSON.stringify(restart), restart.stopBoundary ?? null,
         JSON.stringify({ ...restart, state: "failed" }), output);
       return;
@@ -6769,7 +6776,12 @@ export class Superagent {
       || receipt.successorPid !== process.ppid || receipt.gatewayPid === receipt.successorPid
       || JSON.parse(this.store.getMeta("gateway:socket") ?? "null")?.pid !== receipt.successorPid
       || !this.ready || this.stopped || !this.headEngineIdle() || this.agy.updateBusy()) return;
-    this.publishReleaseReady(restart, receipt);
+    if (update) {
+      this.publishReleaseReady(restart, receipt);
+      return;
+    }
+    this.restartResult(restart, "Gateway AND HEAD restarted and restored the original AGY session and model settings.");
+    this.saveRestart({ ...restart, state: "ready" }, false);
   }
 
   private async reconcileRestart(): Promise<void> {
@@ -6801,8 +6813,11 @@ export class Superagent {
       }
       if (restart.engine === "agy") {
         if (receipt && !this.matchingRestart(restart, receipt)) return;
-        if (receipt?.state === "refused") await this.restartNotice({ requestId: restart.requestId, outcome: "refused", reason: receipt.reason ?? "Gateway refused the update" });
-        else this.reconcileAgyUpdate(restart, receipt);
+        if (receipt?.state === "refused") await this.restartNotice({
+          requestId: restart.requestId, outcome: "refused",
+          reason: receipt.reason ?? (restart.releaseUpdate ? "Gateway refused the update" : "Gateway refused the restart"),
+        });
+        else this.reconcileAgyRestart(restart, receipt);
         return;
       }
       if (!receipt) {

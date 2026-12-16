@@ -7,7 +7,7 @@ import type { AgentEngine, Inbound, Route } from "../src/contracts";
 import { AgyUncertainError, type AgyInput, type AgyOpenOptions, type AgyPermission, type AgyPromptResult } from "../src/engines/agy";
 import type { AgyDriver } from "../src/runtime/agy";
 import type { AgyMemory } from "../src/omp/agy-memory";
-import { Superagent } from "../src/runtime/controller";
+import { Superagent, type RuntimeAdapters } from "../src/runtime/controller";
 import { Store } from "../src/storage/store";
 import { executionModel, otherModel, HostTransport, MessengerTransport } from "./fixtures/runtime-transports";
 import { waitForNativeCondition } from "./fixtures/native-subprocess";
@@ -15,6 +15,7 @@ import { waitForNativeCondition } from "./fixtures/native-subprocess";
 const nativeModels = new Map<string, string>();
 class AgyTransport implements AgyDriver {
   readonly sessionId: string;
+  pid?: number;
   readonly configOptions: SessionConfigOption[];
   readonly capabilities: AgentCapabilities = { loadSession: true };
   availableCommands: AvailableCommand[] = ["super", "super-plan", "super-run", "super-graph", "super-research", "superstack", "moonshot", "code-mode"]
@@ -104,7 +105,8 @@ const input = (id: string, text: string, destination = route()): Inbound => ({
 });
 const until = (predicate: () => boolean, label: string) => waitForNativeCondition(predicate, 2_000, label);
 
-async function fixture(engine: AgentEngine, reuse?: string, prepareDriver?: (driver: AgyTransport) => void | Promise<void>, agyMemory?: AgyMemory) {
+async function fixture(engine: AgentEngine, reuse?: string, prepareDriver?: (driver: AgyTransport) => void | Promise<void>, agyMemory?: AgyMemory,
+  extraAdapters?: Partial<RuntimeAdapters>) {
   const directory = reuse ?? realpathSync(mkdtempSync("/tmp/sa-hybrid-"));
   const config: Config = { path: join(directory, "config.json"), stateDir: directory, headCwd: directory,
     command: [process.execPath], maxHosts: 4, maxSubagents: 6, idleMs: 60_000,
@@ -142,6 +144,7 @@ async function fixture(engine: AgentEngine, reuse?: string, prepareDriver?: (dri
       if (selected === "omp") hosts.set(mainPaths.socketPath, new HostTransport(mainPaths.sessionFile, "omp-head-session"));
       return { engine: selected, ...(selected === "omp" ? { sessionId: "omp-head-session" } : {}) };
     },
+    ...extraAdapters,
   });
   fixtures.push({ runtime, directory });
   await runtime.start();
@@ -562,3 +565,114 @@ test("AGY native model holds, permissions and lifecycle survive uncertain acknow
     expect(paused.drivers.at(-1)?.inputs).toEqual([]);
   } finally { releaseResume.resolve(); }
 }, 15_000);
+
+test("AGY HEAD supports Discord /restart when idle and enforces safety holds", async () => {
+  const requests: Array<{ requestId: string; inputId: string; ackOutputId: string }> = [];
+  const oldPid = 999_991;
+  const newPid = 999_992;
+  const oldGatewayPid = 999_990;
+  let currentPid = oldPid;
+  const f = await fixture("agy", undefined, driver => { driver.pid = currentPid; }, undefined, {
+    requestRestart: async req => {
+      requests.push(req);
+      const record = {
+        requestId: req.requestId, inputId: req.inputId, ackOutputId: req.ackOutputId,
+        engine: "agy" as const, gatewayPid: process.ppid, headPid: oldPid,
+        sessionId: f.store.getMeta("head:agy:sessionId")!, sessionFile: "",
+        state: "accepted" as const,
+      };
+      f.store.setMeta(`gateway:restart:${req.requestId}`, JSON.stringify(record));
+      f.store.setMeta("gateway:restart-active", req.requestId);
+      return record;
+    },
+  });
+  const first = f.head() as AgyTransport;
+
+  // Busy AGY HEAD refuses /restart without touching the running turn or calling requestRestart.
+  await receive(f, input("busy-turn", "작업 진행해 주세요."));
+  await until(() => first.busy, "AGY HEAD running before /restart");
+  await receive(f, { ...input("discord:2:interaction:100001", "/restart"), messageId: null, interactionId: "100001" });
+  await until(() => f.store.input("discord:2:interaction:100001")?.state === "cancelled", "Busy /restart refused");
+  expect(requests).toHaveLength(0);
+  expect(first.busy).toBe(true);
+  first.complete("Completed busy work");
+  await until(() => f.store.input("busy-turn")?.state === "done", "Busy turn finished");
+
+  // Idle AGY HEAD accepts Discord app command /restart, checkpoints agySelection, and validates shutdown.
+  await receive(f, { ...input("discord:2:interaction:100002", "/restart"), messageId: null, interactionId: "100002" });
+  await until(() => requests.length === 1, "AGY /restart handed off to Gateway");
+  const fence = JSON.parse(f.store.getMeta("head:restart-fence")!);
+  expect(fence).toMatchObject({
+    engine: "agy", sessionId: first.sessionId, sessionFile: "", ownerPid: oldPid, state: "accepted",
+    checkpoint: { agySelection: JSON.stringify(["fixture-agy", null]) },
+  });
+  expect(fence.releaseUpdate).toBeUndefined();
+  expect(() => f.runtime.assertAgyUpdateShutdown({
+    engine: "agy", coordinatorPid: process.pid, requestId: fence.requestId,
+    sessionId: first.sessionId, pid: oldPid, agySelection: fence.checkpoint.agySelection,
+  })).not.toThrow();
+
+  // Simulate replacement Gateway + coordinator booting with dead predecessor PIDs and matching AGY identity.
+  await f.runtime.stop();
+  const replacementReceipt = {
+    requestId: fence.requestId, inputId: fence.inputId, ackOutputId: fence.ackOutputId,
+    engine: "agy" as const, gatewayPid: oldGatewayPid, successorPid: process.ppid,
+    headPid: oldPid, replacementPid: newPid, sessionId: first.sessionId, sessionFile: "",
+    state: "started" as const,
+  };
+  const handoffStore = new Store(join(f.directory, "coordination.sqlite"));
+  handoffStore.setMeta(`gateway:restart:${fence.requestId}`, JSON.stringify(replacementReceipt));
+  handoffStore.setMeta("gateway:restart-active", "");
+  handoffStore.setMeta("gateway:socket", JSON.stringify({ pid: process.ppid }));
+  handoffStore.close();
+
+  // Verify replacement with matching AGY session and model clears the fence and posts completion.
+  currentPid = newPid;
+  const resumed = await fixture("agy", f.directory, driver => { driver.pid = currentPid; });
+  await until(() => resumed.store.getMeta("head:restart-fence") === "", "AGY /restart fence cleared on verified replacement");
+  await until(() => resumed.messenger.sent.some(output => output.text.includes("restored the original AGY session and model settings")), "AGY /restart completion delivered");
+  await resumed.runtime.stop();
+
+  // Verify a mismatched AGY model selection holds the restart as failed instead of clearing the fence.
+  const mismatch = await fixture("agy", undefined, driver => { driver.pid = oldPid; }, undefined, {
+    requestRestart: async req => {
+      const record = {
+        requestId: req.requestId, inputId: req.inputId, ackOutputId: req.ackOutputId,
+        engine: "agy" as const, gatewayPid: process.ppid, headPid: oldPid,
+        sessionId: mismatch.store.getMeta("head:agy:sessionId")!, sessionFile: "",
+        state: "accepted" as const,
+      };
+      mismatch.store.setMeta(`gateway:restart:${req.requestId}`, JSON.stringify(record));
+      mismatch.store.setMeta("gateway:restart-active", req.requestId);
+      return record;
+    },
+  });
+  const mismatchHead = mismatch.head() as AgyTransport;
+  await receive(mismatch, { ...input("discord:2:interaction:100004", "/restart"), messageId: null, interactionId: "100004" });
+  await until(() => JSON.parse(mismatch.store.getMeta("head:restart-fence") ?? "null")?.state === "accepted", "Mismatch /restart accepted");
+  const mismatchFence = JSON.parse(mismatch.store.getMeta("head:restart-fence")!);
+  await mismatch.runtime.stop();
+  const mismatchStore = new Store(join(mismatch.directory, "coordination.sqlite"));
+  mismatchStore.setMeta(`gateway:restart:${mismatchFence.requestId}`, JSON.stringify({
+    requestId: mismatchFence.requestId, inputId: mismatchFence.inputId, ackOutputId: mismatchFence.ackOutputId,
+    engine: "agy", gatewayPid: oldGatewayPid, successorPid: process.ppid,
+    headPid: oldPid, replacementPid: newPid, sessionId: mismatchHead.sessionId, sessionFile: "", state: "started",
+  }));
+  mismatchStore.setMeta("gateway:restart-active", "");
+  mismatchStore.setMeta("gateway:socket", JSON.stringify({ pid: process.ppid }));
+  mismatchStore.close();
+  nativeModels.set(mismatchHead.sessionId, "fixture-agy-alternate");
+  const held = await fixture("agy", mismatch.directory, driver => { driver.pid = newPid; });
+  await until(() => JSON.parse(held.store.getMeta("head:restart-fence")!).state === "failed", "Selection mismatch held as failed");
+}, 15_000);
+
+test("AGY HEAD refuses /restart when ACP process identity is unavailable", async () => {
+  const requests: unknown[] = [];
+  const f = await fixture("agy", undefined, undefined, undefined, {
+    requestRestart: async req => { requests.push(req); throw new Error("should not call"); },
+  });
+  await receive(f, { ...input("discord:2:interaction:100003", "/restart"), messageId: null, interactionId: "100003" });
+  await until(() => f.store.input("discord:2:interaction:100003")?.state === "cancelled", "Missing PID /restart refused");
+  expect(requests).toHaveLength(0);
+  expect(f.messenger.sent.some(output => output.text.includes("AGY ACP process, session resume support, or model selection is unavailable"))).toBe(true);
+}, 10_000);

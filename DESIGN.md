@@ -177,10 +177,12 @@ Operator stop supersedes rotation. See `head.rotation.stage` in `omp-sa status`.
 
 ### Explicit restart
 
-Authenticated `/restart` with OMP HEAD replaces **Gateway, coordinator and OMP HEAD**,
-while independent OMP lane Hosts remain running. Active or unresolved AGY work
-holds this operation. With AGY HEAD, use operator stop/start after work settles
-to reopen the exact saved AGY session. It is not a model turn. See the [operator procedure](docs/OPERATIONS.en.md#status-context-usage-and-stopping-work)
+Authenticated `/restart` replaces **Gateway, coordinator and HEAD** while
+independent OMP lane Hosts remain running. Active or unresolved AGY work
+holds this operation. An idle [AGY HEAD](docs/design/agy-engines.md) reopens
+the same ACP session and verifies its model and thought level. The native
+checkpoint and goal steps below apply to OMP HEAD. Neither engine starts a
+model turn for the command. See the [operator procedure](docs/OPERATIONS.en.md#status-context-usage-and-stopping-work)
 for platform commands, checkpoints, refusals and readiness.
 
 - **Checkpoint:** Fence dispatch. Bind the original owner input, its confirmed

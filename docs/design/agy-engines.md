@@ -190,11 +190,11 @@ resume or load. An OMP socket, journal or preset is not an AGY credential.
 The release becomes the default only after the replacement confirms that
 selection. No engine switch or model turn is part of the update.
 
-Typed `/restart` is supported only with OMP HEAD. It cannot preserve active
-AGY execution through coordinator replacement; active or unresolved AGY work
-holds that operation. For AGY HEAD, use the operator's normal `stop` and
-`start` after work settles. Stop verifies the owned coordinator's exit; start
-reopens the saved AGY session. Losing a parent pipe closes coordinator-owned AGY
+Typed `/restart` uses the same idle, ownership and selection checks for AGY
+without selecting a release. The runner checks the installed AGY executable
+and profile before shutdown. Active or unresolved AGY work holds the restart.
+The replacement coordinator must confirm the recorded ACP process, session and
+selection before clearing the restart fence. Losing a parent pipe closes coordinator-owned AGY
 processes and leaves unconfirmed admissions uncertain. Independent OMP lane
 Hosts retain their own process custody.
 

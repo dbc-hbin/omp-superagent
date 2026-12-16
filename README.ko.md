@@ -111,7 +111,7 @@ Google Antigravity(AGY)를 헤드로 쓰거나 로컬 레인 하나에만 작업
 
 Superagent는 [ACP](https://antigravity.google/docs/cli/acp/)로 연결합니다. 지원 범위와 복구 조건은 [OMP·AGY 구현 문서](docs/design/agy-engines.md)를 참고하세요.
 
-AGY의 `/model`·`/effort`는 해당 세션이 제공하는 모델·사고 수준을 사용합니다. OMP 프리셋, `/fast`, 수동 `/compact`, 메신저 `/restart`는 OMP 전용입니다. AGY 헤드는 작업이 정리된 뒤 운영 CLI의 `stop`·`start`로 같은 네이티브 세션에 다시 연결합니다. 결과가 불확실한 요청은 재연결이나 엔진 전환으로 자동 반복하지 않습니다.
+AGY의 `/model`·`/effort`는 해당 세션이 제공하는 모델·사고 수준을 사용합니다. OMP 프리셋, `/fast`, 수동 `/compact`는 OMP 전용입니다. AGY 헤드에서는 작업이 끝난 뒤 `/restart`를 보내세요. 새 헤드는 기존 AGY 세션과 모델·사고 수준이 일치하는지 확인한 뒤 작업을 받습니다. 결과가 불확실한 요청은 재연결이나 엔진 전환으로 자동 반복하지 않습니다.
 
 AGY 헤드와 레인의 작업 기록은 설정된 Mnemopi 저장소에 자동으로 남으며, AGY도 `memory_search`·`memory_read`로 검색하고 읽을 수 있습니다. `memory_status`로 저장소와 동기화 상태를 확인합니다. 별도 헤드 없이 OMP의 공개 기억 SDK를 사용하며, 기존 프로필 설정과 bank 범위를 따릅니다. 저장 응답을 잃으면 확인이 필요한 상태로 남기고 자동으로 중복 저장하지 않습니다.
 
