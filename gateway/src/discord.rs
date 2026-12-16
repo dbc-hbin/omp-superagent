@@ -157,7 +157,7 @@ impl Discord {
                 cards: Cards::default(),
                 purpose_lock: Mutex::new(()),
                 presence: Presence::default(),
-                typing: Arc::new(Mutex::new(Typing::new())),
+                typing: Arc::default(),
                 releases: releases::ReleaseUpdates::new()?,
                 dashboard: dashboard::Dashboard::default(),
                 stopping: AtomicBool::new(false),

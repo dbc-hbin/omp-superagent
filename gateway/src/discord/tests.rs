@@ -391,6 +391,7 @@ async fn discord_fixture_with_http(mut config: Value, store: &Arc<Store>, router
                 cards: Cards::default(),
                 purpose_lock: Mutex::new(()),
                 presence: Presence::default(),
+                typing: Arc::default(),
                 releases: releases::ReleaseUpdates::new()?,
                 dashboard: dashboard::Dashboard::default(),
             }),
@@ -1005,7 +1006,7 @@ async fn group_thread_accepts_only_live_member_text_and_replies_without_owner_ef
 
 #[tokio::test]
 async fn discord_typing_indicator_renews_deduplicates_stops_and_isolates_errors() {
-    let temporary = temp();
+    let temporary = Temp::new();
     let store = Arc::new(Store::open(&temporary.0).unwrap());
     let (hub, ws, mut observed, _, server, responses, _) =
         discord_fixture_with_store(json!({"discord":{}}), &store).await;
