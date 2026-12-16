@@ -53,7 +53,9 @@ impl Fixture {
             "HOME" | "PATH" => Some(self.home().as_os_str().to_owned()),
             "CODEX_HOME" => Some(self.home().join("managed").into_os_string()),
             "TMPDIR" => Some(self.home().join("fake-temp").into_os_string()),
-            "OPENAI_API_KEY" | "DISCORD_BOT_TOKEN" | "HTTPS_PROXY" | "PYTHONPATH" | "RUST_LOG" => Some("fixture-untrusted".into()),
+            "OPENAI_API_KEY" | "DISCORD_BOT_TOKEN" | "HTTPS_PROXY" | "PYTHONPATH" | "RUST_LOG" => {
+                Some("fixture-untrusted".into())
+            }
             _ => None,
         }
     }
@@ -206,7 +208,7 @@ async fn tolerates_additive_rpc_envelope_fields_such_as_emitted_at_ms() {
          {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{},\"emittedAtMs\":1797331234568}"
             .to_owned(),
         String::new(),
-        json!({"id":2,"result":account,"emittedAtMs":1797331234569}).to_string(),
+        json!({"id":2,"result":account,"emittedAtMs":1_797_331_234_569_u64}).to_string(),
         json!({"id":3,"result":status}).to_string(),
         json!({"id":4,"result":account}).to_string(),
     ];
@@ -219,8 +221,6 @@ async fn tolerates_additive_rpc_envelope_fields_such_as_emitted_at_ms() {
 
 #[tokio::test]
 async fn rejects_conflicting_jsonrpc_envelope_members() {
-    let account = active_account();
-    let status = auth_status(&claims());
     for invalid_first_frame in [
         "{\"id\":99,\"method\":\"account/updated\",\"params\":{}}",
         "{\"id\":null,\"method\":\"account/updated\",\"params\":{}}",
@@ -232,10 +232,8 @@ async fn rejects_conflicting_jsonrpc_envelope_members() {
         "{\"jsonrpc\":\"1.0\",\"method\":\"account/updated\",\"params\":{}}",
     ] {
         let fixture = Fixture::new();
-        let mut responses = exchange(&account, &status, &account);
-        responses[0] =
-            format!("{invalid_first_frame}\n{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}");
-        let command = fixture.command(&responses, EOF);
+        // A second ID-1 reply could mask acceptance of the malformed first reply.
+        let command = fixture.command(&[invalid_first_frame.to_owned()], "exit 0\n");
         assert_rejected(
             run_broker(command).await,
             "Unexpected Codex managed-login response",

@@ -54,6 +54,8 @@ struct Reply<'a> {
     _jsonrpc: (),
     #[serde(default, rename = "method", deserialize_with = "forbidden")]
     _method: (),
+    #[serde(default, rename = "params", deserialize_with = "forbidden")]
+    _params: (),
     #[serde(default, rename = "error", deserialize_with = "forbidden")]
     _error: (),
 }
