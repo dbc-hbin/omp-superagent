@@ -30,7 +30,6 @@ impl Request {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Notification<'a> {
     #[serde(borrow)]
     method: &'a RawValue,
@@ -38,16 +37,25 @@ struct Notification<'a> {
     params: Option<&'a RawValue>,
     #[serde(default, rename = "jsonrpc", deserialize_with = "jsonrpc_v2")]
     _jsonrpc: (),
+    #[serde(default, rename = "id", deserialize_with = "forbidden")]
+    _id: (),
+    #[serde(default, rename = "result", deserialize_with = "forbidden")]
+    _result: (),
+    #[serde(default, rename = "error", deserialize_with = "forbidden")]
+    _error: (),
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Reply<'a> {
     id: u64,
     #[serde(borrow)]
     result: &'a RawValue,
     #[serde(default, rename = "jsonrpc", deserialize_with = "jsonrpc_v2")]
     _jsonrpc: (),
+    #[serde(default, rename = "method", deserialize_with = "forbidden")]
+    _method: (),
+    #[serde(default, rename = "error", deserialize_with = "forbidden")]
+    _error: (),
 }
 
 // Codex also supports its original envelope with no version member.
@@ -56,6 +64,11 @@ fn jsonrpc_v2<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result
         return Ok(());
     }
     Err(serde::de::Error::custom("expected JSON-RPC 2.0"))
+}
+
+// Reject conflicting JSON-RPC envelope keys while allowing additive broker metadata (for example, emittedAtMs).
+fn forbidden<'de, D: Deserializer<'de>>(_: D) -> std::result::Result<(), D::Error> {
+    Err(serde::de::Error::custom("unexpected JSON-RPC member"))
 }
 
 pub(super) struct Rpc {

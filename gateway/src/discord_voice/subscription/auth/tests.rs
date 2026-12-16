@@ -195,3 +195,50 @@ fn rejects_relative_managed_home_before_creating_the_broker() {
     });
     assert!(result.unwrap_err().to_string().contains("must be absolute"));
 }
+
+#[tokio::test]
+async fn tolerates_additive_rpc_envelope_fields_such_as_emitted_at_ms() {
+    let fixture = Fixture::new();
+    let account = active_account();
+    let status = auth_status(&claims());
+    let responses = [
+        "{\"method\":\"account/updated\",\"params\":{},\"emittedAtMs\":1797331234567}\n\
+         {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{},\"emittedAtMs\":1797331234568}"
+            .to_owned(),
+        String::new(),
+        json!({"id":2,"result":account,"emittedAtMs":1797331234569}).to_string(),
+        json!({"id":3,"result":status}).to_string(),
+        json!({"id":4,"result":account}).to_string(),
+    ];
+    let command = fixture.command(&responses, EOF);
+    let login = run_broker(command).await.unwrap();
+    assert_eq!(login.account_id(), "fixture-account");
+    assert_eq!(Some(login.token()), status["authToken"].as_str());
+    fixture.assert_requests(5);
+}
+
+#[tokio::test]
+async fn rejects_conflicting_jsonrpc_envelope_members() {
+    let account = active_account();
+    let status = auth_status(&claims());
+    for invalid_first_frame in [
+        "{\"id\":99,\"method\":\"account/updated\",\"params\":{}}",
+        "{\"id\":null,\"method\":\"account/updated\",\"params\":{}}",
+        "{\"method\":\"account/updated\",\"result\":{}}",
+        "{\"method\":\"account/updated\",\"error\":{\"code\":-1}}",
+        "{\"id\":1,\"result\":{},\"error\":{\"code\":-1}}",
+        "{\"id\":1,\"result\":{},\"error\":null}",
+        "{\"id\":1,\"method\":\"initialize\",\"result\":{}}",
+        "{\"jsonrpc\":\"1.0\",\"method\":\"account/updated\",\"params\":{}}",
+    ] {
+        let fixture = Fixture::new();
+        let mut responses = exchange(&account, &status, &account);
+        responses[0] =
+            format!("{invalid_first_frame}\n{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}");
+        let command = fixture.command(&responses, EOF);
+        assert_rejected(
+            run_broker(command).await,
+            "Unexpected Codex managed-login response",
+        );
+    }
+}
