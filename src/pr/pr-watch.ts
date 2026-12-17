@@ -36,19 +36,23 @@ const watchSchema = Type.Object({
   seen: Type.Array(Type.String()), events: Type.Integer({ minimum: 0 }),
   error: Type.Union([Type.String(), Type.Null()]),
 });
-const commandSchema = Type.Object({
+export const prWatchSchema = Type.Object({
   action: Type.Union([Type.Literal("track"), Type.Literal("untrack")]),
-  ref: Type.String(), sourceId: Type.String(), laneId: Type.Optional(Type.String()),
+  ref: Type.String({ minLength: 1 }), sourceId: Type.String({ minLength: 1 }), laneId: Type.Optional(Type.String({ minLength: 1 })),
   intervalSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: Math.floor(Number.MAX_SAFE_INTEGER / 1000) })),
   ignoreAuthors: Type.Optional(Type.Array(Type.String({ pattern: "^[a-zA-Z0-9_\\[\\]-]+$", minLength: 1, maxLength: 100 }))),
-}, { additionalProperties: false });
+}, {
+  additionalProperties: false,
+  if: { properties: { action: { const: "untrack" } } },
+  then: { not: { anyOf: ["intervalSeconds", "laneId", "ignoreAuthors"].map(name => ({ required: [name] })) } },
+});
 const stateSchema = Type.Object({
   watches: Type.Array(watchSchema),
-  receipts: Type.Record(Type.String(), Type.Object({ command: commandSchema, result: Type.Union([watchSchema, Type.Null()]) })),
+  receipts: Type.Record(Type.String(), Type.Object({ command: prWatchSchema, result: Type.Union([watchSchema, Type.Null()]) })),
 });
 type Watch = Static<typeof watchSchema>;
 type WatchState = Static<typeof stateSchema>;
-export type PrWatchCommand = Static<typeof commandSchema>;
+export type PrWatchCommand = Static<typeof prWatchSchema>;
 
 export class PrWatchError extends Error {}
 
@@ -117,7 +121,7 @@ export class PrWatcher {
   }
 
   change(command: PrWatchCommand): Watch | null {
-    if (!Value.Check(commandSchema, command)) throw new PrWatchError("Invalid PR tracking command");
+    if (!Value.Check(prWatchSchema, command)) throw new PrWatchError("Invalid PR tracking command");
     const source = this.source(command.sourceId);
     const ref = parsePrRef(command.ref);
     const key = prKey(ref);

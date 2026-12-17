@@ -11,12 +11,16 @@ const outputSuffix = ":notice";
 const stopKey = "head:stop-boundary";
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const laneIdSchema = Type.String({ pattern: "^[a-zA-Z0-9_-]{1,128}$" });
-const commandSchema = Type.Object({
+export const laneWatchSchema = Type.Object({
   action: Type.Union([Type.Literal("track"), Type.Literal("status"), Type.Literal("untrack")]),
   sourceId: Type.String({ minLength: 1 }),
   laneId: Type.Optional(laneIdSchema),
-}, { additionalProperties: false });
-export type LaneWatchCommand = Static<typeof commandSchema>;
+}, {
+  additionalProperties: false,
+  if: { properties: { action: { enum: ["track", "untrack"] } } },
+  then: { required: ["laneId"] },
+});
+export type LaneWatchCommand = Static<typeof laneWatchSchema>;
 
 const nullableString = Type.Union([Type.String(), Type.Null()]);
 const blocked = Type.Union([Type.Literal("execution-uncertain"), Type.Literal("runtime-interrupted"), Type.Literal("kickoff-held")]);
@@ -117,7 +121,7 @@ export class LaneWatcher {
   constructor(private readonly store: StorePort, private readonly config: Config) {}
 
   change(command: LaneWatchCommand): View | readonly View[] | null {
-    if (!Value.Check(commandSchema, command)) throw new LaneWatchError("Invalid lane watch command");
+    if (!Value.Check(laneWatchSchema, command)) throw new LaneWatchError("Invalid lane watch command");
     const source = this.source(command.sourceId);
     if (!source) throw new LaneWatchError("Lane watch requires an original authorized owner source");
     const scope = routeKey(source.route);

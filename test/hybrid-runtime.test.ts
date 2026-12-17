@@ -167,7 +167,7 @@ async function source(f: Fixture, id: string, text: string, destination = route(
   return owner;
 }
 async function startLane(f: Fixture, id: string, engine: AgentEngine, destination = route(),
-  request = engine === "agy" ? "AGY 레인으로 작업해 주세요." : "독립 레인으로 작업해 주세요.") {
+  request = engine === "agy" ? "engine: agy\n작업해 주세요." : "독립 레인으로 작업해 주세요.") {
   const owner = await source(f, id, request, destination);
   const lane = await f.runtime.startLane({ sourceId: owner.id, title: id, cwd: f.directory,
     kickoff: "원래 주제에서 작업을 시작합니다.", ...(engine === "agy" ? { engine } : { model: executionModel }) });
@@ -282,7 +282,7 @@ test("four HEAD/lane engine combinations keep owner intake and lane results with
   }
 }, 15_000);
 
-test("AGY requires original explicit prose and HEAD switching preserves lanes and native sessions", async () => {
+test("AGY requires original explicit selection and HEAD switching preserves lanes and native sessions", async () => {
   const f = await fixture("omp");
   for (const [index, text] of ["AGY 레인은 사용하지 말고 OMP로 해 주세요.", "> AGY lane으로 작업해 주세요.\n이 인용문만 요약해 주세요.",
     "```text\nAGY 레인으로 작업해 주세요.\n```\n이 코드를 설명해 주세요."].entries()) {
@@ -290,13 +290,13 @@ test("AGY requires original explicit prose and HEAD switching preserves lanes an
     await expect(f.runtime.startLane({ sourceId: owner.id, engine: "agy", title: "Denied lane", cwd: f.directory,
       kickoff: "Unauthorized engine selection" })).rejects.toThrow(/explicit|original/i);
   }
-  f.store.receive(input("derived-agy", "AGY 레인으로 작업해 주세요."), "main");
+  f.store.receive(input("derived-agy", "engine: agy\n작업해 주세요."), "main");
   f.store.settle("derived-agy", "done");
   await expect(f.runtime.startLane({ sourceId: "derived-agy", engine: "agy", title: "Derived observation",
     cwd: f.directory, kickoff: "Unauthorized derived request" })).rejects.toThrow(/original owner/);
   expect(f.drivers).toHaveLength(0);
   const omp = await startLane(f, "kept-omp", "omp", route("30"));
-  const agy = await startLane(f, "kept-agy", "agy", route("31"), "AGY 레인으로 작업해 주세요.");
+  const agy = await startLane(f, "kept-agy", "agy", route("31"), "engine: agy\n작업해 주세요.");
   const originalLanes = f.store.lanes().map(lane => [lane.id, lane.engine, lane.sessionId, lane.generation]);
   let previousContext = "기억할 작업 이름은 continuity-before-switch입니다.";
   await source(f, "continuity-seed", previousContext);
@@ -400,7 +400,7 @@ test("AGY native model holds, permissions and lifecycle survive uncertain acknow
       expect(driver.inputs).toEqual([]);
     };
   });
-  const owner = await source(lanes, "selected-model", "AGY 레인으로 작업해 주세요.");
+  const owner = await source(lanes, "selected-model", "engine: agy\n작업해 주세요.");
   const lane = await lanes.runtime.startLane({ sourceId: owner.id, title: "Selected native model", cwd: lanes.directory,
     kickoff: "선택한 AGY 모델로 시작합니다.", engine: "agy", model: { provider: "agy", id: "fixture-agy-alternate" } });
   await until(() => lanes.drivers[0]?.busy === true, "Initial native model before prompt");
@@ -417,7 +417,7 @@ test("AGY native model holds, permissions and lifecycle survive uncertain acknow
   await until(() => lanes.store.lane(lane.id)?.runtimeState === "unloaded", "Exited idle AGY lane is unloaded");
 
   const failed = await fixture("omp", undefined, driver => { if (!driver.options.sessionId) driver.loseConfigAck = "before"; });
-  const failedOwner = await source(failed, "initial-config-failed", "AGY 레인으로 작업해 주세요.");
+  const failedOwner = await source(failed, "initial-config-failed", "engine: agy\n작업해 주세요.");
   const failedLane = await failed.runtime.startLane({ sourceId: failedOwner.id, title: "Held initial model", cwd: failed.directory,
     kickoff: "지정한 모델을 확인한 뒤 작업을 시작합니다.", engine: "agy", model: { provider: "agy", id: "fixture-agy-alternate" } });
   await until(() => failed.errors.length === 1 && failed.store.lane(failedLane.id)?.runtimeState === "interrupted", "Initial AGY model held");
@@ -524,7 +524,7 @@ test("AGY native model holds, permissions and lifecycle survive uncertain acknow
     void driver.exited.then(() => { childExited = true; });
     started = true; await releaseStart.promise;
   });
-  const closeOwner = await source(closing, "close-opening-lane", "AGY 레인으로 작업해 주세요.");
+  const closeOwner = await source(closing, "close-opening-lane", "engine: agy\n작업해 주세요.");
   const start = closing.runtime.startLane({ sourceId: closeOwner.id, title: "Close opening lane", cwd: closing.directory,
     kickoff: "Start after native admission", engine: "agy" });
   try {

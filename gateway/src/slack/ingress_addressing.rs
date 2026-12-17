@@ -182,6 +182,12 @@ fn plain_start(text: &str) -> bool {
     unprotected_start(text).is_some_and(plain_prefix)
 }
 
+/// A leading selector must not hide a quoted task or turn a command into prose.
+pub(super) fn plain_prose(text: &str) -> bool {
+    text.split(['\r', '\n', '\u{2028}', '\u{2029}'])
+        .all(|line| line.trim_matches(routing_whitespace).is_empty() || plain_start(line))
+}
+
 fn plain_prefix(leading: &str) -> bool {
     !leading.starts_with(['/', '!', '<', '`', '"', '\'', '“', '‘', '*', '_', '~'])
 }

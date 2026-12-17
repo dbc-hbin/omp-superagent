@@ -1351,6 +1351,10 @@ export class Store {
         }
       }
       this.db.query("UPDATE inputs SET state = ? WHERE id = ?").run(state, id);
+      if (state === "cancelled" && input.target === "main" && this.getMeta(`user-source:${id}`) === "true") {
+        const turn = this.input(`queue-turn:${id}`);
+        if (turn?.state === "pending" && this.disposition.deferredSource(turn)?.id === id) this.settle(turn.id, "cancelled");
+      }
       if (input.target === "main" && input.state === "submitted") {
         if (state === "done" && this.getMeta(`direct-verification:${id}`)) this.setMeta(`dispatch-success:${id}`, "true");
       }

@@ -5,7 +5,7 @@ import { SUPERKIT_WORKFLOWS, WORKFLOW_NAMES, type Inbound, type InputRecord, typ
 const canonical = new RegExp(String.raw`^(${WORKFLOW_NAMES.filter(name => name !== "jevify").join("|")})\b(?![-_.]?[A-Za-z0-9])(?=[\s:.,!?]|$)`, "i");
 const identifierTail = /^(?:[-_][A-Za-z0-9]|\.[A-Za-z0-9]|[-_.]?[A-Za-z0-9]*[/\\])/;
 const leadingUri = /^\s*\/?[a-z][a-z0-9+.-]*:\/\//i;
-const nativeWords = /(?<![\p{L}\p{N}_./\\-])(?<!::)(?:ultrathink|orchestrate|workflowz|jevify)(?![\p{L}\p{N}_/\\-])(?!\.[\p{L}\p{N}_-])(?!\()/u;
+const nativeWords = new RegExp(String.raw`(?<![\p{L}\p{N}_./\\-])(?<!::)(?:${[...new Set(SUPERKIT_WORKFLOWS.map(([, word]) => word)), "jevify"].join("|")})(?![\p{L}\p{N}_/\\-])(?!\.[\p{L}\p{N}_-])(?!\()`, "u");
 
 /** Parse the spelling of an invocation; only admission may choose it. */
 function invocation(text: string): { name: WorkflowName; length: number } | null {

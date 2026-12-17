@@ -329,8 +329,10 @@ impl Inner {
             && original && !unresolved_reply && (addressing_allowed || choice)
             && match &routing {
                 Some(routing) => routing.verified_body,
-                None => (route.thread_id.is_some() || addressing::workspace_placement(text.trim_start()).is_some())
-                    && addressing::verifies_unaddressed_body(source, &text, choice),
+                None if route.thread_id.is_some() || addressing::workspace_placement(text.trim_start()).is_some() => {
+                    addressing::verifies_unaddressed_body(source, &text, choice)
+                }
+                None => standalone() && addressing::plain_prose(&text),
             };
         let admit_fresh = !(text.is_empty() && attachments.is_empty() && has_file)
             && (addressing_allowed || choice && route.thread_id.is_some() && verified_body);

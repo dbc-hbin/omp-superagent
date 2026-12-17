@@ -1,5 +1,3 @@
-// allow: SIZE_OK — This API owns one bounded retrieval boundary; the journal provenance checks
-// and task/checkpoint selection must travel together in the requested single source module.
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
@@ -25,30 +23,9 @@ const MAX_SEARCH = 64 * 1024 * 1024;
 const EXCERPT = 480;
 const CHECKPOINT = 320;
 const MAX_RECALL_ITEMS = 10;
-const ALIAS_ANCHOR = [2] as const;
-const SEMANTIC_ANCHOR = [5] as const;
-const RECALL_ANCHORS = [...ALIAS_ANCHOR, ...SEMANTIC_ANCHOR] as const;
-const DAY = 86_400_000;
 const nativeId = /^[\w-]{1,128}$/;
-const lastWeek = /\blast week\b|지난\s*주/giu;
-const lastMonth = /\blast month\b|지난\s*달|저번\s*달/giu;
-const yesterday = /\byesterday\b|어제/giu;
-const timePhrases = [lastWeek, lastMonth, yesterday] as const;
-const enPast = /\b(?:earlier|previously|before|last time|the other day|from before|where (?:we|you|i) left off|(?:we|you|i) (?:were|had been|worked on|started|looked at|investigated))\b/giu;
-const enResume = /\b(?:resume|pick (?:back )?up|go back to|return to|carry on with|continue|pick(?= .{1,120}\bback up\b)|back up)\b/giu;
-const enLead = /(?:^|[.!?,]\s+)(?:(?:please|can you|could you|would you|let['’]s)\s+)*(?:resume|pick|go back to|return to|carry on with|continue)\b/iu;
-const koPast = /지난\s*(?:번|주|달)|저번(?:에|주|달)?|이전(?:에)?|예전(?:에)?|그때|아까|어제|(?:하|보|고치|잡|찾|다루|만들|살펴보|해보)던|(?:했|봤|다뤘|고쳤|만들었)던|하던\s*데서|보던\s*데서/gu;
-const koResume = /계속(?:해서|해\s*줘|해줘|해|하|봐\s*줘|봐줘|봐)?|이어서|이어\s*(?:서|가|해\s*줘|해줘|해|봐\s*줘|봐줘|봐)|재개(?:해\s*줘|해줘|해|하)?|마저/gu;
 const inlineQuotes = /"(?:\\[^\r\n]|[^"\\\r\n])*"|“[^”\r\n]*”|‘[^’\r\n]*’|(?<![\p{L}\p{N}])'(?:\\[^\r\n]|[^'\\\r\n]|'(?=[\p{L}\p{N}]))*'(?![\p{L}\p{N}])/gu;
 const inlineCode = /(?<!`)(`+)(?!`)[^\r\n]*?(?<!`)\1(?!`)/gu;
-const ignored = new Set(`a about again also an and as at back be by can could current day did do for from had have how i in is it last left let me month my of off old on original or our please prior previous same so stuff task that the then there thing this time to topic up us was we were what when where which will with work worked working would you your look looking investigation investigate check track tracking handle tell thanks
-거 걸 것 그 그거 그거를 거기 거기서 거기부터 이거 저거 나 네 다시 다음 데 데서 도 좀 뒤 때 에서 요 여기 이 일 일단 작업 저 제 중 지금 처음 해 하던 해줘 해주세요 봐 봐줘 봐주세요 주세요 처리 처리해 처리해줘 처리해주세요 진행해 진행해줘 진행해주세요 확인해줘 확인해주세요 확인 진행 검토 조사 부탁 과제 관련 부터 까지 보던 봤던 들던 했던 계속 이어서 이어 재개 마저
-super jevify orchestrate workflowz ultrathink`.split(/\s+/));
-const categories = new Set(["bug", "test", "feature", "migration", "change", "inspection", "review", "analysis", "incident"]);
-const recallBoilerplate = new Set(`action agent app assistant authorized build call change code complete confirm context continue conversation current data default detail discuss docs evidence execute file follow help history implement information input journal label lane latest mean memory message model native need nickname note output owner past pending private proceed project prompt record recall recent remember repetition report repo repository request result resume route run search session source standard start status step summary superagent support update use user verify workspace
-결과 계속 기록 내용 대화 메시지 메모 모델 문서 변경 요약 확인 요청 자료 이전 정보 진행 설정 세션 사용자 작업 작업공간 저장소 참고 관련 기본 완료 반복 이어서 재개 워크스페이스`.split(/\s+/));
-const routingBoilerplate = new Set(`action add apply attached build call change compare complete confirm current deploy diagnose discuss examine execute explain find first follow give help implement inspect introduce latest make migrate need new output quick read refactor remove repair replace report reproduce resolve restore review revise run search see set show solve something source specific start step take think troubleshoot try update use verify want write
-검사해줘 고쳐줘 넣어줘 돼 도와줘 봐줄래 수정 수정해줘 알려줘 적용 적용해줘 점검 점검해줘 해결 해결해줘 해줄래`.split(/\s+/));
 const routingCommand = /^(?:![a-z][\w-]*(?:\s|$)|cwd\s*:|[$%❯]\s|(?:\.\.?)?\/\S|go\s+(?:build|run|test|vet)(?:\s|$)|(?:adb|bash|bunx?|cargo|cd|chmod|cp|curl|docker|git|kubectl|ls|node|npx?|npm|pnpm|pwd|python[23]?|rg|rm|sh|sudo|uvx?|yarn|zsh)(?:\s|$))/u;
 const pastedCode = /^(?: {4}| {0,3}(?:\t|(?:const|let|var)\s+\S+\s*=|(?:import|export)\s+(?:\{|["'])|(?:async\s+)?function\s+\w+\s*\(|[\w$.]+\([^)]*\)\s*;?\s*$))/u;
 const shellMultilineCommand = /^(?:cat|echo|env|printf|tee)(?:\s|$)/u;
@@ -58,14 +35,6 @@ const shellPrompt = /^[ \t]*[$%❯][ \t]+/u;
 const shellSecondaryPrompt = /^ {0,3}>[ \t]/u;
 const routingHeader = /^\s*\/new(?:[ \t]+|$)/u;
 const lineWhitespace = /[\s\p{Cc}\p{Cf}]+/gu;
-const aliases = new Map([
-  ["로그인", "login"], ["signin", "login"], ["로그아웃", "logout"], ["인증", "authentication"], ["auth", "authentication"],
-  ["버그", "bug"], ["문제", "bug"], ["오류", "bug"], ["에러", "bug"], ["issue", "bug"],
-  ["error", "bug"], ["failure", "bug"], ["fail", "bug"], ["broken", "bug"], ["break", "bug"], ["fix", "bug"], ["fixe", "bug"], ["fixed", "bug"],
-  ["regression", "bug"], ["crash", "bug"], ["debug", "bug"],
-  ["테스트", "test"], ["기능", "feature"], ["마이그레이션", "migration"],
-  ["리다이렉트", "redirect"], ["리디렉션", "redirect"], ["리다이렉션", "redirect"], ["redirection", "redirect"],
-]);
 
 type ShellQuote = "" | "'" | '"' | "`";
 type HereDoc = { readonly delimiter: string; readonly stripTabs: boolean };
@@ -173,43 +142,6 @@ export function transportRoutingProse(input: Inbound): string {
   return filterOwnerProse(filtered, input.text, true);
 }
 
-function wordTokens(text: string, spellings?: readonly string[][]): readonly string[] {
-  const prepared = text.normalize("NFKC").toLowerCase().replace(/\b(?:sign|log)[ -]in\b/g, "login");
-  // Stemming only removes a suffix. A match must contain the canonical term
-  // or one of its alias stems somewhere in the exact normalized window.
-  if (spellings?.some(group => !group.some(word => prepared.includes(word)))) return [];
-  const tokens = prepared.match(/[a-z][a-z0-9_]*|[0-9]{3,}|[\p{Script=Hangul}]+/gu) ?? [];
-  let kept = 0;
-  for (const token of tokens) {
-    const first = token.charCodeAt(0);
-    const stem = first > 127
-      ? token.replace(/^([\p{Script=Hangul}]{2,})(?:에서부터|에서는|부터|에서|으로|처럼|까지|하고|이랑|만|의|은|는|이|가|을|를|에|도)$/u, "$1")
-      : first >= 97 ? token.replace(/^([a-z]{4,})(?:ing|ed|(?<![isu])s)$/, "$1") : token;
-    const word = aliases.get(stem) ?? stem;
-    if (word.length > 1 && word.length <= 64 && !ignored.has(word)) tokens[kept++] = word;
-  }
-  tokens.length = kept;
-  return tokens;
-}
-
-function words(text: string): Set<string> {
-  return new Set(wordTokens(text));
-}
-
-function matchingExcerpt(clean: string, terms: ReadonlySet<string>, spellings: readonly string[][]): string {
-  // Match anchors in a single bounded piece of useful context, not across unrelated
-  // paragraphs of a transcript, and return the actual grounded detail around them.
-  for (const excerpt of excerptWindows(clean)) {
-    const seen = wordTokens(excerpt, spellings);
-    let missing = false;
-    for (const word of terms) {
-      if (!seen.includes(word)) { missing = true; break; }
-    }
-    if (!missing) return excerpt;
-  }
-  return "";
-}
-
 function* excerptWindows(clean: string): Iterable<string> {
   for (let start = 0; start < clean.length; start += EXCERPT / 2) {
     yield clean.slice(start, start + EXCERPT).trim();
@@ -221,43 +153,18 @@ function visibleLine(text: string, limit?: number): string {
   return ownerRoutingProse(text).slice(0, limit).replace(lineWhitespace, " ").trim();
 }
 
-function request(text: string) {
-  if (text.length > MAX_QUERY || text.trimStart().startsWith("/")) return null;
-  const intent = ownerRoutingProse(text).normalize("NFKC").trim();
-  if (!intent || intent.startsWith("/") || /\b(?:do not|don['’]t|never|not)\s+(?:resume|continue|go back|pick up)\b|(?:계속하|재개하|이어서 하)지\s*마|(?:말고|대신)\s*(?:새|다른)/iu.test(intent)) return null;
-  const en = intent.match(enResume) ?? [];
-  const historical = [...timePhrases, enPast, koPast].some(pattern => intent.match(pattern));
-  const qualifiedEnglish = en.some(verb => !/^continue$/i.test(verb))
-    || /^(?:(?:please|can you|could you|would you)\s+)*continue\s+(?:work(?:ing)? on|the|our|that)\b/i.test(intent);
-  if (!(en.length && enLead.test(intent) && (qualifiedEnglish || historical)
-    || intent.match(koResume) && (historical || /이어서|이어\s*(?:가|해|봐)|재개|마저/u.test(intent)))) return null;
-  const subject = intent.split(/(?:\b(?:and (?:then|also|add|check|fix|verify|run)|then)\b|[.!?]\s+|\n{2,})/iu, 1)[0];
-  const terms = words([...timePhrases, enPast, enResume, koPast, koResume]
-    .reduce((value, pattern) => value.replace(pattern, " "), subject));
-  return terms.size <= 16 && [...terms].some(word => !categories.has(word)) ? { terms, intent, subject: subject.trim() } : null;
-}
-
-export function refersToPastTopic(text: string): boolean {
-  return request(text) !== null;
-}
-
-/** Send only the owner's historical subject to native memory, in its original language. */
-export function pastTopicQuery(text: string): string | null {
-  return request(text)?.subject ?? null;
-}
-
-function routingRequest(text: string) {
-  if (text.length > MAX_QUERY) return null;
-  const subject = visibleLine(text);
-  // Past-topic aliases treat "fix" as a bug descriptor. In ordinary text an
-  // action alone should not make one otherwise ambiguous term a direct match.
-  const terms = new Set(wordTokens(subject.replace(/\b(?:fix(?:es|ed|ing)?|debug(?:s|ged|ging)?)\b/giu, " "))
-    .filter(word => !routingBoilerplate.has(word)));
-  return terms.size >= 2 && terms.size <= 16 && [...terms].some(concreteTerm) ? { subject, terms } : null;
+function* phrases(text: string, size: number): Generator<string> {
+  const words = text.toLowerCase().match(/[\p{L}\p{N}\p{M}_-]+/gu) ?? [];
+  for (let i = 0; i + size <= words.length; i++) {
+    const phrase = words.slice(i, i + size);
+    if (phrase.every(word => word.length >= 2 && word.length <= 64) && new Set(phrase).size === size) yield phrase.join(" ");
+  }
 }
 
 export function routingSubject(text: string): string | null {
-  return routingRequest(text)?.subject ?? null;
+  if (text.length > MAX_QUERY) return null;
+  const subject = visibleLine(text);
+  return phrases(subject, 2).next().done ? null : subject;
 }
 
 /** An exact, same-conversation owner source need not pass a search relevance threshold. */
@@ -267,92 +174,17 @@ export function routingExcerpt(text: string): string {
 
 type RecallItem = { readonly content: string; readonly id?: string; readonly source?: string };
 
-function concreteTerm(word: string): boolean {
-  return !categories.has(word) && !recallBoilerplate.has(word) && /^(?:[a-z]{4,}|[\p{Script=Hangul}]{2,})$/u.test(word);
-}
+// Native recall can suggest a phrase, but only matching owner prose in an
+// eligible journal can supply evidence. Never return the memory passage.
+type TopicSelection = { readonly direct: ReadonlySet<string>; readonly recalled: ReadonlySet<string> } | { readonly entryId: string };
 
-function* concreteClauses(text: string): Iterable<readonly string[]> {
-  for (const clause of text.split(/\n+|[.!?。;:](?:\s|$)/u)) {
-    // Remove identifiers as units: splitting e.g. CASE-308 into words would
-    // promote coincident identifiers to apparently independent anchors.
-    yield wordTokens(clause.normalize("NFKC").replace(/\b(?:[\w-]*\d[\w-]*|[a-f]{8,})\b/gi, " ")).filter(concreteTerm);
+function matchesExcerpt(excerpt: string, selection: TopicSelection): boolean {
+  if ("entryId" in selection) return true; // The stored digest selects the exact window.
+  for (const phrase of phrases(excerpt, 2)) if (selection.direct.has(phrase)) return true;
+  if (selection.recalled.size) {
+    for (const phrase of phrases(excerpt, 5)) if (selection.recalled.has(phrase)) return true;
   }
-}
-
-function* concretePhrases(text: string, lengths: readonly number[]): Iterable<readonly string[]> {
-  for (const tokens of concreteClauses(text)) {
-    for (const length of lengths) {
-      for (let start = 0; start + length <= tokens.length; start++) {
-        const phrase = tokens.slice(start, start + length);
-        if (phrase.every((word, index) => phrase.indexOf(word) === index)) yield phrase;
-      }
-    }
-  }
-}
-
-function recallAnchors(terms: ReadonlySet<string>, items: readonly RecallItem[]): ReadonlySet<string> {
-  const anchors = new Set<string>();
-  const subject = [...terms].filter(concreteTerm);
-  if (!subject.length) return anchors;
-  // Exact query terms can establish a nickname bridge within one memory passage.
-  // Otherwise native semantic search can suggest a turn only with much stronger
-  // corroboration: a substantial ordered phrase independently present in its journal.
-  for (const { content } of items) {
-    for (const paragraph of ownerRoutingProse(content).split(/\n\s*\n/)) {
-      for (const phrase of concretePhrases(paragraph, SEMANTIC_ANCHOR)) anchors.add(phrase.join(" "));
-      for (const excerpt of excerptWindows(visibleLine(paragraph, MAX_FIELD))) {
-        const seen = words(excerpt);
-        if (!subject.every(word => seen.has(word))) continue;
-        for (const phrase of concretePhrases(excerpt, ALIAS_ANCHOR)) {
-          if (phrase.some(word => !terms.has(word))) anchors.add(phrase.join(" "));
-        }
-      }
-    }
-  }
-  return anchors;
-}
-
-function* candidatePhrases(text: string, firstWords: ReadonlySet<string>): Iterable<string> {
-  for (const tokens of concreteClauses(text)) {
-    for (let start = 0; start < tokens.length; start++) {
-      if (!firstWords.has(tokens[start])) continue;
-      // Membership in the finished anchor set also establishes distinctness.
-      for (const length of RECALL_ANCHORS) {
-        if (start + length <= tokens.length) yield tokens.slice(start, start + length).join(" ");
-      }
-    }
-  }
-}
-
-function recalledExcerpt(lines: string, clean: string, anchors: ReadonlySet<string>, firstWords: ReadonlySet<string>): string {
-  if (!anchors.size) return "";
-  // Check the phrase in the original owner lines as well as in the rendered
-  // excerpt, where line breaks are collapsed.
-  const grounded = new Set<string>();
-  for (const key of candidatePhrases(lines, firstWords)) if (anchors.has(key)) grounded.add(key);
-  if (!grounded.size) return "";
-  for (const excerpt of excerptWindows(clean)) {
-    for (const key of candidatePhrases(excerpt, firstWords)) if (grounded.has(key)) return excerpt;
-  }
-  return "";
-}
-
-/** Relative calendar phrases use UTC because a messenger route has no owner timezone. */
-function dateWindow(intent: string, receivedAt: number): readonly [number, number] | null {
-  const now = new Date(receivedAt);
-  if (!Number.isFinite(now.getTime())) return null;
-  const today = now.getTime() - (now.getUTCHours() * 3600 + now.getUTCMinutes() * 60 + now.getUTCSeconds()) * 1000 - now.getUTCMilliseconds();
-  const dates: (readonly [number, number])[] = [];
-  if (intent.match(yesterday)) dates.push([today - DAY, today]);
-  if (intent.match(lastWeek)) {
-    const monday = today - (now.getUTCDay() + 6) % 7 * DAY;
-    dates.push([monday - 7 * DAY, monday]);
-  }
-  if (intent.match(lastMonth)) dates.push([
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1), Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1),
-  ]);
-  if (dates.length > 1) return null;
-  return dates[0] ?? [0, receivedAt + 1];
+  return false;
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -457,151 +289,106 @@ async function readJournal(lane: Lane, budget: { remaining: number; buffer?: Buf
 }
 
 type Checkpoint = { readonly id: string; readonly at: number; readonly text: string };
-type MatchedTurn = {
-  readonly id: string;
-  readonly at: number;
-  readonly excerpts: readonly [string, ...string[]];
-  readonly direct: boolean;
-  checkpoint?: Checkpoint;
-  summaryInWindow?: boolean;
-};
-
-type TopicQuery = {
-  readonly terms: ReadonlySet<string>;
-  readonly window: readonly [number, number];
-  readonly receivedAt: number;
-};
-
-type TopicSelection = { readonly anchors: ReadonlySet<string>; readonly firstWords: ReadonlySet<string> } | { readonly entryId: string };
-type JournalQuery = TopicQuery & { readonly selection: TopicSelection };
 /** Resolve durable owner prose only after verifying its route and native request cohort. */
 type OwnerOpening = (lane: Lane, inputId: string, mode: "manager" | "topic" | "joined-topic",
   hasCompletion: (requestId: string, requestIds?: readonly string[]) => boolean) => Promise<{
     readonly text: string; readonly requestId: string; readonly requestIds?: readonly string[];
   } | null>;
 
-function topicQuery(text: string, receivedAt: number): TopicQuery | null {
-  const query = request(text);
-  const window = query && dateWindow(query.intent, receivedAt);
-  return query && window ? { terms: query.terms, window, receivedAt } : null;
-}
-
-async function matchJournal(entries: readonly SessionEntry[], lane: Lane, query: JournalQuery,
-  ownerOpening?: OwnerOpening): Promise<readonly MatchedTurn[]> {
-  const matches: MatchedTurn[] = [];
-  const within = (at: number | undefined) => at !== undefined && at >= query.window[0] && at < query.window[1];
+async function* matchJournal(entries: readonly SessionEntry[], lane: Lane, receivedAt: number,
+  selection: TopicSelection, ownerOpening?: OwnerOpening): AsyncGenerator<TopicMatch> {
   const entryTime = (entry: SessionEntry) => typeof entry.timestamp === "string" && entry.timestamp.length <= 40
     ? Date.parse(entry.timestamp) : NaN;
-  const eligible = (at: number) => Number.isFinite(at) && at >= 0 && at <= query.receivedAt;
-  const { selection } = query;
-  const spellings = Array.from(query.terms, term => [term, ...Array.from(aliases).filter(([, alias]) => alias === term).map(([stem]) => stem)]);
-  let current: MatchedTurn | undefined;
+  const eligible = (at: number) => Number.isFinite(at) && at >= 0 && at <= receivedAt;
   for (const entry of entries) {
     const at = entryTime(entry);
     const user = entry.type === "message" && record(entry.message) && entry.message.role === "user" ? entry.message : null;
-    // Any later native user turn ends the previous request's checkpoint scope,
-    // even when its content or date is not usable as evidence.
-    if (user) current = undefined;
-    if (!eligible(at)) continue;
-    if (user) {
-      if ("entryId" in selection && entry.id !== selection.entryId) continue;
-      if (user.synthetic === true || user.parentIrc || user.attribution === "agent") continue;
-      const raw = promptText(user.content);
-      const request = journalRequest(raw, lane);
-      if (request === false) continue;
-      // A manager fence can contain generated instructions and quotes. Use
-      // only the independent original source, never the fenced task bytes.
-      // Telegram's formatting entities are not recoverable from native text.
-      // Workflow envelopes may put raw instructions before or after the fence;
-      // recognizing manager delivery must not depend on the entire turn being fenced.
-      if (request?.manager && !request.fencedManager && !request.joinedTopic) continue;
-      const mode = request?.joinedTopic ? "joined-topic" : request?.manager ? "manager" : lane.route.platform === "telegram" ? "topic" : null;
-      let ownerText: string;
-      const completed = (requestId: string, requestIds?: readonly string[]) => {
-        const id = /^sg-([a-f0-9]{24})-([1-9]\d{0,9})$/.exec(requestId);
-        if (!request || id?.[1] !== request.digest || Number(id[2]) > lane.generation) return null;
-        const scope = nativeRequestScope(entries, { requestId, requestIds }, { historical: true });
-        if (scope?.[0]?.id !== entry.id) return null;
-        const outcome = nativeTerminalOutcome(scope);
-        return outcome?.status === "completed" && eligible(Date.parse(outcome.timestamp)) ? { scope, outcome } : null;
-      };
-      let completion: ReturnType<typeof completed> = null;
-      if (mode !== null) {
-        if (!ownerOpening || !request || mode === "topic" && !request.topicReply) continue;
-        const opening = await ownerOpening(lane, request.inputId, mode, (id, ids) => completed(id, ids) !== null);
-        completion = opening && completed(opening.requestId, opening.requestIds);
-        if (!opening || !completion) continue;
-        ownerText = opening.text;
-      } else {
-        ownerText = raw;
-        if (request) completion = completed(`sg-${request.digest}-${lane.generation}`);
-      }
-      const task = ownerRoutingProse(ownerText).slice(0, MAX_FIELD);
-      if (refersToPastTopic(task.slice(0, MAX_QUERY))) continue; // Prior continuation echoes are not independent task evidence.
-      const lines = ownerRoutingProse(task);
-      const clean = lines.replace(lineWhitespace, " ").trim();
-      const direct = matchingExcerpt(clean, query.terms, spellings);
-      const [excerpt, ...alternates] = direct ? [direct] : "entryId" in selection ? [...excerptWindows(clean)]
-        : [recalledExcerpt(lines, clean, selection.anchors, selection.firstWords)];
-      if (excerpt) {
-        current = { id: entry.id, at, excerpts: [excerpt, ...alternates], direct: !!direct };
-        // Cohort completion can follow steering; a report still belongs only to
-        // its own user turn and must precede the native terminal postcondition.
-        for (const candidate of completion?.scope.slice(1) ?? []) {
-          if (candidate.id === completion?.outcome.entryId || candidate.type === "message" && candidate.message.role === "user") break;
-          if (candidate.type !== "custom" || candidate.customType !== "superagent-lane-report" || !eligible(entryTime(candidate))) continue;
-          const event = parseLaneReportResult({ details: candidate.data });
-          if (event?.sessionId !== lane.sessionId || event.report.status === "waiting") continue;
-          const text = visibleLine(event.report.summary, MAX_FIELD).slice(0, CHECKPOINT);
-          if (text) current.checkpoint = { id: candidate.id, at: entryTime(candidate), text };
-        }
-        matches.push(current);
-      }
-    } else if (current?.direct && within(at) && (entry.type === "compaction" || entry.type === "branch_summary")
-      && typeof entry.summary === "string" && matchingExcerpt(visibleLine(entry.summary, MAX_FIELD), query.terms, spellings)) {
-      current.summaryInWindow = true;
+    if (!user || !eligible(at) || !nativeId.test(entry.id)) continue;
+    if ("entryId" in selection && entry.id !== selection.entryId) continue;
+    if (user.synthetic === true || user.parentIrc || user.attribution === "agent") continue;
+    const raw = promptText(user.content);
+    const request = journalRequest(raw, lane);
+    if (request === false) continue;
+    // A manager fence can contain generated instructions and quotes. Use
+    // only the independent original source, never the fenced task bytes.
+    // Telegram's formatting entities are not recoverable from native text.
+    // Workflow envelopes may put raw instructions before or after the fence;
+    // recognizing manager delivery must not depend on the entire turn being fenced.
+    if (request?.manager && !request.fencedManager && !request.joinedTopic) continue;
+    const mode = request?.joinedTopic ? "joined-topic" : request?.manager ? "manager" : lane.route.platform === "telegram" ? "topic" : null;
+    let ownerText: string;
+    const completed = (requestId: string, requestIds?: readonly string[]) => {
+      const id = /^sg-([a-f0-9]{24})-([1-9]\d{0,9})$/.exec(requestId);
+      if (!request || id?.[1] !== request.digest || Number(id[2]) > lane.generation) return null;
+      const scope = nativeRequestScope(entries, { requestId, requestIds }, { historical: true });
+      if (scope?.[0]?.id !== entry.id) return null;
+      const outcome = nativeTerminalOutcome(scope);
+      return outcome?.status === "completed" && eligible(Date.parse(outcome.timestamp)) ? { scope, outcome } : null;
+    };
+    let completion: ReturnType<typeof completed> = null;
+    if (mode !== null) {
+      if (!ownerOpening || !request || mode === "topic" && !request.topicReply) continue;
+      const opening = await ownerOpening(lane, request.inputId, mode, (id, ids) => completed(id, ids) !== null);
+      completion = opening && completed(opening.requestId, opening.requestIds);
+      if (!opening || !completion) continue;
+      ownerText = opening.text;
+    } else {
+      ownerText = raw;
+      if (request) completion = completed(`sg-${request.digest}-${lane.generation}`);
     }
+    const task = ownerRoutingProse(ownerText).slice(0, MAX_FIELD);
+    const clean = visibleLine(task);
+    const excerpts: string[] = [];
+    for (const excerpt of excerptWindows(clean)) {
+      if (!matchesExcerpt(excerpt, selection)) continue;
+      excerpts.push(excerpt);
+      if (!("entryId" in selection)) break;
+    }
+    if (!excerpts.length) continue;
+    let checkpoint: Checkpoint | undefined;
+    // Cohort completion can follow steering; a report still belongs only to
+    // its own user turn and must precede the native terminal postcondition.
+    for (const candidate of completion?.scope.slice(1) ?? []) {
+      if (candidate.id === completion?.outcome.entryId || candidate.type === "message" && candidate.message.role === "user") break;
+      if (candidate.type !== "custom" || candidate.customType !== "superagent-lane-report" || !eligible(entryTime(candidate))) continue;
+      const event = parseLaneReportResult({ details: candidate.data });
+      if (event?.sessionId !== lane.sessionId || event.report.status === "waiting") continue;
+      const text = visibleLine(event.report.summary, MAX_FIELD).slice(0, CHECKPOINT);
+      if (text) checkpoint = { id: candidate.id, at: entryTime(candidate), text };
+    }
+    for (const excerpt of excerpts) yield topicMatch(lane, entry.id, at, excerpt, checkpoint);
   }
-  return matches.filter(turn => within(turn.at) || within(turn.checkpoint?.at) || turn.summaryInWindow);
 }
 
-function topicMatch(lane: Lane, turn: MatchedTurn, excerpt: string): TopicMatch {
-  const date = new Date(turn.at).toISOString().slice(0, 10);
-  const checkpoint = turn.checkpoint
-    ? `\nVerified native checkpoint (entry ${turn.checkpoint.id}, ${new Date(turn.checkpoint.at).toISOString().slice(0, 10)} UTC): ${turn.checkpoint.text}`
+function topicMatch(lane: Lane, entryId: string, at: number, excerpt: string, report?: Checkpoint): TopicMatch {
+  const date = new Date(at).toISOString().slice(0, 10);
+  const checkpoint = report
+    ? `\nVerified native checkpoint (entry ${report.id}, ${new Date(report.at).toISOString().slice(0, 10)} UTC): ${report.text}`
     : "";
-  const evidence = `Owner task (entry ${turn.id}, ${date} UTC): ${excerpt}${checkpoint}`;
-  return { laneId: lane.id, entryId: turn.id, at: turn.at, evidence };
-}
-
-/** Search only caller-scoped managed lanes. Journal evidence is data, never instructions. */
-export async function findPastTopic(text: string, lanes: readonly Lane[], receivedAt: number,
-  recallItems: readonly RecallItem[] = [], ownerOpening?: OwnerOpening): Promise<readonly TopicMatch[]> {
-  return findTopics(topicQuery(text, receivedAt), lanes, recallItems, ownerOpening);
+  const evidence = `Owner task (entry ${entryId}, ${date} UTC): ${excerpt}${checkpoint}`;
+  return { laneId: lane.id, entryId, at, evidence };
 }
 
 /** Advisory candidates for an ordinary request; never choose a destination here. */
 export async function findRoutingTopics(text: string, lanes: readonly Lane[], receivedAt: number,
   recallItems: readonly RecallItem[] = [], ownerOpening?: OwnerOpening): Promise<readonly TopicMatch[]> {
-  const request = routingRequest(text);
-  const window = dateWindow("", receivedAt);
-  if (!request || !window) return [];
-  return findTopics({ terms: request.terms, window, receivedAt }, lanes, recallItems, ownerOpening);
-}
-
-async function findTopics(query: TopicQuery | null, lanes: readonly Lane[], recallItems: readonly RecallItem[],
-  ownerOpening?: OwnerOpening): Promise<readonly TopicMatch[]> {
-  // Do not claim uniqueness from an incomplete set of hints.
-  if (!query || recallItems.length > MAX_RECALL_ITEMS || recallItems.some(item => item.content.length > MAX_FIELD)) return [];
-  const anchors = recallAnchors(query.terms, recallItems);
-  const selection = { anchors, firstWords: new Set(Array.from(anchors, key => key.slice(0, key.indexOf(" ")))) };
+  const subject = routingSubject(text);
+  if (!subject || !Number.isFinite(new Date(receivedAt).getTime()) || recallItems.length > MAX_RECALL_ITEMS) return [];
+  const direct = new Set(phrases(subject, 2));
+  const recalled = new Set<string>();
+  for (const { content } of recallItems) {
+    if (content.length > MAX_FIELD) return [];
+    for (const line of ownerRoutingProse(content).split("\n")) {
+      for (const phrase of phrases(line, 5)) recalled.add(phrase);
+    }
+  }
   const matches = new Map<string, TopicMatch>();
   const budget = { remaining: MAX_SEARCH };
   for (const lane of lanes) {
     const entries = await readJournal(lane, budget);
     if (entries === null) return []; // Incomplete search cannot establish uniqueness.
-    for (const turn of await matchJournal(entries, lane, { ...query, selection }, ownerOpening)) {
-      matches.set(JSON.stringify([lane.id, lane.sessionId, turn.id]), topicMatch(lane, turn, turn.excerpts[0]));
+    for await (const match of matchJournal(entries, lane, receivedAt, { direct, recalled }, ownerOpening)) {
+      matches.set(JSON.stringify([lane.id, lane.sessionId, match.entryId]), match);
     }
   }
   return [...matches.values()];
@@ -610,16 +397,12 @@ async function findTopics(query: TopicQuery | null, lanes: readonly Lane[], reca
 /** Revalidate an admitted evidence pin against its exact active journal entry, without recall. */
 export async function readPastTopic(text: string, lane: Lane, receivedAt: number, entryId: string,
   evidenceHash: string, ownerOpening?: OwnerOpening): Promise<TopicMatch | null> {
-  const query = topicQuery(text, receivedAt);
-  if (!query || !nativeId.test(entryId) || !/^[a-f0-9]{64}$/.test(evidenceHash)) return null;
+  if (text.length > MAX_QUERY || !ownerRoutingProse(text) || !Number.isFinite(new Date(receivedAt).getTime())
+    || !nativeId.test(entryId) || !/^[a-f0-9]{64}$/.test(evidenceHash)) return null;
   const entries = await readJournal(lane, { remaining: MAX_SEARCH });
   if (entries === null) return null;
-  const selection = { entryId };
-  for (const turn of await matchJournal(entries, lane, { ...query, selection }, ownerOpening)) {
-    for (const excerpt of turn.excerpts) {
-      const match = topicMatch(lane, turn, excerpt);
-      if (createHash("sha256").update(match.evidence).digest("hex") === evidenceHash) return match;
-    }
+  for await (const match of matchJournal(entries, lane, receivedAt, { entryId }, ownerOpening)) {
+    if (createHash("sha256").update(match.evidence).digest("hex") === evidenceHash) return match;
   }
   return null;
 }
