@@ -423,6 +423,8 @@ export type SettlementOutput = Pick<OutputRecord, "id" | "text" | "picker" | "an
   readonly includesOpening?: true;
   /** Physically distinct HEAD steers proved to precede this shared answer. */
   readonly headFollowups?: readonly string[];
+  /** Matched native terminal success, not an operator closing an unknown result. */
+  readonly completedLaneRequest?: string;
   /** Controller-only lane failure routing, never derived from output text. */
   readonly laneFailure?: "quota" | "recover";
 };

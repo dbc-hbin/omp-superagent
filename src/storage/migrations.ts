@@ -1,5 +1,8 @@
 // SQLite ledger attribution and license are retained in ./store.ts.
 import type { Database } from "bun:sqlite";
+import { dispatchSchema } from "./dispatch-policy";
+import { commitmentSchema } from "./commitments";
+import { completionSchema } from "./completion-checks";
 import { WORKFLOW_NAMES, isRetiredScopeInput, physicalRouteKey, routeKey, type Approval, type OutputRecord, type Route } from "../contracts";
 import type { Store } from "./store";
 
@@ -53,6 +56,9 @@ const SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS approvals_pending ON approvals(state) WHERE state='pending';
   CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  ${dispatchSchema}
+  ${commitmentSchema}
+  ${completionSchema}
 `;
 
 /** Open current tables and upgrade the existing database without replacing its receipts. */

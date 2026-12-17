@@ -29,6 +29,10 @@ import {
   type HeadModelChange, type LaneRecoveryScope, type LocalHostIdentity,
 } from "../contracts.ts";
 import type { ApprovalResolution } from "../contracts";
+import { DispatchPolicy } from "./dispatch-policy";
+import { Commitments } from "./commitments";
+import { CompletionChecks } from "./completion-checks";
+import type { CompletionCheck } from "../lane/completion-checks";
 import { captureDecision, resolveDecision } from "../lane/decisions";
 import { isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
 import { cronLaneId, isCronLane } from "../lane/lane-id";
@@ -155,6 +159,9 @@ const approvalIdentity = (approval: Approval) => ({
 });
 
 export class Store {
+  readonly disposition: DispatchPolicy;
+  readonly completion: CompletionChecks;
+  readonly commitments: Commitments;
   readonly deferredRouting: DeferredRoutingQueue;
   private readonly db: Database;
   private readonly writerLock: Database | null;
@@ -181,6 +188,9 @@ export class Store {
       this.deferredRouting = new DeferredRoutingQueue(db);
       this.db = db;
       this.writerLock = lock;
+      this.disposition = new DispatchPolicy(db, this);
+      this.completion = new CompletionChecks(db, this);
+      this.commitments = new Commitments(db, this);
       migrateStoredWork(this, db);
       db.run("UPDATE lanes SET data = json_set(data, '$.engine', 'omp') WHERE json_extract(data, '$.engine') IS NULL");
     } catch (error) {
@@ -934,6 +944,9 @@ export class Store {
     return this.db.transaction(() => {
       const input = this.input(id);
       if (!input || input.state !== "pending" || input.target === null || isRetiredScopeInput(id)) return false;
+      const steeringOwner = metadata[`steering-owner:${id}`];
+      if (!this.disposition.eligible(input, !!steeringOwner && steeringOwner !== id)) return false;
+      if (this.commitments.isReview(id) && !this.commitments.canReview(input)) return false;
       const progress = this.getMeta(`progress-source:${id}`);
       if (progress && !this.progressOpen(JSON.parse(progress))) {
         this.db.query("UPDATE inputs SET state = 'cancelled' WHERE id = ? AND state = 'pending'").run(id);
@@ -947,6 +960,7 @@ export class Store {
       // Recovery must see the native owner and its submitted request together.
       for (const [key, value] of Object.entries(metadata)) this.setMeta(key, value);
       const ownerId = lane ? this.getMeta(`steering-owner:${id}`) : null;
+      if (lane) this.completion.begin(lane.id, id, ownerId ?? id);
       if (ownerId && ownerId !== id) {
         const topic = this.topicDelivery(id);
         if (topic && !this.topicDelivery(ownerId)) {
@@ -1102,6 +1116,9 @@ export class Store {
       if (this.getMeta(seen)) return false;
       this.setMeta(seen, "true");
       if (input.target === "main") {
+        // A checked result has one owner-facing verdict. Do not send speculative
+        // assistant commentary from the review turn ahead of that verdict.
+        if (this.completion.report(id) || this.commitments.isReview(id)) return false;
         this.setMeta(`progress-output:${receiptId}`, JSON.stringify(context));
         const output = { id: receiptId, sourceId: id, route: input.route, text, answerModel };
         if (opening) {
@@ -1165,6 +1182,7 @@ export class Store {
       };
       observation.lastReportAt = now;
       observation.summary = report.summary;
+      this.completion.recordToolEvidence(input, sessionId, report.evidence);
       let changed = false;
       for (const evidence of report.evidence) {
         const fingerprintKey = `lane-evidence:${id}:${sessionId}:${JSON.stringify([
@@ -1233,12 +1251,18 @@ export class Store {
         ? { id: settlement.id, text: settlement.text, picker: settlement.picker, answerModel: settlement.answerModel } : undefined;
       const reviewSource = unattendedSource(this, input);
       const laneFailure = input.target && input.target !== "main" && output && !reviewSource ? settlement?.laneFailure : undefined;
+      if (laneFailure) this.setMeta(`dispatch-failed:${id}`, "true");
       const quotaKey = `lane-quota:${id}`;
       const quotaRecorded = laneFailure !== undefined && this.getMeta(quotaKey) === "true";
       const newQuota = laneFailure === "quota" && !quotaRecorded;
       // Late quota proof can replace a pending recovery report without changing
       // the already uncertain input state or authorizing replay.
       if (input.state === state && (state !== "uncertain" || !newQuota)) return false;
+      if (input.state === "uncertain" && state === "done" && input.target && input.target !== "main"
+        && !laneFailure && input.requestId && settlement?.completedLaneRequest === input.requestId
+        && input.generation === this.lane(input.target)?.generation && !this.getMeta(quotaKey)) {
+        this.deleteMeta(`dispatch-failed:${id}`);
+      }
       const pending = this.getMeta(`progress-pending:${id}`);
       if (pending) this.db.query("UPDATE inputs SET state = 'cancelled' WHERE id = ? AND state = 'pending'").run(pending);
       const reportId = `report:${id}`;
@@ -1248,7 +1272,9 @@ export class Store {
         this.suppressLaneReport(reportId, newQuota ? "Lane recovery report superseded by verified quota exhaustion"
           : "Lane recovery report superseded by settlement of the original input");
       }
-      if (reviewSource) {
+      if (this.commitments.isReview(id)) {
+        this.commitments.finishReview(input, state, output?.text);
+      } else if (reviewSource) {
         if (output?.text.trim() && hasIntakeReplyRoute(this, input, reviewSource))
           this.queueOutput({ ...output, sourceId: input.id, route: input.route });
       } else if (output && input.target && input.target !== "main") {
@@ -1321,9 +1347,13 @@ export class Store {
           && output.id === `${id}:answer`
           && !output.picker && output.text.trim() && this.ownerSource(id)?.id === id) {
           this.setMeta(`${input.route.platform}-head-followups:${output.id}`, JSON.stringify(settlement.headFollowups));
+          for (const joined of settlement.headFollowups) this.commitments.bindAnswer(joined, output.id);
         }
       }
       this.db.query("UPDATE inputs SET state = ? WHERE id = ?").run(state, id);
+      if (input.target === "main" && input.state === "submitted") {
+        if (state === "done" && this.getMeta(`direct-verification:${id}`)) this.setMeta(`dispatch-success:${id}`, "true");
+      }
       const advanced = this.db.query(`INSERT INTO metadata(key, value) SELECT 'agy:memory:revision', '1'
         WHERE EXISTS (SELECT 1 FROM metadata WHERE key = ?)
         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(metadata.value AS INTEGER) + 1 AS TEXT)`)
@@ -1575,10 +1605,13 @@ export class Store {
         const lane = target && isCronLane(target) ? this.lane(target) : this.laneForRoute(output.route);
         laneModel = lane?.modelLabel ?? null;
       }
-      return this.db.query("INSERT INTO outputs(id, source_id, route, physical_route, text, reply_to, picker, result_attachment, status, answer_model, lane_model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      const inserted = this.db.query("INSERT INTO outputs(id, source_id, route, physical_route, text, reply_to, picker, result_attachment, status, answer_model, lane_model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(output.id, output.sourceId, JSON.stringify(output.route), physicalRouteKey(output.route), output.text, replyTo ? JSON.stringify(replyTo) : null,
           output.picker ? JSON.stringify(output.picker) : null, attachment ? JSON.stringify(attachment) : null, output.status ? 1 : 0,
           output.answerModel ?? null, laneModel).changes === 1;
+      if (inserted && source?.target === "main" && !output.picker && !attachment && output.text)
+        this.commitments.bindAnswer(output.sourceId, output.id);
+      return inserted;
     }).immediate();
   }
 
@@ -1695,6 +1728,11 @@ export class Store {
         this.suppressLaneReport(output.sourceId, "Lane recovery report no longer has current owner authority");
         return false;
       }
+      if (output.sourceId.startsWith("report:") && (id === output.sourceId + ":answer" || id === output.sourceId + ":answer:done")) {
+        // The original proof may have changed between settlement and delivery.
+        const text = this.completion.answer(output.sourceId, output.text);
+        if (text !== output.text) this.db.query("UPDATE outputs SET text = ? WHERE id = ?").run(text, id);
+      }
       if (output.route.platform === "discord" && id === `${output.sourceId}:answer`) {
         const key = `agy-opening-prefix:${id}`;
         const openingId = this.getMeta(key);
@@ -1780,6 +1818,7 @@ export class Store {
       }
       this.db.query("UPDATE outputs SET state = ?, remote_id = ?, error = ? WHERE id = ?")
         .run(state, state === "pending" ? null : remoteId ?? output.remoteId, error ?? null, id);
+      this.commitments.receipt(id);
       if (state !== "pending" && output.route.platform === "slack" && output.replyTo?.joinedAnswerId)
         this.db.query("DELETE FROM metadata WHERE key = ?").run(`${SLACK_JOINED_RETRY}${id}`);
       if (state === "sent" && remoteId && (output.route.platform === "discord" || output.route.platform === "slack")) {
@@ -1857,7 +1896,7 @@ export class Store {
     this.db.query("DELETE FROM metadata WHERE key = ?").run(key);
   }
 
-  createLane(lane: Lane, sourceId: string): Lane {
+  createLane(lane: Lane, sourceId: string, checks?: CompletionCheck[]): Lane {
     const agy = lane.engine === "agy";
     if (agy && (lane.remote || lane.sessionFile || lane.socketPath || lane.modelPreset !== null || lane.modelPresetSnapshot !== null))
       throw new Error("AGY lanes use a native ACP session, not an OMP Host or preset");
@@ -1894,6 +1933,7 @@ export class Store {
         || !isDeepStrictEqual(existing.modelPresetSnapshot, lane.modelPresetSnapshot))) {
         throw new Error("Cannot reuse a lane with a different model; inspect/adopt legacy native state before reusing it");
       }
+      this.completion.plan(sourceId, checks, !!prior);
       if (prior) return existing!; // Replay preserves all live and closed state.
       if (existing && existing.workState !== "open") throw new Error(`Lane requires explicit reopen: ${existing.id}`);
       if (source.state !== "pending" || (source.target !== null && source.target !== "main"
@@ -1946,6 +1986,8 @@ export class Store {
       const lane = this.lane(id);
       if (!lane || lane.generation !== generation) return false;
       // Explicitly copy the contract whitelist; runtime callers cannot change identity.
+      if (patch.workState === "completed" && !this.completion.satisfied(id))
+        throw new Error("Lane checks changed before closure");
       if (patch.sessionId !== undefined && patch.sessionId !== lane.sessionId) lane.modelLabel = null;
       for (const key of ["workState", "runtimeState", "sessionId", "pid", "lastActivityAt", "result", "localOwner", "modelLabel"] as const) {
         if (patch[key] !== undefined) Object.assign(lane, { [key]: patch[key] });
