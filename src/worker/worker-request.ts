@@ -1,6 +1,7 @@
 import { Type, type Static } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { LanePresetSnapshot } from "../contracts";
+import { workspaceCheckSchema } from "../lane/completion-schema";
 import { validWorkerDirectory } from "./worker-destination";
 import { workerCheckoutSchema, workerDirectorySchema, workerLaneIdSchema, workerLaunchModelSchema, workerMemoryProjectSchema,
   workerRevisionSchema, type WorkerPolicy } from "./worker-wire";
@@ -52,6 +53,7 @@ const request = Type.Union([
   ])) }, strict),
   Type.Object({ ...envelope, op: Type.Literal("allocate-empty"), workerId: id, laneId: workerLaneIdSchema }, strict),
   Type.Object({ ...bound, op: Type.Literal("probe"), reconcile: Type.Optional(Type.Literal(true)) }, strict),
+  Type.Object({ ...bound, op: Type.Literal("verify"), sessionId: text, check: workspaceCheckSchema }, strict),
   Type.Object({ ...bound, op: Type.Literal("open"), launch }, strict),
   Type.Object({ ...bound, op: Type.Literal("attach") }, strict),
 ]);
@@ -75,7 +77,7 @@ export function parseWorkerRequest(line: Buffer): Static<typeof request> {
   catch { throw new WorkerRefusal("Invalid worker request JSON"); }
   if (!Value.Check(request, payload)) throw new WorkerRefusal("Invalid worker request");
   if (payload.op === "allocate-empty") return payload;
-  if ((payload.op === "open" || payload.op === "attach" || payload.op === "probe" && payload.reconcile) && payload.ref.generation === 0)
+  if ((payload.op === "open" || payload.op === "attach" || payload.op === "verify" || payload.op === "probe" && payload.reconcile) && payload.ref.generation === 0)
     throw new WorkerRefusal("Invalid worker generation");
   const placement = payload.op === "describe" ? payload.workspace : payload.ref;
   if (placement && ("requested" in placement && !validWorkerDirectory(placement.requested)

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { fileEvidence } from "./lane/file-evidence";
 import { fileURLToPath } from "node:url";
 import type { ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -38,36 +38,6 @@ const coordinationTool = (name: string) =>
   name === "lane_report" || name === RESULT_ATTACH_TOOL || name === "decision_ask" || name.startsWith("board_");
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
-
-function fileEvidence(path: string, cwd: string): LaneEvidence {
-  const source = resolve(cwd, path);
-  const ref = realpathSync(source);
-  // Nonblocking prevents a raced FIFO from hanging; no-follow pins the canonical file.
-  const fd = openSync(ref, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const before = fstatSync(fd, { bigint: true });
-    if (!before.isFile()) throw new Error("Lane file evidence must be a regular file");
-    const hash = createHash("sha256");
-    const buffer = Buffer.allocUnsafe(Math.min(Number(before.size), 256 * 1024));
-    let bytes = 0n;
-    while (bytes < before.size) {
-      const count = readSync(fd, buffer, 0, buffer.length, null);
-      if (!count) break;
-      hash.update(buffer.subarray(0, count));
-      bytes += BigInt(count);
-    }
-    const after = fstatSync(fd, { bigint: true });
-    const current = lstatSync(ref, { bigint: true });
-    if (!current.isFile() || realpathSync(source) !== ref || bytes !== before.size ||
-        [after, current].some(stat => stat.dev !== before.dev || stat.ino !== before.ino ||
-          stat.size !== before.size || stat.mtimeNs !== before.mtimeNs || stat.ctimeNs !== before.ctimeNs)) {
-      throw new Error("Lane file evidence changed while being read");
-    }
-    return { kind: "file", ref, fingerprint: hash.digest("hex") };
-  } finally {
-    closeSync(fd);
-  }
-}
 
 function toolRecords(ctx: ExtensionContext, ids: ReadonlySet<string>) {
   const calls = new Map<string, ToolCall>();

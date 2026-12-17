@@ -3,6 +3,7 @@ import { isAbsolute, join } from "node:path";
 import { Type, type Static, type TSchema } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { Lane } from "../contracts";
+import { type WorkspaceCheck, workspaceProofSchema } from "../lane/completion-schema";
 import type { HostOptions } from "../omp/host";
 import { parseDirectWorkerDestination, parseWorkerDestination, validRemoteCommand } from "./worker-destination";
 
@@ -315,6 +316,12 @@ export function workerWorkspace(workspace: WorkerWorkspace): WorkerWorkspace {
 export async function workerProbe(reg: WorkerRegistration, ref: WorkerLaneRef, reconcile = false, signal?: AbortSignal): Promise<WorkerProbe> {
   return (await exchange(reg, { op: "probe", workerId: reg.description.workerId, ref, ...(reconcile && { reconcile: true }) },
     probe, "request", signal)).value;
+}
+
+export async function workerVerify(reg: WorkerRegistration, ref: WorkerLaneRef, sessionId: string,
+  check: WorkspaceCheck, signal: AbortSignal) {
+  return (await exchange(reg, { op: "verify", workerId: reg.description.workerId, ref, sessionId, check },
+    workspaceProofSchema, "request", signal)).value;
 }
 
 export async function workerOpen(reg: WorkerRegistration, ref: WorkerLaneRef, launch: WorkerLaunch) {

@@ -104,6 +104,18 @@ function repositoryOriginId(origin: string): string | null {
   return createHash("sha256").update(identity).digest("hex");
 }
 
+/** Read an unambiguous GitHub origin without invoking a transport or returning a URL. */
+export async function githubOrigin(cwd: string, enrolledRepoId?: string): Promise<string | null> {
+  const root = await checkoutRoot(cwd);
+  const pin = root && workerRepositoryCheckoutFingerprint(root, cwd);
+  if (!root || !pin) return null;
+  const origin = await gitWorkerRepository(root, ["remote", "get-url", "--all", "origin"]);
+  const repo = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^\s]+?)(?:\.git)?\/?\n$/.exec(origin ?? "")?.[1];
+  if (!origin || !repo || workerRepositoryCheckoutFingerprint(root, cwd) !== pin) return null;
+  const repoId = repositoryOriginId(origin.slice(0, -1));
+  return repoId && (!enrolledRepoId || repoId === enrolledRepoId) ? repo : null;
+}
+
 /** Match only a full, unambiguous network origin. Never expose it or its credentials. */
 export async function workerRepositoryIdentity(cwd: string): Promise<string | null> {
   try {

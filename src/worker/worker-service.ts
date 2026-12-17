@@ -3,9 +3,12 @@ import { lstatSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import type { WorkspaceCheck } from "../lane/completion-schema";
+import { proveWorkspace } from "../lane/workspace-proof";
+import { sdkNativeProfilePaths } from "../omp/native-sessions";
 import { startHost } from "../omp/host";
 import { boundWorkspace, checkoutClaimed, enrolledRepo, privateWorkerDirectory, reserveCheckout,
-  workerCheckoutIdentity, workerCurrentCheckout, type WorkerCheckoutPin } from "./worker-checkout";
+  workerCheckoutIdentity, workerCurrentCheckout, workerDirectoryIdentity, type WorkerCheckoutPin } from "./worker-checkout";
 import { absentWorkerHost, attestWorkerHost, inspectWorkerHost, prepareWorkerJournalDirectory, readWorkerFiles,
   WORKER_ATTEMPT_ENV, WORKER_SESSION_ENV, workerCheckoutPin, workerPaths } from "./worker-host";
 import { WorkerLedger, type WorkerJournalDirectory, type WorkerReceipt } from "./worker-ledger";
@@ -385,6 +388,30 @@ class WorkerService {
     }
   }
 
+  /** Verify against an already live, attested native session. Never launch, reconcile or copy bytes. */
+  async verify(ref: WorkerLaneRef, sessionId: string, check: WorkspaceCheck) {
+    const lane = this.#lane(ref);
+    const receipt = this.#receipt(lane);
+    if (receipt?.phase !== "live" || receipt.generation !== ref.generation || receipt.identity.sessionId !== sessionId)
+      throw new WorkerRefusal("No matching live worker session for verification");
+    const cwd = "directory" in receipt ? receipt.directory.cwd : join(receipt.repoRoot, receipt.subdir);
+    const attest = async () => {
+      const files = await readWorkerFiles(lane.paths, receipt.journalDirectory);
+      await attestWorkerHost(lane.paths, files, receipt);
+      const current = this.#receipt(lane);
+      if (current?.phase !== "live" || current.attempt !== receipt.attempt ||
+        ("directory" in receipt ? workerDirectoryIdentity(cwd) !== receipt.directory.identity :
+          workerCheckoutIdentity(receipt.repoRoot, receipt.gitDir, cwd) !== receipt.checkoutIdentity))
+        throw new WorkerRefusal("Worker workspace changed during verification");
+    };
+    await attest();
+    const { agentDir, dataDir, sessionsDir } = sdkNativeProfilePaths();
+    const proof = await proveWorkspace(check, cwd, [this.#policy.stateDir, agentDir, dataDir, sessionsDir],
+      "repoId" in receipt ? receipt.repoId : undefined);
+    await attest();
+    return proof;
+  }
+
   async attach(ref: WorkerLaneRef): Promise<AttachPermit> {
     const lane = this.#lane(ref);
     const observed = this.#receipt(lane);
@@ -428,6 +455,8 @@ export async function prepareWorker(policy: WorkerPolicy, header: Buffer): Promi
     }
     service = new WorkerService(bound);
     switch (request.op) {
+      case "verify": return { kind: "reply", reply: { ok: true,
+        value: await service.verify(request.ref, request.sessionId, request.check) } };
       case "probe": return { kind: "reply", reply: { ok: true, value: await service.probe(request.ref, request.reconcile) } };
       case "open": return { kind: "reply", reply: { ok: true, value: await service.open(request.ref, request.launch) } };
       case "attach": return { kind: "attach", ...await service.attach(request.ref) };
