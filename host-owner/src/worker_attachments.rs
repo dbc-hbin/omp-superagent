@@ -58,6 +58,14 @@ impl Mime {
 struct Item {
     size: usize,
     mime_type: Mime,
+    preview: Option<Preview>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Preview {
+    size: usize,
+    mime_type: Mime,
 }
 
 pub(crate) fn request_id(value: &Value) -> Option<&str> {
@@ -105,13 +113,21 @@ impl Upload {
                 return false;
             }
             let Ok(items) = Vec::<Item>::deserialize(&frame["files"]) else { return false };
-            let (mut total, mut images) = (0, 0);
+            let (mut originals, mut images, mut previews) = (0, 0, 0);
             for item in &items {
                 if item.size > MAX_FILE { return false; }
-                total += item.size;
-                if !matches!(item.mime_type, Mime::Binary) { images += item.size; }
+                originals += item.size;
+                if let Some(preview) = &item.preview {
+                    if matches!(item.mime_type, Mime::Binary) || matches!(preview.mime_type, Mime::Binary)
+                        || preview.size == 0 || preview.size >= item.size { return false; }
+                    previews += preview.size;
+                    images += preview.size;
+                } else if !matches!(item.mime_type, Mime::Binary) {
+                    images += item.size;
+                }
             }
-            if total > MAX_BATCH || images > MAX_IMAGES { return false; }
+            if originals > MAX_BATCH || images > MAX_IMAGES { return false; }
+            let total = originals + previews;
             let mut bytes = Vec::new();
             if bytes.try_reserve_exact(total).is_err() { return false; }
             *slot = Some(Self { peer: peer.to_owned(), id: id.to_owned(), generation, items, total, bytes });
@@ -183,8 +199,16 @@ impl Upload {
             let mut file = File::from(file);
             file.write_all(bytes)?;
             file.sync_all()?;
+            // A preview follows its original in the same peer-bound upload. Only the original is a file.
+            let (image, mime) = if let Some(preview) = &item.preview {
+                let (image, rest) = remaining.split_at_checked(preview.size).ok_or_else(invalid)?;
+                remaining = rest;
+                (image, preview.mime_type.image_type(image)?)
+            } else {
+                (bytes, mime)
+            };
             if let Some(mime) = mime {
-                staged.images.push(json!({"type": "image", "mimeType": mime, "data": STANDARD.encode(bytes)}));
+                staged.images.push(json!({"type": "image", "mimeType": mime, "data": STANDARD.encode(image)}));
             }
             let path = parent.join(ROOT).join(&staged.name).join(file_name);
             let text = path.to_str().ok_or_else(invalid)?;

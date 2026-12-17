@@ -2783,9 +2783,11 @@ Stored memories stay with their native backend. See
   per-file, per-request, and image limits. The Gateway saves files in a dedicated directory
   and returns each file's path and SHA-256 once the entire request completes. The head verifies
   the receipts using the request ID and file order. PNG, JPEG, GIF, and WebP content signatures
-  are checked, and the request is canceled if the SHA-256 of the bytes to be passed to the
-  model does not match the receipt. RPC base64 inputs have a separate aggregate limit of 8 MiB
-  of decoded image data. Other files are provided as local paths. Arbitrary URL downloads and
+  are checked, and a mismatched original SHA-256 cancels the request. If images exceed
+  8 MiB in total, only the model's inline copies are optimized, largest first.
+  Original files remain available at their local or worker paths. If a preview cannot
+  fit without excessive downscaling, send fewer images or crop the relevant area.
+  Remote previews require an updated worker. Arbitrary URL downloads and
   automatic document conversion are not supported. On restart, the Gateway cleans up only
   incomplete downloads whose ownership and format it can verify. Completed attachments are
   kept. Credentials and signed download URLs are not put in model prompts. If an attachment

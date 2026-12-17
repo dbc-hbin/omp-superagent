@@ -994,12 +994,23 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
   an unknown size is not zero and a known size must match the bytes received.
   Rust stages the authorized batch under the instance's private attachments
   directory. The head receives file receipts, not a second copy of every
-  download over the Gateway socket; it still constructs the native image input.
+  download over the Gateway socket. If the images together exceed the 8 MiB
+  prompt limit, HEAD checks every original's hash and decodability, including
+  images that need no conversion. It tries OMP's `resizeImage` on the largest
+  images first, keeping the original if a preview would shrink it too far.
+  Only the combined inline size determines whether the batch fits. Files on
+  disk stay unchanged. The engine may resize again, so HEAD does not attach
+  coordinate conversions to intermediate previews.
   The adapters preserve audio metadata; they do not transcribe attachments.
   For an enrolled SSH lane, HEAD verifies the source receipt and transfers
   bounded chunks on the attested Host connection. Only that peer's matching
   prompt can claim the batch. The worker uses private generated filenames
   under its session directory and constructs the stock image input locally.
+  For an optimized item only, `begin.files[].preview` declares the size and
+  MIME type of bytes immediately following that original. The worker checks
+  both signatures, saves the original and includes only the preview inline.
+  Original files count toward 40 MiB; inline images count toward 8 MiB.
+  Older workers reject the extended batch before dispatch.
   A slow transfer waits in its own lane. Pausing before prompt submission
   leaves the input pending for resume. If pause races an already-sent prompt,
   the controller still tracks its receipt: a pre-dispatch refusal is not an
