@@ -63,9 +63,9 @@ import { nativeBranch, nativePromptDigest, nativeRequestScope, nativeTerminalOut
 import { headRecoveryEvidence, laneQuotaExhausted, settledLaneReceipt, type HeadQuotaFailure, type RecoveryJournalOwner } from "./head-recovery";
 import { HEAD_QUOTA_CHECK_MS } from "./head-quota";
 import { isPrObservation, PrWatcher, type PrWatchCommand } from "../pr/pr-watch";
-import { CRON_RUN_PREFIX, CronJobs, type CronCreate } from "../cron/cron-jobs";
+import { CRON_RUN_PREFIX, CronJobs, type CronCreate, type CronManage } from "../cron/cron-jobs";
+import type { PrIntakeMode } from "../pr/pr-intake-mode";
 import { CronPrIntake, isPrIntakeOffer, type IntakeScan } from "../cron/cron-pr-intake";
-import { prModeArgument } from "../pr/pr-intake-mode";
 import { isPrMessageId } from "../pr/pr-intake-order";
 import { intakeStatusKey, intakeThreadKey, intakeWorkId, intakeWorkPrefix, prCronCommand, prThreadTitle, unattendedSource } from "../pr/pr-intake-work";
 import { readIntakePulls } from "../pr/pr-intake-github";
@@ -293,7 +293,7 @@ interface Live {
   nativeVersion: number;
   modelIdleVersion: number;
   modelSelectionVersion: number;
-  assistantOutcome?: { status: "completed" | "error" | "aborted"; run: number; quota?: true };
+  assistantOutcome?: { status: "completed" | "error" | "aborted"; run: number; quota?: true; truncated?: true };
   text: string;
   busy: boolean;
   lastActivity: number;
@@ -604,11 +604,12 @@ export class Superagent {
     });
     this.adapters = { connect: HostConnection.connectManaged, startHost, readOmpUsage,
       selectWorkerPlacement, workerPlacementReady, lookupWorker, workerProbe, workerOpen, workerConnect, ...adapters };
+    this.cronJobs = new CronJobs(store, config);
     this.agy = new AgyRuntime(store, this.adapters, () => {
       this.headActivityAt = performance.now();
       if (!this.agy.live.get("main")?.input && this.headEngine() === "agy") this.markActiveLaneReview(undefined);
       if (this.ready && !this.stopped) this.background(this.kick());
-    }, report, (input, state) => this.activity(input, state));
+    }, report, (input, state) => this.activity(input, state), this.cronJobs);
     this.presetRoles = new PresetRoleSync(this.adapters, {
       canWrite: () => this.ready && !this.stopped && !this.restartFence() && !this.headRotationHeld()
         && !this.headStopping && !this.bootstrapActive,
@@ -622,7 +623,6 @@ export class Superagent {
     this.dmTimeline = new DmTimeline(store);
     this.prWatcher = new PrWatcher(store, config, adapters.readPrSnapshot);
     this.laneWatcher = new LaneWatcher(store, config);
-    this.cronJobs = new CronJobs(store, config);
     this.cronPrIntake = new CronPrIntake(store, this.cronJobs, adapters.readIntakePulls ?? readIntakePulls);
     this.prReviews = new PrReviews(store, this.cronJobs, this.cronPrIntake, adapters.prReviewApis ?? prReviewApis);
     // Adapters that do not consume the optional gate must not cause an unhandled
@@ -1941,8 +1941,18 @@ export class Superagent {
   }
 
   createCronJob(request: CronCreate) {
-    const { source } = this.currentOwnerSource(request.sourceId, "Cron registration");
+    const { source } = this.ownerDecision(request.sourceId, "Cron registration");
     return this.cronJobs.create(source, request, Date.now());
+  }
+
+  manageCron(request: CronManage) {
+    const { source, ownerId } = this.ownerDecision(request.sourceId, "Scheduled job management");
+    return this.cronJobs.manage(source, ownerId, request);
+  }
+
+  prIntakeMode(sourceId: string, target?: string, mode?: PrIntakeMode) {
+    const { source, ownerId } = this.ownerDecision(sourceId, "PR automation");
+    return this.cronJobs.headPrMode(source, target, mode, ownerId);
   }
 
   requestHeadModel({ sourceId, model }: HeadModelChange) {
@@ -6168,9 +6178,6 @@ export class Superagent {
     if (input.id.startsWith("head-model:") && this.store.getMeta(HEAD_MODEL_CONTROL) === input.id) {
       return { name: "model", argument: input.text };
     }
-    const mode = prModeArgument(input.text);
-    if (mode && this.store.getMeta(`user-source:${input.id}`) === "true" && !this.store.getMeta(`handoff-source:${input.id}`))
-      return { name: "cron", argument: mode };
     const match = matchHeadControl(messengerCommandText(input), input.route.platform);
     if (!match || this.store.getMeta(`user-source:${input.id}`) !== "true"
       || this.store.getMeta(`handoff-source:${input.id}`)) return null;
@@ -10109,7 +10116,7 @@ export class Superagent {
     if (message.stopReason === "stop" || message.stopReason === "length" || message.stopReason === "toolUse") {
       // An explicit later native outcome may recover a provider retry. Missing
       // outcome fields alone never erase an observed failure.
-      live.assistantOutcome = { status: "completed", run };
+      live.assistantOutcome = { status: "completed", run, ...(message.stopReason === "length" ? { truncated: true } : {}) };
     }
     const text = assistantText(message);
     if (text !== null) {
@@ -10742,8 +10749,18 @@ export class Superagent {
         try { this.laneWatcher.recordFailure(input); }
         catch (error) { this.report(error); }
       }
-      const settledInput = this.store.settle(input.id, state, !reviewingLaneDecision && (text || live.id !== "main")
+      // Only the primary, settled native prompt can release a staged owner decision.
+      // A background yield, recovered journal or command acknowledgement cannot.
+      const headSucceeded = live.id === "main" && completed && settled && result?.status === "completed"
+        && result.agentInvoked && !result.goalResume && !live.recovery && !live.headJobYield && !live.headJobMixed
+        && (!live.assistantOutcome || live.assistantOutcome.status === "completed" && !live.assistantOutcome.truncated)
+        && !this.stopped && !this.headStopping && !this.restartFence() && !this.engineSwitch
+        && !input.discordPeerBotId && this.ordinaryHeadInput(input) && this.store.input(input.id)?.state === "submitted"
+        && admissions.every(admitted => admitted.result?.status === "completed"
+          && (admitted.input.id === input.id || this.store.input(admitted.input.id)?.state === "done"));
+      const settledInput = this.store.settle(input.id, state, !reviewingLaneDecision && (text || live.id !== "main" || headSucceeded)
         ? { id: `${input.id}:answer`, text,
+          ...(headSucceeded ? { headCron: this.cronJobs } : {}),
           ...(live.id === "main" && completed && !stackOutcome ? { answerModel: live.headJobMixed
             ? live.headJobCleanAnswer?.answerModel : earlyAnswer ? live.headJobYield?.answerModel : live.answerModel } : {}),
           ...(laneError ? { laneFailure: quota ? "quota" : "recover" } : {}),

@@ -4,6 +4,7 @@ import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import { AgySession, type AgyOpenOptions, type AgyPermission, type AgyPromptResult } from "../engines/agy";
 import type { Approval, HeadModelChange, InputRecord, LaneModel, RuntimeState, StorePort } from "../contracts";
 import type { AgyMemory } from "../omp/agy-memory";
+import type { CronJobs } from "../cron/cron-jobs";
 import { answerModelLabel } from "../messaging/answer-model";
 
 export type AgyDriver = Pick<AgySession, "sessionId" | "model" | "configOptions" | "availableCommands" | "capabilities" | "busy" | "exited"
@@ -47,7 +48,8 @@ export class AgyRuntime {
 
   constructor(private readonly store: StorePort, private readonly adapters: AgyRuntimeAdapters,
     private readonly changed: () => void, private readonly report: (error: unknown) => void,
-    private readonly activity?: (input: InputRecord, state: "thinking" | "idle") => void) {
+    private readonly activity?: (input: InputRecord, state: "thinking" | "idle") => void,
+    private readonly cronJobs?: CronJobs) {
     for (const approval of store.approvals()) if (approval.request.engine === "agy") {
       this.holdApproval(approval);
       store.setMeta(`retired-approval-dismissal:${approval.id}`, "pending");
@@ -368,7 +370,8 @@ export class AgyRuntime {
     }
     const cancelled = live.cancelling || result.stopReason === "cancelled";
     let headModel: HeadModelChange | undefined;
-    if (!cancelled && result.stopReason === "end_turn" && live.id === "main" && this.activeSource(owner)) {
+    const headSucceeded = !cancelled && result.stopReason === "end_turn" && live.id === "main" && this.activeSource(owner);
+    if (headSucceeded) {
       try {
         const intent = JSON.parse(this.store.getMeta(`head:model-request:${owner.id}`) ?? "null");
         if (intent?.model?.provider === "agy" && typeof intent.model.id === "string" && intent.model.id
@@ -378,12 +381,13 @@ export class AgyRuntime {
       } catch { /* A malformed model request cannot authorize a configuration change. */ }
     }
     const headFollowups: string[] = [];
-    const sharedAnswer = live.id === "main" && owner.route.platform === "discord"
+    const sharedAnswer = live.id === "main" && (owner.route.platform === "discord" || owner.route.platform === "slack")
       && result.stopReason === "end_turn" && result.text.trim().length > 0;
     for (const { input } of [...cohort.filter(entry => entry.input.id !== owner.id), ...cohort.filter(entry => entry.input.id === owner.id)]) {
       const withdrawn = cancelled || this.store.input(input.id)?.state === "cancelled" || this.store.ownerSource(input.id)?.state === "cancelled";
       const settled = this.store.settle(input.id, withdrawn ? "cancelled" : "done", !withdrawn && input.id === owner.id ? {
         id: `${input.id}:answer`, text: result.text || "AGY 작업이 종료되었습니다. 공개 답변 내용은 없습니다.",
+        ...(headSucceeded && { headCron: this.cronJobs }),
         ...(sharedAnswer && result.includesOpening && { includesOpening: true as const }),
         ...(live.id === "main" ? { answerModel: answerModelLabel("agy", result.model ? { provider: "agy", id: result.model } : null,
           result.thoughtLevel) } : {}),

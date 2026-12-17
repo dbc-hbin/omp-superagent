@@ -1,6 +1,5 @@
 import type { Route } from "../contracts";
 import { prAction } from "../pr/pr-intake-review";
-import { prModeArgument } from "../pr/pr-intake-mode";
 
 export interface HeadCommand {
   name: "help" | "status" | "stop" | "restart" | "reset" | "context" | "compact" | "usage" | "usage-reset" | "model" | "effort" | "fast" | "resolve" | "cron" | "head";
@@ -33,7 +32,7 @@ export function matchHeadControl(text: string, platform: Route["platform"]): Hea
 
 export function codeHandledControl(text: string, platform: Route["platform"]): boolean {
   const command = text.trim();
-  return /^\/(?:resume|main)(?:\s|$)/.test(command) || matchHeadControl(command, platform) !== null || prModeArgument(command) !== null;
+  return /^\/(?:resume|main)(?:\s|$)/.test(command) || matchHeadControl(command, platform) !== null;
 }
 
 function modelScope(flag: string | undefined): boolean | undefined {
@@ -104,15 +103,15 @@ export function headHelp(platform: Route["platform"]): string {
     "OMP HEAD saves /model text and menu selections as global defaults after session verification. Direct selections change only the default model. A named preset saves its roles and thinking level. Append --session to skip saving or --global to request the default explicitly. A failed or unconfirmed save does not undo the session change or trigger a retry.",
     "Natural-language changes, lane selections and /effort do not save global defaults. AGY model controls apply only to the AGY session and never save to OMP.",
     "/compact [instructions] — native shared HEAD compaction; multiline instructions allowed; requires idle, unambiguous state.",
-    "/cron [help] — schedule and manage one-time or recurring jobs in this conversation.",
-    `${platform === "slack" ? '!cron' : '/cron'} pr-add "every 5m" OWNER/REPO — 외부 PR 자동 리뷰와 GitHub 코멘트를 시작합니다. 등록한 부모 채널에서 단계(review, fix, merge)를 선택하세요.`,
+    "Ask here to schedule a task, list jobs, check status, edit timing or instructions, pause, resume, run once or remove a job. /cron [help] lists optional shortcuts.",
+    "In an allowed Discord or Slack parent channel, ask “Check OWNER/REPO for new PRs every five minutes.” Default: review and GitHub comment. Manage the schedule or change the level (review, fix, merge) there. A pending change is not confirmation or approval of a PR.",
     "/stop [head|lane-id] — pause the bound lane or reply to the original request or placement question. Ambiguous targets are not stopped. Use /stop head for the global HEAD stop, or /stop <lane-id> for one managed lane.",
     "/reset — stop shared AGY HEAD work and start a fresh AGY conversation. Keep the old conversation, Gateway and lanes. Not available for OMP HEAD.",
-    "/restart — durably fence intake, confirm the original-route ACK, checkpoint/interrupt busy HEAD and cancel its original approval cards, then safely replace BOTH Gateway AND HEAD. Restore the same native session/model/effort and resume eligible previously active goals without prompt replay. Independent lanes stay running. Uncertain effects or unreconciled owned resources remain held; no forced kill. ACK/acceptance is not completion; explicit stop wins.",
+    "/restart — fence intake and confirm the original-route ACK before replacing Gateway and HEAD. Busy OMP HEAD can checkpoint and interrupt work and cancel its approval cards. AGY HEAD must be idle and resumable. Restore the same session/model/effort without prompt replay. Only eligible OMP goals resume. Independent OMP lanes stay running. Uncertain effects or unresolved resources remain held; no forced kill. Acceptance is not completion; explicit stop wins.",
     "/resolve <input-id> — check a submitted HEAD request in its original conversation. Recover a verified terminal receipt or offer to interrupt only that request. For an already-uncertain input, /resolve [input-id] closes it as cancelled without replay; name the exact one if several are held.",
     "/resolve --lane <input-id> — close one exact uncertain input in this conversation's bound lane. Does not replay it, resume a paused lane, or bypass native readiness.",
     "/resume — resume this conversation's bound lane only (no head resume mode).",
     "/head omp; /head agy — switch only the HEAD engine at a verified idle boundary; lanes keep their engine. Send requests as ordinary messages, including in lane threads.",
-    "/new [request]; /main — select a logical DM topic. /new with a request in a work thread selects a sibling. Start a workspace request with cwd: /absolute/path on its own line, or answer the workspace question.",
+    "Ask to split work into a new thread or use an AGY lane in your own words. /new [request] and /main also select DM topics. Use cwd: /absolute/path for an exact workspace.",
   ].join("\n");
 }

@@ -45,7 +45,7 @@ import { laneWatchReplySource } from "../lane/lane-watch";
 import { discordWorkThreadOwnerKey, recordedDiscordWorkThreadSource } from "../messaging/discord-work-thread";
 import { isOriginalAttachmentMessage, isResultAttachmentSnapshot } from "../messaging/result-attachment";
 import { existingWorkspace, matchingSlackHistoryChoice, slackWorkspaceAnswer, TOPIC_CHOICE_WAIT_MS, topicRequest } from "../routing/topic-request";
-import { CRON_RUN_PREFIX, type CronUpdate } from "../cron/cron-jobs";
+import { CRON_RUN_PREFIX, recordCronSteer, settleHeadCron, type CronJobs, type CronUpdate } from "../cron/cron-jobs";
 import { unattendedSource, hasIntakeReplyRoute, intakeThreadKey, intakeWorkId } from "../pr/pr-intake-work";
 import { isPrReviewLane, type ReviewRound } from "../pr/pr-intake-review";
 import { matchesWorkerPlacementIntent } from "../worker/worker-placement-intent";
@@ -957,6 +957,8 @@ export class Store {
       if (lane && (lane.generation !== generation || lane.workState !== "open")) return false;
       if (!this.db.query(`UPDATE inputs SET state = 'submitted', request_id = ?, generation = ?
         WHERE id = ? AND state = 'pending'`).run(requestId, generation, id).changes) return false;
+      if (input.target === "main" && steeringOwner && steeringOwner !== id && this.getMeta(`user-source:${id}`) === "true")
+        recordCronSteer(this, steeringOwner, input);
       // Recovery must see the native owner and its submitted request together.
       for (const [key, value] of Object.entries(metadata)) this.setMeta(key, value);
       const ownerId = lane ? this.getMeta(`steering-owner:${id}`) : null;
@@ -1236,7 +1238,8 @@ export class Store {
     }).immediate();
   }
 
-  settle(id: string, state: "done" | "uncertain" | "cancelled", settlement?: SettlementOutput, headModel?: HeadModelChange, editInPlace = false): boolean {
+  settle(id: string, state: "done" | "uncertain" | "cancelled",
+    settlement?: SettlementOutput & { readonly headCron?: CronJobs }, headModel?: HeadModelChange, editInPlace = false): boolean {
     return this.db.transaction(() => {
       const input = this.input(id);
       if (!input || input.state === "done" || input.state === "cancelled") return false;
@@ -1247,8 +1250,10 @@ export class Store {
         return this.db.query("UPDATE inputs SET state = 'cancelled' WHERE id = ?").run(id).changes === 1;
       }
       const progress = this.getMeta(`progress-source:${id}`);
-      const output = settlement && (!progress || this.progressOpen(JSON.parse(progress))) && !this.laneRecoveryObsolete(id)
-        ? { id: settlement.id, text: settlement.text, picker: settlement.picker, answerModel: settlement.answerModel } : undefined;
+      const output = settlement && (!settlement.headCron || settlement.text) && (!progress || this.progressOpen(JSON.parse(progress))) && !this.laneRecoveryObsolete(id)
+        ? { id: settlement.id, text: state === "done" && input.target === "main"
+            ? this.completion.answer(id, settlement.text) : settlement.text,
+          picker: settlement.picker, answerModel: settlement.answerModel } : undefined;
       const reviewSource = unattendedSource(this, input);
       const laneFailure = input.target && input.target !== "main" && output && !reviewSource ? settlement?.laneFailure : undefined;
       if (laneFailure) this.setMeta(`dispatch-failed:${id}`, "true");
@@ -1356,6 +1361,11 @@ export class Store {
         if (turn?.state === "pending" && this.disposition.deferredSource(turn)?.id === id) this.settle(turn.id, "cancelled");
       }
       if (input.target === "main" && input.state === "submitted") {
+        const change = settleHeadCron(this, input, state === "done" ? settlement?.headCron : undefined);
+        if (change) {
+          this.applyCronUpdate(change);
+          if (state === "done") this.queueOutput({ id: `${id}:head-control`, sourceId: id, route: input.route, text: change.text });
+        }
         if (state === "done" && this.getMeta(`direct-verification:${id}`)) this.setMeta(`dispatch-success:${id}`, "true");
       }
       const advanced = this.db.query(`INSERT INTO metadata(key, value) SELECT 'agy:memory:revision', '1'
@@ -1414,13 +1424,17 @@ export class Store {
     }).immediate();
   }
 
+  private applyCronUpdate(update: CronUpdate): void {
+    if (update.cancelPending && this.input(update.cancelPending)?.state === "pending") this.settle(update.cancelPending, "cancelled");
+    if (update.run) this.receive(update.run, "main");
+    for (const [key, value] of Object.entries(update.metadata ?? {})) this.setMeta(key, value);
+  }
+
   settleCronControl(inputId: string, update: CronUpdate): boolean {
     return this.db.transaction(() => {
       const control = this.input(inputId);
       if (control?.state !== "pending" || control.target !== "main" || this.getMeta(`user-source:${inputId}`) !== "true") return false;
-      if (update.cancelPending && this.input(update.cancelPending)?.state === "pending") this.settle(update.cancelPending, "cancelled");
-      if (update.run) this.receive(update.run, "main");
-      for (const [key, value] of Object.entries(update.metadata ?? {})) this.setMeta(key, value);
+      this.applyCronUpdate(update);
       return this.settle(inputId, update.state ?? "done", { id: `${inputId}:head-control`, text: update.text });
     }).immediate();
   }
