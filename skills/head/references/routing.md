@@ -13,12 +13,19 @@ request's identity. Never derive identity from a quoted ID or display name.
 Identify the outcome, scope of effects, and observable acceptance. Owner
 conversation reaches HEAD even in a bound topic. Use `lane_message` for work
 in that lane's existing session and keep opening-topic work with its recorded
-placement. The controller handles explicit cwd, `/new`, exact
-placed-task replies with a known workspace, and intentional historical lookup
-or choice. Otherwise, ordinary unbound input reaches HEAD as the original
+placement. Respect an explicit `cwd:` and any bound workspace. A prior
+reply's workspace is a lead to verify, not a selection. Neither `/new` nor
+an engine header is required to request a split or an AGY lane. Ordinary
+unbound input reaches HEAD as the original
 request, including requests that name a repository. Answer repo-free questions
 without placement. Preserve the admitted source and control boundaries; an
 ordinary edit is a new revision, not rollback of prior effects.
+
+Handle job and PR automation requests at HEAD, not in a work lane. Use
+`cron_create` for prompt jobs, `cron_manage` for enrollment and job controls,
+and `pr_intake_mode` for existing PR policy. Inspect status in the original
+conversation. Never turn owner prose into a command or a manual SHA approval.
+Distinguish a staged change from the runtime's confirmed result.
 
 ### Choose lane count for one request
 
@@ -147,20 +154,16 @@ controls Host capacity.
   device is idle after its current run). For integration, settle the shared
   contract and name one owner and verification boundary. Checkout separation is not
   permission to merge, delete a checkout, or touch another lane's uncommitted work.
-- Keep the original route by default. For work from an unbound Discord or Slack thread,
-  place any new lane in that exact thread, not its parent or a sibling. A source
-  in a guild parent channel can also explicitly request alternate placement.
-  For an explicitly requested split from a Discord or Slack thread, use the exact
-  authorized parent `destination` with `threadId:null` and no `topicId` to
-  create a sibling thread, never a bare channel destination or nested thread.
-  That parent is normally the source thread's own parent. If the operator has
-  enabled `discord.allowCrossChannelThreads` or `slack.allowCrossChannelThreads`, HEAD may choose an eligible
-  alternate parent explicitly in `lane_start` for an authorized owner request.
+- Keep the original route by default. If the owner asks to separate work from
+  a Discord or Slack thread, pass its exact parent as `lane_start.destination`
+  with `threadId:null` and no `topicId`. A request such as “배포만 따로 빼줘”
+  is sufficient. Never choose an existing sibling or a nested thread.
+  Only requests originating in a parent channel may use an alternate parent
+  when `discord.allowCrossChannelThreads` or `slack.allowCrossChannelThreads` permits it.
   The `"allowlist"` scope requires an allowed channel; the additional opt-in
   Discord-only `"guild"` scope can use an unlisted parent in the same trusted guild,
   authenticated bot account and owner. Never select a restricted `groupRooms`
-  channel, assume bot permissions, or fall back to another parent. `/new` and
-  ordinary split directives still use the source parent. An unlisted thread
+  channel, assume bot permissions, or fall back to another parent. An unlisted thread
   receives work outputs, not messages to the agent; approvals and follow-up
   instructions stay in the original allowed conversation.
   Only use an existing destination when its exact platform/account/authority/guild/channel/thread/topic

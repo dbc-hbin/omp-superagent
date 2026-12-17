@@ -88,7 +88,8 @@ omp-sa status --config ./config.local.json
 | --- | --- |
 | Start or continue work | Send an ordinary message to HEAD; follow up in the same work topic. |
 | Choose an exact workspace | Put `cwd: /absolute/path` on the first line. |
-| Start a separate topic | `/new <request>` |
+| Split work in a Discord or Slack thread | "Start a separate thread in this channel to investigate the login failure." You can also use `/new <request>` or Slack's `!new <request>`. |
+| Change an existing PR job | In the original allowed Discord or Slack parent channel, ask as the configured owner: "For `dbc-hbin/omp-superagent`, review new PRs and fix safe issues, but don't merge." HEAD asks which job if the target is unclear. |
 | Inspect or pause work | `/status` shows HEAD and the bound lane. `/stop` prioritizes HEAD work on this route; `/stop <lane-id>` pauses that lane. Use `/resume` to continue a paused lane. |
 
 Use `/help` for commands. See the [operations guide](docs/OPERATIONS.en.md#4-commands-and-daily-use) for model selection, usage resets, approvals, scheduling, and safe shutdown. [Discord voice](docs/discord-voice.md) (Korean guide) is optional and off by default.
@@ -105,7 +106,7 @@ Use Google Antigravity (AGY) for HEAD or just one local lane.
 2. Send `/head agy` in chat (`!head agy` on Slack). Once HEAD finishes its current work and confirms the switch, send your request as a normal message.
 3. To switch back, send `/head omp` (`!head omp` on Slack). Existing lanes keep their engines.
 
-For one task, ask "Review this PR in an AGY lane" in your first message. New lanes default to OMP even when HEAD uses AGY.
+For one local lane, ask HEAD: "Use AGY in a new lane to investigate the login failure." The `engine: agy` line before the task is optional. New lanes default to OMP even when HEAD uses AGY.
 
 <details>
 <summary>AGY commands, memory, and session recovery</summary>

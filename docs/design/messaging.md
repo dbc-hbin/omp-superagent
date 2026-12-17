@@ -520,11 +520,12 @@ a dialog, or replays a prompt.
   owner's task.
 - Explicit `cwd: /absolute/path`, `/new` with a task, an exact reply to a placed
   original or its delivered message, and historical references preserve their
-  context for HEAD. Invalid explicit cwd is rejected by code before model work.
+  context for HEAD. A workspace from a prior reply is advisory. HEAD verifies
+  it against the current request, not as a substitute for a bound workspace
+  or explicit selection. Invalid explicit cwd is rejected by code before model work.
   An existing selected cwd is included in HEAD's input and enforced on both
   `lane_start` and `lane_message`; it cannot retarget a bound lane. In Slack a
-  verified leading mention of this bot can precede `cwd:`, a plain thread split,
-  or a historical continuation.
+  verified leading mention of this bot can precede a workspace header or task.
   Only placement and lookup omit that address; it does not change the original
   receipt or authorize a written control or workflow selector. A workspace
   header or written choice decodes Slack path entities once. A new topic may
@@ -553,7 +554,7 @@ a dialog, or replays a prompt.
   answer can hold automatic fallback from the durable queues. A bare number can be
   ambiguous near an expired question, but that question no longer competes with
   a later question or claims unrelated numbers indefinitely.
-- A retrospective request with a task description can search previous managed native
+- For new unbound work, HEAD can receive advisory references to managed
   sessions across the configured owner's currently allowed channels. Search the
   operator's text, not reply bodies, pasted commands or attachments. Telegram
   quote and code entities are excluded from lookup, not from the delivered
@@ -565,17 +566,12 @@ a dialog, or replays a prompt.
   A trusted work report becomes a checkpoint only before the next user entry and
   the native completion. Historical lookup does not require a duplicated RPC
   completion journal. Restricted
-  group rooms, HEAD, other bot accounts and unrelated local OMP sessions are not candidates. Natural
-  language dates refer to the original request timestamp, using UTC calendar boundaries.
-  Unlike ordinary advisory routing, this path requires active, searchable Mnemopi
-  for the selected HEAD profile. Another enabled backend can satisfy managed startup but is not
-  a substitute for this search. OMP HEAD uses the extension's public `ctx.memory.search`,
-  which runs the same scoped lookup (`recallResultsScoped`) as OMP's Mnemopi
-  `recall` tool. AGY HEAD uses the public SDK against those configured banks.
-  This lookup does not itself run a model turn or save an observation. A memory
-  hit is a search hint, never a routing decision. Combine corroborated memory
-  hits with direct matches on active branches of eligible journals. A successful
-  empty recall still permits a direct match; an unavailable lookup does not.
+  group rooms, HEAD, other bot accounts and unrelated local OMP sessions are
+  not candidates. HEAD interprets dates and intent. The controller looks for
+  literal phrases rather than interpreting commands to resume. When available,
+  scoped Mnemopi recall can provide additional phrases to corroborate against
+  authorized journals. An unavailable memory backend does not block direct
+  journal matches. A match never changes the route or the selected workspace.
   Neither the outbox nor the destination prompt receives raw memory results.
   If the journal read budget would leave the search incomplete, ask rather than
   select a partial winner. Do not default to the latest lane.
@@ -598,19 +594,14 @@ a dialog, or replays a prompt.
   If none remains eligible, retain that receipt's current lane context. This
   compatibility rule does not apply to new HEAD requests, approve effects,
   authorize cross-workspace execution or replay submitted work.
-- A different `cwd:` in a bound Discord or Slack work thread does not change its lane or
-  open a sibling automatically. To separate work, send `/new <request>` or a
-  direct, one-line split request, e.g. `이건 따로 빼줘: 로그인 점검`,
-  `로그인 점검은 새 스레드에서 해줘`, `Split this into a new thread: Check login`,
-  or `Do the login check in a new thread`. If the operator sends only
-  `이건 따로 빼줘` or `Split this into a new thread`, the controller asks them to
-  name the task with `/new` instead of creating a topic. Natural split
-  directives preserve an explicit `cwd:` header, including spaces inside path
-  quotes. They apply only to original owner messages in native Discord or Slack
-  work threads, not edits, quoted text or attachments. When Slack removes a
-  verified bot address, rich formatting in the task after the split directive
-  remains task data. A verified `cwd:` header alone does not attest the split
-  directive or a workflow selector on the next line, including after `!new`.
+- In a Discord or Slack work thread, the owner can ask, "Investigate the login
+  failure in a new thread in this channel." The current HEAD interprets the
+  original task and calls `lane_start` with the source parent and `threadId: null`
+  in the destination. The existing lane retains its workspace and session. A
+  different `cwd:` or a placement hint alone does not request a split. HEAD asks
+  if the intent is unclear. `/new <request>` and Slack's `!new <request>` are
+  optional shortcuts. A missing task does not create a thread.
+  A verified `cwd:` header does not attest a workflow selector on the next line.
   An unverified task body is presented to the model as task data inside the
   native context fence rather than passed to OMP's magic-keyword matcher. If blocks are present,
   the raw fallback text cannot supply an address that the blocks do not attest.
@@ -618,7 +609,7 @@ a dialog, or replays a prompt.
   evidence from Gateway, with or without an address; old receipts are
   not reinterpreted or upgraded on redelivery. Slack uses `!new` as
   its text command. Ordinary DM context selection is unchanged.
-- `/new` and plain split directives keep the source parent. With operator opt-in,
+- Explicit split commands keep the source parent. With operator opt-in,
   HEAD may select a different native parent for an original authorized owner
   request via `lane_start`. The default `"allowlist"` scope requires the
   destination in `allowedChannelIds`; opt-in `"guild"` scope also permits an
@@ -898,8 +889,16 @@ priority. Use `/stop head` for
 the global control, or name a lane ID to pause it. Once admitted to the
 head, priority controls and approval answers do not wait for an ordinary model
 turn to finish. [Restart](../../DESIGN.md#explicit-restart)
-is distinct from stopping a task or resuming a topic. `/cron` controls
-[schedules and their dedicated OMP lanes](execution.md#scheduled-work-and-pr-observation).
+is distinct from stopping a task or resuming a topic.
+
+Owners can manage [schedules and PR automation](execution.md#scheduled-work-and-pr-observation)
+in ordinary messages on the original route. `/cron` is an optional shortcut.
+HEAD passes the original owner source to the management tools, not a command
+constructed from the message. PR enrollment and changes require the configured
+owner in an allowed Discord or Slack parent. Slack uses the physical message
+timestamp, not a slash payload. A scoped status read changes nothing. Only
+the runtime can confirm a staged change after native success and order checks.
+Manual PR approvals still require the exact offer, thread and SHA.
 
 ## Approvals and owner decisions
 

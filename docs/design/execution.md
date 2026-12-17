@@ -673,11 +673,11 @@ role, workflow, or OMP profile. The default and the one saved override use
 bounded choices for presentational concept (plain, editorial, or mentoring),
 tone, register, detail, answer order, and emoji. The HEAD
 contract still defines its identity. The `soul_update` native tool checks the
-current root HEAD session and a fresh, explicit original owner request. The
-controller derives the supported combination from that exact message, not from
-model-supplied fields. A plain request already addressed to HEAD does not need
-a command or a SOUL keyword. Questions, one-off requests, quotes, edits,
-derived input, and restricted-group messages cannot authorize a change. The
+current root HEAD session and the directly written, authenticated owner input.
+HEAD distinguishes lasting preferences from questions and one-off requests.
+It passes the original source ID and only the requested preset fields, or
+`reset`. The controller rejects unknown values, edits, replies, attachments
+and derived inputs. No SOUL keyword is required. The
 instance ledger owns the revision and readback. Choosing a concept does not
 change any other setting by implication or establish a new role.
 
@@ -892,14 +892,25 @@ discarding custom commands or enabling disabled extensions.
 ## Scheduled work and PR observation
 
 - The head's maintenance loop polls [cron jobs](../../src/cron/cron-jobs.ts).
-  The Gateway does not schedule work. `/cron` is a code-handled
-  control scoped to the original owner's full route. `cron_create` requires
-  an explicit request in the current admitted owner turn and the native tool
-  policy. Edits, lane reports, native children and scheduled runs cannot
-  register schedules. For tool registration, one source gets one durable
-  receipt, which survives removal; command admission uses the normal input
-  identity. During restart holds, list/show remain readable but changes are
-  fenced.
+  The Gateway does not schedule work. Both HEAD engines interpret the owner's
+  request in the original conversation. They call typed tools with the original
+  `sourceId`, never a reconstructed `/cron` command. The optional command path
+  keeps its own input identity. Edits, quotes, lane reports, native children
+  and scheduled runs cannot authorize changes.
+- `cron_create` registers a prompt job with a durable receipt that survives
+  removal. `cron_manage` reads scoped status with `list` or `show`. For
+  `show`, `edit`, `pause`, `resume`, `run` and `remove`, use the job UUID
+  or, for PR intake, its exact `owner/repo`. Edit a prompt job's schedule,
+  prompt or both. PR intake accepts only a recurring schedule, never a prompt.
+  `pr-add` enrolls an `owner/repo` on a recurring schedule with an optional
+  initial mode (default `review`).
+- Allow one explicit mutation per original source. `cron_manage` mutations
+  and `pr_intake_mode` changes are pending until the native turn confirms
+  successful completion. Recheck the owner, route, ordering, holds and current
+  target before applying. Runtime reports the actual outcome. A tool call,
+  refusal, interrupted turn or uncertain result is not success. Never replay
+  an external effect. During restart holds, list/show remain readable but
+  changes are fenced.
 - Registration stores the prompt job's canonical workspace and optional OMP
   model. `cron_create` accepts `cwd` and `model: {provider, id}`. The default
   workspace is `config.headCwd`. Registration starts no work.
@@ -914,7 +925,8 @@ discarding custom commands or enabling disabled extensions.
   under the durable observation-only fence. ACP lacks a per-turn tool veto,
   so with AGY HEAD the controller relays the report without an agent turn.
   On quota exhaustion, hold the schedule until the owner resolves any uncertainty
-  and uses `/cron resume ID`. Keep the selected model and never retry the failed run.
+  and requests resumption in the original conversation. Keep the selected
+  model and never retry the failed run.
 - The first eligible run pins the lane, including for existing prompt jobs.
   Without a requested model, OMP resolves its native default then. Later runs
   and edits retain the lane's workspace, journal, session and model. Never
@@ -941,8 +953,21 @@ discarding custom commands or enabling disabled extensions.
   owner message ordered by its physical `ts`, not a native slash invocation.
   Discovery pins the authenticated GitHub owner
   and repository, filters old/self-authored PRs, and records each offer before
-  delivery. The separately authenticated registration/mode action sets a bounded
-  unattended ceiling: review/comment, safe fix, or protected merge. The confirmed
+  delivery. Enrollment sets the initial unattended ceiling. To change it, the
+  same configured owner can ask the current HEAD in the original allowed parent
+  or use `/cron pr-mode`. HEAD echoes the original `sourceId` to `pr_intake_mode`
+  with a job UUID or `owner/repo` and the requested `review`, `fix`, or `merge`
+  mode. Omitting the mode only reads settings. A change without a target requires
+  exactly one unambiguous enrollment in scope. Otherwise HEAD asks which job.
+  The controller checks the original owner, parent, enrollment, and physical
+  message order against the current policy. A tool request alone is not a change.
+  A newer original owner correction joined to the same turn can supersede
+  the pending choice for the same target using its own source ID. Reject
+  unverified ordering or a conflicting target. Selecting the current mode
+  leaves existing approvals intact. The new mode takes effect only after
+  confirmed settlement of the controlling input.
+  No inferred hint, synthetic input, or unverified legacy selection suffices.
+  Selecting `merge` neither approves nor merges a PR. The confirmed
   bot offer's Discord snowflake or Slack root `ts` identifies the one thread
   for that PR. Slack reuses the verified bot alert without an extra root post.
   Manual Slack mutations must follow the final confirmed message part; a file
@@ -984,5 +1009,6 @@ discarding custom commands or enabling disabled extensions.
   session. Status, stop, and notifications are scoped to the registration's
   original route; stopping observation does not pause or cancel the lane.
   An unloaded Host, an empty socket, and an `agent_end` event are not proof
-  that the work stalled or finished. Clear observation requests may route to
-  HEAD from a bound thread. Routing text alone changes no subscription.
+  that the work stalled or finished. HEAD receives suggestions about relevant
+  tools and counts of active watches and outstanding reports. They do not
+  select a target or change subscriptions, routing or authority.

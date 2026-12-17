@@ -49,11 +49,13 @@ Slack uses its existing `!` command spelling. See
 [command parsing](../../src/runtime/head-commands.ts) and
 [Discord registration](../../gateway/src/discord/commands.rs).
 
-For example, “AGY 레인으로 UI 확인해줘” explicitly selects an AGY lane.
-A quote, attachment, lane report, historical request or mention of AGY as a task
-subject cannot select the engine. The controller checks the original admitted
-owner source, including negative wording. An unavailable explicit AGY request
-does not silently become an OMP lane.
+For example, the owner can ask, "Use AGY in a new lane to investigate the login failure."
+The current HEAD interprets the original request and selects `engine: "agy"` in
+`lane_start` for that source. If the choice is unclear, HEAD asks the owner.
+The optional `engine: agy` line goes after any `/new` and `cwd:` headers and
+before the task. A hint alone cannot authorize a selection. Neither can a
+question about AGY, a quote, a report, or an attachment. An unavailable
+explicit AGY selection never falls back to OMP.
 
 AGY lanes are local in this implementation. SSH workers remain OMP-only.
 OMP workflows and model presets retain their OMP semantics; they are not
@@ -130,6 +132,12 @@ per turn and tool call. It cancels duplicates and requests without that option.
 It never sends the tool title to a messenger as an approval card. Either HEAD
 engine can retire old cards without replay. This does not grant MCP
 authority, resolve owner decisions or change OMP approvals.
+
+Both engines use `cron_create`, `cron_manage` and `pr_intake_mode` on the
+original owner's request. A staged [schedule or PR policy change](execution.md#scheduled-work-and-pr-observation)
+requires successful native completion. Refusal, cancellation and reaching
+the request or token limit do not count as success. The coordinator reports
+the result. HEAD must not repeat the request or claim success prematurely.
 
 ACP does not provide this integration with OMP's per-turn native tool veto.
 Restricted internal PR/failure observations therefore use the existing
@@ -242,7 +250,7 @@ drains admitted memory operations before closing SDK handles.
 | `/model` | Native OMP models and presets | Current ACP `model` options; exact `agy/<id>` selection |
 | `/effort` | Native OMP reasoning options | Current ACP `thought_level` options |
 | Presets, `/fast`, manual `/compact` | Existing OMP controls | Not exposed by this integration |
-| Messenger `/restart` | Gateway and OMP HEAD replacement with lifecycle checks | Use operator stop/start |
+| Messenger `/restart` | Gateway and OMP HEAD replacement with lifecycle checks | Gateway and idle AGY HEAD replacement with verified ACP session and selection |
 | Discord owner DM `/update` | Idle OMP HEAD and Gateway | Idle AGY HEAD and Gateway, with a resumable ACP session |
 | Managed remote lanes | SSH OMP workers | Local lanes only |
 | Mnemopi memory | Native OMP memory tools | Shared native SDK banks, automatic activity records and scoped MCP search/read |

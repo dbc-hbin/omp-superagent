@@ -1457,7 +1457,8 @@ unless the operator asks to split it out; no sibling thread is created.
 A first line of `cwd: /actual/work/path` selects an existing directory for HEAD's request.
 Invalid paths are rejected before model work. Both lane creation and a handoff to an existing
 lane must match the selected directory. `/new`, exact replies and past-work references retain
-their conversation context without creating a lane automatically. Reusing a path does not
+their conversation context without creating a lane automatically. A prior reply's workspace
+is a lead for HEAD to verify, not a selection. Reusing a path does not
 import the previous conversation. A workspace question already pending from an earlier
 version can still be answered for its original request, without replay. Lanes do not have
 messenger credentials. Send an ordinary message to HEAD to compare multiple topics.
@@ -1472,18 +1473,11 @@ reports, or code-generated status/approval messages. One-off requests are not st
 The supported concepts are editorial, mentoring, and plain. They do not change
 models, identity, tools, approvals, or workflows.
 
-If Mnemopi is active and searchable on the head, you can describe when the work happened and what
-it was in another operator channel or DM, for example: `Continue where we left off with the login
-bug last week`. You do not need a repository name, the original message link, or `/new`. The head
-first uses **OMP Mnemopi `recall`** from its profile to find leads, then checks them against original
-work sessions that this instance is allowed to access. If retrieval succeeds but returns no
-memories, the head can still search the original sessions. If another backend is in use or the
-lookup fails, the runtime does not guess an assignment through this path. HEAD inspects the
-references and asks about material ambiguity before explicitly delegating. A known bound
-workspace or selected existing cwd skips speculative historical lookup.
-Input that needs a past-work lookup is durably accepted by the head before the separate search
-runs. Later ordinary input in the same physical channel or DM stays in order while the lookup is
-pending, but other conversations are not blocked.
+To find prior work, describe the task, for example, “Continue investigating the login
+redirect bug.” HEAD interprets the request. For unbound work, the controller can
+suggest authorized session references using literal phrases and, when available,
+scoped Mnemopi recall. A match cannot resume work or select a folder. HEAD verifies
+the original session and asks if the destination is unclear.
 `recall` uses the memory bank scope configured for the head; it does not open private banks
 belonging to other projects. Raw memories are not sent to chats or new sessions. When continuing
 from another channel, previous session coordinates are references for HEAD to inspect, not an
@@ -1496,8 +1490,7 @@ current lane's context. An on-time selection takes precedence. New HEAD requests
 automatic history-only fallback. The legacy timeout does not move the
 work to another directory or substitute for approval. Ongoing work and approvals are not
 transferred from the original session, and the full previous conversation is not posted to the
-messenger. `last week` means the seven days immediately before Monday at 00:00 UTC of the week
-containing the request.
+messenger.
 The operator does not need to create a thread in advance. In channels that support work threads,
 the bot sends the result there; in ordinary Discord or Telegram channels that cannot create
 threads, it replies in the same channel. A generic `Continue` is still a follow-up to the current
@@ -1514,23 +1507,22 @@ are not mixed into the current run. Steering does not bypass pauses, approvals, 
 holds for uncertainty. The original Discord addressing policy still applies, and final replies or
 reports for the same run are not sent twice.
 
-**You can request a new topic without a command, too.** When a new lane is needed, an independent
-OMP session in the verified working directory is bound to a supported thread or topic. In a
-bound Discord server work thread, typing a different `cwd:` alone does not change the path or
-thread. To split work into a new thread under the same parent, use `/new <request>` or state both
-the split and the task on one plain-text line, such as `Split this into a new thread: Check login`
-or `Do the login check in a new thread` (also `이건 따로 빼줘: 로그인 점검` or
-`로그인 점검은 새 스레드에서 해줘` in Korean). For work in a different directory, put
-`/new cwd: /actual/work/path` on the first line and the task on the next line.
+**Split work into a new thread.** In an existing Discord or Slack work thread, ask HEAD:
+"Investigate the login failure in a separate thread in this channel." HEAD keeps the
+original lane and workspace intact. Changing the `cwd:` header alone cannot move the work.
+If your intent is unclear, HEAD asks what to separate. You can also use `/new <task>`
+or Slack's `!new <task>`. For a different workspace, put `cwd: /actual/work/path`
+on the first line and the request for a separate thread with the task on the next line.
 Paths with spaces can be written as-is or enclosed in matching quotes, e.g.
-`/new cwd: "/projects/My App"`. The path is literal; no shell expansion is performed.
-If you leave the task unspecified, as in `Split this into a new thread` (`이건 따로 빼줘`), the bot
-asks you to specify the task with `/new` in the same thread and does not create a new thread.
-Edited messages, quotes, and attachments do not count as instructions to create a thread.
-The plain-text split instruction does not apply in Discord DMs or on other platforms. The Gateway
-does not use an LLM for classification or execute lanes.
-A new Discord thread uses the source conversation's parent by default. `/new` and plain
-split directives keep that parent. When the operator enables `discord.allowCrossChannelThreads`,
+`cwd: "/projects/My App"`. The path is literal; no shell expansion is performed.
+Without a task, the command asks for one. Edits, quotes and attachments cannot
+create a thread.
+
+**Choose AGY for one local lane.** Ask HEAD: "Use AGY in a new lane to investigate the login failure."
+You can also put `engine: agy` on its own line before the task. The default is OMP.
+A mention in a quote or a routing hint does not select an engine or request a split.
+
+**Choose another Discord channel.** A split uses the source parent. When the operator enables `discord.allowCrossChannelThreads`,
 HEAD can explicitly select another parent via `lane_start` for an authorized owner request.
 An ordinary request in an unbound thread stays there. The default `"allowlist"` scope requires
 the destination in `allowedChannelIds`. Explicit `"guild"` scope also permits an unlisted parent
@@ -1696,12 +1688,21 @@ sessions and paths that inherit those defaults.
 
 ### Scheduled Jobs (`/cron`)
 
-Use `/cron` on Discord and Telegram, and `!cron` in ordinary Slack messages. You can
-also make a natural-language request, such as “Summarize the CI status at 9 a.m. Seoul
-time on weekdays and send it to this conversation.” HEAD registers the job with
-`cron_create` and verifies its actual ID and next run time. If the time zone or the task
-is unclear, HEAD asks for clarification. Each request registers one job. Manage jobs
-created in natural language with `/cron` in the same conversation.
+Ask either HEAD engine in the conversation where you want the reports. Send each change
+as a separate message. For example:
+
+- "Summarize CI here at 9 a.m. Seoul time on weekdays."
+- "List my jobs here." "When does the CI summary run next?"
+- "Move the weekday CI summary to 10 a.m. Seoul time and include failed checks."
+- "Pause the CI summary." "Resume it." "Run it once now." "Remove the CI summary."
+
+HEAD checks the jobs in this conversation and asks only if the target, time or task is
+still unclear. You can name the job ID from the registration receipt. Listing jobs
+or asking for status changes nothing. A pending change is not confirmation. The
+runtime reports the outcome after HEAD finishes successfully and the original
+owner and controls still match. Check status before repeating a request.
+
+Optional shortcuts use `/cron` on Discord and Telegram or `!cron` in ordinary Slack messages.
 To use registered app commands, put the subcommand in the `text` option of Discord’s
 `/cron` or pass it to Slack’s `/superagent-cron`. Discord refreshes its menu once at Gateway
 startup; Slack keeps explicit command registration. Ordinary message commands do not need it.
@@ -1740,7 +1741,7 @@ startup; Slack keeps explicit command registration. Ordinary message commands do
   OMP HEAD summarizes the reports without tools. With AGY HEAD, the controller
   relays them without an ACP turn. Neither runs or delegates the task again.
 - Quota exhaustion holds that schedule. Resolve any uncertain run first. After
-  quota recovers, use `/cron resume ID` in the original conversation. This keeps
+  quota recovers, ask to resume the job in the original conversation. This keeps
   the model and does not retry the failed run.
 - Scheduling does not reuse attachments or authorize further delegation,
   standing approval, or new external effects. Direct shell scheduling
@@ -1759,7 +1760,7 @@ startup; Slack keeps explicit command registration. Ordinary message commands do
 - Jobs do not run while the service is down. On restart, at most one missed
   occurrence is admitted per job. Recurring jobs skip overlapping occurrences while
   a run is queued, active, awaiting approval, or uncertain. `/stop head` cancels
-  queued runs and holds future runs. Resume each schedule with `/cron resume ID`.
+  queued runs and holds future runs. Ask to resume each schedule separately.
   This does not replay a canceled run or interrupt a submitted lane run. If the
   outcome of a lane run is uncertain, check the session and actual effects first.
   Use `/resolve --lane <exact-run-id>` in the original conversation.
@@ -1768,33 +1769,42 @@ startup; Slack keeps explicit command registration. Ordinary message commands do
 
 #### Reviewing New External PRs (`/cron pr-add`)
 
-**New registrations default to unattended review and a GitHub comment.** The owner
-can select a level in the same parent channel without sending a separate start
-command for every PR. Each level includes the actions allowed by the previous one.
+**New registrations default to unattended review and a GitHub comment.** As the configured owner,
+send a new message in an allowed Discord or Slack parent channel. Manage the registration
+in that same parent. Examples of separate requests:
 
-| Recognized Korean text to send in the parent channel | Equivalent command | Unattended behavior |
-| --- | --- | --- |
-| `무인으로 리뷰만` (“Unattended review only”) | `/cron pr-mode JOB review` | Review in a per-PR messenger thread and a tool-free OMP lane, then leave only a GitHub review comment tied to that SHA. Do not submit an approving review. |
-| `무인으로 리뷰 후 수정커밋까지` (“Unattended review and fix commits”) | `/cron pr-mode JOB fix` | In addition to reviewing and commenting, create a regular commit only if a fix can be applied safely, then review the new SHA. Do not merge. |
-| `무인으로 수정커밋후 머지까지` (“Unattended fix commits and merge”) | `/cron pr-mode JOB merge` | If needed, fix and review again. Perform a regular merge only if the final SHA passes review and independent approval, required CI, and branch protection rules are all satisfied. |
+- "Check `dbc-hbin/omp-superagent` for new external PRs every five minutes and review them."
+- "What level and schedule does `dbc-hbin/omp-superagent` use?"
+- "Check `dbc-hbin/omp-superagent` every ten minutes instead."
+- "For `dbc-hbin/omp-superagent`, fix safe issues too, but don't merge."
+- "Pause PR checks for `dbc-hbin/omp-superagent`." You can also ask to resume, poll once or remove the registration.
 
-If the channel has multiple registered repositories, specify the target with
-`/cron pr-mode OWNER/REPO review|fix|merge`. In the actual command, choose one of
-the three values. Check the resulting setting with `/cron show JOB`. You can also
-select a level by number, for example `PR 자동화 2단계로 바꿔줘` (“Set PR automation
-to level 2”).
+Use the job ID or `OWNER/REPO`. Only a single unambiguous registration permits a level
+change without a target. Choose a level at enrollment or change it later. PR jobs take
+a recurring schedule, not a task prompt. A status question never changes the level.
+The controller verifies the owner, channel, registration and message order. A fresh
+correction that joins the same turn can replace the pending level for the same job.
+The runtime confirms the outcome after native success. Selecting the current level
+again preserves existing approvals.
+Choosing `merge` does not approve or merge a PR. Each level includes the actions allowed by the previous one.
+
+| Optional shortcut in the parent channel | Unattended behavior |
+| --- | --- |
+| `/cron pr-mode JOB review` | Review in a per-PR messenger thread and a tool-free OMP lane, then leave only a GitHub review comment tied to that SHA. Do not submit an approving review. |
+| `/cron pr-mode JOB fix` | In addition to reviewing and commenting, create a regular commit only if a fix can be applied safely, then review the new SHA. Do not merge. |
+| `/cron pr-mode JOB merge` | If needed, fix and review again. Perform a regular merge only if the final SHA passes review and independent approval, required CI, and branch protection rules are all satisfied. |
+
+Replace `JOB` with the job ID or `OWNER/REPO`. For older settings without verified owner authorization,
+only discovery runs until you select a level again.
 If `discord.requireAddressing` is enabled, start the message by mentioning the
 actual bot or reply to one of its messages in the parent channel. Increasing the
 level does not retroactively grant authority to earlier proposals or results.
-Discovery-only registrations created by older versions remain manual until you
-explicitly select a mode. An older command recovered late by Discord does not
-overwrite a newer mode. If a command that omitted the repository has an ambiguous
-target, send a new command specifying the repository. Quoted owner messages,
-edited messages, PR descriptions, and model output are not configuration commands.
+Older discovery-only registrations remain manual until you select a mode. A late message
+cannot override a newer selection. Quotes, edits, PR descriptions, and model output cannot set the level.
 For example, to register `dbc-hbin/omp-superagent`, authenticate `gh` on HEAD as
 `dbc-hbin` on `github.com` and send the commands below as the configured owner in
-**an allowed Discord or Slack parent channel**. On Slack use `!cron` in a new
-message for PR enrollment, controls, and approval; `/superagent-cron` has no
+**an allowed Discord or Slack parent channel**. For Slack commands, use `!cron` in a new
+message for PR enrollment, controls, and approval. `/superagent-cron` has no
 physical message timestamp and cannot authorize PR changes. GitHub organizations, repositories
 owned by someone else, DMs, and existing threads are not eligible. Putting the same
 instructions in an ordinary `/cron add` prompt will not enable this feature.
@@ -1890,8 +1900,8 @@ protection settings or the default or target branch, or reruns of checks on the 
 head. A merge is not marked successful unless the target and both parent commits
 can be verified from the response.
 
-Use `/cron pause JOB`, `/cron resume JOB`, and `/cron remove JOB` in the original
-parent channel. `/stop head` also holds discovery and new writes. Resuming a
+The shortcuts `/cron pause JOB`, `/cron resume JOB`, and `/cron remove JOB` also work
+in the original parent channel. `/stop head` also holds discovery and new writes. Resuming a
 registration does not restore earlier write approvals or reviews. If the action cannot
 be ordered relative to Discord messages, as with `/stop head` from another messenger,
 send `/cron show JOB` in the original parent channel, then send `/cron resume JOB`
@@ -2111,7 +2121,8 @@ Only the owner can send `/reset`. Use it without arguments. On Slack, send
 the previous conversation and does not replay interrupted requests. Reset cancels
 earlier queued chat, not lane reports, schedules or watches. If process exit is
 unconfirmed, HEAD holds new work until the original session reconnects. Send a
-fresh command, not a quote, edit or attachment. Use `/new` to start a topic.
+fresh command, not a quote, edit or attachment. To start a separate topic instead,
+ask HEAD in your own words or use `/new` with the task.
 
 `/restart` takes no arguments. On Slack, use `/superagent-restart` in the command
 picker or `!restart` in an ordinary message. Once the acceptance reply has actually
