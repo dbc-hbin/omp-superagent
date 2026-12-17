@@ -5,6 +5,7 @@ import { extractProfileFlags } from "@oh-my-pi/pi-coding-agent/cli/profile-boots
 import { Type, type Static } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { credentialEnvNames, type Config } from "../config/config";
+import { dashboardQuota, type QuotaLine } from "../runtime/dashboard";
 
 const scopeIdentityFields = {
   accountId: Type.Optional(Type.Unknown()),
@@ -35,12 +36,13 @@ const publicMeters = new Map([
   ["Claude 7 Day (Opus)", "Opus"], ["Claude 7 Day (Sonnet)", "Sonnet"], ["Claude 7 Day (Fable)", "Fable"],
 ]);
 
-function limitLine(limit: UsageLimit, today: string, index: number, usedFraction: number | undefined, compact = false): string {
+function limitLine(limit: UsageLimit, today: string, index: number, usedFraction: number | undefined,
+  compact: boolean | "dashboard" = false): QuotaLine {
   const { amount, label, window } = limit;
   // Native redaction does not cover provider-controlled display labels. Render
   // only known meter categories or a numbered bucket, never provider free text.
   const period = window && quotaWindows.get(window.id);
-  const meter = publicMeters.get(label);
+  const meter = compact === "dashboard" && period && label === "All models" ? undefined : publicMeters.get(label);
   const name = period && meter ? `${period} (${meter})` : period ?? meter ?? `${compact ? "항목" : "사용량 항목"} ${index + 1}`;
   const remaining = amount.remaining ?? (amount.limit !== undefined && amount.used !== undefined
     ? Math.max(0, amount.limit - amount.used) : undefined);
@@ -51,16 +53,18 @@ function limitLine(limit: UsageLimit, today: string, index: number, usedFraction
   }
   const parts: string[] = [];
   const format = (value: number) => compact && Math.abs(value) >= 1_000_000 ? value.toExponential(1) : number.format(value);
-  if (fraction !== undefined && Number.isFinite(fraction)) {
-    const percent = Math.max(0, fraction) * 100;
-    if (!compact || Number.isFinite(percent)) parts.push(`${format(percent)}% 남음`);
+  const percent = fraction !== undefined && Number.isFinite(fraction) ? Math.max(0, fraction) * 100 : undefined;
+  if (percent !== undefined && (!compact || Number.isFinite(percent))) {
+    const shown = compact === "dashboard" && percent > 0 && percent < 0.1 ? "<0.1" : format(percent);
+    parts.push(`${shown}% 남음`);
   }
   if (remaining !== undefined && quotaUnits.has(amount.unit) && (!compact || !parts.length && Number.isFinite(remaining))) {
     parts.push(`${format(remaining)} ${amount.unit} 남음`);
   }
   if (limit.status === "exhausted") parts.push("한도 도달");
   if (!parts.length) parts.push("남은 한도 미확인");
-  if (compact) return `${name} ${parts.join(" · ")}`;
+  if (compact) return { text: `${name} ${parts.join(" · ")}`, percent: Number.isFinite(percent) ? percent : undefined,
+    exhausted: limit.status === "exhausted" };
   const reset = window?.resetsAt === undefined ? undefined : new Date(window.resetsAt);
   if (reset && Number.isFinite(reset.getTime())) {
     const day = reset.toDateString() === today ? "오늘" : resetDay.format(reset);
@@ -68,7 +72,7 @@ function limitLine(limit: UsageLimit, today: string, index: number, usedFraction
       : window?.resetLabel === "tick" || window?.resetLabel === "regen" ? "충전" : "초기화";
     parts.push(`${day} ${resetTime.format(reset)} ${action}`);
   }
-  return `• ${name}  ${parts.join(" · ")}`;
+  return { text: `• ${name}  ${parts.join(" · ")}` };
 }
 
 async function runUsageCli(
@@ -127,7 +131,7 @@ function usageAccountLabel(
 export async function readOmpUsage(
   config: Config,
   environment: NodeJS.ProcessEnv = process.env,
-  options: { readonly compact?: boolean; readonly timeoutMs?: number } = {},
+  options: { readonly compact?: boolean | "dashboard"; readonly timeoutMs?: number } = {},
 ): Promise<string> {
   const { usageReportSchema, resolveUsedFraction } = await import("@oh-my-pi/pi-ai");
   const { stdout, code } = await runUsageCli(config, { args: ["--json", "--redact"], timeout: options.timeoutMs }, environment);
@@ -138,41 +142,49 @@ export async function readOmpUsage(
     throw new Error("Unsupported OMP usage report");
 
   const today = new Date(response.generatedAt ?? Date.now()).toDateString();
-  const accounts = new Map<string, { readonly label: string; readonly lines: readonly string[] }[]>();
-  const addAccount = (provider: string, label: string, lines: string[]) => {
+  const accounts = new Map<string, { readonly label: string; readonly lines: readonly QuotaLine[] }[]>();
+  const addAccount = (provider: string, label: string, lines: QuotaLine[]) => {
     const entries = accounts.get(provider) ?? [];
     entries.push({ label, lines });
     accounts.set(provider, entries);
   };
+  const unknown = { text: options.compact ? "남은 한도 미확인" : "• 남은 한도 미확인" };
   for (const report of response.reports) {
     const limits = options.compact ? report.limits.slice(0, 2) : report.limits;
     const lines = limits.length
       ? limits.map((limit, index) => limitLine(limit, today, index, resolveUsedFraction(limit), options.compact))
-      : [options.compact ? "남은 한도 미확인" : "• 남은 한도 미확인"];
-    if (limits.length < report.limits.length) lines.push(`외 ${report.limits.length - limits.length}개 한도`);
+      : [unknown];
+    if (limits.length < report.limits.length) lines.push({ text: `외 ${report.limits.length - limits.length}개 한도` });
     addAccount(report.provider, usageAccountLabel(report.metadata, report.limits), lines);
   }
   for (const account of response.accountsWithoutUsage ?? []) {
-    addAccount(account.provider, usageAccountLabel(account), [options.compact ? "남은 한도 미확인" : "• 남은 한도 미확인"]);
+    addAccount(account.provider, usageAccountLabel(account), [unknown]);
   }
   for (const account of response.disabledCredentials ?? []) {
-    addAccount(account.provider, usageAccountLabel(account), [options.compact ? "계정 비활성화됨" : "• 계정 비활성화됨"]);
+    addAccount(account.provider, usageAccountLabel(account), [{ text: options.compact ? "계정 비활성화됨" : "• 계정 비활성화됨" }]);
   }
-  if (!accounts.size) return options.compact ? "보고된 계정 한도가 없습니다." : "OMP 사용량\n\n설정된 OMP 프로필에서 보고된 계정 한도가 없습니다.";
+  if (!accounts.size) {
+    const empty = "보고된 계정 한도가 없습니다.";
+    if (options.compact === "dashboard") return dashboardQuota("OMP", [{ text: empty }]);
+    return options.compact ? empty : `OMP 사용량\n\n설정된 OMP 프로필에서 ${empty}`;
+  }
   const sections = [...accounts].flatMap(([provider, entries], providerIndex) => {
     const name = provider === "openai-codex" ? "Codex" : provider === "anthropic" ? "Claude"
       : /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(provider) ? provider : `OMP 제공자 ${providerIndex + 1}`;
     return entries.map(({ label, lines }, index) => {
       const title = [name, entries.length > 1 ? `계정 ${index + 1}` : "", label].filter(Boolean).join(" · ");
-      return options.compact ? `${title}: ${lines.join(" / ")}` : [title, ...lines].join("\n");
+      if (options.compact === "dashboard") return dashboardQuota(title, lines);
+      const text = lines.map(line => line.text);
+      return options.compact ? `${title}: ${text.join(" / ")}` : [title, ...text].join("\n");
     });
   });
   if (options.compact) {
     const visible = sections.slice(0, 6);
-    while (visible.join("\n").length > 850) visible.pop();
+    const separator = options.compact === "dashboard" ? "\n\n" : "\n";
+    while (visible.join(separator).length > 850) visible.pop();
     const omitted = sections.length - visible.length;
     if (omitted) visible.push(`외 ${omitted}개 계정`);
-    return visible.join("\n");
+    return visible.join(separator);
   }
   return `OMP 사용량 · ${resetTime.resolvedOptions().timeZone}\n\n${sections.join("\n\n")}`;
 }

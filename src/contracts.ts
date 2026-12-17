@@ -554,7 +554,7 @@ export interface Messenger {
   }): Promise<void>;
   send(output: OutputRecord): Promise<string>;
   /** Display snapshot only; the Gateway owns the private channel and message. */
-  publishDashboard?(text: string): Promise<void>;
+  publishDashboard?(text: string, guildId: string): Promise<void>;
   sendGroup?(reply: GroupReply): Promise<string>;
   /** Read-only checks for history and already-admitted bound work do not require a drained Gateway queue. */
   assertRoute?(route: Route, purpose?: "history" | "bound-work"): void | Promise<void>;

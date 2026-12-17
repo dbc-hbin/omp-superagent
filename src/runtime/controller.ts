@@ -19,7 +19,7 @@ import { MessengerHistory } from "./messenger-history";
 import { codeHandledControl, headAdmissionCountsAsActivity, headHelp, headModelCommand, headPresetCommand, matchHeadControl, matchesUsageReset,
   readOnlyHeadCommand, usageResetHint, type HeadCommand } from "./head-commands";
 import { contextStatus, fastModes, fastModeStatus, headStatus, isEffortLevel, nativeStatus, selectableEfforts } from "./native-status";
-import { renderDashboard } from "./dashboard";
+import { dashboardQuota, renderDashboard } from "./dashboard";
 import type { PresenceAction } from "../contracts";
 import { deferredRecoveryCandidate, HEAD_MODEL_CONTROL, isRetiredScopeInput, laneModelPickerRestoreKey, MODEL_PRESET_NAMES, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, routingConversation, validDiscordNameMessage, validDiscordPeerMessage, type HeadModelChange, type HeadPicker } from "../contracts";
 import { authorizeRoute, credentialEnvNames, DEFAULT_HEAD_IDLE_MS, type Config, hostPaths, privateDirectory } from "../config/config";
@@ -602,7 +602,9 @@ export class Superagent {
       report,
       background: task => this.background(task),
     });
-    this.adapters = { connect: HostConnection.connectManaged, startHost, readOmpUsage,
+    this.adapters = { connect: HostConnection.connectManaged, startHost,
+      readOmpUsage: (config, environment, options) => readOmpUsage(config, environment,
+        options?.compact ? { ...options, compact: "dashboard" } : options),
       selectWorkerPlacement, workerPlacementReady, lookupWorker, workerProbe, workerOpen, workerConnect, ...adapters };
     this.cronJobs = new CronJobs(store, config);
     this.agy = new AgyRuntime(store, this.adapters, () => {
@@ -7098,11 +7100,16 @@ export class Superagent {
         board.usageAfter = now + 300_000;
         board.usage = (await this.accountUsage(true)).text;
       }
-      if (!this.stopped) await this.messenger.publishDashboard!(this.dashboardSnapshot(board.usage));
+      for (const guild of this.config.discord!.allowedGuildIds) {
+        if (this.stopped) break;
+        try { await this.messenger.publishDashboard!(this.dashboardSnapshot(board.usage, guild), guild); }
+        catch (error) { this.report(error); }
+      }
     })().finally(() => { board.publishing = false; }));
   }
 
-  private dashboardSnapshot(usage: string): string {
+  private dashboardSnapshot(usage: string, guild: string): string {
+    const attention = attentionItems(this.store, guild, route => this.workRoute(route));
     const activity = (id: string, lane?: Lane) => {
       const candidate = this.live.get(id);
       const live = candidate && this.current(candidate) ? candidate : undefined;
@@ -7112,7 +7119,7 @@ export class Superagent {
       const pending = queue.filter(row => row.state === "pending").length;
       const submitted = queue.some(row => row.state === "submitted");
       const uncertain = queue.filter(row => row.state === "uncertain").length;
-      const approvals = this.store.approvals(id).length;
+      const approvals = attention.filter(item => item.target === id && item.state === "pending").length;
       const holds = lane ? this.laneQueueHolds(id, undefined, queue) : null;
       const working = agy ? agy.driver.busy || agy.input : live && (live.busy || live.running || live.preparing || live.input || live.admitted.size || live.finishing || live.headJobOwners?.size);
       const status: ["ok" | "wait" | "alert", string] | null =
@@ -7138,7 +7145,8 @@ export class Superagent {
       return { signal, state: [(lane?.engine ?? this.headEngine()).toUpperCase(), work, state, pending ? `대기열 ${pending}` : "", uncertain ? `미확인 ${uncertain}` : ""].filter(Boolean).join(" · "),
         model: model ? `${live || agy ? "" : "설정: "}${laneModelArgument(model)}${effort ? ` · 추론 ${effort}` : ""}` : "모델 미확인" };
     };
-    const lanes = this.store.lanes().filter(lane => this.workRoute(lane.route))
+    const lanes = this.store.lanes().filter(lane => this.workRoute(lane.route)
+      && (lane.route.guildId === null || lane.route.platform === "discord" && lane.route.guildId === guild))
       .sort((a, b) => Number(a.workState === "completed" || a.workState === "cancelled")
         - Number(b.workState === "completed" || b.workState === "cancelled") || b.lastActivityAt - a.lastActivityAt);
     const priority = { alert: 0, wait: 1, ok: 2 };
@@ -7147,8 +7155,8 @@ export class Superagent {
       return status ? [{ title: lane.title, ...status }] : [];
     }).sort((a, b) => priority[a.signal] - priority[b.signal]);
     let jobs: ReturnType<CronJobs["snapshot"]> | null = null;
-    try { jobs = this.cronJobs.snapshot(); } catch { /* Other sections remain readable. */ }
-    return renderDashboard({ head: activity("main")!, lanes: visible.slice(0, 6), laneCount: visible.length, usage, jobs });
+    try { jobs = this.cronJobs.snapshot(undefined, guild); } catch { /* Other sections remain readable. */ }
+    return renderDashboard({ head: activity("main")!, lanes: visible.slice(0, 6), laneCount: visible.length, usage, jobs, attention });
   }
 
   private submittedHeadHint(input: InputRecord): string {
@@ -7790,15 +7798,15 @@ export class Superagent {
       this.adapters.readOmpUsage(this.config, undefined, compact ? { compact, timeoutMs: 3_000 } : undefined),
       this.adapters.readAgyUsage?.(compact),
     ]);
-    const ompText = omp.status === "fulfilled" ? omp.value : compact ? "OMP: 남은 한도 미확인"
+    const ompText = omp.status === "fulfilled" ? omp.value : compact ? dashboardQuota("OMP")
       : "OMP 사용량을 조회할 수 없습니다. 로컬에서 같은 OMP 프로필로 `omp usage`를 확인해 주세요.";
     const agyText = agy.status === "fulfilled" ? agy.value : null;
     const showAgy = agy.status === "rejected" || this.headEngine() === "agy"
       || this.store.lanes().some(lane => lane.engine === "agy" && this.workRoute(lane.route));
-    const other = agyText ?? (showAgy ? compact ? "AGY: 남은 한도 미확인"
+    const other = agyText ?? (showAgy ? compact ? dashboardQuota("AGY")
       : "AGY 사용량을 조회할 수 없습니다. 로컬에서 `agy usage`를 확인해 주세요." : null);
     // Reserve room for AGY before the dashboard truncates a long OMP account list.
-    return { text: (compact ? [other, ompText] : [ompText, other]).filter(Boolean).join(compact ? "\n" : "\n\n"),
+    return { text: (compact ? [other, ompText] : [ompText, other]).filter(Boolean).join("\n\n"),
       available: omp.status === "fulfilled" || !!agyText };
   }
 

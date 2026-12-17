@@ -285,8 +285,9 @@ class GatewayMessenger implements GatewayHeadMessenger {
       ...(route.platform === "discord" && activity === "answered" && inputId !== undefined ? { inputId } : {}),
     }, activity]);
   }
-  publishDashboard(text: string): Promise<void> {
-    return this.call("/dashboard", { text }, AbortSignal.timeout(3_000));
+  publishDashboard(text: string, guildId: string): Promise<void> {
+    // A legacy Gateway would broadcast /dashboard to every configured guild.
+    return this.call("/dashboard/guild", { text, guildId }, AbortSignal.timeout(3_000));
   }
   showApproval(approval: Approval): Promise<string> { return this.effect("showApproval", [approval]); }
   dismissApproval(approval: Approval): Promise<void> { return this.effect("dismissApproval", [approval]); }

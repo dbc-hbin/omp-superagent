@@ -169,8 +169,11 @@ impl Discord {
 
 #[async_trait]
 impl Adapter for Discord {
-    fn dashboard(&self, text: &str) -> Effect<()> {
-        self.state.dashboard.update(text)
+    fn dashboard(&self, text: &str, guild: &str) -> Effect<()> {
+        if !self.state.allowed_guild(Some(guild)) {
+            return Err(EffectError::rejected("Dashboard guild is not configured"));
+        }
+        self.state.dashboard.update(text, guild)
     }
 
     async fn start(&self) -> Result<()> {

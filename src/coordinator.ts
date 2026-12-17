@@ -121,7 +121,7 @@ try {
         }
       }
     },
-    readAgyUsage: compact => readAgyUsage(config.headCwd, agyEnvironment("main"), compact),
+    readAgyUsage: compact => readAgyUsage(config.headCwd, agyEnvironment("main"), compact ? "dashboard" : false),
     agyOptions: async (id, _epoch, signal) => ({
       ...await managedAgyLaunch(AbortSignal.any([shutdown.signal, signal])), env: agyEnvironment(id),
     }),

@@ -555,13 +555,14 @@ export class CronJobs {
     return { nextAt, state, lastRun } as const;
   }
 
-  snapshot(route?: Route) {
+  snapshot(route?: Route, guildId?: string) {
     const scope = route && routeKey(route);
     const restartHeld = Boolean(this.store.getMeta("head:restart-fence"));
     return this.state().jobs.flatMap(job => {
       if (job.kind === "pr-intake" && job.removed) return [];
       const source = this.source(job);
-      return source && (scope === undefined || routeKey(source.route) === scope) ? [{
+      return source && (scope === undefined || routeKey(source.route) === scope)
+        && (guildId === undefined || source.route.platform === "discord" && source.route.guildId === guildId) ? [{
         id: job.id, label: job.kind === "pr-intake" ? job.repository : job.prompt,
         schedule: job.schedule, ...this.timing(job, restartHeld),
       }] : [];

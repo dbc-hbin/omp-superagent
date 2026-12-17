@@ -76,7 +76,7 @@ pub trait Adapter: Send + Sync {
     async fn start(&self) -> Result<()>;
     async fn stop(&self) -> Result<()>;
     async fn effect(&self, operation: &str, args: &[Value]) -> Result<Value, EffectError>;
-    fn dashboard(&self, _: &str) -> Result<(), EffectError> {
+    fn dashboard(&self, _: &str, _: &str) -> Result<(), EffectError> {
         Err(EffectError::rejected("Configured adapter does not support a dashboard"))
     }
     async fn send_repair(&self, output: &Value) -> Result<Value, EffectError> {
@@ -530,8 +530,8 @@ impl Hub {
             .map(|(_, a)| a.as_ref())
             .ok_or_else(|| EffectError::rejected("Messenger not configured for this route"))
     }
-    pub(crate) fn dashboard(&self, text: &str) -> Result<(), EffectError> {
-        self.for_route(&json!({"platform": "discord"}))?.dashboard(text)
+    pub(crate) fn dashboard(&self, text: &str, guild: &str) -> Result<(), EffectError> {
+        self.for_route(&json!({"platform": "discord"}))?.dashboard(text, guild)
     }
     fn activity_queue(&self, message: &Value) -> Result<ActivityQueue, EffectError> {
         let route = &message["route"];

@@ -177,7 +177,9 @@ async fn dispatch(hub: &Arc<Hub>, finish: OnFinish, request: Request) -> WireRes
         }
         "/receipt" => hub.receipt(revision, &data)?,
         "/detach" => hub.detach(revision)?,
-        "/dashboard" => {
+        "/dashboard/guild" => {
+            let guild = data.get("guildId").and_then(Value::as_str)
+                .ok_or_else(|| rejected("Missing dashboard guild"))?;
             let text = data.get("text").and_then(Value::as_str)
                 .filter(|text| text.len() <= 16 * 1024)
                 .ok_or_else(|| rejected("Invalid dashboard snapshot"))?;
@@ -186,7 +188,7 @@ async fn dispatch(hub: &Arc<Hub>, finish: OnFinish, request: Request) -> WireRes
             if !client.connected() || !client.ready {
                 return Err(rejected("Dashboard controller is not ready"));
             }
-            hub.adapters.dashboard(text)?;
+            hub.adapters.dashboard(text, guild)?;
         }
         "/dashboard/route" => {
             let route = data.get("route").filter(|route| route["platform"] == "discord")

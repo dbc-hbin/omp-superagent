@@ -159,15 +159,15 @@ async fn native_dashboard_reuses_private_board_and_requires_ready_controller() {
     let text = rendered();
     let client = GatewayClient::with_adapters(&fixture.root, fixture.store.clone(),
         Arc::new(LifecycleFixture), fixture.adapters.clone()).await.unwrap();
-    assert_eq!(client.call("/dashboard", &json!({"text":text})).await.unwrap()["ok"], false);
+    assert_eq!(client.call("/dashboard/guild", &json!({"text":text,"guildId":"77"})).await.unwrap()["ok"], false);
     let stream = client.events(&fixture.root).await.unwrap();
-    assert_eq!(client.call("/dashboard", &json!({"text":text})).await.unwrap()["ok"], false);
+    assert_eq!(client.call("/dashboard/guild", &json!({"text":text,"guildId":"77"})).await.unwrap()["ok"], false);
     assert_eq!(client.call("/ready", &json!({})).await.unwrap()["ok"], true);
     for text in ["not a card".to_owned(), "x".repeat(16 * 1024 + 1)] {
-        assert_eq!(client.call("/dashboard", &json!({"text":text})).await.unwrap()["ok"], false);
+        assert_eq!(client.call("/dashboard/guild", &json!({"text":text,"guildId":"77"})).await.unwrap()["ok"], false);
     }
-    assert_eq!(client.call("/dashboard", &json!({"text":text})).await.unwrap()["ok"], true);
-    let mut card = fixture.state.dashboard.snapshot(&fixture.state.ctx).unwrap();
+    assert_eq!(client.call("/dashboard/guild", &json!({"text":text,"guildId":"77"})).await.unwrap()["ok"], true);
+    let mut card = fixture.state.dashboard.snapshot(&fixture.state.ctx, "77").unwrap();
     assert_eq!(card["fields"].as_array().unwrap().len(), 5);
     for (field, name) in card["fields"].as_array().unwrap().iter()
         .zip(["HEAD","레인 (1)","남은 사용량","예약 작업","크론잡"]) { assert_eq!(field["name"], name); }
@@ -210,8 +210,8 @@ async fn native_dashboard_reuses_private_board_and_requires_ready_controller() {
     fixture.publish(&card).await.unwrap();
     assert_eq!(fixture.remote.lock().unwrap().messages.len(), 1);
     assert_ne!(fixture.remote.lock().unwrap().messages[0]["id"], message_id);
-    fixture.state.dashboard.0.lock().unwrap().as_mut().unwrap().0 = Instant::now() - STALE;
-    let stale = fixture.state.dashboard.snapshot(&fixture.state.ctx).unwrap();
+    fixture.state.dashboard.0.lock().unwrap().get_mut("77").unwrap().0 = Instant::now() - STALE;
+    let stale = fixture.state.dashboard.snapshot(&fixture.state.ctx, "77").unwrap();
     assert_eq!(stale["description"], "HEAD 연결 확인 중");
     fixture.publish(&stale).await.unwrap();
     assert_eq!(fixture.remote.lock().unwrap().messages[0]["embeds"][0], stale);
@@ -229,7 +229,7 @@ async fn native_dashboard_reuses_private_board_and_requires_ready_controller() {
     fixture.store.set_meta("gateway:operator-stop", "prior-stop").unwrap();
     fixture.store.set_meta("main:sessionId", "head").unwrap();
     fixture.store.set_meta("main:generation", "0").unwrap();
-    let sleeping = fixture.state.dashboard.snapshot(&fixture.state.ctx).unwrap();
+    let sleeping = fixture.state.dashboard.snapshot(&fixture.state.ctx, "77").unwrap();
     assert_eq!(sleeping["description"], "HEAD 절전 대기");
     assert!(sleeping["fields"][0]["value"].as_str().unwrap().contains("메시지"));
     fixture.publish(&sleeping).await.unwrap();
@@ -238,13 +238,13 @@ async fn native_dashboard_reuses_private_board_and_requires_ready_controller() {
         ("gateway:operator-stop", "new-stop"), (crate::store::HEAD_ROTATION, "{")] {
         let previous = fixture.store.get_meta(key).unwrap().unwrap();
         fixture.store.set_meta(key, invalid).unwrap();
-        assert_eq!(fixture.state.dashboard.snapshot(&fixture.state.ctx).unwrap()["description"], "HEAD 연결 확인 중");
+        assert_eq!(fixture.state.dashboard.snapshot(&fixture.state.ctx, "77").unwrap()["description"], "HEAD 연결 확인 중");
         fixture.store.set_meta(key, &previous).unwrap();
     }
-    fixture.state.dashboard.update(&text).unwrap();
-    assert_ne!(fixture.state.dashboard.snapshot(&fixture.state.ctx).unwrap()["description"], "HEAD 절전 대기");
+    fixture.state.dashboard.update(&text, "77").unwrap();
+    assert_ne!(fixture.state.dashboard.snapshot(&fixture.state.ctx, "77").unwrap()["description"], "HEAD 절전 대기");
     assert_eq!(client.call("/detach", &json!({})).await.unwrap()["ok"], true);
-    assert_eq!(client.call("/dashboard", &json!({"text":text})).await.unwrap()["ok"], false);
+    assert_eq!(client.call("/dashboard/guild", &json!({"text":text,"guildId":"77"})).await.unwrap()["ok"], false);
     drop(stream);
     client.server.close().await.unwrap();
 }
@@ -252,7 +252,7 @@ async fn native_dashboard_reuses_private_board_and_requires_ready_controller() {
 #[tokio::test]
 async fn native_dashboard_reconciles_uncertain_creation_without_duplicate_posts() {
     let fixture = Fixture::new().await;
-    let card = fixture.state.dashboard.snapshot(&fixture.state.ctx).unwrap();
+    let card = fixture.state.dashboard.snapshot(&fixture.state.ctx, "77").unwrap();
     fixture.remote.lock().unwrap().uncertain_channel = true;
     assert!(fixture.publish(&card).await.is_err());
     assert_eq!(fixture.remote.lock().unwrap().mutations.len(), 1);

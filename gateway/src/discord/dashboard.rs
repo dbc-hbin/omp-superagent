@@ -1,5 +1,5 @@
-//! One private, durable Discord board; the controller supplies only its compact card.
-use std::{sync::{Arc, Mutex, atomic::Ordering}, time::Duration};
+//! One private, durable Discord board per guild; only the compact cards are cached.
+use std::{collections::HashMap, sync::{Arc, Mutex, atomic::Ordering}, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,10 +20,10 @@ const INTERVAL: Duration = Duration::from_secs(30);
 const STALE: Duration = Duration::from_secs(90);
 
 #[derive(Default)]
-pub(super) struct Dashboard(Mutex<Option<(Instant, Value)>>, Notify, tokio::sync::RwLock<()>);
+pub(super) struct Dashboard(Mutex<HashMap<String, (Instant, Value)>>, Notify, tokio::sync::RwLock<()>);
 
 impl Dashboard {
-    pub(super) fn update(&self, text: &str) -> Effect<()> {
+    pub(super) fn update(&self, text: &str, guild: &str) -> Effect<()> {
         if text.len() > 16 * 1024 { return Err(EffectError::rejected("Dashboard is too large")); }
         let (remaining, mut cards) = embeds::extract(text, 0);
         if !remaining.trim().is_empty() || cards.len() != 1 || cards[0]["title"] != "dashboard"
@@ -31,14 +31,14 @@ impl Dashboard {
         {
             return Err(EffectError::rejected("Dashboard requires one image-free dashboard card"));
         }
-        *self.0.lock().map_err(|_| metadata())? = Some((Instant::now(), cards.remove(0)));
+        self.0.lock().map_err(|_| metadata())?.insert(guild.into(), (Instant::now(), cards.remove(0)));
         // An identical snapshot can still have a new message below it.
         self.1.notify_one();
         Ok(())
     }
 
-    fn snapshot(&self, ctx: &crate::adapter::Context) -> Effect<Value> {
-        if let Some((at, card)) = self.0.lock().map_err(|_| metadata())?.as_ref()
+    fn snapshot(&self, ctx: &crate::adapter::Context, guild: &str) -> Effect<Value> {
+        if let Some((at, card)) = self.0.lock().map_err(|_| metadata())?.get(guild)
             && at.elapsed() < STALE
         { return Ok(card.clone()); }
         let sleeping = ctx.head_sleeping().unwrap_or(false);
@@ -84,19 +84,23 @@ fn embed_fingerprint(embed: &Value) -> String {
 // Keep one message. Native embed titles are larger than field labels, including
 // on mobile clients that do not render Markdown headings inside an embed.
 fn sections(card: &Value) -> Vec<Value> {
-    let Some(fields) = card["fields"].as_array().filter(|items| items.len() == 5
+    let Some(fields) = card["fields"].as_array().filter(|items| matches!(items.len(), 5 | 6)
         && items[0]["name"] == "HEAD" && items[1]["name"].as_str().is_some_and(|name| name.starts_with("레인 (")))
     else { return vec![card.clone()] };
     let footer = card["description"].as_str().unwrap_or_default();
     let mut size = utf16(footer);
     let mut result = Vec::with_capacity(fields.len());
-    for (field, color) in fields.iter().zip([0x5865F2, 0x5297EF, 0x21AD92, 0x9983E6, 0x9983E6]) {
+    let attention = (fields.len() == 6).then_some(0xF1C40F);
+    let colors = [0x5865F2, 0x5297EF].into_iter().chain(attention).chain([0x21AD92, 0x9983E6, 0x9983E6]);
+    for (field, color) in fields.iter().zip(colors) {
         let title = if result.is_empty() { HEAD_TITLE } else { field["name"].as_str().unwrap_or_default() };
         size += utf16(title) + utf16(field["value"].as_str().unwrap_or_default());
         result.push(json!({"title":title, "description":field["value"], "color":color}));
     }
     if size > 6000 || utf16(footer) > 2048 { return vec![card.clone()]; }
-    if !footer.is_empty() { result[4]["footer"] = json!({"text":footer}); }
+    // Put actionable cards ahead of engine and lane statistics on mobile.
+    if fields.len() == 6 { result[..3].rotate_right(1); }
+    if !footer.is_empty() { result[fields.len() - 1]["footer"] = json!({"text":footer}); }
     result
 }
 
@@ -142,7 +146,8 @@ fn board<'a>(message: &'a Value, account: &str, guild: &str, channel: &str) -> O
         && message["author"]["id"] == account && message["author"]["bot"] == true
         && message["webhook_id"].is_null() && message["content"] == ""
         && (cards.len() == 1 && cards[0]["title"] == "dashboard"
-            || cards.len() == 5 && cards[0]["title"] == HEAD_TITLE))
+            || cards.len() == 5 && cards[0]["title"] == HEAD_TITLE
+            || cards.len() == 6 && cards[1]["title"] == HEAD_TITLE))
         .then_some(cards.as_slice())
 }
 
@@ -162,7 +167,7 @@ impl State {
             }
             for guild in &guilds {
                 if cancel.is_cancelled() { return; }
-                let result = match self.dashboard.snapshot(&self.ctx) {
+                let result = match self.dashboard.snapshot(&self.ctx, guild) {
                     Ok(card) => self.publish_dashboard(guild, &card, &cancel).await,
                     Err(error) => Err(error),
                 };
