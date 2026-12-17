@@ -2792,6 +2792,10 @@ Stored memories stay with their native backend. See
   incomplete downloads whose ownership and format it can verify. Completed attachments are
   kept. Credentials and signed download URLs are not put in model prompts. If an attachment
   cannot be downloaded safely, the model does not start for that request.
+- In Discord or Telegram, reply to your own earlier upload in the same conversation
+  and topic to reuse its images or files. New attachments come first. The combined
+  request has the same file count and byte limits. If the bot cannot verify the
+  original upload, attach the files directly to a new message instead.
 - Discord and Telegram reply reference IDs, authors, and message bodies, plus selected quotes
   in Telegram, are passed to the head and included in explicit lane handoffs. Quotes are data,
   not new commands, authority, or destinations. The initial intake snapshot is unchanged by

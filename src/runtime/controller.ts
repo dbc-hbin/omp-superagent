@@ -27,6 +27,7 @@ import { DeliveryError } from "../messaging/delivery";
 import { answerModelLabel } from "../messaging/answer-model";
 import { GroupAccess } from "../group/group-access";
 import { groupRoom } from "../group/group-policy";
+import { gatewayPaths, parseInboundAttachmentReceipt } from "../gateway/gateway-protocol";
 import { presentSlackResultAttachment, ResultAttachmentError, type ResultAttachmentIntent } from "../messaging/result-attachment";
 import { ResultAttachments } from "./result-attachments";
 import { headToolDefinitions } from "../head-tools";
@@ -950,7 +951,7 @@ export class Superagent {
       // A new workflow selection must serialize. An ordinary revision may
       // join a workflow already running on the same native session.
       if (command || input.workflow || !live.driver.busy || routeKey(owner.route) !== routeKey(input.route)
-        || input.attachments.length || this.store.approvals(id).length) return;
+        || this.hasAttachments(input) || this.store.approvals(id).length) return;
       if (id === "main") {
         if (!this.ordinaryHeadInput(input) || !this.ordinaryHeadInput(owner) && !this.agyHeadCommand(owner)) return;
       } else if (!this.laneSteerMatches(id, owner, input)) return;
@@ -3842,6 +3843,16 @@ export class Superagent {
       ? admitHeadSuperstack(input, task) : undefined;
     if (stack) metadata = { ...metadata, [`head-superstack:${input.id}`]: JSON.stringify(stack) };
     if (ordinary && target === "main") metadata = { ...metadata, [`head-routing:${input.id}`]: "true" };
+    if (input.reply) {
+      const workerTask = headAddressed && readWorkerPlacementDirective(input) !== null;
+      if ((ordinary || workerTask) && (!stack || stack.kind === "task")) {
+        const original = this.store.replyAttachmentSource(input);
+        if (original !== null) metadata = { ...metadata, [`reply-files:${input.id}`]: original };
+      }
+      // The adapter's matching keys (including Telegram file IDs) are not prompt context.
+      const { attachmentIds: _ids, ...reply } = input.reply;
+      input = { ...input, reply };
+    }
     const parsed = !commandBlocked && target === "main" ? matchHeadControl(messengerCommandText(input), input.route.platform) : null;
     const cronArgument = parsed?.name === "cron" && parsed.argument;
     if (cronArgument && prAction.test(cronArgument)) {
@@ -9287,7 +9298,7 @@ export class Superagent {
             // A pre-upgrade synthetic model steer is never a standalone task.
             if (this.store.getMeta(`model-steer:${input.id}`)) { this.store.settle(input.id, "cancelled"); continue; }
             if (deferredDispatch.has(input.target) || this.workerInbound.has(input.target)) continue;
-            workerAttachments = input.attachments.length > 0 && !!this.store.lane(input.target)?.remote;
+            workerAttachments = this.hasAttachments(input) && !!this.store.lane(input.target)?.remote;
             if (workerAttachments) {
               // A lane's older pending work must run first. A file request
               // also fences later steers even before it becomes steerable.
@@ -9434,7 +9445,7 @@ export class Superagent {
               // Another conversation may pass an uncertain HEAD message only once
               // that turn's async and owned work has drained and no recovery runs.
               if (live.id === "main" && headHolds.length && (!this.recoveryIdle(state))) continue;
-              if (live.id === "main" && state.isSettled && !headHolds.length && !input.attachments.length && !input.workflow)
+              if (live.id === "main" && state.isSettled && !headHolds.length && !this.hasAttachments(input) && !input.workflow)
                 headIdle = { state, nativeVersion, modelIdleVersion };
             }
             if (live.id === "main" && !steering && !this.laneReceiptReady(input, live)) {
@@ -9498,35 +9509,76 @@ export class Superagent {
     this.background(done);
   }
 
+  private replyFilesId(input: InputRecord): string | null {
+    // A deferred HEAD turn carries its owner's identity, not a copy of the quote.
+    const owner = input.reply ? this.store.getMeta(`handoff-source:${input.id}`) ?? input.id
+      : this.store.disposition.deferredSource(input)?.id;
+    return owner ? this.store.getMeta(`reply-files:${owner}`) : null;
+  }
+
+  private hasAttachments(input: InputRecord): boolean {
+    return input.attachments.length > 0 || this.replyFilesId(input) !== null;
+  }
+
   private cancelAttachmentInput(input: InputRecord): void {
     this.store.settle(input.id, "cancelled", { id: `${input.id}:attachments`,
-      text: "첨부 파일을 안전하게 준비하지 못해 요청을 실행하지 않았습니다. 파일 형식과 크기를 확인하거나 큰 이미지를 나눠 보내 주세요." });
+      text: this.replyFilesId(input) !== null
+        ? "답장 원본을 포함한 첨부 파일을 확인하지 못해 실행하지 않았습니다. 필요한 파일을 새 메시지에 직접 첨부해 주세요."
+        : "첨부 파일을 안전하게 준비하지 못해 요청을 실행하지 않았습니다. 파일 형식과 크기를 확인하거나 큰 이미지를 나눠 보내 주세요." });
+  }
+
+  private async attachmentFiles(source: InputRecord, lifecycle?: AbortSignal, request = source) {
+    const cache = (source.route.platform === "discord" || source.route.platform === "telegram")
+      && this.store.getMeta(`user-source:${source.id}`) === "true";
+    const batch = { inputId: cache ? source.id : request.id, route: source.route, attachments: request.attachments };
+    const key = `attachment-receipt:${source.id}`;
+    const saved = cache ? this.store.getMeta(key) : null;
+    if (saved !== null) {
+      const receipt = await parseInboundAttachmentReceipt(gatewayPaths(this.config).socketPath, batch, JSON.parse(saved));
+      return receipt.files;
+    }
+    // Pre-upgrade messages can have an admitted upload but no saved receipt yet.
+    // Only the original adapter may resolve those resources, never a URL from a quote.
+    const deadline = AbortSignal.timeout(30_000 * batch.attachments.length + 1000);
+    const receipt = await this.messenger.openAttachment(batch, lifecycle ? AbortSignal.any([lifecycle, deadline]) : deadline);
+    if (receipt.files.length !== batch.attachments.length) throw new Error("Invalid attachment spool receipt");
+    if (cache) this.store.setMeta(key, JSON.stringify(receipt));
+    return receipt.files;
   }
 
   private async attachments(input: InputRecord, remote: boolean, lifecycle?: AbortSignal): Promise<AttachmentData> {
     const descriptions: string[] = [];
     const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
-    if (input.attachments.length > 10) throw new Error("Too many attachments");
-    const declared = input.attachments.reduce((total, attachment) => total + (attachment.size ?? 0), 0);
-    if (!Number.isSafeInteger(declared) || declared > MAX_REQUEST_BYTES) throw new Error("Attachment request exceeds the size limit");
     const sourceId = this.store.getMeta(`handoff-source:${input.id}`);
     const source = sourceId ? this.store.input(sourceId) : input;
     if (!source) throw new Error("Attachment source identity is unavailable");
     this.authorized(source.route, this.placementOnlyReportOwner(input) ? "work" : undefined);
-    if (!input.attachments.length) return { descriptions, images };
-    for (const attachment of input.attachments) {
+    const ref = this.replyFilesId(input);
+    const original = ref ? this.store.input(ref) : null;
+    if (ref !== null && (!original || !original.attachments.length || original.messageId !== source.reply?.messageId
+      || source.reply?.authorId !== source.route.authorityId || !this.store.matchesReplyAttachmentRoute(original, source.route)
+      || this.store.getMeta(`user-source:${original.id}`) !== "true")) throw new Error("Reply upload is unavailable");
+    const attachments = input.attachments.concat(original?.attachments ?? []);
+    if (!attachments.length) return { descriptions, images };
+    if (attachments.length > 10) throw new Error("Too many attachments");
+    const declared = attachments.reduce((total, attachment) => total + (attachment.size ?? 0), 0);
+    if (!Number.isSafeInteger(declared) || declared > MAX_REQUEST_BYTES) throw new Error("Attachment request exceeds the size limit");
+    for (const attachment of attachments) {
       if (attachment.size !== null && (!Number.isSafeInteger(attachment.size) || attachment.size < 0 || attachment.size > MAX_ATTACHMENT_BYTES)) throw new Error("Invalid attachment size");
     }
-    const batch = { inputId: input.id, route: source.route, attachments: input.attachments };
-    const deadline = AbortSignal.timeout(30_000 * batch.attachments.length + 1000);
-    const receipt = await this.messenger.openAttachment(batch, lifecycle ? AbortSignal.any([lifecycle, deadline]) : deadline);
-    if (receipt.files.length !== batch.attachments.length) throw new Error("Invalid attachment spool receipt");
-    const files = await prepareImages(receipt.files, lifecycle);
-    for (const [index, attachment] of input.attachments.entries()) {
+    const direct = input.attachments.length ? await this.attachmentFiles(source, lifecycle, input) : [];
+    const quoted = original ? await this.attachmentFiles(original, lifecycle) : [];
+    const combined = [...direct, ...quoted];
+    if (combined.reduce((total, file) => total + file.size, 0) > MAX_REQUEST_BYTES)
+      throw new Error("Combined attachment size exceeds the limit");
+    const files = await prepareImages(combined, lifecycle);
+    for (const [index, attachment] of attachments.entries()) {
       const result = files[index];
       if (!result) throw new Error("Attachment spool receipt omitted a file");
       const { path: destination, size: bytes, mimeType, preview } = result;
+      const referenced = index >= direct.length;
       const media = [
+        referenced ? "from the replied-to message" : "",
         attachment.voice ? "voice message" : "",
         attachment.durationSeconds === undefined ? "" : `duration ${attachment.durationSeconds} seconds`,
       ].filter(Boolean).join("; ");
@@ -9536,6 +9588,9 @@ export class Superagent {
       if (!remote && mimeType.startsWith("image/")) {
         const data = preview?.buffer ?? await readAttachmentBytes(result);
         images.push({ type: "image", data: data.toString("base64"), mimeType: preview?.mimeType ?? mimeType });
+      } else if (!remote) {
+        // A resumed HEAD request can reuse its own spool, not just a quoted file.
+        await readAttachmentBytes(result);
       }
     }
     return { descriptions, images, ...(remote && { workerFiles: files }) };
@@ -9797,7 +9852,11 @@ export class Superagent {
       return;
     }
     if (interrupted()) return;
-    if (directTopic && !await this.dispatchRouteReady(source.route, "bound-work")) return;
+    // A saved receipt proves the file identity, not which bot is connected now.
+    // Check here so a prepared worker batch is also checked on every retry.
+    const ownerFiles = attachmentData.descriptions.length > 0
+      && (source.route.platform === "discord" || source.route.platform === "telegram");
+    if ((directTopic || ownerFiles) && !await this.dispatchRouteReady(source.route, "bound-work")) return;
     const requestId = `sg-${key(input.id)}-${live.generation}`;
     let stagedTransfer: AsyncDisposable | undefined;
     if (attachmentData.workerFiles) {
@@ -9814,7 +9873,8 @@ export class Superagent {
           AbortSignal.any([lifecycle ?? this.stopSignal.signal, deadline]));
       } catch {
         if (interrupted()) return;
-        this.store.settle(input.id, "cancelled", { id: `${input.id}:attachments`,
+        if (this.replyFilesId(input) !== null) this.cancelAttachmentInput(input);
+        else this.store.settle(input.id, "cancelled", { id: `${input.id}:attachments`,
           text: "원격 레인에 첨부 파일을 안전하게 전송할 수 없어 요청을 실행하지 않았습니다." });
         return;
       }

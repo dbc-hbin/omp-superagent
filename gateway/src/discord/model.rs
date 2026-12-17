@@ -209,6 +209,14 @@ pub(super) struct ReferencedMessage {
     pub author: User,
     pub webhook_id: Option<String>,
     pub content: String,
+    // Older pending records omitted this field. An explicit [] means no upload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<Vec<ReferencedAttachment>>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct ReferencedAttachment {
+    pub id: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]

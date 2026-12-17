@@ -84,6 +84,8 @@ export interface ReplyContext {
   authorId: string | null;
   text: string | null;
   quote?: string;
+  /** Admission only: match a previously received owner upload, never a download locator. */
+  readonly attachmentIds?: readonly string[];
 }
 
 /** Untrusted observations, never instructions, authority, or automatic routing policy.

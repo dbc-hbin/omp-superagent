@@ -128,9 +128,26 @@ struct Reply {
     text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     quote: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachment_ids: Option<Vec<String>>,
 }
 
 impl Message {
+    fn media(&self) -> impl Iterator<Item = (&Media, MediaKind)> {
+        let photo = self.photo.iter().reduce(|largest, candidate| {
+            let area = |media: &Media| u128::from(media.width) * u128::from(media.height);
+            if area(candidate) > area(largest) { candidate } else { largest }
+        });
+        [
+            (photo, MediaKind::Photo),
+            (self.document.as_ref(), MediaKind::Document),
+            (self.audio.as_ref(), MediaKind::Audio),
+            (self.video.as_ref(), MediaKind::Video),
+            (self.voice.as_ref(), MediaKind::Voice),
+            (self.video_note.as_ref(), MediaKind::VideoNote),
+        ].into_iter().filter_map(|(media, kind)| Some((media?, kind)))
+    }
+
     fn content(&self) -> (&str, &[Entity]) {
         if let Some(text) = self.text.as_deref() {
             (text, &self.entities)
@@ -219,25 +236,9 @@ pub(super) fn normalize(policy: &Policy, me: &Identity, message: &Message) -> Op
         written_prefix(original, entities, &suffix).unwrap_or(0)
     });
     let routing_text = view.unwrap_or_default();
-    let photo = message.photo.iter().reduce(|largest, candidate| {
-        let area = |media: &Media| u128::from(media.width) * u128::from(media.height);
-        if area(candidate) > area(largest) {
-            candidate
-        } else {
-            largest
-        }
-    });
-    let attachments: Vec<_> = [
-        (photo, MediaKind::Photo),
-        (message.document.as_ref(), MediaKind::Document),
-        (message.audio.as_ref(), MediaKind::Audio),
-        (message.video.as_ref(), MediaKind::Video),
-        (message.voice.as_ref(), MediaKind::Voice),
-        (message.video_note.as_ref(), MediaKind::VideoNote),
-    ]
-    .into_iter()
-    .filter_map(|(media, kind)| Attachment::from_media(media?, kind))
-    .collect();
+    let attachments: Vec<_> = message.media()
+        .filter_map(|(media, kind)| Attachment::from_media(media, kind))
+        .collect();
     if text.is_empty() && attachments.is_empty() {
         return None;
     }
@@ -277,6 +278,8 @@ pub(super) fn normalize(policy: &Policy, me: &Identity, message: &Message) -> Op
                 source.text.clone().or_else(|| source.caption.clone())
             },
             quote: message.quote.as_ref().map(|quote| quote.text.clone()),
+            attachment_ids: (source.date != 0 && source.from.is_some_and(|sender| policy.owner(sender)))
+                .then(|| source.media().map(|(file, _)| file.file_id.clone()).collect()),
         })
     });
     let unresolved_reply = (message.external_reply.is_some() || message.forward_date.is_some()

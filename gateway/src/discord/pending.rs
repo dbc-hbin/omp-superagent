@@ -85,7 +85,7 @@ fn project_owner_source(raw: &Value) -> Value {
     for (key, fields) in [
         ("author", USER),
         ("message_reference", &["type", "message_id", "channel_id", "guild_id"]),
-        ("referenced_message", &["id", "channel_id", "guild_id", "author", "webhook_id", "content"]),
+        ("referenced_message", &["id", "channel_id", "guild_id", "author", "webhook_id", "content", "attachments"]),
     ] {
         if let Some(value) = source.get_mut(key) {
             *value = project(value, fields);
@@ -93,6 +93,11 @@ fn project_owner_source(raw: &Value) -> Value {
     }
     if let Some(author) = source.get_mut("referenced_message").and_then(|value| value.get_mut("author")) {
         *author = project(author, USER);
+    }
+    if let Some(files) = source.pointer_mut("/referenced_message/attachments").and_then(Value::as_array_mut) {
+        for file in files {
+            *file = project(file, &["id"]);
+        }
     }
     for (key, fields) in [
         ("mentions", USER),

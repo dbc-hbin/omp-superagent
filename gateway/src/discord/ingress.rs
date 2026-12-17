@@ -285,7 +285,16 @@ impl State {
                     || !source.content.starts_with(VOICE_DRAFT_HEADER)
             })
             .map(|source| &source.content);
-        Ok(Some((json!({ "messageId": id, "authorId": author, "text": text }), is_own_reply)))
+        let mut reply = json!({ "messageId": id, "authorId": author, "text": text });
+        if let Some(source) = source.filter(|s| !message.author.bot && s.author.id == route.authority_id) {
+            // Only match an existing owner upload. Never import a URL from the quote.
+            if reference.kind != 0 || source.author.bot || source.webhook_id.is_some() {
+                reply["attachmentIds"] = json!([]);
+            } else if let Some(files) = &source.attachments {
+                reply["attachmentIds"] = json!(files.iter().map(|file| &file.id).collect::<Vec<_>>());
+            }
+        }
+        Ok(Some((reply, is_own_reply)))
     }
 
     pub(super) async fn voice_message(

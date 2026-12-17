@@ -734,6 +734,30 @@ export class Store {
     ).all(route.platform, route.channelId, route.accountId, route.authorityId, route.guildId, route.threadId, messageId).map(toInput);
   }
 
+  matchesReplyAttachmentRoute(original: InputRecord, route: Route): boolean {
+    if (routeKey(original.route) === routeKey(route)) return true;
+    // An opening upload predates the logical topic created by its confirmed handoff.
+    if (!route.topicId || original.route.topicId !== undefined || physicalRouteKey(original.route) !== physicalRouteKey(route)) return false;
+    const opening = this.headLanePlacement(original.id);
+    return !!opening && opening !== "unverified" && routeKey(opening.route) === routeKey(route);
+  }
+
+  /** Pin one owner revision at reply admission. Empty means media was seen but cannot be verified. */
+  replyAttachmentSource(input: Inbound): string | null {
+    const { route, reply } = input;
+    if (!reply || input.unresolvedReply || input.discordPeerBotId || !input.messageId
+      || !["discord", "telegram"].includes(route.platform) || reply.authorId !== null && reply.authorId !== route.authorityId
+      || reply.messageId === input.messageId || reply.attachmentIds?.length === 0) return null;
+    const revisions = this.admittedMessageRevisions(route, reply.messageId)
+      .filter(prior => this.matchesReplyAttachmentRoute(prior, route));
+    if (reply.authorId === null) return revisions.some(prior => prior.attachments.length) ? "" : null;
+    const ids = (prior: InputRecord) => prior.attachments.map(file => file.id);
+    // Older adapters did not include attachment IDs. Never guess between different uploads.
+    if (!reply.attachmentIds && revisions.some(prior => !isDeepStrictEqual(ids(prior), ids(revisions[0])))) return "";
+    const original = revisions.find(prior => !reply.attachmentIds || isDeepStrictEqual(ids(prior), reply.attachmentIds));
+    return original?.attachments.length ? original.id : reply.attachmentIds ? "" : null;
+  }
+
   /** A physically later owner message (or revision of this original) was already admitted in this exact topic. */
   isLateTopicOriginal(source: InputRecord): boolean {
     const { messageId, route } = source;

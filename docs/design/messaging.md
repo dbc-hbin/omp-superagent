@@ -988,6 +988,13 @@ owner and request ID. A failed ownership read or a duplicate cannot lift a pause
   does not change that snapshot. [Discord purpose notes](../../src/messaging/discord-context.ts)
   are local scoped context tied to a real owner input, not channel mutations
   or authority to choose a repository or dispatch work.
+- A Discord or Telegram owner reply pins at most one previously admitted upload
+  revision in the same account, conversation, thread and logical topic. Match
+  the adapter's attachment IDs at admission, not filenames or quoted URLs.
+  Only the referenced message's own files follow the reply, never a chain of
+  earlier replies. Revalidate the original Gateway receipt and bytes before use.
+  For older uploads without a saved receipt, only the original authorized
+  adapter can resolve the stored resources. Never substitute a later revision.
 - Resolve Telegram and Slack file references through original authorized
   API routes and metadata. Do not persist or surface credential URLs or
   follow redirects on private file downloads. Enforce byte limits end to end;
