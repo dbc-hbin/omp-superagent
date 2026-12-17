@@ -1,5 +1,6 @@
 import type { ToolDefinition } from "@oh-my-pi/pi-coding-agent";
-import { Type, type Static, type TSchema } from "@sinclair/typebox";
+// OMP remaps the package root. Build arrays with the same TypeBox as checkSchema.
+import { Type, type Static, type TSchema } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { MODEL_PRESET_NAMES, WORKFLOW_NAMES } from "./contracts";
 import { lanePlacement } from "./lane/lane-rows";
