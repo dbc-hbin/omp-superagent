@@ -47,8 +47,9 @@ binary: `host-owner/bin/notices/<platform>-<arch>/` or
   contract from [`mnemopi/config.ts` in v19.2.1](https://github.com/can1357/oh-my-pi/blob/b55cd1bb664d8ab46ddc77f2a34eb47555dbf1ac/packages/coding-agent/src/mnemopi/config.ts).
   The old direct-bank import and its embedded-CLI bundle have been retired;
   normal memory and private worker banks use the installed OMP SDK.
-- `src/host-extension.ts` adapts the `get_state` projection from
-  [`rpc-mode.ts` in v18.22.0](https://github.com/can1357/oh-my-pi/blob/3e8cff3b7ce19a805c11a26a6dd1703066435851/packages/coding-agent/src/modes/rpc/rpc-mode.ts).
+- `src/omp/host-busy-state.ts` adapts the `get_state` projection from `rpc-mode.ts` in
+  [v18.22.0](https://github.com/can1357/oh-my-pi/blob/3e8cff3b7ce19a805c11a26a6dd1703066435851/packages/coding-agent/src/modes/rpc/rpc-mode.ts)
+  and [v19.8.9](https://github.com/can1357/oh-my-pi/blob/c6884ae630a67e6ab7d59ebdab70db0f51e171da/packages/coding-agent/src/modes/rpc/rpc-mode.ts).
 - `host-owner/src/wire.rs` adapts the wire limits and v2 chunk transport from
   [`rpc-frame.ts` in v19.0.0](https://github.com/can1357/oh-my-pi/blob/57771ae562b9345e0579bceb2d68d585e3e6927e/packages/coding-agent/src/modes/rpc/rpc-frame.ts).
   This adaptation is also part of the compiled Host owner.

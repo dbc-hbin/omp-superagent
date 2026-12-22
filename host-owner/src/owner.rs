@@ -114,6 +114,7 @@ pub(crate) struct State {
     pub(crate) generation: u64,
     pub(crate) active_commands: usize,
     stock_thinking_levels: bool,
+    stock_loop: Option<Value>,
     pub(crate) reply_voice_control: Option<u64>,
     pub(crate) serial: Option<Barrier>,
     pub(crate) dispatch: Option<Barrier>,
@@ -370,7 +371,11 @@ impl Owner {
             Some("prompt" | "abort_and_prompt")
         );
         if !prompt {
-            self.state()?.requests.remove(id);
+            let mut state = self.state()?;
+            if frame["command"] == "get_state" && frame["success"] == true {
+                state.stock_loop = frame["data"].get("loop").cloned();
+            }
+            state.requests.remove(id);
         } else if frame["success"] == true && frame["data"]["agentInvoked"] == false {
             let mut state = self.state()?;
             state.requests.remove(id);
@@ -417,7 +422,9 @@ impl Owner {
         let packet = Packet::new(frame)?;
         let frame = packet.frame.as_ref();
         let mut state = self.state()?;
-        if frame["type"] == "agent_start" {
+        if frame["type"] == "loop_updated" {
+            state.stock_loop = frame.get("loop").cloned();
+        } else if frame["type"] == "agent_start" {
             state.worker_result_prompts.retain(|_, prompt| !prompt.settled && prompt.run.is_none());
             state.run_ordinal = state
                 .run_ordinal
@@ -683,12 +690,13 @@ impl Owner {
         if identity.journal_cursor {
             native.insert("journalCursorVersion".to_owned(), json!(1));
         }
-        let pending_ui = self
-            .state()?
-            .ui
-            .iter()
-            .map(|request| request.as_ref().clone())
-            .collect();
+        let state = self.state()?;
+        // Only stock stdio observes loop mode. Preserve explicit null (off)
+        // and absence (older CLI) without overwriting an idle RPC snapshot.
+        if active && let Some(observed) = &state.stock_loop {
+            native.insert("loop".to_owned(), observed.clone());
+        }
+        let pending_ui = state.ui.iter().map(|request| request.as_ref().clone()).collect();
         native.insert("pendingUiRequests".to_owned(), Value::Array(pending_ui));
         Ok(Value::Object(native))
     }

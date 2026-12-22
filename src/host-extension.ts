@@ -8,7 +8,7 @@ import { Value } from "@sinclair/typebox/value";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { UnitScope, UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { cfgContinueShortcuts } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { busySessionState } from "./omp/host-busy-state";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { formatModelStringWithRouting, resolveSessionModelSelector } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -26,9 +26,7 @@ import { HostChannel, LANE_MODEL_PROMOTION_RECEIPT, PR_REVIEW_GITHUB_ENV, PR_REV
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { MAX_RPC_REASSEMBLED_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { fitAbortAndRestoreQueueResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
-import type { RpcAbortAndRestoreQueueResult, RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
-import { calculateTokensPerSecond } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
-import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import type { RpcAbortAndRestoreQueueResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { LaneModel, LanePresetSnapshot } from "./contracts";
 import { MANAGED_SUPERKIT_ENV } from "./omp/managed-super";
 import { effectiveManagedMemory, memoryBlockReason } from "./omp/managed-memory";
@@ -109,7 +107,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
     readonly previousIds: ReadonlySet<string>; readonly reservation: string;
   };
   const serviceStarts = new Map<string, ServiceStart>();
-  const interrupts = new Map<string, Promise<PromiseSettledResult<void>[]>>();
+  const interrupts = new Map<string, Promise<[PromiseSettledResult<void>]>>();
   const rootSession = () => {
     const root = pi.pi.AgentRegistry.global().get(pi.pi.MAIN_AGENT_ID)?.session;
     if (!(root instanceof pi.pi.AgentSession)) throw new Error("Native root session is unavailable");
@@ -182,7 +180,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
     if (instanceKey !== undefined && session.instanceKey !== instanceKey)
       throw new Error("Native session instance changed within this managed Host");
     instanceKey ??= session.instanceKey;
-    return { ref, session, id: session.sessionManager.getSessionId(), file: session.sessionManager.getSessionFile() };
+    return { ref, session, context, id: session.sessionManager.getSessionId(), file: session.sessionManager.getSessionFile() };
   };
   const nativeActivationId = (session: ReturnType<typeof rootSession>) => {
     const activation = session.sessionManager.getEntriesView().findLast(entry =>
@@ -527,7 +525,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
       if (mode !== undefined && mode !== "hibernate") throw new Error("Unsupported HEAD lifecycle mode");
       if (mode === "hibernate") {
         if (process.env.OMP_SUPERAGENT_ROLE !== "head") return null;
-        let ready: boolean | Promise<boolean> = false;
+        let ready: Parameters<HeadSleepProbeReadyEvent["respond"]>[0] | undefined;
         pi.events.emit(HEAD_SLEEP_PROBE_READY, { respond: value => { ready = value; } } satisfies HeadSleepProbeReadyEvent);
         if (!await ready) return null;
       }
@@ -540,37 +538,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
     if (command.type === "get_session_stats") return exact().session.getSessionStats();
     if (command.type === "get_state") {
       const { session } = exact();
-      const queued = session.getQueuedMessages();
-      // Adapted from oh-my-pi v18.22.0 rpc-mode.ts (MIT; THIRD_PARTY_NOTICES.md).
-      // Copyright (c) 2025 Mario Zechner; 2025-2026 Can Bölük; 2026 Stencil Labs, Inc.
-      // This is a live observation while an owner command is pending, never an
-      // idle receipt. Disposal still requires the stock RPC settlement check.
-      return {
-        model: session.model, thinkingLevel: session.thinkingLevel,
-        ...(command.thinkingLevels === true ? {
-          configuredThinkingLevel: session.configuredThinkingLevel(),
-          thinkingLevels: session.getAvailableEffortSelectors(),
-        } : {}),
-        isStreaming: session.isStreaming, isCompacting: session.isCompacting,
-        steeringMode: session.steeringMode, followUpMode: session.followUpMode,
-        interruptMode: session.interruptMode, sessionFile: session.sessionFile,
-        sessionId: session.sessionId, sessionName: session.sessionName,
-        autoCompactionEnabled: session.autoCompactionEnabled,
-        queuedMessageCount: session.queuedMessageCount, hasPendingAsyncWork: session.wakeSources !== undefined,
-        isSettled: false,
-        queuedMessages: { steering: [...queued.steering], followUp: [...queued.followUp], liveSteered: queued.liveSteered },
-        todoPhases: session.getTodoPhases(), fastModeEnabled: session.isFastModeEnabled(),
-        tokensPerSecond: calculateTokensPerSecond(session.messages, session.isStreaming),
-        fastModeActive: session.isFastModeActive(), slowModeSupported: session.isSlowModeSupported(),
-        slowModeEnabled: session.isSlowModeEnabled(), slowModeScope: session.getSlowModeScope(),
-        usageLimit: session.getUsageLimitState(), messageCount: session.messages.length,
-        systemPrompt: session.systemPrompt,
-        dumpTools: session.agent.state.tools.map(tool => ({
-          name: tool.name, description: tool.description, parameters: toolWireSchema(tool), examples: tool.examples,
-        })),
-        contextUsage: session.getContextUsage(), goal: session.getGoalModeState() ?? null,
-        continueShortcuts: [...cfgContinueShortcuts.get(readOnly(session.settings))],
-      } satisfies RpcSessionState;
+      return busySessionState(session, readOnly(session.settings), command.thinkingLevels === true);
     }
     if (command.type === "interrupt_maintenance") {
       const { session } = exact();
@@ -589,7 +557,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
       if (!pending) throw new Error("Native interrupt completion is unavailable");
       try {
         const [result] = await pending;
-        if (result!.status === "rejected") throw result!.reason;
+        if (result.status === "rejected") throw result.reason;
       } finally { interrupts.delete(token); }
       return {};
     }
@@ -870,7 +838,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
       if (typeof headRotation === "string") {
         const state = rotationState(mode);
         if (!state) throw new Error("session_busy");
-        let allowed: boolean | Promise<boolean> = false;
+        let allowed: Parameters<RotationGuardEvent["respond"]>[0] | undefined;
         pi.events.emit(HEAD_ROTATION_GUARD, { id: headRotation, mode, state,
           respond: value => { allowed = value; } } satisfies RotationGuardEvent);
         if (!await allowed || exact().ref !== ownership.identity.ref || !localIdle()) throw new Error("session_busy");
@@ -881,7 +849,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
       const journalCheckpoint = { activationId: nativeActivationId(ownership.identity.session),
         leafId: ownership.identity.session.sessionManager.getLeafId() };
       ownership.identity.session.beginDispose();
-      context!.shutdown();
+      finalOwnership.identity.context.shutdown();
       return { shutdown: true, sessionId: ownership.identity.id, sessionFile: ownership.identity.file, journalCheckpoint };
     }
     throw new Error("Unsupported private native control");
@@ -1037,7 +1005,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
       });
       identity.session.sessionManager.flushSync();
     }
-    server = net.createServer(socket => {
+    const listener = net.createServer(socket => {
       if (ownerChannel) { socket.destroy(); return; }
       const channel = new HostChannel(socket, socket, true);
       ownerChannel = channel;
@@ -1062,9 +1030,10 @@ export default function hostExtension(pi: ExtensionAPI): void {
       });
       channel.send({ type: "ready" });
     });
+    server = listener;
     await new Promise<void>((resolve, reject) => {
-      server!.once("error", reject);
-      server!.listen(socketPath, () => { void fs.chmod(socketPath, 0o600).then(resolve, reject); });
+      listener.once("error", reject);
+      listener.listen(socketPath, () => { void fs.chmod(socketPath, 0o600).then(resolve, reject); });
     });
   });
   pi.on("session_shutdown", async () => {
