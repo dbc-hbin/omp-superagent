@@ -1,6 +1,6 @@
 {
   "name": "omp-superagent",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "description": "One messenger-connected OMP or AGY head with independent work sessions",
   "license": "MIT",
   "author": "dbc-hbin",
