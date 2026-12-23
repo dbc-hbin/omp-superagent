@@ -1,3 +1,5 @@
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
+
 /** Native OMP dialog semantics, independent of a transport's UI capacities. */
 export interface Question {
   id: string;
@@ -16,7 +18,6 @@ export type Dialog =
   | { method: "ask"; questions: Question[] };
 
 function text(value: unknown): value is string { return typeof value === "string"; }
-function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value); }
 function unsupported(reason: string): never { throw new Error(reason); }
 
 /** Preserve native values and host-owned checked state; never collect secrets. */
@@ -25,11 +26,11 @@ export function parseDialog(request: Record<string, unknown>): Dialog {
   if (request.method === "ask") {
     if (!Array.isArray(request.questions) || request.questions.length === 0) unsupported("Ask request has no questions.");
     const questions: Question[] = request.questions.map((value: unknown) => {
-      if (!object(value) || !text(value.id) || !text(value.question) || !Array.isArray(value.options)) return unsupported("Malformed ask question.");
+      if (!isRecord(value) || !text(value.id) || !text(value.question) || !Array.isArray(value.options)) return unsupported("Malformed ask question.");
       if (value.header !== undefined && !text(value.header)) unsupported("Malformed ask header.");
       if (value.multi !== undefined && typeof value.multi !== "boolean") unsupported("Malformed ask selection mode.");
       const options = value.options.map((option: unknown) => {
-        if (!object(option) || !text(option.label) || !option.label) return unsupported("Malformed ask option.");
+        if (!isRecord(option) || !text(option.label) || !option.label) return unsupported("Malformed ask option.");
         if (option.description !== undefined && !text(option.description)) unsupported("Malformed ask description.");
         if (option.preview !== undefined && !text(option.preview)) unsupported("Malformed ask preview.");
         return { label: option.label, description: option.description as string | undefined, preview: option.preview as string | undefined };
@@ -59,7 +60,7 @@ export function parseDialog(request: Record<string, unknown>): Dialog {
     const details = request.options.map((_, index) => {
       const detail = Array.isArray(request.optionDetails) ? request.optionDetails[index] : undefined;
       if (detail === undefined) return undefined;
-      if (!object(detail) || (detail.description !== undefined && !text(detail.description))) return unsupported("Malformed select description.");
+      if (!isRecord(detail) || (detail.description !== undefined && !text(detail.description))) return unsupported("Malformed select description.");
       return detail.description as string | undefined;
     });
     return { method: "select", title: request.title, options: request.options as string[], details, marker, checked, markableCount: markableCount as number, initialIndex: request.initialIndex as number | undefined };

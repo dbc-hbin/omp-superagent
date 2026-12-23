@@ -2,8 +2,11 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { textContent } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
+import { pathIsWithinLexical } from "@oh-my-pi/pi-utils/dirs";
+import { asRecord, isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { GROUP_MODEL_SELECTOR } from "./group-policy";
 import { restrictedWorkTools } from "../group-runner-extension";
 
@@ -76,11 +79,6 @@ async function command(argv: readonly [string, ...string[]], options: Command): 
   return Buffer.concat(await commandChunks(argv, options));
 }
 
-function record(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
-  return Object.fromEntries(Object.entries(value));
-}
-
 async function isolatedModel(state: string, selector: string): Promise<string> {
   const match = GROUP_MODEL_SELECTOR.exec(selector);
   if (!match) throw new RestrictedRunError("Configure an exact restricted provider/model");
@@ -94,8 +92,8 @@ async function isolatedModel(state: string, selector: string): Promise<string> {
     const buffer = Buffer.alloc(max + 1);
     const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
     if (bytesRead > max) throw new RestrictedRunError("Restricted models.yml exceeds size budget");
-    const source = record(record(Bun.YAML.parse(utf8.decode(buffer.subarray(0, bytesRead)))).providers);
-    const { api, apiKey, baseUrl, models } = record(source[provider]);
+    const config = asRecord(Bun.YAML.parse(utf8.decode(buffer.subarray(0, bytesRead))));
+    const { api, apiKey, baseUrl, models } = asRecord(asRecord(config?.providers)?.[provider]) ?? {};
     if (typeof api !== "string" || !modelApis.has(api) || typeof apiKey !== "string" ||
       !/^[!-~]{1,4096}$/.test(apiKey) || apiKey.startsWith("!") || typeof baseUrl !== "string" || !Array.isArray(models))
       throw new RestrictedRunError("Restricted model requires a static API, base URL and literal key");
@@ -103,12 +101,12 @@ async function isolatedModel(state: string, selector: string): Promise<string> {
     const loopback = url.hostname === "127.0.0.1" || url.hostname === "[::1]";
     if ((url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) || url.username || url.password || url.search || url.hash)
       throw new RestrictedRunError("Invalid restricted model base URL");
-    const selected = models.map(record).filter(row => row.id === model);
+    const selected = models.filter(isRecord).filter(row => row.id === model);
     if (selected.length !== 1) throw new RestrictedRunError("Restricted model ID must match exactly one model");
     const { name, reasoning, contextWindow, maxTokens, cost } = selected[0];
-    const prices = record(cost);
+    const prices = asRecord(cost);
     const rates = Object.fromEntries(["input", "output", "cacheRead", "cacheWrite"].map(key => {
-      const rate = prices[key];
+      const rate = prices?.[key];
       if (typeof rate !== "number" || !Number.isFinite(rate) || rate < 0) throw new RestrictedRunError("Missing restricted model price");
       return [key, rate];
     }));
@@ -125,15 +123,10 @@ async function isolatedModel(state: string, selector: string): Promise<string> {
   } finally { await file.close(); }
 }
 
-function isWithin(root: string, path: string): boolean {
-  const rel = relative(root, path);
-  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
-}
-
 async function checkout(input: Input, state: string, sandbox: string, signal: AbortSignal): Promise<string> {
   if (!input.repository || !isAbsolute(input.repository)) throw new RestrictedRunError("Missing exact repository root");
   const repo = await realpath(input.repository);
-  if (isWithin(repo, state)) throw new RestrictedRunError("Worktree state must be outside the source repository");
+  if (pathIsWithinLexical(repo, state)) throw new RestrictedRunError("Worktree state must be outside the source repository");
   const gitOptions = {
     cwd: repo, signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]), bytes: 8 * 1024 * 1024,
     env: { PATH: safePath, HOME: sandbox, XDG_CONFIG_HOME: sandbox, GIT_CONFIG_NOSYSTEM: "1",
@@ -239,20 +232,21 @@ function settledResult(output: Buffer, input: Input): { readonly text?: string }
   let stopped = false;
   for (const line of utf8.decode(output).split("\n")) {
     if (!line) continue;
-    const event = record(JSON.parse(line));
+    const event = asRecord(JSON.parse(line));
+    if (!event) continue;
     if (event.type === "tool_execution_start" &&
       (typeof event.toolName !== "string" || !permitted.includes(event.toolName))) return undefined;
     if (event.type === "agent_end" && event.isTerminal !== false) terminalCount++;
     if (event.type !== "message_end") continue;
-    const message = record(event.message);
-    if (message.role !== "assistant") continue;
+    const message = asRecord(event.message);
+    if (message?.role !== "assistant") continue;
     if (`${message.provider}/${message.model}` !== input.model || terminalCount !== 0 || !Array.isArray(message.content))
       return undefined;
     stopped = message.stopReason === "stop";
     if (input.mode === "chat") {
-      const blocks = message.content.map(record);
-      if (!stopped || blocks.some(block => block.type !== "text" && block.type !== "thinking")) return undefined;
-      reply = blocks.flatMap(block => block.type === "text" && typeof block.text === "string" ? [block.text] : []).join("\n").trim();
+      const blocks = message.content;
+      if (!stopped || blocks.some(block => block?.type !== "text" && block?.type !== "thinking")) return undefined;
+      reply = textContent(blocks.filter(block => typeof block.text === "string"), "\n").trim();
     }
   }
   if (terminalCount !== 1 || !stopped) return undefined;

@@ -3,7 +3,7 @@ import { open, stat, type FileHandle } from "node:fs/promises";
 import { sessionHeaderFromPrefix } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
 import { visitEntriesFromFileStream } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isEnoent, isEnotdir, isRecord } from "@oh-my-pi/pi-utils";
 
 const HEADER_LIMIT = 1024 * 1024;
 const CHUNK_BYTES = 16 * 1024;
@@ -24,7 +24,7 @@ async function openJournal(path: string, expected?: FileIdentity): Promise<Journ
   try {
     file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | (expected ? constants.O_NOFOLLOW : 0));
   } catch (error) {
-    if (error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR"))
+    if (isEnoent(error) || isEnotdir(error))
       return undefined;
     throw error;
   }

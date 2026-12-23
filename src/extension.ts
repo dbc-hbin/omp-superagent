@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { errorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { loadConfigSnapshot } from "./config/config";
 import { coordinatorHeadClient } from "./gateway/coordinator-tools";
@@ -80,7 +81,7 @@ export default function superagentExtension(pi: ExtensionAPI): void {
       if (!rootContext) throw new Error("The native HEAD is not ready");
       await (await requireClient(rootContext)).call("authorize", event.input, event.toolName, ctx.agent.kind);
     } catch (error) {
-      return { block: true, reason: error instanceof Error ? error.message : String(error) };
+      return { block: true, reason: errorMessage(error) };
     }
   });
   const stopSleepProbe = pi.events.on(HEAD_SLEEP_PROBE_READY, value => {

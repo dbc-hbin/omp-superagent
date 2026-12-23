@@ -9,7 +9,7 @@ use crate::discord::{
     Effect, State,
     model::{Channel, Interaction, Route, read, snowflake, snowflake_time},
     releases::interaction_deadline,
-    rest::{Lookup, Rest, broken},
+    rest::{Lookup, Rest, broken, discord_id},
 };
 
 pub(in crate::discord) const PREFIX: &str = "sa:dashboard:";
@@ -84,13 +84,14 @@ impl State {
         let guard = self.dashboard.2.read().await;
         let Some((saved, id)) = current()? else { return Ok(None) };
         if saved != *route { return Ok(None); }
-        let Lookup::Found(live) = self.rest.lookup::<Value>(&format!("channels/{channel}")).await?
+        let channel_id = discord_id(channel)?;
+        let Lookup::Found(live) = self.rest.lookup::<Value>(self.rest.sdk.channel(channel_id)).await?
         else { return Ok(None) };
         if live["id"] != *channel || live["type"] != 0 || live["guild_id"] != guild || live["name"] != NAME
             || live["topic"] != format!("omp-superagent dashboard · bot {account}")
             || !private(&live, &permissions(guild, account, &self.config.owner_id))
         { return Ok(None); }
-        let Lookup::Found(message) = self.rest.lookup::<Value>(&format!("channels/{channel}/messages/{id}")).await?
+        let Lookup::Found(message) = self.rest.lookup::<Value>(self.rest.sdk.message(channel_id, discord_id(&id)?)).await?
         else { return Ok(None) };
         if message["id"] != id || board(&message, account, guild, channel).is_none() || current()? != Some((saved, id)) {
             return Ok(None);
@@ -107,8 +108,15 @@ impl State {
             || raw["data"]["component_type"] != 2 || !raw["data"]["values"].is_null()
             || interaction.user().is_none_or(|user| user.bot || user.id != self.config.owner_id)
             || interaction.user.as_ref().is_some_and(|user| user.bot || user.id != self.config.owner_id)
-            || !matches!(action, "refresh" | "agy" | "omp" | "model" | "effort")
         { return Ok(()); }
+        let command = match action {
+            "refresh" => None,
+            "agy" => Some(("/head agy", "AGY 전환을 요청했습니다.")),
+            "omp" => Some(("/head omp", "OMP 전환을 요청했습니다.")),
+            "model" => Some(("/model", "모델 선택 메뉴를 요청했습니다.")),
+            "effort" => Some(("/effort", "추론 수준 선택 메뉴를 요청했습니다.")),
+            _ => return Ok(()),
+        };
         let Some(deadline) = interaction_deadline(&interaction) else { return Ok(()) };
         let Some(identity) = self.identity.get().filter(|id| id.application == interaction.application_id) else { return Ok(()) };
         let account = &identity.account;
@@ -147,16 +155,9 @@ impl State {
             let Some((live, message, _guard)) = self.live_dashboard(&route).await? else { return Ok(stale) };
             if message["id"] != source.id || !same_controls(&message["components"], &raw["message"]["components"]) || !current_target()?
             { return Ok(stale); }
-            let (text, notice) = match action {
-                "refresh" => {
-                    self.admit_event(json!({"kind":"dashboard-refresh","interactionId":interaction.id}), false)?;
-                    return Ok("대시보드 새로고침을 요청했습니다.");
-                }
-                "agy" => ("/head agy", "AGY 전환을 요청했습니다."),
-                "omp" => ("/head omp", "OMP 전환을 요청했습니다."),
-                "model" => ("/model", "모델 선택 메뉴를 요청했습니다."),
-                "effort" => ("/effort", "추론 수준 선택 메뉴를 요청했습니다."),
-                _ => unreachable!(),
+            let Some((text, notice)) = command else {
+                self.admit_event(json!({"kind":"dashboard-refresh","interactionId":interaction.id}), false)?;
+                return Ok("대시보드 새로고침을 요청했습니다.");
             };
             self.admit_command(&interaction, &live, &route, text, snowflake_time(&interaction.id).ok_or_else(metadata)?, false).await?;
             Ok(notice)

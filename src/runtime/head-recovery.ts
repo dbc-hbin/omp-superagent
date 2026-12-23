@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { classifyMessage, Flag, is, isUsageLimit } from "@oh-my-pi/pi-ai/error";
-import { collectPendingToolCalls, toolExecutionStartTimes } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { collectPendingToolCalls, SESSION_ACTIVATION_CUSTOM_TYPE, SESSION_EXIT_CUSTOM_TYPE, toolExecutionStartTimes } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import { isUserRequestEntry } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
 import type { NativeRequestOwner } from "../omp/native-outcome";
 import { nativeRequestScope, nativeTerminalOutcome } from "../omp/native-outcome";
@@ -63,7 +64,9 @@ export function headRecoveryEvidence(entries: unknown[], owner: RecoveryJournalO
   const scope = nativeRequestScope(entries, owner);
   const outcome = scope && nativeTerminalOutcome(scope);
   if (!scope || !outcome) return null;
-  const terminal = scope.find(entry => entry.id === outcome.entryId)!;
+  const terminal = scope.find(entry => entry.id === outcome.entryId);
+  const boundary = scope.at(-1);
+  if (!terminal || !boundary) return null;
   const assistants = scope.flatMap(entry => entry.type === "message" && entry.message.role === "assistant" ? [entry] : []);
   const error = outcome.error ?? {};
   const noToolEffect = !toolExecutionStartTimes(scope).size && !collectPendingToolCalls(scope).length
@@ -74,9 +77,9 @@ export function headRecoveryEvidence(entries: unknown[], owner: RecoveryJournalO
         && entry.message.stopReason === "error" && passiveAssistantOutput(object(entry.message));
       if (entry.type === "custom_message") return entry.customType === "eval-state-context";
       if (entry.type !== "custom") return ["model_change", "thinking_level_change", "service_tier_change", "session_info", "label"].includes(entry.type);
-      if (entry.customType === "provider_refusal") return passiveAssistantOutput(object(entry.data));
-      if (entry.customType === "session_activation") return true;
-      if (entry.customType !== "session_exit") return false;
+      if (entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE) return passiveAssistantOutput(object(entry.data));
+      if (entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE) return true;
+      if (entry.customType !== SESSION_EXIT_CUSTOM_TYPE) return false;
       const pending = object(entry.data).pendingToolCalls;
       return pending === undefined || Array.isArray(pending) && !pending.length;
     });
@@ -93,8 +96,8 @@ export function headRecoveryEvidence(entries: unknown[], owner: RecoveryJournalO
     assistant: outcome.assistant,
     outcome: outcome.status === "completed" ? "done" as const : outcome.status === "aborted" ? "cancelled" as const : null,
     settledToolFreeError, toolFreeFailure, quotaFailure,
-    conversationLocalFailure: toolFreeFailure && terminal.type === "custom" && terminal.customType === "provider_refusal",
-    boundary: scope.at(-1)!.id,
+    conversationLocalFailure: toolFreeFailure && terminal.type === "custom" && terminal.customType === PROVIDER_REFUSAL_CUSTOM_TYPE,
+    boundary: boundary.id,
     fingerprint: createHash("sha256").update(JSON.stringify(scope)).digest("hex"),
   };
 }

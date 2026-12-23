@@ -5,6 +5,7 @@ import {
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isatty } from "node:tty";
 import { setImmediate as yieldToSignals } from "node:timers/promises";
+import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { credentialEnvNames, hostPaths, parseConfig, type Config } from "../config/config";
 import { discoverInstalledOmp, inspectInstalledOmp } from "../omp/installed-omp";
 import {
@@ -45,7 +46,10 @@ class Terminal {
     this.abort.abort();
     // A signal addressed to the setup PID does not automatically reach its child.
     // Always use the trapped signal so Bash restores its own silent-read state.
-    try { this.reader?.kill("SIGINT"); } catch { /* The reader may already have exited. */ }
+    try { this.reader?.kill("SIGINT"); }
+    catch (error) {
+      if (!hasFsCode(error, "ESRCH")) console.error("Could not interrupt the setup reader; press Enter to finish cancellation.");
+    }
   };
 
   constructor() {
@@ -100,7 +104,7 @@ function currentConfig(path: string): Buffer | undefined {
     lstatSync(path); // A dangling symlink is not an absent configuration.
     return readFileSync(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+    if (isEnoent(error)) {
       if (existsSync(dirname(path))) {
         try { lstatSync(path); } catch { return undefined; }
       }
@@ -223,7 +227,7 @@ export async function setup(configPath: string): Promise<void> {
       : "Write configuration/credentials?");
     // Snapshot the same environment-over-file precedence used by start before
     // native settings imports can populate unrelated dotenv values.
-    const profileCredentials = Object.fromEntries(credentialNames.map(name => [name, process.env[name] || values[name]!]));
+    const profileCredentials = Object.fromEntries(credentialNames.map(name => [name, process.env[name] || values[name]]));
     // Deliver pending cancellation before entering the synchronous commit section.
     await yieldToSignals();
     terminal.check();

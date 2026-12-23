@@ -2,14 +2,13 @@ use std::{collections::HashSet, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use nix::unistd::getppid;
-use twilight_http::{Client, request::{Method, RequestBuilder}};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use twilight_http::{Client, request::RequestBuilder, routing::Route};
 
 use super::{Api, redact};
 use crate::commands::discord_catalog as catalog;
 
-const CURRENT_USER: &str = "/users/%40me";
 const INSPECTION: &str = "Discord command inspection failed: identity, permissions, or response could not be verified. No mutation was attempted; raw SDK details suppressed.";
 const WRITE: &str = "Discord global command overwrite is unresolved: the request failed and may have reached Discord. No uncertain mutation was replayed; raw SDK details suppressed. Inspect with discord-commands (without --apply) before deciding any further mutation.";
 const READBACK: &str = "Discord global command overwrite is unresolved: authoritative GET did not verify the exact supported definitions. No uncertain mutation was replayed; raw SDK details suppressed. Inspect with discord-commands (without --apply) before deciding any further mutation.";
@@ -38,8 +37,8 @@ struct Registration {
     fields: Map<String, Value>,
 }
 
-fn snowflake(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+fn snowflake(value: &str) -> Option<u64> {
+    value.parse().ok().filter(|_| !value.starts_with(['+', '0']))
 }
 
 fn parse_registrations(
@@ -51,7 +50,7 @@ fn parse_registrations(
     let mut ids = HashSet::new();
     let mut keys = HashSet::new();
     for row in &rows {
-        if !snowflake(&row.id)
+        if snowflake(&row.id).is_none()
             || row.application_id != application
             || match guild {
                 Some(id) => row.fields.get("guild_id").and_then(Value::as_str) != Some(id),
@@ -183,10 +182,6 @@ impl<'a> Discord<'a> {
         Self { api, client: builder.build() }
     }
 
-    fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        RequestBuilder::raw(method, path.trim_start_matches('/').to_owned())
-    }
-
     async fn response(&self, request: RequestBuilder) -> Option<Value> {
         let parent = self.api.parent;
         if getppid() != parent { return None; }
@@ -197,8 +192,8 @@ impl<'a> Discord<'a> {
         }).await.ok()?
     }
 
-    async fn get(&self, path: &str) -> Option<Value> {
-        self.response(self.request(Method::Get, path)).await
+    async fn current_user(&self) -> Option<Value> {
+        self.response(RequestBuilder::new(&Route::GetCurrentUser)).await
     }
 }
 
@@ -206,18 +201,19 @@ fn bot_id(value: &Value) -> Option<&str> {
     if value["bot"].as_bool() != Some(true) {
         return None;
     }
-    value["id"].as_str().filter(|id| snowflake(id))
+    value["id"].as_str().filter(|id| snowflake(id).is_some())
 }
 
 async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
     let request = CommandRequest::deserialize(req).map_err(|_| INSPECTION)?;
-    if request.allowed_guild_ids.iter().any(|id| !snowflake(id)) {
+    if request.allowed_guild_ids.iter().any(|id| snowflake(id).is_none()) {
         return Err(INSPECTION);
     }
     let discord = Discord::new(api);
-    let bot = discord.get(CURRENT_USER).await.ok_or(INSPECTION)?;
+    let bot = discord.current_user().await.ok_or(INSPECTION)?;
     let id = bot_id(&bot).ok_or(INSPECTION)?;
-    let application = discord.get("/oauth2/applications/@me").await.ok_or(INSPECTION)?;
+    let application = discord.response(RequestBuilder::new(&Route::GetCurrentUserApplicationInfo))
+        .await.ok_or(INSPECTION)?;
     if application["id"].as_str() != Some(id)
         || application.get("bot").is_some_and(|bot| bot["id"].as_str() != Some(id))
     {
@@ -233,16 +229,20 @@ where
     F: Fn(RequestBuilder) -> Fut,
     Fut: std::future::Future<Output = Option<Value>>,
 {
-    let get = |path: &str| send(RequestBuilder::raw(Method::Get, path.trim_start_matches('/').to_owned()));
-    let global_path = format!("/applications/{id}/commands");
-    let current = get(&global_path).await
+    let application_id = snowflake(id).ok_or(INSPECTION)?;
+    let global = Route::GetGlobalCommands { application_id, with_localizations: None };
+    let current = send(RequestBuilder::new(&global)).await
         .and_then(|value| parse_registrations(value, id, None))
         .ok_or(INSPECTION)?;
     let mut guilds = Vec::with_capacity(request.allowed_guild_ids.len());
     let mut shadowed = false;
     for guild in request.allowed_guild_ids {
-        let path = format!("/applications/{id}/guilds/{guild}/commands");
-        let rows = get(&path).await
+        let route = Route::GetGuildCommands {
+            application_id,
+            guild_id: snowflake(guild).ok_or(INSPECTION)?,
+            with_localizations: None,
+        };
+        let rows = send(RequestBuilder::new(&route)).await
             .and_then(|value| parse_registrations(value, id, Some(guild)))
             .ok_or(INSPECTION)?;
         let shadowing: Vec<_> = rows.iter().filter(|row| supported(row)).map(|row| summary(row, token)).collect();
@@ -270,9 +270,9 @@ where
     } else if exact_definitions(&current) {
         ("unchanged", "Authoritative GET already matches the supported Superagent command definitions. No mutation was needed; guild registrations were preserved.")
     } else {
-        let request = RequestBuilder::raw(Method::Put, global_path.trim_start_matches('/').to_owned()).json(&planned);
+        let request = RequestBuilder::new(&Route::SetGlobalCommands { application_id }).json(&planned);
         send(request).await.ok_or(WRITE)?;
-        let readback = get(&global_path).await
+        let readback = send(RequestBuilder::new(&global)).await
             .and_then(|value| parse_registrations(value, id, None))
             .ok_or(READBACK)?;
         if !exact_definitions(&readback) {
@@ -292,17 +292,17 @@ where
 async fn avatar(req: &Value, api: &Api) -> Result<Value, &'static str> {
     let owner = req["ownerId"].as_str().ok_or(PROFILE_INSPECTION)?;
     let discord = Discord::new(api);
-    let bot = discord.get(CURRENT_USER).await.ok_or(PROFILE_INSPECTION)?;
+    let bot = discord.current_user().await.ok_or(PROFILE_INSPECTION)?;
     let id = bot_id(&bot).filter(|id| *id != owner).ok_or(PROFILE_INSPECTION)?;
     let jpeg = STANDARD.encode(include_bytes!("../../../assets/superagent-avatar.jpg"));
-    let request = discord.request(Method::Patch, CURRENT_USER)
+    let request = RequestBuilder::new(&Route::UpdateCurrentUser)
         .json(&json!({ "avatar": format!("data:image/jpeg;base64,{jpeg}") }));
     let updated = discord.response(request).await.ok_or(PROFILE_UNRESOLVED)?;
     let receipt = updated["avatar"].as_str().filter(|hash| !hash.is_empty()).ok_or(PROFILE_UNRESOLVED)?;
     if updated["id"].as_str() != Some(id) {
         return Err(PROFILE_UNRESOLVED);
     }
-    let current = discord.get(CURRENT_USER).await.ok_or(PROFILE_UNRESOLVED)?;
+    let current = discord.current_user().await.ok_or(PROFILE_UNRESOLVED)?;
     if bot_id(&current) != Some(id) || current["avatar"].as_str() != Some(receipt) {
         return Err(PROFILE_UNRESOLVED);
     }

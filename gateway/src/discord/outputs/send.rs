@@ -1,13 +1,12 @@
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
-use twilight_http::request::Method;
 
 use super::{Output, OUTPUT_SEND_BUDGET, nonce};
 use crate::discord::{
     Effect, EffectError, State,
     model::{RemoteMessage, read, snowflake},
     picker::components as picker_components,
-    rest::broken,
+    rest::{broken, discord_id},
 };
 
 /// More parts than this are sent as one text attachment instead.
@@ -106,10 +105,7 @@ impl State {
                 payload.body["message_reference"] =
                     json!({"message_id": reply.message_id, "fail_if_not_exists": reply.require_existing});
             }
-            let request = payload.apply(
-                self.rest
-                    .request(Method::Post, &format!("channels/{}/messages", channel.id)),
-            );
+            let request = payload.apply(self.rest.message(discord_id(&channel.id)?));
             if Instant::now() >= deadline {
                 return Err(if !sent_ids.is_empty() {
                     broken("Discord output deadline expired after partial delivery")

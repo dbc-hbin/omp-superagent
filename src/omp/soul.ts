@@ -1,3 +1,4 @@
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { Type } from "@sinclair/typebox";
 import type { Inbound, StorePort } from "../contracts";
 import { ownerRoutingProse, transportRoutingProse } from "../routing/topic-history";
@@ -52,12 +53,8 @@ export const soulUpdateSchema = Type.Object({
 type SoulUpdate = Partial<Voice> | "reset";
 type Ledger = Pick<StorePort, "getMeta" | "setMeta">;
 
-function object(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function voicePatch(value: unknown): value is Partial<Voice> {
-  return object(value) && Object.keys(value).length > 0 && Object.entries(value).every(([key, choice]) =>
+  return isRecord(value) && Object.keys(value).length > 0 && Object.entries(value).every(([key, choice]) =>
     Object.hasOwn(dimensions, key) && typeof choice === "string" && Object.hasOwn(dimensions[key as keyof Voice], choice));
 }
 
@@ -73,7 +70,7 @@ function savedVoice(store: Ledger) {
   const raw = store.getMeta(setting);
   if (raw === null) return { revision: 0, sourceId: null, style: defaultVoice };
   const saved: unknown = JSON.parse(raw);
-  if (!object(saved) || Object.keys(saved).length !== 3 || typeof saved.revision !== "number"
+  if (!isRecord(saved) || Object.keys(saved).length !== 3 || typeof saved.revision !== "number"
       || !Number.isSafeInteger(saved.revision) || saved.revision < 1 || typeof saved.sourceId !== "string" || !saved.sourceId)
     throw new Error("Stored reply voice is invalid");
   return { revision: saved.revision, sourceId: saved.sourceId, style: completeVoice(saved.style) };

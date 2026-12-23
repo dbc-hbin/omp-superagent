@@ -1,16 +1,18 @@
 use serde::Deserialize;
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use twilight_http::routing::Route as HttpRoute;
+use twilight_model::id::marker::{ChannelMarker, MessageMarker};
 
 use crate::discord::{
     Effect, EffectError, State,
     model::{Channel, Message, Route, snowflake, snowflake_before},
-    rest::broken,
+    rest::{broken, discord_id},
 };
 
 use super::{Addressing, written_repair};
 
-const PAGE_SIZE: usize = 100;
+const PAGE_SIZE: u16 = 100;
 
 impl State {
     pub(in crate::discord) async fn fetch_after(
@@ -35,13 +37,13 @@ impl State {
             return Ok(Value::Array(Vec::new()));
         }
         self.assert_live_intake_drained(&route)?;
+        let channel_id = discord_id::<ChannelMarker>(route.destination())?.get();
         let cached = self.channels.read().await.get(route.destination()).cloned();
         let channel = match cached {
             Some(channel) => channel,
             None => {
-                let Some(channel) = self.rest.history_lookup::<Channel>(
-                    &format!("channels/{}", route.destination()),
-                ).await? else { return Ok(Value::Null) };
+                let Some(channel) = self.rest.history_lookup::<Channel>(HttpRoute::GetChannel { channel_id }).await?
+                else { return Ok(Value::Null) };
                 if channel.id != route.destination() {
                     return Err(broken("Discord history channel did not match its requested destination"));
                 }
@@ -55,22 +57,20 @@ impl State {
         let channel = channel.sendable()?;
         // Discord makes `before` and `after` mutually exclusive. A bounded
         // read starts at the gap and walks backwards, then emits oldest first.
-        let (parameter, mut position) = match upper {
-            Some(upper) => ("before", upper),
-            None => ("after", lower),
-        };
+        let mut position = upper.unwrap_or(lower);
         let mut inputs = Vec::new();
         loop {
-            let page: Option<Vec<Value>> = self.rest.history_lookup(&format!(
-                "channels/{}/messages?{parameter}={position}&limit={PAGE_SIZE}", channel.id
-            )).await?;
+            let page: Option<Vec<Value>> = self.rest.history_lookup(HttpRoute::GetMessages {
+                channel_id, limit: Some(PAGE_SIZE), around: None,
+                before: upper.map(|_| position), after: upper.is_none().then_some(position),
+            }).await?;
             let Some(page) = page else { return Ok(Value::Null) };
             let mut messages = Vec::with_capacity(page.len());
             for raw in page {
                 let message = Message::deserialize(&raw)
                     .map_err(|_| broken("Discord history contained an invalid message"))?;
-                let id = message.id.parse::<u64>()
-                    .map_err(|_| broken("Discord history contained an invalid message ID"))?;
+                let id = discord_id::<MessageMarker>(&message.id)
+                    .map_err(|_| broken("Discord history contained an invalid message ID"))?.get();
                 if !message.matches(&route) {
                     return Err(broken("Discord history destination did not match its request"));
                 }
@@ -100,7 +100,7 @@ impl State {
                     inputs.push((id, input));
                 }
             }
-            if count < PAGE_SIZE || position <= lower {
+            if count < usize::from(PAGE_SIZE) || position <= lower {
                 break;
             }
         }

@@ -10,7 +10,7 @@ use super::{
     addressing::{Addressing, has_inline_mention, mentioned_text},
     ingress::reply_id,
     model::{Channel, Message, Reference, RemoteAttachment, Route},
-    rest::broken,
+    rest::{broken, discord_id},
 };
 
 fn timestamp(stamp: &str) -> Option<OffsetDateTime> {
@@ -124,7 +124,7 @@ impl State {
         if addressing && !create && !revision.identifies_edit() {
             return Ok(None);
         }
-        let found = self.rest.evidence::<Message>(&format!("channels/{}/messages/{id}", route.destination())).await?;
+        let found = self.rest.evidence::<Message>(self.rest.sdk.message(discord_id(route.destination())?, discord_id(id)?)).await?;
         let Some(found) = found else { return Ok(None) };
         if found.id != id || found.channel_id != route.destination() {
             return Err(broken("Discord message lookup did not match its requested source"));

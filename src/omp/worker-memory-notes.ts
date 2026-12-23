@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { tryParseJson } from "@oh-my-pi/pi-utils/json";
+import { asRecord, errorMessage, isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { redactMemorySecrets } from "@oh-my-pi/pi-coding-agent/memory-backend/redact";
 import type { Lane, StorePort } from "../contracts";
@@ -20,8 +22,6 @@ export interface WorkerMemoryTarget {
   remember(text: string, metadata: Record<string, JsonValue>): Promise<string>;
 }
 
-const object = (value: unknown): Record<string, unknown> =>
-  value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
 const factText = (value: unknown) => typeof value === "string" ? redactMemorySecrets(value).trim() : "";
 
 /** The SDK emits this hook for canonical tools, including calls nested inside Eval. */
@@ -32,7 +32,7 @@ export function registerWorkerMemoryNotes(pi: ExtensionAPI): void {
     const input = event.input;
     const items = event.toolName === "retain" ? (Array.isArray(input.items) ? input.items : [])
       : [{ content: input.memory, scope: input.scope }];
-    const facts = [...new Set(items.map(object).filter(item => item.scope === undefined || item.scope === "project")
+    const facts = [...new Set(items.filter(isRecord).filter(item => item.scope === undefined || item.scope === "project")
       .map(item => factText(item.content)).filter(Boolean))];
     if (facts.length) pi.appendEntry(WORKER_MEMORY_NOTE_TYPE, { tool: event.toolName, toolCallId: event.toolCallId, facts });
   });
@@ -48,7 +48,7 @@ export function createWorkerMemorySync(store: Pick<StorePort, "getMeta" | "setMe
     if (!current()) return unavailable("Native HEAD or worker ownership changed");
     let memory: WorkerMemoryTarget | null;
     try { memory = await target(); } catch (error) {
-      return unavailable(error instanceof Error ? error.message : String(error));
+      return unavailable(errorMessage(error));
     }
     if (!memory) return unavailable("Native HEAD Mnemopi memory is unavailable");
     const ownsHead = () => current() && memory.current();
@@ -60,8 +60,8 @@ export function createWorkerMemorySync(store: Pick<StorePort, "getMeta" | "setMe
       : { repository: remote.repoId, subdir: remote.subdir };
     for (const entry of nativeBranch(entries)) {
       if (entry.type !== "custom" || entry.customType !== WORKER_MEMORY_NOTE_TYPE) continue;
-      const data = object(entry.data);
-      if (data.tool !== "retain" && data.tool !== "learn" || typeof data.toolCallId !== "string"
+      const data = asRecord(entry.data);
+      if (!data || data.tool !== "retain" && data.tool !== "learn" || typeof data.toolCallId !== "string"
         || !data.toolCallId || !Array.isArray(data.facts) || !data.facts.every(fact => typeof fact === "string")) continue;
       for (const fact of new Set(data.facts.map(factText).filter(Boolean))) {
         if (!ownsHead()) return unavailable("Native HEAD or worker ownership changed before memory transfer");
@@ -69,10 +69,8 @@ export function createWorkerMemorySync(store: Pick<StorePort, "getMeta" | "setMe
         const key = `worker-memory-note:${createHash("sha256").update(JSON.stringify([owner, project, fact])).digest("hex")}`;
         const previous = store.getMeta(key);
         if (previous !== null) {
-          let stored = false;
-          try { const receipt = object(JSON.parse(previous)); stored = receipt.state === "stored" && typeof receipt.memoryId === "string"; }
-          catch { /* A damaged receipt cannot authorize another write. */ }
-          if (stored) result.skipped++;
+          const receipt = asRecord(tryParseJson(previous));
+          if (receipt?.state === "stored" && typeof receipt.memoryId === "string") result.skipped++;
           else { result.uncertain++; result.status = "uncertain"; result.reason = "A prior memory transfer has an unconfirmed outcome"; }
           continue;
         }
@@ -95,7 +93,7 @@ export function createWorkerMemorySync(store: Pick<StorePort, "getMeta" | "setMe
         } catch (error) {
           result.status = "uncertain";
           result.uncertain++;
-          result.reason = error instanceof Error ? error.message : String(error);
+          result.reason = errorMessage(error);
         }
       }
     }

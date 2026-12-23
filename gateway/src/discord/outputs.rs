@@ -3,7 +3,8 @@ use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
 use reqwest::{Response, Url};
-use twilight_http::request::{Form, Method, RequestBuilder};
+use twilight_http::request::{Form, RequestBuilder, channel::reaction::RequestReactionType};
+use twilight_model::id::{Id, marker::{ChannelMarker, MessageMarker}};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -13,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::picker::Picker;
 use crate::result_attachment::VerifiedResultAttachment;
 
-use super::rest::{FILE_LIMIT, Rest, broken, no_mentions};
+use super::rest::{FILE_LIMIT, Rest, broken, discord_id, no_mentions};
 use super::{
     Effect, EffectError, State, embeds, markdown,
     model::{RemoteAttachment, RemoteMessage, Route, hash, snowflake, utf16},
@@ -33,39 +34,39 @@ const TYPING_MAX: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Default)]
 pub(super) struct Typing {
-    channels: HashMap<String, TypingChannel>,
+    channels: HashMap<Id<ChannelMarker>, TypingChannel>,
 }
 
 struct TypingChannel {
-    deadlines: HashMap<String, Instant>,
+    deadlines: HashMap<Id<MessageMarker>, Instant>,
     cancel: CancellationToken,
 }
 
 impl Typing {
-    fn start(&mut self, channel_id: &str, message_id: &str) -> Option<CancellationToken> {
+    fn start(&mut self, channel_id: Id<ChannelMarker>, message_id: Id<MessageMarker>) -> Option<CancellationToken> {
         let deadline = Instant::now() + TYPING_MAX;
-        if let Some(entry) = self.channels.get_mut(channel_id) {
-            entry.deadlines.entry(message_id.to_owned()).or_insert(deadline);
+        if let Some(entry) = self.channels.get_mut(&channel_id) {
+            entry.deadlines.entry(message_id).or_insert(deadline);
             return None;
         }
         let cancel = CancellationToken::new();
         self.channels.insert(
-            channel_id.to_owned(),
+            channel_id,
             TypingChannel {
-                deadlines: HashMap::from([(message_id.to_owned(), deadline)]),
+                deadlines: HashMap::from([(message_id, deadline)]),
                 cancel: cancel.clone(),
             },
         );
         Some(cancel)
     }
 
-    fn stop(&mut self, channel_id: &str, message_id: &str) {
-        if let Some(entry) = self.channels.get_mut(channel_id)
-            && entry.deadlines.remove(message_id).is_some()
+    fn stop(&mut self, channel_id: Id<ChannelMarker>, message_id: Id<MessageMarker>) {
+        if let Some(entry) = self.channels.get_mut(&channel_id)
+            && entry.deadlines.remove(&message_id).is_some()
             && entry.deadlines.is_empty()
         {
             entry.cancel.cancel();
-            self.channels.remove(channel_id);
+            self.channels.remove(&channel_id);
         }
     }
 
@@ -79,7 +80,7 @@ impl Typing {
 async fn typing_loop(
     rest: Arc<Rest>,
     typing: Arc<Mutex<Typing>>,
-    channel_id: String,
+    channel_id: Id<ChannelMarker>,
     cancel: CancellationToken,
 ) {
     loop {
@@ -100,7 +101,7 @@ async fn typing_loop(
             biased;
             () = cancel.cancelled() => return,
             () = tokio::time::sleep_until(deadline) => continue,
-            result = rest.typing(&channel_id) => result,
+            result = rest.trigger(rest.sdk.create_typing_trigger(channel_id)) => result,
         };
         // Twilight handles 429s inside the cancellable request.
         if result.is_err_and(|error| error.certainty == "rejected") {
@@ -365,9 +366,7 @@ impl State {
             payload.body["message_reference"] =
                 json!({"message_id": reply.message_id, "fail_if_not_exists": false});
         }
-        let request = payload.apply(self.rest.request(
-            Method::Post, &format!("channels/{}/messages", channel.id),
-        ));
+        let request = payload.apply(self.rest.message(discord_id(&channel.id)?));
         if Instant::now() >= deadline {
             return Err(not_started());
         }
@@ -406,10 +405,7 @@ impl State {
             &output.route, &output.text, &nonce(&output.id, &output.route, 0), 1, &label, deadline,
         ).await?.remove(0);
         payload.edit();
-        let request = payload.apply(self.rest.request(
-            Method::Patch,
-            &format!("channels/{}/messages/{}", channel.id, target.message_id),
-        ));
+        let request = payload.apply(self.rest.edit_message(discord_id(&channel.id)?, discord_id(&target.message_id)?));
         if Instant::now() >= deadline {
             return Err(not_started());
         }
@@ -425,56 +421,48 @@ impl State {
         source: &MessageReference,
         activity: Activity,
     ) -> Effect<()> {
-        if !snowflake(&source.message_id) {
-            return Err(EffectError::rejected(
-                "Activity requires a Discord message snowflake",
-            ));
-        }
+        let message_id = discord_id(&source.message_id)
+            .map_err(|_| EffectError::rejected("Activity requires a Discord message snowflake"))?;
+        let channel_id = discord_id(source.route.destination())?;
         if matches!(activity, Activity::Idle | Activity::Answered) {
             self.assert_route(&source.route)?;
-            self.typing.lock().await.stop(source.route.destination(), &source.message_id);
+            self.typing.lock().await.stop(channel_id, message_id);
         }
-        let channel_id = source.route.destination();
         if !matches!(activity, Activity::Idle) {
             self.destination(&source.route).await?;
         }
-        let reaction = |method, emoji: &str| self.rest.request(
-            method,
-            &format!("channels/{channel_id}/messages/{}/reactions/{emoji}/@me", source.message_id),
-        );
-        const EYES: &str = "%F0%9F%91%80";
-        const CHECK: &str = "%E2%9C%85";
-        let (method, emoji) = match activity {
+        const EYES: RequestReactionType<'static> = RequestReactionType::Unicode { name: "\u{1f440}" };
+        const CHECK: RequestReactionType<'static> = RequestReactionType::Unicode { name: "\u{2705}" };
+        let add = |emoji| self.rest.trigger(self.rest.sdk.create_reaction(channel_id, message_id, emoji));
+        let remove = |emoji| self.rest.trigger(self.rest.sdk.delete_current_user_reaction(channel_id, message_id, emoji));
+        match activity {
             Activity::Received if source.input_id.as_deref().is_some_and(|id| id.contains(":edit:")) => {
                 // The old answer no longer describes the message. Still try
                 // to show receipt if removing our previous check fails.
-                let cleared = self.rest.empty(reaction(Method::Delete, CHECK)).await;
-                let received = self.rest.empty(reaction(Method::Put, EYES)).await;
-                return cleared.and(received);
+                remove(&CHECK).await.and(add(&EYES).await)
             }
-            Activity::Received => (Method::Put, EYES),
+            Activity::Received => add(&EYES).await,
             Activity::Thinking => {
                 let mut typing = self.typing.lock().await;
                 if !self.stopping.load(Ordering::Acquire)
-                    && let Some(cancel) = typing.start(channel_id, &source.message_id)
+                    && let Some(cancel) = typing.start(channel_id, message_id)
                 {
                     self.rest.detach(typing_loop(
                         Arc::clone(&self.rest),
                         Arc::clone(&self.typing),
-                        channel_id.to_owned(),
+                        channel_id,
                         cancel,
                     ));
                 }
-                return Ok(());
+                Ok(())
             }
-            Activity::Idle => return Ok(()),
+            Activity::Idle => Ok(()),
             Activity::Answered => {
                 // Keep the receipt if Discord refuses the new reaction.
-                self.rest.empty(reaction(Method::Put, CHECK)).await?;
-                (Method::Delete, EYES)
+                add(&CHECK).await?;
+                remove(&EYES).await
             }
-        };
-        self.rest.empty(reaction(method, emoji)).await
+        }
     }
 
     pub(super) async fn download(&self, route: &Route, file: &Attachment) -> Effect<Response> {

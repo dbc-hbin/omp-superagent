@@ -4,7 +4,7 @@ export class OutcomeError extends Error {
   constructor(readonly outcome: Record<string, unknown>) { super("Messenger SDK operation failed"); }
 }
 
-interface CancelSignal {
+export interface CancelSignal {
   readonly aborted: boolean;
   addEventListener(type: "abort", listener: () => void, options?: { once?: boolean }): void;
   removeEventListener(type: "abort", listener: () => void): void;
@@ -13,17 +13,21 @@ export interface Peer {
   emit(event: Record<string, unknown>): void;
   request(method: string, body: unknown, signal?: CancelSignal): Promise<unknown>;
 }
-export interface Driver {
-  call(method: string, body: any): Promise<unknown>;
+type Command<Methods> = {
+  [K in keyof Methods]: { readonly method: K; readonly body: Methods[K] };
+}[keyof Methods];
+
+export interface Driver<Methods> {
+  call(command: Command<Methods>): Promise<unknown>;
   close(): Promise<void>;
 }
 
 /** Private child protocol. No requests are persisted or replayed here. */
-export async function serve(factory: (config: any, peer: Peer) => Driver): Promise<void> {
+export async function serve<Config, Methods>(factory: (config: Config, peer: Peer) => Driver<Methods>): Promise<void> {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   let next = 0;
-  let driver: Driver | undefined;
+  let driver: Driver<Methods> | undefined;
   const emit = (value: unknown) => process.stdout.write(JSON.stringify(value) + "\n");
   const peer: Peer = {
     emit,
@@ -56,7 +60,7 @@ export async function serve(factory: (config: any, peer: Peer) => Driver): Promi
       const active = driver;
       void (async () => {
         try {
-          const value = frame.method === "_close" ? await active.close() : await active.call(frame.method, frame.body);
+          const value = frame.method === "_close" ? await active.close() : await active.call(frame);
           emit({ id: frame.id, ok: true, value: value ?? null });
         } catch (error) {
           emit({ id: frame.id, ok: false, error: error instanceof OutcomeError ? error.outcome : { kind: "transport" } });

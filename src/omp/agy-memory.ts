@@ -7,7 +7,7 @@ import { loadMnemopiConfig, type MnemopiBackendConfig } from "@oh-my-pi/pi-codin
 import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
 import { openBank } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import type { MnemopiStoredMemoryRow } from "@oh-my-pi/pi-coding-agent/mnemopi/store-protocol";
-import { $env } from "@oh-my-pi/pi-utils";
+import { $env, errorMessage } from "@oh-my-pi/pi-utils";
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 type Bank = ReturnType<typeof openBank>;
@@ -15,7 +15,7 @@ interface OpenMemory {
   config: MnemopiBackendConfig;
   retain: Bank;
   banks: Map<string, Bank>;
-  recallBanks: string[];
+  recallBanks: Map<string, Bank>;
   promoted?: Promise<void>;
 }
 
@@ -42,24 +42,23 @@ export function createAgyMemory(settings: Settings, agentDir: string,
     if (openrouterKey && !offline && !config.providerOptions.noEmbeddings
       && embeddingApiKey === undefined && !$env.MNEMOPI_EMBEDDING_API_KEY) {
       const endpoint = config.providerOptions.embeddingApiUrl ?? ($env.MNEMOPI_EMBEDDING_API_URL || $env.OPENROUTER_BASE_URL);
-      let official = endpoint === undefined;
-      if (endpoint !== undefined) {
-        try { official = new URL(endpoint).origin === "https://openrouter.ai"; }
-        catch { /* An invalid or custom endpoint cannot receive an implicit provider credential. */ }
-      }
+      const official = endpoint === undefined || URL.parse(endpoint)?.origin === "https://openrouter.ai";
       if (official && (await loadMnemopi()).isApiModel(config.providerOptions.embeddingModel ?? ""))
         embeddingApiKey = openrouterKey();
     }
-    const banks = new Map([...new Set([retainBank, ...recallBanks])].map(bank => [bank, openBank(config, bank, {
+    const createBank = (bank: string) => openBank(config, bank, {
       reconcile: false, proactiveLinking: config.proactiveLinking,
       polyphonicRecall: config.polyphonicRecall, enhancedRecall: config.enhancedRecall,
       noEmbeddings: offline || config.providerOptions.noEmbeddings,
       embeddingApiKey,
       llm: offline ? false : config.providerOptions.llm,
-    })]));
+    });
+    const retain = createBank(retainBank);
+    const recall = new Map(recallBanks.map(bank => [bank, bank === retainBank ? retain : createBank(bank)]));
+    const banks = new Map([[retainBank, retain] as const, ...recall]);
     try {
       await Promise.all([...banks.values()].map(bank => bank.opened()));
-      return { config, retain: banks.get(retainBank)!, banks, recallBanks };
+      return { config, retain, banks, recallBanks: recall };
     } catch (error) {
       await Promise.allSettled([...banks.values()].map(bank => bank.close()));
       throw error;
@@ -81,20 +80,21 @@ export function createAgyMemory(settings: Settings, agentDir: string,
       try {
         return await run(async memory => ({ backend: "mnemopi" as const, active: true, writable: true, searchable: true,
           scope: memory.config.scoping, retainBank: memory.config.retainBank ?? memory.config.bank,
-          recallBanks: memory.recallBanks, database: memory.retain.dbPath }));
+          recallBanks: [...memory.recallBanks.keys()], database: memory.retain.dbPath }));
       } catch (error) {
         return { backend, active: false, writable: false, searchable: false,
-          error: error instanceof Error ? error.message : String(error) };
+          error: errorMessage(error) };
       }
     },
     async search(query, options) {
       if (!query.trim()) throw new Error("A memory query is required");
       options?.signal?.throwIfAborted();
       return run(async memory => {
-        const limit = Number.isFinite(options?.limit) ? Math.max(1, Math.min(50, Math.trunc(options!.limit!))) : 10;
+        const requested = options?.limit;
+        const limit = requested !== undefined && Number.isFinite(requested) ? Math.max(1, Math.min(50, Math.trunc(requested))) : 10;
         // A different OMP process may have written since the previous query.
-        const results = (await Promise.all(memory.recallBanks.map(bank =>
-          memory.banks.get(bank)!.recallEnhanced(query, limit, { useCache: false })))).flat();
+        const results = (await Promise.all([...memory.recallBanks.values()].map(bank =>
+          bank.recallEnhanced(query, limit, { useCache: false })))).flat();
         options?.signal?.throwIfAborted();
         results.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || (b.timestamp ?? "").localeCompare(a.timestamp ?? ""));
         const seen = new Set<string>();

@@ -7,20 +7,29 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::task::TaskTracker;
 use twilight_http::{
     Client, Error, api_error::ApiError, error::ErrorType,
-    request::{Method, RequestBuilder},
+    request::{Request, RequestBuilder, TryIntoRequest},
+    routing::Route,
 };
+use twilight_model::id::{Id, marker::{ApplicationMarker, ChannelMarker, InteractionMarker, MessageMarker}};
 
 use super::{Effect, EffectError, model::Interaction, snowflake};
 
 pub(super) const FILE_LIMIT: usize = 8 * 1024 * 1024;
+const REST_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) fn broken(message: &str) -> EffectError { EffectError::uncertain(message) }
 
 pub(super) fn no_mentions() -> Value { json!({ "parse": [], "replied_user": false }) }
 
+pub(super) fn discord_id<T>(value: &str) -> Effect<Id<T>> {
+    // Parsing alone would normalize a different string identity, e.g. "001".
+    value.parse::<Id<T>>().ok().filter(|_| !value.starts_with(['+', '0']))
+        .ok_or_else(|| EffectError::rejected("Invalid Discord snowflake"))
+}
+
 pub(super) struct Rest {
     pub client: reqwest::Client,
-    sdk: Client,
+    pub(super) sdk: Client,
     token: String,
     #[cfg(test)]
     pub(super) api: String,
@@ -35,7 +44,7 @@ impl Rest {
         anyhow::ensure!(!token.trim().is_empty(), "Configured Discord credential is empty");
         Ok(Self {
             client,
-            sdk: Client::builder().token(token.clone()).timeout(Duration::from_secs(15)).build(),
+            sdk: Client::builder().token(token.clone()).timeout(REST_TIMEOUT).build(),
             token,
             #[cfg(test)]
             api: "https://discord.com/api/v10".into(),
@@ -48,7 +57,7 @@ impl Rest {
     pub(super) fn set_api(&mut self, api: String) {
         self.sdk = Client::builder().token(self.token.clone())
             .proxy(api.trim_start_matches("http://").to_owned(), true)
-            .timeout(Duration::from_secs(15)).build();
+            .timeout(REST_TIMEOUT).build();
         self.api = api;
     }
 
@@ -68,29 +77,28 @@ impl Rest {
 
     pub fn token(&self) -> &str { &self.token }
 
-    pub fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        RequestBuilder::raw(method, path.trim_start_matches('/').to_owned())
+    pub(super) fn message(&self, channel: Id<ChannelMarker>) -> RequestBuilder {
+        RequestBuilder::new(&Route::CreateMessage { channel_id: channel.get() })
     }
 
-    pub async fn get<T: DeserializeOwned + Unpin>(&self, path: &str) -> Effect<T> {
-        self.response(self.request(Method::Get, path)).await
+    pub(super) fn edit_message(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> RequestBuilder {
+        RequestBuilder::new(&Route::UpdateMessage { channel_id: channel.get(), message_id: message.get() })
     }
 
-    pub async fn lookup<T: DeserializeOwned + Unpin>(&self, path: &str) -> Effect<Lookup<T>> {
-        self.optional(path, &[10003, 10008], false).await
+    pub async fn lookup<T: DeserializeOwned + Unpin>(&self, request: impl TryIntoRequest) -> Effect<Lookup<T>> {
+        self.optional(request.try_into_request().map_err(failure)?, &[10003, 10008], false).await
             .map(|value| value.map_or(Lookup::Missing, Lookup::Found))
     }
 
-    pub async fn history_lookup<T: DeserializeOwned + Unpin>(&self, path: &str) -> Effect<Option<T>> {
-        self.optional(path, &[10003], false).await
+    pub async fn history_lookup<T: DeserializeOwned + Unpin>(&self, route: Route<'_>) -> Effect<Option<T>> {
+        self.optional(Request::from_route(&route), &[10003], false).await
     }
 
-    pub async fn evidence<T: DeserializeOwned + Unpin>(&self, path: &str) -> Effect<Option<T>> {
-        self.optional(path, &[10003, 10008], true).await
+    pub async fn evidence<T: DeserializeOwned + Unpin>(&self, request: impl TryIntoRequest) -> Effect<Option<T>> {
+        self.optional(request.try_into_request().map_err(failure)?, &[10003, 10008], true).await
     }
 
-    async fn optional<T: DeserializeOwned + Unpin>(&self, path: &str, missing: &[u64], denied: bool) -> Effect<Option<T>> {
-        let request = self.request(Method::Get, path).build().map_err(failure)?;
+    async fn optional<T: DeserializeOwned + Unpin>(&self, request: Request, missing: &[u64], denied: bool) -> Effect<Option<T>> {
         let read = async {
             match self.sdk.request::<T>(request).await {
                 Ok(response) => response.model().await.map(Some)
@@ -104,16 +112,24 @@ impl Rest {
                 }
             }
         };
-        timeout_at(Instant::now() + Duration::from_secs(15), read).await
+        timeout_at(Instant::now() + REST_TIMEOUT, read).await
             .map_err(|_| broken("Discord REST read timed out"))?
     }
 
     pub async fn response<T: DeserializeOwned + Unpin>(&self, request: RequestBuilder) -> Effect<T> {
-        self.response_before(request, Instant::now() + Duration::from_secs(15)).await
+        self.response_before(request, Instant::now() + REST_TIMEOUT).await
     }
 
     pub async fn response_before<T: DeserializeOwned + Unpin>(&self, request: RequestBuilder, deadline: Instant) -> Effect<T> {
-        let request = request.build().map_err(failure)?;
+        self.receive(request.build(), deadline).await
+    }
+
+    pub(super) async fn model<T: DeserializeOwned + Unpin>(&self, request: impl TryIntoRequest) -> Effect<T> {
+        self.receive(request.try_into_request(), Instant::now() + REST_TIMEOUT).await
+    }
+
+    async fn receive<T: DeserializeOwned + Unpin>(&self, request: Result<Request, Error>, deadline: Instant) -> Effect<T> {
+        let request = request.map_err(failure)?;
         timeout_at(deadline, async {
             self.sdk.request::<T>(request).await.map_err(failure)?
                 .model().await.map_err(|_| broken("Discord REST response could not be verified"))
@@ -121,15 +137,15 @@ impl Rest {
     }
 
     pub async fn empty(&self, request: RequestBuilder) -> Effect<()> {
-        self.empty_before(request, Instant::now() + Duration::from_secs(15)).await
+        self.empty_before(request.build(), Instant::now() + REST_TIMEOUT).await
     }
 
-    pub async fn typing(&self, channel_id: &str) -> Effect<()> {
-        self.empty(self.request(Method::Post, &format!("channels/{channel_id}/typing"))).await
+    pub(super) async fn trigger(&self, request: impl TryIntoRequest) -> Effect<()> {
+        self.empty_before(request.try_into_request(), Instant::now() + REST_TIMEOUT).await
     }
 
-    async fn empty_before(&self, request: RequestBuilder, deadline: Instant) -> Effect<()> {
-        let request = request.build().map_err(failure)?;
+    async fn empty_before(&self, request: Result<Request, Error>, deadline: Instant) -> Effect<()> {
+        let request = request.map_err(failure)?;
         timeout_at(deadline, self.sdk.request::<()>(request)).await
             .map_err(|_| broken("Discord REST transport outcome is uncertain"))?
             .map(|_| ()).map_err(failure)
@@ -144,9 +160,12 @@ impl Rest {
         if !Self::valid_receipt(interaction) {
             return Err(EffectError::rejected("Invalid Discord interaction receipt"));
         }
-        self.empty_before(self.request(Method::Post, &format!(
-            "interactions/{}/{}/callback", interaction.id, interaction.token,
-        )).use_authorization_token(false).json(&body), Instant::now() + Duration::from_secs(3)).await
+        let request = RequestBuilder::new(&Route::InteractionCallback {
+            interaction_id: discord_id::<InteractionMarker>(&interaction.id)?.get(),
+            interaction_token: &interaction.token,
+            with_response: false,
+        }).use_authorization_token(false).json(&body);
+        self.empty_before(request.build(), Instant::now() + Duration::from_secs(3)).await
     }
 
     pub async fn ephemeral(&self, interaction: &Interaction, text: &str) -> Effect<()> {
@@ -163,9 +182,11 @@ impl Rest {
         if !Self::valid_receipt(interaction) || !snowflake(&interaction.application_id) {
             return Err(EffectError::rejected("Invalid Discord interaction receipt"));
         }
-        self.empty_before(self.request(Method::Patch, &format!(
-            "webhooks/{}/{}/messages/@original", interaction.application_id, interaction.token,
-        )).use_authorization_token(false).json(&data), Instant::now() + Duration::from_secs(5)).await
+        let request = RequestBuilder::new(&Route::UpdateInteractionOriginal {
+            application_id: discord_id::<ApplicationMarker>(&interaction.application_id)?.get(),
+            interaction_token: &interaction.token,
+        }).use_authorization_token(false).json(&data);
+        self.empty_before(request.build(), Instant::now() + Duration::from_secs(5)).await
     }
 }
 

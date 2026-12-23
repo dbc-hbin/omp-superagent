@@ -1,5 +1,5 @@
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import type { HeadQuotaFailure } from "../runtime/head-recovery";
 import { readHeadQuota } from "../runtime/head-quota";
 
 export const HEAD_SERVICE = "superagent:head-service";
@@ -14,8 +14,8 @@ export interface HeadServiceEvent {
 }
 
 const record = (value: unknown): Record<string, unknown> => {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid native HEAD service arguments");
-  return value as Record<string, unknown>;
+  if (!isRecord(value)) throw new Error("Invalid native HEAD service arguments");
+  return value;
 };
 
 /** These operations use the exact live OMP session; the coordinator owns all application receipts. */
@@ -72,9 +72,11 @@ export function registerHeadServices(pi: ExtensionAPI): () => void {
       case "read_quota": {
         const failure = record(input.failure);
         const model = record(failure.model);
-        if (typeof model.provider !== "string" || typeof model.id !== "string" || typeof failure.failedAt !== "number")
+        if (model.provider !== "openai-codex" || typeof model.id !== "string" || typeof failure.failedAt !== "number")
           throw new Error("Invalid source quota observation");
-        const available = await readHeadQuota(session, failure as unknown as HeadQuotaFailure, shutdown.signal);
+        const available = await readHeadQuota(session, {
+          model: { provider: model.provider, id: model.id }, failedAt: failure.failedAt,
+        }, shutdown.signal);
         exact(sessionId);
         return available;
       }

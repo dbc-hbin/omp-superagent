@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { pathIsWithinLexical } from "@oh-my-pi/pi-utils/dirs";
 import { Type, type Static } from "@sinclair/typebox/type";
 import { assertWorkerGitRead, assertWorkerGitStartup, attestWorkerDirectoryGit, workerDirectoryGitBinding } from "./worker-git-startup";
 import { gitWorkerRepository, workerCurrentRevision, workerIndexHasOrdinaryFiles, workerMemoryRepositoryMatches,
@@ -50,16 +51,11 @@ export function privateWorkerDirectory(directory: string, create = false): boole
   return true;
 }
 
-function within(root: string, candidate: string): boolean {
-  const suffix = relative(root, candidate);
-  return !isAbsolute(suffix) && suffix !== ".." && !suffix.startsWith(`..${sep}`);
-}
-
 export async function enrolledRepo(policy: WorkerPolicy, repo: WorkerRepo): Promise<string> {
   const root = lstatSync(repo.cwd, { throwIfNoEntry: false });
   const uid = process.getuid?.();
   if (!root?.isDirectory() || root.uid !== uid || (root.mode & 0o022) !== 0 || realpathSync(repo.cwd) !== repo.cwd
-    || within(policy.stateDir, repo.cwd) || within(repo.cwd, policy.stateDir))
+    || pathIsWithinLexical(policy.stateDir, repo.cwd) || pathIsWithinLexical(repo.cwd, policy.stateDir))
     throw new WorkerRefusal("Enrolled repository must be a canonical checkout separate from worker storage");
   const [top, id, gitDir] = await Promise.all([
     gitWorkerRepository(repo.cwd, ["rev-parse", "--show-toplevel"]),
@@ -100,7 +96,7 @@ function unavailableDirectory(error: unknown): boolean {
 /** Durable identity of the enrolled physical checkout, not its mutable documents. */
 export function workerCheckoutIdentity(repoRoot: string, gitDir: string, cwd: string): string | null {
   const uid = process.getuid?.();
-  if (uid === undefined || !within(repoRoot, cwd)) return null;
+  if (uid === undefined || !pathIsWithinLexical(repoRoot, cwd)) return null;
   try {
     trustedWorkerPath(repoRoot, [], "directory");
     for (let dir = cwd; dir !== repoRoot; dir = dirname(dir)) {
@@ -172,7 +168,7 @@ export async function attestWorkerCheckout(cwd: string, pin: WorkerCheckoutPin, 
 
 function workspaceDirectory(repo: WorkerRepo, subdir: string): string {
   const cwd = join(repo.cwd, subdir);
-  if (!lstatSync(cwd, { throwIfNoEntry: false })?.isDirectory() || realpathSync(cwd) !== cwd || !within(repo.cwd, cwd))
+  if (!lstatSync(cwd, { throwIfNoEntry: false })?.isDirectory() || realpathSync(cwd) !== cwd || !pathIsWithinLexical(repo.cwd, cwd))
     throw new WorkerRefusal("Worker subdirectory is not a canonical directory inside its enrolled checkout");
   return cwd;
 }

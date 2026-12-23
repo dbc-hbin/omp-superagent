@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { Readable, type Writable } from "node:stream";
+import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { RpcFrameDecoder, RpcFrameEncoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { readRpcInputFrames } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
 import { RpcOutputWriter } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-output";
@@ -172,7 +173,7 @@ export class HostChannel extends EventEmitter {
     // Stock accepts an EOF-terminated command; a detached Host must not turn a
     // truncated response into a receipt. Everything before that boundary is SDK-owned.
     let terminated = true;
-    const records = (Readable.toWeb(input) as unknown as ReadableStream<Uint8Array>).pipeThrough(new TransformStream({
+    const records = Readable.toWeb(input).pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk: Uint8Array, controller) {
         if (chunk.byteLength) terminated = chunk.at(-1) === 10;
         controller.enqueue(chunk);
@@ -194,7 +195,7 @@ export class HostChannel extends EventEmitter {
       }
       this.emit("frame", frame);
     }, message => { throw new Error(message); }).then(finish, error => {
-      this.destroy(error instanceof Error ? error : new Error(String(error)));
+      this.destroy(toError(error));
       finish();
     });
   }
@@ -212,7 +213,7 @@ export class HostChannel extends EventEmitter {
     timer?.unref();
     this.pending.set(id, { ...result, timer });
     try { this.send({ ...frame, id }); }
-    catch (error) { this.pending.delete(id); clearTimeout(timer); result.reject(error); }
+    catch (error) { this.pending.delete(id); clearTimeout(timer); result.reject(toError(error)); }
     return result.promise;
   }
   destroy(error?: Error): void {

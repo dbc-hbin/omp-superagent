@@ -1,3 +1,5 @@
+import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionEntryIndex } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Inbound } from "../contracts";
 import { advertisedManagedCommand } from "../lane/workflow";
 import { matchesWrittenCommand, messengerCommandText } from "../messaging/messenger-commands";
@@ -57,19 +59,16 @@ export function advertisesSuperstack(value: unknown, managed?: unknown): boolean
 export function superstackBranchEnabled(value: unknown): boolean | undefined {
   const { entries, leafId } = record(value);
   if (!Array.isArray(entries) || (leafId !== null && typeof leafId !== "string")) return undefined;
-  const byId = new Map(entries.map(record).map(entry => [entry.id, entry]));
-  const visited = new Set<string>();
-  let id = leafId;
-  while (typeof id === "string" && !visited.has(id)) {
-    visited.add(id);
-    const entry = byId.get(id);
-    if (!entry) return undefined;
-    if (entry.type === "custom" && entry.customType === "omp-superstack:state")
-      return typeof entry.data === "boolean" ? entry.data : undefined;
-    if (entry.parentId !== null && typeof entry.parentId !== "string") return undefined;
-    id = entry.parentId;
-  }
-  return id === null ? false : undefined;
+  if (leafId === null) return false;
+  const index = new SessionEntryIndex();
+  index.rebuild(entries.filter(entry => typeof entry?.id === "string" && (entry.type !== "message" || entry.message)));
+  const branch = index.pathTo(leafId);
+  // pathTo also returns partial paths for cycles and missing parents.
+  if (branch[0]?.parentId !== null) return undefined;
+  const state = branch.findLast((entry): entry is CustomEntry =>
+    entry.type === "custom" && entry.customType === "omp-superstack:state");
+  if (!state) return false;
+  return typeof state.data === "boolean" ? state.data : undefined;
 }
 
 export function superstackControlOutcome(id: string, wanted: boolean, enabled: boolean | undefined) {

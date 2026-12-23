@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { errorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import { configuredPlatforms, credentialEnvNames, hostPaths, loadConfig, loadConfigSnapshot, loadConfigSource, loadStateDirectory, parseConfig, requireMessengerCredentials } from "./config/config";
 import { discoverInstalledOmp, inspectInstalledOmp } from "./omp/installed-omp";
 import { requireHostOwner } from "./omp/host-owner-path";
@@ -375,16 +376,16 @@ async function loadReleaseCommandConfig(path: string, args: string[]) {
 export async function main(args = process.argv.slice(2)): Promise<void> {
   if (args[0] === "worker") { await workerCommand(args.slice(1)); return; }
   if (!args.length || args.includes("--help") || args[0] === "help") { console.log(HELP); return; }
-  const [command] = args;
-  if (!["setup", "start", "install", "uninstall", "status", "group", "stop", "doctor", "discord-commands", "telegram-commands", "slack-commands"].includes(command!)) throw new Error(`Unknown command: ${command}`);
+  const [command, operand] = args;
+  if (!["setup", "start", "install", "uninstall", "status", "group", "stop", "doctor", "discord-commands", "telegram-commands", "slack-commands"].includes(command)) throw new Error(`Unknown command: ${command}`);
   const configAt = args.indexOf("--config");
   const configFile = args[configAt + 1];
   if (configAt < 0 || !configFile) throw new Error("--config FILE is required");
   const optionalTargetArgs = (configAt === 1 && args.length === 3) ||
-    (configAt === 2 && args.length === 4 && !args[1]?.startsWith("-"));
+    (configAt === 2 && args.length === 4 && !operand?.startsWith("-"));
   if (command === "stop" && !optionalTargetArgs)
     throw new Error("Usage: omp-sa stop [main|LANE_ID] --config FILE");
-  if (command === "stop" && (configAt === 1 || args[1] === "main")) {
+  if (command === "stop" && (configAt === 1 || operand === "main")) {
     const { stopGateway } = await import("./gateway/gateway-native");
     await stopGateway({ stateDir: await loadStateDirectory(configFile) });
     console.log("Gateway and supervised main host accepted graceful shutdown.");
@@ -416,34 +417,38 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     }
     const usage = `Usage: ${command} --config FILE${extra} [--apply]`;
     const { enabled: apply, values } = commandFlags(args.slice(1), usage, "--apply", valueFlags);
-    const configPath = values.get("--config");
-    const manifestTokenEnv = values.get("--manifest-token-env");
-    if (!configPath || command === "slack-commands" && !manifestTokenEnv) throw new Error(usage);
+    const required = (flag: string) => {
+      const value = values.get(flag);
+      if (!value) throw new Error(usage);
+      return value;
+    };
+    const configPath = required("--config");
+    const slack = command === "slack-commands" ? { apply, manifestTokenEnv: required("--manifest-token-env") } : undefined;
     // Use the same release's operator binary and command catalog as its Gateway.
     const { config } = await loadReleaseCommandConfig(configPath, args);
     let report: unknown;
-    if (command === "discord-commands") {
+    if (slack) {
+      const { registerSlackCommands } = await import("./messaging/slack-command-registration");
+      report = await registerSlackCommands(config, slack);
+    } else if (command === "discord-commands") {
       const { registerDiscordCommands } = await import("./messaging/discord-command-registration");
       report = await registerDiscordCommands(config, { apply });
-    } else if (command === "telegram-commands") {
+    } else {
       const { registerTelegramCommands } = await import("./messaging/telegram-command-registration");
       report = await registerTelegramCommands(config, { apply, languageCode: values.get("--language") });
-    } else {
-      const { registerSlackCommands } = await import("./messaging/slack-command-registration");
-      report = await registerSlackCommands(config, { apply, manifestTokenEnv: manifestTokenEnv! });
     }
     printJson(report);
     if (report && typeof report === "object" && "status" in report && report.status === "blocked") process.exitCode = 1;
     return;
   }
-  const target = args[1] && !args[1]!.startsWith("-") ? args[1]! : "main";
+  const target = operand && !operand.startsWith("-") ? operand : "main";
   const { config, sourceHash } = command === "doctor" || command === "start" && target === "main"
     ? await loadReleaseCommandConfig(configFile, args)
     : await loadConfigSnapshot(configFile);
   if (command === "group") {
     if (!optionalTargetArgs) throw new Error("Usage: group [REQUEST_ID] --config FILE");
     const { groupRequests } = await import("./group/group-access");
-    printJson(groupRequests(config.stateDir, configAt === 2 ? args[1] : undefined));
+    printJson(groupRequests(config.stateDir, configAt === 2 ? operand : undefined));
     return;
   }
   if (command === "doctor") {
@@ -516,7 +521,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
 
 if (import.meta.main) {
   await main().catch(error => {
-    console.error(error instanceof Error ? error.message : String(error));
+    console.error(errorMessage(error));
     process.exitCode = 1;
   });
 }

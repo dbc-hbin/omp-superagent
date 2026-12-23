@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { asRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { Type } from "@sinclair/typebox";
 import type { Inbound } from "../contracts";
 import { hasWrittenDirectivePrefix, isOriginalMessage, readWorkerPlacementDirective, workerPlacementDirectiveKind, writtenDirectiveText } from "./written-directives";
@@ -221,10 +222,6 @@ export function registerResultAttach(pi: ExtensionAPI, submit?: (intent: ResultA
       };
     },
   });
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(Object.entries(value)) : null;
 }
 
 function attachmentArgs(value: unknown): AttachmentArgs | null {

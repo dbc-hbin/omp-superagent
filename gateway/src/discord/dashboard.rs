@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::Notify, time::{self, Instant}};
 use tokio_util::sync::CancellationToken;
-use twilight_http::request::Method;
-use twilight_model::guild::Permissions;
+use twilight_http::{request::RequestBuilder, routing::Route};
+use twilight_model::{guild::Permissions, id::marker::ChannelMarker};
 use uuid::Uuid;
 
-use super::{Effect, EffectError, State, embeds, model::{hash, snowflake, utf16}, rest::{Lookup, broken, no_mentions}};
+use super::{Effect, EffectError, State, embeds, model::{hash, snowflake, utf16}, rest::{Lookup, broken, discord_id, no_mentions}};
 
 mod controls;
 pub(super) use controls::PREFIX;
@@ -123,19 +123,18 @@ fn same_controls(actual: &Value, expected: &Value) -> bool {
     buttons(actual) == buttons(expected)
 }
 
-fn permissions(guild: &str, account: &str, owner: &str) -> Value {
+fn permissions(guild: &str, account: &str, owner: &str) -> [Value; 3] {
     let view = Permissions::VIEW_CHANNEL;
     let access = (view | Permissions::SEND_MESSAGES | Permissions::READ_MESSAGE_HISTORY | Permissions::EMBED_LINKS).bits().to_string();
-    json!([
-        {"id":guild,"type":0,"allow":"0","deny":view.bits().to_string()},
-        {"id":account,"type":1,"allow":access,"deny":"0"},
-        {"id":owner,"type":1,"allow":access,"deny":"0"}
-    ])
+    [
+        json!({"id":guild,"type":0,"allow":"0","deny":view.bits().to_string()}),
+        json!({"id":account,"type":1,"allow":access,"deny":"0"}),
+        json!({"id":owner,"type":1,"allow":access,"deny":"0"}),
+    ]
 }
 
-fn private(channel: &Value, expected: &Value) -> bool {
+fn private(channel: &Value, expected: &[Value]) -> bool {
     let Some(actual) = channel["permission_overwrites"].as_array() else { return false };
-    let expected = expected.as_array().expect("fixed dashboard permission array");
     actual.len() == expected.len() && expected.iter().all(|entry| actual.contains(entry))
 }
 
@@ -217,15 +216,16 @@ impl State {
         let Some(old) = &saved.retired else { return Ok(()) };
         let channel = saved.channel.as_deref().ok_or_else(metadata)?;
         if !snowflake(old) || saved.message.as_ref() == Some(old) { return Err(metadata()); }
-        let path = format!("channels/{channel}/messages/{old}");
+        let channel_id = discord_id(channel)?;
+        let message_id = discord_id(old)?;
         // If a DELETE receipt was lost, first check that this exact board
         // still exists. Never remove other messages from the channel.
-        if let Lookup::Found(previous) = self.rest.lookup::<Value>(&path).await? {
+        if let Lookup::Found(previous) = self.rest.lookup::<Value>(self.rest.sdk.message(channel_id, message_id)).await? {
             if previous["id"] != *old || board(&previous, account, guild, channel).is_none() {
                 return Err(broken("Discord dashboard retirement could not verify the previous board"));
             }
             self.dashboard_active(cancel)?;
-            self.rest.empty(self.rest.request(Method::Delete, &path)).await?;
+            self.rest.trigger(self.rest.sdk.delete_message(channel_id, message_id)).await?;
         }
         saved.retired = None;
         self.save_dashboard(key, saved)
@@ -238,7 +238,7 @@ impl State {
         let overwrites = permissions(guild, account, &self.config.owner_id);
         let mut channel = if let Some(id) = saved.channel.as_deref() {
             if !snowflake(id) { return Err(metadata()); }
-            match self.rest.lookup::<Value>(&format!("channels/{id}")).await? {
+            match self.rest.lookup::<Value>(self.rest.sdk.channel(discord_id(id)?)).await? {
                 Lookup::Found(channel) if channel["id"] == id => Some(channel),
                 Lookup::Found(_) => return Err(broken("Discord dashboard channel identity changed")),
                 Lookup::Missing => {
@@ -250,7 +250,8 @@ impl State {
         } else { None };
         self.dashboard_active(cancel)?;
         if channel.is_none() {
-            let channels: Vec<Value> = self.rest.get(&format!("guilds/{guild}/channels")).await?;
+            let guild_id = discord_id(guild)?;
+            let channels: Vec<Value> = self.rest.model(self.rest.sdk.guild_channels(guild_id)).await?;
             let mut owned = channels.iter().filter(|channel| channel["topic"] == marker);
             channel = owned.next().cloned();
             if owned.next().is_some() { return Err(broken("More than one owned Discord dashboard channel exists")); }
@@ -264,7 +265,8 @@ impl State {
                 self.dashboard_active(cancel)?;
                 saved.creating_channel = true;
                 self.save_dashboard(key, saved)?;
-                channel = match self.rest.response(self.rest.request(Method::Post, &format!("guilds/{guild}/channels"))
+                let request = RequestBuilder::new(&Route::CreateChannel { guild_id: guild_id.get() });
+                channel = match self.rest.response(request
                     .json(&json!({"name":NAME,"type":0,"topic":marker,"permission_overwrites":overwrites}))).await
                 {
                     Ok(channel) => Some(channel),
@@ -289,7 +291,8 @@ impl State {
         if channel["name"] != NAME || channel["topic"] != marker || !private(&channel, &overwrites) {
             // The saved ID or exact marker proves ownership; never modify a same-name channel.
             self.dashboard_active(cancel)?;
-            channel = self.rest.response(self.rest.request(Method::Patch, &format!("channels/{id}"))
+            let request = RequestBuilder::new(&Route::UpdateChannel { channel_id: discord_id::<ChannelMarker>(&id)?.get() });
+            channel = self.rest.response(request
                 .json(&json!({"name":NAME,"topic":marker,"permission_overwrites":overwrites}))).await?;
             if channel["id"] != id || channel["guild_id"] != guild || channel["type"] != 0
                 || channel["name"] != NAME || channel["topic"] != marker || !private(&channel, &overwrites)
@@ -311,10 +314,11 @@ impl State {
             .map(|text| serde_json::from_str(&text).map_err(|_| metadata())).transpose()?.unwrap_or_default();
         let channel = self.dashboard_channel(guild, account, &key, &mut saved, cancel).await?;
         self.dashboard_active(cancel)?;
+        let channel_id = discord_id(&channel)?;
         // last_message_id can refer to a deleted message. Read the newest
         // visible one, normally the board itself.
         let newest = async || -> Effect<Option<Value>> {
-            let messages: Vec<Value> = self.rest.get(&format!("channels/{channel}/messages?limit=1")).await?;
+            let messages: Vec<Value> = self.rest.model(self.rest.sdk.channel_messages(channel_id).limit(1)).await?;
             Ok(messages.into_iter().next())
         };
         let newer_than = |latest: Option<Value>, id: &str| latest.is_some_and(|message|
@@ -326,7 +330,7 @@ impl State {
                 Some(message) if message["id"] == id => Lookup::Found(message),
                 other => {
                     move_to_end = newer_than(other, id);
-                    self.rest.lookup::<Value>(&format!("channels/{channel}/messages/{id}")).await?
+                    self.rest.lookup::<Value>(self.rest.sdk.message(channel_id, discord_id(id)?)).await?
                 }
             };
             match lookup {
@@ -344,7 +348,7 @@ impl State {
         } else { None };
         if message.is_none() {
             self.dashboard_active(cancel)?;
-            let history: Vec<Value> = self.rest.get(&format!("channels/{channel}/messages?limit=100")).await?;
+            let history: Vec<Value> = self.rest.model(self.rest.sdk.channel_messages(channel_id).limit(100)).await?;
             let complete = history.len() < 100;
             let mut candidates = history.into_iter().filter(|message| {
                 saved.message.as_ref().is_none_or(|old| message["id"] != *old)
@@ -363,7 +367,7 @@ impl State {
                 // An unconfirmed move must not freeze the last verified board.
                 // Keep the pending receipt intact and only edit the known ID.
                 if !snowflake(id) { return Err(metadata()); }
-                let Lookup::Found(current) = self.rest.lookup::<Value>(&format!("channels/{channel}/messages/{id}")).await?
+                let Lookup::Found(current) = self.rest.lookup::<Value>(self.rest.sdk.message(channel_id, discord_id(id)?)).await?
                 else { return Err(broken("Discord dashboard move is awaiting reconciliation")) };
                 if current["id"] != id { return Err(broken("Discord dashboard message identity changed")); }
                 message = Some(current);
@@ -388,9 +392,8 @@ impl State {
             if cleanup.is_err() || saved.pending.is_some() || !move_to_end {
                 if matches(&message) { return cleanup; }
                 self.dashboard_active(cancel)?;
-                let receipt: Value = self.rest.response(self.rest.request(Method::Patch,
-                    &format!("channels/{channel}/messages/{}", saved.message.as_deref().ok_or_else(metadata)?))
-                    .json(&payload)).await?;
+                let message_id = discord_id(saved.message.as_deref().ok_or_else(metadata)?)?;
+                let receipt: Value = self.rest.response(self.rest.edit_message(channel_id, message_id).json(&payload)).await?;
                 if !matches(&receipt) || receipt["id"] != message["id"]
                 { return Err(broken("Discord dashboard edit receipt could not be verified")); }
                 return cleanup;
@@ -404,8 +407,7 @@ impl State {
         payload["nonce"] = json!(nonce);
         payload["enforce_nonce"] = json!(true);
         // Do not cancel this bounded POST or its receipt write during shutdown.
-        let receipt: Value = match self.rest.response(self.rest.request(Method::Post,
-            &format!("channels/{channel}/messages")).json(&payload)).await {
+        let receipt: Value = match self.rest.response(self.rest.message(channel_id).json(&payload)).await {
             Ok(receipt) => receipt,
             Err(error) => {
                 if error.certainty == "rejected" {

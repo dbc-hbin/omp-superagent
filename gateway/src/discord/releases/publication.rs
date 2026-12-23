@@ -1,9 +1,8 @@
-use std::{collections::HashMap, sync::{Arc, Mutex, atomic::Ordering}};
+use std::{collections::HashMap, sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering}};
 
-use twilight_http::request::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{adapter::EffectError, release::Target};
@@ -12,7 +11,7 @@ use super::{PREFIX, UPDATE, release_notice};
 use crate::discord::{
     Effect, State,
     model::{Channel, RemoteMessage, Route, snowflake},
-    rest::{broken, no_mentions},
+    rest::{broken, discord_id, no_mentions},
 };
 
 pub(super) enum NoticeDelivery {
@@ -21,37 +20,39 @@ pub(super) enum NoticeDelivery {
 }
 
 #[derive(Default)]
-pub(super) struct Publications(Mutex<HashMap<String, watch::Receiver<()>>>);
+pub(super) struct Publications(Mutex<HashMap<String, CancellationToken>>);
 
 struct Publishing<'a> {
     publications: &'a Publications,
     control: &'a str,
-    _pending: watch::Sender<()>,
 }
 
 impl Drop for Publishing<'_> {
     fn drop(&mut self) {
-        self.publications.0.lock().unwrap().remove(self.control);
+        let pending = self.publications.current().remove(self.control);
+        if let Some(pending) = pending { pending.cancel(); }
     }
 }
 
 impl Publications {
+    fn current(&self) -> MutexGuard<'_, HashMap<String, CancellationToken>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn begin<'a>(&'a self, control: &'a str) -> Effect<Publishing<'a>> {
-        let mut current = self.0.lock().unwrap();
+        let mut current = self.current();
         if current.contains_key(control) {
             return Err(broken("Discord release control is already publishing"));
         }
-        let (pending, receiver) = watch::channel(());
-        current.insert(control.to_owned(), receiver);
-        Ok(Publishing { publications: self, control, _pending: pending })
+        current.insert(control.to_owned(), CancellationToken::new());
+        Ok(Publishing { publications: self, control })
     }
 
     pub(super) async fn wait(&self, control: &str) {
-        let pending = self.0.lock().unwrap().get(control).cloned();
-        if let Some(mut pending) = pending {
-            // Closure only means the POST/publication attempt finished. The
-            // click still needs the verified offer in the durable store.
-            let _ = pending.changed().await;
+        let pending = self.current().get(control).cloned();
+        if let Some(pending) = pending {
+            // Completion only ends the wait. The click still needs the durable offer.
+            pending.cancelled().await;
         }
     }
 }
@@ -103,8 +104,8 @@ impl State {
             .await.map_err(|_| metadata())?.is_some() { return Ok(()); }
         let state = Arc::clone(self);
         let channel: Channel = self.track_release_post(async move {
-            state.rest.response(state.rest.request(Method::Post, "users/@me/channels")
-                .json(&json!({"recipient_id": state.config.owner_id}))).await
+            let owner = discord_id(&state.config.owner_id)?;
+            state.rest.model(state.rest.sdk.create_private_channel(owner)).await
         }).await?;
         let route = self.release_dm(&channel).ok_or_else(|| broken("Discord did not verify the owner's DM"))?;
         self.remember_channel(channel).await;
@@ -116,6 +117,7 @@ impl State {
         let attempt = Uuid::new_v4().simple().to_string();
         let control = format!("{PREFIX}{}:{attempt}", release.version);
         let opt_in = self.config.release_updates;
+        let channel = discord_id(&route.channel_id)?;
         let mut payload = json!({"content": release_notice(&release, opt_in), "allowed_mentions": no_mentions()});
         if opt_in {
             payload["components"] = json!([{"type":1,"components":[{
@@ -134,9 +136,7 @@ impl State {
                 return Ok(NoticeDelivery::Suppressed);
             }
             let _publishing = if opt_in { Some(state.releases.publications.begin(&control)?) } else { None };
-            let remote: RemoteMessage = state.rest.response(state.rest.request(
-                Method::Post, &format!("channels/{}/messages", route.channel_id),
-            ).json(&payload)).await?;
+            let remote: RemoteMessage = state.rest.response(state.rest.message(channel).json(&payload)).await?;
             if !remote.belongs(&route) || !remote.author.bot || !snowflake(&remote.id) || remote.guild_id.is_some() {
                 return Err(broken("Discord release notification has no verified DM receipt"));
             }

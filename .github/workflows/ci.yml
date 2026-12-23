@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+  schedule:
+    - cron: '23 */6 * * *'
   push:
     branches: [main]
     tags: ["v*"]
@@ -19,39 +21,96 @@ env:
   RUST_VERSION: '1.99.1'
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'schedule' && 'sdk-schedule' || github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  test:
-    name: Essential tests
+  prepare:
+    name: Select OMP SDK
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      omp: ${{ steps.versions.outputs.omp }}
+      omp: ${{ steps.sdk.outputs.omp }}
+      changed: ${{ steps.sdk.outputs.changed }}
+      test: ${{ steps.sdk.outputs.test }}
       superkit: ${{ steps.versions.outputs.superkit }}
       superkit_sha256: ${{ steps.versions.outputs.superkit_sha256 }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - name: Resolve the shared OMP and Superkit pair
-        id: versions
+      - name: Select the latest stable OMP and pin the SDK
+        id: sdk
         env:
           GH_TOKEN: ${{ github.token }}
-          OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: ${{ github.token }}
         run: |
           omp=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
-          unset GH_TOKEN
-          if [[ ! $omp =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Expected an exact stable OMP tag; got '$omp'." >&2
-            exit 1
+          options=()
+          if [[ $GITHUB_REF_TYPE != tag ]]; then options+=(--update); fi
+          bun --no-env-file scripts/omp-sdk.ts "$omp" "${options[@]}"
+          echo "omp=$omp" >> "$GITHUB_OUTPUT"
+          if ! git diff --quiet -- package.json bun.lock; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          elif [[ $GITHUB_EVENT_NAME == schedule ]]; then
+            exit 0
+          elif [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/heads/main ]]; then
+            # Only a real tag run on this commit can take over main's tests.
+            if release=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&head_sha=$GITHUB_SHA" \
+              --jq '.workflow_runs[] | select(.head_branch | test("^v[0-9]+[.][0-9]+[.][0-9]+$")) | select(.status == "queued" or .status == "in_progress" or .conclusion == "success") | .html_url'); then
+              if [[ -n $release ]]; then
+                echo "Release CI covers $GITHUB_SHA: $release"
+                exit 0
+              fi
+            else
+              echo '::warning::Could not confirm a release run; keeping main tests.'
+            fi
           fi
+          echo 'test=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.sdk.outputs.changed == 'true'
+        with:
+          name: omp-sdk
+          path: |
+            package.json
+            bun.lock
+          if-no-files-found: error
+      - name: Pin Superkit for source and package verification
+        if: steps.sdk.outputs.test == 'true'
+        id: versions
+        env:
+          OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
           release=$(bun --no-env-file scripts/prepare-super.ts --release)
           superkit=$(jq -er .tag <<< "$release")
           digest=$(jq -er .sha256 <<< "$release")
-          printf 'omp=%s\nsuperkit=%s\nsuperkit_sha256=%s\n' "$omp" "$superkit" "$digest" >> "$GITHUB_OUTPUT"
+          printf 'superkit=%s\nsuperkit_sha256=%s\n' "$superkit" "$digest" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Essential tests
+    needs: prepare
+    if: needs.prepare.outputs.test == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: needs.prepare.outputs.changed == 'true'
+        with:
+          name: omp-sdk
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
       - name: Select Rust toolchain and check CMake
         run: |
           rustup default "$RUST_VERSION"
@@ -62,23 +121,53 @@ jobs:
           workspaces: |
             host-owner
             gateway
-          shared-key: source-test-${{ hashFiles('scripts/build-host-owner.ts', '.cargo/config.toml') }}
+          shared-key: source-test-nodebug-${{ hashFiles('scripts/build-host-owner.ts', '.cargo/config.toml') }}
           env-vars: ImageOS ImageVersion
           cache-bin: "false"
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Test the selected OMP and Superkit pair
         env:
-          OMP_TAG: ${{ steps.versions.outputs.omp }}
-          OMP_SUPERAGENT_SUPERKIT_TEST_TAG: ${{ steps.versions.outputs.superkit }}
-          OMP_SUPERAGENT_SUPERKIT_TEST_SHA256: ${{ steps.versions.outputs.superkit_sha256 }}
+          OMP_TAG: ${{ needs.prepare.outputs.omp }}
+          OMP_SUPERAGENT_SUPERKIT_TEST_TAG: ${{ needs.prepare.outputs.superkit }}
+          OMP_SUPERAGENT_SUPERKIT_TEST_SHA256: ${{ needs.prepare.outputs.superkit_sha256 }}
           OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: ${{ github.token }}
         run: |
           bash scripts/test-omp.sh "$OMP_TAG"
 
+  sync-sdk:
+    name: Commit the verified OMP SDK
+    needs: [prepare, test]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'schedule') &&
+      needs.prepare.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: omp-sdk
+      - name: Fast-forward only the tested main revision
+        env:
+          OMP_TAG: ${{ needs.prepare.outputs.omp }}
+        run: |
+          git fetch --no-tags origin main
+          if [[ $(git rev-parse FETCH_HEAD) != "$GITHUB_SHA" ]]; then
+            echo 'main has advanced; leave the update to the newer run.'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- package.json bun.lock
+          git commit -m "Update OMP SDK to $OMP_TAG"
+          git push origin HEAD:refs/heads/main
+
   build-native:
     name: Build Host owner and Gateway (${{ matrix.platform }})
     if: github.ref_type == 'tag'
-    needs: test
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -150,7 +239,7 @@ jobs:
 
   package:
     name: Package and verify release
-    needs: [test, build-native]
+    needs: [prepare, test, build-native]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -175,8 +264,8 @@ jobs:
         env:
           NATIVE_PLATFORM: linux-x64
           OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: ${{ github.token }}
-          OMP_SUPERAGENT_SUPERKIT_TEST_TAG: ${{ needs.test.outputs.superkit }}
-          OMP_SUPERAGENT_SUPERKIT_TEST_SHA256: ${{ needs.test.outputs.superkit_sha256 }}
+          OMP_SUPERAGENT_SUPERKIT_TEST_TAG: ${{ needs.prepare.outputs.superkit }}
+          OMP_SUPERAGENT_SUPERKIT_TEST_SHA256: ${{ needs.prepare.outputs.superkit_sha256 }}
         run: |
           test "$(bun --no-env-file -p '`${process.platform}-${process.arch}`')" = "$NATIVE_PLATFORM"
           if command -v omp >/dev/null; then

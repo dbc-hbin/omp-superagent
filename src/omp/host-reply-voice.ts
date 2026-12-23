@@ -2,10 +2,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { AgentSession, ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { isUserAuthoredMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { isSessionSettled } from "@oh-my-pi/pi-coding-agent/session/session-settle";
+import { textContent } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
 import type { Frame } from "./host-protocol";
 import { renderReplyVoice } from "./soul";
 
-type Message = AgentSession["messages"][number];
 type StagedVoice = { readonly token: string; readonly digest: string; readonly voice: string };
 type Binding = StagedVoice & { readonly phase: "staged" | "input" | "submitted" };
 type Submission = {
@@ -17,9 +18,6 @@ const wirePrefix = "\0omp-superagent-reply-voice:";
 const rpcPromptOptions = new Set(["images", "streamingBehavior", "onPromptAdmitted", "onPromptQueued", "throwOnDrop"]);
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
-const messageText = (message: Extract<Message, { role: "user" }>) =>
-  typeof message.content === "string" ? message.content
-    : message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("");
 
 /** Project into the root's provider call, not its stored or effective session prompt. */
 export function installReplyVoice(pi: ExtensionAPI, session: AgentSession, claim: (token: string) => Promise<boolean>,
@@ -29,8 +27,7 @@ export function installReplyVoice(pi: ExtensionAPI, session: AgentSession, claim
       || typeof session.prompt !== "function" || typeof session.addDisposer !== "function"
       || typeof session.subscribeRunState !== "function" || !runner || typeof runner.emitInput !== "function") return;
   const sameSession = () => session.sessionId === sessionId && session.sessionFile === sessionFile && !session.isDisposed;
-  const idle = () => sameSession() && !session.isRunActive && !session.isBusyForSnapshot
-    && !session.hasAdmittedSubmission && !session.hasPostPromptWork && session.queuedMessageCount === 0;
+  const idle = () => sameSession() && isSessionSettled(session) && !session.isBusyForSnapshot && !session.hasPostPromptWork;
   const scope = new AsyncLocalStorage<Submission>();
   let binding: Binding | undefined;
   let runVoice: StagedVoice | undefined;
@@ -139,7 +136,7 @@ export function installReplyVoice(pi: ExtensionAPI, session: AgentSession, claim
     const previousUser = agent.state.messages.findLast(isUserAuthoredMessage);
     const previousIndex = previousUser ? context.messages.lastIndexOf(previousUser) : -1;
     const firstUser = context.messages.find((message, index) => index > previousIndex && isUserAuthoredMessage(message));
-    if (firstUser?.role !== "user" || digest(messageText(firstUser)) !== submission.prepared) {
+    if (firstUser?.role !== "user" || digest(textContent(firstUser.content)) !== submission.prepared) {
       clear(submission.token);
       return;
     }

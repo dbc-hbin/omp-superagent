@@ -4,6 +4,8 @@ import * as net from "node:net";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { errorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import { Value } from "@sinclair/typebox/value";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { UnitScope, UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
@@ -1025,7 +1027,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
             : { type: "response", command: command.type, id: command.id, success: true, data });
         }, error => {
           channel.send({ type: "response", command: command.type, id: command.id, success: false,
-            error: error instanceof Error ? error.message : String(error) });
+            error: errorMessage(error) });
         });
       });
       channel.send({ type: "ready" });
@@ -1039,6 +1041,6 @@ export default function hostExtension(pi: ExtensionAPI): void {
   pi.on("session_shutdown", async () => {
     if (!context || context.agent.kind !== "main") return;
     server?.close();
-    await fs.unlink(socketPath).catch(error => { if (error.code !== "ENOENT") throw error; });
+    await fs.unlink(socketPath).catch(error => { if (!isEnoent(error)) throw error; });
   });
 }

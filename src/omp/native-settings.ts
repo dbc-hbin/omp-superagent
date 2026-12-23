@@ -1,4 +1,4 @@
-import { lstat, realpath, stat } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { settingsCapability, type Settings as DiscoveredSettings } from "@oh-my-pi/pi-coding-agent/capability/settings";
@@ -7,27 +7,19 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadCapability } from "@oh-my-pi/pi-coding-agent/discovery";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { isEnoent, pathExists } from "@oh-my-pi/pi-utils";
 import { getAgentDbPath, getProjectAgentDir, MAIN_CONFIG_FILENAMES, normalizePathForComparison } from "@oh-my-pi/pi-utils/dirs";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { expandTilde } from "@oh-my-pi/pi-utils/path";
 import { IsStandardObject as isRecord } from "@sinclair/typebox/value";
 
-async function isPresent(path: string): Promise<boolean> {
-  try { await stat(path); return true; }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
-  }
-}
-
 /** A read-only native load deliberately cannot settle unmigrated global storage. */
 export async function hasUnresolvedNativeLegacy(agentDir: string): Promise<boolean> {
   for (const filename of MAIN_CONFIG_FILENAMES) {
-    if (await isPresent(join(agentDir, filename))) return false;
+    if (await pathExists(join(agentDir, filename))) return false;
   }
   return (await Promise.all([
-    isPresent(join(agentDir, "settings.json")), isPresent(getAgentDbPath(agentDir)),
+    pathExists(join(agentDir, "settings.json")), pathExists(getAgentDbPath(agentDir)),
   ])).some(Boolean);
 }
 
@@ -121,15 +113,15 @@ export async function editNativeGlobalConfig(settings: Settings, edits: readonly
       const global = actual.getGlobalSettings();
       return edits.map(edit => {
         const path = edit.path.split(".");
+        const [section, name] = path;
         if (edit.ifMissing) {
-          const name = path[1]!;
           if (Object.hasOwn(isRecord(global.modelPresets) ? global.modelPresets : {}, name) ||
               actual.getOwnedModelPreset(name) ||
               [actual.mirrorState().overrides, actual.mirrorState().configOverlay].some(layer =>
                 isRecord(layer.modelPresets) && Object.hasOwn(layer.modelPresets, name))) return false;
         } else if (!Bun.deepEquals(valueAt(global, path), valueAt(baseline, path))) return false;
-        if (path[0] === "modelPresets") {
-          actual.writeEntry(cfgModelPresets, path[1]!, edit.value);
+        if (section === "modelPresets") {
+          actual.writeEntry(cfgModelPresets, name, edit.value);
         } else if (edit.path === "modelRoles.default") {
           actual.writeEntry(cfgModelRoles, "default", edit.value);
         } else {

@@ -183,7 +183,7 @@ impl Inner {
         &self, route: &Route, filename: String, bytes: Vec<u8>, proof: ReceiptProof,
     ) -> Result<String, EffectError> {
         let mut args = json!({
-            "file":BASE64_STANDARD.encode(bytes), "filename":filename, "title":filename, "channel_id":route.channel_id,
+            "file":BASE64_STANDARD.encode(bytes), "filename":filename, "channel_id":route.channel_id,
         });
         if let Some(root) = &route.thread_id {
             args["thread_ts"] = json!(root);

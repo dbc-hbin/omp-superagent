@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
+import { errorMessage, toError } from "@oh-my-pi/pi-utils/type-guards";
 import type { ContentBlock } from "@agentclientprotocol/sdk";
 import { withTimeout } from "@oh-my-pi/pi-utils/async";
+import { tryParseJson } from "@oh-my-pi/pi-utils/json";
 import { AgySession, type AgyOpenOptions, type AgyPermission, type AgyPromptResult } from "../engines/agy";
 import type { Approval, HeadModelChange, InputRecord, LaneModel, RuntimeState, StorePort } from "../contracts";
 import type { AgyMemory } from "../omp/agy-memory";
@@ -147,7 +149,7 @@ export class AgyRuntime {
           imported++;
         } catch (error) {
           this.store.setMeta(record.key, JSON.stringify({ state: "uncertain", observationId, at }));
-          this.report(error);
+          this.report(toError(error));
         }
       }
       const pending = (records.length === limit || revision !== (this.store.getMeta("agy:memory:revision") ?? "0"))
@@ -157,7 +159,7 @@ export class AgyRuntime {
       this.memoryStatus(revision, pending ? "pending" : undefined, imported, pending);
     })().catch(error => {
       this.memoryRetryAt = Date.now() + 5_000;
-      this.memoryStatus(revision, "unavailable", 0, true, error instanceof Error ? error.message : String(error));
+      this.memoryStatus(revision, "unavailable", 0, true, errorMessage(error));
       this.report(error);
     }).finally(() => {
       this.memorySync = undefined;
@@ -264,12 +266,10 @@ export class AgyRuntime {
   }
 
   private configurationIntent(id: string): [string, number, string, string] | null {
-    try {
-      const intent: unknown = JSON.parse(this.store.getMeta(configHold(id)) ?? "null");
-      return Array.isArray(intent) && intent.length === 4 && typeof intent[0] === "string" && !!intent[0]
-        && typeof intent[1] === "number" && typeof intent[2] === "string" && typeof intent[3] === "string"
-        ? intent as [string, number, string, string] : null;
-    } catch { return null; }
+    const intent = tryParseJson(this.store.getMeta(configHold(id)) ?? "null");
+    return Array.isArray(intent) && intent.length === 4 && typeof intent[0] === "string" && !!intent[0]
+      && typeof intent[1] === "number" && typeof intent[2] === "string" && typeof intent[3] === "string"
+      ? [intent[0], intent[1], intent[2], intent[3]] : null;
   }
 
   private reconcileConfiguration(live: AgyLive): void {
@@ -372,13 +372,11 @@ export class AgyRuntime {
     let headModel: HeadModelChange | undefined;
     const headSucceeded = !cancelled && result.stopReason === "end_turn" && live.id === "main" && this.activeSource(owner);
     if (headSucceeded) {
-      try {
-        const intent = JSON.parse(this.store.getMeta(`head:model-request:${owner.id}`) ?? "null");
-        if (intent?.model?.provider === "agy" && typeof intent.model.id === "string" && intent.model.id
-          && typeof intent.sourceId === "string" && this.store.ownerSource(intent.sourceId)?.id === intent.sourceId
-          && cohort.some(({ input }) => input.id === intent.sourceId
-            && (this.activeSource(input) || this.store.input(input.id)?.state === "done"))) headModel = intent;
-      } catch { /* A malformed model request cannot authorize a configuration change. */ }
+      const intent = tryParseJson<HeadModelChange>(this.store.getMeta(`head:model-request:${owner.id}`) ?? "null");
+      if (intent?.model?.provider === "agy" && typeof intent.model.id === "string" && intent.model.id
+        && typeof intent.sourceId === "string" && this.store.ownerSource(intent.sourceId)?.id === intent.sourceId
+        && cohort.some(({ input }) => input.id === intent.sourceId
+          && (this.activeSource(input) || this.store.input(input.id)?.state === "done"))) headModel = intent;
     }
     const headFollowups: string[] = [];
     const sharedAnswer = live.id === "main" && (owner.route.platform === "discord" || owner.route.platform === "slack")
@@ -456,13 +454,13 @@ export class AgyRuntime {
     if (!live) return;
     if (gracefulOnly && (live.input || live.admitted.size || live.driver.busy || live.cancelling))
       throw new Error("Cannot close a busy AGY session for update");
-    let failure: unknown;
+    let failure: Error | undefined;
     try { if (live.input || live.driver.busy) await this.cancel(id); }
-    catch (error) { failure = error; }
+    catch (error) { failure = toError(error); }
     // A timeout does not bring the ACP connection back. Keep the slot until
     // confirmed exit but withdraw readiness before the driver starts closing.
     live.closing = true;
-    try { await live.driver.close(gracefulOnly); } catch (error) { failure ??= error; }
+    try { await live.driver.close(gracefulOnly); } catch (error) { failure ??= toError(error); }
     await withTimeout(live.driver.exited, 1_000, "AGY child process closure is unconfirmed");
     this.unload(live);
     if (failure && gracefulOnly) throw failure;
@@ -490,8 +488,8 @@ export class AgyRuntime {
     await Promise.allSettled([...this.opening.values()]);
     const results = await Promise.allSettled([...this.live.keys()].map(id => this.close(id, gracefulOnly)));
     const failures = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
-    try { await this.memorySync; } catch (error) { failures.push(error); }
-    try { await this.adapters.agyMemory?.close(); } catch (error) { failures.push(error); }
+    try { await this.memorySync; } catch (error) { failures.push(toError(error)); }
+    try { await this.adapters.agyMemory?.close(); } catch (error) { failures.push(toError(error)); }
     if (failures.length) throw new AggregateError(failures, "AGY process shutdown was not confirmed");
   }
 }

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
+import { asRecord, errorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import type { Config } from "../config/config";
 import type { LaneModel, StorePort } from "../contracts";
 import { codingModels, isLaneModel, sameLaneModel } from "../lane/lane-models";
@@ -35,11 +36,26 @@ export interface CoordinatorNative {
 interface NativeHeadModels {
   current: LaneModel | null;
   models: NativeModel[];
-  resolutions?: { selector: string; model: NativeModel | null }[];
+  resolutions?: { selector: string; model: LaneModel | null }[];
 }
 
-const object = (value: unknown): Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+function isNativeModel(value: unknown): value is NativeModel {
+  const model = asRecord(value);
+  const cost = asRecord(model?.cost);
+  return !!model && isLaneModel(model) && typeof asRecord(model.identity)?.class === "string"
+    && typeof model.name === "string" && typeof model.api === "string" && typeof model.baseUrl === "string"
+    && typeof model.reasoning === "boolean" && Array.isArray(model.input)
+    && model.input.every(kind => kind === "text" || kind === "image" || kind === "audio")
+    && typeof cost?.input === "number" && typeof cost.output === "number"
+    && typeof cost.cacheRead === "number" && typeof cost.cacheWrite === "number"
+    && (model.contextWindow === null || typeof model.contextWindow === "number")
+    && (model.maxTokens === null || typeof model.maxTokens === "number");
+}
+
+function isModelResolution(value: unknown): value is { selector: string; model: LaneModel | null } {
+  const item = asRecord(value);
+  return typeof item?.selector === "string" && (item.model === null || isLaneModel(item.model));
+}
 
 /** Own native settings and catalog access without starting a second OMP conversation. */
 export async function createCoordinatorNative(config: Config, store: Pick<StorePort, "getMeta" | "setMeta">,
@@ -88,15 +104,17 @@ export async function createCoordinatorNative(config: Config, store: Pick<StoreP
           }).model ?? null,
         })) } : {}) };
       }
-      const snapshot = object(await head.service("models", selectors ? { selectors } : {}));
+      const snapshot = asRecord(await head.service("models", selectors ? { selectors } : {}));
       if (!owns(head)) throw new Error("Native HEAD ownership changed while reading models");
-      if (typeof snapshot.agentDir !== "string" || resolve(snapshot.agentDir) !== resolve(launch.launchAgentDir)
+      if (typeof snapshot?.agentDir !== "string" || resolve(snapshot.agentDir) !== resolve(launch.launchAgentDir)
         || typeof snapshot.cwd !== "string" || resolve(snapshot.cwd) !== resolve(config.headCwd))
         throw new Error("Native HEAD models belong to a different settings scope");
-      if (!Array.isArray(snapshot.models) || !snapshot.models.every(isLaneModel)
-        || snapshot.current !== null && !isLaneModel(snapshot.current))
+      const { current, models, resolutions } = snapshot;
+      if (!Array.isArray(models) || !models.every(isNativeModel)
+        || current !== null && !isLaneModel(current)
+        || resolutions !== undefined && (!Array.isArray(resolutions) || !resolutions.every(isModelResolution)))
         throw new Error("Native HEAD returned an invalid model catalog");
-      return snapshot as unknown as NativeHeadModels;
+      return { current, models, resolutions };
     };
     const availableModels = async () => (await modelSnapshot()).models;
     const presets = new NativePresetManager(settings, availableModels, provider => registry.hasConcreteAuth(provider));
@@ -112,7 +130,7 @@ export async function createCoordinatorNative(config: Config, store: Pick<StoreP
             const resolved = await presets.resolve(selector.slice("preset:".length));
             return { selector, preset: resolved.preset, model: available.find(candidate => sameLaneModel(candidate, resolved.model)) ?? null };
           } catch (error) {
-            return { selector, model: null, error: error instanceof Error ? error.message : String(error) };
+            return { selector, model: null, error: errorMessage(error) };
           }
         }
         const resolved = snapshot.resolutions?.find(item => item.selector === selector)?.model;
@@ -131,14 +149,14 @@ export async function createCoordinatorNative(config: Config, store: Pick<StoreP
     const syncWorkerMemory = createWorkerMemorySync(store, async () => {
       const head = options.head();
       if (closed || !head) return null;
-      const status = object(await head.service("memory_status"));
-      if (!owns(head) || status.backend !== "mnemopi" || status.active !== true || status.writable !== true) return null;
+      const status = asRecord(await head.service("memory_status"));
+      if (!owns(head) || status?.backend !== "mnemopi" || status.active !== true || status.writable !== true) return null;
       return {
         current: () => owns(head),
         async remember(text, metadata) {
           if (!owns(head)) throw new Error("Native HEAD ownership changed before memory transfer");
-          const result = object(await head.service("memory_remember", { text, metadata }));
-          if (!owns(head) || typeof result.memoryId !== "string" || !result.memoryId)
+          const result = asRecord(await head.service("memory_remember", { text, metadata }));
+          if (!owns(head) || typeof result?.memoryId !== "string" || !result.memoryId)
             throw new Error("Native memory transfer acknowledgement is unavailable");
           return result.memoryId;
         },

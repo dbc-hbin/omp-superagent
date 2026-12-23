@@ -29,19 +29,19 @@ const env = {
 };
 console.log(`CI: Bun ${Bun.version}; Superkit ${superkit}`);
 const bun = [process.execPath, "--no-env-file"];
-const commands = [
-  [...bun, "run", "check"],
-  ["cargo", "test", "--locked", "--manifest-path", "host-owner/Cargo.toml"],
-  // Cargo's default test targets build the Gateway examples used by the Bun fixtures.
-  ["cargo", "test", "--locked", "--manifest-path", "gateway/Cargo.toml"],
-  [...bun, "test", "--parallel=2", "test"],
-];
-for (const command of commands) {
-  const child = Bun.spawn(command, {
-    cwd: root,
-    env,
-    stdin: "ignore", stdout: "inherit", stderr: "inherit",
-  });
-  const code = await child.exited;
-  if (code !== 0) { process.exitCode = code; break; }
+const gateway = ["cargo", "test", "--locked", "--manifest-path", "gateway/Cargo.toml"];
+function run(argv: string[]) {
+  return Bun.spawn(argv, {
+    cwd: root, env, stdin: "ignore", stdout: "inherit", stderr: "inherit",
+  }).exited;
+}
+
+// Cargo's default test targets include the Gateway examples used by the Bun fixtures.
+const failure = await run([...bun, "run", "check"])
+  || await run(["cargo", "test", "--locked", "--manifest-path", "host-owner/Cargo.toml"])
+  || await run([...gateway, "--no-run"]);
+if (failure) process.exitCode = failure;
+else {
+  const [rust, tests] = await Promise.all([run(gateway), run([...bun, "test", "--parallel=2", "test"])]);
+  process.exitCode = rust || tests;
 }

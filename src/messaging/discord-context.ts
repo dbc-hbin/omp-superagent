@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { physicalRoute, physicalRouteKey, type DiscordPurposeNote, type DiscordPurposeRequest, type Route, type StorePort } from "../contracts";
@@ -30,17 +31,13 @@ const stateSchema = Type.Object({
   }, { additionalProperties: false })),
 }, { additionalProperties: false });
 
-function record(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
 /** Parse the local IPC/tool boundary without accepting extra route selectors. */
 export function discordPurposeRequest(value: unknown): DiscordPurposeRequest {
   const reject = () => new DeliveryError("Invalid Discord purpose request", "rejected");
-  if (!record(value)) throw reject();
+  if (!isRecord(value)) throw reject();
   const data = value;
   if (typeof data.sourceId !== "string" || !data.sourceId.trim() || data.sourceId.length > 1000 ||
-    !record(data.route)) throw reject();
+    !isRecord(data.route)) throw reject();
   const route = data.route;
   if (route.platform !== "discord" || typeof route.accountId !== "string" || !route.accountId ||
     typeof route.authorityId !== "string" || !route.authorityId || typeof route.channelId !== "string" || !route.channelId ||

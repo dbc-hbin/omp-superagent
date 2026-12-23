@@ -1,6 +1,7 @@
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use twilight_model::id::{Id, marker::UserMarker};
 
 use crate::store::{self, discord_peers::{Decision, PeerRequest, allowed_at}};
 
@@ -8,7 +9,7 @@ use super::{
     Effect, State,
     model::{Interaction, Message, Route, User, snowflake, snowflake_time},
     responses::Callback,
-    rest::{broken, no_mentions},
+    rest::{broken, discord_id, no_mentions},
 };
 
 pub(super) const PREFIX: &str = "sa-peer:";
@@ -23,11 +24,11 @@ fn route_scope(route: &Route) -> Option<String> {
     Some(scope(&route.account_id, &route.authority_id, route.guild_id.as_deref()?, route.destination()))
 }
 
-fn bot_id(text: &str) -> Option<&str> {
+fn bot_id(text: &str) -> Option<(&str, Id<UserMarker>)> {
     let text = store::js_trim(text);
     let id = text.strip_prefix("<@").and_then(|mention| mention.strip_suffix('>'))
         .map(|id| id.strip_prefix('!').unwrap_or(id)).unwrap_or(text);
-    snowflake(id).then_some(id)
+    Some((id, discord_id(id).ok()?))
 }
 
 /// The peer grant and the admission receipt share the same SQLite transaction.
@@ -66,10 +67,11 @@ impl State {
         let (allow, input) = argument.split_once(store::js_whitespace)
             .filter(|(verb, _)| *verb == "remove")
             .map_or((true, argument), |(_, input)| (false, input));
-        let Some(bot) = bot_id(input).filter(|id| *id != route.account_id && *id != route.authority_id) else {
+        let Some((bot, user_id)) = bot_id(input).filter(|(id, _)| *id != route.account_id && *id != route.authority_id) else {
             return self.rest.ephemeral(interaction, "Enter another bot’s Discord mention or user ID in /collab text. To revoke access, enter `remove BOT_ID`.").await;
         };
-        if allow && !self.rest.get::<User>(&format!("users/{bot}")).await.is_ok_and(|user| user.bot && user.id == bot) {
+        if allow && !self.rest.model::<User>(self.rest.sdk.user(user_id)).await
+            .is_ok_and(|user| user.bot && user.id == bot) {
             return self.rest.ephemeral(interaction, "Could not verify that ID as a Discord bot. Check the bot’s user ID and try /collab again.").await;
         }
         let id = interaction.id.parse::<u64>().map_err(|_| broken("Invalid Discord collaboration request ID"))?;

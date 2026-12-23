@@ -5,20 +5,30 @@ import { collectPendingToolCalls, hasRestorableTurn } from "@oh-my-pi/pi-coding-
 import { isUserRequestEntry, transcriptEntryMessage, userTurnDraft, type TranscriptEntryLike } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
 import { isUserWrittenPrompt } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
-
-const object = (value: unknown): Record<string, unknown> =>
-  value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
+import { asRecord } from "@oh-my-pi/pi-utils/type-guards";
 
 export const nativePromptDigest = (text: string): string =>
   createHash("sha256").update(text).digest("hex").slice(0, 24);
 
+function isJournalEntry(value: unknown): value is SessionEntry {
+  const entry = asRecord(value);
+  if (typeof entry?.id !== "string" || typeof entry.timestamp !== "string"
+    || entry.parentId !== null && typeof entry.parentId !== "string"
+    || entry.activeLeafId != null && typeof entry.activeLeafId !== "string") return false;
+  if (entry.type === "message") {
+    const message = asRecord(entry.message);
+    return typeof message?.role === "string" && (message.role !== "assistant" || Array.isArray(message.content));
+  }
+  if (entry.type === "custom" || entry.type === "custom_message") return typeof entry.customType === "string";
+  return typeof entry.type === "string" && entry.type !== "session";
+}
+
 /** OMP owns active-leaf, reset, compaction and branch interpretation. */
 export function nativeBranch(values: readonly unknown[]): readonly SessionEntry[] {
-  const entries = values.map(object).filter(entry => entry.type !== "session");
-  if (entries.some(entry => typeof entry.id !== "string" || typeof entry.type !== "string"
-    || entry.type === "message" && typeof object(entry.message).role !== "string")) return [];
+  const entries = values.filter(entry => asRecord(entry)?.type !== "session");
+  if (!entries.every(isJournalEntry)) return [];
   const index = new SessionEntryIndex();
-  index.rebuild(entries as unknown as SessionEntry[]);
+  index.rebuild(entries);
   const branch = index.branchView();
   return branch.slice(branch.findLastIndex(entry => entry.type === "reset_boundary") + 1);
 }
@@ -37,7 +47,7 @@ export function nativeRequestDigest(entry: SessionEntry): string | undefined {
   if (headers[0]?.index !== 0) headers.sort((left, right) => right[1].length - left[1].length);
   const header = headers[0];
   if (!header || header.index !== 0 && headers[1]?.[1].length === header[1].length) return;
-  const body = raw.slice(header.index! + header[0].length);
+  const body = raw.slice(header.index + header[0].length);
   const close = "\n" + header[1];
   if (!body.includes(close + "\n") && !body.endsWith(close)) return;
   return nativePromptDigest(header[2]);
@@ -58,23 +68,16 @@ export function nativeRequestScope(values: readonly unknown[], owner: NativeRequ
   if (owner.cursor != null && cursor < 0) return null;
   const suffix = branch.slice(cursor + 1);
   const digest = /^sg-([a-f0-9]{24})-/.exec(owner.requestId)?.[1];
-  const matches = suffix.map((entry, index) => writtenRequest(entry)
+  const matches = (entry: SessionEntry) => writtenRequest(entry)
     && (digest !== undefined && nativeRequestDigest(entry) === digest
       || owner.nativePromptDigest !== undefined
-        && nativePromptDigest(userTurnDraft(entry as TranscriptEntryLike) ?? "") === owner.nativePromptDigest) ? index : -1)
-    .filter(index => index >= 0);
-  if (matches.length !== 1) return null;
-  const start = matches[0]!;
+        && nativePromptDigest(userTurnDraft(entry as TranscriptEntryLike) ?? "") === owner.nativePromptDigest);
+  const start = suffix.findIndex(matches);
+  if (start < 0 || start !== suffix.findLastIndex(matches)) return null;
   const cohort = new Set((owner.requestIds ?? [owner.requestId]).map(id => /^sg-([a-f0-9]{24})-/.exec(id)?.[1]).filter(Boolean));
-  let end = suffix.length;
-  for (let index = start + 1; index < suffix.length; index++) {
-    const entry = suffix[index]!;
-    if (!writtenRequest(entry) || cohort.has(nativeRequestDigest(entry))) continue;
-    if (!options.historical) return null;
-    end = index;
-    break;
-  }
-  return suffix.slice(start, end);
+  const end = suffix.findIndex((entry, index) => index > start && writtenRequest(entry) && !cohort.has(nativeRequestDigest(entry)));
+  if (end < 0) return suffix.slice(start);
+  return options.historical ? suffix.slice(start, end) : null;
 }
 
 export interface NativeJournalOutcome {
@@ -94,7 +97,7 @@ export function nativeTerminalOutcome(entries: readonly SessionEntry[]): NativeJ
   if (entries.slice(entries.indexOf(terminal) + 1).some(isUserRequestEntry)) return null;
   const refusal = terminal.type === "custom" && terminal.customType === PROVIDER_REFUSAL_CUSTOM_TYPE;
   if (!refusal && hasRestorableTurn(entries)) return null;
-  const message = object(refusal ? terminal.data : terminal.type === "message" ? terminal.message : undefined);
+  const message = asRecord(refusal ? terminal.data : terminal.type === "message" ? terminal.message : undefined) ?? {};
   const reason = refusal ? "error" : message.stopReason;
   const status = reason === "stop" || reason === "length" ? "completed"
     : reason === "aborted" || reason === "error" ? reason : undefined;

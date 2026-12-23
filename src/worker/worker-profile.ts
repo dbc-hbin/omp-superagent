@@ -1,11 +1,11 @@
 import { Database } from "bun:sqlite";
 import { lstatSync, realpathSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
-import { resolveProfileEnv } from "@oh-my-pi/pi-utils/dirs";
+import { pathIsWithinLexical, resolveProfileEnv } from "@oh-my-pi/pi-utils/dirs";
 import { readWorkerFile } from "./worker-registration";
 import { assertNativeWorkerProjectEnvironment, assertWorkerWorkspaceStartup, workerDotenvFiles } from "./worker-project-startup";
 import { WorkerRefusal } from "./worker-request";
-import { trustedWorkerPath, workerCommandPath, workerInstallRoot, workerPathContains, type WorkerTrustRoots } from "./worker-trust";
+import { trustedWorkerPath, workerCommandPath, workerInstallRoot, type WorkerTrustRoots } from "./worker-trust";
 import type { WorkerPolicy } from "./worker-wire";
 import type { WorkerMemoryLaunch } from "./worker-memory-storage";
 
@@ -148,7 +148,7 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
   if (command.length !== 1 || executable === undefined)
     throw new WorkerRefusal("Worker startup requires one enrolled stock OMP executable, with no extra arguments");
   const home = trustedWorkerPath(source.HOME ?? "", repos, "directory");
-  const repo = directoryRoot ? undefined : policy.repos.filter(repo => workerPathContains(repo.cwd, cwd))
+  const repo = directoryRoot ? undefined : policy.repos.filter(repo => pathIsWithinLexical(repo.cwd, cwd))
     .sort((left, right) => right.cwd.length - left.cwd.length)[0];
   const trustedWorkspaceRoot = repo?.trustedCheckout ? repo.cwd : undefined;
   const nativeProfile = policy.nativeProfile === true && directoryRoot !== undefined;

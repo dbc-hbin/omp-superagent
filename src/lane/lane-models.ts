@@ -1,3 +1,4 @@
+import { formatModelString } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { LaneModel, LaneModelChoice, ModelPreset, LanePresetSnapshot, ResolvedLanePreset } from "../contracts";
 
 export interface LaneModelCandidate extends LaneModel {
@@ -62,7 +63,7 @@ export function codingModels(value: unknown): LaneModelCandidate[] {
 
 export function laneModelArgument(model: LaneModel): string {
   if (!isLaneModel(model)) throw new Error("Lane model requires an exact provider and model ID");
-  return `${model.provider}/${model.id}`;
+  return formatModelString(model);
 }
 
 export async function resolveLaneModelChoice(

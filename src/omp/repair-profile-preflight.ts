@@ -26,6 +26,7 @@ function rejectRelativeDirectories() {
 }
 rejectRelativeDirectories();
 const load = (name: string) => import(pathToFileURL(Bun.resolveSync(name, installation)).href);
+const { isEnoent } = await load("@oh-my-pi/pi-utils/fs-error") as typeof import("@oh-my-pi/pi-utils/fs-error");
 const dirs = await load("@oh-my-pi/pi-utils/dirs") as typeof NativeDirs;
 dirs.setProfile(profile ?? dirs.resolveProfileEnv(process.env.OMP_PROFILE, process.env.PI_PROFILE));
 const activeProfile = dirs.getActiveProfile();
@@ -37,7 +38,7 @@ if (!isAbsolute(home) || !statSync(home).isDirectory()) throw new Error("Unverif
 function statIfPresent(path: string, follow = true) {
   try { return follow ? statSync(path) : lstatSync(path); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (!isEnoent(error)) throw error;
     return undefined;
   }
 }
@@ -149,8 +150,8 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
 
 const selectedIds = Object.entries(settingsFields).flatMap(([section, fields]) =>
   fields.map(field => section ? section + "." + field : field));
-const authorityRoots = { auth: true, session: true, model: true, models: true, providers: true, tier: true, retry: true,
-  tools: true, toolInterceptor: true, permissions: true, approval: true, approvals: true, restrictions: true, security: true };
+const authorityRoots = ["auth", "session", "model", "models", "providers", "tier", "retry",
+  "tools", "toolInterceptor", "permissions", "approval", "approvals", "restrictions", "security"] as const;
 const scopeKeys = ["path", "paths", "pathPrefix", "pathPrefixes"];
 const isScalar = (value: unknown) => value == null || ["string", "number", "boolean"].includes(typeof value);
 const isListOfScalars = (value: unknown) => Array.isArray(value) && value.every(isScalar);
@@ -167,6 +168,7 @@ function verifyShape(id: string, value: unknown): void {
     }
     return entries(value, new Set());
   };
+  const record = recordOf(value);
   let valid: boolean;
   switch (id) {
     case "session.maxCost": case "session.warnCost":
@@ -178,16 +180,16 @@ function verifyShape(id: string, value: unknown): void {
           ["email", "accountId", "projectId", "orgId"].includes(key) && typeof selector === "string")
         : key === "provider" ? typeof data === "string"
         : ["priority", "reservePct", "reclaimAbovePct"].includes(key) && typeof data === "number")); break;
-    case "modelPresets": valid = Object.values(recordOf(value) ?? {invalid: true}).every(preset => preset === null ||
+    case "modelPresets": valid = record !== undefined && Object.values(record).every(preset => preset === null ||
       Object.entries(recordOf(preset) ?? {invalid: true}).every(([key, data]) => key === "modelRoles"
         ? Object.values(recordOf(data) ?? {invalid: false}).every(role => role == null || typeof role === "string")
         : key === "defaultThinkingLevel" && isScalar(data))); break;
-    case "modelRoles": valid = recordOf(value) !== undefined &&
-      Object.values(recordOf(value)!).every(item => item == null || typeof item === "string"); break;
-    case "tools.approval": valid = recordOf(value) !== undefined && Object.values(recordOf(value)!).every(item =>
+    case "modelRoles": valid = record !== undefined &&
+      Object.values(record).every(item => item == null || typeof item === "string"); break;
+    case "tools.approval": valid = record !== undefined && Object.values(record).every(item =>
       item == null || typeof item === "string" && ["allow", "deny", "prompt"].includes(item.trim().toLowerCase())); break;
-    case "modelTags": case "retry.fallbackChains": valid = recordOf(value) !== undefined &&
-      Object.values(recordOf(value)!).every(item => isScalar(item) || isListOfScalars(item)); break;
+    case "modelTags": case "retry.fallbackChains": valid = record !== undefined &&
+      Object.values(record).every(item => isScalar(item) || isListOfScalars(item)); break;
     case "enabledModels": case "disabledProviders": valid = supportedArray(value,
       [...scopeKeys, "values", "items", id === "enabledModels" ? "models" : "providers"], [], true); break;
     case "toolInterceptor.rules": valid = supportedArray(value,
@@ -219,7 +221,7 @@ function projectSettings(source: Record<string, unknown>, prefix = ""): Record<s
         if (!nested) throw new Error("Unsupported native owner policy group");
         projected[key] = projectSettings(nested, id);
       }
-    } else if (Object.hasOwn(authorityRoots, id.split(".", 1)[0]!)) {
+    } else if (authorityRoots.some(root => id === root || id.startsWith(root + "."))) {
       throw new Error("Unsupported native owner policy setting");
     }
   }

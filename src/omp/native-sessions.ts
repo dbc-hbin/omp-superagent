@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { getAgentDbPath, getAgentDir, getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { readSessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
@@ -33,10 +34,6 @@ export function sdkNativeProfilePaths(agentDir = getAgentDir()): NativeProfilePa
   return { agentDir, dataDir: dirname(getAgentDbPath(agentDir)), sessionsDir: getSessionsDir() };
 }
 
-function isMissing(error: unknown): boolean {
-  return error instanceof Error && "code" in error && error.code === "ENOENT";
-}
-
 /** Match stock getProjectDir's Darwin spelling for bank hashing, never an arbitrary alias. */
 export function nativeMemoryProjectCwd(canonical: string): string {
   if (!isAbsolute(canonical) || realpathSync(canonical) !== canonical)
@@ -44,7 +41,7 @@ export function nativeMemoryProjectCwd(canonical: string): string {
   if (process.platform === "darwin" && canonical.startsWith("/private/")) {
     const alias = canonical.slice("/private".length);
     try { if (realpathSync(alias) === canonical) return alias; }
-    catch (error) { if (!isMissing(error)) throw error; }
+    catch (error) { if (!isEnoent(error)) throw error; }
   }
   return canonical;
 }
@@ -118,7 +115,7 @@ export async function publishNativeSession(
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       const existing = await fs.readlink(destination).catch(error => {
-        if (isMissing(error) || (error instanceof Error && "code" in error && error.code === "EINVAL")) return;
+        if (isEnoent(error) || hasFsCode(error, "EINVAL")) return;
         throw error;
       });
       if (!existing || resolve(dirname(destination), existing) !== original)

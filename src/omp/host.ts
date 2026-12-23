@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { Readable, type Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { RPC_GOAL_CONTINUATION_MODE } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
 import { HostChannel, PR_REVIEW_GITHUB_ENV, PR_REVIEW_SYSTEM_PROMPT, type HostResponse, type HostState } from "./host-protocol";
@@ -132,7 +133,7 @@ export class HostConnection {
     this.exited = transport.exited.then(() => {});
     this.#channel = transport;
     this.#channel.on("frame", frame => this.#emit(frame));
-    const stdout = Readable.toWeb(transport.input) as unknown as ReadableStream<Uint8Array>;
+    const stdout: ReadableStream<Uint8Array> = Readable.toWeb(transport.input);
     this.client = new AdapterClient({ spawn: () => ({
       stdin: transport.stdin, stdout, exited: transport.exited,
       peekStderr: () => transport.peekStderr(), kill: () => transport.kill(),
@@ -375,7 +376,7 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
     // distinguish an empty directory from an empty subdirectory of a checkout.
     for (let dir = cwd; ; dir = path.dirname(dir)) {
       if (await fs.lstat(path.join(dir, ".git")).then(() => true, error => {
-        if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+        if (isEnoent(error)) return false;
         throw error;
       })) throw new Error("Static PR review workspace must be outside a Git checkout");
       if (path.dirname(dir) === dir) break;
@@ -406,7 +407,7 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
   await privateDirectory(path.dirname(options.socketPath));
   let existing = false;
   try { await fs.lstat(options.socketPath); existing = true; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  catch (error) { if (!isEnoent(error)) throw error; }
   if (existing) {
     const connection = await connect(options.socketPath);
     try {
@@ -541,7 +542,7 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
       try {
         observed = await fs.lstat(options.socketPath);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        if (!isEnoent(error)) throw error;
         if (startingSocket) throw new Error("Launched RPC socket disappeared during startup");
         await Bun.sleep(50);
         continue;

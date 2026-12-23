@@ -8,6 +8,11 @@ use tokio::{
     time::Instant,
 };
 use twilight_gateway::Shard;
+use twilight_model::gateway::{
+    OpCode,
+    payload::outgoing::{UpdatePresence, update_presence::UpdatePresencePayload},
+    presence::Status,
+};
 
 use crate::store::{
     AuthorityError,
@@ -100,7 +105,17 @@ impl ConnectionScope<'_> {
         let latest = self.desired.borrow_and_update().unwrap_or(Intent::Online);
         if Some(latest) != self.presence.last_sent() {
             *allowed = Some(Instant::now() + SPACING);
-            shard.send(json!({"op":3,"d":payload(latest)}).to_string());
+            let status = match latest {
+                Intent::Online => Status::Online,
+                Intent::Invisible => Status::Invisible,
+            };
+            // Twilight's constructor requires an activity; this bot only sets status.
+            shard.command(&UpdatePresence {
+                op: OpCode::PresenceUpdate,
+                d: UpdatePresencePayload {
+                    activities: Vec::new(), afk: false, since: None, status,
+                },
+            });
             self.connected(Some(latest));
         }
         Ok(())
@@ -111,10 +126,6 @@ impl Drop for ConnectionScope<'_> {
     fn drop(&mut self) {
         self.presence.connection.send_replace(Connection::Disconnected);
     }
-}
-
-fn payload(intent: Intent) -> Value {
-    json!({"since":null,"activities":[],"status":intent.status(),"afk":false})
 }
 
 impl State {

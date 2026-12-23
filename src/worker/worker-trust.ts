@@ -1,6 +1,8 @@
 import { lstatSync, realpathSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { pathIsWithinLexical } from "@oh-my-pi/pi-utils/dirs";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { WorkerRefusal } from "./worker-request";
 import type { WorkerRepo } from "./worker-wire";
 
@@ -8,15 +10,10 @@ const controls = /[\u0000-\u001f\u007f]/;
 export type WorkerTrustRoots = readonly Pick<WorkerRepo, "cwd">[];
 export const workerInstallRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
-export function workerPathContains(root: string, candidate: string): boolean {
-  const suffix = relative(root, candidate);
-  return !isAbsolute(suffix) && suffix !== ".." && !suffix.startsWith(`..${sep}`);
-}
-
 /** A trusted input is a local account/system path that no enrolled tree or other user can replace. */
 export function trustedWorkerPath(path: string, repos: WorkerTrustRoots, kind: "file" | "directory" | "profile"): string {
   const fail = () => new WorkerRefusal(`Worker ${kind} input must be an owned canonical path outside enrolled checkouts`);
-  if (!isAbsolute(path) || resolve(path) !== path || controls.test(path) || repos.some(repo => workerPathContains(repo.cwd, path)))
+  if (!isAbsolute(path) || resolve(path) !== path || controls.test(path) || repos.some(repo => pathIsWithinLexical(repo.cwd, path)))
     throw fail();
   // realpath can preserve the caller's spelling on a case-insensitive volume.
   const enrolled = new Set(repos.flatMap(repo => {
@@ -43,7 +40,7 @@ export function workerCommandPath(source: NodeJS.ProcessEnv, repos: WorkerTrustR
     if (!isAbsolute(raw) || controls.test(raw)) continue;
     try { dirs.add(trustedWorkerPath(realpathSync(raw), repos, "directory")); }
     catch (error) {
-      if (!(error instanceof WorkerRefusal) && !(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+      if (!(error instanceof WorkerRefusal) && !isEnoent(error)) throw error;
     }
   }
   for (const dir of ["/usr/bin", "/bin", "/usr/sbin", "/sbin"])

@@ -47,7 +47,7 @@ pub(crate) use collaboration::peer_admission;
 use model::{Channel, Route, read, snowflake};
 use outputs::Typing;
 use presence::Presence;
-use rest::{Rest, broken};
+use rest::{Rest, broken, discord_id};
 use supervisor::Task;
 use voice::Voice;
 
@@ -379,7 +379,7 @@ impl State {
         if !refresh && let Some(cached) = self.channels.read().await.get(id) {
             return Ok(cached.clone());
         }
-        let channel: Channel = self.rest.get(&format!("channels/{id}")).await?;
+        let channel: Channel = self.rest.model(self.rest.sdk.channel(discord_id(id)?)).await?;
         if channel.id != id {
             return Err(EffectError::rejected(
                 "Discord destination identity changed",

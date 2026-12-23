@@ -16,6 +16,7 @@ use std::{collections::HashMap, sync::Arc};
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
+use twilight_model::{gateway::payload::outgoing::UpdateVoiceState, id::Id as TwilightId};
 
 use self::{
     policy::{Auth, Config, Control, Id, Message, Permission, Room, Route},
@@ -386,11 +387,9 @@ impl Service {
         let text = route.text.to_string();
         let voice = self.config.voice.channel_id.to_string();
         let guild = route.guild.to_string();
-        let text_path = format!("channels/{text}");
-        let voice_path = format!("channels/{voice}");
         let (text_channel, voice_channel) = tokio::try_join!(
-            self.rest.get::<Channel>(&text_path),
-            self.rest.get::<Channel>(&voice_path)
+            self.rest.model::<Channel>(self.rest.sdk.channel(TwilightId::new(route.text.get()))),
+            self.rest.model::<Channel>(self.rest.sdk.channel(TwilightId::new(self.config.voice.channel_id.get())))
         )?;
         anyhow::ensure!(
             text_channel.id == text
@@ -412,6 +411,10 @@ impl Service {
 }
 
 fn voice_state(route: Route, channel: Option<Id>) -> Value {
-    json!({"op":4,"d":{"guild_id":route.guild.to_string(),"channel_id":channel.map(|id|id.to_string()),
-        "self_mute":false,"self_deaf":false}})
+    json!(UpdateVoiceState::new(
+        TwilightId::new(route.guild.get()),
+        channel.map(|id| TwilightId::new(id.get())),
+        false,
+        false,
+    ))
 }

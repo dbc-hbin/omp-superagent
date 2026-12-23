@@ -5,6 +5,7 @@ import {
   renameSync, rmSync, unlinkSync, type Stats,
 } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { privateDirectory } from "../config/config";
@@ -56,10 +57,6 @@ export function shellWord(value: string): string {
   return `'${value.replaceAll("'", "'\"'\"'")}'`;
 }
 
-export function isMissing(error: unknown): boolean {
-  return error instanceof Error && "code" in error && error.code === "ENOENT";
-}
-
 export function checkWorkerFile(stat: Stats, allowedMode: number): void {
   if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1 ||
     (stat.mode & 0o7777 & ~allowedMode) !== 0 || stat.size > fileLimit)
@@ -69,7 +66,7 @@ export function checkWorkerFile(stat: Stats, allowedMode: number): void {
 export function readWorkerFile(path: string, allowedMode = 0o600): Buffer | undefined {
   let fd: number;
   try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
-  catch (error) { if (isMissing(error)) return; throw error; }
+  catch (error) { if (isEnoent(error)) return; throw error; }
   try {
     checkWorkerFile(fstatSync(fd), allowedMode);
     return readFileSync(fd);
@@ -177,7 +174,7 @@ function conflictingDefault(left: WorkerDefaultRepository, right: WorkerDefaultR
 export function listWorkers(stateDir: string): WorkerRegistration[] {
   const directory = join(stateDir, "workers");
   try { checkWorkerDirectories(directory); }
-  catch (error) { if (isMissing(error)) return []; throw error; }
+  catch (error) { if (isEnoent(error)) return []; throw error; }
   const bytes = readWorkerFile(join(directory, "verified.json"));
   if (bytes === undefined) return [];
   const parsed: unknown = JSON.parse(bytes.toString("utf8"));
@@ -334,7 +331,7 @@ function writeInventory(directory: string, registrations: readonly WorkerRegistr
   try { renameSync(temporary, path); }
   finally {
     try { unlinkSync(temporary); }
-    catch (error) { if (!isMissing(error)) throw error; }
+    catch (error) { if (!isEnoent(error)) throw error; }
   }
 }
 

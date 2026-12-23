@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize } from "node:path";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent, type SessionLoadResult } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { Inbound, Lane } from "../contracts";
@@ -187,16 +188,12 @@ function matchesExcerpt(excerpt: string, selection: TopicSelection): boolean {
   return false;
 }
 
-function record(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
 function promptText(content: unknown): string {
   if (typeof content === "string") return content.length <= MAX_ENVELOPE ? content : "";
   if (!Array.isArray(content)) return "";
   let text = "";
   for (const block of content.slice(0, 32)) {
-    if (!record(block) || block.type !== "text" || typeof block.text !== "string") continue;
+    if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") continue;
     if (text.length + block.text.length >= MAX_ENVELOPE) return "";
     text += `${text ? "\n" : ""}${block.text}`;
   }
@@ -237,7 +234,7 @@ function journalRequest(raw: string, lane: Lane) {
 function journalBranch({ entries, invalidHeader, malformedRecords }: SessionLoadResult,
   lane: Lane): readonly SessionEntry[] {
   const [header, ...body] = entries;
-  if (invalidHeader || malformedRecords || !record(header) || header.type !== "session" || header.id !== lane.sessionId
+  if (invalidHeader || malformedRecords || !isRecord(header) || header.type !== "session" || header.id !== lane.sessionId
     || header.cwd !== lane.cwd) return [];
   return nativeBranch(body);
 }
@@ -302,7 +299,7 @@ async function* matchJournal(entries: readonly SessionEntry[], lane: Lane, recei
   const eligible = (at: number) => Number.isFinite(at) && at >= 0 && at <= receivedAt;
   for (const entry of entries) {
     const at = entryTime(entry);
-    const user = entry.type === "message" && record(entry.message) && entry.message.role === "user" ? entry.message : null;
+    const user = entry.type === "message" && isRecord(entry.message) && entry.message.role === "user" ? entry.message : null;
     if (!user || !eligible(at) || !nativeId.test(entry.id)) continue;
     if ("entryId" in selection && entry.id !== selection.entryId) continue;
     if (user.synthetic === true || user.parentIrc || user.attribution === "agent") continue;

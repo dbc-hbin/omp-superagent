@@ -4,7 +4,7 @@ use serde::Deserialize;
 use twilight_model::{channel::ChannelType, guild::Permissions, id::{Id, marker::RoleMarker}};
 use twilight_util::permission_calculator::PermissionCalculator;
 
-use super::rest::{Rest, broken};
+use super::rest::{Rest, broken, discord_id};
 use super::{Effect, EffectError, State, model::Channel};
 
 pub(super) const VIEW_CHANNEL: u64 = Permissions::VIEW_CHANNEL.bits();
@@ -74,13 +74,12 @@ pub(super) async fn guild_permissions(
         .guild_id
         .as_deref()
         .ok_or_else(|| EffectError::rejected("Discord guild permission check requires a guild"))?;
-    let guild_url = format!("guilds/{guild}");
-    let member_url = format!("guilds/{guild}/members/{account}");
-    let roles_url = format!("guilds/{guild}/roles");
+    let guild_id = discord_id(guild)?;
+    let user_id = discord_id(account)?;
     let (group, member, roles) = tokio::try_join!(
-        rest.get::<Guild>(&guild_url),
-        rest.get::<Member>(&member_url),
-        rest.get::<Vec<Role>>(&roles_url),
+        rest.model::<Guild>(rest.sdk.guild(guild_id)),
+        rest.model::<Member>(rest.sdk.guild_member(guild_id, user_id)),
+        rest.model::<Vec<Role>>(rest.sdk.roles(guild_id)),
     )?;
     if group.id != guild || member.user.id != account {
         return Err(broken(

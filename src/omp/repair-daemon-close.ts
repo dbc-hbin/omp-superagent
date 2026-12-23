@@ -9,6 +9,7 @@ import type * as Natives from "@oh-my-pi/pi-natives";
 // Never start, upgrade, or signal a daemon discovered from an owner profile.
 const installation = (await Bun.stdin.json()) as string;
 const load = (name: string) => import(pathToFileURL(Bun.resolveSync(name, installation)).href);
+const { isEnoent } = await load("@oh-my-pi/pi-utils/fs-error") as typeof import("@oh-my-pi/pi-utils/fs-error");
 const { probeDaemon } = await load("@oh-my-pi/pi-coding-agent/daemon/client") as typeof NativeDaemon;
 const { daemonDir, daemonEndpoint, daemonLockPath, daemonTokenPath } = await load("@oh-my-pi/pi-coding-agent/daemon/paths") as typeof NativePaths;
 const { FileLock, Process } = await load("@oh-my-pi/pi-natives") as typeof Natives;
@@ -30,12 +31,12 @@ function readIdentity(): Identity | undefined {
   try {
     fd = openSync(evidencePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return undefined;
+    if (isEnoent(error)) return undefined;
     throw error;
   }
   try {
     const info = fstatSync(fd);
-    if (!info.isFile() || info.uid !== process.getuid!() || (info.mode & 0o077) !== 0 || info.size > 128) {
+    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0 || info.size > 128) {
       throw new Error("Invalid private stock daemon shutdown evidence");
     }
     const identity: unknown = JSON.parse(readFileSync(fd, "utf8"));
@@ -75,7 +76,7 @@ async function reconcile({ pid, startTime }: Identity): Promise<void> {
   // Missing process metadata alone is not an exit proof. Signal zero checks
   // presence only; permission errors and still-present PIDs remain held.
   try { process.kill(pid, 0); }
-  catch (error) { if ((error as NodeJS.ErrnoException | null)?.code === "ESRCH") return; }
+  catch (error) { if (error instanceof Error && "code" in error && error.code === "ESRCH") return; }
   throw new Error("Could not verify private stock daemon exit");
 }
 

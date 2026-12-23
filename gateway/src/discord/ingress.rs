@@ -1,19 +1,19 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use twilight_http::request::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
+use twilight_model::id::marker::{ChannelMarker, MessageMarker};
 
 use crate::group::{Candidate, Output as GroupOutput};
 use crate::store::DiscordSourceReceipt;
 
 use super::addressing::{Addressing, mentioned_text};
 use super::outputs::{attachment_url, nonce};
-use super::rest::{broken, no_mentions};
+use super::rest::{broken, discord_id, no_mentions};
 use super::voice::{Command, Voice};
 use super::{
     Effect, State,
@@ -126,7 +126,7 @@ pub(super) fn reply_id<'a>(message: &'a Message, route: &Route) -> Option<(&'a s
     let reference = message.message_reference.as_ref()?;
     let id = reference.message_id.as_deref()?;
     (message.kind == 19
-        && snowflake(id)
+        && discord_id::<MessageMarker>(id).is_ok()
         && id != message.id
         && reference.channel_id.as_deref() == Some(route.destination())
         && actual_guild(reference.guild_id.as_deref(), route))
@@ -142,9 +142,9 @@ impl State {
     }
 
     pub(super) async fn intake_candidate(&self, raw: &Value, create: bool) -> Effect<Option<CandidateKind>> {
-        let Some(channel_id) = raw["channel_id"].as_str().filter(|id| snowflake(id)) else { return Ok(None) };
+        let Some(channel_id) = raw["channel_id"].as_str().filter(|id| discord_id::<ChannelMarker>(id).is_ok()) else { return Ok(None) };
         let raw_guild = raw["guild_id"].as_str();
-        let Some(message_id) = raw["id"].as_str().filter(|id| snowflake(id)) else { return Ok(None) };
+        let Some(message_id) = raw["id"].as_str().filter(|id| discord_id::<MessageMarker>(id).is_ok()) else { return Ok(None) };
         if !self.allowed_guild(raw_guild) || raw["webhook_id"].is_string() {
             return Ok(None);
         }
@@ -257,9 +257,8 @@ impl State {
         let source = match message.referenced_message.as_deref() {
             Some(source) if matches(source) => Some(Cow::Borrowed(source)),
             Some(_) if proof => return Ok(None),
-            _ => match self.rest.evidence::<ReferencedMessage>(&format!(
-                "channels/{}/messages/{id}",
-                route.destination()
+            _ => match self.rest.evidence::<ReferencedMessage>(self.rest.sdk.message(
+                discord_id(route.destination())?, discord_id(id)?,
             )).await {
                 Ok(Some(source)) if matches(&source) => Some(Cow::Owned(source)),
                 Ok(Some(_)) if proof => {
@@ -404,7 +403,7 @@ impl State {
     pub(super) async fn send_group(&self, output: GroupOutput<Route>) -> Effect<String> {
         let channel = self.destination(&output.route).await?;
         let nonce = nonce(&output.id, &output.route, 0);
-        let request = self.rest.request(Method::Post, &format!("channels/{}/messages", channel.id))
+        let request = self.rest.message(discord_id(&channel.id)?)
             .json(&json!({
                 "content": output.text, "allowed_mentions": no_mentions(), "flags": 4,
                 "nonce": nonce, "enforce_nonce": true,

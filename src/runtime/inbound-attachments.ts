@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { imageDecodeFailureReason } from "@oh-my-pi/pi-coding-agent/utils/image-input";
 import { resizeImage } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
+import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import type { InboundAttachmentReceipt } from "../contracts";
 import type { RuntimeHost } from "./native-frames";
 import { successful } from "./native-frames";
@@ -72,13 +73,9 @@ export async function prepareImages(files: readonly SpoolFile[], signal?: AbortS
 export async function stageWorkerAttachments(host: RuntimeHost, requestId: string,
   files: readonly PreparedAttachment[], signal: AbortSignal): Promise<AsyncDisposable> {
   signal.throwIfAborted();
-  const interrupted = Promise.withResolvers<never>();
-  const abort = () => interrupted.reject(signal.reason);
-  signal.addEventListener("abort", abort, { once: true });
   const send = async (params: Record<string, unknown>) => {
-    signal.throwIfAborted();
-    const response = host.request({ type: command, requestId, ...params });
-    successful(await Promise.race([response, interrupted.promise]), command);
+    const response = await untilAborted(signal, () => host.request({ type: command, requestId, ...params }));
+    successful(response, command);
   };
   const transfer = {
     async [Symbol.asyncDispose]() {
@@ -110,5 +107,5 @@ export async function stageWorkerAttachments(host: RuntimeHost, requestId: strin
   } catch (error) {
     await transfer[Symbol.asyncDispose]();
     throw error;
-  } finally { signal.removeEventListener("abort", abort); }
+  }
 }

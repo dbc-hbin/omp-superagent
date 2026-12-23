@@ -2,7 +2,9 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { Readable, Writable } from "node:stream";
+import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { withTimeout as bounded } from "@oh-my-pi/pi-utils/async";
+import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import {
   client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError,
   type AgentCapabilities, type AvailableCommand, type ClientConnection, type ContentBlock, type McpServer, type NewSessionRequest,
@@ -84,7 +86,6 @@ export class AgySession {
   readonly exited: Promise<void>;
   readonly #child: ChildProcessWithoutNullStreams;
   readonly #connection: ClientConnection;
-  readonly #lifetime = new AbortController();
   #sessionId = "";
   #capabilities: AgentCapabilities = {};
   #configOptions: SessionConfigOption[] = [];
@@ -112,7 +113,6 @@ export class AgySession {
       Readable.toWeb(this.#child.stdout) as ReadableStream<Uint8Array>,
     ));
     this.#child.once("error", error => this.#connection.close(error));
-    void this.#connection.closed.then(() => this.#lifetime.abort());
   }
 
   static async open(options: AgyOpenOptions): Promise<AgySession> {
@@ -256,12 +256,20 @@ export class AgySession {
       turn.done.reject(rejection ? turn.error : this.#uncertain(turn, "AGY submission has no complete native settlement", turn.error));
       return;
     }
-    const responses = turn.sources.map(source => turn.responses.get(source)!);
+    let stopReason: StopReason = "end_turn";
+    for (const source of turn.sources) {
+      const response = turn.responses.get(source);
+      if (!response) {
+        turn.done.reject(this.#uncertain(turn, "AGY submission has no complete native settlement"));
+        return;
+      }
+      if (response.stopReason !== "end_turn") stopReason = response.stopReason;
+    }
     const text = turn.awaitingReply ? "" : turn.text.trim();
     turn.done.resolve({
       sessionId: this.sessionId, turnId: turn.id, sourceId: turn.sourceId,
       acceptedSourceIds: [...turn.sources],
-      stopReason: responses.findLast(response => response.stopReason !== "end_turn")?.stopReason ?? "end_turn",
+      stopReason,
       text, ...(text && turn.textModel), ...(text && turn.includesOpening && { includesOpening: true as const }),
     });
   }
@@ -276,7 +284,7 @@ export class AgySession {
         return await turn.done.promise;
       })(), 15_000, "AGY cancellation has not reached a native terminal response");
     } catch (error) {
-      throw this.#uncertain(turn, "AGY cancellation is unconfirmed", error);
+      throw this.#uncertain(turn, "AGY cancellation is unconfirmed", toError(error));
     }
   }
 
@@ -305,25 +313,23 @@ export class AgySession {
 
   async #permission(request: RequestPermissionRequest, signal: AbortSignal): Promise<RequestPermissionResponse> {
     const turn = this.#turn;
-    if (this.#opening || this.#closing || request.sessionId !== this.sessionId || !turn || !this.options.onPermission)
+    const { onPermission } = this.options;
+    if (this.#opening || this.#closing || request.sessionId !== this.sessionId || !turn || !onPermission)
       return { outcome: { outcome: "cancelled" } };
-    const lifetime = AbortSignal.any([signal, turn.abort.signal, this.#lifetime.signal]);
+    const lifetime = AbortSignal.any([signal, turn.abort.signal, this.#connection.signal]);
     if (lifetime.aborted) return { outcome: { outcome: "cancelled" } };
     if (!turn.tools.has(request.toolCall.toolCallId)) this.#progress(turn, true);
-    const cancelled = Promise.withResolvers<null>();
-    const abort = () => cancelled.resolve(null);
-    lifetime.addEventListener("abort", abort, { once: true });
-    try {
-      const selected = await Promise.race([
-        this.options.onPermission({ ...request, sourceId: turn.sourceId, turnId: turn.id, signal: lifetime }),
-        cancelled.promise,
-      ]);
-      if (lifetime.aborted || this.#turn !== turn || selected === null)
-        return { outcome: { outcome: "cancelled" } };
-      if (!request.options.some(option => option.optionId === selected))
-        throw new Error("AGY permission option was not offered by the native request");
-      return { outcome: { outcome: "selected", optionId: selected } };
-    } finally { lifetime.removeEventListener("abort", abort); }
+    const selected = await untilAborted(lifetime, () => onPermission({
+      ...request, sourceId: turn.sourceId, turnId: turn.id, signal: lifetime,
+    })).catch(error => {
+      if (lifetime.aborted) return null;
+      throw error;
+    });
+    if (lifetime.aborted || this.#turn !== turn || selected === null)
+      return { outcome: { outcome: "cancelled" } };
+    if (!request.options.some(option => option.optionId === selected))
+      throw new Error("AGY permission option was not offered by the native request");
+    return { outcome: { outcome: "selected", optionId: selected } };
   }
 
   #progress(turn: Turn, startsWork = false): void {
@@ -414,7 +420,6 @@ export class AgySession {
         await bounded(this.#connection.agent.request(methods.agent.session.close, { sessionId: this.sessionId }),
           5_000, "AGY session close was not confirmed");
     } finally {
-      this.#lifetime.abort();
       this.#connection.close();
       this.#child.stdin.end();
       if (gracefulOnly) {

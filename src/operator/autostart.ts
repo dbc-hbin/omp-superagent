@@ -6,6 +6,7 @@ import {
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { credentialEnvNames, type Config } from "../config/config";
 import { readCredentialFile, stagePrivateFile, validateCredential } from "../config/credentials";
 
@@ -58,14 +59,13 @@ function defaults(): AutostartAdapters {
     },
   };
 }
-function missing(error: unknown): boolean { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
 function canonical(path: string): string {
   try { return realpathSync(path); }
   catch (error) {
-    if (!missing(error) || dirname(path) === path) throw error;
+    if (!isEnoent(error) || dirname(path) === path) throw error;
     try {
       if (lstatSync(path).isSymbolicLink()) throw new Error("Cannot canonicalize a dangling stateDir symlink");
-    } catch (statError) { if (!missing(statError)) throw statError; }
+    } catch (statError) { if (!isEnoent(statError)) throw statError; }
     return join(canonical(dirname(path)), basename(path));
   }
 }
@@ -135,7 +135,7 @@ function directories(d: Definition, uid: number, create: boolean): boolean {
     safeDirectory(join(d.home, "Library"), uid, create);
     safeDirectory(dirname(d.plistPath), uid, create);
     return true;
-  } catch (error) { if (!create && missing(error)) return false; throw error; }
+  } catch (error) { if (!create && isEnoent(error)) return false; throw error; }
 }
 function snapshot(d: Definition, uid: number): Snapshot | undefined {
   let fd: number;
@@ -144,7 +144,7 @@ function snapshot(d: Definition, uid: number): Snapshot | undefined {
     if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== uid || stat.nlink !== 1 || (stat.mode & 0o077))
       throw new Error("Refusing foreign or unsafe autostart definition");
     fd = openSync(d.plistPath, constants.O_RDONLY | constants.O_NOFOLLOW);
-  } catch (error) { if (missing(error)) return undefined; throw error; }
+  } catch (error) { if (isEnoent(error)) return undefined; throw error; }
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1 || (stat.mode & 0o077))
@@ -287,8 +287,8 @@ async function mutate(change: RegistrationChange, adapters: AutostartAdapters): 
       }
       if (observed.disabled) await checked(adapters, ["enable", d.target]);
     } else if (previous) {
-      if (observed.loaded) {
-        const launcher = observed.launcher!;
+      const launcher = observed.launcher;
+      if (launcher) {
         if (launcher.pid !== null || launcher.state !== "not running" || !launcher.runs)
           throw new Error("Launcher is actively starting or not safely idle; no Gateway/head was terminated");
         // Exact owned grammar has no timer, KeepAlive or other trigger after its completed run.
@@ -299,12 +299,12 @@ async function mutate(change: RegistrationChange, adapters: AutostartAdapters): 
       unlinkSync(d.plistPath);
     }
   } finally {
-    if (temporary) { try { unlinkSync(temporary); } catch (error) { if (!missing(error)) throw error; } }
+    if (temporary) { try { unlinkSync(temporary); } catch (error) { if (!isEnoent(error)) throw error; } }
     closeSync(lock);
     try {
       const stat = lstatSync(lockPath);
       if (stat.dev === lockStat.dev && stat.ino === lockStat.ino) unlinkSync(lockPath);
-    } catch (error) { if (!missing(error)) throw error; }
+    } catch (error) { if (!isEnoent(error)) throw error; }
   }
   const report = await autostartStatus(config, adapters);
   if (report.error || install && (!report.installed || report.disabled !== false) || !install && report.installed)

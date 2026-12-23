@@ -5,6 +5,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { parseEnv } from "node:util";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { credentialEnvNames, type Config } from "./config";
 
 export interface CredentialFile {
@@ -13,10 +14,6 @@ export interface CredentialFile {
   /** Kept private in memory, never included in diagnostics. */
   bytes: Buffer;
   stat: Stats;
-}
-
-function missing(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
 function privateFile(stat: Stats): void {
@@ -51,7 +48,7 @@ export function readCredentialFile(configPath: string): CredentialFile | undefin
     privateFile(stat);
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   } catch (error) {
-    if (missing(error)) return undefined;
+    if (isEnoent(error)) return undefined;
     if (error instanceof Error && error.message.startsWith("Credential file")) throw error;
     throw new Error("Cannot safely open credential file");
   }
@@ -79,10 +76,10 @@ function encodeValue(value: string): string {
   // inject another assignment. No interpolation or shell evaluation is used.
   const candidates = [value, `'${value}'`, `"${value}"`, `\`${value}\``];
   for (const candidate of candidates) {
-    try {
-      const parsed = parseEnv(`VALUE=${candidate}\n`);
-      if (Object.keys(parsed).length === 1 && parsed.VALUE === value) return candidate;
-    } catch { /* Try another literal delimiter, never include the value in an error. */ }
+    let parsed: ReturnType<typeof parseEnv>;
+    try { parsed = parseEnv(`VALUE=${candidate}\n`); }
+    catch { continue; } // Try the next delimiter without exposing credential text in parser errors.
+    if (Object.keys(parsed).length === 1 && parsed.VALUE === value) return candidate;
   }
   throw new Error("Credential value cannot be stored losslessly in dotenv");
 }
@@ -148,14 +145,14 @@ export function writeCredentials(configPath: string, values: Record<string, stri
   } finally {
     try {
       if (temporary) {
-        try { unlinkSync(temporary); } catch (error) { if (!missing(error)) throw error; }
+        try { unlinkSync(temporary); } catch (error) { if (!isEnoent(error)) throw error; }
       }
     } finally {
       closeSync(lock);
       try {
         const current = lstatSync(lockPath);
         if (current.dev === lockStat.dev && current.ino === lockStat.ino) unlinkSync(lockPath);
-      } catch (error) { if (!missing(error)) throw error; }
+      } catch (error) { if (!isEnoent(error)) throw error; }
     }
   }
 }

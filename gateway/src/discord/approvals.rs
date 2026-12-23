@@ -1,17 +1,17 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use twilight_http::request::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock};
+use twilight_model::id::{Id, marker::MessageMarker};
 
 use crate::adapter::approval_token;
 use crate::native_dialog::Dialog;
 
-use super::model::{RemoteMessage, Route, snowflake};
+use super::model::{RemoteMessage, Route};
 use super::outputs::{OUTPUT_SEND_BUDGET, nonce};
-use super::rest::{Lookup, broken, no_mentions};
+use super::rest::{Lookup, broken, discord_id, no_mentions};
 use super::{Effect, EffectError, State, cards, dialogs};
 
 #[derive(Default)]
@@ -86,11 +86,8 @@ pub(super) fn valid_card(remote: &RemoteMessage, route: &Route, id: &str, token:
             .all(|custom| cards::split_control(custom).is_some_and(|(actual, _)| actual == token))
 }
 
-fn remote_path(route: &Route, id: &str) -> Effect<String> {
-    if !snowflake(id) {
-        return Err(EffectError::rejected("Invalid Discord approval card ID"));
-    }
-    Ok(format!("channels/{}/messages/{id}", route.destination()))
+fn card_id(id: &str) -> Effect<Id<MessageMarker>> {
+    discord_id(id).map_err(|_| EffectError::rejected("Invalid Discord approval card ID"))
 }
 
 impl State {
@@ -205,21 +202,26 @@ impl State {
         controls: Value,
         nonce: &str,
     ) -> Effect<String> {
-        let channel = self.destination(route).await?;
+        let channel = discord_id(&self.destination(route).await?.id)?;
         let mut payload = self.control_payload(
             route, text, nonce, controls, tokio::time::Instant::now() + OUTPUT_SEND_BUDGET,
         ).await?;
         if let Some(id) = remote {
-            let path = remote_path(route, id)?;
-            let message: RemoteMessage = self.rest.get(&path).await?;
+            let message_id = card_id(id)?;
+            let message: RemoteMessage = self
+                .rest
+                .model(self.rest.sdk.message(channel, message_id))
+                .await?;
             if !valid_card(&message, route, id, token) {
                 return Err(EffectError::rejected(
                     "Discord approval message does not belong to this bot, identity and destination",
                 ));
             }
             payload.edit();
-            let result: RemoteMessage =
-                self.rest.response(payload.apply(self.rest.request(Method::Patch, &path))).await?;
+            let result: RemoteMessage = self
+                .rest
+                .response(payload.apply(self.rest.edit_message(channel, message_id)))
+                .await?;
             if !valid_card(&result, route, id, token) {
                 return Err(broken(
                     "Discord edited approval card identity could not be verified",
@@ -228,14 +230,11 @@ impl State {
             return Ok(id.to_owned());
         }
         payload.create(nonce);
-        let message: RemoteMessage = self.rest.response(
-            payload.apply(
-                self.rest
-                    .request(Method::Post, &format!("channels/{}/messages", channel.id)),
-            ),
-        )
-        .await?;
-        if !snowflake(&message.id) || !valid_card(&message, route, &message.id, token) {
+        let message: RemoteMessage = self
+            .rest
+            .response(payload.apply(self.rest.message(channel)))
+            .await?;
+        if card_id(&message.id).is_err() || !valid_card(&message, route, &message.id, token) {
             return Err(broken(
                 "Discord approval receipt identity could not be verified",
             ));
@@ -269,6 +268,7 @@ impl State {
         token: &str,
     ) -> Effect<()> {
         self.assert_route(route)?;
+        let channel_id = discord_id(route.destination())?;
         let found = self.channel(route, false).await;
         match found {
             Err(error) if error.certainty != "rejected" => return Err(error),
@@ -278,8 +278,8 @@ impl State {
             // The exact authorized route may already have been deleted; the
             // sufficiently scoped message lookup below distinguishes that case.
             Err(_) => {
-                let endpoint = format!("channels/{}", route.destination());
-                return match self.rest.lookup::<super::Channel>(&endpoint).await? {
+                let request = self.rest.sdk.channel(channel_id);
+                return match self.rest.lookup::<super::Channel>(request).await? {
                     Lookup::Missing => Ok(()),
                     Lookup::Found(_) => Err(EffectError::rejected(
                         "Discord approval destination could not be verified",
@@ -287,8 +287,9 @@ impl State {
                 };
             }
         }
-        let path = remote_path(route, id)?;
-        match self.rest.lookup::<RemoteMessage>(&path).await? {
+        let message_id = card_id(id)?;
+        let request = self.rest.sdk.message(channel_id, message_id);
+        match self.rest.lookup::<RemoteMessage>(request).await? {
             Lookup::Missing => Ok(()),
             Lookup::Found(remote) => {
                 if !valid_card(&remote, route, id, token) {
@@ -301,7 +302,7 @@ impl State {
                 }
                 self.rest.empty(
                     self.rest
-                        .request(Method::Patch, &path)
+                        .edit_message(channel_id, message_id)
                         .json(&json!({ "components": [], "allowed_mentions": no_mentions() })),
                 )
                 .await

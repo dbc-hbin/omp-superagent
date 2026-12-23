@@ -1,3 +1,4 @@
+import { isWithinUsageReserve } from "@oh-my-pi/pi-ai/usage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent";
 import { cfgRetryUsageReservePct } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { quotaTierFor } from "@oh-my-pi/pi-catalog/compat/behavior";
@@ -70,11 +71,10 @@ export async function readHeadQuota(
     if (accountAccess && (!accountKey || !Object.hasOwn(accountAccess, accountKey))) return false;
     const reservePct = oauth.policy(provider, account)?.reservePct ?? cfgRetryUsageReservePct.get(session.settings);
     const reserveFraction = Math.max(0, Math.min(100, reservePct)) / 100;
-    return limits.length > 0 && limits.every(limit => {
+    return Number.isFinite(reserveFraction) && limits.length > 0 && limits.every(limit => {
       const used = limit.amount.usedFraction;
-      // Match native isWithinUsageReserve's float slack at the boundary.
       return limit.status !== "exhausted" && typeof used === "number" && used >= 0
-        && 1 - used > reserveFraction + 1e-9;
+        && !isWithinUsageReserve(1 - used, reserveFraction);
     });
   }) ?? false;
 }

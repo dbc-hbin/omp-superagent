@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use twilight_model::id::marker::MessageMarker;
 
 use super::{
     Effect, State,
@@ -9,7 +10,7 @@ use super::{
     ingress::{LiveWire, written_repair},
     message_source::Revision,
     model::{Channel, Message, Route, hash},
-    rest::broken,
+    rest::{broken, discord_id},
 };
 
 mod drain;
@@ -159,10 +160,17 @@ impl Pending {
     }
 
     async fn resolve(&self, state: &State, live: Option<&LiveWire>) -> Effect<Resolution> {
+        // Older journal rows predate canonical ID checks at dispatch.
+        let Ok(channel_id) = discord_id(&self.channel_id) else { return Ok(Resolution::Refused) };
         if state.identity.get().map(|identity| &identity.account) != Some(&self.account_id)
             || state.config.owner_id != self.owner_id
+            || discord_id::<MessageMarker>(&self.id).is_err()
             || !state.allowed_guild(self.guild_id.as_deref())
-            || matches!(&self.evidence, Evidence::Coordinates(_)) && self.coordinate_authority.is_none()
+            || match &self.evidence {
+                Evidence::Coordinates(_) => self.coordinate_authority.is_none(),
+                Evidence::Wire { source, .. } => source["id"] != self.id || source["channel_id"] != self.channel_id,
+                Evidence::Verified { message, .. } => message.id != self.id || message.channel_id != self.channel_id,
+            }
         {
             return Ok(Resolution::Refused);
         }
@@ -170,7 +178,7 @@ impl Pending {
         let channel = match channel {
             Some(channel) => channel,
             None => {
-                let Some(channel) = state.rest.evidence::<Channel>(&format!("channels/{}", self.channel_id)).await?
+                let Some(channel) = state.rest.evidence::<Channel>(state.rest.sdk.channel(channel_id)).await?
                 else { return Ok(Resolution::Refused) };
                 if channel.id != self.channel_id {
                     return Err(broken("Discord channel lookup did not match its requested source"));

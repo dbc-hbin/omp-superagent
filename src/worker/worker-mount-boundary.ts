@@ -1,7 +1,7 @@
 import { closeSync, openSync, readSync } from "node:fs";
 import { dirname, posix } from "node:path";
+import { pathIsWithinLexical } from "@oh-my-pi/pi-utils/dirs";
 import { workerDirectoryIdentity } from "./worker-checkout";
-import { workerPathContains } from "./worker-trust";
 
 type Directory = { readonly path: string; readonly identity: string };
 type FilesystemPath = { readonly device: string; readonly root: string; readonly filesystem: string };
@@ -58,18 +58,18 @@ function mountFootprint(path: string, table: MountTable): readonly FilesystemPat
     let next: Mount | undefined;
     for (const mount of related) {
       if (mount === table.root || mount.parent !== owner.id) continue;
-      if (!workerPathContains(mount.point, path)) continue;
+      if (!pathIsWithinLexical(mount.point, path)) continue;
       if (mount.point === next?.point) return;
       if (!next || mount.point.length < next.point.length) next = mount;
     }
     if (!next) break;
-    if (!workerPathContains(owner.point, next.point)) return;
+    if (!pathIsWithinLexical(owner.point, next.point)) return;
     owner = next;
   }
   if (!localFilesystems.has(owner.filesystem)) return;
   const footprint: FilesystemPath[] = [{ ...owner, root: posix.join(owner.root, posix.relative(owner.point, path)) }];
   for (const mount of related) {
-    if (mount.point === path || !workerPathContains(path, mount.point)) continue;
+    if (mount.point === path || !pathIsWithinLexical(path, mount.point)) continue;
     if (footprint.length === footprintLimit || !localFilesystems.has(mount.filesystem)) return;
     // Include all nested views, even if covered; overestimating conflicts is safe.
     footprint.push(mount);
@@ -86,7 +86,7 @@ export function workerMountInfoOverlap(text: string): MountOverlap {
     const second = mountFootprint(right, mounts);
     if (!first || !second) return true;
     return first.some(a => second.some(b => a.device === b.device
-      ? workerPathContains(a.root, b.root) || workerPathContains(b.root, a.root)
+      ? pathIsWithinLexical(a.root, b.root) || pathIsWithinLexical(b.root, a.root)
       // Mountinfo does not identify an overlay's backing trees across views.
       : a.filesystem === "overlay" || b.filesystem === "overlay"));
   };
@@ -121,7 +121,7 @@ function hasAncestor(path: string, identity: string): boolean {
 export function workerPathsOverlap(): (left: Directory, right: Directory) => boolean {
   let mountOverlap: MountOverlap | undefined;
   return (left, right) => {
-    if (workerPathContains(left.path, right.path) || workerPathContains(right.path, left.path)
+    if (pathIsWithinLexical(left.path, right.path) || pathIsWithinLexical(right.path, left.path)
       || hasAncestor(left.path, right.identity) || hasAncestor(right.path, left.identity)) return true;
     if (process.platform === "linux" && (mountOverlap ??= readMountOverlap())(left.path, right.path)) return true;
     // An old binding may have moved below an otherwise unrelated path.

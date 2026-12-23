@@ -1,6 +1,9 @@
 import { constants } from "node:fs";
 import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, sep } from "node:path";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
+
 
 export interface ReleaseTarget {
   readonly version: string;
@@ -25,12 +28,8 @@ interface RuntimeDependencies {
   optionalDependencies: Record<string, string>;
 }
 
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 export function parseReleaseTarget(value: unknown): ReleaseTarget {
-  if (!record(value) || Object.keys(value).length !== 2 || !Object.hasOwn(value, "version") || !Object.hasOwn(value, "sha256"))
+  if (!isRecord(value) || Object.keys(value).length !== 2 || !Object.hasOwn(value, "version") || !Object.hasOwn(value, "sha256"))
     throw new Error("Invalid release target");
   const { version, sha256 } = value;
   const canonical = /^(?:0|[1-9][0-9]{0,9})\.(?:0|[1-9][0-9]{0,9})\.(?:0|[1-9][0-9]{0,9})/;
@@ -119,7 +118,7 @@ async function unpack(archive: Buffer, root: string, signal: AbortSignal): Promi
 
 function registryDependencies(value: unknown): Record<string, string> {
   if (value === undefined) return {};
-  if (!record(value)) throw new Error("Invalid release dependency manifest");
+  if (!isRecord(value)) throw new Error("Invalid release dependency manifest");
   const entries = Object.entries(value);
   for (const [name, spec] of entries) {
     const validName = /^(?:@[a-z0-9][a-z0-9_.-]*\/)?[a-z0-9][a-z0-9_.-]*$/.exec(name)?.[0] === name;
@@ -142,9 +141,9 @@ async function readPackage(root: string, target: ReleaseTarget): Promise<Runtime
   const file = await regularFile(root, "package.json");
   if (file.info.size > 1024 * 1024) throw new Error("Release package manifest exceeds the size limit");
   const manifest: unknown = JSON.parse(await readFile(file.path, "utf8"));
-  if (!record(manifest) || manifest.name !== packageName || manifest.version !== target.version)
+  if (!isRecord(manifest) || manifest.name !== packageName || manifest.version !== target.version)
     throw new Error("Release archive package name or version mismatch");
-  const bunRange = record(manifest.engines) ? manifest.engines.bun : undefined;
+  const bunRange = isRecord(manifest.engines) ? manifest.engines.bun : undefined;
   if (typeof bunRange !== "string" || bunRange.length > 256 ||
       !bunRange.split("||").every(clause => bunRangeClause.test(clause.trim())))
     throw new Error("Release package must declare a valid engines.bun version range");
@@ -204,7 +203,7 @@ async function checkDependencies(modules: string, runtime: RuntimeDependencies):
   for (const [name, spec] of Object.entries(runtime.dependencies)) {
     const file = await regularFile(modules, `${name}/package.json`);
     const manifest: unknown = JSON.parse(await readFile(file.path, "utf8"));
-    if (!record(manifest) || manifest.name !== name || typeof manifest.version !== "string" || !Bun.semver.satisfies(manifest.version, spec))
+    if (!isRecord(manifest) || manifest.name !== name || typeof manifest.version !== "string" || !Bun.semver.satisfies(manifest.version, spec))
       throw new Error(`Missing or incompatible staged runtime dependency: ${name}`);
   }
   if (Object.hasOwn(runtime.dependencies, "@oh-my-pi/pi-natives")) {
@@ -233,7 +232,7 @@ async function immutableTree(root: string, signal: AbortSignal, path = root): Pr
 
 async function cleanup(path: string): Promise<void> {
   const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "ENOENT") throw error;
+    if (!isEnoent(error)) throw error;
   });
   if (info?.isDirectory()) {
     // A failure can occur after sealing any subset of the temporary tree.
@@ -260,7 +259,7 @@ async function canonicalState(stateDir: string): Promise<string> {
 
 async function verifyPublished(published: string, target: ReleaseTarget): Promise<boolean> {
   try { await lstat(published); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  catch (error) { if (isEnoent(error)) return false; throw error; }
   await requirePrivate(published, true);
   const receipt = `${JSON.stringify(target)}\n`;
   const stamp = await regularFile(published, receiptName);

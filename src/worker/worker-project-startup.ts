@@ -1,9 +1,9 @@
 import { lstatSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseEnv } from "node:util";
+import { pathIsWithinLexical } from "@oh-my-pi/pi-utils/dirs";
 import { checkWorkerFile, readWorkerFile } from "./worker-registration";
 import { WorkerRefusal } from "./worker-request";
-import { workerPathContains } from "./worker-trust";
 
 export const workerDotenvFiles = [".env", ".env.local", ".env.development", ".env.development.local",
   ".env.production", ".env.production.local", ".env.test", ".env.test.local"];
@@ -103,7 +103,7 @@ export function assertWorkerWorkspaceStartup(cwd: string, home: string, trustedR
   let settings: ProjectSettings = {};
   for (let dir = cwd; ; dir = dirname(dir)) {
     if (dir === home || (dir !== cwd && ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"].includes(dir))) break;
-    const trusted = trustedRoot !== undefined && workerPathContains(trustedRoot, dir);
+    const trusted = trustedRoot !== undefined && pathIsWithinLexical(trustedRoot, dir);
     for (const name of projectInputs) {
       const path = join(dir, name);
       const info = lstatSync(path, { throwIfNoEntry: false });

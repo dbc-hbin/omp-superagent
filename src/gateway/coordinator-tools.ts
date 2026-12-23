@@ -4,14 +4,16 @@ import { createServer } from "node:http";
 import { connect } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { McpServerStdio } from "@agentclientprotocol/sdk";
+import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { errorMessage, isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { Type } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import type { Config } from "../config/config";
 import { executeHeadTool, headToolDefinitions, headToolResult, type HeadToolServices } from "../head-tools";
 import { DeliveryError } from "../messaging/delivery";
-import { resultAttachToolDefinition, RESULT_ATTACH_TOOL, type ResultAttachmentIntent } from "../messaging/result-attachment";
+import { resultAttachToolDefinition, RESULT_ATTACH_TOOL } from "../messaging/result-attachment";
 import type { Superagent } from "../runtime/controller";
-import type { HeadLifecycleMode, RotationNative } from "../runtime/head-rotation";
 import { gatewayCall, readGatewayJson, trustedGatewaySocket } from "./gateway-protocol";
 
 export interface HeadBinding {
@@ -45,12 +47,6 @@ interface CoordinatorToolOwner {
   health(): CoordinatorHealth | Promise<CoordinatorHealth>;
   shutdown(request: Record<string, unknown>): Promise<void>;
 }
-export interface CoordinatorMcpServer {
-  readonly name: string;
-  readonly command: string;
-  readonly args: string[];
-  readonly env: { name: string; value: string }[];
-}
 
 export const coordinatorSocketPath = (config: Pick<Config, "stateDir">): string => join(config.stateDir, "run", "coordinator.sock");
 const memoryToolDefinitions = [
@@ -64,9 +60,29 @@ const memoryToolDefinitions = [
     description: "Read a Mnemopi observation by an exact returned memory id. Preserve its source and recorded outcome; uncertain or cancelled work is not verified completion.",
     parameters: Type.Object({ id: Type.String({ minLength: 1, maxLength: 256, pattern: "\\S" }) }, { additionalProperties: false }) },
 ] as const;
+const attachmentIntent = Type.Object({
+  ...resultAttachToolDefinition.parameters.properties,
+  sessionId: Type.String(), sessionFile: Type.String(), toolCallId: Type.String(),
+});
+const nullableText = Type.Union([Type.String(), Type.Null()]);
+const rotationRequest = Type.Object({
+  mode: Type.Optional(Type.Literal("hibernate")),
+  state: Type.Object({
+    hostPid: Type.Integer(), sessionId: Type.String(), sessionFile: Type.String(), nativeRun: Type.Integer(),
+    contextPercent: Type.Union([Type.Number(), Type.Null()]),
+    selection: Type.Object({
+      provider: Type.String(), modelId: Type.String(), reasoning: Type.Boolean(),
+      thinkingLevel: nullableText, configuredThinkingLevel: nullableText,
+      modelSettings: Type.Object({ modelRoles: Type.Record(Type.String(), nullableText) }),
+    }),
+    hibernation: Type.Optional(Type.Object({
+      version: Type.Literal(2), agentDir: Type.String(), dataDir: Type.String(), sessionsDir: Type.String(),
+    })),
+  }),
+});
 const object = (value: unknown): Record<string, unknown> => {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new DeliveryError("Invalid coordinator request", "rejected");
-  return value as Record<string, unknown>;
+  if (!isRecord(value)) throw new DeliveryError("Invalid coordinator request", "rejected");
+  return value;
 };
 const nativeRoot = (value: unknown, sessionId: string): void => {
   const native = object(value);
@@ -79,20 +95,20 @@ const sameToken = (actual: string, expected: string) => {
 };
 
 async function removeStaleSocket(path: string): Promise<void> {
-  const before = await lstat(path).catch(error => { if (error.code === "ENOENT") return null; throw error; });
+  const before = await lstat(path).catch(error => { if (isEnoent(error)) return null; throw error; });
   if (!before) return;
   await trustedGatewaySocket(path);
   const live = await new Promise<boolean>((resolve, reject) => {
     const socket = connect(path);
     socket.once("connect", () => { socket.destroy(); resolve(true); });
     socket.once("error", error => {
-      if ("code" in error && (error.code === "ECONNREFUSED" || error.code === "ENOENT")) resolve(false);
+      if (hasFsCode(error, "ECONNREFUSED") || isEnoent(error)) resolve(false);
       else reject(error);
     });
     socket.setTimeout(1000, () => { socket.destroy(); reject(new Error("Coordinator socket ownership is unavailable")); });
   });
   if (live) throw new Error("A coordinator already owns this endpoint");
-  const current = await lstat(path).catch(error => { if (error.code === "ENOENT") return null; throw error; });
+  const current = await lstat(path).catch(error => { if (isEnoent(error)) return null; throw error; });
   if (current && (current.dev !== before.dev || current.ino !== before.ino)) throw new Error("Coordinator endpoint changed during recovery");
   if (current) await unlink(path);
 }
@@ -206,22 +222,21 @@ export async function startCoordinatorTools(config: Pick<Config, "stateDir">, ow
           return headToolResult(await executeHeadTool(runtime, services, body.name, params));
         }
         case "result_attach": {
-          const intent = object(params);
-          if (intent.sessionId !== binding.sessionId) throw new DeliveryError("Result attachment session changed", "rejected");
+          if (!Value.Check(attachmentIntent, params)) throw new DeliveryError("Invalid result attachment request", "rejected");
+          if (params.sessionId !== binding.sessionId) throw new DeliveryError("Result attachment session changed", "rejected");
           await owner.authorize("result_attach", params, binding.sessionId);
           exact(binding);
           dispatched = true;
-          return runtime.requestResultAttachment(intent as unknown as ResultAttachmentIntent);
+          return runtime.requestResultAttachment(params);
         }
         case "inspect": return runtime.inspect();
         case "sleep_ready": return runtime.canProbeHeadSleep();
-        case "rotation_probe": {
-          const input = object(params);
-          return runtime.attestHeadRotation(input.state as unknown as RotationNative, input.mode as HeadLifecycleMode | undefined);
-        }
+        case "rotation_probe":
         case "rotation_guard": {
-          const input = object(params);
-          return runtime.guardHeadRotation(String(input.id), input.state as unknown as RotationNative, input.mode as HeadLifecycleMode | undefined);
+          if (!Value.Check(rotationRequest, params)) throw new DeliveryError("Invalid HEAD rotation request", "rejected");
+          if (operation === "rotation_probe") return runtime.attestHeadRotation(params.state, params.mode);
+          if (!("id" in params) || typeof params.id !== "string") throw new DeliveryError("A HEAD rotation ID is required", "rejected");
+          return runtime.guardHeadRotation(params.id, params.state, params.mode);
         }
         default: throw new DeliveryError("Unknown coordinator operation", "rejected");
       }
@@ -230,7 +245,7 @@ export async function startCoordinatorTools(config: Pick<Config, "stateDir">, ow
       response.end(JSON.stringify({ ok: true, ...(value === undefined ? {} : { value }) }));
     }, error => {
       response.writeHead(400, { "content-type": "application/json" });
-      response.end(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error),
+      response.end(JSON.stringify({ ok: false, error: errorMessage(error),
         certainty: error instanceof DeliveryError ? error.certainty : dispatched ? "uncertain" : "rejected" }));
     });
   });
@@ -244,7 +259,7 @@ export async function startCoordinatorTools(config: Pick<Config, "stateDir">, ow
       agyTokens.clear();
       server.close(error => error ? reject(error) : resolve());
     }),
-    agyMcp(target: string, generation: number, managedSuperkitPath?: string): CoordinatorMcpServer {
+    agyMcp(target: string, generation: number, managedSuperkitPath?: string): McpServerStdio {
       if (!target || !Number.isSafeInteger(generation) || generation < 0) throw new Error("Invalid AGY session binding");
       const capability = randomUUID();
       agyTokens.set(capability, { target, generation });
@@ -313,7 +328,7 @@ async function serveMcp(): Promise<void> {
           rootSessionId: request.params._meta?.["antigravity.google/root_conversation_id"] },
       }, { token, timeoutMs: 120_000 });
     } catch (error) {
-      return { isError: true, content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }] };
+      return { isError: true, content: [{ type: "text", text: errorMessage(error) }] };
     }
   });
   await server.connect(new StdioServerTransport());

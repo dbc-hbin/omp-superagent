@@ -1,15 +1,16 @@
 use std::collections::HashSet;
 
-use twilight_http::request::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use twilight_http::{request::RequestBuilder, routing::Route as HttpRoute};
+use twilight_model::id::marker::{ChannelMarker, MessageMarker};
 
 use super::model::{Channel, Message, RemoteMessage, Route, snowflake, utf16};
 use super::permissions::{
     CREATE_PUBLIC_THREADS, MANAGE_THREADS, READ_HISTORY, SEND_IN_THREADS, SEND_MESSAGES,
     VIEW_CHANNEL, has,
 };
-use super::rest::{broken, no_mentions};
+use super::rest::{broken, discord_id, no_mentions};
 use super::{Effect, EffectError, State, ThreadScope};
 
 #[derive(Deserialize)]
@@ -241,7 +242,8 @@ impl State {
                 "This guild channel cannot create a public conversation thread",
             ));
         }
-        let path = format!("channels/{}/threads", parent.id);
+        let channel = discord_id(&parent.id)?;
+        let owner = discord_id(&self.config.owner_id)?;
         let mut body = json!({ "name": title });
         let mut sent_starter = false;
         let endpoint = if parent.is_forum() {
@@ -261,7 +263,9 @@ impl State {
             if let Some(tags) = applied {
                 body["applied_tags"] = json!(tags);
             }
-            path
+            HttpRoute::CreateForumThread {
+                channel_id: channel.get(),
+            }
         } else {
             forum_tags(&parent, applied, 0)?;
             if origin.is_some()
@@ -275,42 +279,49 @@ impl State {
                 ));
             }
             if let Some(source) = source {
-                if !snowflake(source) {
-                    return Err(EffectError::rejected("Invalid thread source message ID"));
-                }
+                let message_id = discord_id(source)
+                    .map_err(|_| EffectError::rejected("Invalid thread source message ID"))?;
                 let message: Message = self
                     .rest
-                    .get(&format!("channels/{}/messages/{source}", parent.id))
+                    .model(self.rest.sdk.message(channel, message_id))
                     .await?;
                 if message.id != source || !message.matches(route) {
                     return Err(EffectError::rejected(
                         "Discord thread source does not belong to this destination",
                     ));
                 }
-                format!("channels/{}/messages/{source}/threads", parent.id)
+                HttpRoute::CreateThreadFromMessage {
+                    channel_id: channel.get(),
+                    message_id: message_id.get(),
+                }
             } else if parent.kind == 5 {
                 let starter: RemoteMessage = self.rest.response(
                     self.rest
-                        .request(Method::Post, &format!("channels/{}/messages", parent.id))
+                        .message(channel)
                         .json(&json!({ "content": title, "allowed_mentions": no_mentions() })),
                 )
                 .await?;
-                if !starter.belongs(route) || !snowflake(&starter.id) {
-                    return Err(broken(
-                        "Discord thread starter had an unexpected destination",
-                    ));
+                let invalid = || broken("Discord thread starter had an unexpected destination");
+                if !starter.belongs(route) {
+                    return Err(invalid());
                 }
+                let message_id = discord_id::<MessageMarker>(&starter.id).map_err(|_| invalid())?;
                 sent_starter = true;
-                format!("channels/{}/messages/{}/threads", parent.id, starter.id)
+                HttpRoute::CreateThreadFromMessage {
+                    channel_id: channel.get(),
+                    message_id: message_id.get(),
+                }
             } else {
                 body["type"] = json!(11);
-                path
+                HttpRoute::CreateThread {
+                    channel_id: channel.get(),
+                }
             }
         };
-        let returned = self.rest.response::<Channel>(
-            self.rest.request(Method::Post, &endpoint).json(&body),
-        )
-        .await;
+        let returned = self
+            .rest
+            .response::<Channel>(RequestBuilder::new(&endpoint).json(&body))
+            .await;
         let created = returned.map_err(|error| if sent_starter {
             broken("Discord sent the announcement starter but thread creation could not be confirmed")
         } else { error })?;
@@ -320,11 +331,11 @@ impl State {
             self.route_for(&created)
         }
         .map_err(|_| broken("Created Discord thread had an unexpected destination"))?;
-        let Some(thread_id) = actual.thread_id.as_deref().filter(|id| snowflake(id)) else {
-            return Err(broken(
-                "Created Discord thread had an unexpected destination",
-            ));
-        };
+        let thread_id = actual
+            .thread_id
+            .as_deref()
+            .and_then(|id| discord_id(id).ok())
+            .ok_or_else(|| broken("Created Discord thread had an unexpected destination"))?;
         if actual.parent() != route.physical()
             || origin.is_some() && !matches!(created.kind, 10 | 11)
         {
@@ -336,16 +347,10 @@ impl State {
         // A created thread starts with only the bot as a member. Adding the
         // owner keeps the new route usable without delaying the confirmed
         // creation: the write is bounded by the REST timeout and never retried.
-        let request = self.rest.request(
-            Method::Put,
-            &format!(
-                "channels/{thread_id}/thread-members/{}",
-                self.config.owner_id
-            ),
-        );
         let rest = self.rest.clone();
         self.rest.detach(async move {
-            if rest.empty(request).await.is_err() {
+            let request = rest.sdk.add_thread_member(thread_id, owner);
+            if rest.trigger(request).await.is_err() {
                 eprintln!("Discord thread owner membership could not be confirmed");
             }
         });
@@ -446,12 +451,12 @@ impl State {
                 context.permissions,
             )?;
         }
-        self.rest.empty(
-            self.rest
-                .request(Method::Patch, &format!("channels/{}", context.channel.id))
-                .json(&body),
-        )
-        .await?;
+        let endpoint = HttpRoute::UpdateChannel {
+            channel_id: discord_id::<ChannelMarker>(&context.channel.id)?.get(),
+        };
+        self.rest
+            .empty(RequestBuilder::new(&endpoint).json(&body))
+            .await?;
         let readback_error = || {
             broken(
                 "Discord thread update was sent but authoritative readback could not be confirmed",

@@ -11,7 +11,7 @@ use twilight_model::gateway::{
 use super::State;
 
 pub(super) async fn shard(state: &State) -> Result<Shard> {
-    let discovery: BotConnectionInfo = state.rest.get("gateway/bot").await?;
+    let discovery: BotConnectionInfo = state.rest.model(state.rest.sdk.gateway().authed()).await?;
     let limits = discovery.session_start_limit;
     let queue = InMemoryQueue::new(
         limits.max_concurrency, limits.remaining,

@@ -1,14 +1,35 @@
+import { tryParseJson } from "@oh-my-pi/pi-utils/json";
 import { SocketModeClient } from "@slack/socket-mode";
 import { LogLevel, WebClient, WebAPIHTTPError, WebAPIPlatformError, WebAPIRateLimitedError } from "@slack/web-api";
 import { OutcomeError, boundedFetch, serve, testRoot, type Driver, type Peer } from "./sdk-worker";
 
 const logger = { debug() {}, info() {}, warn() {}, error() {}, setLevel() {}, setName() {}, getLevel: () => LogLevel.ERROR };
 
-function driver(config: any, peer: Peer): Driver {
+interface SlackEnvelope {
+  envelope_id: string;
+  type: string;
+  body: unknown;
+  retry_num?: number;
+  accepts_response_payload?: boolean;
+  ack(payload?: unknown): Promise<void>;
+}
+
+type SlackMethods = {
+  readonly api: { readonly method: string; readonly args: Record<string, unknown>; readonly token?: string | null; readonly readRetry?: boolean };
+  readonly exportManifest: { readonly token: string; readonly appId: string };
+  readonly upload: { readonly file: string; readonly filename: string; readonly channel_id: string }
+    & ({ readonly thread_ts?: never } | { readonly thread_ts: string });
+  readonly start: { readonly appId: string; readonly repairReady: boolean };
+  readonly ready: null;
+  readonly ack: { readonly key: number; readonly payload: unknown };
+  readonly stop: null;
+};
+
+function driver(config: { bot: string; app?: string; team?: string; testRoot?: string | null }, peer: Peer): Driver<SlackMethods> {
   const local = testRoot(config.testRoot);
   const lifetime = new AbortController();
   const root = local ? local + "/api/" : "https://slack.com/api/";
-  const apiFetch = async (target: string | URL, init?: any) => {
+  const apiFetch = async (target: string | URL, init?: RequestInit) => {
     const url = new URL(target);
     if (url.origin + "/api/" !== root || !url.pathname.startsWith("/api/")) {
       if (url.protocol !== "https:" || url.hostname !== "files.slack.com" ||
@@ -32,20 +53,21 @@ function driver(config: any, peer: Peer): Driver {
   let identityRejected = false;
   let repairReady = false;
   let key = 0;
-  const acknowledgements = new Map<number, (payload?: unknown) => Promise<void>>();
+  const acknowledgements = new Map<number, SlackEnvelope["ack"]>();
 
   // This public extension hook adds the configured application identity check;
   // Slack's SDK still parses envelopes, binds ACKs to sockets and owns lifecycle.
   class OwnedSocket extends SocketModeClient {
     protected override async onWebSocketMessage(data: string | ArrayBuffer, binary: boolean, socket?: SocketModeClient["websocket"]) {
+      if (binary) return super.onWebSocketMessage(data, binary, socket);
       const text = typeof data === "string" ? data : Buffer.from(data).toString();
       if (Buffer.byteLength(text) > 2 * 1024 * 1024) {
         if (connectedOnce) socket?.disconnect();
         else await this.disconnect();
         return;
       }
-      let message: any;
-      try { message = JSON.parse(text); } catch { return; }
+      const message = tryParseJson<{ type?: string; connection_info?: { app_id?: string } }>(text);
+      if (!message) return;
       if (message.type === "hello" && message.connection_info?.app_id !== appId) {
         identityRejected = true;
         if (connectedOnce) socket?.disconnect();
@@ -53,7 +75,7 @@ function driver(config: any, peer: Peer): Driver {
         return;
       }
       if (message.type === "hello") { connectedOnce = true; identityRejected = false; }
-      await super.onWebSocketMessage(data, binary, socket);
+      await super.onWebSocketMessage(text, binary, socket);
     }
   }
 
@@ -65,7 +87,7 @@ function driver(config: any, peer: Peer): Driver {
   }
   return {
     close,
-    async call(method, body) {
+    async call({ method, body }) {
       try {
         if (method === "api") {
           const client = body.token ? new WebClient(body.token, options) :
@@ -84,8 +106,7 @@ function driver(config: any, peer: Peer): Driver {
           } });
           const result = await manifest.apps.manifest.export({ app_id: body.appId });
           if (result.ok !== true || raw === undefined) throw new OutcomeError({ kind: "invalid" });
-          // Preserve unrelated manifest numeric lexemes through the native
-          // projection. WebClient remains the authority for the API outcome.
+          // Preserve unrelated manifest numeric lexemes through the native projection.
           return raw;
         }
         if (method === "upload") {
@@ -95,20 +116,20 @@ function driver(config: any, peer: Peer): Driver {
             return apiFetch(String(target), init);
           } });
           try {
-            const result = await upload.files.uploadV2({ ...body, file: Buffer.from(body.file, "base64") });
-            return result;
+            return await upload.files.uploadV2({ ...body, file: Buffer.from(body.file, "base64") });
           } catch (error) {
             if (!publishing) throw new OutcomeError({ kind: "unpublished" });
             throw error;
           }
         }
         if (method === "start") {
+          if (!config.app) throw new Error("Slack Socket Mode requires an app token");
           appId = body.appId;
           repairReady = body.repairReady === true;
           app = new OwnedSocket({
             appToken: config.app, logger,
             clientOptions: { ...options, teamId: undefined, retryConfig: { retries: 2 } },
-            clientPingTimeout: 5_000, serverPingTimeout: 35_000,
+            serverPingTimeout: 35_000,
           });
           app.on("authenticated", (result: { url?: string }) => {
             const url = new URL(result.url ?? "");
@@ -120,7 +141,7 @@ function driver(config: any, peer: Peer): Driver {
           app.on("connected", () => peer.emit({ event: "connected" }));
           app.on("reconnecting", () => peer.emit({ event: "reconnecting" }));
           app.on("disconnected", () => { acknowledgements.clear(); peer.emit({ event: "disconnected" }); });
-          app.on("slack_event", (event: any) => {
+          app.on("slack_event", (event: SlackEnvelope) => {
             if (typeof event.envelope_id !== "string" || !event.envelope_id) return;
             const id = ++key;
             acknowledgements.set(id, event.ack);

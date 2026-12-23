@@ -3,6 +3,8 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { errorMessage, isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { agyProfileName, buildAgyProfile } from "./agy-profile";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { WorkerHostProfile } from "../worker/worker-profile";
@@ -73,7 +75,7 @@ export function managedAgyOptions(ompRoot = process.env[MANAGED_SUPERKIT_FIXTURE
 
 export function managedAgyStatus(): ManagedSuperkitStatus | { error: string } {
   try { return managedSuperkitStatus(managedAgyOptions()); }
-  catch (error) { return { error: error instanceof Error ? error.message : String(error) }; }
+  catch (error) { return { error: errorMessage(error) }; }
 }
 
 export async function managedAgyLaunch(signal?: AbortSignal,
@@ -126,7 +128,7 @@ function readActive(root: string): ActiveRevision | null {
             typeof value.release.sha256 !== "string" || !sha256.test(value.release.sha256)))
       throw new Error("Invalid managed Superkit active pointer");
     return value;
-  } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+  } catch (error) { if (isEnoent(error)) return null; throw error; }
 }
 function installationDirectory(root: string, active: ActiveRevision): string {
   return active.release ? join(root, "releases", active.release.sha256) : join(root, "revisions", active.revision);
@@ -138,7 +140,7 @@ function validatePackage(directory: string, active: ActiveRevision): string {
   const path = packageDirectory(directory, active.repository);
   if (active.repository !== agyRepository) return validateManagedSuperkitPackage(path);
   const plugin: unknown = JSON.parse(readFileSync(join(path, "plugin.json"), "utf8"));
-  if (!record(plugin) || plugin.name !== "agy-superkit" || typeof plugin.version !== "string"
+  if (!isRecord(plugin) || plugin.name !== "agy-superkit" || typeof plugin.version !== "string"
       || !active.release || `v${plugin.version}` !== active.release.tag)
     throw new Error("AGY Superkit plugin identity does not match its release");
   return path;
@@ -172,7 +174,7 @@ function activeInstallation(options: ManagedSuperkitOptions) {
   const root = rootFor(options, manifest);
   try { assertOwned(root); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("Mandatory managed Superkit is not installed; run bun run prepare:superkit");
+    if (isEnoent(error)) throw new Error("Mandatory managed Superkit is not installed; run bun run prepare:superkit");
     throw error;
   }
   const active = readActive(root);
@@ -204,7 +206,7 @@ export function managedSuperkitStatus(options: ManagedSuperkitOptions = {}): Man
   const root = rootFor(options);
   let saved: Partial<ManagedSuperkitStatus> = {};
   try { saved = JSON.parse(readFileSync(join(root, "status.json"), "utf8")); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  catch (error) { if (!isEnoent(error)) throw error; }
   const active = readActive(root);
   const selection = active ? selectedPackage(root, active) : { packagePath: null, error: null };
   return { revision: active?.revision ?? null, releaseTag: active?.release?.tag ?? null,
@@ -226,7 +228,7 @@ async function initialize(root: string): Promise<void> {
     // ownership marker. Never claim a pre-existing, unmarked directory.
     for (let attempt = 0; attempt < 20; attempt++) {
       try { assertOwned(root); return; }
-      catch (cause) { if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause; }
+      catch (cause) { if (!isEnoent(cause)) throw cause; }
       await Bun.sleep(10);
     }
     assertOwned(root);
@@ -271,9 +273,6 @@ function download(url: string, options: {
   return run(["curl", "--disable", "--fail", "--silent", "--show-error", "--proto", "=http,https",
     ...route, ...options.args, "--", url], options.cwd, options.timeout, { input: options.authorization, signal: options.signal });
 }
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
 async function latestRelease(manifest: SuperkitManifest, root: string, signal?: AbortSignal): Promise<ReleaseIdentity & { readonly url: string }> {
   const pinnedTag = officialTagApi.exec(manifest.releaseApi)?.[1];
   const token = manifest.releaseApi === officialReleaseApi || manifest.releaseApi === agyReleaseApi || pinnedTag ? process.env[releaseTokenEnv] : undefined;
@@ -284,14 +283,14 @@ async function latestRelease(manifest: SuperkitManifest, root: string, signal?: 
     args: ["--header", "Accept: application/vnd.github+json", "--max-filesize", "2097152"],
     authorization: token ? new Blob([`Authorization: Bearer ${token}\n`]) : undefined,
   }));
-  const tag = record(data) ? data.tag_name : undefined;
+  const tag = isRecord(data) ? data.tag_name : undefined;
   const version = typeof tag === "string" ? releaseVersion.exec(tag)?.[1] : undefined;
-  if (!record(data) || typeof tag !== "string" || !version || data.draft !== false || data.prerelease !== false ||
+  if (!isRecord(data) || typeof tag !== "string" || !version || data.draft !== false || data.prerelease !== false ||
       !Array.isArray(data.assets)) throw new Error("Superkit upstream did not advertise a stable GitHub release");
   if (pinnedTag && tag !== pinnedTag) throw new Error(`Expected Superkit release ${pinnedTag}, got ${tag}`);
   const assets: unknown[] = data.assets;
   const zips = assets.filter((asset): asset is Record<string, unknown> & { name: string } =>
-    record(asset) && typeof asset.name === "string" && /\.zip$/i.test(asset.name));
+    isRecord(asset) && typeof asset.name === "string" && /\.zip$/i.test(asset.name));
   const name = manifest.repository === agyRepository ? "agy-superkit" : "omp-superkit";
   const standard = zips.filter(asset => asset.name === `${name}-${version}.zip`);
   // Prefer the published convention when there are also auxiliary ZIPs.
@@ -371,10 +370,10 @@ function agyProfile(root: string, active: ActiveRevision) {
       || !lstatSync(join(packagePath, "skills"), { throwIfNoEntry: false })?.isDirectory())
       throw new Error("Invalid managed AGY Superkit profile");
     const discovery: unknown = JSON.parse(readFileSync(join(workspace, ".agents", "plugins.json"), "utf8"));
-    if (!record(discovery) || !Array.isArray(discovery.exclude) || !discovery.exclude.includes("agy-superkit")
+    if (!isRecord(discovery) || !Array.isArray(discovery.exclude) || !discovery.exclude.includes("agy-superkit")
       || discovery.exclude.includes(agyProfileName)) throw new Error("Invalid managed AGY Superkit discovery settings");
     const plugin: unknown = JSON.parse(readFileSync(join(packagePath, "plugin.json"), "utf8"));
-    if (!record(plugin) || plugin.name !== agyProfileName || `v${plugin.version}` !== active.release?.tag)
+    if (!isRecord(plugin) || plugin.name !== agyProfileName || `v${plugin.version}` !== active.release?.tag)
       throw new Error("Managed AGY Superkit profile does not match its release");
     return true;
   };
@@ -419,7 +418,7 @@ async function probe(packagePath: string, stage: string, manifest: SuperkitManif
     if (!agy) throw new Error("Install the native AGY CLI to validate AGY Superkit");
     const result: unknown = JSON.parse(await run([agy, "plugin", "validate", packagePath, "--strict", "--json"],
       home, manifest.probeTimeoutMs, { env, signal }));
-    if (!record(result) || result.name !== pluginName || !record(result.components)
+    if (!isRecord(result) || result.name !== pluginName || !isRecord(result.components)
       || typeof result.components.skills !== "number" || result.components.skills < 1)
       throw new Error("AGY did not recognize the managed Superkit skills");
     return;
@@ -559,12 +558,18 @@ export async function managedSuperkitLaunch(options: ManagedSuperkitLaunchOption
       return output + decoder.decode();
     });
     return { composition, prepared, deadline };
+  } catch (failure) {
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill("SIGKILL"); }
+      catch (error) {
+        if (!hasFsCode(error, "ESRCH"))
+          throw new AggregateError([failure, error], errorMessage(failure), { cause: failure });
+      }
+    }
+    throw failure;
   } finally {
     // A descendant can hold a pipe open after the helper exits. Stop observing
     // its stdout rather than waiting on it (or stderr) past a phase deadline.
-    if (child.exitCode === null && child.signalCode === null) {
-      try { child.kill("SIGKILL"); } catch {} // The child may have just exited.
-    }
     void reader.cancel().catch(() => {});
   }
 }
@@ -684,7 +689,7 @@ async function launchComposition(input: ManagedSuperkitLaunchInput): Promise<Man
       let current: string;
       try { current = await realpath(entry); }
       catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        if (isEnoent(error)) return undefined;
         throw error;
       }
       if (!(await lstat(current)).isDirectory()) current = dirname(current);
@@ -693,7 +698,7 @@ async function launchComposition(input: ManagedSuperkitLaunchInput): Promise<Man
           const manifest = JSON.parse(await readFile(join(current, "package.json"), "utf8")) as PackageManifest;
           return manifest.name === "omp-superkit" ? current : undefined;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          if (!isEnoent(error)) throw error;
         }
         const parent = dirname(current);
         if (parent === current) return undefined;
@@ -883,7 +888,7 @@ async function prepareManagedSuperkit(options: ManagedSuperkitOptions, signal: A
             throw new Error("Existing immutable Superkit revision has different provenance");
           validatePackage(revisionRoot, provenance);
           preparedRepository = prepared.repository;
-        } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        } catch (error) { if (!isEnoent(error)) throw error; }
         stage = await mkdtemp(join(root, ".stage-"));
         const distribution = join(stage, "distribution");
         const packagePath = packageDirectory(preparedRepository ? revisionRoot : distribution, manifest.repository);

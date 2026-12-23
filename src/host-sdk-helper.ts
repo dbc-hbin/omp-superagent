@@ -2,6 +2,8 @@
 import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { chmod, lstat, rename, writeFile } from "node:fs/promises";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { errorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import type { RpcAbortAndRestoreQueueResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { HostOptions } from "./omp/host";
 import type { RotationSelection } from "./runtime/head-rotation";
@@ -106,7 +108,7 @@ async function run(operation: string | undefined, manifest: Manifest, input: unk
         }
         return false;
       }, error => {
-        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+        if (!isEnoent(error)) throw error;
         if (parkedSession !== undefined) throw new Error("Cannot recreate a missing hibernated HEAD session");
         if (expectedWorkerSession) throw new Error("Worker cannot recreate a missing reserved session");
         return true;
@@ -191,7 +193,7 @@ async function launch() {
     try { composition = await managedSuperkitLaunchComposition(input); }
     catch (error) {
       // Discovery refusals name the launch argument or package the operator must change.
-      process.stdout.write(`\nMANAGED_SUPERKIT_LAUNCH_ERROR ${JSON.stringify(error instanceof Error ? error.message : String(error))}\n`);
+      process.stdout.write(`\nMANAGED_SUPERKIT_LAUNCH_ERROR ${JSON.stringify(errorMessage(error))}\n`);
       process.exitCode = 1;
       return;
     }

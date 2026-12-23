@@ -1,11 +1,11 @@
-import { randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync, renameSync, unlinkSync,
-  writeFileSync, type Stats,
+  closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync, renameSync, unlinkSync, type Stats,
 } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { Type } from "@sinclair/typebox";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { writeFileAtomicallySync } from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 
 const maxBytes = 32 * 1024;
 const maxCalls = 40;
@@ -48,10 +48,6 @@ function existingText(path: string): { readonly text: string; readonly mode: num
     if (size > maxBytes || bytes.includes(0)) throw new RestrictedPathError("Only bounded UTF-8 text is supported");
     return { text: utf8.decode(bytes), mode: actual.mode & 0o777 };
   } finally { closeSync(fd); }
-}
-
-function isMissing(error: unknown): boolean {
-  return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
 function content(text: string) {
@@ -141,14 +137,12 @@ export default function groupWorktree(pi: ExtensionAPI): void {
         const target = location(path, "file");
         let mode = 0o644;
         try { mode = existingText(target).mode; }
-        catch (error) { if (!isMissing(error)) throw error; }
-        const temp = join(dirname(target), `.group-edit-${randomUUID()}`);
-        writeFileSync(temp, text, { mode, flag: "wx" });
-        try { renameSync(temp, target); }
-        catch (error) {
-          unlinkSync(temp);
-          throw error;
-        }
+        catch (error) { if (!isEnoent(error)) throw error; }
+        // The SDK suffix must fit even when the visible basename is already 255 bytes.
+        const staged = join(dirname(target), `.group-edit-${crypto.randomUUID()}`);
+        writeFileAtomicallySync(staged, text, mode & ~process.umask());
+        try { renameSync(staged, target); }
+        catch (error) { unlinkSync(staged); throw error; }
         remainingBytes -= bytes;
         return "File written inside the group worktree.";
       });

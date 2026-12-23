@@ -1,6 +1,7 @@
 import { on } from "node:events";
 import { watch } from "node:fs";
 import { basename, dirname } from "node:path";
+import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { parseConfig } from "./config";
 
 /** No controller, store or messenger is opened on unapproved bytes. The
@@ -15,7 +16,7 @@ export async function loadWakeConfig(path: string, expectedHash: string, signal:
       let bytes: ArrayBuffer | undefined;
       try { bytes = await Bun.file(path).arrayBuffer(); }
       catch (error) {
-        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+        if (!isEnoent(error)) throw error;
       }
       if (bytes && Bun.CryptoHasher.hash("sha256", bytes, "hex") === expectedHash) {
         return parseConfig(await new Blob([bytes]).json(), path);

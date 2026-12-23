@@ -2,7 +2,9 @@ import OpenAI from "openai";
 import { LiveWS } from "openai/resources/live/ws";
 import { serve, testRoot } from "./sdk-worker";
 
-await serve((config, peer) => {
+type LiveConfig = { readonly key: string; readonly testRoot: string | null };
+
+await serve<LiveConfig, { readonly send: OpenAI.Live.ClientEvent }>((config, peer) => {
   const root = testRoot(config.testRoot);
   const connection = new LiveWS(new OpenAI({
     apiKey: config.key, baseURL: root ? `${root}/v1` : undefined, maxRetries: 0,
@@ -26,7 +28,7 @@ await serve((config, peer) => {
     } catch { failed(); connection.close(); }
   })();
   return {
-    async call(method, event) {
+    async call({ method, body: event }) {
       if (method !== "send" || closed) throw new Error("Live connection is unavailable");
       connection.send(event);
     },

@@ -3,6 +3,8 @@ import type { FastModeState } from "../omp/host-protocol";
 import { parseTextSignature } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
+import { textContent } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
+import { asRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { answerModelLabel } from "../messaging/answer-model";
 import { nativeRequestScope, nativeTerminalOutcome, writtenRequest, type NativeRequestOwner } from "../omp/native-outcome";
 import { headRecoveryEvidence, laneQuotaExhausted, type RecoveryJournalOwner } from "./head-recovery";
@@ -66,7 +68,7 @@ export interface NativePromptResult {
 }
 
 export function record(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
+  return asRecord(value) ?? {};
 }
 export function successful(value: unknown, operation: string): Record<string, unknown> {
   const envelope = record(value);
@@ -100,10 +102,9 @@ function textSignature(part: unknown): Partial<NonNullable<ReturnType<typeof par
 export function assistantText(value: unknown): string | null {
   const message = record(value);
   if (message.role !== "assistant" || !Array.isArray(message.content)) return null;
-  const text = message.content.filter(part => record(part).type === "text"
+  const text = textContent(message.content.filter(part => record(part).type === "text"
     && textSignature(part).phase !== "commentary"
-    && (message.stopReason !== "toolUse" || textSignature(part).phase === "final_answer"))
-    .map(part => String(record(part).text ?? "")).join("");
+    && (message.stopReason !== "toolUse" || textSignature(part).phase === "final_answer")));
   return text.trim() ? text : null;
 }
 
@@ -150,7 +151,7 @@ export function assistantProgress(value: unknown): { text: string; identity: str
   const parts = message.content.filter(part => record(part).type === "text"
     && (textSignature(part).phase === "commentary"
       || message.stopReason === "toolUse" && textSignature(part).phase !== "final_answer"));
-  const text = parts.map(part => String(record(part).text ?? "")).join("");
+  const text = textContent(parts);
   if (!text.trim()) return null;
   const ids = parts.map(part => textSignature(part).id).filter((id): id is string => id !== undefined);
   return { text, identity: typeof message.id === "string" ? message.id : ids.length ? JSON.stringify(ids) : text };
@@ -161,8 +162,7 @@ export function headJobResults(message: Record<string, unknown>): Map<string, st
   const jobs = record(message.details).jobs;
   if (!Array.isArray(jobs) || !jobs.length) return batch;
   const content = typeof message.content === "string" ? message.content
-    : Array.isArray(message.content) ? message.content.filter(part => record(part).type === "text")
-      .map(part => String(record(part).text ?? "")).join("") : "";
+    : Array.isArray(message.content) ? textContent(message.content.filter(part => part != null)) : "";
   for (const job of jobs) {
     const { jobId, status } = record(job);
     if (typeof jobId !== "string") { batch.set("", ""); continue; }

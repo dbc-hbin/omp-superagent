@@ -4,9 +4,10 @@ use serde_json::json;
 use std::{fmt::Write as _, time::Duration};
 use time::OffsetDateTime;
 use tokio::{sync::oneshot, time::Instant};
+use twilight_model::{channel::message::MessageFlags, id::Id as DiscordId};
 use uuid::Uuid;
 
-use crate::discord::CONFIRMED_VOICE_DRAFT_PREFIX;
+use crate::discord::{CONFIRMED_VOICE_DRAFT_PREFIX, rest::no_mentions};
 
 use super::Rest;
 use super::policy::{Id, Message, Route, User, timestamp};
@@ -186,8 +187,8 @@ impl Receipt {
 }
 
 pub(super) fn post_message(rest: &Rest, route: Route, content: &str) -> twilight_http::request::RequestBuilder {
-    rest.request(twilight_http::request::Method::Post, &format!("channels/{}/messages", route.text))
-        .json(&json!({"content": content, "allowed_mentions": {"parse": [], "replied_user": false}, "flags": 4}))
+    rest.message(DiscordId::new(route.text.get()))
+        .json(&json!({"content": content, "allowed_mentions": no_mentions(), "flags": MessageFlags::SUPPRESS_EMBEDS}))
 }
 
 fn render(text: &str) -> Result<String> {

@@ -1,7 +1,18 @@
 import { Api, Bot, GrammyError, InputFile, type RawApi } from "grammy/web";
-import { OutcomeError, boundedFetch, serve, testRoot, type Driver, type Peer } from "./sdk-worker";
+import { OutcomeError, boundedFetch, serve, testRoot, type CancelSignal, type Driver, type Peer } from "./sdk-worker";
 
-function driver(config: any, peer: Peer): Driver {
+type TelegramMethods = {
+  readonly api: {
+    readonly method: keyof RawApi;
+    readonly args: Record<string, unknown>;
+    readonly file: { readonly field: "photo" | "document"; readonly name: string; readonly data: string } | null;
+    readonly readRetry?: boolean;
+  };
+  readonly start: { readonly recovering: boolean } | null;
+  readonly stop: null;
+};
+
+function driver(config: { token: string; testRoot?: string | null }, peer: Peer): Driver<TelegramMethods> {
   const apiRoot = testRoot(config.testRoot) ?? "https://api.telegram.org";
   const lifetime = new AbortController();
   function options() {
@@ -40,7 +51,7 @@ function driver(config: any, peer: Peer): Driver {
   }
   return {
     close,
-    async call(method, body) {
+    async call({ method, body }) {
       try {
         if (method === "api") {
           const args = { ...body.args };
@@ -52,14 +63,15 @@ function driver(config: any, peer: Peer): Driver {
           if (body.method === "getMe") {
             if (body.readRetry) {
               const initialized = new Bot(config.token, { client: options() });
-              // The web runtime accepts native AbortSignal; published types name its polyfill.
-              await initialized.init(lifetime.signal as unknown as Parameters<Bot["init"]>[0]);
+              // grammY web observes cancellation; its Node declarations also require polyfill-only dispatchEvent.
+              const web: { init(signal?: CancelSignal): Promise<void> } = initialized;
+              await web.init(lifetime.signal);
               return identity = initialized.botInfo;
             }
             return identity = await api.getMe();
           }
           if (body.method === "getWebhookInfo") return await api.getWebhookInfo();
-          return await (raw[body.method as keyof RawApi] as (args: object) => Promise<unknown>)(args);
+          return await (raw[body.method] as (args: object) => Promise<unknown>)(args);
         }
         if (method === "start") {
           stopping = false;
@@ -92,7 +104,6 @@ function driver(config: any, peer: Peer): Driver {
               throw error;
             }
           });
-          bot.use(async () => {});
           const ready = Promise.withResolvers<void>();
           running = bot.start({ onStart: () => ready.resolve() }).catch((error) => {
             ready.reject(error);

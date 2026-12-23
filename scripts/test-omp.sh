@@ -13,17 +13,8 @@ if [[ ! $selection || $selection == --latest || $selection == --installed ]]; th
 else
   tag=$selection # CI shares this exact release with the packaging job.
 fi
-if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "Expected an exact OMP release tag; got '$tag'." >&2
-  exit 2
-fi
+bun --no-env-file scripts/omp-sdk.ts "$tag"
 export OMP_TEST_EXPECTED_VERSION=${tag#v}
-sdk_mismatch=$(bun --no-env-file -p 'Object.entries(require("./package.json").dependencies).filter(([name, version]) => name.startsWith("@oh-my-pi/") && version !== process.env.OMP_TEST_EXPECTED_VERSION).map(([name, version]) => `${name}@${version}`).join(", ")')
-if [[ $sdk_mismatch ]]; then
-  echo "Selected OMP $tag requires matching SDK dependencies; update $sdk_mismatch." >&2
-  echo "Update with: bun add @oh-my-pi/{pi-ai,pi-catalog,pi-coding-agent,pi-natives,pi-utils}@$OMP_TEST_EXPECTED_VERSION" >&2
-  exit 2
-fi
 unset GH_TOKEN
 directory=$(mktemp -d "${TMPDIR:-/tmp}/omp-sa-test-cli.XXXXXXXX")
 trap 'find -P "$directory" -type d -exec chmod u+w {} + && rm -rf -- "$directory"' EXIT

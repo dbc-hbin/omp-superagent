@@ -1,5 +1,6 @@
 import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { physicalRoute, type Platform, type Route } from "../contracts";
 import { resolveOmpCommand } from "../omp/installed-omp";
 import { groupRoom, parseGroupRooms, type GroupRoom } from "../group/group-policy";
@@ -95,8 +96,8 @@ export interface Config {
 }
 
 function record(value: unknown, name: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${name} must be an object`);
-  return value as Record<string, unknown>;
+  if (!isRecord(value)) throw new Error(`${name} must be an object`);
+  return value;
 }
 function text(value: unknown, name: string): string {
   if (typeof value !== "string" || !value.trim()) throw new Error(`${name} is required`);

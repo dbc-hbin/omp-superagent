@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { fileEvidence } from "./lane/file-evidence";
 import { fileURLToPath } from "node:url";
 import type { ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
@@ -36,9 +37,6 @@ const parameters = Type.Object({
 // Resumed native journals can still contain retired board tools. They were never work evidence.
 const coordinationTool = (name: string) =>
   name === "lane_report" || name === RESULT_ATTACH_TOOL || name === "decision_ask" || name.startsWith("board_");
-const record = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
-
 function toolRecords(ctx: ExtensionContext, ids: ReadonlySet<string>) {
   const calls = new Map<string, ToolCall>();
   const results = new Map<string, ToolResultMessage>();
@@ -75,14 +73,14 @@ function toolEvidence(id: string, records: ReturnType<typeof toolRecords>): Lane
 
 function transportedCoordination(call: ToolCall, result: ToolResultMessage): boolean {
   const details = result.details;
-  if (!record(details)) return false;
+  if (!isRecord(details)) return false;
   const device = details.xdev;
-  if (call.name === "write" && record(device) && device.mode === "execute" &&
+  if (call.name === "write" && isRecord(device) && device.mode === "execute" &&
       typeof device.tool === "string" && call.arguments.path === `xd://${device.tool}` && coordinationTool(device.tool))
     return true;
   // The shell's dispatch records, not command text or stdout, identify tools that ran.
   return call.name === "bash" && Array.isArray(details.toolCommands) &&
-    details.toolCommands.some((dispatch: unknown) => record(dispatch) && dispatch.mode === "execute" &&
+    details.toolCommands.some((dispatch: unknown) => isRecord(dispatch) && dispatch.mode === "execute" &&
       typeof dispatch.exitCode === "number" && typeof dispatch.tool === "string" && coordinationTool(dispatch.tool));
 }
 
