@@ -69,13 +69,16 @@ export function successful(value: unknown, operation: string): Record<string, un
   if (envelope.success !== true) throw new Error(`${operation} was not acknowledged by the native host`);
   return record(envelope.data);
 }
+export function nativeHttpStatus(value: unknown) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599
+    ? { httpStatus: value } : {};
+}
 export function nativePromptResult(frame: Record<string, unknown>): NativePromptResult {
   const result = { status: String(frame.status), agentInvoked: frame.agentInvoked === true };
   if (frame.status !== "error") return result;
   const error = record(frame.error);
   return { ...result, ...(laneQuotaExhausted(error) ? { quota: true } : {}),
-    ...(typeof error.httpStatus === "number" && Number.isInteger(error.httpStatus) && error.httpStatus >= 400 && error.httpStatus <= 599
-      ? { httpStatus: error.httpStatus } : {}),
+    ...nativeHttpStatus(error.httpStatus),
     ...(typeof error.retryable === "boolean" ? { retryable: error.retryable } : {}) };
 }
 
