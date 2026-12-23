@@ -37,7 +37,7 @@ import { ResultAttachments } from "./result-attachments";
 import { headToolDefinitions } from "../head-tools";
 import { type PreparedAttachment, prepareImages, readAttachmentBytes, stageWorkerAttachments } from "./inbound-attachments";
 import { RpcCommandError } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
-import { assistantAnswerModel, assistantProgress, assistantText, headJobResults, nativePromptResult, nativeReply, nativeThinkingLevel, record,
+import { assistantAnswerModel, assistantProgress, assistantText, headJobResults, nativeHttpStatus, nativePromptResult, nativeReply, nativeThinkingLevel, record,
   successful,
   type NativeJournal, type NativePromptResult, type RuntimeHost, type RuntimeState } from "./native-frames";
 import { HostConnection, type HostOptions, PR_REVIEW_INPUT_PREFIX, startHost } from "../omp/host";
@@ -305,7 +305,7 @@ interface Live {
   nativeVersion: number;
   modelIdleVersion: number;
   modelSelectionVersion: number;
-  assistantOutcome?: { status: "completed" | "error" | "aborted"; run: number; quota?: true; truncated?: true };
+  assistantOutcome?: { status: "completed" | "error" | "aborted"; run: number; quota?: true; httpStatus?: number; truncated?: true };
   text: string;
   busy: boolean;
   lastActivity: number;
@@ -517,6 +517,16 @@ function laneFailureNotice(store: StorePort, input: InputRecord, failure: {
   return `레인 실행이 실패했습니다.${details ? ` (${details})` : ""} ${toolFree
     ? "도구 실행 전 실패로 종료했습니다. 원래 범위에서 복구를 판단하세요."
     : "효과가 불확실합니다. 원래 세션과 결과를 대조하고 작업을 반복하지 마세요."}`;
+}
+
+function headFailureNotice(input: InputRecord, quota: boolean, httpStatus?: number): string {
+  const reason = quota ? "모델 사용 한도에 도달했습니다." : "실행이 실패했습니다.";
+  const resolve = input.route.platform === "slack" ? "!resolve" : "/resolve";
+  return `${reason}${httpStatus ? ` (HTTP ${httpStatus})` : ""} 요청을 보류했습니다. 완료로 처리하거나 다시 실행하지 않았습니다. 원래 세션과 외부 작업을 확인한 뒤 ${resolve} ${input.id} 로 이 요청을 닫을 수 있습니다.`;
+}
+
+function headFollowupFailure(input: InputRecord, result: NativePromptResult) {
+  return { id: `${input.id}:answer`, text: headFailureNotice(input, !!result.quota, result.httpStatus) };
 }
 
 interface HeadRoutingHint {
@@ -6816,6 +6826,7 @@ export class Superagent {
     // The checkpoint itself never makes an older answer a detached continuation.
     live.ownedRuns = terminal > cursor ? Math.max(saved.ownedRuns + 1, 2) : saved.ownedRuns;
     live.assistantOutcome = { status: outcome.status, run: live.ownedRuns,
+      ...nativeHttpStatus(outcome.error?.httpStatus),
       ...(outcome.status === "error" && laneQuotaExhausted(outcome.assistant ?? outcome.error) ? { quota: true } : {}) };
     if (outcome.status === "completed") {
       const reply = this.recoveredReply(live.input, branch, branch.slice(cursor + 1));
@@ -7827,7 +7838,12 @@ export class Superagent {
       return;
     }
     const acknowledge = (selected: InputRecord) => {
-      this.controlReply(input, `Uncertain HEAD input ${JSON.stringify(selected.id)} is now cancelled and no longer holds the durable queue. Native work must still settle before later work runs. This is not a retry and not a completion claim. ${this.store.inputs("main").some(candidate => candidate.state === "uncertain" && candidate.id !== input.id) ? "Other uncertain inputs remain held." : "No uncertain HEAD input remains."}`, "done");
+      const remaining = this.store.inputs("main", "uncertain").filter(candidate => candidate.id !== input.id);
+      const next = remaining.find(candidate => routeKey(candidate.route) === routeKey(input.route));
+      const resolve = input.route.platform === "slack" ? "!resolve" : "/resolve";
+      const hint = next ? `After checking the original work, close the next hold in this conversation with ${resolve} ${next.id}`
+        : remaining.length ? "Other uncertain inputs remain held." : "No uncertain HEAD input remains.";
+      this.controlReply(input, `Uncertain HEAD input ${JSON.stringify(selected.id)} is now cancelled and no longer holds the durable queue. Native work must still settle before later work runs. This is not a retry and not a completion claim. ${hint}`, "done");
       const head = this.live.get("main");
       if (head) this.background(this.finish(head));
       const agy = this.agy.live.get("main");
@@ -10288,6 +10304,7 @@ export class Superagent {
       // supersede that request's earlier successful yield, without leaking text
       // or raw provider diagnostics from a previous/failed turn.
       live.assistantOutcome = { status: message.stopReason, run,
+        ...nativeHttpStatus(message.errorStatus),
         ...(message.stopReason === "error" && laneQuotaExhausted(message)
           ? { quota: true } : {}) };
       this.clearAnswer(live);
@@ -10706,8 +10723,7 @@ export class Superagent {
           && (live.result?.status === "completed" || !admitted.result.agentInvoked || record(frame.error).code === "cost_cap")) {
           // A rejected follow-up has its own receipt even while the opening request is still awaiting work.
           const { id, route } = admitted.input;
-          if (this.store.settle(id, "uncertain", { id: `${id}:answer`,
-            text: `후속 요청이 실패해 결과를 보류했습니다. 자동으로 다시 실행하지 않았습니다. 원래 세션과 외부 작업을 확인한 뒤 /resolve ${id} 로 보류를 해제할 수 있습니다.` })) {
+          if (this.store.settle(id, "uncertain", headFollowupFailure(admitted.input, admitted.result))) {
             this.activity(admitted.input, "idle");
             this.wakeOutputs(route);
           }
@@ -10839,8 +10855,9 @@ export class Superagent {
     let conversationBoundary: string | undefined;
     const laneError = live.id !== "main" && outcome === "error";
     const continuation = result?.goalResume || (live.assistantOutcome?.run ?? 0) > 1;
-    const quota = laneError && (continuation ? live.assistantOutcome?.quota
-      : result?.quota || (live.assistantOutcome?.run === live.ownedRuns && live.assistantOutcome?.quota));
+    const assistant = live.assistantOutcome?.run === live.ownedRuns ? live.assistantOutcome : undefined;
+    const quota = outcome === "error" && (continuation ? live.assistantOutcome?.quota : result?.quota || assistant?.quota);
+    const httpStatus = continuation ? assistant?.httpStatus : result?.httpStatus ?? assistant?.httpStatus;
     if (laneError && input && admissions.length === 1 && !continuation && this.recoveryIdle(state, live.id)) {
       const evidence = await this.readSettledFailure(live, input, state);
       const confirmed = await this.settlementState(live);
@@ -10914,7 +10931,7 @@ export class Superagent {
         : toolFree
           ? "실행이 실패했습니다. 도구를 실행하기 전에 모델 또는 제공자가 응답을 거절하거나 오류를 냈습니다. 작업 완료로 처리하지 않았고 다시 실행하지 않았습니다. 다음 요청은 계속 처리합니다."
           : headFailed
-            ? `실행이 실패했습니다. 작업 완료로 처리하지 않았고 다시 실행하지 않았습니다. 실패 전에 도구가 실행됐거나 효과를 확인할 수 없어 이 요청은 보류 중입니다. 원래 작업을 확인한 뒤 /resolve ${input.id} 로 이 요청을 닫을 수 있습니다.`
+            ? headFailureNotice(input, !!quota, httpStatus)
             : "실행이 실패했습니다. 작업 완료로 처리하지 않았습니다.");
       const headFollowups: string[] = [];
       const sharedAnswerAt = !completed ? undefined : live.headJobMixed ? live.headJobCleanAnswer?.followupProofAt
@@ -10928,12 +10945,13 @@ export class Superagent {
           catch (error) { this.report(toError(error)); }
         }
         // Ordinary joined completions share the owner's answer. An independent
-        // failed lane steering command must not disappear behind a successful owner.
+        // failed steering command must not disappear behind a successful owner.
         const separateError = live.id !== "main" && status === "error"
           && (!laneError || Boolean(admitted.result?.quota) !== Boolean(quota));
         const settled = this.store.settle(admitted.input.id, status === "completed" ? "done" : status === "aborted" ? "cancelled" : "uncertain",
           separateError ? { id: `${admitted.input.id}:answer`, laneFailure: admitted.result?.quota ? "quota" : "recover",
-            text: laneFailureNotice(this.store, admitted.input, { quota: !!admitted.result?.quota, toolFree: false, result: admitted.result }) } : undefined);
+            text: laneFailureNotice(this.store, admitted.input, { quota: !!admitted.result?.quota, toolFree: false, result: admitted.result }) }
+          : live.id === "main" && completed && status === "error" ? headFollowupFailure(admitted.input, admitted.result) : undefined);
         if (settled && status === "completed" && admitted.result?.agentInvoked && sharedAnswerAt !== undefined
           && admitted.followupEnteredAt !== undefined && admitted.followupEnteredAt < sharedAnswerAt) {
           headFollowups.push(admitted.input.id);
