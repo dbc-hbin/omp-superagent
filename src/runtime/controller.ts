@@ -519,6 +519,12 @@ function laneFailureNotice(store: StorePort, input: InputRecord, failure: {
     : "효과가 불확실합니다. 원래 세션과 결과를 대조하고 작업을 반복하지 마세요."}`;
 }
 
+function headFailureNotice(input: InputRecord, quota: boolean, httpStatus?: number): string {
+  const reason = quota ? "모델 사용 한도에 도달했습니다." : "실행이 실패했습니다.";
+  const resolve = input.route.platform === "slack" ? "!resolve" : "/resolve";
+  return `${reason}${httpStatus ? ` (HTTP ${httpStatus})` : ""} 요청을 보류했습니다. 완료로 처리하거나 다시 실행하지 않았습니다. 원래 세션과 외부 작업을 확인한 뒤 ${resolve} ${input.id} 로 이 요청을 닫을 수 있습니다.`;
+}
+
 interface HeadRoutingHint {
   readonly subjectFromHeld: boolean;
   evidence?: string | null;
@@ -7827,7 +7833,12 @@ export class Superagent {
       return;
     }
     const acknowledge = (selected: InputRecord) => {
-      this.controlReply(input, `Uncertain HEAD input ${JSON.stringify(selected.id)} is now cancelled and no longer holds the durable queue. Native work must still settle before later work runs. This is not a retry and not a completion claim. ${this.store.inputs("main").some(candidate => candidate.state === "uncertain" && candidate.id !== input.id) ? "Other uncertain inputs remain held." : "No uncertain HEAD input remains."}`, "done");
+      const remaining = this.store.inputs("main", "uncertain").filter(candidate => candidate.id !== input.id);
+      const next = remaining.find(candidate => routeKey(candidate.route) === routeKey(input.route));
+      const resolve = input.route.platform === "slack" ? "!resolve" : "/resolve";
+      const hint = next ? `After checking the original work, close the next hold in this conversation with ${resolve} ${next.id}`
+        : remaining.length ? "Other uncertain inputs remain held." : "No uncertain HEAD input remains.";
+      this.controlReply(input, `Uncertain HEAD input ${JSON.stringify(selected.id)} is now cancelled and no longer holds the durable queue. Native work must still settle before later work runs. This is not a retry and not a completion claim. ${hint}`, "done");
       const head = this.live.get("main");
       if (head) this.background(this.finish(head));
       const agy = this.agy.live.get("main");
@@ -10707,7 +10718,7 @@ export class Superagent {
           // A rejected follow-up has its own receipt even while the opening request is still awaiting work.
           const { id, route } = admitted.input;
           if (this.store.settle(id, "uncertain", { id: `${id}:answer`,
-            text: `후속 요청이 실패해 결과를 보류했습니다. 자동으로 다시 실행하지 않았습니다. 원래 세션과 외부 작업을 확인한 뒤 /resolve ${id} 로 보류를 해제할 수 있습니다.` })) {
+            text: headFailureNotice(admitted.input, !!admitted.result.quota, admitted.result.httpStatus) })) {
             this.activity(admitted.input, "idle");
             this.wakeOutputs(route);
           }
@@ -10839,7 +10850,7 @@ export class Superagent {
     let conversationBoundary: string | undefined;
     const laneError = live.id !== "main" && outcome === "error";
     const continuation = result?.goalResume || (live.assistantOutcome?.run ?? 0) > 1;
-    const quota = laneError && (continuation ? live.assistantOutcome?.quota
+    const quota = outcome === "error" && (continuation ? live.assistantOutcome?.quota
       : result?.quota || (live.assistantOutcome?.run === live.ownedRuns && live.assistantOutcome?.quota));
     if (laneError && input && admissions.length === 1 && !continuation && this.recoveryIdle(state, live.id)) {
       const evidence = await this.readSettledFailure(live, input, state);
@@ -10914,7 +10925,7 @@ export class Superagent {
         : toolFree
           ? "실행이 실패했습니다. 도구를 실행하기 전에 모델 또는 제공자가 응답을 거절하거나 오류를 냈습니다. 작업 완료로 처리하지 않았고 다시 실행하지 않았습니다. 다음 요청은 계속 처리합니다."
           : headFailed
-            ? `실행이 실패했습니다. 작업 완료로 처리하지 않았고 다시 실행하지 않았습니다. 실패 전에 도구가 실행됐거나 효과를 확인할 수 없어 이 요청은 보류 중입니다. 원래 작업을 확인한 뒤 /resolve ${input.id} 로 이 요청을 닫을 수 있습니다.`
+            ? headFailureNotice(input, !!quota, continuation ? undefined : result?.httpStatus)
             : "실행이 실패했습니다. 작업 완료로 처리하지 않았습니다.");
       const headFollowups: string[] = [];
       const sharedAnswerAt = !completed ? undefined : live.headJobMixed ? live.headJobCleanAnswer?.followupProofAt
