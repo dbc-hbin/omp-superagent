@@ -388,7 +388,7 @@ async function identityPublicKey(path: string): Promise<string> {
   checkWorkerIdentity(path);
   const keygen = Bun.spawn(["ssh-keygen", "-y", "-f", path],
     { stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 10_000 });
-  const [key, code] = await Promise.all([new Response(keygen.stdout).text(), keygen.exited]);
+  const [key, code] = await Promise.all([keygen.stdout.text(), keygen.exited]);
   if (code !== 0) throw new WorkerRegistrationError("Could not read the dedicated worker SSH identity");
   return workerPublicKey(key.trimEnd());
 }

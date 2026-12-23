@@ -72,7 +72,7 @@ class Terminal {
     });
     this.reader = child;
     try {
-      const [buffer, code] = await Promise.all([new Response(child.stdout).arrayBuffer(), child.exited]);
+      const [buffer, code] = await Promise.all([Bun.readableStreamToArrayBuffer(child.stdout), child.exited]);
       if (code !== 0 || this.cancelled) throw new SetupCancelled();
       const bytes = Buffer.from(buffer);
       const value = bytes.toString("utf8");

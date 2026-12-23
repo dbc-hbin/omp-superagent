@@ -230,7 +230,7 @@ exceptions, judge limits, model adoption, and the private overlay contract.
 
 ## 1. Local Preparation — Does Not Start the Bot
 
-The current source uses Git, **Bun >= 1.4.4** (`packageManager: bun@1.4.4`), and a local
+The current source uses Git, **Bun >= 1.4.4** (`packageManager: bun@1.5.0`), and a local
 Unix socket. Installing Superagent does not install or update the OMP CLI. The Host uses
 the stock `omp` already on your `PATH`. The Host checks interfaces for `rpc-ui`, session
 resumption, extensions, model selection, and the OMP 19 daemon. The retired OMP 18 broker
@@ -546,7 +546,7 @@ To avoid changing the system Bun, you can use an isolated local copy. Point the 
 `bun` commands and any Bun path in the configuration at that copy.
 
 ```sh
-npm install --prefix .upstream/toolchain --no-save bun@1.4.4
+npm install --prefix .upstream/toolchain --no-save bun@1.5.0
 export PATH="$PWD/.upstream/toolchain/node_modules/.bin:$PATH"
 ```
 

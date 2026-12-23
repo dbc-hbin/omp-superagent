@@ -1,8 +1,7 @@
 import { realpathSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const root = resolve(import.meta.dir, "../..");
 
 /** Resolve outside dependency shims, including PATH injected by bun run/install. */
 export function discoverInstalledOmp(path = process.env.PATH ?? ""): string {
@@ -46,7 +45,7 @@ export async function inspectInstalledOmp(
       // Its first extraction and load on macOS can take more than ten seconds.
       cwd, env, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: args[0] === "--version" ? 10_000 : 30_000,
     });
-    const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    const [stdout, code] = await Promise.all([child.stdout.text(), child.exited]);
     if (code !== 0) throw new Error(`OMP executable ${executable}: ${args.join(" ")} failed (${code}); diagnostic output suppressed to protect credentials`);
     return stdout;
   };

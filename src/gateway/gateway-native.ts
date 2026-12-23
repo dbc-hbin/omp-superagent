@@ -1,13 +1,12 @@
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { Config } from "../config/config";
 import type { GatewayRestartRecord } from "../contracts";
 import { DeliveryError } from "../messaging/delivery";
 import { gatewayCall, gatewayPaths, gatewayStatus } from "./gateway-protocol";
 
-const root = fileURLToPath(new URL("../../", import.meta.url));
+const root = join(import.meta.dir, "../../");
 const binary = join(root, "gateway", "bin", `omp-gateway-${process.platform}-${process.arch}`);
 
 export async function requireGateway(): Promise<string> {
@@ -25,7 +24,7 @@ export async function launchGateway(config: Config, sourceHash: string) {
       OMP_SUPERAGENT_GATEWAY_START_CONFIG_SHA256: sourceHash },
     stdin: "ignore", stdout: "pipe", stderr: "inherit",
   });
-  const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+  const [stdout, code] = await Promise.all([child.stdout.text(), child.exited]);
   if (code !== 0) throw new Error(`Gateway startup not confirmed; inspect status and ${gatewayPaths(config).logPath}`);
   const report: unknown = JSON.parse(stdout);
   const status = await gatewayStatus(config);

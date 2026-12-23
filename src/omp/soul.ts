@@ -1,5 +1,5 @@
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
-import { Type } from "@sinclair/typebox";
+import { Type } from "@sinclair/typebox/type";
 import type { Inbound, StorePort } from "../contracts";
 import { ownerRoutingProse, transportRoutingProse } from "../routing/topic-history";
 import { Value } from "@sinclair/typebox/value";

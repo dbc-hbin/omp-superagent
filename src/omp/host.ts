@@ -5,7 +5,6 @@ import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as path from "node:path";
 import { Readable, type Writable } from "node:stream";
-import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
@@ -21,6 +20,7 @@ import { activeManagedSuperkit, managedSuperkitLaunch, MANAGED_SUPERKIT_ENV, MAN
 
 const CONNECT_TIMEOUT_MS = 5_000;
 const START_TIMEOUT_MS = 30_000;
+const hostExtension = path.join(import.meta.dir, "../host-extension.ts");
 export const PR_REVIEW_INPUT_PREFIX = "Static PR review input:\n";
 
 // These settings are scoped to the private launch overlay. In particular no
@@ -286,6 +286,10 @@ async function assertPrReviewLaunch(options: HostOptions): Promise<void> {
     throw new Error("Static PR review Host accepts only the native --profile launch prefix");
 }
 
+function hostExtensions(superkit: string, extension: string): string[] {
+  return [path.join(import.meta.dir, "../../"), superkit, extension, hostExtension];
+}
+
 export async function buildHostArgs(options: HostOptions, configPath = `${options.socketPath}.config.json`,
   composition?: { extensionPaths: string[]; noExtensions: boolean }): Promise<string[]> {
   assertSocketPath(options.socketPath);
@@ -308,7 +312,7 @@ export async function buildHostArgs(options: HostOptions, configPath = `${option
     return ["--mode", "rpc-ui", "--session", options.sessionFile, "--cwd", options.cwd,
       "--tools=", "--no-extensions", "--no-lsp", "--no-skills", "--no-rules", "--no-context-files",
       "--no-title", "--no-prewalk", "--offline",
-      "--trusted-extension", await fs.realpath(fileURLToPath(new URL("../host-extension.ts", import.meta.url))),
+      "--trusted-extension", await fs.realpath(hostExtension),
       "--system-prompt", PR_REVIEW_SYSTEM_PROMPT, "--config", configPath];
   }
   if (options.modelPreset) {
@@ -319,10 +323,7 @@ export async function buildHostArgs(options: HostOptions, configPath = `${option
       throw new Error("A native model preset must have a valid name");
   }
   const managedSuperkitPath = selectManagedSuperkit(options);
-  const extensions = composition?.extensionPaths ?? [
-    fileURLToPath(new URL("../../", import.meta.url)), managedSuperkitPath, options.extensionPath,
-    fileURLToPath(new URL("../host-extension.ts", import.meta.url)),
-  ];
+  const extensions = composition?.extensionPaths ?? hostExtensions(managedSuperkitPath, options.extensionPath);
   return [
     "--mode", "rpc-ui",
     "--session", options.sessionFile,
@@ -450,12 +451,10 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
     }
     const manifestPath = path.join(launchDirectory, "owner.json");
     const { env: _inheritedEnvironment, worker: _workerProfile, ...launchOptions } = options;
-    const helperPath = fileURLToPath(new URL("../host-sdk-helper.ts", import.meta.url));
+    const helperPath = path.join(import.meta.dir, "../host-sdk-helper.ts");
     let manifest: Record<string, unknown> | undefined;
     let workerMemory: { binding: WorkerMemoryBinding; env: Record<string, string> } | undefined;
-    const extensionPaths = managedSuperkitPath === undefined ? [] : [fileURLToPath(new URL("../../", import.meta.url)),
-      managedSuperkitPath, options.extensionPath,
-      fileURLToPath(new URL("../host-extension.ts", import.meta.url))];
+    const extensionPaths = managedSuperkitPath === undefined ? [] : hostExtensions(managedSuperkitPath, options.extensionPath);
     // The same helper discovers composition and then prepares the session.
     // The worker launch fence is committed only immediately before the manifest
     // is sent. Preparation and owner startup share the same deadline.

@@ -2,7 +2,7 @@ import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { asRecord } from "@oh-my-pi/pi-utils/type-guards";
-import { Type } from "@sinclair/typebox";
+import { Type } from "@sinclair/typebox/type";
 import type { Inbound } from "../contracts";
 import { hasWrittenDirectivePrefix, isOriginalMessage, readWorkerPlacementDirective, workerPlacementDirectiveKind, writtenDirectiveText } from "./written-directives";
 

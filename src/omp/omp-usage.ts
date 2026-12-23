@@ -110,8 +110,7 @@ async function runUsageCli(
     cwd: config.headCwd, env, stdin: "ignore", stdout: "pipe", stderr: invocation.captureReceipt ? "pipe" : "ignore",
     timeout: invocation.timeout ?? 30_000, killSignal: "SIGKILL",
   });
-  const [stdout, code, stderr] = await Promise.all([new Response(child.stdout).text(), child.exited,
-    child.stderr ? new Response(child.stderr).text() : ""]);
+  const [stdout, code, stderr] = await Promise.all([child.stdout.text(), child.exited, child.stderr?.text() ?? ""]);
   return { stdout, code, stderr };
 }
 

@@ -2,7 +2,6 @@ import * as fs from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import * as net from "node:net";
 import { dirname } from "node:path";
-import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { errorMessage } from "@oh-my-pi/pi-utils/type-guards";
@@ -218,7 +217,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
     modelRoles: settings.getModelRoles(), defaultThinkingLevel: cfgDefaultThinkingLevel.get(settings),
   });
   type NativeSession = InstanceType<typeof pi.pi.AgentSession>;
-  const review = createStaticReview(pi, fileURLToPath(import.meta.url), workerAttempt);
+  const review = createStaticReview(pi, import.meta.path, workerAttempt);
   if (reviewCwd) {
     pi.on("before_agent_start", () => ({ systemPrompt: [PR_REVIEW_SYSTEM_PROMPT] }));
   }

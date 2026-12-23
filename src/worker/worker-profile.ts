@@ -238,7 +238,7 @@ export async function requireWorkerStartupFlags(executable: string, cwd: string,
   const child = Bun.spawn([executable, "--help"], {
     cwd, env, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 30_000, killSignal: "SIGKILL",
   });
-  const [help, exit] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+  const [help, exit] = await Promise.all([child.stdout.text(), child.exited]);
   if (exit !== 0 || !flags.every(flag => new RegExp(`(?:^|\\s)${flag}(?=[\\s,=]|$)`, "m").test(help)))
     throw new WorkerRefusal("Enrolled stock OMP does not support the required worker startup isolation flags");
 }

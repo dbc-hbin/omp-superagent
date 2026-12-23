@@ -16,7 +16,7 @@ class NativeBuildError extends Error {
 
 async function capture(command: string[]): Promise<string> {
   const child = Bun.spawn(command, { cwd: root, stdin: "ignore", stdout: "pipe", stderr: "inherit" });
-  const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+  const [output, code] = await Promise.all([child.stdout.text(), child.exited]);
   if (code !== 0) throw new NativeBuildError(`Command failed (${code}): ${command.join(" ")}`);
   return output;
 }

@@ -198,7 +198,7 @@ AGY HEAD에서 Moonshot은 관리형 OMP 레인에서만 실행한다. 새 레�
 
 ## 1. 로컬 준비 — 봇은 시작하지 않음
 
-현재 소스는 Git, **Bun >= 1.4.4**(`packageManager: bun@1.4.4`)와 로컬 Unix socket을
+현재 소스는 Git, **Bun >= 1.4.4**(`packageManager: bun@1.5.0`)와 로컬 Unix socket을
 사용한다. Superagent는 OMP CLI를 설치하거나 업데이트하지 않는다. Host는 `PATH`에 이미
 있는 순정 `omp`를 쓰며, `rpc-ui`, 세션 재개, 확장, 모델 선택과 OMP 19 데몬
 인터페이스를 확인한다. OMP 18 브로커 인터페이스는 더 이상 지원하지 않는다.
@@ -485,7 +485,7 @@ bun install --frozen-lockfile
 이하 `bun` 명령과 설정의 Bun 경로는 이 도구를 가리키게 한다.
 
 ```sh
-npm install --prefix .upstream/toolchain --no-save bun@1.4.4
+npm install --prefix .upstream/toolchain --no-save bun@1.5.0
 export PATH="$PWD/.upstream/toolchain/node_modules/.bin:$PATH"
 ```
 

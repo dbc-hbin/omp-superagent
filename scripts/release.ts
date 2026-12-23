@@ -11,7 +11,7 @@ if (extra.length || mode !== undefined && mode !== "--publish" && mode !== "--re
 
 async function run(command: string[]): Promise<string> {
   const child = Bun.spawn(command, { cwd: root, stdin: "ignore", stdout: "pipe", stderr: "inherit" });
-  const text = await new Response(child.stdout).text();
+  const text = await child.stdout.text();
   if (await child.exited !== 0) throw new Error(`Command failed: ${command.join(" ")}`);
   return text.trim();
 }

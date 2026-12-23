@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
 import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { errorMessage, isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { agyProfileName, buildAgyProfile } from "./agy-profile";
@@ -12,7 +11,7 @@ import type { WorkerMemoryLaunch, WorkerMemoryPlan } from "../worker/worker-memo
 import type { ManagedMemoryStatus } from "./managed-memory";
 import type { NativeProfile, NativeProfileBinding, NativeProfilePaths } from "./native-sessions";
 
-const projectRoot = fileURLToPath(new URL("../../", import.meta.url));
+const projectRoot = resolve(import.meta.dir, "../..");
 const ownership = "omp-superagent-managed-superkit-v1";
 const hash = /^[0-9a-f]{40,64}$/;
 const sha256 = /^[0-9a-f]{64}$/;
@@ -70,7 +69,7 @@ export interface ManagedSuperkitOptions {
 // an active pointer, update lock or immutable distribution between engines.
 export function managedAgyOptions(ompRoot = process.env[MANAGED_SUPERKIT_FIXTURE_ROOT_ENV] || process.env[RELEASE_SUPERKIT_ROOT_ENV]): ManagedSuperkitOptions {
   return { root: ompRoot ? `${resolve(ompRoot)}-agy` : undefined,
-    manifestPath: fileURLToPath(new URL("../../upstream/agy-super.json", import.meta.url)) };
+    manifestPath: join(projectRoot, "upstream/agy-super.json") };
 }
 
 export function managedAgyStatus(): ManagedSuperkitStatus | { error: string } {
@@ -254,7 +253,7 @@ async function run(args: string[], cwd: string, timeout: number, options: {
   const { [releaseTokenEnv]: _token, ...publicEnv } = process.env;
   const child = Bun.spawn(args, { cwd, env: options.env ?? publicEnv, stdin: options.input ?? "ignore",
     stdout: "pipe", stderr: "pipe", timeout, signal: options.signal, killSignal: "SIGKILL" });
-  const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  const [stdout, stderr, exit] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
   options.signal?.throwIfAborted();
   if (exit !== 0) throw new Error(`${args[0]} ${args[1] ?? ""} failed (${exit}): ${stderr.slice(-2000)}`);
   return stdout.trim();
@@ -423,7 +422,7 @@ async function probe(packagePath: string, stage: string, manifest: SuperkitManif
       throw new Error("AGY did not recognize the managed Superkit skills");
     return;
   }
-  await run([process.execPath, "--no-env-file", fileURLToPath(new URL("../managed-super-probe.ts", import.meta.url)), packagePath],
+  await run([process.execPath, "--no-env-file", join(import.meta.dir, "../managed-super-probe.ts"), packagePath],
     home, manifest.probeTimeoutMs, { env, signal });
 }
 
@@ -495,7 +494,7 @@ export async function managedSuperkitLaunch(options: ManagedSuperkitLaunchOption
 }): Promise<{ composition: ManagedSuperkitLaunchComposition; prepared?: string; deadline?: number }> {
   if (!options.bunCommand.length) throw new Error("Managed Superkit discovery requires the launcher's Bun command");
   const { env, bunCommand, discoveryTimeoutMs = LAUNCH_DISCOVERY_TIMEOUT_MS, ...input } = options;
-  const helper = fileURLToPath(new URL("../host-sdk-helper.ts", import.meta.url));
+  const helper = join(import.meta.dir, "../host-sdk-helper.ts");
   const child = Bun.spawn([...bunCommand, ...(input.worker ? ["--no-install"] : []), helper, "launch"], {
     cwd: input.worker ? dirname(options.configPath) : options.cwd,
     env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined)),

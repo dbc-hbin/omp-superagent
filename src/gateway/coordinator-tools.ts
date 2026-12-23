@@ -3,11 +3,10 @@ import { chmod, lstat, mkdir, readFile, unlink } from "node:fs/promises";
 import { createServer } from "node:http";
 import { connect } from "node:net";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { McpServerStdio } from "@agentclientprotocol/sdk";
 import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { errorMessage, isRecord } from "@oh-my-pi/pi-utils/type-guards";
-import { Type } from "@sinclair/typebox";
+import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { Config } from "../config/config";
 import { executeHeadTool, headToolDefinitions, headToolResult, type HeadToolServices } from "../head-tools";
@@ -264,7 +263,7 @@ export async function startCoordinatorTools(config: Pick<Config, "stateDir">, ow
       const capability = randomUUID();
       agyTokens.set(capability, { target, generation });
       return { name: "superagent", command: process.execPath,
-        args: ["--no-env-file", fileURLToPath(import.meta.url), "mcp", ...(target === "main" && managedSuperkitPath ? [managedSuperkitPath] : [])],
+        args: ["--no-env-file", import.meta.path, "mcp", ...(target === "main" && managedSuperkitPath ? [managedSuperkitPath] : [])],
         env: [{ name: "OMP_SUPERAGENT_COORDINATOR_SOCKET", value: socketPath },
           { name: "OMP_SUPERAGENT_COORDINATOR_TARGET", value: target },
           { name: "OMP_SUPERAGENT_COORDINATOR_CAPABILITY", value: capability }] };
@@ -308,7 +307,7 @@ async function serveMcp(): Promise<void> {
   const superkitPath = process.argv[3];
   const instructions = target === "main"
     ? `${await readFile(new URL("../../skills/agy-head/SKILL.md", import.meta.url), "utf8")}\n`
-      + `Packaged HEAD reference directory: ${JSON.stringify(fileURLToPath(new URL("../../skills/head/references", import.meta.url)))}\n`
+      + `Packaged HEAD reference directory: ${JSON.stringify(join(import.meta.dir, "../../skills/head/references"))}\n`
       + `Managed AGY Superkit directory: ${superkitPath ? JSON.stringify(superkitPath) : "unavailable"}`
     : "This lane has read access to shared memory for its assigned work. It has no HEAD management authority. "
       + "Only this native lane root conversation may use its memory tools; native children cannot inherit this access.";

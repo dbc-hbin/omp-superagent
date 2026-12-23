@@ -5,7 +5,6 @@ import {
 } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { credentialEnvNames, type Config } from "../config/config";
 import { readCredentialFile, stagePrivateFile, validateCredential } from "../config/credentials";
@@ -52,9 +51,7 @@ function defaults(): AutostartAdapters {
     platform: process.platform, home: user.homedir, uid: user.uid, executable: process.execPath,
     async run(args) {
       const child = Bun.spawn(["/bin/launchctl", ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-      const [stdout, stderr, code] = await Promise.all([
-        new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
-      ]);
+      const [stdout, stderr, code] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
       return { code, stdout, stderr };
     },
   };
@@ -81,7 +78,7 @@ function definition(config: Registration, adapters: AutostartAdapters): Definiti
   if (!isAbsolute(home) || !isAbsolute(executable)) throw new Error("Autostart requires absolute OS home and Bun paths");
   return {
     stateDir, label, home, executable, configPath: resolve(config.path),
-    cliPath: fileURLToPath(new URL("../cli.ts", import.meta.url)),
+    cliPath: join(import.meta.dir, "../cli.ts"),
     plistPath: join(home, "Library", "LaunchAgents", `${label}.plist`),
     target: `gui/${adapters.uid}/${label}`,
   };

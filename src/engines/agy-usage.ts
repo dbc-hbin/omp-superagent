@@ -29,7 +29,7 @@ export async function readAgyUsage(cwd: string, env: Record<string, string>, com
   const child = Bun.spawn([executable, "usage", "--json"], {
     cwd, env, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 8_000, killSignal: "SIGKILL",
   });
-  const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+  const [stdout, code] = await Promise.all([child.stdout.text(), child.exited]);
   if (code !== 0) throw new Error("AGY usage unavailable");
   const report: unknown = JSON.parse(stdout);
   if (!Value.Check(usage, report)) throw new Error("Unsupported AGY usage response");

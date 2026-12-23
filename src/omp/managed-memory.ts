@@ -1,7 +1,7 @@
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { Type, type Static } from "@sinclair/typebox";
+import { Type, type Static } from "@sinclair/typebox/type";
 import { IsStandardObject as isRecord, Value } from "@sinclair/typebox/value";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { credentialEnvNames, type Config } from "../config/config";
 
 const nativeScope = {
@@ -116,7 +116,7 @@ export function applyConsentedMnemopi(config: Config, consent: GlobalMemoryCandi
 async function runMemoryHelper(config: Config, consent?: GlobalMemoryCandidate): Promise<ManagedMemoryReport> {
   const env = { ...process.env };
   for (const name of credentialEnvNames(config)) delete env[name];
-  const helper = fileURLToPath(new URL("../managed-memory-helper.ts", import.meta.url));
+  const helper = join(import.meta.dir, "../managed-memory-helper.ts");
   const unavailable: ManagedMemoryReport = { memory: { status: "unknown" }, updated: false };
   try {
     const operation = consent ? "apply-consented" : "inspect";
@@ -124,7 +124,7 @@ async function runMemoryHelper(config: Config, consent?: GlobalMemoryCandidate):
       cwd: config.headCwd, env, stdin: consent ? new Blob([JSON.stringify(consent)]) : "ignore",
       stdout: "pipe", stderr: "ignore", timeout: 30_000, killSignal: "SIGKILL",
     });
-    const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    const [stdout, code] = await Promise.all([child.stdout.text(), child.exited]);
     if (code !== 0) return unavailable;
     const line = stdout.split("\n").findLast(value => value.startsWith("MANAGED_MEMORY "));
     const parsed: unknown = line && JSON.parse(line.slice("MANAGED_MEMORY ".length));
