@@ -48,8 +48,9 @@ async function checkHeadResumeJournal(input: HeadResumeInput, needsServiceTier: 
   // but this fallback cannot override a model stock finds in the journal.
   if (!saved && selection.modelSettings.modelRoles.default === exact) return;
   const { parseModelString } = await import("@oh-my-pi/pi-coding-agent/config/model-selector");
+  const { formatModelString } = await import("@oh-my-pi/pi-coding-agent/config/model-resolver");
   const parsed = saved && parseModelString(saved, { allowMaxSuffix: true, allowAutoAlias: true });
-  if (parsed && `${parsed.provider}/${parsed.id}` === exact) return;
+  if (parsed && formatModelString(parsed) === exact) return;
   return "Stock HEAD resume cannot restore the active model from the journal or its exact bootstrap default";
 }
 

@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline";
+import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 
 export class OutcomeError extends Error {
   constructor(readonly outcome: Record<string, unknown>) { super("Messenger SDK operation failed"); }
@@ -78,16 +79,10 @@ export async function serve<Config, Methods>(factory: (config: Config, peer: Pee
 export async function boundedFetch(url: string | URL, init: RequestInit = {}, lifetime?: AbortSignal): Promise<Response> {
   const signal = AbortSignal.any([init.signal, lifetime].filter(signal => signal != null));
   const response = await fetch(url, { ...init, signal, redirect: "manual" });
-  let length = 0;
-  const body = response.body?.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      length += chunk.byteLength;
-      if (length > 16 * 1024 * 1024) throw new Error("Messenger SDK response exceeded its size bound");
-      controller.enqueue(chunk);
-    },
-  }));
   // Read every status before exposing it: Slack consumes 429 headers without its body.
-  return new Response(body ? await new Response(body).arrayBuffer() : null,
+  const body = await readBoundedBody(response, 16 * 1024 * 1024, { signal });
+  if (body?.truncated) throw new Error("Messenger SDK response exceeded its size bound");
+  return new Response(body?.bytes ?? null,
     { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 

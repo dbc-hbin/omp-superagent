@@ -2,11 +2,7 @@ import { realpathSync } from "node:fs";
 import { sep } from "node:path";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent";
 import { readManagedSuperkitPackage } from "./managed-super";
-import { superkitWorkflows } from "./superkit-skills";
-
-const supportedCommands = [
-  "super", "superstack", ...superkitWorkflows,
-] as const;
+import { managedCommands } from "./superkit-skills";
 type ManagedPackage = ReturnType<typeof readManagedSuperkitPackage>;
 type ExtensionRunner = NonNullable<AgentSession["extensionRunner"]>;
 type LoadedExtension = ReturnType<ExtensionRunner["getLoadedExtensions"]>[number];
@@ -60,7 +56,7 @@ export function managedSuperkitCommandNames(session: AgentSession, verifiedPacka
   const runner = session.extensionRunner;
   if (!runner) return [];
   const active = activeManagedExtensions(runner, sessionPackage(session, verifiedPackagePath));
-  return supportedCommands.filter(name => {
+  return managedCommands.filter(name => {
     const winner = runner.getCommand(name);
     return winner !== undefined && active.some(({ extension }) => extension.commands.get(name) === winner);
   });

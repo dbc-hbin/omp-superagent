@@ -1,7 +1,12 @@
 import { createHmac } from "node:crypto";
 import { delimiter } from "node:path";
-import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
+import { isUsageLimitExhausted } from "@oh-my-pi/pi-ai/auth/usage-report";
+import { isSpendableResetCredit, resolveUsedFraction, usageReportSchema, type UsageLimit, type UsageReport } from "@oh-my-pi/pi-ai/usage";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { extractProfileFlags } from "@oh-my-pi/pi-coding-agent/cli/profile-bootstrap";
+import { describeRedeemOutcome, oneLine, parseResetUsageTarget, resolveResetUsageTarget, toResetSelectorAccounts } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/reset-usage";
+import { bindExhaustedUsageWindows, collapseSharedUsageReports, formatUsageResetWindow } from "@oh-my-pi/pi-coding-agent/session/usage-display";
+import { formatKwh, isUsedOnlyAbsoluteAmount } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-amounts";
 import { Type, type Static } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { credentialEnvNames, type Config } from "../config/config";
@@ -28,7 +33,6 @@ const responseSchema = Type.Object({
 const number = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
 const resetDay = new Intl.DateTimeFormat("ko-KR", { month: "numeric", day: "numeric", weekday: "short" });
 const resetTime = new Intl.DateTimeFormat("ko-KR", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-const quotaUnits = new Set(["tokens", "requests", "credits", "usd", "minutes", "bytes"]);
 const quotaWindows = new Map([["5h", "5시간"], ["24h", "일간"], ["1d", "일간"], ["daily", "일간"],
   ["7d", "주간"], ["weekly", "주간"], ["30d", "월간"], ["monthly", "월간"]]);
 const publicMeters = new Map([
@@ -36,9 +40,10 @@ const publicMeters = new Map([
   ["Claude 7 Day (Opus)", "Opus"], ["Claude 7 Day (Sonnet)", "Sonnet"], ["Claude 7 Day (Fable)", "Fable"],
 ]);
 
-function limitLine(limit: UsageLimit, today: string, index: number, usedFraction: number | undefined,
-  compact: boolean | "dashboard" = false): QuotaLine {
+function limitLine(limit: UsageLimit, today: string, index: number, compact: boolean | "dashboard" = false): QuotaLine {
   const { amount, label, window } = limit;
+  const usedFraction = resolveUsedFraction(limit);
+  const exhausted = isUsageLimitExhausted(limit);
   // Native redaction does not cover provider-controlled display labels. Render
   // only known meter categories or a numbered bucket, never provider free text.
   const period = window && quotaWindows.get(window.id);
@@ -58,13 +63,14 @@ function limitLine(limit: UsageLimit, today: string, index: number, usedFraction
     const shown = compact === "dashboard" && percent > 0 && percent < 0.1 ? "<0.1" : format(percent);
     parts.push(`${shown}% 남음`);
   }
-  if (remaining !== undefined && quotaUnits.has(amount.unit) && (!compact || !parts.length && Number.isFinite(remaining))) {
-    parts.push(`${format(remaining)} ${amount.unit} 남음`);
-  }
-  if (limit.status === "exhausted") parts.push("한도 도달");
+  const absolute = (value: number) => amount.unit === "kwh" ? formatKwh(value)
+    : amount.unit === "usd" ? `$${value.toFixed(2)}` : `${format(value)} ${amount.unit}`;
+  if (amount.used !== undefined && isUsedOnlyAbsoluteAmount(limit)) parts.push(`${absolute(amount.used)} 사용`);
+  else if (remaining !== undefined && amount.unit !== "percent" && amount.unit !== "unknown" && (!compact || !parts.length))
+    parts.push(`${absolute(remaining)} 남음`);
+  if (exhausted) parts.push("한도 도달");
   if (!parts.length) parts.push("남은 한도 미확인");
-  if (compact) return { text: `${name} ${parts.join(" · ")}`, percent: Number.isFinite(percent) ? percent : undefined,
-    exhausted: limit.status === "exhausted" };
+  if (compact) return { text: `${name} ${parts.join(" · ")}`, percent: Number.isFinite(percent) ? percent : undefined, exhausted };
   const reset = window?.resetsAt === undefined ? undefined : new Date(window.resetsAt);
   if (reset && Number.isFinite(reset.getTime())) {
     const day = reset.toDateString() === today ? "오늘" : resetDay.format(reset);
@@ -133,7 +139,6 @@ export async function readOmpUsage(
   environment: NodeJS.ProcessEnv = process.env,
   options: { readonly compact?: boolean | "dashboard"; readonly timeoutMs?: number } = {},
 ): Promise<string> {
-  const { usageReportSchema, resolveUsedFraction } = await import("@oh-my-pi/pi-ai");
   const { stdout, code } = await runUsageCli(config, { args: ["--json", "--redact"], timeout: options.timeoutMs }, environment);
   if (code !== 0) throw new Error(`OMP usage exited with code ${code}`);
   const response = usageJson(stdout);
@@ -149,13 +154,20 @@ export async function readOmpUsage(
     accounts.set(provider, entries);
   };
   const unknown = { text: options.compact ? "남은 한도 미확인" : "• 남은 한도 미확인" };
-  for (const report of response.reports) {
+  const reports = collapseSharedUsageReports(response.reports);
+  for (const [index, report] of reports.entries()) {
     const limits = options.compact ? report.limits.slice(0, 2) : report.limits;
-    const lines = limits.length
-      ? limits.map((limit, index) => limitLine(limit, today, index, resolveUsedFraction(limit), options.compact))
-      : [unknown];
+    // The aggregate binder treats 100% warnings as blockers. Only supply real
+    // blockers, and keep Codex's independent chat and Spark meters separate.
+    const blockers = report.limits.filter(isUsageLimitExhausted).map(limit => ({ ...limit, status: "exhausted" as const }));
+    const lines = limits.length ? limits.map((limit, index) => {
+      const pool = report.provider === "openai-codex" ? blockers.filter(b => b.scope.tier === limit.scope.tier) : blockers;
+      const effective = pool.length && !isUsageLimitExhausted(limit)
+        ? bindExhaustedUsageWindows([{ ...report, limits: [limit, ...pool] }])[0].limits[0] : limit;
+      return limitLine(effective, today, index, options.compact);
+    }) : [unknown];
     if (limits.length < report.limits.length) lines.push({ text: `외 ${report.limits.length - limits.length}개 한도` });
-    addAccount(report.provider, usageAccountLabel(report.metadata, report.limits), lines);
+    addAccount(report.provider, usageAccountLabel(report.metadata, response.reports[index].limits), lines);
   }
   for (const account of response.accountsWithoutUsage ?? []) {
     addAccount(account.provider, usageAccountLabel(account), [unknown]);
@@ -202,9 +214,10 @@ function resetNameHint(value: string | undefined): string | undefined {
 }
 
 const count = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
+const resetProviders = new Map([["openai-codex", "Codex"], ["anthropic", "Claude"], ["stencil", "Stencil"]]);
 const resetAccountsSchema = Type.Object({
   accounts: Type.Array(Type.Object({
-    provider: Type.Union([Type.Literal("openai-codex"), Type.Literal("anthropic")]),
+    provider: Type.Union([...resetProviders.keys()].map(id => Type.Literal(id))),
     credentialId: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
     availableCount: count,
     redeemableCount: count,
@@ -215,7 +228,11 @@ const resetAccountsSchema = Type.Object({
     orgName: Type.Optional(Type.String()),
     error: Type.Optional(Type.String()),
     credits: Type.Array(Type.Object({
-      id: Type.Optional(Type.String()),
+      id: Type.String({ pattern: "^\\S(?:[^\\x00-\\x1f]*\\S)?$" }),
+      clears: Type.Optional(Type.Array(Type.String())),
+      usable: Type.Optional(Type.Boolean()),
+      remainingCount: Type.Optional(count),
+      title: Type.Optional(Type.String()),
       status: Type.Optional(Type.String()),
       expiresAt: Type.Optional(Type.String()),
     })),
@@ -233,7 +250,8 @@ export interface OmpResetAccount {
   readonly unavailable: boolean;
   /** Stable across credential row replacement; never contains a printable account ID. */
   readonly identity: ResetIdentity | null;
-  readonly offer: string;
+  /** Only label and offer go to the persisted picker. The CLI credit ID stays in memory. */
+  readonly choices: readonly { label: string; offer: string; creditId?: string }[];
 }
 
 export class OmpResetUnsupported extends Error {}
@@ -274,6 +292,7 @@ export async function listOmpUsageResets(
   const result = usageJson(stdout);
   if (!Value.Check(resetAccountsSchema, result)) throw new Error("Unsupported OMP saved reset response");
   const seen = new Set<string>();
+  const namedCredit = help.stdout.includes(":<credit id>");
   const fingerprint = (values: readonly unknown[]) => createHmac("sha256", identityKey)
     .update(JSON.stringify(values)).digest("hex");
   return result.accounts.map(row => {
@@ -290,53 +309,82 @@ export async function listOmpUsageResets(
       organization: hashAlias("organization", row.orgId),
     } : null;
     const name = resetNameHint(row.email?.split("@", 1)[0]) ?? resetNameHint(row.orgName);
+    const label = [resetProviders.get(row.provider), `계정 #${row.credentialId}`, name].filter(Boolean).join(" · ");
+    const credits = row.credits;
+    if (new Set(credits.map(c => c.id)).size !== credits.length) throw new Error("Duplicate OMP reset credit");
+    const inventory = fingerprint([identity, row.nextCreditId, row.availableCount, row.redeemableCount,
+      credits.map(c => JSON.stringify([c.id, c.status, c.expiresAt, c.usable, c.remainingCount, c.clears])).sort()]);
+    const choices = toResetSelectorAccounts([{ ...row, active: false }]).flatMap((entry, index) => {
+      if (!entry.redeemableCount || entry.error) return [];
+      if (!entry.creditLine) return [{ label, offer: inventory }];
+      const { creditId } = entry.target;
+      if (!namedCredit || !creditId || !entry.credit || !isSpendableResetCredit(entry.credit)) return [];
+      const windows = entry.credit.clears?.map(id => {
+        const scope = formatUsageResetWindow(id);
+        return scope !== id ? scope : quotaWindows.get(id.replace(/^(stencil|openai-codex):/, "")) ?? "기타 한도";
+      });
+      return [{ label: `${label} · #${index + 1} ${windows?.join(" + ") || "기본 한도"}`,
+        offer: fingerprint([inventory, creditId]), creditId }];
+    });
     return {
-      target,
-      label: [row.provider === "openai-codex" ? "Codex" : "Claude", `계정 #${row.credentialId}`, name].filter(Boolean).join(" · "),
+      target, label, choices, identity,
       availableCount: row.availableCount,
       redeemableCount: row.redeemableCount,
       // Native refuses to spend without an account identity for its cross-process fence.
-      unavailable: row.error !== undefined || row.redeemableCount > 0 && identity === null,
-      identity,
-      // Match an unchanged offer before handoff without retaining provider identities or credit IDs.
-      offer: fingerprint([
-        identity, row.nextCreditId, row.availableCount, row.redeemableCount,
-        row.credits.map(credit => JSON.stringify([credit.id, credit.status, credit.expiresAt])).sort(),
-      ]),
+      unavailable: row.error !== undefined || row.redeemableCount > 0 && (!identity || !choices.length),
     };
   });
 }
 
 /** Only the caller's already durably claimed confirmation can invoke this one-shot CLI. */
 export async function redeemOmpUsageReset(
-  config: Config, account: OmpResetAccount, environment: NodeJS.ProcessEnv = process.env,
+  config: Config, account: { target: string; creditId?: string }, environment: NodeJS.ProcessEnv = process.env,
 ): Promise<"reset" | "refused" | "unconfirmed"> {
-  if (!/^(?:openai-codex|anthropic)\/[1-9]\d*$/.test(account.target))
+  const [provider, id] = account.target.split("/");
+  const selector = account.creditId === undefined ? account.target : `${account.target}:${account.creditId}`;
+  const parsed = parseResetUsageTarget(selector, "omp usage reset");
+  if ("error" in parsed || parsed.provider !== provider || !/^[1-9]\d*$/.test(id) || parsed.account !== id
+    || parsed.creditId !== account.creditId || selector.includes("\0"))
     throw new Error("Invalid exact OMP saved reset target");
   // Native lists, takes the provider/account fence, then attempts one spend.
   // Its mutating form has a human receipt, not a JSON response body.
   const { stdout, stderr, code } = await runUsageCli(config, {
-    args: ["reset", account.target, "--redact"], timeout: 60_000, captureReceipt: true,
+    args: ["reset", selector, "--redact"], timeout: 60_000, captureReceipt: true,
   }, environment);
-  const provider = account.target.startsWith("anthropic/") ? "Claude" : "Codex";
-  if (code === 0 && /^Reset applied for .+ \((Claude|Codex)\) — .+\.$/.exec(stdout.trim())?.[1] === provider)
-    return "reset";
+  const labels = [providerDisplayName(provider), resetProviders.get(provider)];
+  if (code === 0) {
+    const receipt = /^Reset applied for .+ \(([^()]+)\) — .+\.$/.exec(stdout.trim());
+    return receipt && labels.includes(receipt[1]) ? "reset" : "unconfirmed";
+  }
   if (code === 1 && !stdout) {
     const line = stderr.replace(/\x1b\[[\d;]*m/g, "").trim();
+    const missing = resolveResetUsageTarget([], selector, "omp usage reset");
+    if ("error" in missing && line === missing.error) return "refused";
     // Split at the first native boundary before examining the reason.
     // Unconfirmed receipts may carry arbitrary provider text after it.
-    const boundary = /^.{1,400}? (?:\((Claude|Codex)\)|\[(Claude|Codex)\]): /.exec(line);
-    if (boundary) {
+    const boundary = /^.{1,400}? (?:\(([^()]+)\)|\[([^\]]+)\]): /.exec(line);
+    if (boundary && labels.includes(boundary[1] ?? boundary[2])) {
       const reason = line.slice(boundary[0].length);
-      if (boundary[1] === provider && (
-        reason === "nothing to reset right now — your covered limits aren't constrained, so no credit was spent."
-        || reason === "the reset offer changed — nothing was spent; reopen /usage reset."
-        || reason === "that reset was already redeemed."
-        || reason === "couldn't load this account's saved resets (network/auth) — nothing was spent, try again."
-        || /^another omp process (?:spent a saved reset on this account .+ ago, so this one was not spent\. Check `omp usage` before spending another|started spending a saved reset on this account .+ ago, so nothing was spent\. Try again in a minute)\.$/.test(reason)
-      )) return "refused";
-      if (boundary[2] === provider && /^(?:saved resets unavailable \(.+\), so nothing was spent|no saved resets usable right now(?: \(.+\))?)\.$/.test(reason))
-        return "refused";
+      if (boundary[1]) {
+        const refused = ["nothing_to_reset", "no_credit", "already_redeemed", "credit_list_failed", "plan_inactive",
+          "reset_requires_login", "account_unavailable", "offer_changed", "credit_choice_required"];
+        if (refused.some(code => describeRedeemOutcome({ ok: false, code }, "") === `: ${reason}`)
+          || reason.startsWith("no saved resets available to spend — ") && reason.endsWith(".")
+          || describeRedeemOutcome({ ok: false, code: "offer_changed", creditId: account.creditId }, "") === `: ${reason}`
+          || reason === "the reset offer changed — nothing was spent; reopen /usage reset."
+          || /^another omp process (?:spent a saved reset on this account .+ ago, so this one was not spent\. Check `omp usage` before spending another|started spending a saved reset on this account .+ ago, so nothing was spent\. Try again in a minute)\.$/.test(reason))
+          return "refused";
+      } else {
+        // Only resolveResetUsageTarget uses the bracketed, pre-spend account label.
+        const credit = account.creditId && oneLine(account.creditId);
+        if (/^(?:saved resets unavailable \(.+\), so nothing was spent|no saved resets usable right now(?: \(.+\))?)\.$/.test(reason)
+          || reason.startsWith("this account holds saved resets that clear different limits, so name the one to spend. Nothing was spent.\n")
+          || credit && (reason.startsWith('no saved reset "' + credit + '" on this account')
+            && reason.endsWith(", so nothing was spent. List them with `omp usage reset`.")
+            || reason.startsWith(credit + " ") && / is not usable right now(?: \(.+\))?, so nothing was spent\.$/.test(reason)
+            || provider === "anthropic" && reason.startsWith("Claude offers ") && reason.includes(credit) && reason.endsWith(". Nothing was spent.")))
+          return "refused";
+      }
     }
   }
   return "unconfirmed";

@@ -363,13 +363,20 @@ export type HeadPicker = {
   readonly generation: number;
   readonly expiresAt: number;
   readonly current?: string;
-  readonly groups: readonly { readonly label: string; readonly options: readonly string[] }[];
+  readonly groups: readonly {
+    readonly label: string;
+    readonly options: readonly string[];
+    /** HEAD-only display hints, indexed like options. Never part of a selector. */
+    readonly headHints?: readonly string[];
+  }[];
 } & (
   | { readonly kind: "model"; readonly currentProvider?: string; readonly modelTargets?: {
     readonly lane?: {
       readonly id: string;
       readonly generation: number;
       readonly sessionId: string | null;
+      /** Binds a live switch to the run shown when the card opened. Older cards are idle-only. */
+      readonly activeTurn?: string;
       readonly current?: string;
       readonly currentProvider?: string;
       /** If present, the canonical option indices allowed in each HEAD group. Empty means no lane choices. */
@@ -378,7 +385,7 @@ export type HeadPicker = {
   } }
   | { readonly kind: "effort"; readonly forModel: LaneModel }
   | { readonly kind: "fast"; readonly forModel: LaneModel }
-  | { readonly kind: "usage-reset"; readonly accounts: readonly Pick<OmpResetAccount, "target" | "label" | "identity" | "offer">[] }
+  | { readonly kind: "usage-reset"; readonly accounts: readonly (Pick<OmpResetAccount, "target" | "label" | "identity"> & { readonly offer: string })[] }
 );
 
 /** Both admission and durable lane writes resolve the same original card coordinates. */

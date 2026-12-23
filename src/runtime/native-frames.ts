@@ -1,51 +1,45 @@
-import type { DialogResponse, LaneModel, LanePresetSnapshot, LocalHostIdentity } from "../contracts";
-import type { FastModeState } from "../omp/host-protocol";
+import type { DialogResponse, LaneModel, LocalHostIdentity } from "../contracts";
+import type { HostState } from "../omp/host-protocol";
+import type { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
+import type { SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { parseTextSignature } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import { textContent } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
 import { asRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { answerModelLabel } from "../messaging/answer-model";
-import { nativeRequestScope, nativeTerminalOutcome, writtenRequest, type NativeRequestOwner } from "../omp/native-outcome";
-import { headRecoveryEvidence, laneQuotaExhausted, type RecoveryJournalOwner } from "./head-recovery";
+import { writtenRequest } from "../omp/native-outcome";
+import { laneQuotaExhausted } from "./head-recovery";
 
-export interface RuntimeState {
-  sessionFile?: string;
-  sessionId: string;
-  readonly journalCursorVersion?: 1;
-  readonly replyVoiceVersion?: 1 | 2;
-  readonly workerResultVersion?: 1;
-  readonly managedSuperkitCommands?: readonly string[];
-  readonly fastMode?: FastModeState;
-  model?: LaneModel | null;
+export type NativeJournal = Awaited<ReturnType<RpcClient["getEntries"]>>;
+
+export interface RuntimeState extends Pick<HostState, "sessionFile" | "sessionId" | "isSettled" | "isStreaming"
+  | "hasOwnedRunningWork" | "pendingUiRequests">,
+  Partial<Pick<HostState, "journalCursorVersion" | "replyVoiceVersion" | "workerResultVersion" | "managedSuperkitCommands"
+    | "fastMode" | "laneModelRun" | "isCompacting" | "queuedMessageCount" | "modelSettings" | "hostPid"
+    | "hasPendingAsyncWork">> {
+  model?: HostState["model"] | LaneModel | null;
   /** Exact active identity eligible on the owned lane Host; null is a refusal, omission is legacy. */
   readonly laneModelAvailable?: LaneModel | null;
-  /** Present on lane Hosts that accept a continuation only on this native run. */
-  readonly laneModelRun?: number;
   thinkingLevel?: string;
   configuredThinkingLevel?: string | null;
   thinkingLevels?: readonly string[];
-  isCompacting?: boolean;
-  queuedMessageCount?: number;
   contextUsage?: { tokens: number | null; contextWindow: number; percent: number | null } | null;
   settingsScope?: "session" | "persistent";
-  modelSettings?: LanePresetSnapshot;
   mutationHeld?: boolean;
-  hostPid?: number;
   readonly instanceKey?: string;
-  isSettled: boolean;
-  isStreaming: boolean;
-  hasPendingAsyncWork?: boolean;
-  hasOwnedRunningWork?: boolean;
   headJobs?: { running: readonly string[]; awaitingOnly: boolean };
-  pendingUiRequests?: Record<string, unknown>[];
   goal?: { enabled?: boolean; mode?: string; goal?: { id?: string; status?: string } } | null;
 }
 /** The production adapter is HostConnection; tests inject only its transport boundary. */
 export interface RuntimeHost {
   readonly localIdentity?: LocalHostIdentity;
   assertPrReviewOnly?(cwd: string): Promise<void>;
-  client: {
+  client: Pick<RpcClient, "getModelPicker" | "getAvailableCommands" | "onAvailableCommandsUpdate" | "getEntries"
+    | "setSubagentSubscription" | "onSubagentProgress" | "onSubagentLifecycle" | "onSessionEvent" | "onSessionSettled" | "setModel"> & {
+    goal(op: "pause"): Promise<unknown>;
+    getSessionStats(): Promise<Pick<SessionStats, "sessionId" | "tokens" | "toolCalls" | "cost" | "tokensMissingCalls">>;
+    getAvailableModels(): Promise<unknown[]>;
     getState(): Promise<RuntimeState>;
     abortAndRestoreQueue(): Promise<unknown>;
     getSubagents(): Promise<Array<{ id: string }>>;
@@ -75,10 +69,6 @@ export function successful(value: unknown, operation: string): Record<string, un
   if (envelope.success !== true) throw new Error(`${operation} was not acknowledged by the native host`);
   return record(envelope.data);
 }
-export function recoveryEvidenceFromReply(response: unknown, owner: RecoveryJournalOwner, operation: string) {
-  const { entries } = successful(response, operation);
-  return Array.isArray(entries) ? headRecoveryEvidence(entries, owner) : null;
-}
 export function nativePromptResult(frame: Record<string, unknown>): NativePromptResult {
   const result = { status: String(frame.status), agentInvoked: frame.agentInvoked === true };
   if (frame.status !== "error") return result;
@@ -87,12 +77,6 @@ export function nativePromptResult(frame: Record<string, unknown>): NativePrompt
     ...(typeof error.httpStatus === "number" && Number.isInteger(error.httpStatus) && error.httpStatus >= 400 && error.httpStatus <= 599
       ? { httpStatus: error.httpStatus } : {}),
     ...(typeof error.retryable === "boolean" ? { retryable: error.retryable } : {}) };
-}
-
-export function restartPromptOutcome(entries: unknown[], owner: NativeRequestOwner): NativePromptResult | undefined {
-  const scope = nativeRequestScope(entries, owner);
-  const outcome = scope && nativeTerminalOutcome(scope);
-  return outcome ? nativePromptResult({ ...outcome, agentInvoked: true }) : undefined;
 }
 
 function textSignature(part: unknown): Partial<NonNullable<ReturnType<typeof parseTextSignature>>> {
@@ -157,7 +141,7 @@ export function assistantProgress(value: unknown): { text: string; identity: str
   return { text, identity: typeof message.id === "string" ? message.id : ids.length ? JSON.stringify(ids) : text };
 }
 
-export function headJobResults(message: Record<string, unknown>): Map<string, string> {
+export function headJobResults(message: { details?: unknown; content?: unknown }): Map<string, string> {
   const batch = new Map<string, string>();
   const jobs = record(message.details).jobs;
   if (!Array.isArray(jobs) || !jobs.length) return batch;

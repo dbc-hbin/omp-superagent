@@ -26,7 +26,11 @@ export interface RotationSelection {
   readonly reasoning: boolean;
   readonly thinkingLevel: string | null;
   readonly configuredThinkingLevel: string | null;
-  readonly modelSettings: LanePresetSnapshot;
+  readonly modelSettings: {
+    /** A native observation can omit a role; the Gateway can also report an explicit unset. */
+    readonly modelRoles: Readonly<Partial<LanePresetSnapshot["modelRoles"]>>;
+    readonly defaultThinkingLevel?: LanePresetSnapshot["defaultThinkingLevel"];
+  };
   readonly serviceTier?: Readonly<ServiceTierByFamily>;
   readonly serviceTierDefaults?: Readonly<ServiceTierByFamily>;
   readonly effectiveServiceTier?: ServiceTier | "none";

@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
-import { asRecord, errorMessage } from "@oh-my-pi/pi-utils/type-guards";
+import { asRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { Config } from "../config/config";
 import type { LaneModel, StorePort } from "../contracts";
+import { modelIdentityKey } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
 import { codingModels, isLaneModel, sameLaneModel } from "../lane/lane-models";
 import type { HeadServiceOperation } from "../omp/head-services";
 import { parseNativeLaunch } from "../omp/native-launch-profile";
@@ -63,13 +64,14 @@ export async function createCoordinatorNative(config: Config, store: Pick<StoreP
   // Native profile selection must precede settings/discovery imports that load dotenv.
   const launch = await parseNativeLaunch([...config.command.slice(1), "--cwd", config.headCwd]);
   const [{ Settings }, { cfgNoJudge, cfgOffline }, { ModelRegistry }, { discoverSessionAuthStorage }, resolver,
-    { NativePresetManager }, { createWorkerMemorySync }, { createAgyMemory }, { createLaneJudge }] = await Promise.all([
+    { NativePresetManager }, { createWorkerMemorySync }, { createAgyMemory }, { createLaneJudge }, { isValidModelPresetName }] = await Promise.all([
     import("@oh-my-pi/pi-coding-agent/config/settings"),
     import("@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy"),
     import("@oh-my-pi/pi-coding-agent/config/model-registry"),
     import("@oh-my-pi/pi-coding-agent/session/auth-broker-config"),
     import("@oh-my-pi/pi-coding-agent/config/model-resolver"),
     import("../omp/native-presets"), import("../omp/worker-memory-notes"), import("../omp/agy-memory"), import("../omp/lane-judge"),
+    import("@oh-my-pi/pi-coding-agent/config/model-presets"),
   ]);
   const settings = await Settings.loadReadOnly({ cwd: config.headCwd, agentDir: launch.launchAgentDir, configFiles: launch.config });
   if (launch.offline) cfgOffline.override(settings, true);
@@ -88,7 +90,6 @@ export async function createCoordinatorNative(config: Config, store: Pick<StoreP
       ? registry.resolver("openrouter", { sessionId: memorySession }) : undefined);
     const refreshModels = async () => {
       assertOpen();
-      await settings.reloadFromDisk();
       await registry.refresh("offline");
       assertOpen();
     };
@@ -123,25 +124,25 @@ export async function createCoordinatorNative(config: Config, store: Pick<StoreP
       const head = options.head();
       const snapshot = await modelSnapshot(selectors?.filter(selector => !selector.startsWith("preset:")));
       const available = codingModels(snapshot.models);
-      const inspection = await presets.inspect();
-      const resolutions = selectors ? await Promise.all(selectors.map(async selector => {
+      const inspection = await presets.inspect(snapshot.models);
+      const resolutions = selectors?.map(selector => {
         if (selector.startsWith("preset:")) {
-          try {
-            const resolved = await presets.resolve(selector.slice("preset:".length));
-            return { selector, preset: resolved.preset, model: available.find(candidate => sameLaneModel(candidate, resolved.model)) ?? null };
-          } catch (error) {
-            return { selector, model: null, error: errorMessage(error) };
-          }
+          const name = selector.slice("preset:".length);
+          if (!isValidModelPresetName(name)) return { selector, model: null, error: "Invalid native preset name" };
+          const preset = inspection.presets.find(item => item.name === name);
+          if (!preset?.resolvedDefault) return { selector, model: null, error: preset?.status === "valid"
+            ? preset.reason : `Native preset "${name}" is ${preset?.status === "invalid" ? "invalid" : "missing"}` };
+          return { selector, preset: name, model: available.find(candidate => sameLaneModel(candidate, preset.resolvedDefault)) ?? null };
         }
         const resolved = snapshot.resolutions?.find(item => item.selector === selector)?.model;
         return { selector, model: available.find(candidate => sameLaneModel(candidate, resolved)) ?? null };
-      })) : undefined;
+      });
       if (head ? !owns(head) : closed || options.head() !== null)
         throw new Error("Native HEAD ownership changed while resolving model choices");
       return {
         current: snapshot.current ? { provider: snapshot.current.provider, id: snapshot.current.id } : null,
         candidates: resolutions ? [...new Map(resolutions.flatMap(item => item.model
-          ? [[JSON.stringify([item.model.provider, item.model.id]), item.model] as const] : [])).values()] : available,
+          ? [[modelIdentityKey(item.model), item.model] as const] : [])).values()] : available,
         nativePresets: inspection, ...(resolutions ? { resolutions } : {}),
         guidance: "Catalog fields describe capabilities and prices, not measured performance, quota, or authority to spend.",
       };

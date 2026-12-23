@@ -62,6 +62,8 @@ struct ModelLane {
 struct Group {
     label: String,
     options: Vec<String>,
+    #[serde(default, rename = "headHints")]
+    head_hints: Vec<String>,
 }
 
 pub(crate) struct Menu {

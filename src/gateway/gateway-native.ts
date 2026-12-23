@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { join } from "node:path";
@@ -39,13 +38,12 @@ export async function launchGateway(config: Config, sourceHash: string) {
 export async function stopGateway(config: Pick<Config, "stateDir">): Promise<void> {
   try { await gatewayCall(gatewayPaths(config).socketPath, "/stop", {}, { timeoutMs: 25_000 }); }
   catch (error) {
-    const db = new Database(join(config.stateDir, "coordination.sqlite"), { readonly: true });
-    try {
-      const row = db.query<{value: string}, []>("SELECT value FROM metadata WHERE key='gateway:restart'").get();
-      const restart: GatewayRestartRecord | null = row ? JSON.parse(row.value) : null;
-      if (restart && (restart.state === "accepted" || restart.state === "head-stopped"))
-        throw new DeliveryError("Gateway stop was not confirmed during a restart handoff; the successor was not cancelled. Inspect status before retrying stop.", "uncertain");
-    } finally { db.close(); }
+    const { openSqliteReader } = await import("@oh-my-pi/pi-utils/sqlite");
+    using db = openSqliteReader(join(config.stateDir, "coordination.sqlite"));
+    const row = db.query<{value: string}, []>("SELECT value FROM metadata WHERE key='gateway:restart'").get();
+    const restart: GatewayRestartRecord | null = row ? JSON.parse(row.value) : null;
+    if (restart && (restart.state === "accepted" || restart.state === "head-stopped"))
+      throw new DeliveryError("Gateway stop was not confirmed during a restart handoff; the successor was not cancelled. Inspect status before retrying stop.", "uncertain");
     throw error;
   }
 }

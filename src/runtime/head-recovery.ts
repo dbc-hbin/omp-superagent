@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { classifyMessage, Flag, is, isUsageLimit } from "@oh-my-pi/pi-ai/error";
-import { collectPendingToolCalls, SESSION_ACTIVATION_CUSTOM_TYPE, SESSION_EXIT_CUSTOM_TYPE, toolExecutionStartTimes } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { SESSION_ACTIVATION_CUSTOM_TYPE, SESSION_EXIT_CUSTOM_TYPE, toolExecutionStartTimes } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import { isUserRequestEntry } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
 import type { NativeRequestOwner } from "../omp/native-outcome";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { nativeRequestScope, nativeTerminalOutcome } from "../omp/native-outcome";
 
 export interface HeadQuotaFailure {
@@ -24,11 +25,11 @@ export function laneQuotaExhausted(error: unknown): boolean {
 }
 
 /** Recover a native terminal outcome only inside the original admitted request's branch. */
-export function settledLaneReceipt(entries: unknown[], owner: NativeRequestOwner & {
+export function settledLaneReceipt(branch: readonly SessionEntry[], owner: NativeRequestOwner & {
   readonly sessionId: string; readonly sessionFile: string; readonly hostPid: number;
 }) {
   if (!Number.isSafeInteger(owner.hostPid) || owner.hostPid <= 0) return null;
-  const scope = nativeRequestScope(entries, owner);
+  const scope = nativeRequestScope(branch, owner);
   const outcome = scope && nativeTerminalOutcome(scope);
   return outcome ? {
     frame: { id: owner.requestId, status: outcome.status, agentInvoked: true, sessionSettled: true,
@@ -60,8 +61,8 @@ export type RecoveryJournalOwner = NativeRequestOwner & {
 };
 
 /** OMP's branch and pending-tool readers supply the execution outcome; delivery remains source-bound. */
-export function headRecoveryEvidence(entries: unknown[], owner: RecoveryJournalOwner) {
-  const scope = nativeRequestScope(entries, owner);
+export function headRecoveryEvidence(branch: readonly SessionEntry[], owner: RecoveryJournalOwner) {
+  const scope = nativeRequestScope(branch, owner);
   const outcome = scope && nativeTerminalOutcome(scope);
   if (!scope || !outcome) return null;
   const terminal = scope.find(entry => entry.id === outcome.entryId);
@@ -69,7 +70,7 @@ export function headRecoveryEvidence(entries: unknown[], owner: RecoveryJournalO
   if (!terminal || !boundary) return null;
   const assistants = scope.flatMap(entry => entry.type === "message" && entry.message.role === "assistant" ? [entry] : []);
   const error = outcome.error ?? {};
-  const noToolEffect = !toolExecutionStartTimes(scope).size && !collectPendingToolCalls(scope).length
+  const noToolEffect = !toolExecutionStartTimes(scope).size
     && scope.every(entry => {
       if (entry.type === "model_usage") return !usedServerTools(entry.usage);
       if (isUserRequestEntry(entry)) return true;
@@ -93,7 +94,7 @@ export function headRecoveryEvidence(entries: unknown[], owner: RecoveryJournalO
     ? { failedAt, model: { provider: "openai-codex", id: error.model } } : null;
   const toolFreeFailure = settledToolFreeError && !quotaLike;
   return {
-    assistant: outcome.assistant,
+    scope, assistant: outcome.assistant,
     outcome: outcome.status === "completed" ? "done" as const : outcome.status === "aborted" ? "cancelled" as const : null,
     settledToolFreeError, toolFreeFailure, quotaFailure,
     conversationLocalFailure: toolFreeFailure && terminal.type === "custom" && terminal.customType === PROVIDER_REFUSAL_CUSTOM_TYPE,

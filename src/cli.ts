@@ -1,5 +1,4 @@
 #!/usr/bin/env -S bun --no-env-file
-import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -485,10 +484,11 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
   }
 
   const { readLaneRows, lanePlacement } = await import("./lane/lane-rows");
+  const { openSqliteReader } = await import("@oh-my-pi/pi-utils/sqlite");
   function laneRows(stateDir: string): Lane[] {
     const path = join(stateDir, "coordination.sqlite");
     if (!existsSync(path)) return [];
-    using db = new Database(path, { readonly: true });
+    using db = openSqliteReader(path);
     return readLaneRows(db);
   }
   if (command === "status") {

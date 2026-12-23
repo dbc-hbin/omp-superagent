@@ -96,7 +96,21 @@ impl Entry {
                     )
                 }
             };
-            let label = shorten(label, LABEL_LIMIT);
+            let hint = match screen.scope {
+                ModelScope::Unscoped | ModelScope::Selected(ModelTarget::Head) => {
+                    group.and_then(|group| group.head_hints.get(index))
+                }
+                _ => None,
+            };
+            let length = label.encode_utf16().count();
+            let label = if length > LABEL_LIMIT && self.picker.kind == Kind::Model {
+                let prefix = format!("{}. ", index + 1);
+                format!("{prefix}{}", shorten(label, LABEL_LIMIT - prefix.len()))
+            } else if let Some(hint) = hint.filter(|h| !h.is_empty() && length + 3 + h.encode_utf16().count() <= LABEL_LIMIT) {
+                format!("{label} · {hint}")
+            } else {
+                shorten(label, LABEL_LIMIT)
+            };
             let value = index.to_string();
             options.push(Item {
                 label: if is_current { format!("✓ {label}") } else { label },

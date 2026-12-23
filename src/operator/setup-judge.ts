@@ -19,12 +19,9 @@ export async function inspectNativeJudge(cwd: string): Promise<JudgeConfiguratio
       const { hasUnresolvedNativeLegacy } = await import("../omp/native-settings");
       if (await hasUnresolvedNativeLegacy(settings.getAgentDir())) return { status: "unknown" };
     }
-    // Native modelRoles defaults to an empty record. This accessor normalizes
-    // string/array selectors, but does not resolve aliases or automatic fallbacks.
-    // Read the effective value, not a hidden global/project assignment: an
-    // overlay null or empty value can hide a configured lower-layer judge.
+    const { normalizeModelPatternList } = await import("@oh-my-pi/pi-coding-agent/config/model-resolver");
     return {
-      status: settings.getModelRole("judge")?.split(",").some(selector => selector.trim()) ? "configured" : "missing",
+      status: normalizeModelPatternList(settings.getModelRole("judge")).length ? "configured" : "missing",
       source,
     };
   } catch {

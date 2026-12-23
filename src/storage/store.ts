@@ -34,6 +34,7 @@ import { Commitments } from "./commitments";
 import { CompletionChecks } from "./completion-checks";
 import type { CompletionCheck } from "../lane/completion-checks";
 import { captureDecision, resolveDecision } from "../lane/decisions";
+import { formatModelString } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
 import { cronLaneId, isCronLane } from "../lane/lane-id";
 import { laneData, readLaneRows, toLane, type LaneRow } from "../lane/lane-rows";
@@ -365,11 +366,11 @@ export class Store {
   }
 
   agyMemoryReceipts(): { stored: number; uncertain: number } {
-    const counts = this.db.query<{ attempted: number; stored: number }, []>(`SELECT count(*) AS attempted,
+    const { attempted, stored } = this.db.query<{ attempted: number; stored: number }, []>(`SELECT count(*) AS attempted,
       coalesce(sum(CASE WHEN json_valid(value) THEN json_extract(value, '$.state') = 'stored'
         AND json_type(value, '$.memoryId') = 'text' AND length(json_extract(value, '$.memoryId')) > 0 ELSE 0 END), 0) AS stored
-      FROM metadata WHERE key GLOB 'agy:memory:receipt:*'`).get()!;
-    return { stored: counts.stored, uncertain: counts.attempted - counts.stored };
+      FROM metadata WHERE key GLOB 'agy:memory:receipt:*'`).get() ?? { attempted: 0, stored: 0 };
+    return { stored, uncertain: attempted - stored };
   }
 
   ownerSource(id: string): InputRecord | null {
@@ -623,7 +624,7 @@ export class Store {
     }).immediate();
   }
 
-  private activeInputQuery(target?: string, state?: ActiveInputState) {
+  inputs(target?: string, state?: ActiveInputState): InputRecord[] {
     const scope = [ACTIVE_INPUTS];
     const bindings: string[] = [];
     if (target !== undefined) { scope.push("target = ?"); bindings.push(target); }
@@ -636,26 +637,44 @@ export class Store {
       : (state === undefined ? "inputs_target_active_order" : "inputs_queue");
     const statement = this.db.query<InputRow, string[]>(`SELECT * FROM inputs INDEXED BY ${index}
       WHERE ${scope.join(" AND ")} ORDER BY sequence`);
-    return { statement, bindings };
-  }
-
-  inputs(target?: string, state?: ActiveInputState): InputRecord[] {
-    const { statement, bindings } = this.activeInputQuery(target, state);
     return statement.all(...bindings).map(toInput);
   }
 
-  queueStates(target: string): Pick<InputRecord, "id" | "state">[] {
-    const { statement, bindings } = this.activeInputQuery(target);
-    // Use the input decoder, but do not
-    // retain message bodies for a status read or while awaiting a native lane.
-    return Array.from(statement.iterate(...bindings), row => {
-      const { id, state } = toInput(row);
-      return { id, state };
-    });
+  activeRequest(target: string, generation: number, requestId: string): InputRecord | null {
+    const row = this.db.query<InputRow, [string, number, string]>(
+      `SELECT * FROM inputs WHERE target = ? AND generation = ? AND request_id = ? AND ${ACTIVE_INPUTS}`,
+    ).get(target, generation, requestId);
+    return row ? toInput(row) : null;
   }
 
-  hasInput(target: string, state: ActiveInputState): boolean {
+  firstPendingId(target: string): string | undefined {
+    return this.db.query<{ id: string }, [string]>(
+      "SELECT id FROM inputs WHERE target = ? AND state = 'pending' ORDER BY sequence LIMIT 1",
+    ).get(target)?.id;
+  }
+
+  queueStates(target: string): Pick<InputRecord, "id" | "state">[] {
+    return this.db.query<Pick<InputRecord, "id" | "state">, [string]>(
+      `SELECT id, state FROM inputs INDEXED BY inputs_target_active_order
+       WHERE ${ACTIVE_INPUTS} AND target = ? ORDER BY sequence`).all(target);
+  }
+
+  hasInput(target: string, state?: ActiveInputState): boolean {
+    if (state === undefined)
+      return this.db.query(`SELECT 1 FROM inputs WHERE target = ? AND ${ACTIVE_INPUTS} LIMIT 1`).get(target) !== null;
     return this.db.query("SELECT 1 FROM inputs WHERE target = ? AND state = ? LIMIT 1").get(target, state) !== null;
+  }
+
+  hasUnownedAdmission(target: string, admitted: ReadonlyMap<string, unknown>): boolean {
+    const rows = this.db.query<{ state: string; request_id: string | null }, [string]>(
+      "SELECT state, request_id FROM inputs WHERE target = ? AND state IN ('submitted','uncertain')",
+    ).iterate(target);
+    for (const row of rows) if (row.state === "uncertain" || !row.request_id || !admitted.has(row.request_id)) return true;
+    return false;
+  }
+
+  hasInFlightInput(target: string): boolean {
+    return this.db.query("SELECT 1 FROM inputs WHERE target = ? AND state IN ('submitted','uncertain') LIMIT 1").get(target) !== null;
   }
 
   /** Latest admitted lane run, excluding inputs joined to another run. */
@@ -972,7 +991,7 @@ export class Store {
       if (!this.disposition.eligible(input, !!steeringOwner && steeringOwner !== id)) return false;
       if (this.commitments.isReview(id) && !this.commitments.canReview(input)) return false;
       const progress = this.getMeta(`progress-source:${id}`);
-      if (progress && !this.progressOpen(JSON.parse(progress))) {
+      if (progress && !this.progressOwner(JSON.parse(progress))) {
         this.db.query("UPDATE inputs SET state = 'cancelled' WHERE id = ? AND state = 'pending'").run(id);
         return false;
       }
@@ -1045,21 +1064,23 @@ export class Store {
     }).immediate();
   }
 
-  private progressOpen(context: { inputId: string; generation: number; sessionId: string }): boolean {
+  private progressOwner(context: { inputId: string; generation: number; sessionId: string }):
+    { input: InputRecord; source: InputRecord; lane: Lane | null } | null {
     const input = this.input(context.inputId);
     if (!input || input.state !== "submitted" || input.generation !== context.generation
-      || isRetiredScopeInput(input.id) || this.laneRecoveryObsolete(input.id)) return false;
+      || isRetiredScopeInput(input.id) || this.laneRecoveryObsolete(input.id)) return null;
     const sourceId = this.getMeta(`handoff-source:${input.id}`);
     const source = sourceId ? this.input(sourceId) : input;
-    if (!source || isRetiredScopeInput(source.id) || source.state === "cancelled" || source.state === "uncertain") return false;
+    if (!source || isRetiredScopeInput(source.id) || source.state === "cancelled" || source.state === "uncertain") return null;
     if (input.target === "main") {
       const parent = this.getMeta(`progress-source:${input.id}`);
-      return (!parent || this.progressOpen(JSON.parse(parent)))
+      return (!parent || this.progressOwner(JSON.parse(parent)))
         && this.getMeta("main:sessionId") === context.sessionId
-        && Number(this.getMeta("main:generation") ?? "0") === context.generation;
+        && Number(this.getMeta("main:generation") ?? "0") === context.generation ? { input, source, lane: null } : null;
     }
     const lane = input.target ? this.lane(input.target) : null;
-    return !!lane && lane.workState === "open" && lane.generation === context.generation && lane.sessionId === context.sessionId;
+    return lane?.workState === "open" && lane.generation === context.generation && lane.sessionId === context.sessionId
+      ? { input, source, lane } : null;
   }
 
   private progressStream(id: string): string {
@@ -1129,34 +1150,34 @@ export class Store {
   /** Nonterminal native assistant observation; never settles or dispatches its owner. */
   progress(id: string, generation: number, sessionId: string, eventId: string, text: string, editInPlace = false,
     answerModel?: string, agyOpening = false): boolean {
-    if (!text.trim()) return false;
+    const trimmed = text.trim();
+    if (!trimmed) return false;
     return this.db.transaction(() => {
       const context = { inputId: id, generation, sessionId };
-      if (!this.progressOpen(context)) return false;
-      const input = this.requireInput(id);
+      const owner = this.progressOwner(context);
+      if (!owner) return false;
+      const { input, lane } = owner;
       if (unattendedSource(this, input)) return false; // Static review has one final answer, not a HEAD progress prompt.
-      const opening = agyOpening && input.target === "main" && input.route.platform === "discord"
+      const opening = agyOpening && !lane && input.route.platform === "discord"
         && input.discordPeerBotId === undefined && this.getMeta(`user-source:${id}`) === "true" && this.getMeta(`agy:request:${id}`) !== null;
       const receiptId = `progress:${id}:${opening ? "agy-opening" : eventId}`;
       const seen = `progress-seen:${receiptId}`;
       if (this.getMeta(seen)) return false;
       this.setMeta(seen, "true");
-      if (input.target === "main") {
+      if (!lane) {
         // A checked result has one owner-facing verdict. Do not send speculative
         // assistant commentary from the review turn ahead of that verdict.
         if (this.completion.report(id) || this.commitments.isReview(id)) return false;
         this.setMeta(`progress-output:${receiptId}`, JSON.stringify(context));
         const output = { id: receiptId, sourceId: id, route: input.route, text, answerModel };
         if (opening) {
-          const line = text.trim().split(/\r?\n/, 1)[0]!;
+          const line = trimmed.replace(/\r?\n.*/s, "");
           return line.length <= 200 && this.queueOutput({ ...output, text: line });
         }
         return this.queueStatus(output, this.progressStream(id), editInPlace);
       }
       const topic = this.topicDelivery(id);
-      const lane = this.requireLane(input.target!);
-      const sourceId = this.getMeta(`handoff-source:${id}`);
-      const source = topic?.source ?? (sourceId ? this.requireInput(sourceId) : input);
+      const source = topic?.source ?? owner.source;
       if (source.state === "cancelled" || source.state === "uncertain") return false;
       const pendingKey = `progress-pending:${id}`;
       const previous = this.getMeta(pendingKey);
@@ -1184,10 +1205,10 @@ export class Store {
 
   recordLaneReport(id: string, generation: number, sessionId: string, eventId: string, report: LaneReport, observedAt = Date.now()): boolean {
     return this.db.transaction(() => {
-      if (!this.progressOpen({ inputId: id, generation, sessionId })) return false;
-      const input = this.requireInput(id);
-      if (!input.target || input.target === "main" || !input.requestId) return false;
-      const lane = this.requireLane(input.target);
+      const owner = this.progressOwner({ inputId: id, generation, sessionId });
+      if (!owner?.lane) return false;
+      const { input, lane } = owner;
+      if (!input.requestId) return false;
       const seen = `lane-report:${id}:${sessionId}:${eventId}`;
       const serialized = JSON.stringify(report);
       const prior = this.getMeta(seen);
@@ -1221,8 +1242,9 @@ export class Store {
         changed = true;
       }
       if (report.status === "waiting" && report.waiting) {
-        const sameTarget = observation.waiting && laneWaitKey(observation.waiting.target) === laneWaitKey(report.waiting);
-        observation.waiting = { target: report.waiting, since: sameTarget ? observation.waiting!.since : now };
+        const waiting = observation.waiting;
+        const sameTarget = waiting && laneWaitKey(waiting.target) === laneWaitKey(report.waiting);
+        observation.waiting = { target: report.waiting, since: sameTarget ? waiting.since : now };
         if (!sameTarget) changed = true;
       } else if (report.status === "resolved") {
         observation.waiting = null;
@@ -1241,12 +1263,12 @@ export class Store {
 
   resolveLaneWaiting(id: string, generation: number, sessionId: string, kind: "tool" | "approval", nativeId: string): boolean {
     return this.db.transaction(() => {
-      if (!this.progressOpen({ inputId: id, generation, sessionId })) return false;
-      const input = this.requireInput(id);
-      const lane = input.target && input.target !== "main" ? this.requireLane(input.target) : null;
-      const observation = lane?.observation;
+      const owner = this.progressOwner({ inputId: id, generation, sessionId });
+      if (!owner?.lane) return false;
+      const { input, lane } = owner;
+      const observation = lane.observation;
       const waiting = observation?.waiting;
-      if (!lane || !observation || observation.inputId !== id || observation.requestId !== input.requestId
+      if (!observation || observation.inputId !== id || observation.requestId !== input.requestId
         || observation.sessionId !== sessionId || observation.generation !== generation
         || !waiting || waiting.target.kind !== kind || waiting.target.id !== nativeId) return false;
       const resolved = { ...observation, waiting: null };
@@ -1274,7 +1296,7 @@ export class Store {
         return this.db.query("UPDATE inputs SET state = 'cancelled' WHERE id = ?").run(id).changes === 1;
       }
       const progress = this.getMeta(`progress-source:${id}`);
-      const output = settlement && (!settlement.headCron || settlement.text) && (!progress || this.progressOpen(JSON.parse(progress))) && !this.laneRecoveryObsolete(id)
+      const output = settlement && (!settlement.headCron || settlement.text) && (!progress || this.progressOwner(JSON.parse(progress))) && !this.laneRecoveryObsolete(id)
         ? { id: settlement.id, text: state === "done" && input.target === "main"
             ? this.completion.answer(id, settlement.text) : settlement.text,
           picker: settlement.picker, answerModel: settlement.answerModel } : undefined;
@@ -1748,7 +1770,7 @@ export class Store {
   claimOutput(id: string, editInPlace = false): boolean {
     return this.db.transaction(() => {
       const progress = this.getMeta(`progress-output:${id}`);
-      if (progress && !this.progressOpen(JSON.parse(progress))) {
+      if (progress && !this.progressOwner(JSON.parse(progress))) {
         this.db.query("UPDATE outputs SET state = 'failed', error = 'Nonterminal progress superseded or no longer authorized' WHERE id = ? AND state = 'pending'").run(id);
         return false;
       }
@@ -1950,17 +1972,20 @@ export class Store {
     return this.db.transaction(() => {
       const source = this.requireInput(sourceId);
       if (routeKey(source.route) !== routeKey(lane.route)) throw new Error("Lane/source route mismatch");
-      const prior = this.db.query("SELECT lane_id FROM lane_sources WHERE source_id = ?")
-        .get(sourceId) as { lane_id: string } | null;
+      const prior = this.db.query<{ lane_id: string }, [string]>("SELECT lane_id FROM lane_sources WHERE source_id = ?").get(sourceId);
+      const replay = prior && this.requireLane(prior.lane_id);
       // A schedule owns a native session, not the conversation's topic binding.
       // Retain the actual route in lane.data for approvals and report delivery.
       const scheduled = isCronLane(lane.id);
-      if (scheduled && (agy || lane.remote || !sourceId.startsWith(CRON_RUN_PREFIX)
-        || cronLaneId(sourceId.split(":")[1]!) !== lane.id || this.getMeta(`user-source:${sourceId}`) === "true")) {
-        throw new Error("Invalid cron lane ownership");
+      if (scheduled) {
+        const [jobId] = sourceId.slice(CRON_RUN_PREFIX.length).split(":", 1);
+        if (agy || lane.remote || !sourceId.startsWith(CRON_RUN_PREFIX) || !jobId
+          || cronLaneId(jobId) !== lane.id || this.getMeta(`user-source:${sourceId}`) === "true") {
+          throw new Error("Invalid cron lane ownership");
+        }
       }
       const idOwner = this.lane(lane.id);
-      const existing = prior ? this.requireLane(prior.lane_id) : scheduled ? idOwner : this.laneForRoute(lane.route);
+      const existing = replay ?? (scheduled ? idOwner : this.laneForRoute(lane.route));
       if (existing && isCronLane(existing.id) !== scheduled) throw new Error("Cannot change lane ownership");
       if (existing && (existing.engine ?? "omp") !== (lane.engine ?? "omp")) throw new Error("An existing lane keeps its execution engine");
       if (idOwner && (!existing || idOwner.id !== existing.id)) throw new Error(`Lane ID conflict: ${lane.id}`);
@@ -1975,8 +2000,8 @@ export class Store {
         || !isDeepStrictEqual(existing.modelPresetSnapshot, lane.modelPresetSnapshot))) {
         throw new Error("Cannot reuse a lane with a different model; inspect/adopt legacy native state before reusing it");
       }
-      this.completion.plan(sourceId, checks, !!prior);
-      if (prior) return existing!; // Replay preserves all live and closed state.
+      this.completion.plan(sourceId, checks, !!replay);
+      if (replay) return replay; // Preserve all live and closed state.
       if (existing && existing.workState !== "open") throw new Error(`Lane requires explicit reopen: ${existing.id}`);
       if (source.state !== "pending" || (source.target !== null && source.target !== "main"
         && source.target !== existing?.id && source.target !== lane.id)) {
@@ -2097,7 +2122,7 @@ export class Store {
             || !pending || typeof pending !== "object" || !("native" in pending) || pending.native !== true
             || !("preset" in pending) || pending.preset !== null
             || !("model" in pending) || !isLaneModel(pending.model)
-            || selected.provider !== pending.model.provider || selected.option !== laneModelArgument(pending.model)) {
+            || selected.provider !== pending.model.provider || selected.option !== formatModelString(pending.model)) {
             throw new Error("Model picker restore requires the exact pending native model");
           }
           if ("operator" in pending) {
@@ -2161,7 +2186,7 @@ export class Store {
             || selected.chosen.generation !== lane.generation && (!lane.sessionId
               || this.getMeta(laneModelPickerRestoreKey(source.id)) !== String(lane.generation))
             || lane.workState === "completed" || lane.workState === "cancelled"
-            || preset !== null || selected.provider !== model.provider || selected.option !== laneModelArgument(model)) return false;
+            || preset !== null || selected.provider !== model.provider || selected.option !== formatModelString(model)) return false;
         }
         const revision = BigInt(this.laneOperatorRevision(id)) + 1n;
         this.setMeta(`lane-model:${id}:operator-revision`, String(revision));
@@ -2218,6 +2243,16 @@ export class Store {
   approvals(target?: string): Approval[] {
     return (this.db.query(`SELECT * FROM approvals WHERE state = 'pending'
       AND (?1 IS NULL OR target = ?1) ORDER BY sequence`).all(target ?? null) as ApprovalRow[]).map(toApproval);
+  }
+
+  hasApproval(target?: string): boolean {
+    return this.db.query("SELECT 1 FROM approvals WHERE state='pending' AND (?1 IS NULL OR target=?1) LIMIT 1")
+      .get(target ?? null) !== null;
+  }
+
+  approvalCount(target: string): number {
+    return this.db.query<{ count: number }, [string]>(
+      "SELECT count(*) AS count FROM approvals WHERE state='pending' AND target=?").get(target)?.count ?? 0;
   }
 
   /** No Messenger card or automatic native response for a retired approval or its unresolved admission. */

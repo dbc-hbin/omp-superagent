@@ -10,7 +10,11 @@ import type { CronJobs } from "../cron/cron-jobs";
 import { answerModelLabel } from "../messaging/answer-model";
 
 export type AgyDriver = Pick<AgySession, "sessionId" | "model" | "configOptions" | "availableCommands" | "capabilities" | "busy" | "exited"
-  | "prompt" | "steer" | "cancel" | "setConfigOption" | "close"> & Partial<Pick<AgySession, "waitForCommands" | "pid">>;
+  | "prompt" | "steer" | "cancel" | "setConfigOption" | "close"> & Partial<Pick<AgySession, "waitForCommands" | "pid" | "usage">>;
+export function canReopenAgy({ driver: { capabilities } }: AgyLive): boolean {
+  return !!(capabilities.loadSession || capabilities.sessionCapabilities?.resume);
+}
+
 export interface AgyLive {
   readonly id: string;
   readonly generation: number;
@@ -76,7 +80,7 @@ export class AgyRuntime {
     const head = this.live.get("main");
     if (!head || !this.current(head) || this.closing || this.store.getMeta("head:agy:sessionId") !== head.sessionId
       || this.store.getMeta("main:sessionId") !== head.sessionId
-      || !head.driver.model || !head.driver.pid || !(head.driver.capabilities.loadSession || head.driver.capabilities.sessionCapabilities?.resume)
+      || !head.driver.model || !head.driver.pid || !canReopenAgy(head)
       || this.store.getMeta(configHold("main"))) return null;
     return { pid: head.driver.pid, sessionId: head.sessionId,
       agySelection: JSON.stringify([head.driver.model, this.configuration(head, "thought_level")?.native.currentValue ?? null]) };

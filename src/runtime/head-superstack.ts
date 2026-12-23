@@ -1,9 +1,8 @@
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionEntryIndex } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Inbound } from "../contracts";
-import { advertisedManagedCommand } from "../lane/workflow";
 import { matchesWrittenCommand, messengerCommandText } from "../messaging/messenger-commands";
-import { record } from "./native-frames";
+import { record, type NativeJournal } from "./native-frames";
 
 // Native command and branch journal contract from omp-superkit v0.6.3.
 const selector = /^\s*(\/?superstack)(?=\s|$)/i;
@@ -52,14 +51,9 @@ export function headSuperstackTaskText(input: Inbound, task: Extract<HeadSuperst
   return (task.view === "telegram" ? input.routingText : messengerCommandText(input))?.slice(task.start).trim();
 }
 
-export function advertisesSuperstack(value: unknown, managed?: unknown): boolean {
-  return advertisedManagedCommand(value, "superstack", managed);
-}
-
-export function superstackBranchEnabled(value: unknown): boolean | undefined {
-  const { entries, leafId } = record(value);
-  if (!Array.isArray(entries) || (leafId !== null && typeof leafId !== "string")) return undefined;
+export function superstackBranchEnabled({ entries, leafId }: NativeJournal): boolean | undefined {
   if (leafId === null) return false;
+  if (typeof leafId !== "string") return undefined;
   const index = new SessionEntryIndex();
   index.rebuild(entries.filter(entry => typeof entry?.id === "string" && (entry.type !== "message" || entry.message)));
   const branch = index.pathTo(leafId);

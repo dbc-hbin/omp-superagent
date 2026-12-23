@@ -1,6 +1,7 @@
 import { lstat, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { configOverlayPaths } from "@oh-my-pi/pi-coding-agent/config/config-overlays";
 import { settingsCapability, type Settings as DiscoveredSettings } from "@oh-my-pi/pi-coding-agent/capability/settings";
 import { cfgDisabledProviders, cfgModelPresets, cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -10,7 +11,6 @@ import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/setti
 import { isEnoent, pathExists } from "@oh-my-pi/pi-utils";
 import { getAgentDbPath, getProjectAgentDir, MAIN_CONFIG_FILENAMES, normalizePathForComparison } from "@oh-my-pi/pi-utils/dirs";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
-import { expandTilde } from "@oh-my-pi/pi-utils/path";
 import { IsStandardObject as isRecord } from "@sinclair/typebox/value";
 
 /** A read-only native load deliberately cannot settle unmigrated global storage. */
@@ -52,8 +52,7 @@ function nativeSettingsOptions(settings: Settings) {
   const configFiles = settings.getConfigFiles();
   // Stock loading prepends PI_CONFIG_FILES itself. Do not replay that prefix
   // twice, which would merge array-valued overlays twice as well.
-  const environmentFiles = (process.env.PI_CONFIG_FILES?.split(delimiter).filter(Boolean) ?? [])
-    .map(file => resolve(cwd, expandTilde(file)));
+  const environmentFiles = configOverlayPaths(cwd);
   if (environmentFiles.some((file, index) => configFiles[index] !== file)) {
     throw new Error("Native config overlay environment changed after the scope was loaded");
   }

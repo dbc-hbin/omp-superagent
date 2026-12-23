@@ -9,14 +9,13 @@ import { errorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import { Value } from "@sinclair/typebox/value";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { UnitScope, UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
-import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgDefaultThinkingLevel, cfgTiers } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { busySessionState } from "./omp/host-busy-state";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { formatModelStringWithRouting, resolveSessionModelSelector } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { applyModelPreset, getModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { writeFileAtomically } from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
-import { serviceTierSettingToTier } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -34,6 +33,7 @@ import { MANAGED_SUPERKIT_ENV } from "./omp/managed-super";
 import { effectiveManagedMemory, memoryBlockReason } from "./omp/managed-memory";
 import { managedSuperkitCommandNames, verifyHostSuperkit } from "./omp/host-superkit";
 import { prReviewModelChoices } from "./pr/pr-review-models";
+import { isChatModel, sameLaneModel } from "./lane/lane-models";
 import { createStaticReview, ReviewIsolationError } from "./pr/native-review";
 import { HEAD_ROTATION_GUARD, HEAD_ROTATION_PROBE, HEAD_SLEEP_PROBE_READY, type HeadLifecycleMode,
   type HeadSleepProbeReadyEvent, type RotationGuardEvent, type RotationNative, type RotationProbeEvent } from "./runtime/head-rotation";
@@ -116,9 +116,9 @@ export default function hostExtension(pi: ExtensionAPI): void {
     return root;
   };
   const availableLaneModel = (session: ReturnType<typeof rootSession>, choice: LaneModel) => {
-    const matches = session.getAvailableModels().filter(model => model.provider === choice.provider && model.id === choice.id);
+    const matches = session.getAvailableModels().filter(model => sameLaneModel(model, choice));
     const [model] = matches;
-    return matches.length === 1 && model && (model.kind === undefined || model.kind === "chat")
+    return matches.length === 1 && isChatModel(model)
       && session.modelRegistry.hasConfiguredAuth(model) ? model : undefined;
   };
   const flushLaneModel = (session: ReturnType<typeof rootSession>, previousLeaf: string | null, promoting: boolean) => {
@@ -214,11 +214,9 @@ export default function hostExtension(pi: ExtensionAPI): void {
       if (!(error instanceof Error)) throw error;
     }
   };
-  const snapshot = () => {
-    const { session } = exact();
-    return { modelRoles: session.settings.getModelRoles(),
-      defaultThinkingLevel: cfgDefaultThinkingLevel.get(readOnly(session.settings)) };
-  };
+  const snapshot = (settings = readOnly(exact().session.settings)) => ({
+    modelRoles: settings.getModelRoles(), defaultThinkingLevel: cfgDefaultThinkingLevel.get(settings),
+  });
   type NativeSession = InstanceType<typeof pi.pi.AgentSession>;
   const review = createStaticReview(pi, fileURLToPath(import.meta.url), workerAttempt);
   if (reviewCwd) {
@@ -469,27 +467,19 @@ export default function hostExtension(pi: ExtensionAPI): void {
     const model = session.model;
     if (!file || mode === undefined && (contextPercent === null || contextPercent < 50)
       || !model || typeof model.reasoning !== "boolean" || typeof session.configuredThinkingLevel !== "function") return null;
-    const { modelRoles, defaultThinkingLevel } = snapshot();
-    const roles = Object.fromEntries(Object.entries(modelRoles).filter((entry): entry is [string, string] =>
-      typeof entry[1] === "string"));
+    const settings = readOnly(session.settings);
+    const { modelRoles, defaultThinkingLevel } = snapshot(settings);
     const modelIdentity = formatModelStringWithRouting(model);
     let tierSelection: Pick<RotationNative["selection"], "serviceTier" | "serviceTierDefaults" | "effectiveServiceTier"> | undefined;
     if (mode === "hibernate") {
       if (!session.serviceTierByFamily || typeof session.effectiveServiceTier !== "function") return null;
-      const settings = readOnly(session.settings);
-      // Older stock Hosts have no Devin setting; both SDK versions normalize each native setting.
-      const serviceTierDefaults = Object.fromEntries(["openai", "anthropic", "google", "devin"].flatMap(family => {
-        const value = lookupSetting(`tier.${family}`)?.get(settings);
-        const tier = typeof value === "string" ? serviceTierSettingToTier(value) : undefined;
-        return tier === undefined ? [] : [[family, tier]];
-      }));
       tierSelection = {
         serviceTier: { ...session.serviceTierByFamily }, effectiveServiceTier: session.effectiveServiceTier(model) ?? "none",
-        serviceTierDefaults,
+        serviceTierDefaults: cfgTiers.get(settings),
       };
       const manager = session.sessionManager;
       const selectors = getRestorableSessionModels(manager.buildSessionContext().models, manager.getLastModelChangeRole());
-      const selector = selectors[0] ?? roles.default;
+      const selector = selectors[0] ?? modelRoles.default;
       const resolved = selector && resolveSessionModelSelector(session.modelRegistry, selector)?.model;
       // A selector ending in @upstream can instead be a literal catalog ID.
       if (!resolved || resolved.id !== model.id || formatModelStringWithRouting(resolved) !== modelIdentity) return null;
@@ -500,7 +490,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
       selection: { provider: model.provider, modelId: model.id, modelIdentity, reasoning: model.reasoning,
         stockLaunchReplay, ...tierSelection,
         thinkingLevel: session.thinkingLevel ?? null, configuredThinkingLevel: session.configuredThinkingLevel() ?? null,
-        modelSettings: { modelRoles: roles, ...(defaultThinkingLevel !== undefined ? { defaultThinkingLevel } : {}) } } };
+        modelSettings: { modelRoles, ...(defaultThinkingLevel !== undefined ? { defaultThinkingLevel } : {}) } } };
   };
   const handle = async (command: Frame): Promise<unknown> => {
     if (command.type === "head_service") {
@@ -793,9 +783,10 @@ export default function hostExtension(pi: ExtensionAPI): void {
       if (preset.defaultThinkingLevel !== undefined) config.defaultThinkingLevel = preset.defaultThinkingLevel;
       await writeFileAtomically(configPath, JSON.stringify(config));
       await settings.reloadFromDisk();
-      if (exact().ref !== ownership.identity.ref || !isDeepStrictEqual(snapshot(), preset))
+      const observed = readOnly(settings);
+      if (exact().ref !== ownership.identity.ref || !isDeepStrictEqual(snapshot(observed), preset))
         throw new Error("Native settings readback differs; mutation remains held");
-      const selection = readOnly(settings).overlay({ modelPresets: { selection: preset } });
+      const selection = observed.overlay({ modelPresets: { selection: preset } });
       const applied = await applyModelPreset(selection, {
         setModelPreset: () => {
           // An unnamed startup snapshot restores settings without inventing a named preset.

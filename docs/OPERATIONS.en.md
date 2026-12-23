@@ -1590,10 +1590,10 @@ and `/superagent-effort`. There is no separate HTTP endpoint.
 
 | Command | Behavior |
 | --- | --- |
-| `/model` | Opens the model picker. On Discord, choose HEAD or the current lane; on Telegram and Slack, the picker changes HEAD. |
-| `/model list` | Lists chat models selectable with the current native authentication and enabled settings. |
+| `/model` | Opens the HEAD model picker. Discord and Slack also offer the current OMP lane when available. |
+| `/model list [query]` | Lists models in the OMP session picker's order. Search by name, `provider/` or `@role`. Searching does not change the model. AGY supports the unfiltered list. |
 | `/model <provider/model>` | Changes the head model to the exact `provider/model` from the list. |
-| `/model --lane <provider/id>` | Directly changes only the model of the idle lane bound to the current conversation. Does not call the HEAD model or rerun a failed request. |
+| `/model --lane <provider/id>` | Changes only the bound lane's model, without calling the HEAD model or rerunning work. |
 | `/effort` | Shows the current effort and opens the picker for levels supported by the current model. |
 | `/effort <level>` | Changes head effort to a level shown by the query. |
 | `/fast` | Shows the current shared HEAD mode even while busy. Select `off`, `on` (Fast), or `ultra` (Ultrafast), then press **Confirm**. Changes require an idle HEAD and model support. |
@@ -1649,6 +1649,11 @@ turn finishes successfully. A response that schedules the change is not confirma
 has been applied. The runtime replies to the original message with the actual result. It does
 not automatically retry if the original turn is interrupted or if the head is still busy after
 the turn ends.
+
+Use `/model --lane`, the current-lane picker, or a natural-language request
+during ordinary lane work. OMP applies the selection to the next inference
+without interrupting the current response. Reopen the picker if the run changed.
+An approval or an unresolved request still blocks a live switch.
 
 In a thread, say `Switch this lane to 6.3 Astra`. In the main channel, name the task:
 `Switch the checkout bug lane to 6.3 Astra and check the failing case first`.
@@ -1932,7 +1937,7 @@ use `!` instead of `/`.
 | `/status` | Shows shared HEAD’s execution status, the current topic and connected lane, and pending or unresolved inputs and approvals. |
 | `/restart` | Replaces the Gateway and HEAD and restores the same session and model. OMP can checkpoint a busy HEAD. AGY must be idle. Independent OMP lanes stay running. |
 | `/reset` | Stops work on the shared AGY HEAD and starts a fresh conversation. OMP HEAD refuses this command. |
-| `/context` | Shows HEAD’s native context usage and limit. Estimates and unknown values are labeled as such. |
+| `/context` | Shows HEAD context usage and limit. OMP counts tokens, cache reads and writes, tool calls and estimated cost for the active conversation window. These figures can decrease after compaction. AGY shows the latest context usage and cumulative session cost when ACP reports them. |
 | `/usage` | Shows per-provider account limits, usage, and reset times from stock `omp usage` in the configured profile. This is not session token or cost accounting. |
 | `/usage-reset` (Discord), `/usage reset` (Telegram), `!usage reset` (Slack) | Shows the number of reset credits available now by account and in total. Choose an account and press Confirm to use one of that account’s credits. |
 | `/compact [content to preserve]` | Compacts the native context of an idle HEAD. Accepts multiline preservation instructions. |
@@ -2106,8 +2111,10 @@ that require addressing. On Telegram use `/usage reset`, and on Slack use
 `!usage reset` or `/superagent-usage reset`.
 Entries such as `Codex · 계정 #7 · al…` (`계정` means “account”) show the account
 selection number for the local `omp usage reset` command and a short masked account
-or organization name when available. Full email addresses and provider account IDs
-are not sent to chat.
+or organization name when available. If a Codex, Claude, or Stencil account has
+credits for different limits, choose the reset scope. Claude allows only the
+credit it currently offers. Reopen the menu if the offer changes before confirmation.
+Full email addresses, provider account IDs, and credit IDs are not sent to chat.
 Opening the menu, selecting an account, and pressing Cancel cost nothing. The
 confirmation card expires after five minutes, and only the operator in the original
 conversation can use it once by pressing Confirm. An uncertain result is not retried

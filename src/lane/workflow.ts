@@ -12,11 +12,10 @@ function invocation(text: string): { name: WorkflowName; length: number } | null
   // Unlike SUPER commands, native jevify is lowercase prose, never a slash command.
   const native = /^\s*jevify(?=$|[\s:.,!?])/.exec(text);
   if (native && !identifierTail.test(text.slice(native[0].length))) return { name: "jevify", length: native[0].length };
-  const prefix = /^\s*\/?/.exec(text)![0].length;
-  const leading = text.slice(prefix);
+  const leading = text.replace(/^\s*\/?/, "");
   const primary = canonical.exec(leading);
   return primary && !identifierTail.test(leading.slice(primary[0].length))
-    ? { name: primary[0].toLowerCase() as WorkflowName, length: prefix + primary[0].length } : null;
+    ? { name: primary[0].toLowerCase() as WorkflowName, length: text.length - leading.length + primary[0].length } : null;
 }
 
 function leadingInvocation(text: string) {
@@ -129,15 +128,4 @@ export function workflowPrompt(activation: WorkflowActivation, source: WorkflowS
     ? `${prefix}${nativeDefault}${argumentsText}`
     : `${activation.name}${nativeDefault}\n\n${source.text}`;
   return `${request}\n\n${workflowContext(envelope)}`;
-}
-
-export function advertisedManagedCommand(value: unknown, name: string, managed: unknown): boolean {
-  if (!value || typeof value !== "object" || !("commands" in value) || !Array.isArray(value.commands)) return false;
-  if (!Array.isArray(managed) || !managed.includes(name)) return false;
-  return value.commands.some(command => command && typeof command === "object"
-    && command.name === name && command.source === "extension");
-}
-
-export function advertisedWorkflow(value: unknown, name: WorkflowName, managed?: unknown): boolean {
-  return name !== "jevify" && advertisedManagedCommand(value, name, managed);
 }

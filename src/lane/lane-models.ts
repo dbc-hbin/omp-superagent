@@ -1,4 +1,6 @@
 import { formatModelString } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { modelIdentityKey } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
+import { modelKind, type Model } from "@oh-my-pi/pi-catalog/types";
 import type { LaneModel, LaneModelChoice, ModelPreset, LanePresetSnapshot, ResolvedLanePreset } from "../contracts";
 
 export interface LaneModelCandidate extends LaneModel {
@@ -22,6 +24,12 @@ export function isLaneModel(value: unknown): value is LaneModel {
     typeof model.id === "string" && !!model.id.trim() && !model.id.includes("\0");
 }
 
+export function isChatModel(value: unknown): value is LaneModel {
+  // The SDK defaults an omitted kind to chat. An explicit null is malformed.
+  return isLaneModel(value) && !("kind" in value && value.kind === null)
+    && modelKind(value as Pick<Model, "kind">) === "chat";
+}
+
 // Match worker_rpc::model_id: Rust char::is_whitespace / char::is_control.
 const invalidRestrictedSelector = /[\p{White_Space}\p{Cc}]/u;
 
@@ -35,11 +43,8 @@ export function codingModels(value: unknown): LaneModelCandidate[] {
   if (!Array.isArray(value)) throw new Error("Native available-model response is missing its model list");
   const candidates = new Map<string, LaneModelCandidate>();
   for (const entry of value) {
-    if (!isLaneModel(entry)) continue;
+    if (!isChatModel(entry)) continue;
     const native = entry as LaneModel & Record<string, unknown>;
-    // Native Model.kind is optional; omission means ordinary chat. Judge/tiny and
-    // other specialized runners are not coding-session model choices.
-    if (native.kind !== undefined && native.kind !== "chat") continue;
     const model: LaneModelCandidate = { provider: entry.provider, id: entry.id };
     if (typeof native.name === "string") model.name = native.name;
     if (Array.isArray(native.input) && native.input.every(item => typeof item === "string")) model.input = [...native.input];
@@ -56,7 +61,7 @@ export function codingModels(value: unknown): LaneModelCandidate[] {
       }
       if (Object.keys(cost).length) model.cost = cost;
     }
-    candidates.set(JSON.stringify([model.provider, model.id]), model);
+    candidates.set(modelIdentityKey(model), model);
   }
   return [...candidates.values()];
 }

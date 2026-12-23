@@ -10,7 +10,7 @@ import {
   type AgentCapabilities, type AvailableCommand, type ClientConnection, type ContentBlock, type McpServer, type NewSessionRequest,
   type PermissionOption, type PromptResponse, type RequestPermissionRequest,
   type RequestPermissionResponse, type SessionConfigOption, type SessionNotification,
-  type StopReason,
+  type StopReason, type UsageUpdate,
 } from "@agentclientprotocol/sdk";
 import { version as bundledVersion } from "../../package.json" with { type: "json" };
 
@@ -90,6 +90,7 @@ export class AgySession {
   #capabilities: AgentCapabilities = {};
   #configOptions: SessionConfigOption[] = [];
   #commands?: { sessionId: string; available: AvailableCommand[] };
+  #usage?: { readonly sessionId: string; readonly value: UsageUpdate };
   readonly #firstCommands = Promise.withResolvers<void>();
   #opening = true;
   #turn?: Turn;
@@ -127,6 +128,9 @@ export class AgySession {
   }
 
   get sessionId(): string { return this.#sessionId; }
+  get usage(): UsageUpdate | undefined {
+    return this.#usage?.sessionId === this.sessionId ? this.#usage.value : undefined;
+  }
   get pid(): number | undefined {
     return this.#opening || this.#closing || this.#fault || this.#connection.signal.aborted
       || this.#child.exitCode !== null || this.#child.signalCode !== null ? undefined : this.#child.pid;
@@ -359,12 +363,15 @@ export class AgySession {
 
   #update(notification: SessionNotification): void {
     const update = notification.update;
+    // session/new can publish session data before returning its ID.
+    if (notification.sessionId !== this.sessionId && !(this.#opening && !this.sessionId)) return;
+    if (update.sessionUpdate === "usage_update") {
+      this.#usage = { sessionId: notification.sessionId, value: update };
+      return;
+    }
     if (update.sessionUpdate === "available_commands_update") {
-      // session/new can advertise before its response supplies the session id.
-      if (notification.sessionId === this.sessionId || this.#opening && !this.sessionId) {
-        this.#commands = { sessionId: notification.sessionId, available: update.availableCommands };
-        if (notification.sessionId === this.sessionId) this.#firstCommands.resolve();
-      }
+      this.#commands = { sessionId: notification.sessionId, available: update.availableCommands };
+      if (notification.sessionId === this.sessionId) this.#firstCommands.resolve();
       return;
     }
     if (notification.sessionId !== this.sessionId) return;

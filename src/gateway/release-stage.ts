@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, sep } from "node:path";
+import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 
@@ -43,8 +44,12 @@ function releaseDirectory(stateDir: string, target: ReleaseTarget): string {
   return join(stateDir, "releases", `${target.version}-${target.sha256}`);
 }
 
+function packageRoot(directory: string): string {
+  return join(directory, "node_modules", packageName);
+}
+
 export function releaseRoot(stateDir: string, target: ReleaseTarget): string {
-  return join(releaseDirectory(stateDir, parseReleaseTarget(target)), "node_modules", packageName);
+  return packageRoot(releaseDirectory(stateDir, parseReleaseTarget(target)));
 }
 
 async function download(target: ReleaseTarget, deadline: AbortSignal): Promise<Buffer> {
@@ -63,30 +68,18 @@ async function download(target: ReleaseTarget, deadline: AbortSignal): Promise<B
     }
     const length = response.headers.get("content-length");
     const encoding = response.headers.get("content-encoding");
-    if (response.status !== 200 || !response.body || (encoding && encoding.toLowerCase() !== "identity") ||
+    if (response.status !== 200 || (encoding && encoding.toLowerCase() !== "identity") ||
         (length !== null && (!/^\d+$/.test(length) || Number(length) > maxArchiveBytes))) {
       await response.body?.cancel();
       throw new Error("GitHub release did not return a bounded archive");
     }
-    const digest = new Bun.CryptoHasher("sha256");
-    const chunks: Uint8Array[] = [];
-    const reader = response.body.getReader();
-    let bytes = 0;
-    try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > maxArchiveBytes) throw new Error("GitHub release exceeds the archive size limit");
-        digest.update(value);
-        chunks.push(value);
-      }
-    } finally {
-      await reader.cancel().catch(() => {});
-    }
-    if (length !== null && Number(length) !== bytes) throw new Error("GitHub release archive length mismatch");
-    if (digest.digest("hex") !== target.sha256) throw new Error("GitHub release archive SHA-256 mismatch");
-    return Buffer.concat(chunks, bytes);
+    const body = await readBoundedBody(response, maxArchiveBytes, { signal });
+    if (!body) throw new Error("GitHub release did not return a bounded archive");
+    if (body.truncated) throw new Error("GitHub release exceeds the archive size limit");
+    const { bytes } = body;
+    if (length !== null && Number(length) !== bytes.byteLength) throw new Error("GitHub release archive length mismatch");
+    if (Bun.SHA256.hash(bytes, "hex") !== target.sha256) throw new Error("GitHub release archive SHA-256 mismatch");
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
 }
 
@@ -280,11 +273,12 @@ export async function installedReleaseRoot(stateDir: string, input: ReleaseTarge
   const target = parseReleaseTarget(input);
   const canonical = await canonicalState(stateDir);
   await requirePrivate(join(canonical, "releases"));
-  if (!await verifyPublished(releaseDirectory(canonical, target), target)) throw new Error("Requested release is not staged");
-  return releaseRoot(canonical, target);
+  const published = releaseDirectory(canonical, target);
+  if (!await verifyPublished(published, target)) throw new Error("Requested release is not staged");
+  return packageRoot(published);
 }
 
-export async function stageRelease(stateDir: string, input: ReleaseTarget): Promise<string> {
+export async function stageRelease(stateDir: string, input: unknown): Promise<string> {
   const target = parseReleaseTarget(input);
   const signal = AbortSignal.timeout(145_000);
   const canonical = await canonicalState(stateDir);
@@ -292,7 +286,7 @@ export async function stageRelease(stateDir: string, input: ReleaseTarget): Prom
   await mkdir(releases, { recursive: true, mode: 0o700 });
   await requirePrivate(releases);
   const published = releaseDirectory(canonical, target);
-  const result = releaseRoot(stateDir, target);
+  const result = packageRoot(releaseDirectory(stateDir, target));
   if (await verifyPublished(published, target)) return result;
 
   const stage = await mkdtemp(join(releases, ".stage-"));

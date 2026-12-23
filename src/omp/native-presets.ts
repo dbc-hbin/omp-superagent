@@ -3,13 +3,14 @@ import { join, resolve } from "node:path";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { getProjectAgentDir, MAIN_CONFIG_FILENAMES, normalizePathForComparison } from "@oh-my-pi/pi-utils/dirs";
+import { errorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import { IsStandardObject as isRecord } from "@sinclair/typebox/value";
 import { acquireModelRoleMutation, getModelPreset, getModelPresetNames, isValidModelPresetName, saveModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { formatModelStringWithRouting, pickDefaultAvailableModel, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { Settings, SettingsMirrorState } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { MODEL_PRESET_NAMES, type LaneModel, type LanePresetSnapshot, type ResolvedLanePreset, type StorePort } from "../contracts";
-import { isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
+import { isChatModel, isLaneModel, laneModelArgument, sameLaneModel } from "../lane/lane-models";
 import { editNativeGlobalConfig, hasUnresolvedNativeLegacy, readNativeSettings } from "./native-settings";
 
 export type NativeModel = Awaited<ReturnType<ExtensionContext["models"]["list"]>>[number];
@@ -41,10 +42,6 @@ export interface NativePresetInspection {
   availableModels: LaneModel[];
   presets: NativePresetStatus[];
   bootstrap: { missing: BootstrapName[]; blocked: BootstrapName[] };
-}
-
-function isCodingModel(model: NativeModel): boolean {
-  return isLaneModel(model) && (model.kind === undefined || model.kind === "chat");
 }
 
 /** Native getOwnedModelPreset hides tombstones, so inspect just their ownership, not their payload. */
@@ -94,8 +91,11 @@ export class NativePresetManager {
   }
 
   private async reload(): Promise<void> {
-    await this.source.reloadFromDisk();
     this.settings = await readNativeSettings(this.source);
+    await this.requireMigrated();
+  }
+
+  private async requireMigrated(): Promise<void> {
     if (await hasUnresolvedNativeLegacy(this.settings.getAgentDir())) {
       throw new Error("Native global settings require legacy migration");
     }
@@ -137,7 +137,16 @@ export class NativePresetManager {
     return { preset: name, model: { provider: model.provider, id: model.id }, snapshot };
   }
 
+  private preview(name: string, preset: LanePresetSnapshot, models: NativeModel[]) {
+    try { return { selection: this.freeze(name, preset, models) }; }
+    catch (error) { return { reason: errorMessage(error) }; }
+  }
+
   private inspectLoaded(models: NativeModel[]): NativePresetInspection {
+    const inspectDefault = (name: string, preset: LanePresetSnapshot) => {
+      const { selection, reason } = this.preview(name, preset, models);
+      return selection ? { available: true, resolvedDefault: selection.model } : { available: false, reason };
+    };
     const state = this.settings.mirrorState();
     const names = new Set<string>([...MODEL_PRESET_NAMES, ...getModelPresetNames(this.settings)]);
     for (const layer of [state.global, state.project, state.configOverlay, state.overrides]) {
@@ -156,20 +165,15 @@ export class NativePresetManager {
       if (lookup.kind === "invalid") {
         return { name, status: "invalid", source, globalEntry, available: false, reason: lookup.reason };
       }
-      const status: NativePresetStatus = { name, status: "valid", source, globalEntry,
-        modelRoles: { ...lookup.preset.modelRoles }, available: false,
+      return { name, status: "valid", source, globalEntry,
+        modelRoles: { ...lookup.preset.modelRoles }, ...inspectDefault(name, lookup.preset),
         ...(lookup.preset.defaultThinkingLevel !== undefined
           ? { defaultThinkingLevel: lookup.preset.defaultThinkingLevel } : {}) };
-      try { status.resolvedDefault = this.freeze(name, lookup.preset, models).model; status.available = true; }
-      catch (error) { status.reason = (error as Error).message; }
-      return status;
     });
     const settings = this.capture();
-    let configuredDefault: NativePresetInspection["configuredDefault"];
-    try { configuredDefault = { available: true, resolvedDefault: this.freeze("configured default", settings, models).model }; }
-    catch (error) { configuredDefault = { available: false, reason: (error as Error).message }; }
     return {
-      settings, configuredDefault, availableModels: models.map(model => ({ provider: model.provider, id: model.id })), presets,
+      settings, configuredDefault: inspectDefault("configured default", settings),
+      availableModels: models.map(model => ({ provider: model.provider, id: model.id })), presets,
       bootstrap: {
         missing: MODEL_PRESET_NAMES.filter(name => presets.some(p => p.name === name && p.status === "missing" && !p.globalEntry)),
         blocked: MODEL_PRESET_NAMES.filter(name => presets.some(p => p.name === name &&
@@ -178,9 +182,24 @@ export class NativePresetManager {
     };
   }
 
-  async inspect(): Promise<NativePresetInspection> {
+  async inspect(catalog?: NativeModel[]): Promise<NativePresetInspection> {
     await this.reload();
-    return this.inspectLoaded((await this.availableModels()).filter(isCodingModel));
+    return this.inspectLoaded((catalog ?? await this.availableModels()).filter(isChatModel));
+  }
+
+  /** The judge already loaded this request's settings and provider policy. */
+  async judgeSelections() {
+    await this.requireMigrated();
+    const models = (await this.availableModels()).filter(isChatModel);
+    const state = this.settings.mirrorState();
+    const select = (name: string) => {
+      const lookup = getModelPreset(this.settings, name);
+      if (lookup.kind === "found") return this.preview(name, lookup.preset, models).selection;
+    };
+    // An explicitly disabled med still takes precedence over legacy middle.
+    const hasMed = [state.global, state.project, state.configOverlay, state.overrides]
+      .some(layer => isRecord(layer.modelPresets) && Object.hasOwn(layer.modelPresets, "med"));
+    return { high: select("high"), med: select(hasMed ? "med" : "middle"), low: select("low") };
   }
 
   /** Follow persistent native roles without changing the active native session. */
@@ -202,13 +221,13 @@ export class NativePresetManager {
           resolution?.explicitThinkingLevel && resolution.thinkingLevel !== undefined ? `:${resolution.thinkingLevel}` : ""}` : null;
         return { name, selector, model, defaultSelector };
       });
-      let models = (await this.availableModels()).filter(isCodingModel);
+      let models = (await this.availableModels()).filter(isChatModel);
       let resolved = resolveRoles(models);
       if (reloadCatalog && canWrite() && resolved.some(({ selector, model }) => selector && !model)) {
         // Another OMP process may have discovered the new model after this
         // head loaded its registry. Read through the native cache, not the network.
         await reloadCatalog();
-        models = (await this.availableModels()).filter(isCodingModel);
+        models = (await this.availableModels()).filter(isChatModel);
         resolved = resolveRoles(models);
       }
       const roles = JSON.stringify(resolved.map(({ selector, defaultSelector }) => [selector ?? null, defaultSelector]));
@@ -269,7 +288,7 @@ export class NativePresetManager {
     await this.reload();
     const lookup = getModelPreset(this.settings, name);
     if (lookup.kind !== "found") throw new Error(`Native preset "${name}" is ${lookup.kind}`);
-    return this.freeze(name, lookup.preset, (await this.availableModels()).filter(isCodingModel), thinkingContext);
+    return this.freeze(name, lookup.preset, (await this.availableModels()).filter(isChatModel), thinkingContext);
   }
 
   async persistDefaultModel(model: LaneModel): Promise<void> {
@@ -277,7 +296,7 @@ export class NativePresetManager {
     const release = await acquireModelRoleMutation();
     try {
       await this.reload();
-      const models = (await this.availableModels()).filter(isCodingModel);
+      const models = (await this.availableModels()).filter(isChatModel);
       const resolved = resolveModelRoleValue(selector, models, { settings: this.settings });
       if (!sameLaneModel(resolved.model, model)) {
         throw new RangeError("The native default selector does not resolve to the applied HEAD model");
@@ -342,8 +361,7 @@ export class NativePresetManager {
     }
     for (const [name, choice] of Object.entries(choices)) {
       if (!(MODEL_PRESET_NAMES as readonly string[]).includes(name) || !isRecord(choice) ||
-          !isRecord(choice.model) || typeof choice.model.provider !== "string" || !choice.model.provider.trim() ||
-          typeof choice.model.id !== "string" || !choice.model.id.trim() ||
+          !isLaneModel(choice.model) ||
           typeof choice.reason !== "string" || !choice.reason.trim()) {
         throw new Error("Each native bootstrap choice requires high/middle/low, an exact model identity, and a reason");
       }
@@ -353,11 +371,11 @@ export class NativePresetManager {
       await this.reload();
       // Validate every supplied candidate before any writes, including choices
       // whose existing preset will be preserved rather than replaced.
-      const models = (await this.availableModels()).filter(isCodingModel);
+      const models = (await this.availableModels()).filter(isChatModel);
       for (const name of MODEL_PRESET_NAMES) {
         const choice = choices[name];
         if (!choice) continue;
-        if (!models.some(model => model.provider === choice.model.provider && model.id === choice.model.id)) {
+        if (!models.some(model => sameLaneModel(model, choice.model))) {
           throw new Error("Native bootstrap choice is not an available authorized coding model");
         }
       }
@@ -375,7 +393,7 @@ export class NativePresetManager {
           continue;
         }
         expected.set(name, { ...configured, modelRoles: { ...configured.modelRoles,
-          default: `${choice.model.provider}/${choice.model.id}` } });
+          default: laneModelArgument(choice.model) } });
       }
       const staged = new Set<BootstrapName>();
       for (const [name, snapshot] of expected) {

@@ -459,7 +459,7 @@ async function ownerDecision() {
   return { ...f, id, frame, approval, response: { answers: [{ id: `${id}:0`, selectedOptions: ["Redis"] }] } };
 }
 
-const workerMemoryNote = { type: "custom", id: "native-memory-note", parentId: null,
+const workerMemoryNote = { type: "custom" as const, id: "native-memory-note", parentId: null,
   customType: "superagent_worker_memory_notes_v1", timestamp: new Date(0).toISOString(),
   data: { tool: "retain", toolCallId: "retain-1", facts: ["This project uses the native SDK."] } };
 

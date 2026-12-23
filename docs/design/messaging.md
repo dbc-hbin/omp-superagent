@@ -778,8 +778,10 @@ The first click only changes the displayed card revision; Confirm on that
 revision is the only action that admits a reset request. Cancel closes the card
 without admitting any request. The head checks the original sent card and live
 availability, then persists the attempt before asking the installed CLI to
-redeem one currently usable ticket on that account. The native CLI selects
-the ticket; the chat card does not authorize or pin an individual grant.
+redeem one currently usable ticket. When the SDK offers different reset scopes,
+the owner chooses a specific credit. The card stores its offer fingerprint,
+not its ID. HEAD obtains the ID from the matching fresh listing at confirmation.
+For a single scope, the native CLI still selects the ticket.
 Duplicate or interrupted attempts are never replayed. Native success is
 recorded before checking the refreshed balance; a missing receipt never
 implies the ticket was or was not spent. An uncertain attempt holds further
@@ -793,7 +795,7 @@ Account options show the native selector number and, when available, a short
 masked account or organization hint; raw identities never enter the card.
 Capability is checked against the configured binary's `omp usage --help`.
 The adapter expects a read-only `usage reset --json` list and a separate
-`usage reset <provider>/<credential id>` redemption. The
+`usage reset <provider>/<credential id>[:<credit id>]` redemption. The
 [OMP 19.0.0 CLI source](https://github.com/can1357/oh-my-pi/blob/57771ae562b9345e0579bceb2d68d585e3e6927e/packages/coding-agent/src/cli/usage-cli.ts)
 and previously inspected 19.1.0 CLI are dated references for this command shape,
 not the [current SDK baseline](../../DESIGN.md#stock-omp-and-verification-scope).

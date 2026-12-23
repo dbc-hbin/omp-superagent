@@ -24,7 +24,10 @@ interface Handoff extends ConfigIdentity {
 function readActiveRelease(stateDir: string): { target?: unknown; superkitRoot?: unknown } | null {
   const dbPath = join(stateDir, "coordination.sqlite");
   if (!existsSync(dbPath)) return null;
-  using db = new Database(dbPath, { readonly: true });
+  // OMP's SQLite import reads .env before the CLI has chosen its credential sources.
+  // Allow SQLite to rebuild missing WAL sidecars, never to create or edit the store.
+  using db = new Database(dbPath, { readwrite: true, create: false, strict: true });
+  db.run("PRAGMA query_only = ON");
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE name='metadata' AND type='table'").get()) return null;
   const row = db.query<{ value: string }, [string]>("SELECT value FROM metadata WHERE key=?").get(releaseKey);
   if (!row) return null;

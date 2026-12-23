@@ -1,7 +1,6 @@
 import { resolveJudge, type JudgeDeps } from "@oh-my-pi/pi-coding-agent/judgment/index";
-import { filterAvailableModelsByEnabledPatterns, getModelMatchPreferences, resolveModelScope, scopeAllowList } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { cfgDisabledProviders, cfgEnabledModels } from "@oh-my-pi/pi-coding-agent/config/model-settings";
-import type { ResolvedLanePreset } from "../contracts";
+import { disabledProviderIds, filterAvailableModelsByEnabledPatterns, getModelMatchPreferences, normalizeModelPatternList, resolveModelScope, scopeAllowList } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { cfgEnabledModels } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { NativePresetManager } from "./native-presets";
 import { readNativeSettings } from "./native-settings";
 
@@ -23,7 +22,9 @@ export function createLaneJudge({ settings: source, registry }: Pick<JudgeDeps, 
     // profile and overlays for both the chat scope and the stock Judge policy.
     const settings = await readNativeSettings(source);
     signal.throwIfAborted();
-    const disabled = new Set(cfgDisabledProviders.get(settings));
+    if (!normalizeModelPatternList(settings.getModelRole("judge")).length)
+      throw new Error("Configure the native OMP judge role before automatic lane selection");
+    const disabled = disabledProviderIds(settings);
     const models = registry.getAvailable().filter(model => !disabled.has(model.provider));
     // As in OMP's roleModelCandidates, --models takes precedence. An explicit
     // scope matching nothing must not fall back to the authenticated catalog.
@@ -34,21 +35,14 @@ export function createLaneJudge({ settings: source, registry }: Pick<JudgeDeps, 
     const presets = new NativePresetManager(settings, async () => models, provider => registry.hasConcreteAuth(provider),
       (available, preview) => explicit ?? filterAvailableModelsByEnabledPatterns(
         available, cfgEnabledModels.get(settings), settings, preview));
-    const inspection = await presets.inspect();
+    const selections = await presets.judgeSelections();
     signal.throwIfAborted();
-    // Existing OMP profiles use "middle". An explicit med entry takes precedence,
-    // including when disabled; do not substitute another preset for it.
-    const names = { high: "high", med: inspection.presets.some(p => p.name === "med") ? "med" : "middle", low: "low" };
-    const available: { tier: keyof typeof rubric; selection: ResolvedLanePreset }[] = [];
-    for (const tier of Object.keys(rubric) as (keyof typeof rubric)[]) {
-      if (!inspection.presets.some(p => p.name === names[tier] && p.status === "valid" && p.available)) continue;
-      available.push({ tier, selection: await presets.resolve(names[tier]) });
-      signal.throwIfAborted();
-    }
+    const available = (Object.keys(rubric) as (keyof typeof rubric)[]).flatMap(tier => {
+      const selection = selections[tier];
+      return selection ? [{ tier, selection }] : [];
+    });
     if (!available.length) throw new Error("No native OMP lane tier is available");
 
-    if (!settings.getModelRole("judge")?.split(",").some(selector => selector.trim()))
-      throw new Error("Configure the native OMP judge role before automatic lane selection");
     const judge = resolveJudge({ settings, registry, purpose: "lane_preset" });
     if (!judge.primaryModel()) throw new Error("No native OMP Judge model is available under the current provider policy");
     const request = {

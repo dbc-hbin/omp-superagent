@@ -2,6 +2,8 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { openSqliteReader } from "@oh-my-pi/pi-utils/sqlite";
+import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { isConfiguredRoute, type Config } from "../config/config";
 import type { Messenger } from "../contracts";
 import { DeliveryError } from "../messaging/delivery";
@@ -54,7 +56,7 @@ const databasePath = (stateDir: string) => join(stateDir, "coordination.sqlite")
 export function groupRequests(stateDir: string, id?: string) {
   const file = databasePath(stateDir);
   if (!existsSync(file)) return [];
-  using db = new Database(file, { readonly: true });
+  using db = openSqliteReader(file);
   const exists = db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_requests'").get();
   if (!exists) return [];
   const rows = id === undefined
@@ -153,7 +155,7 @@ export class GroupAccess {
         LEFT JOIN group_responses r ON r.id=q.id AND r.outcome='received'
         WHERE q.state='pending' AND (r.id IS NULL OR r.state='sent') ORDER BY q.sequence LIMIT 1`).get();
       if (row) this.active = this.run(readRequest(row)).catch(report).finally(() => { this.active = undefined; });
-    } catch (error) { report(error); }
+    } catch (error) { report(toError(error)); }
   }
 
   private async run(request: GroupRequest): Promise<void> {

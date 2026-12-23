@@ -611,8 +611,9 @@ requested model before its first prompt; that unresolved selection remains
 held across reconnect or owner replacement. Frozen presets and static PR
 review selections retain their model/settings constraints. An authorized
 `lane_set_model` uses durable intent and returns that change's own readback.
-For a current owner request, an exact model can change during an eligible
-ordinary run through stock `set_model`. This affects the next inference,
+For a current owner request, `lane_set_model`, `/model --lane` and a bound
+lane picker selection use the same eligibility checks for an ordinary live
+run. OMP switches the exact model through stock `set_model`. This affects the next inference,
 not the in-flight response. After readback a capable OMP Host checks the
 session, native run ordinal and model before using `joinActiveTurn`. A
 model-only update never falls back to a prompt, including on older Hosts
@@ -622,9 +623,10 @@ until the first change and its associated work settle. Repeating a receipt
 cannot steer a later run. After a lost manager acknowledgement a fresh
 owner request can reselect the same choice only after the idle native session
 confirms the intended selection or the original state.
-Idle switches, including menu changes, remain maintenance. The Host rechecks native activity before invoking
-the setter; a menu click cannot use an earlier idle observation to switch a
-lane that has since started work. If the selected model is already running as a
+Idle switches remain maintenance. The Host rechecks native activity before invoking
+the setter. A lane picker binds the active input and run at opening. A card opened
+while idle cannot switch a later run, nor can a card from an earlier run.
+If the selected model is already running as a
 temporary fallback, its presence in `get_state` is not proof that it will be
 restored as the lane's selected model. `config.model` is a head launch default,
 not the lane default or a reason to overwrite a saved head's model on restart.
@@ -639,7 +641,7 @@ guarantee about every lower-level provider request.
 Direct `/model <provider/id>` and `/effort` target the shared head even in a
 lane topic. Discord's `/model` card and the explicit `/model --lane` command
 can instead target the lane bound to that conversation.
-Read-only queries can run while busy; mutations require native idle and session
+Read-only queries can run while busy; HEAD mutations require native idle and session
 scope, record intent and report the actual applied model/effort. A current
 owner's explicit natural-language request can use `head_set_model` after its
 successful turn settles. An ambiguous mutation is not retried. OMP HEAD model

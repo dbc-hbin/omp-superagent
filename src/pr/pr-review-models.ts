@@ -1,5 +1,6 @@
 import type { LaneModel } from "../contracts";
-import { acceptsRestrictedModelSelector, isLaneModel } from "../lane/lane-models";
+import { modelIdentityKey } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
+import { acceptsRestrictedModelSelector, isChatModel, isLaneModel } from "../lane/lane-models";
 
 const inferenceApis = new Set(["openai-completions", "openai-responses", "openai-codex-responses",
   "azure-openai-responses", "anthropic-messages"]);
@@ -17,11 +18,10 @@ export function prReviewModelChoices<T>(catalog: readonly T[]): (T & LaneModel)[
   const choices = new Map<string, (T & LaneModel) | undefined>();
   for (const model of catalog) {
     if (!isLaneModel(model)) continue;
-    const key = JSON.stringify([model.provider, model.id]);
+    const key = modelIdentityKey(model);
     // Track rejected entries too: another row with this identity is ambiguous.
     const allowed = !choices.has(key) && isPrReviewInferenceModel(model)
-      && acceptsRestrictedModelSelector(model)
-      && (!("kind" in model) || model.kind === undefined || model.kind === "chat");
+      && acceptsRestrictedModelSelector(model) && isChatModel(model);
     choices.set(key, allowed ? model : undefined);
   }
   return [...choices.values()].filter(model => model !== undefined);

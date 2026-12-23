@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import type { WorkerGitWorkspace, WorkerMemoryProject } from "./worker-wire";
 
 const gitOid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -27,27 +28,15 @@ export async function gitWorkerRepository(cwd: string, args: readonly string[]):
 
 async function readWorkerGit(cwd: string, args: readonly string[], timeout: number): Promise<string | null> {
   const git = gitProcess(cwd, args, timeout);
-  const reader = git.stdout.getReader();
-  const decoder = new TextDecoder();
-  let size = 0;
-  let output = "";
+  let bytes;
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > 256 * 1024) {
-        git.kill("SIGKILL");
-        await reader.cancel();
-        await git.exited;
-        return null;
-      }
-      output += decoder.decode(value, { stream: true });
-    }
-    return await git.exited === 0 ? output + decoder.decode() : null;
+    const body = await readBoundedBody(new Response(git.stdout), 256 * 1024);
+    if (body && !body.truncated) bytes = body.bytes;
   } finally {
-    reader.releaseLock();
+    if (!bytes) git.kill("SIGKILL");
+    await git.exited;
   }
+  return bytes && git.exitCode === 0 ? new TextDecoder().decode(bytes) : null;
 }
 
 function unavailablePath(error: unknown): boolean {

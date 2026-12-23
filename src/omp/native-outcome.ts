@@ -23,13 +23,17 @@ function isJournalEntry(value: unknown): value is SessionEntry {
   return typeof entry.type === "string" && entry.type !== "session";
 }
 
-/** OMP owns active-leaf, reset, compaction and branch interpretation. */
-export function nativeBranch(values: readonly unknown[]): readonly SessionEntry[] {
+/** RPC navigation can move the active leaf without appending another entry. */
+export function nativeBranch(source: readonly unknown[] | { entries: readonly unknown[]; leafId: string | null },
+  since: string | null = null): readonly SessionEntry[] {
+  const values = "leafId" in source ? source.entries : source;
   const entries = values.filter(entry => asRecord(entry)?.type !== "session");
   if (!entries.every(isJournalEntry)) return [];
   const index = new SessionEntryIndex();
   index.rebuild(entries);
-  const branch = index.branchView();
+  const branch = "leafId" in source ? index.pathTo(source.leafId) : index.branchView();
+  // A partial RPC path is evidence only when rooted at the requested cursor.
+  if ("leafId" in source && branch[0]?.parentId !== since) return [];
   return branch.slice(branch.findLastIndex(entry => entry.type === "reset_boundary") + 1);
 }
 
@@ -61,9 +65,8 @@ export interface NativeRequestOwner {
 }
 
 /** Bind an admitted request to its native user entry before reading its outcome. */
-export function nativeRequestScope(values: readonly unknown[], owner: NativeRequestOwner,
+export function nativeRequestScope(branch: readonly SessionEntry[], owner: NativeRequestOwner,
   options: { historical?: boolean } = {}): readonly SessionEntry[] | null {
-  const branch = nativeBranch(values);
   const cursor = owner.cursor == null ? -1 : branch.findIndex(entry => entry.id === owner.cursor);
   if (owner.cursor != null && cursor < 0) return null;
   const suffix = branch.slice(cursor + 1);

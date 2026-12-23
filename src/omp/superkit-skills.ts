@@ -5,6 +5,7 @@ import type { ExtensionAPI, Skill } from "@oh-my-pi/pi-coding-agent";
 import { SUPERKIT_WORKFLOWS } from "../contracts";
 
 export const superkitWorkflows = SUPERKIT_WORKFLOWS.map(([command]) => command);
+export const managedCommands = ["super", "superstack", ...superkitWorkflows] as const;
 
 export type SuperkitSkill = Readonly<Pick<Skill, "name" | "filePath">>;
 

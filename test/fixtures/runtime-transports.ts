@@ -1,7 +1,11 @@
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { RpcCommandError, type RpcAvailableCommandsUpdateListener, type RpcSessionEventListener,
+  type RpcSubagentLifecycleListener, type RpcSubagentProgressListener } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
+import { selectRpcEntries } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { Approval, DialogResponse, LaneModel, Messenger, OutputRecord, Route } from "../../src/contracts";
 import { DeliveryError } from "../../src/messaging/delivery";
-import type { RuntimeHost, RuntimeState } from "../../src/runtime/native-frames";
+import { successful, type RuntimeHost, type RuntimeState } from "../../src/runtime/native-frames";
 
 export const executionModel: LaneModel = { provider: "fixture", id: "capable" };
 export const otherModel: LaneModel = { provider: "fixture", id: "efficient" };
@@ -22,8 +26,9 @@ export class HostTransport implements RuntimeHost {
   beforePrompt?: () => void;
   beforeEntries?: () => Promise<void> | void;
   afterEntries?: () => Promise<void> | void;
-  entries: unknown[] = [];
+  entries: SessionEntry[] = [];
   children: Array<{ id: string }> = [];
+  subscription: "off" | "progress" | "events" = "off";
   abortCount = 0;
   state: RuntimeState;
 
@@ -41,6 +46,52 @@ export class HostTransport implements RuntimeHost {
   }
 
   client = {
+    onSessionEvent: (listener: RpcSessionEventListener) => this.onFrame(frame => {
+      if (typeof frame.type === "string") listener(frame as Parameters<RpcSessionEventListener>[0]);
+    }),
+    onSessionSettled: (listener: () => void) => this.onFrame(frame => {
+      if (frame.type === "session_settled") listener();
+    }),
+    onSubagentLifecycle: (listener: RpcSubagentLifecycleListener) => this.onFrame(frame => {
+      if (frame.type === "subagent_lifecycle") listener(frame.payload as Parameters<RpcSubagentLifecycleListener>[0]);
+    }),
+    onSubagentProgress: (listener: RpcSubagentProgressListener) => this.onFrame(frame => {
+      if (frame.type === "subagent_progress") listener(frame.payload as Parameters<RpcSubagentProgressListener>[0]);
+    }),
+    onAvailableCommandsUpdate: (listener: RpcAvailableCommandsUpdateListener) => this.onFrame(frame => {
+      if (frame.type === "available_commands_update") listener(frame.commands as Parameters<RpcAvailableCommandsUpdateListener>[0]);
+    }),
+    goal: async (op: "pause") => successful(await this.request({ type: "goal", op }), "goal"),
+    setModel: async (provider: string, modelId: string) => {
+      const result = await this.request({ type: "set_model", provider, modelId });
+      return successful(result, "set_model") as { provider: string; id: string };
+    },
+    getEntries: async (since?: string) => {
+      await this.beforeEntries?.();
+      let snapshot;
+      try { snapshot = selectRpcEntries(structuredClone(this.entries), this.entries.at(-1)?.id ?? null, since); }
+      catch (error) {
+        if (!(error instanceof Error)) throw error;
+        throw new RpcCommandError(error.message, "get_entries", "unknown_since");
+      }
+      await this.afterEntries?.();
+      return snapshot;
+    },
+    setSubagentSubscription: async (level: typeof this.subscription) => this.subscription = level,
+    getSessionStats: async () => ({
+      sessionId: this.state.sessionId, toolCalls: 0, cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    }),
+    getAvailableCommands: async () => [],
+    getAvailableModels: async () => {
+      const { models } = successful(await this.request({ type: "get_available_models" }), "get_available_models");
+      if (!Array.isArray(models)) throw new Error("Missing fixture catalog");
+      return models;
+    },
+    getModelPicker: async () => {
+      const rows = [executionModel, otherModel].map(model => ({ ...model, name: model.id }));
+      return { rows, recent: 0, total: rows.length };
+    },
     getState: async (): Promise<RuntimeState> => ({
       ...structuredClone(this.state),
       laneModelAvailable: [executionModel, otherModel].find(model =>
@@ -60,12 +111,6 @@ export class HostTransport implements RuntimeHost {
     if (command.type === "get_available_models")
       return { success: true, data: { models: [executionModel, otherModel] } };
     if (command.type === "get_journal_cursor") return { success: true, data: { leafId: null } };
-    if (command.type === "get_entries") {
-      await this.beforeEntries?.();
-      const response = { success: true, data: { entries: structuredClone(this.entries), leafId: null } };
-      await this.afterEntries?.();
-      return response;
-    }
     if (command.type === "set_model" || command.type === "set_lane_model") {
       this.state.model = { provider: String(command.provider), id: String(command.modelId) };
       return { success: true, data: this.state.model };
@@ -101,7 +146,8 @@ export class HostTransport implements RuntimeHost {
   async close(): Promise<void> { this.completion.resolve(); }
   emit(frame: Record<string, unknown>): void { for (const listener of this.listeners) listener(frame); }
   complete(text: string, index = this.prompts.length - 1): void {
-    const prompt = this.prompts[index]!;
+    const prompt = this.prompts[index];
+    if (!prompt) throw new Error(`No submitted fixture prompt at index ${index}`);
     Object.assign(this.state, { isStreaming: false, isSettled: true });
     this.emit({ type: "message_end", message: { role: "assistant", provider: this.state.model?.provider,
       model: this.state.model?.id, stopReason: "stop", content: [{ type: "text", text }] } });

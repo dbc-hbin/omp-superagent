@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { Readable, type Writable } from "node:stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 import { RpcFrameDecoder, RpcFrameEncoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { readRpcInputFrames } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
 import { RpcOutputWriter } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-output";
@@ -201,7 +202,7 @@ export class HostChannel extends EventEmitter {
   }
   send(frame: Frame): void {
     if (this.#closed || this.output.destroyed) throw new Error("Host is disconnected");
-    this.#writer.write(this.framed ? this.encoder.encodeFrames(frame) : [`${JSON.stringify(frame)}\n`]);
+    this.#writer.write(this.framed ? this.encoder.encodeFrames(frame) : [`${stringifyJsonLine(frame)}\n`]);
   }
   request(frame: Frame, id: string = crypto.randomUUID(), timeoutMs = 10_000): Promise<Response> {
     if (this.pending.has(id)) throw new Error(`Request ${id} is already outstanding`);

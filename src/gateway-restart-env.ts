@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { loadConfigSnapshot, requireMessengerCredentials } from "./config/config";
 import { loadCredentials } from "./config/credentials";
 import { requireGateway } from "./gateway/gateway-native";
-import { parseReleaseTarget, stageRelease } from "./gateway/release-stage";
+import { stageRelease } from "./gateway/release-stage";
 
 const [file, request, originalStateDir, ...extra] = process.argv.slice(2);
 if (!file || !request || !originalStateDir || extra.length) throw new Error("Missing restart identity");
@@ -24,7 +24,7 @@ try {
   if (release !== undefined && config.discord?.releaseUpdates !== true)
     throw new Error("Release authorization is disabled");
   const stageRoot = release === undefined ? undefined
-    : await stageRelease(config.stateDir, parseReleaseTarget(JSON.parse(release)));
+    : await stageRelease(config.stateDir, JSON.parse(release));
   if (stageRoot !== undefined) {
     // The predecessor stays available throughout staging; authorization may
     // have been revoked while the package was being prepared.

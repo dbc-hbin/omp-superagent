@@ -1076,7 +1076,7 @@ export class CronJobs {
   private laneBusy(job: CronJob): boolean {
     if (job.kind === "pr-intake") return false;
     const lane = cronLaneId(job.id);
-    return this.store.approvals(lane).length > 0 || this.store.queueStates(lane).length > 0;
+    return this.store.hasApproval(lane) || this.store.hasInput(lane);
   }
 
   private recordRun(job: CronJob, run: Inbound): CronJob {
