@@ -83,10 +83,9 @@ export function registerHeadServices(pi: ExtensionAPI): () => void {
       case "reap_jobs": {
         if (typeof input.sessionFile !== "string" || session.sessionManager.getSessionFile() !== input.sessionFile)
           throw new Error("Native HEAD job ownership changed before restart");
-        const manager = session.asyncJobManager;
-        if (typeof manager?.cancelAndReapOwnerJobs !== "function")
-          return !session.getAsyncJobSnapshot({ recentLimit: 0 })?.running.length;
-        const settled = (await manager.cancelAndReapOwnerJobs(ref.id, Date.now() + 10_000)).settled;
+        const reaping = session.asyncJobManager?.cancelAndReapOwnerJobs?.(ref.id, Date.now() + 10_000);
+        if (!reaping) return !session.getAsyncJobSnapshot({ recentLimit: 0 })?.running.length;
+        const { settled } = await reaping;
         exact(sessionId);
         return settled;
       }

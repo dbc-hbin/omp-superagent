@@ -3,8 +3,9 @@ import { request, type IncomingMessage } from "node:http";
 import { existsSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { Config } from "../config/config";
-import type { InboundAttachmentBatch, InboundAttachmentReceipt } from "../contracts";
+import { fitsUnixSocket, type InboundAttachmentBatch, type InboundAttachmentReceipt } from "../contracts";
 import { DeliveryError } from "../messaging/delivery";
 import type { GatewayStatus } from "./gateway-wire";
 
@@ -27,7 +28,7 @@ export class GatewaySocketChangedError extends DeliveryError {
 
 export function gatewayPaths(config: Pick<Config, "stateDir">) {
   const socketPath = join(config.stateDir, "run", "gateway.sock");
-  if (Buffer.byteLength(socketPath) > 100) throw new Error("stateDir is too long for the Gateway socket");
+  if (!fitsUnixSocket(socketPath)) throw new Error("stateDir is too long for the Gateway socket");
   return { socketPath, logPath: join(config.stateDir, "logs", "gateway.log") };
 }
 
@@ -127,8 +128,7 @@ export async function openGatewayEvents(socketPath: string, attach: {
   }, { ...options, signal });
   let reserveHistory = false;
   if (startupHistory) {
-    if (!attachment || typeof attachment !== "object" || !("admissionReady" in attachment)
-      || typeof attachment.admissionReady !== "boolean")
+    if (!isRecord(attachment) || typeof attachment.admissionReady !== "boolean")
       throw new DeliveryError("Gateway does not support ordered startup history. Restart Gateway and HEAD together using the same installation.", "rejected");
     reserveHistory = !attachment.admissionReady;
   }
@@ -149,8 +149,7 @@ export async function parseInboundAttachmentReceipt(
   socketPath: string, batch: InboundAttachmentBatch, value: unknown,
 ): Promise<InboundAttachmentReceipt> {
   const invalid = () => new DeliveryError("Invalid attachment spool receipt", "uncertain");
-  if (!value || typeof value !== "object" || !("receipt" in value) || !("files" in value)
-    || typeof value.receipt !== "string" || !/^[a-f0-9]{64}$/.test(value.receipt)
+  if (!isRecord(value) || typeof value.receipt !== "string" || !/^[a-f0-9]{64}$/.test(value.receipt)
     || !Array.isArray(value.files) || value.files.length !== batch.attachments.length) throw invalid();
   const directory = join(await realpath(dirname(dirname(socketPath))), "attachments", value.receipt);
   const digest = createHash("sha256").update(createHash("sha256").update(batch.inputId).digest());
@@ -158,10 +157,9 @@ export async function parseInboundAttachmentReceipt(
   const files: InboundAttachmentReceipt["files"][number][] = [];
   for (const [index, attachment] of batch.attachments.entries()) {
     const file: unknown = value.files[index];
-    if (!file || typeof file !== "object" || !("path" in file) || !("size" in file) || !("mimeType" in file)
-      || file.path !== join(directory, String(index)) || typeof file.size !== "number"
+    if (!isRecord(file) || file.path !== join(directory, String(index)) || typeof file.size !== "number"
       || !Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_GATEWAY_ATTACHMENT
-      || !("sha256" in file) || typeof file.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(file.sha256)
+      || typeof file.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(file.sha256)
       || typeof file.mimeType !== "string"
       || !["application/octet-stream", "image/png", "image/jpeg", "image/gif", "image/webp"].includes(file.mimeType))
       throw invalid();

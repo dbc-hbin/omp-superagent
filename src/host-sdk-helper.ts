@@ -1,7 +1,7 @@
 // Short-lived SDK operations. The Rust owner, not this process, owns native stdin and the reconnectable socket.
 import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { chmod, lstat, rename, writeFile } from "node:fs/promises";
+import { chmod, lstat } from "node:fs/promises";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { errorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import type { RpcAbortAndRestoreQueueResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
@@ -77,9 +77,8 @@ async function run(operation: string | undefined, manifest: Manifest, input: unk
             for (const provider of capability.providers) disabled.add(provider.id);
         }
         const overlay = JSON.parse(await Bun.file(manifest.configPath).text());
-        const staging = `${manifest.configPath}.${crypto.randomUUID()}`;
-        await writeFile(staging, JSON.stringify({ ...overlay, disabledProviders: [...disabled] }), { mode: 0o600, flag: "wx" });
-        await rename(staging, manifest.configPath);
+        const { writeFileAtomically } = await import("@oh-my-pi/pi-coding-agent/utils/atomic-file");
+        await writeFileAtomically(manifest.configPath, JSON.stringify({ ...overlay, disabledProviders: [...disabled] }));
       }
       const { stat } = await import("node:fs/promises");
       const expectedWorkerSession = process.env.OMP_SUPERAGENT_WORKER_EXPECTED_SESSION;

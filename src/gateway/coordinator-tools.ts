@@ -9,6 +9,7 @@ import { errorMessage, isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { Config } from "../config/config";
+import { fitsUnixSocket } from "../contracts";
 import { executeHeadTool, headToolDefinitions, headToolResult, type HeadToolServices } from "../head-tools";
 import { DeliveryError } from "../messaging/delivery";
 import { resultAttachToolDefinition, RESULT_ATTACH_TOOL } from "../messaging/result-attachment";
@@ -115,7 +116,7 @@ async function removeStaleSocket(path: string): Promise<void> {
 /** One private endpoint, owned by the same process as Store and Superagent. */
 export async function startCoordinatorTools(config: Pick<Config, "stateDir">, owner: CoordinatorToolOwner) {
   const socketPath = coordinatorSocketPath(config);
-  if (Buffer.byteLength(socketPath) > 100) throw new Error("stateDir is too long for the coordinator socket");
+  if (!fitsUnixSocket(socketPath)) throw new Error("stateDir is too long for the coordinator socket");
   const token = process.env.OMP_SUPERAGENT_GATEWAY_TOKEN;
   if (!token) throw new Error("The coordinator was not launched by its Gateway");
   await mkdir(dirname(socketPath), { recursive: true, mode: 0o700 });

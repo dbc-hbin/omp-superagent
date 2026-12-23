@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { openSqliteReader } from "@oh-my-pi/pi-utils/sqlite";
+import { initializeSqliteSchema, openSqliteReader } from "@oh-my-pi/pi-utils/sqlite";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { isConfiguredRoute, type Config } from "../config/config";
 import type { Messenger } from "../contracts";
@@ -79,7 +79,7 @@ export class GroupAccess {
     const db = new Database(databasePath(config.stateDir));
     try {
       db.exec("PRAGMA busy_timeout = 5000;");
-      db.exec(schema);
+      initializeSqliteSchema(db, () => db.exec(schema));
       db.transaction(() => {
         // A replacement cannot know whether the previous process invoked the provider or edited a file.
         db.exec(`INSERT INTO group_responses(id,outcome)

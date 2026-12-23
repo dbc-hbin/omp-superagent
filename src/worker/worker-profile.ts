@@ -20,13 +20,7 @@ export interface WorkerHostProfile {
 }
 
 const flags = ["--no-extensions", "--no-lsp"] as const;
-// --no-extensions is necessary but does not suppress all stock custom tool and
-// MCP discovery. Keep only the explicitly composed OMP extension roots and
-// builtin resources; opting in to project data never enables executable discovery.
 const config = {
-  disabledProviders: ["native", "agent-plugins", "agents", "agents-md", "claude", "claude-md", "claude-plugins",
-    "cline", "codex", "cursor", "custom-context", "gemini", "github", "mcp-json", "opencode", "skillshare",
-    "ssh-config", "ssh-json", "vscode", "windsurf"],
   mcp: { enableProjectConfig: false },
   marketplace: { autoUpdate: false },
   skills: { customDirectories: [], enablePiProject: false, enableAgentsProject: false, enableClaudeProject: false },
@@ -93,7 +87,7 @@ function assertWorkerAuthDatabase(path: string): void {
 }
 
 function workerProfileInputs(agent: string, repos: WorkerTrustRoots, nativeProfile: boolean) {
-  const disabledProviders = new Set(config.disabledProviders);
+  const disabledProviders = new Set<string>();
   for (const name of ["config.yml", "config.yaml", "models.yml", "models.yaml", "models.json", "settings.json", "auth.json"]) {
     const data = readProfileFile(join(agent, name), 0o644);
     if (!data) continue;
@@ -122,9 +116,8 @@ function workerProfileInputs(agent: string, repos: WorkerTrustRoots, nativeProfi
       }
     }
   }
-  if (nativeProfile) return { disabledProviders: [...disabledProviders], extensionPaths: [] };
-  const data = readProfileFile(join(agent, "worker-extensions.json"));
-  if (!data) return { disabledProviders: [...disabledProviders], extensionPaths: [] };
+  const data = nativeProfile ? undefined : readProfileFile(join(agent, "worker-extensions.json"));
+  if (!data) return { disabledProviders, extensionPaths: [] };
   let value: unknown;
   try { value = JSON.parse(data.toString("utf8")); }
   catch (cause) { throw new WorkerRefusal("Invalid worker-extensions.json", { cause }); }
@@ -135,13 +128,13 @@ function workerProfileInputs(agent: string, repos: WorkerTrustRoots, nativeProfi
       throw new WorkerRefusal("worker-extensions.json requires absolute extension module files, not packages or directories");
     return trustedWorkerPath(entry, repos, "file");
   }))];
-  return { disabledProviders: [...disabledProviders], extensionPaths };
+  return { disabledProviders, extensionPaths };
 }
 
 /** Project checks and target profile checks run before either OMP or the SDK preparation process starts. */
-export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: NodeJS.ProcessEnv = process.env,
-  directoryRoot?: string): { readonly executable: string; readonly env: Record<string, string>;
-    readonly profile: Omit<WorkerHostProfile, "managedSuperkitPath"> } {
+export async function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: NodeJS.ProcessEnv = process.env,
+  directoryRoot?: string): Promise<{ readonly executable: string; readonly env: Record<string, string>;
+    readonly profile: Omit<WorkerHostProfile, "managedSuperkitPath"> }> {
   const { stateDir, command } = policy;
   const repos = directoryRoot ? [...policy.repos, { cwd: directoryRoot }] : policy.repos;
   const executable = command[0];
@@ -218,7 +211,16 @@ export function workerLaunchProfile(policy: WorkerPolicy, cwd: string, source: N
   const { disabledProviders, extensionPaths } = workerProfileInputs(agent, repos, nativeProfile);
   assertWorkerAuthDatabase(join(authDbRoot, "agent.db"));
   if (nativeProfile) return { executable, env, profile: { nativeProfile: true, config: {}, flags: [], extensionPaths: [] } };
-  return { env, profile: { config: { ...projectSettings, ...config, disabledProviders }, flags, extensionPaths, trustedWorkspaceRoot }, executable };
+  // Cursor is a restricted model provider, not an SDK discovery source.
+  disabledProviders.add("cursor");
+  // --no-extensions limits omp-plugins to the explicitly composed package roots.
+  // Keep their skills and prompts without overriding an operator's own exclusions.
+  const { getAllProvidersInfo } = await import("@oh-my-pi/pi-coding-agent/discovery");
+  for (const { id } of getAllProvidersInfo()) {
+    if (id !== "omp-plugins" && id !== "builtin-defaults" && id !== "omp-managed") disabledProviders.add(id);
+  }
+  return { env, profile: { config: { ...projectSettings, ...config, disabledProviders: [...disabledProviders] },
+    flags, extensionPaths, trustedWorkspaceRoot }, executable };
 }
 
 export async function workerManagedSuperkitPath(repos: WorkerTrustRoots): Promise<string> {

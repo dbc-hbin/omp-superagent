@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { Config } from "../config/config";
 import type { Platform, Route } from "../contracts";
 
@@ -49,9 +50,8 @@ export function parseGroupRooms(raw: unknown, config: Config, base: string): rea
   const seen = new Set<string>();
   return raw.map((value: unknown, index): GroupRoom => {
     const path = `groupRooms[${index}]`;
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${path} must be an object`);
-    const { platform, guildId, channelId, userIds, mode, model, repository, dailyLimit, ...extra } =
-      value as Record<string, unknown>;
+    if (!isRecord(value)) throw new Error(`${path} must be an object`);
+    const { platform, guildId, channelId, userIds, mode, model, repository, dailyLimit, ...extra } = value;
     if (Object.keys(extra).length || typeof guildId !== "string" || typeof channelId !== "string"
       || typeof dailyLimit !== "number" || !Number.isSafeInteger(dailyLimit) || dailyLimit < 1) {
       throw new Error(`${path} requires exact platform, guildId, channelId and a positive dailyLimit`);

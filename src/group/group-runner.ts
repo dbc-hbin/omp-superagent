@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { textContent } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
 import { pathIsWithinLexical } from "@oh-my-pi/pi-utils/dirs";
+import { hasFsCode } from "@oh-my-pi/pi-utils/fs-error";
 import { asRecord, isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { GROUP_MODEL_SELECTOR } from "./group-policy";
 import { restrictedWorkTools } from "../group-runner-extension";
@@ -52,7 +53,7 @@ function commandChunks(argv: readonly [string, ...string[]], { cwd, env, signal,
       failure = error;
       if (child.pid === undefined) return;
       try { process.kill(-child.pid, "SIGKILL"); }
-      catch (e) { if (!(e instanceof Error && "code" in e && e.code === "ESRCH")) failure = new RestrictedRunError("Cannot stop restricted process"); }
+      catch (e) { if (!hasFsCode(e, "ESRCH")) failure = new RestrictedRunError("Cannot stop restricted process"); }
     };
     const abort = () => stop(new RestrictedRunError("Restricted process cancelled or timed out"));
     signal.addEventListener("abort", abort, { once: true });

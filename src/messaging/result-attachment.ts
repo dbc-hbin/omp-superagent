@@ -248,10 +248,8 @@ export function readResultAttachmentIntent(frame: Record<string, unknown>): Resu
   const details = asRecord(asRecord(frame.result)?.details);
   const xdev = asRecord(details?.xdev);
   const intent = frame.toolName === RESULT_ATTACH_TOOL ? details
-    : frame.toolName === "write" && xdev?.tool === RESULT_ATTACH_TOOL && xdev.mode === "execute" ? xdev.inner : null;
-  if (!intent || typeof intent !== "object" || !("toolCallId" in intent) ||
-    !("sourceId" in intent) || !("path" in intent) || !("sessionId" in intent) || !("sessionFile" in intent) ||
-    typeof intent.toolCallId !== "string" || intent.toolCallId !== frame.toolCallId ||
+    : frame.toolName === "write" && xdev?.tool === RESULT_ATTACH_TOOL && xdev.mode === "execute" ? asRecord(xdev.inner) : null;
+  if (!intent || typeof intent.toolCallId !== "string" || intent.toolCallId !== frame.toolCallId ||
     typeof intent.sourceId !== "string" || typeof intent.path !== "string" ||
     typeof intent.sessionId !== "string" || typeof intent.sessionFile !== "string") return null;
   return { toolCallId: intent.toolCallId, sourceId: intent.sourceId, path: intent.path,

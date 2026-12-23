@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { closeSync, constants, fstatSync, lstatSync, openSync } from "node:fs";
 import { join } from "node:path";
+import { initializeSqliteSchema } from "@oh-my-pi/pi-utils/sqlite";
 import { Type, type Static, type TProperties } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { workerOwnerWasNotSpawned } from "../omp/host";
@@ -176,20 +177,23 @@ export class WorkerLedger {
     this.#db = new Database(path, { strict: true, readonly: mode === "read" });
     try {
       this.#db.exec("PRAGMA busy_timeout = 5000;");
-      if (mode === "write") this.#db.exec(`
-        PRAGMA synchronous = FULL;
-        CREATE TABLE IF NOT EXISTS worker_identity (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), worker_id TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS worker_lanes (id TEXT PRIMARY KEY, phase TEXT NOT NULL, data TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS worker_seals (
-          id TEXT PRIMARY KEY, generation INTEGER NOT NULL, repoId TEXT NOT NULL,
-          revision TEXT NOT NULL, subdir TEXT NOT NULL, repoRoot TEXT NOT NULL, workerCheckout TEXT
-        );
-      `);
-      if (mode === "write") this.#db.transaction(() => {
-        this.#db.query("INSERT OR IGNORE INTO worker_identity VALUES (1, ?)").run(policy.workerId);
-        if (!this.#db.query<{ name: string }, []>("PRAGMA table_info(worker_seals)").all().some(col => col.name === "workerCheckout"))
-          this.#db.exec("ALTER TABLE worker_seals ADD COLUMN workerCheckout TEXT");
-      }).immediate();
+      if (mode === "write") {
+        this.#db.exec("PRAGMA synchronous = FULL;");
+        initializeSqliteSchema(this.#db, () => {
+          this.#db.exec(`
+            CREATE TABLE IF NOT EXISTS worker_identity (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), worker_id TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS worker_lanes (id TEXT PRIMARY KEY, phase TEXT NOT NULL, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS worker_seals (
+              id TEXT PRIMARY KEY, generation INTEGER NOT NULL, repoId TEXT NOT NULL,
+              revision TEXT NOT NULL, subdir TEXT NOT NULL, repoRoot TEXT NOT NULL, workerCheckout TEXT
+            );
+          `);
+          if (!this.#db.query("SELECT 1 FROM worker_identity WHERE singleton = 1").get())
+            this.#db.query("INSERT INTO worker_identity VALUES (1, ?)").run(policy.workerId);
+          if (!this.#db.query<{ name: string }, []>("PRAGMA table_info(worker_seals)").all().some(col => col.name === "workerCheckout"))
+            this.#db.exec("ALTER TABLE worker_seals ADD COLUMN workerCheckout TEXT");
+        });
+      }
       const row = this.#db.query<{ worker_id: string }, []>("SELECT worker_id FROM worker_identity WHERE singleton = 1").get();
       if (row?.worker_id !== policy.workerId) throw new WorkerRefusal("Worker storage belongs to a different enrollment");
     } catch (error) {

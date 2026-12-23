@@ -1,5 +1,7 @@
 import { lstatSync, mkdirSync, unlinkSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
+import { hasFsCode, isEexist } from "@oh-my-pi/pi-utils/fs-error";
+import { fitsUnixSocket } from "../contracts";
 import { Value } from "@sinclair/typebox/value";
 import { HostConnection } from "../omp/host";
 import { readExitRecord } from "../omp/exit-record";
@@ -16,7 +18,7 @@ export const WORKER_SESSION_ENV = "OMP_SUPERAGENT_WORKER_EXPECTED_SESSION";
 
 export function workerPaths(policy: WorkerPolicy, laneId: string) {
   const { socketPath, sessionFile } = remoteLanePaths(policy, laneId);
-  if (Buffer.byteLength(socketPath) > 100) throw new WorkerRefusal("Worker socket path exceeds 100 bytes");
+  if (!fitsUnixSocket(socketPath)) throw new WorkerRefusal("Worker socket path exceeds 100 bytes");
   return { socketPath, sessionFile, exitPath: `${socketPath}.exit.json`, reapedPath: `${socketPath}.reaped.json`,
     logPath: join(dirname(socketPath), `${laneId}.log`) };
 }
@@ -48,7 +50,7 @@ export function prepareWorkerJournalDirectory(paths: WorkerPaths, expected?: Wor
   trustedWorkerPath(dirname(path), [], "directory");
   try { mkdirSync(path, { mode: 0o700 }); }
   catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+    if (!isEexist(error)) throw error;
     if (!privateWorkerDirectory(path)) throw new WorkerRefusal("Worker journal directory changed during preparation");
     return undefined; // Keep legacy file-permission checks; never adopt the namespace.
   }
@@ -74,13 +76,13 @@ function sameFile(expected: Pick<Stats, "dev" | "ino">, observed: Stats | undefi
 }
 
 function permissionDenied(error: unknown): boolean {
-  return error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM");
+  return hasFsCode(error, "EACCES") || hasFsCode(error, "EPERM");
 }
 
 function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; }
   catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ESRCH") return false;
+    if (hasFsCode(error, "ESRCH")) return false;
     // Other errors do not prove absence.
     return true;
   }

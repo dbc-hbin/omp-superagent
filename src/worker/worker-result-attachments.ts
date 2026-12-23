@@ -1,4 +1,5 @@
 import { dirname, resolve } from "node:path";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { copyNominatedWorkerResult, readResultAttachmentIntent, readResultAttachmentStart, ResultAttachmentError,
   type ResultAttachmentIntent } from "../messaging/result-attachment";
 import { sdkNativeProfilePaths } from "../omp/native-sessions";
@@ -72,8 +73,8 @@ export class WorkerResultAttachments {
     let owner: unknown;
     try { owner = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")); }
     catch (error) { if (error instanceof SyntaxError) return; throw error; }
-    if (!owner || typeof owner !== "object" || !("token" in owner) || !("sourceId" in owner) || !("path" in owner)
-        || typeof owner.token !== "string" || !tokenShape.test(owner.token) || typeof owner.sourceId !== "string"
+    if (!isRecord(owner) || typeof owner.token !== "string" || !tokenShape.test(owner.token)
+        || typeof owner.sourceId !== "string"
         || typeof owner.path !== "string" || this.owners.has(owner.sourceId)) return;
     this.owners.set(owner.sourceId, { token: owner.token, sourceId: owner.sourceId, path: owner.path });
   }

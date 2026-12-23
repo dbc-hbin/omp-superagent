@@ -7,6 +7,9 @@ import type { StagedResultAttachment } from "./messaging/result-attachment";
 import type { RemotePlacement } from "./worker/worker-wire";
 import type { OmpResetAccount } from "./omp/omp-usage";
 
+/** Portable sockaddr_un budget shared by local and remote Hosts. */
+export const fitsUnixSocket = (path: string) => Buffer.byteLength(path) <= 100;
+
 /** Coordination records only. OMP owns transcripts and execution state. */
 export type Platform = "discord" | "telegram" | "slack" | "kakao";
 export type HistoryPlatform = Extract<Platform, "discord" | "slack">;

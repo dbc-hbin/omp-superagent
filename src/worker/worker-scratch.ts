@@ -1,6 +1,7 @@
 import { linkSync, mkdirSync, realpathSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { isEexist } from "@oh-my-pi/pi-utils/fs-error";
 import { stagePrivateFile } from "../config/credentials";
 import { privateWorkerDirectory, syncDirectory, workerDirectoryIdentity } from "./worker-checkout";
 import { workerDirectoryGitBinding } from "./worker-git-startup";
@@ -57,7 +58,7 @@ export function allocateWorkerScratch(policy: WorkerPolicy, laneId: string): Wor
     throw new WorkerRefusal("The empty workspace root is inside a Git checkout");
   try { mkdirSync(cwd, { mode: 0o700 }); }
   catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "EEXIST")
+    if (isEexist(error))
       return readWorkerScratch(policy, laneId);
     throw error;
   }

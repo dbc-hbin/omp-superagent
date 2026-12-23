@@ -5,6 +5,7 @@ import {
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isatty } from "node:tty";
 import { setImmediate as yieldToSignals } from "node:timers/promises";
+import { quotePosixArgument } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { credentialEnvNames, hostPaths, parseConfig, type Config } from "../config/config";
 import { discoverInstalledOmp, inspectInstalledOmp } from "../omp/installed-omp";
@@ -121,7 +122,7 @@ function unchanged(path: string, previous: Buffer | undefined): void {
 
 async function newConfig(terminal: Terminal, path: string): Promise<{ config: Config; text: string }> {
   const template = await Bun.file(join(root, "config.example.json")).json() as Record<string, any>;
-  console.log(`Installed OMP command: ${shellQuote(discoverInstalledOmp())} (from PATH)`);
+  console.log(`Installed OMP command: ${quotePosixArgument(discoverInstalledOmp())} (from PATH)`);
   const selected = [...new Set((await terminal.ask("Messengers (comma-separated discord,telegram,slack): "))
     .split(",").map(s => s.trim().toLowerCase()).filter(Boolean))];
   if (!selected.length || selected.some(p => !["discord", "telegram", "slack"].includes(p)))
@@ -161,8 +162,6 @@ async function newConfig(terminal: Terminal, path: string): Promise<{ config: Co
   const config = parseConfig(raw, path);
   return { config, text: `${JSON.stringify(raw, null, 2)}\n` };
 }
-
-function shellQuote(value: string): string { return `'${value.replaceAll("'", "'\\''")}'`; }
 
 /** Interactive configuration and profile REST setup; no messenger or service activation. */
 export async function setup(configPath: string): Promise<void> {
@@ -287,9 +286,9 @@ export async function setup(configPath: string): Promise<void> {
       console.log("slack: Bot/app tokens cannot upload the app icon automatically. Set it manually at https://api.slack.com/apps -> your app -> Basic Information -> Display Information -> App icon.");
       console.log(`Slack app icon file: ${join(root, "assets", "superagent-avatar.jpg")}`);
     }
-    const cli = `${shellQuote(process.execPath)} --no-env-file ${shellQuote(join(root, "src", "cli.ts"))}`;
-    console.log(`Next: ${cli} doctor --config ${shellQuote(path)}`);
-    if (memory.status === "enabled") console.log(`Start explicitly: ${cli} start --config ${shellQuote(path)}`);
+    const cli = `${quotePosixArgument(process.execPath)} --no-env-file ${quotePosixArgument(join(root, "src", "cli.ts"))}`;
+    console.log(`Next: ${cli} doctor --config ${quotePosixArgument(path)}`);
+    if (memory.status === "enabled") console.log(`Start explicitly: ${cli} start --config ${quotePosixArgument(path)}`);
   } finally {
     try { if (configTemporary) unlinkSync(configTemporary); }
     finally { await terminal.close(); }

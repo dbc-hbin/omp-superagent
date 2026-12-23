@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { join } from "node:path";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { Config } from "../config/config";
 import type { GatewayRestartRecord } from "../contracts";
 import { DeliveryError } from "../messaging/delivery";
@@ -28,9 +29,8 @@ export async function launchGateway(config: Config, sourceHash: string) {
   if (code !== 0) throw new Error(`Gateway startup not confirmed; inspect status and ${gatewayPaths(config).logPath}`);
   const report: unknown = JSON.parse(stdout);
   const status = await gatewayStatus(config);
-  if (!status || typeof report !== "object" || report === null || !("gateway" in report) ||
-      typeof report.gateway !== "object" || report.gateway === null || !("pid" in report.gateway) ||
-      report.gateway.pid !== status.gateway.pid) throw new Error("Gateway launch receipt does not match live ownership");
+  if (!status || !isRecord(report) || !isRecord(report.gateway) || typeof report.gateway.pid !== "number"
+    || report.gateway.pid !== status.gateway.pid) throw new Error("Gateway launch receipt does not match live ownership");
   return status;
 }
 

@@ -1,7 +1,7 @@
 import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
-import { physicalRoute, type Platform, type Route } from "../contracts";
+import { fitsUnixSocket, physicalRoute, type Platform, type Route } from "../contracts";
 import { resolveOmpCommand } from "../omp/installed-omp";
 import { groupRoom, parseGroupRooms, type GroupRoom } from "../group/group-policy";
 
@@ -119,9 +119,13 @@ function id(value: unknown, name: string, pattern: RegExp): string {
   return result;
 }
 
+export function isEnvName(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(value);
+}
+
 function tokenEnv(value: unknown, name: string): string {
   const result = text(value, name);
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(result)) throw new Error(`${name} must name an environment variable`);
+  if (!isEnvName(result)) throw new Error(`${name} must name an environment variable`);
   return result;
 }
 
@@ -414,7 +418,7 @@ export function privateDirectory(path: string): void {
 export function hostPaths(config: Config, id: string) {
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid host ID");
   const socketPath = join(config.stateDir, "run", `${id}.sock`);
-  if (Buffer.byteLength(socketPath) > 100) throw new Error("stateDir is too long for local Unix sockets; use a shorter private path");
+  if (!fitsUnixSocket(socketPath)) throw new Error("stateDir is too long for local Unix sockets; use a shorter private path");
   return {
     socketPath,
     sessionFile: join(config.stateDir, "sessions", id, "session.jsonl"),

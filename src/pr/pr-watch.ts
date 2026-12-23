@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { tryParseJson } from "@oh-my-pi/pi-utils/json";
 // Data schemas must share the real TypeBox representation with Value.Check.
 // OMP intentionally remaps only the package root to its callable tool schemas.
 import { Type, type Static } from "@sinclair/typebox/type";
@@ -63,9 +64,7 @@ function summary(snapshot: Watch["snapshot"]) {
 function state(store: StorePort): WatchState {
   const raw = store.getMeta(STATE_KEY);
   if (raw === null) return { watches: [], receipts: {} };
-  let parsed: unknown;
-  try { parsed = JSON.parse(raw); }
-  catch { throw new PrWatchError("PR tracking state is damaged; no baseline or tracking was replaced"); }
+  const parsed = tryParseJson(raw);
   if (!Value.Check(stateSchema, parsed)) throw new PrWatchError("PR tracking state is damaged; no baseline or tracking was replaced");
   return parsed;
 }

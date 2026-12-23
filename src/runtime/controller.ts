@@ -126,6 +126,7 @@ const dialogs = new Set(["select", "confirm", "input", "editor", "ask"]);
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 40 * 1024 * 1024;
 const remoteReconnectIntervalMs = 10_000;
+const TRANSITION_RECHECK_MS = 50;
 const agyCommands = new Set<string>([...managedCommands, "moonshot", "code-mode"]);
 
 function nextRemoteProbe(previous: RemoteRetry) {
@@ -326,7 +327,7 @@ interface Live {
   headJobContinuation?: boolean;
   headContinuationJobIds?: Set<string>;
   joinedAnswer?: { text: string; observedAt: number };
-  releasing?: { exit?: RemoteRetry };
+  releasing?: { exit?: RemoteRetry; probing?: boolean };
   workerAttachmentReceipt?: { readonly inputId: string; readonly attachments: InputRecord["attachments"]; readonly data: AttachmentData };
   recovery?: RotationResident;
   goalId?: string;
@@ -346,7 +347,7 @@ interface RemoteInspection {
 interface RemoteRetry {
   readonly after: number;
   readonly delay?: number;
-  readonly preflight?: boolean;
+  readonly preflight?: "inspect" | "capacity";
   readonly lostAttachment?: { readonly generation: number; readonly sessionId: string; readonly pauseRevision?: number };
 }
 
@@ -2761,14 +2762,21 @@ export class Superagent {
     catch (error) { return !isEnoent(error); }
   }
 
-  private async inspectRemote(lane: Lane, reconcileOpen = false): Promise<RemoteInspection> {
+  private async inspectRemote(lane: Lane, reconcileOpen = false, retryExit?: () => boolean): Promise<RemoteInspection> {
     const remote = lane.remote;
     if (!remote) throw new Error(`Lane ${lane.id} has no remote placement`);
     const paths = remoteLanePaths(remote, lane.id);
     if (paths.socketPath !== lane.socketPath || paths.sessionFile !== lane.sessionFile)
       throw new Error(`Lane ${lane.id} paths differ from its durable remote placement`);
     const registration = await this.adapters.lookupWorker(this.config.stateDir, remote);
-    const probe = await this.adapters.workerProbe(registration, workerRef(lane), reconcileOpen && this.remoteOpenPending(lane));
+    let probe = await this.adapters.workerProbe(registration, workerRef(lane), reconcileOpen && this.remoteOpenPending(lane));
+    // On transport close the native process may already be reaped while its owner
+    // is still unlinking the socket. Re-read once without consuming a backoff step.
+    if (retryExit && probe.ownerAlive && probe.pid === lane.pid &&
+        (probe.sessionId === lane.sessionId || probe.uncertain && !probe.pidAlive && probe.sessionId === null)) {
+      await delay(TRANSITION_RECHECK_MS, undefined, { signal: this.stopSignal.signal });
+      if (retryExit()) probe = await this.adapters.workerProbe(registration, workerRef(lane), false);
+    }
     if (probe.uncertain || probe.socket && (!probe.pidAlive || !probe.ownerAlive || !probe.sessionFile
       || probe.pid === null || !probe.sessionId || lane.pid !== null && probe.pid !== lane.pid
       || lane.sessionId !== null && probe.sessionId !== lane.sessionId)) {
@@ -3019,8 +3027,10 @@ export class Superagent {
   private disconnected(live: Live, transportClosed = false): void {
     if (!this.current(live)) return;
     if (live.releasing) {
-      live.releasing.exit = { after: 0 };
+      const release = live.releasing;
+      release.exit = { after: 0 };
       this.background(this.kick());
+      if (!this.requireLane(live.id).remote) this.recheckSoon(live, () => live.releasing === release);
       return;
     }
     this.workerInbound.get(live.id)?.cancel.abort();
@@ -3076,12 +3086,14 @@ export class Superagent {
     await live.connection.close().catch(this.report);
   }
 
-  private reconnectRemoteLane(): void {
+  private reconnectRemoteLane(released?: RemotePlacement): void {
     if (!this.ready || this.stopped || this.restartFence() || this.headRotationHeld()
       || this.live.size + this.agy.live.size >= this.config.maxHosts) return;
     for (const [id, retry] of this.remoteReconnect) {
-      if (retry.after > Date.now() || this.connecting.has(id) || this.remoteAttaching.has(id) || this.modelChanges.has(id)) continue;
+      if (this.connecting.has(id) || this.remoteAttaching.has(id) || this.modelChanges.has(id)) continue;
+      if (released ? retry.preflight !== "capacity" : retry.after > Date.now()) continue;
       const lane = this.requireLane(id);
+      if (released && (lane.remote?.workerId !== released.workerId || lane.remote.stateDir !== released.stateDir)) continue;
       if (this.live.has(id) || !this.mayOwnHost(lane) && !this.remoteOpenPending(lane)
         && (!retry.preflight || lane.workState !== "open")) {
         this.remoteReconnect.delete(id);
@@ -6061,18 +6073,18 @@ export class Superagent {
       if (launched && !lane.remote) await this.reconcileUi(live);
       return live;
     };
-    let preflight = false;
+    let preflight: RemoteRetry["preflight"];
     try {
       const checked = this.requireLane(lane.id);
       if (this.stopped || this.restartFence() || checked.localOwner?.journalHeld || checked.generation !== lane.generation
         || checked.workState !== lane.workState || this.live.has(lane.id)) return null;
       lane = checked; // Capacity reconciliation may have retired the recorded local PID.
-      preflight = !!lane.remote && lane.runtimeState === "unloaded" && lane.pid === null;
+      if (lane.remote && lane.runtimeState === "unloaded" && lane.pid === null) preflight = "inspect";
       if (!explicitRetry) this.assertPassiveModelReconciliation(lane.id, this.modelIntent(lane.id));
       if (lane.remote) this.requireRemoteCommandPolicy();
       const remote = lane.remote ? await this.inspectRemote(lane) : undefined;
       if (remote ? remote.probe.socket : this.localSocketMayExist(lane.socketPath)) {
-        preflight = false;
+        preflight = undefined;
         if (this.remoteShutdownPending(lane)) return null;
         scopedReadback?.assertSelected(this.requireLane(lane.id));
         return await finishAttachment(await this.attachLane(lane, remote), false);
@@ -6080,8 +6092,10 @@ export class Superagent {
       if (remote ? !this.recordRemoteExit(lane, remote.probe) : !this.recordLocalExit(lane))
         throw new Error(`Lane ${lane.id} process is alive or ownership/transcript is unknown; refusing duplicate launch`);
       if (this.remoteOpenPending(lane) && authorizedResume === undefined) return null;
-      if (remote && !await this.workerLaneReady(lane, remote))
+      if (remote && !await this.workerLaneReady(lane, remote)) {
+        if (preflight) preflight = "capacity";
         throw new Error(`Lane ${lane.id} remains queued: worker workspace or free capacity is not verified`);
+      }
       const hasTranscript = remote ? remote.probe.sessionFile : existsSync(lane.sessionFile);
       let pendingModelChange = this.modelIntent(lane.id);
       if (scopedReadback && !isDeepStrictEqual(scopedReadback.intent, pendingModelChange)) throw new StaleLaneModelPicker();
@@ -6129,7 +6143,7 @@ export class Superagent {
       lane = this.store.nextGeneration(lane.id, scopedReadback?.pickerSourceId);
       // Deferred same-model promotions after restore still require a native default entry.
       if (restoring) this.store.setMeta(restoreModelKey(lane.id), JSON.stringify({ generation: lane.generation }));
-      preflight = false;
+      preflight = undefined;
       if (!remote) await mkdir(dirname(lane.sessionFile), { recursive: true, mode: 0o700 });
       const beforeLaunch = this.requireLane(lane.id);
       if (this.stopped || this.restartFence() || beforeLaunch.generation !== lane.generation
@@ -6208,6 +6222,14 @@ export class Superagent {
     return env;
   }
 
+  // The final frame can precede the owner's idle snapshot or process exit.
+  // Give that transition one early read; the normal pump handles longer waits.
+  private recheckSoon(live: Live, pending: () => boolean): void {
+    this.background(delay(TRANSITION_RECHECK_MS, undefined, { signal: this.stopSignal.signal }).then(() => {
+      if (this.current(live) && pending()) return this.kick();
+    }));
+  }
+
   // Transport exit wakes the pump; only the original owner's verified exit frees its slot.
   private async confirmRelease(live: Live): Promise<void> {
     const release = live.releasing;
@@ -6215,9 +6237,15 @@ export class Superagent {
     const lane = this.requireLane(live.id);
     if (lane.pid === null) return;
     if (lane.remote) {
+      if (release.probing) return;
+      release.probing = true;
+      const first = release.exit.delay === undefined;
       release.exit = nextRemoteProbe(release.exit);
-      const { probe } = await this.inspectRemote(lane);
-      if (!this.current(live) || this.restartFence() || !this.recordRemoteExit(lane, probe)) return;
+      const current = () => this.current(live) && live.releasing === release && !this.restartFence() && !this.headRotationHeld();
+      try {
+        const { probe } = await this.inspectRemote(lane, false, first ? current : undefined);
+        if (!current() || !this.recordRemoteExit(lane, probe)) return;
+      } finally { release.probing = false; }
     } else {
       if (this.pidAlive(lane.pid) || lane.localOwner && this.pidAlive(lane.localOwner.ownerPid)) return;
       if (this.localSocketMayExist(lane.socketPath)) {
@@ -6226,6 +6254,9 @@ export class Superagent {
     }
     this.live.delete(live.id);
     live.unsubscribe();
+    const released = lane.remote;
+    // Let the current drain finish recording any preflight that saw this slot occupied.
+    if (released) this.background(this.kick().then(() => this.reconnectRemoteLane(released)));
     await live.connection.close();
     if (!lane.remote && !this.requireLane(lane.id).localOwner?.journalHeld)
       this.store.updateLane(live.id, live.generation, { runtimeState: "unloaded", pid: null });
@@ -9214,7 +9245,10 @@ export class Superagent {
         }
         for (const live of this.live.values()) {
           if (live.releasing) {
-            await this.confirmRelease(live).catch(this.report);
+            // A remote exit probe can take an SSH round trip. Keep its slot occupied
+            // without making unrelated input wait for that probe.
+            if (this.requireLane(live.id).remote) this.background(this.confirmRelease(live));
+            else await this.confirmRelease(live).catch(this.report);
           } else if (live.id === "main" && live.input && !live.preparing && !live.finishing
             && this.store.input(live.input.id)?.state === "submitted") {
             const completionReadPending = live.settlementReadPending && live.result?.status === "completed"
@@ -9311,6 +9345,8 @@ export class Superagent {
           for (const { laneId, input } of resumeSources.values()) {
             if (resumingLanes.has(laneId) || this.store.input(input.id)?.state !== "pending") continue;
             resumingLanes.add(laneId);
+            // Keep the original control pending until verified exit wakes dispatch.
+            if (this.live.get(laneId)?.releasing) continue;
             // Another conversation can durably admit a later resume before
             // an older stop leaves deferred routing. Keep both in lane order.
             if (!stoppingLanes.has(laneId) && !this.earlierDeferredLaneStops(input.id).some(id => this.store.deferredRouting.has(id))) {
@@ -10704,10 +10740,15 @@ export class Superagent {
   // The owner can answer get_state through its busy bridge after the SDK's
   // final session_settled. Only repeat the read, never the admitted prompt.
   private async settlementState(live: Live): Promise<RuntimeState> {
+    const pending = live.settlementReadPending;
     live.settlementReadPending = true;
     const state = await this.state(live);
     live.settlementReadPending = !state.isSettled && !state.isStreaming && !!live.result
       && (live.id === "main" ? live.result.status === "completed" : !state.hasPendingAsyncWork);
+    if (!pending && live.settlementReadPending && !state.hasPendingAsyncWork && !state.pendingUiRequests.length) {
+      const input = live.input;
+      this.recheckSoon(live, () => live.input === input && !!live.settlementReadPending);
+    }
     return state;
   }
 

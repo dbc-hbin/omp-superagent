@@ -3,7 +3,7 @@ import { linkSync, realpathSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { stagePrivateFile } from "../config/credentials";
 import { privateWorkerDirectory } from "./worker-checkout";
-import { probeEnrolledWorkerExecutable, targetRepositories } from "./worker-enrollment";
+import { fitsWorkerSocket, probeEnrolledWorkerExecutable, targetRepositories } from "./worker-enrollment";
 import { readWorkerFile, withWorkerWriteLock, workerDirectory, WorkerRegistrationError } from "./worker-registration";
 import { parseWorkerPolicy, WorkerRefusal } from "./worker-request";
 import { trustedWorkerPath, workerInstallRoot } from "./worker-trust";
@@ -41,7 +41,7 @@ export async function initDirectWorker(home: string, options: {
   readonly checkExecutable?: Parameters<typeof probeEnrolledWorkerExecutable>[3];
 }): Promise<WorkerPolicy> {
   const { root, stateDir, path } = directWorkerPaths(home);
-  if (Buffer.byteLength(join(stateDir, "run", `lane-${"0".repeat(24)}.sock`)) > 100)
+  if (!fitsWorkerSocket(stateDir))
     throw new WorkerRegistrationError("Target account home cannot be used for worker Unix sockets");
   const capacity = options.capacity ?? 1;
   if (options.pathPlacement && (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 128))

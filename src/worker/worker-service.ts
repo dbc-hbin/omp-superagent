@@ -296,7 +296,7 @@ class WorkerService {
     const continuation = gitDir && previous?.phase === "released" && previous.sessionId && previous.checkoutIdentity
       ? { gitDir, checkoutIdentity: previous.checkoutIdentity } : undefined;
     let cwd = selected;
-    let target: ReturnType<typeof workerLaunchProfile>;
+    let target: Awaited<ReturnType<typeof workerLaunchProfile>>;
     let managedSuperkitPath: string;
     let directoryMemory: Awaited<ReturnType<typeof workerDirectoryMemoryCheckout>>;
     try {
@@ -308,7 +308,7 @@ class WorkerService {
         cwd = await boundWorkspace(lane.repo, lane.ref, continuation);
         if (!lane.ref.workerCheckout && !continuation) await assertWorkerGitStartup(lane.repo);
       }
-      target = workerLaunchProfile(this.#policy, cwd, process.env, directory?.repoRoot);
+      target = await workerLaunchProfile(this.#policy, cwd, process.env, directory?.repoRoot);
       managedSuperkitPath = await workerManagedSuperkitPath(directory
         ? [...this.#policy.repos, { cwd: directory.repoRoot }] : this.#policy.repos);
       if (!target.profile.nativeProfile)

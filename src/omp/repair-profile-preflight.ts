@@ -4,6 +4,8 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type * as NativeOverlays from "@oh-my-pi/pi-coding-agent/config/config-overlays";
 import type * as NativeDirs from "@oh-my-pi/pi-utils/dirs";
+import type * as FsErrors from "@oh-my-pi/pi-utils/fs-error";
+import type * as TypeGuards from "@oh-my-pi/pi-utils/type-guards";
 import type * as NativePaths from "@oh-my-pi/pi-utils/path";
 
 // Embedded in Gateway. Bun starts without caller env, bunfig, plugins or
@@ -26,7 +28,8 @@ function rejectRelativeDirectories() {
 }
 rejectRelativeDirectories();
 const load = (name: string) => import(pathToFileURL(Bun.resolveSync(name, installation)).href);
-const { isEnoent } = await load("@oh-my-pi/pi-utils/fs-error") as typeof import("@oh-my-pi/pi-utils/fs-error");
+const { isEnoent } = await load("@oh-my-pi/pi-utils/fs-error") as typeof FsErrors;
+const { asRecord, isRecord } = await load("@oh-my-pi/pi-utils/type-guards") as typeof TypeGuards;
 const dirs = await load("@oh-my-pi/pi-utils/dirs") as typeof NativeDirs;
 dirs.setProfile(profile ?? dirs.resolveProfileEnv(process.env.OMP_PROFILE, process.env.PI_PROFILE));
 const activeProfile = dirs.getActiveProfile();
@@ -144,10 +147,6 @@ const settingsFields: Readonly<Record<string, readonly string[]>> = {
   toolInterceptor: ["enabled", "rules"],
 };
 
-function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
-}
-
 const selectedIds = Object.entries(settingsFields).flatMap(([section, fields]) =>
   fields.map(field => section ? section + "." + field : field));
 const authorityRoots = ["auth", "session", "model", "models", "providers", "tier", "retry",
@@ -161,34 +160,34 @@ function verifyShape(id: string, value: unknown): void {
     function entries(list: unknown, seen: Set<unknown>): boolean {
       if (!Array.isArray(list) || seen.has(list)) return false;
       seen.add(list);
-      return list.every(item => (textItems && typeof item === "string") || Object.entries(recordOf(item) ?? {invalid: true}).every(([key, data]) => {
+      return list.every(item => (textItems && typeof item === "string") || Object.entries(asRecord(item) ?? {invalid: true}).every(([key, data]) => {
         if (nested.includes(key)) return entries(data, seen);
         return fields.includes(key) && (isScalar(data) || isListOfScalars(data));
       }));
     }
     return entries(value, new Set());
   };
-  const record = recordOf(value);
+  const record = asRecord(value);
   let valid: boolean;
   switch (id) {
     case "session.maxCost": case "session.warnCost":
       valid = typeof value === "number" && Number.isFinite(value) && value > 0; break;
     case "auth.broker.url": valid = typeof value === "string"; break;
     case "auth.accountPolicies": valid = Array.isArray(value) && value.every(policy =>
-      Object.entries(recordOf(policy) ?? {invalid: true}).every(([key, data]) => key === "account"
-        ? Object.entries(recordOf(data) ?? {invalid: true}).every(([key, selector]) =>
+      Object.entries(asRecord(policy) ?? {invalid: true}).every(([key, data]) => key === "account"
+        ? Object.entries(asRecord(data) ?? {invalid: true}).every(([key, selector]) =>
           ["email", "accountId", "projectId", "orgId"].includes(key) && typeof selector === "string")
         : key === "provider" ? typeof data === "string"
         : ["priority", "reservePct", "reclaimAbovePct"].includes(key) && typeof data === "number")); break;
-    case "modelPresets": valid = record !== undefined && Object.values(record).every(preset => preset === null ||
-      Object.entries(recordOf(preset) ?? {invalid: true}).every(([key, data]) => key === "modelRoles"
-        ? Object.values(recordOf(data) ?? {invalid: false}).every(role => role == null || typeof role === "string")
+    case "modelPresets": valid = record !== null && Object.values(record).every(preset => preset === null ||
+      Object.entries(asRecord(preset) ?? {invalid: true}).every(([key, data]) => key === "modelRoles"
+        ? Object.values(asRecord(data) ?? {invalid: false}).every(role => role == null || typeof role === "string")
         : key === "defaultThinkingLevel" && isScalar(data))); break;
-    case "modelRoles": valid = record !== undefined &&
+    case "modelRoles": valid = record !== null &&
       Object.values(record).every(item => item == null || typeof item === "string"); break;
-    case "tools.approval": valid = record !== undefined && Object.values(record).every(item =>
+    case "tools.approval": valid = record !== null && Object.values(record).every(item =>
       item == null || typeof item === "string" && ["allow", "deny", "prompt"].includes(item.trim().toLowerCase())); break;
-    case "modelTags": case "retry.fallbackChains": valid = record !== undefined &&
+    case "modelTags": case "retry.fallbackChains": valid = record !== null &&
       Object.values(record).every(item => isScalar(item) || isListOfScalars(item)); break;
     case "enabledModels": case "disabledProviders": valid = supportedArray(value,
       [...scopeKeys, "values", "items", id === "enabledModels" ? "models" : "providers"], [], true); break;
@@ -217,7 +216,7 @@ function projectSettings(source: Record<string, unknown>, prefix = ""): Record<s
     } else if (selectedIds.some(allowed => allowed.startsWith(id + "."))) {
       if (value === null) projected[key] = null;
       else {
-        const nested = recordOf(value);
+        const nested = asRecord(value);
         if (!nested) throw new Error("Unsupported native owner policy group");
         projected[key] = projectSettings(nested, id);
       }
@@ -231,7 +230,7 @@ function projectSettings(source: Record<string, unknown>, prefix = ""): Record<s
 function settingsSnapshot(bytes: string): string {
   const parsed: unknown = Bun.YAML.parse(bytes);
   if (parsed == null) return "{}\n";
-  const source = recordOf(parsed);
+  const source = asRecord(parsed);
   if (!source) throw new Error("Settings must be a YAML mapping");
   // A token string with no matching env var is a literal to stock. Do not
   // guess whether one is a reference, or move a token onto argv or into a new
@@ -241,7 +240,7 @@ function settingsSnapshot(bytes: string): string {
   // Stock resolves these paths relative to the model call's cwd. Keep the
   // original restriction scope after moving stock into its private directory.
   for (const [object, key] of [[record, "tools.restrictedFolders"],
-    [tools && typeof tools === "object" && !Array.isArray(tools) ? tools as Record<string, unknown> : {}, "restrictedFolders"]] as const) {
+    [asRecord(tools) ?? {}, "restrictedFolders"]] as const) {
     const value = object[key];
     if (!Array.isArray(value)) continue;
     object[key] = value.map(entry => {
@@ -254,9 +253,8 @@ function settingsSnapshot(bytes: string): string {
   // prefix keys against its cwd before resolving nested rules or values.
   function retargetScopes(list: unknown): void {
     if (!Array.isArray(list)) return;
-    for (const entry of list) {
-      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-      const scoped = entry as Record<string, unknown>;
+    for (const scoped of list) {
+      if (!isRecord(scoped)) continue;
       const keys = ["path", "paths", "pathPrefix", "pathPrefixes"];
       const prefixes = keys.flatMap(key => Array.isArray(scoped[key]) ? scoped[key] as unknown[] : [scoped[key]])
         .filter((prefix): prefix is string => typeof prefix === "string");

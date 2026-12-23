@@ -1,5 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
+import { Serial } from "@oh-my-pi/pi-utils/async";
+import { isFsError } from "@oh-my-pi/pi-utils/fs-error";
 import type { Config } from "../config/config";
 import { createHash } from "node:crypto";
 import type { AgentEngine, Approval, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, GatewayRestartRecord, GatewayRestartRequest, Inbound, InboundAttachmentBatch, InboundAttachmentReceipt, MessageActivity, MessageReference, Messenger, OutputRecord, Route, ThreadInfo, ThreadUpdate } from "../contracts";
@@ -28,8 +30,7 @@ export interface GatewayHeadMessenger extends Messenger {
 function retryableHandshake(error: unknown): boolean {
   if (error instanceof GatewaySocketChangedError) return true;
   const cause = error instanceof DeliveryError ? error.cause : error;
-  return cause instanceof Error && "code" in cause
-    && ["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(String(cause.code));
+  return isFsError(cause) && ["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(cause.code);
 }
 
 function retryableReconnect(error: unknown): boolean {
@@ -50,7 +51,7 @@ class GatewayMessenger implements GatewayHeadMessenger {
   private events?: GatewayEventConnection;
   private stopped = false;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
-  private delivery: Promise<void> = Promise.resolve();
+  private readonly delivery = new Serial();
   private intakeReady = false;
   private connecting?: Promise<void>;
   private reconnectDelay = 250;
@@ -187,7 +188,7 @@ class GatewayMessenger implements GatewayHeadMessenger {
         bytes = bytes.subarray(newline + 1);
         // Inbox IDs are deduplicated by the head. Previously attempted native
         // answers instead require exact original-state reconciliation.
-        this.delivery = this.delivery.catch(() => {}).then(async () => {
+        await this.delivery.run(async () => {
           if (this.stopped || !this.handlers) return;
           disconnected.signal.throwIfAborted();
           let outcome: GatewayReceipt = "accepted";
@@ -240,7 +241,6 @@ class GatewayMessenger implements GatewayHeadMessenger {
           this.reconnectDelay = outcome === "unresolved" ? Math.max(retryAfterMs, Math.min(this.reconnectDelay * 2, 30_000)) : 250;
           await this.call("/receipt", { sequence: frame.sequence, outcome }, disconnected.signal);
         });
-        await this.delivery;
       }
       if (bytes.length) append(bytes);
     }

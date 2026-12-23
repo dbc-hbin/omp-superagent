@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { errorMessage, toError } from "@oh-my-pi/pi-utils/type-guards";
+import { asRecord, errorMessage, toError } from "@oh-my-pi/pi-utils/type-guards";
 import { hostPaths, loadConfigSnapshot } from "./config/config";
 import { parseNativeLaunch } from "./omp/native-launch-profile";
 import { readAgyUsage } from "./engines/agy-usage";
@@ -87,8 +87,7 @@ try {
       initializePresets: choices => native.initializePresets(choices),
     }),
     authorize: (name, input, sessionId, kind) => {
-      requireRuntime().authorizeHeadTool(name, input !== null && typeof input === "object" && !Array.isArray(input)
-        ? input as Record<string, unknown> : {}, sessionId, kind);
+      requireRuntime().authorizeHeadTool(name, asRecord(input) ?? {}, sessionId, kind);
     },
     health: () => runtime ? { ...runtime.coordinatorHealth(), agySuperkit: managedAgyStatus() }
       : { ready: false, engine: "omp", busy: false },

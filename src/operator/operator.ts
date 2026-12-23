@@ -1,5 +1,6 @@
 import { addAbortListener } from "node:events";
 import { join } from "node:path";
+import { tryParseJson } from "@oh-my-pi/pi-utils/json";
 import { requireGateway } from "../gateway/gateway-native";
 import { readCredentialFile, validateCredential } from "../config/credentials";
 
@@ -60,9 +61,7 @@ export async function invokeOperator<T>(argv: string[], request: unknown, creden
     const [code, output] = await Promise.all([child.exited, child.stdout.text(), send()])
       .catch(() => { throw new Error(uncertain); });
     if (signal?.aborted) throw new Error(uncertain);
-    let reply: { ok?: boolean; error?: string; value?: T };
-    try { reply = JSON.parse(output); }
-    catch { throw new Error(uncertain); }
+    const reply = tryParseJson<{ ok?: boolean; error?: string; value?: T }>(output);
     if (reply?.ok === false && typeof reply.error === "string") throw new Error(reply.error);
     if (code !== 0 || reply?.ok !== true || reply.value === undefined) throw new Error(uncertain);
     return reply.value;

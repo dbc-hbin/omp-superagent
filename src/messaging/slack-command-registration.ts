@@ -1,4 +1,4 @@
-import type { Config } from "../config/config";
+import { isEnvName, type Config } from "../config/config";
 import { readCredentialFile, validateCredential } from "../config/credentials";
 import { runOperator, type OperatorRun } from "../operator/operator";
 
@@ -32,8 +32,6 @@ export interface SlackCommandRegistrationReport {
   readonly note: string;
 }
 
-const envName = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
 /** Resolve only the bot and explicitly selected configuration credential. */
 export async function registerSlackCommands(
   config: Config, options: SlackCommandRegistrationOptions,
@@ -41,9 +39,9 @@ export async function registerSlackCommands(
   const policy = config.slack;
   if (!policy) throw new Error("slack-commands requires configured Slack credentials and policy");
   const name = options.manifestTokenEnv;
-  if (typeof name !== "string" || !envName.test(name))
+  if (!isEnvName(name))
     throw new Error("slack-commands requires --manifest-token-env NAME naming an app configuration credential");
-  if (typeof policy.botTokenEnv !== "string" || !envName.test(policy.botTokenEnv) ||
+  if (!isEnvName(policy.botTokenEnv) ||
     typeof policy.teamId !== "string" || !/^T[A-Z0-9]+$/.test(policy.teamId))
     throw new Error("Invalid Slack bot credential name or workspace policy");
   if (name === policy.appTokenEnv || name === policy.botTokenEnv)

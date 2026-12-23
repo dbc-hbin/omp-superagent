@@ -121,6 +121,10 @@ function withinTree(path: string): boolean {
     part && part !== ".." && part !== "." && part.toLowerCase() !== ".git"));
 }
 
+function validSubdir(path: string): boolean {
+  return path.length <= 2048 && withinTree(path) && !controls.test(path) && !path.includes("\\");
+}
+
 /** Pin physical directory identities without pinning their contents or Git revision. */
 export function workerRepositoryCheckoutFingerprint(root: string, cwd?: string): string | null {
   try {
@@ -146,7 +150,7 @@ export async function workerRepositoryLocation(cwd: string): Promise<(Pick<Worke
     const root = await checkoutRoot(canonical);
     if (!root) return null;
     const subdir = relative(root, canonical);
-    if (subdir.length > 2048 || !withinTree(subdir) || controls.test(subdir) || subdir.includes("\\")) return null;
+    if (!validSubdir(subdir)) return null;
     const localCheckout = workerRepositoryCheckoutFingerprint(root);
     if (!localCheckout) return null;
     const repoId = await repositoryIdentity(root);
@@ -406,7 +410,7 @@ export async function workerRepositoryHead(cwd: string): Promise<(Pick<WorkerGit
     const root = await checkoutRoot(canonical);
     if (!root) return null;
     const subdir = relative(root, canonical);
-    if (subdir.length > 2048 || !withinTree(subdir) || controls.test(subdir) || subdir.includes("\\")) return null;
+    if (!validSubdir(subdir)) return null;
     const gitArgs = [`--git-dir=${join(root, ".git")}`, `--work-tree=${root}`];
     const head = [...gitArgs, "rev-parse", "--verify", "HEAD^{commit}"];
     const [repoId, headOutput] = await Promise.all([repositoryIdentity(root), gitWorkerRepository(root, head)]);

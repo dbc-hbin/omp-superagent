@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { hasFsCode, isEexist, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { getAgentDbPath, getAgentDir, getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { readSessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
@@ -113,7 +113,7 @@ export async function publishNativeSession(
     requireBucket();
     try { await fs.symlink(original, destination); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (!isEexist(error)) throw error;
       const existing = await fs.readlink(destination).catch(error => {
         if (isEnoent(error) || hasFsCode(error, "EINVAL")) return;
         throw error;

@@ -2,6 +2,8 @@ import { lstatSync, type Stats } from "node:fs";
 import { createConnection } from "node:net";
 import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { hasFsCode } from "@oh-my-pi/pi-utils/fs-error";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { hostPaths, type Config } from "../config/config";
 import type { Lane, LocalHostIdentity } from "../contracts";
 import { readExitRecord } from "../omp/exit-record";
@@ -39,7 +41,7 @@ function validPid(value: unknown): value is number {
 
 function exited(pid: number): boolean {
   try { process.kill(pid, 0); return false; }
-  catch (error) { return error instanceof Error && "code" in error && error.code === "ESRCH"; }
+  catch (error) { return hasFsCode(error, "ESRCH"); }
 }
 
 function deadOwner(config: Config, lane: Lane): LocalHostIdentity | undefined {
@@ -59,11 +61,9 @@ function deadOwner(config: Config, lane: Lane): LocalHostIdentity | undefined {
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat || stat.mtimeMs <= socket.ctimeMs) return;
     const receipt = readExitRecord(path, stat);
-    if (!receipt || typeof receipt !== "object" || "workerAttempt" in receipt
-      || !("pid" in receipt) || receipt.pid !== pid || !("sessionId" in receipt) || receipt.sessionId !== sessionId
-      || !("sessionFile" in receipt) || receipt.sessionFile !== sessionFile || !("ownerPid" in receipt)
-      || !("observationsFlushed" in receipt) || typeof receipt.observationsFlushed !== "boolean"
-      || !("persisted" in receipt) || typeof receipt.persisted !== "boolean") return;
+    if (!isRecord(receipt) || "workerAttempt" in receipt || receipt.pid !== pid
+      || receipt.sessionId !== sessionId || receipt.sessionFile !== sessionFile
+      || typeof receipt.observationsFlushed !== "boolean" || typeof receipt.persisted !== "boolean") return;
     ownerPid = receipt.ownerPid;
   }
   if (!validPid(ownerPid) || ownerPid === pid || !exited(ownerPid)) return;
@@ -78,7 +78,7 @@ export async function inspectLocalOrphan(config: Config, lane: Lane): Promise<Lo
     const refused = await new Promise<boolean>(resolve => {
       const socket = createConnection({ path: lane.socketPath, signal: AbortSignal.timeout(500) });
       socket.once("connect", () => { socket.destroy(); resolve(false); });
-      socket.once("error", (error: NodeJS.ErrnoException) => resolve(error.code === "ECONNREFUSED"));
+      socket.once("error", error => resolve(hasFsCode(error, "ECONNREFUSED")));
     });
     if (refused && isDeepStrictEqual(before, deadOwner(config, lane))) return before;
   } catch { /* Unavailable or changing ownership is not proof. */ }

@@ -5,9 +5,11 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { pathIsWithinLexical } from "@oh-my-pi/pi-utils/dirs";
 import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { stagePrivateFile } from "../config/credentials";
+import { fitsUnixSocket } from "../contracts";
 import { workerBridgePaths } from "./worker-bridge";
 import {
   checkWorkerFile, readWorkerFile, shellWord, withWorkerWriteLock, workerDirectory,
@@ -15,13 +17,17 @@ import {
 } from "./worker-registration";
 import { gitWorkerRepository, workerRepositoryIdentity } from "./worker-repository";
 import { trustedWorkerPath, workerCommandPath, workerInstallRoot } from "./worker-trust";
-import type { WorkerPolicy, WorkerRepo } from "./worker-wire";
+import { remoteLanePaths, type WorkerPolicy, type WorkerRepo } from "./worker-wire";
 
 const policyRoot = ".omp-sa-worker";
 const policyFile = "policy.json";
 const hashPattern = "^[0-9a-f]{64}$";
 const maxRepositories = 128;
 const controls = /[\u0000-\u001f\u007f]/;
+
+export function fitsWorkerSocket(stateDir: string): boolean {
+  return fitsUnixSocket(remoteLanePaths({ stateDir }, `lane-${"0".repeat(24)}`).socketPath);
+}
 const policySchema = Type.Object({
   fingerprint: Type.String({ pattern: hashPattern }),
   workerId: Type.String({ pattern: "^worker-[0-9a-f-]{36}$" }),
@@ -110,13 +116,12 @@ export async function targetRepositories(checkouts: readonly EnrollmentCheckout[
   if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > checkouts.length)
     throw new WorkerRegistrationError("Worker capacity must be between one and the number of independent enrolled checkouts");
   const repos: WorkerRepo[] = [];
-  const inside = (root: string, path: string) => root === path || path.startsWith(root === "/" ? "/" : `${root}/`);
   for (const { path, mode } of checkouts) {
     const cwd = realpathSync(path);
     if (controls.test(cwd) || !lstatSync(cwd).isDirectory() ||
         await gitWorkerRepository(cwd, ["rev-parse", "--show-toplevel"]) !== `${cwd}\n`)
       throw new WorkerRegistrationError("Each enrolled path must be the root of an existing non-bare Git checkout");
-    if (inside(cwd, directory) || inside(directory, cwd))
+    if (pathIsWithinLexical(cwd, directory) || pathIsWithinLexical(directory, cwd))
       throw new WorkerRegistrationError("Worker state and enrolled Git checkouts must not overlap");
     const id = await workerRepositoryIdentity(cwd);
     if (!id || repos.some(repo => repo.id === id))
@@ -151,7 +156,7 @@ export async function enrollWorker(options: {
   const stateDir = join(root, fingerprint.slice(0, 16));
   const path = join(stateDir, policyFile);
   const ssh = join(home, ".ssh");
-  if (controls.test(stateDir) || Buffer.byteLength(join(stateDir, "run", `lane-${"0".repeat(24)}.sock`)) > 100)
+  if (controls.test(stateDir) || !fitsWorkerSocket(stateDir))
     throw new WorkerRegistrationError("Target account home cannot be used for worker Unix sockets");
   const checkouts: EnrollmentCheckout[] = [
     ...options.repositories.map(path => ({ path, mode: "exact" as const })),

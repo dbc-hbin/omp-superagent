@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { pathIsWithinLexical } from "@oh-my-pi/pi-utils/dirs";
+import { isEexist } from "@oh-my-pi/pi-utils/fs-error";
 import { Type, type Static } from "@sinclair/typebox/type";
 import { assertWorkerGitRead, assertWorkerGitStartup, attestWorkerDirectoryGit, workerDirectoryGitBinding } from "./worker-git-startup";
 import { gitWorkerRepository, workerCurrentRevision, workerIndexHasOrdinaryFiles, workerMemoryRepositoryMatches,
@@ -260,7 +261,7 @@ export function reserveCheckout({ gitDir, attempt }: CheckoutClaim): void {
     linkSync(temporary, join(gitDir, claimName));
     syncDirectory(gitDir);
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "EEXIST")
+    if (isEexist(error))
       throw new WorkerRefusal("An independent worker lane already reserves this checkout");
     throw error;
   } finally { unlinkSync(temporary); }

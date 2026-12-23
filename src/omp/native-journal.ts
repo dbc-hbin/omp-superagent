@@ -1,12 +1,9 @@
 import { constants, type Stats } from "node:fs";
 import { open, stat, type FileHandle } from "node:fs/promises";
-import { sessionHeaderFromPrefix } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
+import { readSessionHeaderPrefix } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
 import { visitEntriesFromFileStream } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { isEnoent, isEnotdir, isRecord } from "@oh-my-pi/pi-utils";
-
-const HEADER_LIMIT = 1024 * 1024;
-const CHUNK_BYTES = 16 * 1024;
 
 type FileIdentity = Pick<Stats, "dev" | "ino">;
 type Journal = { readonly file: FileHandle; readonly initial: Stats };
@@ -38,31 +35,15 @@ async function openJournal(path: string, expected?: FileIdentity): Promise<Journ
   }
 }
 
-function headerId(prefix: Buffer): string | undefined {
-  return sessionHeaderFromPrefix(prefix)?.header.id;
-}
-
 /** Read a bounded identity prefix. Only a missing path is reported as absent. */
 export async function readNativeSessionId(path: string, expected?: FileIdentity): Promise<string | undefined> {
   const journal = await openJournal(path, expected);
   if (!journal) return undefined;
   try {
-    const limit = Math.min(journal.initial.size, HEADER_LIMIT);
-    let prefix = Buffer.alloc(0);
-    while (prefix.length < limit) {
-      const remaining = Math.min(limit - prefix.length, Math.max(CHUNK_BYTES, prefix.length));
-      const chunk = Buffer.allocUnsafe(remaining);
-      const { bytesRead } = await journal.file.read(chunk, 0, remaining, prefix.length);
-      if (!bytesRead) break;
-      const read = chunk.subarray(0, bytesRead);
-      prefix = prefix.length ? Buffer.concat([prefix, read]) : read;
-      const id = headerId(prefix);
-      if (id !== undefined) {
-        if (!sameFile(journal.initial, await stat(path))) throw new NativeJournalFormatError();
-        return id;
-      }
-    }
-    throw new NativeJournalFormatError();
+    const prefix = await readSessionHeaderPrefix(`/dev/fd/${journal.file.fd}`);
+    if (!prefix || prefix.end > journal.initial.size || !sameFile(journal.initial, await stat(path)))
+      throw new NativeJournalFormatError();
+    return prefix.header.id;
   } finally { await journal.file.close(); }
 }
 

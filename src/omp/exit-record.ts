@@ -1,4 +1,5 @@
 import { closeSync, constants, fstatSync, openSync, readSync, type Stats } from "node:fs";
+import { hasFsCode } from "@oh-my-pi/pi-utils/fs-error";
 
 /** Read only the bounded private regular file inspected by the caller. */
 export function readExitRecord(path: string, expected: Stats | undefined): unknown {
@@ -7,7 +8,7 @@ export function readExitRecord(path: string, expected: Stats | undefined): unkno
   let fd: number;
   try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch (error) {
-    if (error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM")) return null;
+    if (hasFsCode(error, "EACCES") || hasFsCode(error, "EPERM")) return null;
     throw error;
   }
   try {

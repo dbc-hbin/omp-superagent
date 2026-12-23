@@ -699,12 +699,12 @@ export default function hostExtension(pi: ExtensionAPI): void {
       // park for a later loop after the selected run has stopped streaming.
       if (!ordinaryLane || !file || id !== command.sessionId || runOrdinal === 0 || runOrdinal !== command.runOrdinal
         || mutationHeld || session.isDisposed || session.isSessionTransitioning || session.isCompacting
-        || !session.isRunActive || !session.agent.state.isStreaming || typeof session.joinActiveTurn !== "function"
+        || !session.isRunActive || !session.agent.state.isStreaming
         || !model || model.provider !== command.provider || model.id !== command.modelId || !availableLaneModel(session, model))
         return { joined: false };
-      return { joined: await session.joinActiveTurn(
+      return { joined: await session.joinActiveTurn?.(
         "Continue the current task with the newly selected model. Preserve progress and do not repeat completed work.",
-      ) };
+      ) ?? false };
     }
     if (command.type === "set_lane_model") {
       if (!ordinaryLane)

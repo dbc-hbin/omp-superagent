@@ -12,7 +12,7 @@ import { RPC_GOAL_CONTINUATION_MODE } from "@oh-my-pi/pi-coding-agent/modes/rpc/
 import { HostChannel, PR_REVIEW_GITHUB_ENV, PR_REVIEW_SYSTEM_PROMPT, type HostResponse, type HostState } from "./host-protocol";
 import { requireHostOwner } from "./host-owner-path";
 import { inspectInstalledOmp, resolveOmpCommand } from "./installed-omp";
-import type { DialogResponse, LanePresetSnapshot, LocalHostIdentity } from "../contracts";
+import { fitsUnixSocket, type DialogResponse, type LanePresetSnapshot, type LocalHostIdentity } from "../contracts";
 import type { WorkerHostProfile } from "../worker/worker-profile";
 import { matchesWorkerCheckoutDirectory, matchesWorkerCheckoutProof, type WorkerCheckoutPin } from "../worker/worker-checkout";
 import { WORKER_MEMORY_PROFILE_ENV, type WorkerMemoryBinding } from "../worker/worker-memory-storage";
@@ -91,7 +91,7 @@ export function workerOwnerWasNotSpawned(error: unknown, attempt: string): boole
 
 function assertSocketPath(socketPath: string): void {
   // Match the core host's portable limit, including macOS sockaddr_un.
-  if (!path.isAbsolute(socketPath) || Buffer.byteLength(socketPath) > 100) {
+  if (!path.isAbsolute(socketPath) || !fitsUnixSocket(socketPath)) {
     throw new Error("RPC socket must be an absolute Unix socket path of at most 100 bytes");
   }
 }

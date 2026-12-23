@@ -5,7 +5,7 @@ import {
   renameSync, rmSync, unlinkSync, type Stats,
 } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
-import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { isEexist, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { privateDirectory } from "../config/config";
@@ -77,7 +77,7 @@ export function readWorkerFile(path: string, allowedMode = 0o600): Buffer | unde
 export function workerDirectory(path: string, allowedMode: number, create = false): void {
   if (create) {
     try { mkdirSync(path, { mode: 0o700 }); }
-    catch (error) { if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error; }
+    catch (error) { if (!isEexist(error)) throw error; }
   }
   const stat = lstatSync(path);
   if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o7777 & ~allowedMode) !== 0)
@@ -92,7 +92,7 @@ export async function withWorkerWriteLock<T>(path: string, action: () => T | Pro
       // Create the private sidecar if needed. Never reopen/close its inode here:
       // closing an unrelated fd can release this process's SQLite file locks.
       try { closeSync(openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)); }
-      catch (error) { if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error; }
+      catch (error) { if (!isEexist(error)) throw error; }
       checkWorkerFile(lstatSync(path), 0o600);
       lock = new Database(path, { readwrite: true, strict: true });
       lock.run("PRAGMA busy_timeout = 0");

@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { parseEnv } from "node:util";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
-import { credentialEnvNames, type Config } from "./config";
+import { credentialEnvNames, isEnvName, type Config } from "./config";
 
 export interface CredentialFile {
   path: string;
@@ -87,7 +87,7 @@ function encodeValue(value: string): string {
 export function serializeCredentials(values: Record<string, string>): string {
   const entries = Object.entries(values);
   const text = entries.map(([name, value]) => {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error("Credential file has an invalid variable name");
+    if (!isEnvName(name)) throw new Error("Credential file has an invalid variable name");
     return `${name}=${encodeValue(value)}\n`;
   }).join("");
   let parsed: Record<string, string>;

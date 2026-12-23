@@ -1,3 +1,5 @@
+import { tryParseJson } from "@oh-my-pi/pi-utils/json";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { routeKey, type InputRecord, type Lane, type OutputRecord, type StorePort } from "../contracts";
 import { hasExactJsonPropertyCount } from "../pr/pr-github-schema";
 
@@ -101,10 +103,8 @@ export function progressReport(store: StorePort, request: CommitmentRequest, out
 
 export function reviewDecision(text?: string): { delivered: string } | { report: string } | null {
   if (!text) return null;
-  let value: unknown;
-  try { value = JSON.parse(text); }
-  catch { return null; }
-  if (!value || typeof value !== "object" || Array.isArray(value) || !hasExactJsonPropertyCount(text, 1)) return null;
+  const value = tryParseJson(text);
+  if (!isRecord(value) || !hasExactJsonPropertyCount(text, 1)) return null;
   if ("delivered" in value && typeof value.delivered === "string" && value.delivered.trim())
     return { delivered: value.delivered };
   if ("report" in value && typeof value.report === "string" && value.report.trim())

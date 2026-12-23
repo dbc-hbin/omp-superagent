@@ -1,5 +1,6 @@
 import { lstatSync, readlinkSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import type { Config } from "../config/config";
 import { validWorkerDirectory } from "./worker-destination";
 import { workerRepositoryHead, workerRepositoryLocation } from "./worker-repository";
@@ -37,7 +38,7 @@ function matchesPathSpelling(expected: string, spelled: string): boolean {
       parent = path;
     }
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOTDIR") return false;
+    if (isEnotdir(error)) return false;
     throw error;
   }
   return true;
@@ -104,7 +105,7 @@ function applicableCurrentDefault(registered: readonly WorkerRegistration[], cwd
       const match = applicable(workerPathSpelling([prefix, ...parts].join(sep)));
       if (match) return match;
     } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "ENOTDIR") return undefined;
+      if (isEnotdir(error)) return undefined;
       throw error;
     }
   }

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { hasFsCode, isEexist, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { errorMessage, isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { agyProfileName, buildAgyProfile } from "./agy-profile";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -222,7 +222,7 @@ async function initialize(root: string): Promise<void> {
   try {
     await mkdir(root, { mode: 0o700 });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    if (!isEexist(error)) throw error;
     // Concurrent initialization may have created the directory just before its
     // ownership marker. Never claim a pre-existing, unmarked directory.
     for (let attempt = 0; attempt < 20; attempt++) {

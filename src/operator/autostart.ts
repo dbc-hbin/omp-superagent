@@ -5,7 +5,7 @@ import {
 } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { isEexist, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { credentialEnvNames, type Config } from "../config/config";
 import { readCredentialFile, stagePrivateFile, validateCredential } from "../config/credentials";
 
@@ -120,7 +120,7 @@ function plist(d: Definition, path: string): string {
 function safeDirectory(path: string, uid: number, create: boolean): void {
   if (create) {
     try { mkdirSync(path, { mode: 0o700 }); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    catch (error) { if (!isEexist(error)) throw error; }
   }
   const stat = lstatSync(path);
   if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== uid || (stat.mode & 0o022))

@@ -4,12 +4,13 @@ import { pathToFileURL } from "node:url";
 import type * as NativeDaemon from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type * as NativePaths from "@oh-my-pi/pi-coding-agent/daemon/paths";
 import type * as Natives from "@oh-my-pi/pi-natives";
+import type * as FsErrors from "@oh-my-pi/pi-utils/fs-error";
 
 // Gateway supplies a unique private Unix daemon directory in a clean env.
 // Never start, upgrade, or signal a daemon discovered from an owner profile.
 const installation = (await Bun.stdin.json()) as string;
 const load = (name: string) => import(pathToFileURL(Bun.resolveSync(name, installation)).href);
-const { isEnoent } = await load("@oh-my-pi/pi-utils/fs-error") as typeof import("@oh-my-pi/pi-utils/fs-error");
+const { hasFsCode, isEnoent } = await load("@oh-my-pi/pi-utils/fs-error") as typeof FsErrors;
 const { probeDaemon } = await load("@oh-my-pi/pi-coding-agent/daemon/client") as typeof NativeDaemon;
 const { daemonDir, daemonEndpoint, daemonLockPath, daemonTokenPath } = await load("@oh-my-pi/pi-coding-agent/daemon/paths") as typeof NativePaths;
 const { FileLock, Process } = await load("@oh-my-pi/pi-natives") as typeof Natives;
@@ -76,7 +77,7 @@ async function reconcile({ pid, startTime }: Identity): Promise<void> {
   // Missing process metadata alone is not an exit proof. Signal zero checks
   // presence only; permission errors and still-present PIDs remain held.
   try { process.kill(pid, 0); }
-  catch (error) { if (error instanceof Error && "code" in error && error.code === "ESRCH") return; }
+  catch (error) { if (hasFsCode(error, "ESRCH")) return; }
   throw new Error("Could not verify private stock daemon exit");
 }
 
