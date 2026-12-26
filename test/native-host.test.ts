@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { startHost, HostConnection, type HostFrame } from "../src/omp/host";
 import { nativeDisabledProviders } from "./fixtures/native-extension";
-import { stopHostFixtures, waitForFixtureProcessExit } from "./fixtures/host-fixture-processes";
+import { fixtureTeardown, stopHostFixtures, waitForFixtureProcessExit } from "./fixtures/host-fixture-processes";
 import { nativeTestSuperkitPackage } from "./fixtures/native-command";
 import { offlineMnemopi } from "./fixtures/native-memory";
 import { fixtureManagedSuperkit, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./fixtures/native-subprocess";
@@ -40,6 +40,16 @@ nativeTest("native approval reconnects once and resident SDK inventory stays fre
     if (daemon && processStartTime(daemon.pid) === daemon.start) process.kill(daemon.pid, signal);
   };
   let succeeded = false;
+  const cleanup = fixtureTeardown(root, async () => {
+    signalDaemon("SIGCONT");
+    try {
+      for (const connection of connections) await connection.close();
+      await stopHostFixtures(root, path.join(root, "run"));
+    } finally {
+      signalDaemon("SIGTERM");
+      if (daemon) await waitForFixtureProcessExit([daemon.pid]);
+    }
+  });
   try {
     const child = await startHost({ command, socketPath, sessionFile, cwd,
       extensionPath: path.join(import.meta.dir, "fixtures/native-extension.ts"), logPath: path.join(root, "native.log"),
@@ -128,11 +138,7 @@ nativeTest("native approval reconnects once and resident SDK inventory stays fre
     });
     succeeded = true;
   } finally {
-    signalDaemon("SIGCONT");
-    for (const connection of connections) await connection.close();
-    await stopHostFixtures(root, path.join(root, "run"));
-    signalDaemon("SIGTERM");
-    if (daemon) await waitForFixtureProcessExit([daemon.pid]);
+    await cleanup(succeeded);
     if (succeeded) await fs.rm(root, { recursive: true, force: true });
     else console.error(`Native approval fixture retained: ${root}`);
   }

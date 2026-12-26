@@ -1,4 +1,4 @@
-import { constants, existsSync, lstatSync, watch, writeFileSync } from "node:fs";
+import { constants, existsSync, lstatSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { readdir, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fixtureOwnerIdentity } from "./host-owner-identity";
@@ -14,6 +14,43 @@ function requirePrivateDirectory(directory: string): void {
   const info = lstatSync(directory);
   if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0)
     throw new Error(`Host fixture requires a private owned directory: ${directory}`);
+}
+
+/** Register before launching detached processes. Cancellation and finally
+ * share one teardown; removing the ticket acknowledges settlement to Bash. */
+export function fixtureTeardown(root: string, stop: (succeeded: boolean) => Promise<void>) {
+  const directory = process.env.OMP_TEST_CANCELLATION_DIR;
+  if (!directory) return stop;
+  requirePrivateDirectory(directory);
+  const ticket = join(directory, `active-${crypto.randomUUID()}`);
+  const cancel = join(directory, "cancel");
+  let pending: Promise<void> | undefined;
+  const cleanup = (succeeded: boolean) => pending ??= stop(succeeded).finally(() => {
+    watcher.close();
+    unlinkSync(ticket);
+  });
+  const watcher = watch(directory, { persistent: false }, () => {
+    if (existsSync(cancel) && !pending) void cleanup(false).catch(console.error);
+  });
+  writeFileSync(ticket, root, { flag: "wx", mode: 0o600 });
+  if (existsSync(cancel)) {
+    watcher.close();
+    unlinkSync(ticket);
+    throw new Error("Native fixture launch cancelled");
+  }
+  return cleanup;
+}
+
+/** Proofs with their own normal shutdown only need emergency cleanup under CI. */
+export function cancellableHosts(root: string, runDirectory = root) {
+  if (!process.env.OMP_TEST_CANCELLATION_DIR) return;
+  const finish = fixtureTeardown(root, async settled => {
+    if (!settled) await stopHostFixtures(root, runDirectory);
+  });
+  return {
+    env: { OMP_TEST_HOST_FIXTURE_ROOT: root },
+    [Symbol.asyncDispose]: () => finish(true),
+  };
 }
 
 export function recordHostFixture(root: string): void {

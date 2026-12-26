@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import type { Inbound } from "../../src/contracts";
 import { gatewayCall } from "../../src/gateway/gateway-protocol";
 import type { GatewayStatus } from "../../src/gateway/gateway-wire";
-import { assertResidentFixtureOwner, stopHostFixtures, waitForFixtureProcessExit } from "./host-fixture-processes";
+import { assertResidentFixtureOwner, fixtureTeardown, stopHostFixtures, waitForFixtureProcessExit } from "./host-fixture-processes";
 import { isolatedNativeEnvironment, within } from "./native-subprocess";
 
 export type Head = { readonly pid: number; readonly ownerPid: number; readonly sessionId: string;
@@ -49,8 +49,10 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
   let gateway: ReturnType<typeof launch> | undefined;
   let logs: Promise<string> | undefined;
 
-  const run = async (cmd: readonly string[], expected = 0) => {
-    const child = Bun.spawn([...cmd], { cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const run = async (cmd: readonly string[], expected = 0, prepare = false) => {
+    const child = Bun.spawn([...cmd], { cwd: root, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+      env: prepare ? { ...env, OMP_TEST_PREFLIGHT: process.env.OMP_TEST_PREFLIGHT,
+        OMP_TEST_EXPECTED_VERSION: process.env.OMP_TEST_EXPECTED_VERSION } : env });
     try {
       const [stdout, stderr, exit] = await within(Promise.all([
         new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
@@ -62,7 +64,8 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
       await child.exited;
     }
   };
-  const sdk = (...args: string[]) => run([...bun, join(import.meta.dir, "native-rust-gateway-sdk.ts"), ...args]);
+  const sdk = (...args: string[]) =>
+    run([...bun, join(import.meta.dir, "native-rust-gateway-sdk.ts"), ...args], 0, args[0] === "prepare");
   const cli = (command: "status" | "stop", expected = 0) =>
     run([...bun, join(packageRoot, "src", "cli.ts"), command, "--config", config], expected);
   const status = () => gatewayCall<GatewayStatus>(gatewaySocket, "/status", undefined, { timeoutMs: 2_000 });
@@ -78,7 +81,10 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
 
   async function ready(gatewayPid: number): Promise<Instance> {
     const readyStatus = await until(async () => {
-      if (gateway?.pid === gatewayPid) assert.equal(gateway.exitCode, null, "Native daemon exited during startup");
+      if (gateway?.pid === gatewayPid) {
+        const reason = gateway.signalCode ?? gateway.exitCode;
+        if (reason !== null) assert.fail(`Native daemon ${gatewayPid} exited during startup (${reason})`);
+      }
       const socket = statSync(gatewaySocket, { throwIfNoEntry: false });
       if (!socket?.isSocket() || (socket.mode & 0o777) !== 0o600) return;
       // SIGKILL leaves the predecessor's 0600 socket in place until the new
@@ -162,7 +168,7 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
     await until(() => !existsSync(inbox) || undefined, `adapter consumption of ${input.id}`);
   }
 
-  async function cleanup(succeeded: boolean): Promise<void> {
+  const cleanup = fixtureTeardown(root, async succeeded => {
     try {
       await writeFile(join(root, "stop-test-gateways"), "", { mode: 0o600 });
       await releaseBusy();
@@ -178,7 +184,7 @@ export function gatewayFixture(root: string, profile: "debug" | "release" = "deb
       const diagnostics = await logs;
       if (!succeeded && diagnostics) console.error(diagnostics);
     } finally { await stopHostFixtures(root, runDir); }
-  }
+  });
 
   return { root, home: env.HOME, config, sessionFile, run, sdk, cli, cliStatus, status, snapshot, releaseBusy,
     ready, start, initialExit, headExit, stop, deliver, detached, cleanup };

@@ -1,8 +1,9 @@
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { existsSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
+import { nativeRequestEnvelope } from "./native-request-envelope";
 
 const provider = "model-selection-native";
 export const modelFixtureModels = {
@@ -12,6 +13,8 @@ export const modelFixtureModels = {
 } as const;
 
 export default function modelSelectionFixture(pi: ExtensionAPI): void {
+  const home = process.env.HOME;
+  if (!home) throw new Error("Native fixture HOME is unavailable");
   const models = Object.values(modelFixtureModels);
   const mocks = new Map(models.map(identity => [identity.id, createMockModel({
     ...identity,
@@ -19,10 +22,13 @@ export default function modelSelectionFixture(pi: ExtensionAPI): void {
       const user = context.messages.findLast(message => message.role === "user");
       const text = user?.role === "user" ? typeof user.content === "string" ? user.content
         : user.content.filter(part => part.type === "text").map(part => part.text).join("\n") : "";
-      const requestId = /^Request ID: ([^\n]+)\n/m.exec(text)?.[1];
+      const requestId = nativeRequestEnvelope(text)?.requestId;
+      const voice = context.systemPrompt?.filter(part => part.includes("<superagent-reply-voice>")) ?? [];
+      appendFileSync(join(home, "model-voices.jsonl"), JSON.stringify({
+        requestId: requestId ?? null, model: identity.id, voice,
+      }) + "\n", { mode: 0o600 });
       if (["102", "105"].includes(requestId ?? "") && text.includes(`sourceId: ${requestId}\n`)) return { content: [] };
       if (requestId === "106") {
-        const home = process.env.HOME!;
         writeFileSync(join(home, "runtime-held"), String(process.pid), { mode: 0o600 });
         while (!existsSync(join(home, "runtime-release"))) await wait(5, undefined, { signal: options?.signal });
         return { content: ["Recovered while the controller was detached"] };

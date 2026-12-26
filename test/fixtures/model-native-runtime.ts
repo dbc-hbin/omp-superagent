@@ -6,6 +6,7 @@ import { parseSessionEntries, SessionManager } from "@oh-my-pi/pi-coding-agent";
 import { type Config, hostPaths, privateDirectory } from "../../src/config/config";
 import { physicalRouteKey, type Inbound, type Route, type ThreadInfo, type ThreadUpdate } from "../../src/contracts";
 import { HostConnection, startHost, type HostOptions } from "../../src/omp/host";
+import { applySoulUpdate, renderReplyVoice } from "../../src/omp/soul";
 import { Superagent } from "../../src/runtime/controller";
 import { nativeReply, nativeThinkingLevel } from "../../src/runtime/native-frames";
 import { Store } from "../../src/storage/store";
@@ -15,7 +16,7 @@ import { nativeTestSuperkitPackage } from "./native-command";
 import { requestIds } from "./native-request-envelope";
 import { offlineMnemopi } from "./native-memory";
 import { fixtureManagedSuperkit, nativeProcessAlive, nativeRuntimeFixture, waitForNativeCondition, within, writeNativeSettings } from "./native-subprocess";
-import { waitForFixtureProcessExit } from "./host-fixture-processes";
+import { cancellableHosts, waitForFixtureProcessExit } from "./host-fixture-processes";
 import { RecordingMessenger as NativeMessenger } from "./recording-messenger";
 
 export class RecordingMessenger extends NativeMessenger {
@@ -45,7 +46,8 @@ export async function nativeRuntime(): Promise<void> {
   const settings = JSON.stringify({ ...offlineMnemopi, disabledProviders: nativeDisabledProviders,
     modelRoles: { default: `${mainModel.provider}/${mainModel.id}` } });
   await writeNativeSettings(agent, settings, "providers: {}\n");
-  const env = { ...baseEnv, OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_PATH: managedSuperkitPath };
+  await using hosts = cancellableHosts(root, path.join(root, "run"));
+  const env = { ...baseEnv, ...hosts?.env, OMP_SUPERAGENT_TEST_MANAGED_SUPERKIT_PATH: managedSuperkitPath };
   const command = [...nativeCommand, "-e", path.join(import.meta.dir, "native-extension.ts")];
   const config: Config = {
     path: path.join(root, "superagent.json"), stateDir: root, headCwd, command,
@@ -90,6 +92,7 @@ export async function nativeRuntime(): Promise<void> {
     const firstHead = await head.client.getState();
     expect(firstHead).toMatchObject({ hostPid: child.pid, isSettled: true, model: mainModel, settingsScope: "session" });
     await runtime.start();
+    const originalVoice = applySoulUpdate(store, "voice-before-reconnect", { concept: "mentoring" });
     await messenger.deliver(ordinary);
     await until(() => delivered(ordinary.id), "original reply");
     await messenger.deliver(ordinary);
@@ -103,8 +106,9 @@ export async function nativeRuntime(): Promise<void> {
       kickoff: "Inspect the authorized topic workspace and report the result.", model: laneModel,
       modelReason: "Use the selected local test model.", acceptance: ["Reply in the original topic"] });
     await until(() => delivered("report:handoff:102:lane"), "lane report");
-    const firstLane = store.lane(lane.id)!;
-    owned.set(lane.id, { socketPath: firstLane.socketPath, sessionFile: firstLane.sessionFile, pid: firstLane.pid! });
+    const firstLane = store.lane(lane.id);
+    if (!firstLane || firstLane.pid === null) throw new Error("Native topic has no live lane host");
+    owned.set(lane.id, { socketPath: firstLane.socketPath, sessionFile: firstLane.sessionFile, pid: firstLane.pid });
     expect(firstLane.sessionId).not.toBe(firstHead.sessionId);
     expect(firstLane.cwd).toBe(laneCwd);
     expect(messenger.sent.at(-1)).toMatchObject({ sourceId: "report:handoff:102:lane", route: thread,
@@ -143,7 +147,7 @@ export async function nativeRuntime(): Promise<void> {
     expect(messenger.sent.slice(detachedOutputStart)).toEqual([]);
     await runtime.stop();
     await fs.writeFile(release, "", { mode: 0o600 });
-    await waitForNativeCondition(async () => (await head!.client.getState()).isSettled, 10_000, "native completion while detached");
+    await head.client.waitForSettled(10_000);
     expect(messenger.sent.slice(detachedOutputStart)).toEqual([]);
     store = new Store(path.join(root, "coordination.sqlite"));
     expect(store.input(detached.id)?.state).toBe("submitted");
@@ -167,11 +171,16 @@ export async function nativeRuntime(): Promise<void> {
     await runtime.kick();
     expect(messenger.sent).toHaveLength(deliveredBefore);
     const resumed = input("107", route, "Answer after manager reconnect without replaying prior work.");
+    const changedVoice = applySoulUpdate(store, "voice-after-reconnect", { concept: "editorial" });
     await messenger.deliver(resumed);
     await until(() => delivered(resumed.id), "reply after controller reconnect");
-    expect(await head.client.getState()).toMatchObject({ hostPid: child.pid, sessionId: firstHead.sessionId, model: mainModel });
+    const resumedState = await head.client.getState();
+    expect(resumedState).toMatchObject({ hostPid: child.pid, sessionId: firstHead.sessionId, model: mainModel });
+    expect(resumedState.systemPrompt?.join("\n")).not.toContain("<superagent-reply-voice>");
     expect(await runtime.inspect(lane.id)).toMatchObject({ state: { hostPid: firstLane.pid, sessionId: firstLane.sessionId, model: changedLane } });
-    const headEntries = parseSessionEntries(await fs.readFile(mainPaths.sessionFile, "utf8"));
+    const headJournal = await fs.readFile(mainPaths.sessionFile, "utf8");
+    expect(headJournal).not.toContain("superagent-reply-voice");
+    const headEntries = parseSessionEntries(headJournal);
     const headRequests = requestIds(headEntries);
     expect(headRequests).toEqual(["101", "102", "report:handoff:102:lane", "104", "105", `report:${handoff.inputId}`, "106", "107"]);
     const answer = headEntries.find(entry => entry.type === "message" && entry.message.role === "assistant");
@@ -188,9 +197,28 @@ export async function nativeRuntime(): Promise<void> {
     journal.appendMessage(answer.message);
     expect(nativeThinkingLevel(journal.getBranch(), "high")).toBeUndefined();
     expect(nativeReply(journal.getBranch(), "high")).toEqual({ text: "Socket host smoke response", answerModel });
-    expect(requestIds(parseSessionEntries(await fs.readFile(firstLane.sessionFile, "utf8"))))
-      .toEqual(["handoff:102:lane", handoff.inputId]);
+    const laneJournal = await fs.readFile(firstLane.sessionFile, "utf8");
+    expect(laneJournal).not.toContain("superagent-reply-voice");
+    expect(requestIds(parseSessionEntries(laneJournal))).toEqual(["handoff:102:lane", handoff.inputId]);
     await runtime.stop();
+    // No coordinator profile is attached to a plain stock prompt on the same root.
+    await head.client.promptAndWait("Answer this local request without the owner's profile.", undefined, 10_000);
+    await head.client.waitForSettled(10_000);
+    // A request can span multiple calls. Check each, not just the final answer.
+    const calls = await fs.readFile(path.join(baseEnv.HOME, "model-voices.jsonl"), "utf8");
+    const seen = new Set<string | null>();
+    for (const line of calls.trimEnd().split("\n")) {
+      const call: { requestId: string | null; model: string; voice: string[] } = JSON.parse(line);
+      const id = call.requestId;
+      seen.add(id);
+      if (id === "handoff:102:lane" || id === handoff.inputId) {
+        expect(call).toEqual({ requestId: id, model: id === handoff.inputId ? changedLane.id : laneModel.id, voice: [] });
+      } else {
+        const profile = id === resumed.id ? changedVoice : originalVoice;
+        expect(call).toEqual({ requestId: id, model: mainModel.id, voice: id === null ? [] : [renderReplyVoice(profile.style)] });
+      }
+    }
+    expect(seen).toEqual(new Set([...headRequests, "handoff:102:lane", handoff.inputId, null]));
     for (const host of owned.values()) {
       const connection = await HostConnection.connect(host.socketPath);
       try {

@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
+import { promisify } from "node:util";
 import { loadConfig } from "../src/config/config";
 import { activeManagedSuperkit, MANAGED_SUPERKIT_FIXTURE_ROOT_ENV, validateManagedSuperkitPackage } from "../src/omp/managed-super";
 import { nativeTestArgv, nativeTestSuperkitPackage } from "./fixtures/native-command";
@@ -30,8 +31,8 @@ nativeTest("direct SSH imports native memory notes once across cold reopen and a
   const path = [dirname(omp), dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin"].join(":");
   const env = (home: string) => ({ HOME: home, PATH: path, LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1",
     ...(managedRoot === undefined ? {} : { [MANAGED_SUPERKIT_FIXTURE_ROOT_ENV]: managedRoot }) });
-  const run = (args: string[], home: string, search = path) => execFileSync(args[0]!, args.slice(1),
-    { env: { ...env(home), PATH: search }, cwd: home, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 40_000 });
+  const run = ([file, ...args]: string[], home: string) => execFileSync(file, args,
+    { env: env(home), cwd: home, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 40_000 });
   const git = (cwd: string, ...args: string[]) =>
     run(["git", "-C", cwd, "-c", "core.hooksPath=/dev/null", ...args], root);
   await Promise.all([target, head, bin].map(dir => mkdir(dir, { mode: 0o700 })));
@@ -94,14 +95,23 @@ nativeTest("direct SSH imports native memory notes once across cold reopen and a
   let succeeded = false;
   try {
     await within(ready.promise, 25_000, "loopback sshd");
-    expect(JSON.parse(run([process.execPath, "--no-env-file", cli, "worker", "init", "--direct",
-      "--allow-paths", "--capacity", "2", "--native-profile"], target))).toMatchObject({ status: "initialized", nativeProfile: true });
-    const verified = JSON.parse(run([process.execPath, "--no-env-file", cli, "worker", "add", "memory-fixture",
-      "--direct", "--remote-command", `${process.execPath} --no-env-file ${cli}`, "--config", configPath], head, `${bin}:${path}`));
-    expect(verified).toMatchObject({ status: "verified", description: { transport: "direct" } });
     process.env.PATH = `${bin}:${path}`;
     await verifyNativeWorkerMemory(await loadConfig(configPath), {
-      workerHome: target, workerCwd: join(workerRoot, "docs"), workerId: verified.description.workerId,
+      workerHome: target, workerCwd: join(workerRoot, "docs"),
+      async enrollWorker() {
+        // Keep the Gateway's cancellation watcher responsive during SSH enrollment.
+        const worker = async (home: string, args: string[], search = path) => {
+          const { stdout } = await promisify(execFile)(process.execPath, ["--no-env-file", cli, "worker", ...args],
+            { env: { ...env(home), PATH: search }, cwd: home, encoding: "utf8", timeout: 40_000 });
+          return JSON.parse(stdout);
+        };
+        expect(await worker(target, ["init", "--direct", "--allow-paths", "--capacity", "2", "--native-profile"]))
+          .toMatchObject({ status: "initialized", nativeProfile: true });
+        const verified = await worker(head, ["add", "memory-fixture", "--direct", "--remote-command",
+          `${process.execPath} --no-env-file ${cli}`, "--config", configPath], `${bin}:${path}`);
+        expect(verified).toMatchObject({ status: "verified", description: { transport: "direct" } });
+        return verified.description.workerId;
+      },
       managedSuperkitPath, directory: "~/project/docs",
       betweenGenerations: () => { git(workerRoot, "-c", "user.name=Memory fixture", "-c", "user.email=fixture@example.invalid",
         "commit", "--allow-empty", "-qm", "Another revision before reopen"); },

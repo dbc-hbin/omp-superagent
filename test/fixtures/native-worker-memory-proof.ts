@@ -28,12 +28,13 @@ function projectBank(root: string): Promise<string> {
 
 /** Actual stock HEAD and SSH worker transfer scoped observations through native memory and session APIs. */
 export async function verifyNativeWorkerMemory(config: Config, options: {
-  readonly workerHome: string; readonly workerCwd: string; readonly workerId: string;
+  readonly workerHome: string; readonly workerCwd: string;
+  readonly enrollWorker: () => Promise<string>;
   readonly managedSuperkitPath: string;
   readonly directory: string;
   readonly betweenGenerations: () => void;
 }): Promise<void> {
-  const { workerHome, workerCwd, workerId } = options;
+  const { workerHome, workerCwd } = options;
   const home = config.stateDir;
   const headHome = join(home, "home");
   const agent = join(home, "agent");
@@ -93,7 +94,15 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
   let succeeded = false;
   let proofFailure: unknown;
   try {
-    started = await gateway.start();
+    // Placement needs the verified inventory only at the first send. Retain the
+    // Gateway for cleanup even if the concurrent enrollment fails.
+    const [startup, enrollment] = await Promise.allSettled([gateway.start(), options.enrollWorker()]);
+    if (startup.status === "rejected" && enrollment.status === "rejected")
+      throw new AggregateError([startup.reason, enrollment.reason], "Gateway startup and SSH enrollment both failed");
+    if (startup.status === "rejected") throw startup.reason;
+    started = startup.value;
+    if (enrollment.status === "rejected") throw enrollment.reason;
+    const workerId = enrollment.value;
     ledger = new Database(join(home, "coordination.sqlite"), { readonly: true, strict: true });
     const done = ledger.query<{ state: string }, [string]>("SELECT state FROM inputs WHERE id = ?");
     const delivery = ledger.query<{ state: string }, [string, string]>(
@@ -186,12 +195,19 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
       assert(resumed);
       return resumed;
     };
-    const firstProbe = await workerProbe(registration, ref);
+    // Both SSH clients observe the same held turn. Keep the attachment for
+    // teardown before checking the independent probe or releasing the turn.
+    const [attach, probe] = await Promise.allSettled([workerConnect(registration, ref), workerProbe(registration, ref)]);
+    if (attach.status === "rejected" && probe.status === "rejected")
+      throw new AggregateError([attach.reason, probe.reason], "SSH attachment and probe both failed");
+    if (attach.status === "rejected") throw attach.reason;
+    worker = attach.value;
+    if (probe.status === "rejected") throw probe.reason;
+    const firstProbe = probe.value;
     expect(firstProbe).toMatchObject({
       uncertain: false, socket: true, pidAlive: true, ownerAlive: true, sessionFile: true,
       pid: lane.pid, sessionId: lane.sessionId,
     });
-    worker = await workerConnect(registration, ref);
     expect(await readFile(entered, "utf8")).toBe(String(lane.pid));
     const originalBank = JSON.parse(await readFile(join(workerMarker, `bank-${lane.pid}.json`), "utf8"));
     expect(originalBank.sessionId).toBe(lane.sessionId);
