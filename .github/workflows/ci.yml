@@ -35,6 +35,8 @@ jobs:
       omp: ${{ steps.sdk.outputs.omp }}
       changed: ${{ steps.sdk.outputs.changed }}
       test: ${{ steps.sdk.outputs.test }}
+      check_bins: ${{ steps.versions.outputs.check_bins }}
+      platforms: ${{ steps.versions.outputs.platforms }}
       superkit: ${{ steps.versions.outputs.superkit }}
       superkit_sha256: ${{ steps.versions.outputs.superkit_sha256 }}
     steps:
@@ -52,7 +54,7 @@ jobs:
           omp=$(gh release view --repo can1357/oh-my-pi --json tagName --jq .tagName)
           options=()
           if [[ $GITHUB_REF_TYPE != tag ]]; then options+=(--update); fi
-          bun --no-env-file scripts/omp-sdk.ts "$omp" "${options[@]}"
+          env -u GH_TOKEN bun --no-env-file scripts/omp-sdk.ts "$omp" "${options[@]}"
           echo "omp=$omp" >> "$GITHUB_OUTPUT"
           if ! git diff --quiet -- package.json bun.lock; then
             echo 'changed=true' >> "$GITHUB_OUTPUT"
@@ -79,27 +81,43 @@ jobs:
             package.json
             bun.lock
           if-no-files-found: error
-      - name: Pin Superkit for source and package verification
-        if: steps.sdk.outputs.test == 'true'
+      - name: Select Rust lanes and pin Superkit for source and package verification
         id: versions
+        if: steps.sdk.outputs.test == 'true'
         env:
-          OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
+          bash scripts/ci-native.sh &
+          native=$!
+          trap 'wait "$native"' EXIT
+          export -n GH_TOKEN
           bun install --frozen-lockfile --ignore-scripts
-          release=$(bun --no-env-file scripts/prepare-super.ts --release)
+          release=$(OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN="$GH_TOKEN" bun --no-env-file scripts/prepare-super.ts --release)
+          # Only the native selector writes step outputs until it has finished.
+          trap - EXIT
+          wait "$native"
           superkit=$(jq -er .tag <<< "$release")
           digest=$(jq -er .sha256 <<< "$release")
           printf 'superkit=%s\nsuperkit_sha256=%s\n' "$superkit" "$digest" >> "$GITHUB_OUTPUT"
 
   test:
-    name: Essential tests
+    name: ${{ matrix.lane == 'source' && 'Essential tests' || 'Normal Rust binaries' }}
     needs: prepare
     if: needs.prepare.outputs.test == 'true'
+    # Keep production features out of the test build and its Cargo target lock.
+    # Downstream jobs still require every selected lane to succeed.
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(needs.prepare.outputs.check_bins == 'true' && '["source","bins"]' || '["source"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      OMP_CI_TEST_PROFILE: ${{ github.ref_type != 'tag' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -109,10 +127,12 @@ jobs:
         with:
           name: omp-sdk
       - uses: oven-sh/setup-bun@v2
+        if: matrix.lane == 'source'
         with:
           bun-version-file: package.json
       - name: Select Rust toolchain and check CMake
         run: |
+          rustup set profile minimal
           rustup default "$RUST_VERSION"
           cmake --version
       - name: Reuse Rust test dependencies
@@ -121,18 +141,70 @@ jobs:
           workspaces: |
             host-owner
             gateway
-          shared-key: source-test-nodebug-${{ hashFiles('scripts/build-host-owner.ts', '.cargo/config.toml') }}
-          env-vars: ImageOS ImageVersion
+          shared-key: ${{ matrix.lane == 'source' && 'source-dev-test' || 'source-check-bins' }}
+          env-vars: ImageOS
           cache-bin: "false"
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # The --all-targets test build also enables dev-dependency features.
+      - name: Check normal binaries without test features
+        if: matrix.lane == 'bins'
+        run: |
+          cargo check --locked --bins --manifest-path host-owner/Cargo.toml
+          cargo check --locked --bins --manifest-path gateway/Cargo.toml
+      - name: Select test cache keys
+        if: matrix.lane == 'source'
+        run: |
+          echo "TIMING_KEY=bun-timings-v1-$(date -u +%F)" >> "$GITHUB_ENV"
+          echo "INCREMENTAL_KEY=rust-incr-${RUNNER_OS}-${RUNNER_ARCH}-${RUST_VERSION}-$(date -u +%G-%V)" >> "$GITHUB_ENV"
+      # rust-cache prunes incremental state. Restore it separately and let rustc
+      # validate each query; never select cached binaries or skip Cargo.
+      - name: Restore workspace compiler state
+        if: matrix.lane == 'source' && github.ref_type != 'tag'
+        id: incremental
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            host-owner/target/debug/incremental
+            gateway/target/debug/incremental
+          key: ${{ env.INCREMENTAL_KEY }}
+          restore-keys: rust-incr-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
+      - name: Restore recent Bun test durations
+        if: matrix.lane == 'source'
+        id: timings
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/bun-timings.json
+          key: ${{ env.TIMING_KEY }}
+          restore-keys: bun-timings-v1-
       - name: Test the selected OMP and Superkit pair
+        if: matrix.lane == 'source'
         env:
+          CARGO_INCREMENTAL: ${{ (steps.incremental.outputs.cache-matched-key != '' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+          OMP_CI_TIMINGS: ${{ runner.temp }}/bun-timings.json
           OMP_TAG: ${{ needs.prepare.outputs.omp }}
           OMP_SUPERAGENT_SUPERKIT_TEST_TAG: ${{ needs.prepare.outputs.superkit }}
           OMP_SUPERAGENT_SUPERKIT_TEST_SHA256: ${{ needs.prepare.outputs.superkit_sha256 }}
           OMP_SUPERAGENT_SUPERKIT_GITHUB_TOKEN: ${{ github.token }}
         run: |
           bash scripts/test-omp.sh "$OMP_TAG"
+      - name: Save successful main compiler state once per week
+        if: >-
+          matrix.lane == 'source' && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          steps.incremental.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            host-owner/target/debug/incremental
+            gateway/target/debug/incremental
+          key: ${{ env.INCREMENTAL_KEY }}
+      - name: Save successful main Bun test durations once per day
+        if: >-
+          matrix.lane == 'source' && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          steps.timings.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/bun-timings.json
+          key: ${{ env.TIMING_KEY }}
 
   sync-sdk:
     name: Commit the verified OMP SDK
@@ -166,27 +238,57 @@ jobs:
 
   build-native:
     name: Build Host owner and Gateway (${{ matrix.platform }})
-    if: github.ref_type == 'tag'
+    if: >-
+      github.ref_type == 'tag' ||
+      (github.ref == 'refs/heads/main' && needs.prepare.outputs.platforms != '' && needs.prepare.outputs.platforms != '[]')
     needs: prepare
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-24.04, platform: linux-x64 }
-          - { os: ubuntu-24.04-arm, platform: linux-arm64 }
-          - { os: macos-15-intel, platform: darwin-x64 }
-          - { os: macos-15, platform: darwin-arm64 }
-    runs-on: ${{ matrix.os }}
+        platform: ${{ fromJSON(needs.prepare.outputs.platforms) }}
+    runs-on: ${{ matrix.platform == 'linux-x64' && 'ubuntu-24.04' || matrix.platform == 'linux-arm64' && 'ubuntu-24.04-arm' || 'macos-15' }}
     timeout-minutes: 30
+    env:
+      RELEASE_WORKSPACES: |
+        host-owner -> target/package
+        gateway -> target/package
     steps:
       - uses: actions/checkout@v4
+      - name: Select the Rust toolchain for the cache key
+        run: |
+          rustup set profile minimal
+          rustup default "$RUST_VERSION"
+          echo "RELEASE_KEY=release-$RUST_VERSION-${{ matrix.platform }}" >> "$GITHUB_ENV"
+      # On main, skip an exact hit without downloading it. A partial hit
+      # still needs a real restore before Cargo builds the changed crates.
+      - name: Check for an exact release cache on main
+        id: probe
+        if: github.ref == 'refs/heads/main'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ env.RELEASE_WORKSPACES }}
+          shared-key: ${{ env.RELEASE_KEY }}
+          env-vars: ImageOS
+          cache-bin: "false"
+          lookup-only: "true"
+          save-if: "false"
+      - name: Restore release dependencies for ${{ matrix.platform }}
+        if: github.ref_type == 'tag' || steps.probe.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ env.RELEASE_WORKSPACES }}
+          shared-key: ${{ env.RELEASE_KEY }}
+          env-vars: ImageOS
+          cache-bin: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: oven-sh/setup-bun@v2
+        if: github.ref_type == 'tag' || steps.probe.outputs.cache-hit != 'true'
         with:
           bun-version-file: package.json
       - name: Install the Rust target and copyright notices
+        if: github.ref_type == 'tag' || steps.probe.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          rustup default "$RUST_VERSION"
           rustup component add rust-docs
           if [[ "$RUNNER_OS" == Linux ]]; then
             rustup target add "$(uname -m)-unknown-linux-musl"
@@ -195,6 +297,7 @@ jobs:
           fi
           cmake --version
       - name: Build and stage native artifacts with notices
+        if: github.ref_type == 'tag' || steps.probe.outputs.cache-hit != 'true'
         shell: bash
         env:
           NATIVE_PLATFORM: ${{ matrix.platform }}
@@ -226,11 +329,13 @@ jobs:
           [[ "$status" == 1 && "$output" == *'Usage: omp-host-owner <absolute owner.json>'* ]]
           output=$("$gateway" --help)
           [[ "$output" == *'omp-gateway (managed by omp-sa)'* && "$output" == *'launch --config FILE'* ]]
+          if [[ $GITHUB_REF_TYPE != tag ]]; then exit 0; fi
           # Actions artifacts do not preserve mode bits by themselves.
           tar -czf "$RUNNER_TEMP/native-$NATIVE_PLATFORM.tar.gz" \
             "$owner" "host-owner/bin/notices/$NATIVE_PLATFORM" \
             "$gateway" "gateway/bin/notices/$NATIVE_PLATFORM"
       - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
         with:
           name: native-${{ matrix.platform }}
           path: ${{ runner.temp }}/native-${{ matrix.platform }}.tar.gz
@@ -239,7 +344,8 @@ jobs:
 
   package:
     name: Package and verify release
-    needs: [prepare, test, build-native]
+    if: github.ref_type == 'tag'
+    needs: [prepare, build-native]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -252,9 +358,9 @@ jobs:
           pattern: native-*
           path: ${{ runner.temp }}/native-builds
           merge-multiple: true
-      - name: Assemble all four targets
+      - name: Assemble the three release targets
         run: |
-          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+          for platform in darwin-arm64 linux-arm64 linux-x64; do
             tar -xzf "$RUNNER_TEMP/native-builds/native-$platform.tar.gz"
           done
       - name: Check and package both distributions

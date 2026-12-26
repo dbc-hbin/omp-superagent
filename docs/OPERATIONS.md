@@ -2360,10 +2360,10 @@ Bun·Rust·CMake·Python 3·OpenSSH 클라이언트/서버·`gh`·curl·shasum�
 인터넷이 필요하다. native fixture는 HOME·설정·인증·루프백 서비스를 격리한다.
 오프라인 검사는 실제 메신저 계정·유료 제공자·테일넷·재부팅 동작의 증거가 아니다.
 
-PR·`main`·브랜치 수동 실행은 Ubuntu 핵심 검사 한 작업만 수행한다. 별도의 주간 중복
-실행은 없다. 릴리스 태그에서만 네 플랫폼의 native 실행 파일을 빌드·기동 확인하고,
-배포 파일을 조립해 Linux npm 설치를 한 번 검사한다. 소스 검사와 패키징은 동일한
-Superkit 태그·다이제스트를 사용하며 GitHub/npm 게시 조건은 유지한다.
+태그가 아닌 CI에서는 Rust 개발 빌드와 테스트가 의존성을 공유한다. 의존성 설치 후 타입 검사,
+네이티브 빌드, Superkit 준비, OMP 다운로드와 검증을 병렬로 실행한다. `main`에서 빌드 입력이
+변경되거나 수동으로 실행하면 릴리스 캐시를 준비한다. 태그에서는 항상 세 플랫폼의 최적화된
+실행 파일을 빌드하고 기동을 확인한 뒤 배포 파일을 조립한다.
 
 개별 수정은 `bun --no-env-file test test/<affected>.test.ts`로 확인한다.
 native 직접 실행에는 `OMP_SUPERAGENT_NATIVE_TEST=1`이 필요하다. 전체 검사는 이 플래그와
@@ -2372,19 +2372,19 @@ setup PTY 검사를 자동으로 활성화한다.
 ### 소스·npm 릴리즈
 
 GitHub 소스 아카이브는 커밋된 소스만 담으며 설치할 때 현재 플랫폼용 Rust Gateway와 Host
-owner를 빌드한다. npm `.tgz`는 네 플랫폼용 실행 파일과 라이선스 고지를 함께 담아 설치
+owner를 빌드한다. npm `.tgz`는 세 플랫폼용 실행 파일과 라이선스 고지를 함께 담아 설치
 머신에서 Rust 빌드를 요구하지 않는다. 실제 실행에는 두 배포 모두 Bun과 별도 설치한 OMP가
 필요하다. 관리형 omp-superkit은 설치 단계에서 준비하며 아카이브에 내장하지 않는다.
 CI·기준판 테스트·릴리즈 스크립트는 소스 checkout 전용이며 npm 패키지에는 포함하지 않는다.
 
 `package.json`의 버전과 `docs/releases/<version>.md`를 준비하고 의도한 변경을 커밋한다.
-[CI의 네이티브 빌드 매트릭스](../.github/workflows/ci.yml)는 각 대상(`darwin-arm64`, `darwin-x64`,
+[CI의 네이티브 빌드 매트릭스](../.github/workflows/ci.yml)는 각 대상(`darwin-arm64`,
 `linux-arm64`, `linux-x64`)에서 `bun run build:native --package`로 두 실행 파일과 고지를
 생성한다. 일반 소스 빌드 도구 외에도 Rust `rust-docs`가 필요하며, Linux의 정적 릴리즈
 바이너리에는 해당 아키텍처의 musl Rust target과 `musl-gcc`가 필요하다.
 패키징 job이 그 출력을 `gateway/bin/`과 `host-owner/bin/`에 모은 뒤
 `bun run release`를 실행한다. 로컬에서 같은 명령으로 패키징하려면 깨끗한 Git checkout과
-동일 커밋에서 빌드한 네 대상의 실행 가능한 바이너리·고지가 모두 필요하다. 소스 checkout에
+동일 커밋에서 빌드한 세 대상의 실행 가능한 바이너리·고지가 모두 필요하다. 소스 checkout에
 `bun install --frozen-lockfile`만 한 상태는 현재 플랫폼만 준비하므로 이 요건을 충족하지 않는다.
 
 [`scripts/release.ts`](../scripts/release.ts)는 HEAD를 `git archive`로 내보내고
@@ -2392,9 +2392,9 @@ CI·기준판 테스트·릴리즈 스크립트는 소스 checkout 전용이며 
 권한을 확인하며 `dist/omp-superagent-<version>.tar.gz`, `.tgz`와 각각의 `.sha256`을
 만든다. 인자 없는 명령은 게시하지 않는다.
 승인받은 새 버전 태그를 원격에 푸시하면 CI가 해당 실행에 사용할 최신 공식 OMP와 Superkit을 한 번 선택한다.
-Linux/macOS 소스 테스트와 네 플랫폼의 npm 패키지 설치 검증은 같은 Superkit 릴리스를 사용한다.
+Ubuntu 소스 테스트와 OMP가 없는 Linux x64 환경의 npm 설치 검증은 같은 Superkit 태그와 다이제스트를 사용한다.
 과거 npm 릴리즈를 다시 설치하거나 그 버전에서의 제자리 업그레이드를 재현하지는 않는다.
-이 테스트와 네 플랫폼에서 OMP 없이 현재 npm 패키지를 새로 설치하는 검증이 모두 통과하면
+이 검증이 모두 통과하면
 `bun run release --publish`로 **검증한 배포 파일을 다시 빌드하지 않고** GitHub Release에 게시한다.
 이어 별도 npm job이 그 릴리즈의 동일한
 `.tgz`를 내려받아 SHA-256을 확인하고 GitHub Actions OIDC로 npm에 게시한다.

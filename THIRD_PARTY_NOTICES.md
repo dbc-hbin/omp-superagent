@@ -26,7 +26,7 @@ independent implementation; no Cataly code or assets are included.
 
 ## Native Host owner and Gateway
 
-The npm package ships `omp-host-owner` and `omp-gateway` for macOS and Linux
+The npm package ships `omp-host-owner` and `omp-gateway` for macOS (arm64) and Linux
 (x64 and arm64). Preserve the matching notice directory when redistributing a
 binary: `host-owner/bin/notices/<platform>-<arch>/` or
 `gateway/bin/notices/<platform>-<arch>/`.

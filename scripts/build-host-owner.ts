@@ -8,7 +8,6 @@ const nativePackages = [
   { directory: "host-owner", binary: "omp-host-owner" },
   { directory: "gateway", binary: "omp-gateway" },
 ] as const;
-const platform = `${process.platform}-${process.arch}`;
 
 class NativeBuildError extends Error {
   override readonly name = "NativeBuildError";
@@ -176,10 +175,12 @@ async function stageNotices(directory: string, manifest: string, { cargo, target
 const flags = process.argv.slice(2);
 const isPackage = flags.includes("--package");
 const isInstall = flags.includes("--install");
-if (flags.some(flag => flag !== "--owner" && flag !== "--package" && flag !== "--install") ||
-    new Set(flags).size !== flags.length || (isPackage && isInstall)) {
-  throw new NativeBuildError("Usage: bun run build:native [--package|--install] (or build:owner for just the Host owner)");
+const isTest = flags.includes("--ci");
+if (flags.some(flag => !["--owner", "--package", "--install", "--ci"].includes(flag)) ||
+    new Set(flags).size !== flags.length || [isPackage, isInstall, isTest].filter(Boolean).length > 1) {
+  throw new NativeBuildError("Usage: bun run build:native [--package|--install|--ci] (or build:owner for just the Host owner)");
 }
+const platform = `${process.platform}-${process.arch}`;
 if ((process.platform !== "darwin" && process.platform !== "linux") ||
     (process.arch !== "x64" && process.arch !== "arm64")) {
   throw new NativeBuildError(`Superagent native executables are not supported on ${platform}`);
@@ -192,7 +193,8 @@ const packages = (flags.includes("--owner") ? nativePackages.slice(0, 1) : nativ
     manifest: join(dir, "Cargo.toml"),
     // Build scripts may cache link-search paths between invocations. Release
     // builds must not reuse artifacts from the developer's normal environment.
-    targetDir: isPackage ? join(dir, "target", "package") : join(dir, "target"),
+    targetDir: isPackage ? join(dir, "target", "package")
+      : isTest && process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(dir, "target"),
     binDir: join(dir, "bin"),
     executable: `${pkg.binary}-${platform}`,
   };
@@ -227,7 +229,8 @@ if (isInstall && manifests.every(exists => !exists)) {
   const musl = staticLinux ? Bun.which("musl-gcc") : undefined;
   if (staticLinux && !musl) throw new NativeBuildError("Packaging on Linux requires musl-gcc (Ubuntu: musl-tools)");
   const cargoTarget = target.replaceAll("-", "_");
-  for (const pkg of packages) {
+  const parallel = isTest && packages.length > 1 && !process.env.CARGO_TARGET_DIR && !process.env.CARGO_BUILD_JOBS;
+  const build = async (pkg: typeof packages[number]) => {
     const isGateway = pkg.directory === "gateway";
     const gatewayMac = isGateway && process.platform === "darwin";
     const cmake = isGateway ? Bun.which("cmake") : undefined;
@@ -246,9 +249,12 @@ if (isInstall && manifests.every(exists => !exists)) {
       ...(gatewayMac && isPackage && cmake && { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", RUSTC: rustc, CMAKE: cmake }),
       ...(musl && { [`CC_${cargoTarget}`]: musl, [`CARGO_TARGET_${cargoTarget.toUpperCase()}_LINKER`]: musl }),
     };
+    // Resolve dev-dependency features (notably Tokio) with the binaries and fixture examples.
     const child = Bun.spawn([
-      cargo, "build", "--release", "--locked", "--manifest-path", pkg.manifest,
-      "--target-dir", pkg.targetDir, "--target", target, "--bin", pkg.binary,
+      cargo, "build", "--locked", "--manifest-path", pkg.manifest, "--target-dir", pkg.targetDir,
+      // The smaller owner can overlap the Gateway without starting a second full CPU pool.
+      ...(parallel && !isGateway ? ["--jobs=1"] : []),
+      ...(isTest ? ["--all-targets"] : ["--release", "--target", target, "--bin", pkg.binary]),
     ], { cwd: root, env, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
     const code = await child.exited;
     if (code !== 0) throw new NativeBuildError(`Locked ${pkg.binary} build for ${target} failed (${code})`);
@@ -256,7 +262,8 @@ if (isInstall && manifests.every(exists => !exists)) {
     // Do not overwrite a mapped executable in place (ETXTBSY on Linux).
     await using stage = await mkdtempDisposable(join(pkg.targetDir, ".install-"));
     const staged = join(stage.path, pkg.executable);
-    await copyFile(join(pkg.targetDir, target, "release", pkg.binary), staged);
+    const output = isTest ? join(pkg.targetDir, "debug") : join(pkg.targetDir, target, "release");
+    await copyFile(join(output, pkg.binary), staged);
     await chmod(staged, 0o755);
     const noticesDir = join(pkg.binDir, "notices");
     const notices = join(noticesDir, platform);
@@ -273,5 +280,7 @@ if (isInstall && manifests.every(exists => !exists)) {
     await mkdir(pkg.binDir, { recursive: true });
     await rename(staged, join(pkg.binDir, pkg.executable));
     console.log(`Staged ${pkg.directory}/bin/${pkg.executable}`);
-  }
+  };
+  if (parallel) await Promise.all(packages.map(build));
+  else for (const pkg of packages) await build(pkg);
 }

@@ -2900,11 +2900,11 @@ authentication and loopback services. `OMP_TEST_NATIVES_DIR` can select a truste
 absolute extracted-binary cache; otherwise the gate removes its temporary cache.
 Offline checks do not establish live messenger, paid-provider, tailnet or reboot behavior.
 
-PRs, `main` and manual branch runs execute one Ubuntu source-test job. There is no
-weekly duplicate run. Release tags additionally build and smoke-test both native
-executables for all four supported platforms, then assemble the distributions and
-run one Linux npm installation check. Packaging uses the same Superkit tag and digest
-selected by the source-test job. GitHub/npm publication retains its tag checks.
+Non-tag CI runs share Cargo's dev and test dependencies. After dependency installation,
+type checking, native compilation, Superkit preparation and the verified OMP download run
+in parallel. Changes to native build inputs and manual runs on `main` warm the release
+caches. Tags always build and smoke-test both optimized binaries on all three platforms,
+then assemble both distributions and check a fresh Linux x64 npm installation without OMP.
 
 For a focused edit, run `bun --no-env-file test test/<affected>.test.ts`.
 Direct native tests require `OMP_SUPERAGENT_NATIVE_TEST=1`; the complete gate sets
@@ -2914,7 +2914,7 @@ that flag and enables the setup PTY check itself.
 
 GitHub source archives contain only committed source and build the Rust Gateway and Host
 owner for the current platform at installation time. The npm `.tgz` includes executables
-and license notices for all four platforms, so the installation machine does not need to
+and license notices for all three platforms, so the installation machine does not need to
 build Rust code. Both distributions require Bun and use your installed OMP at runtime.
 Managed omp-superkit is prepared during installation and is not bundled in the archives.
 CI, baseline tests, and release scripts are only available in the source checkout, not in
@@ -2922,13 +2922,13 @@ the npm package.
 
 Set the version in `package.json`, prepare `docs/releases/<version>.md`, and commit the
 intended changes. The [CI native build matrix](../.github/workflows/ci.yml) runs
-`bun run build:native --package` on each target (`darwin-arm64`, `darwin-x64`, `linux-arm64`,
+`bun run build:native --package` on each target (`darwin-arm64`, `linux-arm64`,
 and `linux-x64`) to produce the two executables and notices. In addition to the usual source
 build tools, this requires Rust `rust-docs`. Static Linux release binaries require the musl
 Rust target for the corresponding architecture and `musl-gcc`. The packaging job collects
 the outputs in `gateway/bin/` and `host-owner/bin/` and then runs `bun run release`. To package
 locally with the same command, you need a clean Git checkout and executable binaries and
-notices for all four targets, all built from the same commit. Running only
+notices for all three targets, all built from the same commit. Running only
 `bun install --frozen-lockfile` in a source checkout prepares the current platform, so it
 does not meet this requirement.
 
@@ -2939,9 +2939,8 @@ and `dist/omp-superagent-<version>.tgz`, plus a `.sha256` for each. The command 
 does not publish anything.
 
 After an approved new version tag is pushed to the remote, CI selects the latest
-official OMP and Superkit releases once for that run. The Linux and macOS source
-tests and the fresh npm package installs without OMP on all four platforms must pass
-with that Superkit release. CI does not install a historical npm predecessor
+official OMP and Superkit releases once for that run. The Ubuntu source tests and the Linux x64 npm
+installation check must pass with the same Superkit tag and digest. CI does not install a historical npm predecessor
 or replay an in-place npm upgrade. CI then runs `bun run release --publish` to publish
 **the verified artifacts without rebuilding them** to GitHub Releases. A separate npm job
 downloads the same `.tgz` from that release, verifies

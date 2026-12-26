@@ -35,7 +35,7 @@ const directory = join(root, "dist");
 await mkdir(directory, { recursive: true });
 const sourceFilename = `${name}-${version}.tar.gz`;
 const packageFilename = `${name}-${version}.tgz`;
-const nativePlatforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"] as const;
+const nativePlatforms = ["darwin-arm64", "linux-arm64", "linux-x64"] as const;
 const nativePackages = [
   { directory: "host-owner", binary: "omp-host-owner" },
   { directory: "gateway", binary: "omp-gateway" },
@@ -78,7 +78,11 @@ if (mode === undefined) {
   const files = (await run(["tar", "-tzf", npmArchive])).split("\n");
   for (const pkg of nativePackages) {
     const prefix = `package/${pkg.directory}/`;
-    if (files.some(file => file.startsWith(prefix) && file !== prefix && !file.startsWith(`${prefix}bin/`))) {
+    const bin = prefix + "bin/";
+    const payloads = nativePlatforms.map(platform => bin + pkg.binary + "-" + platform);
+    const notices = nativePlatforms.map(platform => bin + "notices/" + platform + "/");
+    if (files.some(file => file.startsWith(prefix) && file !== prefix && file !== bin && file !== bin + "notices/"
+      && !payloads.includes(file) && !notices.some(path => file.startsWith(path)))) {
       throw new Error(`Unexpected ${pkg.directory} build or source data in the npm tarball`);
     }
   }
