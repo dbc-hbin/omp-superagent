@@ -97,7 +97,7 @@ impl From<ApiError> for EffectError {
 pub(super) struct Api {
     token: String,
     http: Client,
-    worker: tokio::sync::Mutex<Option<crate::sdk::Client>>,
+    pub(super) worker: crate::sdk::Worker,
     test_root: Option<String>,
 }
 
@@ -129,11 +129,7 @@ impl Api {
     }
 
     pub(super) async fn sdk(&self) -> Result<crate::sdk::Client, ApiError> {
-        let mut worker = self.worker.lock().await;
-        if let Some(client) = worker.as_ref() { return Ok(client.clone()); }
-        let client = self.open_sdk().await?;
-        *worker = Some(client.clone());
-        Ok(client)
+        self.worker.get_or_start(self.open_sdk()).await
     }
 
     async fn open_sdk(&self) -> Result<crate::sdk::Client, ApiError> {
@@ -143,14 +139,7 @@ impl Api {
     }
 
     pub(super) async fn replace_sdk(&self) -> Result<(), ApiError> {
-        let mut worker = self.worker.lock().await;
-        if let Some(old) = worker.as_ref() { old.close().await; }
-        *worker = Some(self.open_sdk().await?);
-        Ok(())
-    }
-
-    pub(super) async fn close(&self) {
-        if let Some(worker) = self.worker.lock().await.take() { worker.close().await; }
+        self.worker.replace(self.open_sdk()).await
     }
 
     pub async fn call<T: DeserializeOwned>(&self, method: &'static str, body: &Value) -> Result<T, ApiError> {

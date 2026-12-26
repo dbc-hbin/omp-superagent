@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
+import { stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 
 export class OutcomeError extends Error {
   constructor(readonly outcome: Record<string, unknown>) { super("Messenger SDK operation failed"); }
@@ -29,7 +30,7 @@ export async function serve<Config, Methods>(factory: (config: Config, peer: Pee
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   let next = 0;
   let driver: Driver<Methods> | undefined;
-  const emit = (value: unknown) => process.stdout.write(JSON.stringify(value) + "\n");
+  const emit = (value: unknown) => process.stdout.write(stringifyJsonLine(value) + "\n");
   const peer: Peer = {
     emit,
     request(method, body, signal) {

@@ -19,6 +19,31 @@ use tokio_util::task::AbortOnDropHandle;
 const LIMIT: usize = 24 * 1024 * 1024;
 type Pending = Arc<SyncMutex<HashMap<u64, oneshot::Sender<Value>>>>;
 
+/// One SDK child per adapter. Poll the platform's launch future only while holding the slot.
+#[derive(Default)]
+pub(crate) struct Worker(Mutex<Option<Client>>);
+
+impl Worker {
+    pub(crate) async fn get_or_start<E>(&self, open: impl Future<Output = Result<Client, E>>) -> Result<Client, E> {
+        let mut worker = self.0.lock().await;
+        if let Some(client) = worker.as_ref() { return Ok(client.clone()); }
+        let client = open.await?;
+        *worker = Some(client.clone());
+        Ok(client)
+    }
+
+    pub(crate) async fn replace<E>(&self, open: impl Future<Output = Result<Client, E>>) -> Result<(), E> {
+        let mut worker = self.0.lock().await;
+        if let Some(old) = worker.as_ref() { old.close().await; }
+        *worker = Some(open.await?);
+        Ok(())
+    }
+
+    pub(crate) async fn close(&self) {
+        if let Some(client) = self.0.lock().await.take() { client.close().await; }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Client(Arc<Inner>);
 

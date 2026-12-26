@@ -49,16 +49,11 @@ async fn sdk_stop_during_uncommitted_batch_does_not_ack_or_remove_a_webhook() ->
 
 #[tokio::test]
 async fn sdk_child_exit_resumes_the_committed_cursor_and_admits_new_input_once() -> Result<()> {
-    let mut fixture = Fixture::start().await?;
-    fixture.hub.stop().await?;
     let mut captured = None;
-    let hub = Hub::with_factory(&json!({"telegram":{}}), fixture.store.clone(), |_, _, context| {
-        let adapter = Telegram::test_instance(context, &fixture.base)?;
+    let mut fixture = Fixture::start_prepared(&json!({"telegram":{}}), |adapter| {
         captured = Some(adapter.core.clone());
-        Ok(Box::new(adapter))
-    })?;
-    hub.start().await?;
-    fixture.hub = hub;
+        Ok(())
+    }).await?;
     let core = captured.context("fixture Telegram core")?;
     let original = core.api.sdk().await.map_err(|_| anyhow::anyhow!("original SDK"))?;
     fixture.hub.ready.send_replace(true);
@@ -89,11 +84,10 @@ async fn sdk_child_exit_resumes_the_committed_cursor_and_admits_new_input_once()
 
 #[tokio::test]
 async fn poll_and_admission_failures_replay_the_same_cursor_once_after_restart() -> Result<()> {
-    let mut fixture = Fixture::start().await?;
-    fixture.hub.stop().await?;
-    fixture.store.set_meta("telegram:900:offset", "8")?;
-    fixture.store.set_meta("telegram:900:observed-at", &crate::store::now()?.to_string())?;
-    fixture.hub = test_hub(&fixture.store, &fixture.base).await?;
+    let mut fixture = Fixture::start_prepared(&json!({"telegram":{}}), |adapter| {
+        adapter.core.ctx.set_meta("telegram:900:offset", "8")?;
+        adapter.core.ctx.set_meta("telegram:900:observed-at", &crate::store::now()?.to_string())
+    }).await?;
     fixture.hub.ready.send_replace(true);
     let (first, reply) = fixture.poll().await?;
     assert_eq!(first["offset"], 8);
@@ -138,10 +132,9 @@ async fn poll_and_admission_failures_replay_the_same_cursor_once_after_restart()
 
 #[tokio::test]
 async fn a_live_poll_expires_its_cursor_and_deduplicates_the_lower_update_sequence() -> Result<()> {
-    let mut fixture = Fixture::start().await?;
-    fixture.hub.stop().await?;
-    fixture.store.set_meta("telegram:900:offset", "900001")?;
-    fixture.hub = test_hub(&fixture.store, &fixture.base).await?;
+    let mut fixture = Fixture::start_prepared(&json!({"telegram":{}}), |adapter| {
+        adapter.core.ctx.set_meta("telegram:900:offset", "900001")
+    }).await?;
     fixture.hub.ready.send_replace(true);
     let (unaged, reply) = fixture.poll().await?;
     assert!(unaged.get("offset").is_none());

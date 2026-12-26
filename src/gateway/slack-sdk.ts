@@ -173,7 +173,7 @@ function driver(config: { bot: string; app?: string; team?: string; testRoot?: s
         if (error instanceof WebAPIPlatformError && /^[a-z_]{1,64}$/.test(error.data.error)) {
           throw new OutcomeError({ kind: "platform", code: error.data.error });
         }
-        throw new OutcomeError({ kind: "transport" });
+        throw error;
       }
     },
   };

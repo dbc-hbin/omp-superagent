@@ -115,15 +115,12 @@ function driver(config: { token: string; testRoot?: string | null }, peer: Peer)
         if (method === "stop") { await close(); return null; }
         throw new Error("Unsupported Telegram SDK operation");
       } catch (error) {
-        if (error instanceof OutcomeError) throw error;
-        if (error instanceof GrammyError) {
-          const retry = (error.parameters.retry_after ?? -1) * 1000;
-          throw new OutcomeError({ kind: "platform", code: error.error_code,
-            retryAfterMs: error.error_code === 429 && Number.isSafeInteger(retry) && retry >= 0 ? retry : null,
-            edit: error.error_code === 400 && error.description?.includes("message is not modified") ? "unchanged" :
-              error.error_code === 400 && error.description?.includes("message to edit not found") ? "missing" : null });
-        }
-        throw new OutcomeError({ kind: "transport" });
+        if (!(error instanceof GrammyError)) throw error;
+        const retry = (error.parameters.retry_after ?? -1) * 1000;
+        throw new OutcomeError({ kind: "platform", code: error.error_code,
+          retryAfterMs: error.error_code === 429 && Number.isSafeInteger(retry) && retry >= 0 ? retry : null,
+          edit: error.error_code === 400 && error.description?.includes("message is not modified") ? "unchanged" :
+            error.error_code === 400 && error.description?.includes("message to edit not found") ? "missing" : null });
       }
     },
   };

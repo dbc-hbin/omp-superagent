@@ -31,6 +31,22 @@ pub(super) async fn assert_checkpoint(socket: &mut FixtureSocket, sequence: u64)
 
 #[tokio::test]
 async fn sustained_rest_outage_recovers_without_reconnecting_or_skipping_queued_input() {
+    async fn during_backoff<T>(wait: impl Future<Output = T>) -> T {
+        tokio::pin!(wait);
+        loop {
+            tokio::select! {
+                result = &mut wait => return result,
+                _ = time::sleep(Duration::from_millis(20)) => {
+                    // The fixture observes a GET before the client reads its 503.
+                    // Step the clock between real I/O windows, never while awaiting TCP.
+                    time::pause();
+                    time::advance(Duration::from_millis(500)).await;
+                    time::resume();
+                }
+            }
+        }
+    }
+
     let temporary = Temp::new();
     let store = Arc::new(Store::open(&temporary.0).unwrap());
     let (hub, ws, mut observed, _, server, responses, _) =
@@ -41,7 +57,7 @@ async fn sustained_rest_outage_recovers_without_reconnecting_or_skipping_queued_
     received(&mut observed, REFERENCE).await;
     dispatch(&mut socket, 4, "MESSAGE_CREATE", mention("203", "<@71> next work")).await;
     for attempt in 2..=7 {
-        let (path, _) = time::timeout(Duration::from_secs(15), observed.recv())
+        let (path, _) = during_backoff(time::timeout(Duration::from_secs(15), observed.recv()))
             .await.unwrap_or_else(|_| panic!("REST lookup stopped retrying at attempt {attempt}"))
             .unwrap();
         assert_eq!(path, REFERENCE);
@@ -49,7 +65,7 @@ async fn sustained_rest_outage_recovers_without_reconnecting_or_skipping_queued_
     assert_checkpoint(&mut socket, 4).await;
     assert_eq!(store.pending().unwrap(), 0);
     respond(&responses, REFERENCE, StatusCode::OK, bot_message());
-    time::timeout(Duration::from_secs(25), hub.changed.notified()).await.unwrap();
+    during_backoff(time::timeout(Duration::from_secs(25), hub.changed.notified())).await.unwrap();
     assert_eq!(event(&hub, &store).await["input"]["messageId"], "202");
     assert_eq!(event(&hub, &store).await["input"]["messageId"], "203");
     assert!(journal(&temporary).is_empty());

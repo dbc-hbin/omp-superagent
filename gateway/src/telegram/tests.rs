@@ -193,6 +193,10 @@ impl Fixture {
     }
 
     async fn start_with(config: &Value) -> Result<Self> {
+        Self::start_prepared(config, |_| Ok(())).await
+    }
+
+    async fn start_prepared(config: &Value, prepare: impl FnMut(&Telegram) -> Result<()>) -> Result<Self> {
         let scratch = Scratch::new()?;
         let store = Arc::new(Store::open(&scratch.0)?);
         let (tx, calls) = mpsc::channel(4);
@@ -224,7 +228,7 @@ impl Fixture {
                 .await
                 .expect("Telegram fixture HTTP server");
         });
-        let hub = test_hub_with(&store, &base, config).await?;
+        let hub = test_hub_with(&store, &base, config, prepare).await?;
         Ok(Self {
             hub,
             store,
@@ -284,16 +288,23 @@ impl Fixture {
 }
 
 async fn test_hub(store: &Arc<Store>, base: &str) -> Result<Arc<Hub>> {
-    test_hub_with(store, base, &json!({"telegram":{}})).await
+    test_hub_with(store, base, &json!({"telegram":{}}), |_| Ok(())).await
 }
 
-async fn test_hub_with(store: &Arc<Store>, base: &str, config: &Value) -> Result<Arc<Hub>> {
+async fn test_hub_with(
+    store: &Arc<Store>,
+    base: &str,
+    config: &Value,
+    mut prepare: impl FnMut(&Telegram) -> Result<()>,
+) -> Result<Arc<Hub>> {
     let hub = Hub::with_factory(
         config,
         store.clone(),
         |platform, _, ctx| {
             ensure!(platform == "telegram");
-            Ok(Box::new(Telegram::test_instance(ctx, base)?))
+            let adapter = Telegram::test_instance(ctx, base)?;
+            prepare(&adapter)?;
+            Ok(Box::new(adapter))
         },
     )?;
     hub.start().await?;

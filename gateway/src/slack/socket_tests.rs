@@ -524,18 +524,31 @@ async fn real_socket_waits_for_ready_and_sqlite_then_acks_exact_delivery() {
 
 #[tokio::test]
 async fn startup_and_reconnect_require_fresh_matching_slack_hello() {
+    // Keep polling tungstenite to send its automatic close reply before the SDK's watchdog.
+    async fn finish_close(mut peer: Peer) {
+        timeout(LIMIT, async {
+            while let Some(frame) = peer.next().await {
+                frame.expect("Socket Mode close handshake");
+            }
+        })
+        .await
+        .expect("Socket Mode close deadline");
+    }
+
     let bad = Fixture::new().await;
-    let (_peer, result) = bad.start("AOTHER").await;
+    let fixture = Fixture::new().await;
+    let foreign = timeout(LIMIT, async {
+        tokio::join!(bad.hub.start(), async { finish_close(bad.accept("AOTHER").await).await })
+    });
+    let (rejected, (mut peer, started)) = tokio::join!(foreign, fixture.start("ALOCAL"));
+    let (rejected, ()) = rejected.expect("fixture app handshake");
     assert!(
-        result
+        rejected
             .expect_err("foreign application must not start")
             .to_string()
             .contains("does not match")
     );
-
-    let fixture = Fixture::new().await;
-    let (mut peer, result) = fixture.start("ALOCAL").await;
-    result.expect("matching app starts");
+    started.expect("matching app starts");
     fixture.hub.ready.send(true).expect("open native readiness");
     peer.close(None)
         .await
@@ -543,12 +556,13 @@ async fn startup_and_reconnect_require_fresh_matching_slack_hello() {
     let mut replacement = timeout(Duration::from_secs(10), fixture.accept("AOTHER"))
         .await
         .expect("replacement socket");
-    assert!(
-        timeout(LIMIT, replacement.next())
-            .await
-            .expect("foreign connection closed")
-            .is_none_or(|frame| !matches!(frame, Ok(Message::Text(_))))
-    );
+    let frame = timeout(LIMIT, replacement.next())
+        .await
+        .expect("foreign connection closed");
+    assert!(frame.as_ref().is_none_or(|frame| !matches!(frame, Ok(Message::Text(_)))));
+    if matches!(frame, Some(Ok(Message::Close(_)))) {
+        finish_close(replacement).await;
+    }
     assert!(fixture.store.next(None).expect("inspect ingress").is_none());
     let mut restored = timeout(Duration::from_secs(10), fixture.accept("ALOCAL"))
         .await
@@ -565,7 +579,8 @@ async fn startup_and_reconnect_require_fresh_matching_slack_hello() {
     assert_eq!(row.event["historyPlatform"], "slack");
     assert!(row.event["historyBeforeUs"].as_i64().is_some());
     assert_eq!(fixture.store.pending().expect("inspect pending ingress"), 2);
-    fixture.hub.stop().await.expect("stop Slack adapter");
+    let (stopped, ()) = tokio::join!(fixture.hub.stop(), finish_close(restored));
+    stopped.expect("stop Slack adapter");
 }
 
 #[path = "ingress_parity_tests.rs"]

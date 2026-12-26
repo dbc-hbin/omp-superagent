@@ -14,7 +14,7 @@ use super::wire::{Route, slack_id};
 pub(super) struct Api {
     client: Client,
     credentials: Arc<Credentials>,
-    worker: Arc<tokio::sync::Mutex<Option<crate::sdk::Client>>>,
+    pub(super) worker: Arc<crate::sdk::Worker>,
     #[cfg(test)]
     local: Option<Url>,
 }
@@ -169,11 +169,7 @@ impl Api {
     }
 
     pub(super) async fn sdk(&self) -> Result<crate::sdk::Client, ApiError> {
-        let mut worker = self.worker.lock().await;
-        if let Some(client) = worker.as_ref() { return Ok(client.clone()); }
-        let client = self.open_sdk().await?;
-        *worker = Some(client.clone());
-        Ok(client)
+        self.worker.get_or_start(self.open_sdk()).await
     }
 
     async fn open_sdk(&self) -> Result<crate::sdk::Client, ApiError> {
@@ -185,16 +181,7 @@ impl Api {
     }
 
     pub(super) async fn replace_sdk(&self) -> Result<(), ApiError> {
-        let mut worker = self.worker.lock().await;
-        if let Some(old) = worker.as_ref() { old.close().await; }
-        *worker = Some(self.open_sdk().await?);
-        Ok(())
-    }
-
-    pub(super) async fn close(&self) {
-        if let Some(worker) = self.worker.lock().await.take() {
-            worker.close().await;
-        }
+        self.worker.replace(self.open_sdk()).await
     }
 
     pub(super) fn private_download(&self, url: Url) -> reqwest::RequestBuilder {

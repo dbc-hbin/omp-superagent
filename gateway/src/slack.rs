@@ -157,7 +157,7 @@ impl Adapter for Slack {
         };
         *self.inner.identity.write().await = None;
         self.inner.cards.clear().await;
-        self.inner.api.close().await;
+        self.inner.api.worker.close().await;
         result
     }
 
