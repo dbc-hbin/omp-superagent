@@ -34,6 +34,7 @@ pub(crate) fn allows(kind: &str, frame: &Value) -> bool {
             .keys()
             .all(|key| matches!(key.as_str(), "id" | "type") || keys.contains(&key.as_str()))
     };
+    let model = || model_id(&frame["provider"]) && model_id(&frame["modelId"]);
     match kind {
         "negotiate_protocol" => exact(&["protocolVersion"]) && frame["protocolVersion"] == 2,
         "get_host_admission" => {
@@ -73,17 +74,8 @@ pub(crate) fn allows(kind: &str, frame: &Value) -> bool {
         worker_attachments::COMMAND => worker_attachments::allows(fields, frame),
         "goal" => exact(&["op"]) && matches!(frame["op"].as_str(), Some("pause" | "resume")),
         "cancel_subagent" => exact(&["subagentId"]) && nonempty(&frame["subagentId"]),
-        "set_model" | "set_lane_model" => {
-            exact(&["provider", "modelId"])
-                && model_id(&frame["provider"])
-                && model_id(&frame["modelId"])
-        }
-        "join_lane_model" => {
-            exact(&["sessionId", "runOrdinal", "provider", "modelId"])
-                && join_target(frame)
-                && model_id(&frame["provider"])
-                && model_id(&frame["modelId"])
-        }
+        "set_model" | "set_lane_model" => exact(&["provider", "modelId"]) && model(),
+        "join_lane_model" => exact(&["sessionId", "runOrdinal", "provider", "modelId"]) && join_target(frame) && model(),
         "set_model_preset" => {
             exact(&["name", "preset"])
                 && frame["name"].as_str().is_some_and(role_name)

@@ -1,11 +1,10 @@
-import { createHash } from "node:crypto";
+import { jsonDigest } from "../contracts";
 import { lstatSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { WorkspaceCheck } from "../lane/completion-schema";
 import { proveWorkspace } from "../lane/workspace-proof";
-import { sdkNativeProfilePaths } from "../omp/native-sessions";
 import { startHost } from "../omp/host";
 import { boundWorkspace, checkoutClaimed, enrolledRepo, privateWorkerDirectory, reserveCheckout,
   workerCheckoutIdentity, workerCurrentCheckout, workerDirectoryIdentity, type WorkerCheckoutPin } from "./worker-checkout";
@@ -242,10 +241,10 @@ class WorkerService {
   async open(ref: WorkerLaneRef, launch: WorkerLaunch): Promise<{ pid: number }> {
     const lane = this.#lane(ref);
     const preset = launch.modelPreset;
-    const launchDigest = createHash("sha256").update(JSON.stringify([launch.model, launch.subagentConcurrency,
+    const launchDigest = jsonDigest([launch.model, launch.subagentConcurrency,
       preset?.name, preset?.preset.defaultThinkingLevel, Object.entries(preset?.preset.modelRoles ?? {}).sort(),
       ...(launch.memorySync ? [true] : []),
-      ...(launch.memoryProject ? [launch.memoryProject.repoId, launch.memoryProject.subdir] : [])])).digest("hex");
+      ...(launch.memoryProject ? [launch.memoryProject.repoId, launch.memoryProject.subdir] : [])]);
     const observed = this.#receipt(lane);
     if (observed?.generation === ref.generation) {
       if (observed.launchDigest !== launchDigest)
@@ -404,6 +403,7 @@ class WorkerService {
           workerCheckoutIdentity(receipt.repoRoot, receipt.gitDir, cwd) !== receipt.checkoutIdentity))
         throw new WorkerRefusal("Worker workspace changed during verification");
     };
+    const { sdkNativeProfilePaths } = await import("../omp/native-sessions");
     await attest();
     const { agentDir, dataDir, sessionsDir } = sdkNativeProfilePaths();
     const proof = await proveWorkspace(check, cwd, [this.#policy.stateDir, agentDir, dataDir, sessionsDir],

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { jsonDigest } from "../contracts";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, opendirSync, openSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Type, type Static } from "@sinclair/typebox/type";
@@ -96,7 +96,7 @@ export function prepareWorkerMemory(request: WorkerMemoryLaunch, launch: {
   if (request.previous && !Bun.deepEquals(request.previous.project, project))
     throw new WorkerRefusal("Worker memory project binding changed");
   const { bank, profile: { agentDir, dataDir, sessionsDir } } = plan;
-  const profile = createHash("sha256").update(JSON.stringify([agentDir, dataDir, sessionsDir])).digest("hex");
+  const profile = jsonDigest([agentDir, dataDir, sessionsDir]);
   if (request.previous && (request.previous.profile !== profile || request.previous.bank !== bank
     || request.previous.key !== request.key))
     throw new WorkerRefusal("Worker memory native profile or bank changed");

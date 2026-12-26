@@ -229,21 +229,21 @@ export async function selectWorkerPlacement(
     if (!required) return null;
     throw new WorkerPlacementError("No paired worker matches the requested worker or platform");
   }
-  if (directory !== undefined) {
-    const selected = await verifiedDirectoryPlacement(first, directory, emptyLane);
-    // Capacity may free later. The directory proof, not the free-slot count,
-    // freezes this explicit assignment to one worker and physical workspace.
+  const reserve = (selected: RemotePlacement) => {
     admission?.reserve(selected);
     return selected;
+  };
+  if (directory !== undefined) {
+    // Capacity may free later. The directory proof, not the free-slot count,
+    // freezes this explicit assignment to one worker and physical workspace.
+    return reserve(await verifiedDirectoryPlacement(first, directory, emptyLane));
   }
   if (current) {
     const { repoId, subdir } = current;
     const source = await workerRepositoryLocation(cwd);
     if (source?.repoId !== repoId || source.subdir !== subdir)
       throw new WorkerPlacementError("Worker-current placement requires a local directory matching the approved repository identity and subdirectory");
-    const selected = await verifiedCurrentPlacement(first, current);
-    admission?.reserve(selected);
-    return selected;
+    return reserve(await verifiedCurrentPlacement(first, current));
   }
   if (placement === undefined) {
     const match = applicableCurrentDefault(registered, cwd);
@@ -261,8 +261,7 @@ export async function selectWorkerPlacement(
       const selected = await verifiedCurrentPlacement(registration, { repoId: checkout.repoId, subdir });
       if (await verifyLocal() !== subdir)
         throw new WorkerPlacementError("The selected local workspace changed during current placement; no lane was placed");
-      admission?.reserve(selected);
-      return selected;
+      return reserve(selected);
     }
   }
   const source = await workerRepositoryHead(cwd);
@@ -309,7 +308,5 @@ export async function selectWorkerPlacement(
     ?? (required ? ranked[0] : null))?.worker;
   if (!chosen) return null;
   const { workerId, stateDir } = chosen.description;
-  const selected = { workerId, stateDir, ...workspace };
-  admission?.reserve(selected);
-  return selected;
+  return reserve({ workerId, stateDir, ...workspace });
 }

@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
+import { textDigest } from "../contracts";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
+import { isFsError } from "@oh-my-pi/pi-utils/fs-error";
 import type { WorkerGitWorkspace, WorkerMemoryProject } from "./worker-wire";
 
 const gitOid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -39,9 +41,9 @@ async function readWorkerGit(cwd: string, args: readonly string[], timeout: numb
   return bytes && git.exitCode === 0 ? new TextDecoder().decode(bytes) : null;
 }
 
-function unavailablePath(error: unknown): boolean {
-  return error instanceof Error && "code" in error && typeof error.code === "string"
-    && ["ENOENT", "ENOTDIR", "ELOOP", "EACCES", "EPERM", "EINVAL"].includes(error.code);
+function unavailablePath<T>(error: unknown, fallback: T): T {
+  if (isFsError(error) && ["ENOENT", "ENOTDIR", "ELOOP", "EACCES", "EPERM", "EINVAL"].includes(error.code)) return fallback;
+  throw error;
 }
 
 async function checkoutRoot(canonical: string, git = gitWorkerRepository): Promise<string | null> {
@@ -90,7 +92,7 @@ function repositoryOriginId(origin: string): string | null {
   const identity = publicForge
     ? JSON.stringify(["forge", host, repoPath])
     : JSON.stringify([scp ? "scp" : url.protocol, host, url.port, repoPath, url.protocol === "ssh:" ? url.username : ""]);
-  return createHash("sha256").update(identity).digest("hex");
+  return textDigest(identity);
 }
 
 /** Read an unambiguous GitHub origin without invoking a transport or returning a URL. */
@@ -110,10 +112,7 @@ export async function workerRepositoryIdentity(cwd: string): Promise<string | nu
   try {
     const root = await checkoutRoot(await realpath(cwd));
     return root && await repositoryIdentity(root);
-  } catch (error) {
-    if (unavailablePath(error)) return null;
-    throw error;
-  }
+  } catch (error) { return unavailablePath(error, null); }
 }
 
 function withinTree(path: string): boolean {
@@ -134,11 +133,16 @@ export function workerRepositoryCheckoutFingerprint(root: string, cwd?: string):
       const stat = lstatSync(path, { bigint: true });
       return stat.isDirectory() && realpathSync(path) === path ? `${stat.dev}:${stat.ino}:${stat.birthtimeNs}` : null;
     });
-    return dirs.includes(null) ? null : createHash("sha256").update(dirs.join("/")).digest("hex");
-  } catch (error) {
-    if (unavailablePath(error)) return null;
-    throw error;
-  }
+    return dirs.includes(null) ? null : textDigest(dirs.join("/"));
+  } catch (error) { return unavailablePath(error, null); }
+}
+
+async function checkoutLocation(cwd: string) {
+  const canonical = await realpath(cwd);
+  const root = await checkoutRoot(canonical);
+  if (!root) return null;
+  const subdir = relative(root, canonical);
+  return validSubdir(subdir) ? { root, subdir } : null;
 }
 
 /** Match a real local directory to an enrolled repository without reading its changes. */
@@ -146,20 +150,15 @@ export async function workerRepositoryLocation(cwd: string): Promise<(Pick<Worke
   readonly root: string; readonly localCheckout: string;
 }) | null> {
   try {
-    const canonical = await realpath(cwd);
-    const root = await checkoutRoot(canonical);
-    if (!root) return null;
-    const subdir = relative(root, canonical);
-    if (!validSubdir(subdir)) return null;
+    const location = await checkoutLocation(cwd);
+    if (!location) return null;
+    const { root, subdir } = location;
     const localCheckout = workerRepositoryCheckoutFingerprint(root);
     if (!localCheckout) return null;
     const repoId = await repositoryIdentity(root);
     return repoId && workerRepositoryCheckoutFingerprint(root) === localCheckout
       ? { root, localCheckout, repoId, subdir } : null;
-  } catch (error) {
-    if (unavailablePath(error)) return null;
-    throw error;
-  }
+  } catch (error) { return unavailablePath(error, null); }
 }
 
 /** Resolve the selected worker's base commit without comparing or reading worktree bytes. */
@@ -172,10 +171,7 @@ export async function workerCurrentRevision(root: string, gitDir: string, cwd: s
     if (origin !== repoId || !revision || !gitOid.test(revision) || output !== `${revision}\n`) return null;
     const [stableOrigin, stableHead] = await Promise.all([repositoryIdentity(root), gitWorkerRepository(root, head)]);
     return stableOrigin === origin && stableHead === output ? revision : null;
-  } catch (error) {
-    if (unavailablePath(error)) return null;
-    throw error;
-  }
+  } catch (error) { return unavailablePath(error, null); }
 }
 
 type MemoryRepository = WorkerMemoryProject & {
@@ -219,10 +215,7 @@ export async function workerMemoryRepositoryMatches(
       if (key === "remote.origin.url" && split >= 0) origins.push(entry.slice(split + 1));
     }
     return origins.length === 1 && repositoryOriginId(origins[0] ?? "") === expected.repoId;
-  } catch (error) {
-    if (unavailablePath(error)) return false;
-    throw error;
-  }
+  } catch (error) { return unavailablePath(error, false); }
 }
 
 /** Verify memory eligibility for the worker's already-admitted physical directory. */
@@ -406,11 +399,9 @@ async function matchesCommit(root: string, gitArgs: readonly string[], revision:
 export async function workerRepositoryHead(cwd: string): Promise<(Pick<WorkerGitWorkspace, "repoId" | "revision" | "subdir">
   & { readonly root: string }) | null> {
   try {
-    const canonical = await realpath(cwd);
-    const root = await checkoutRoot(canonical);
-    if (!root) return null;
-    const subdir = relative(root, canonical);
-    if (!validSubdir(subdir)) return null;
+    const location = await checkoutLocation(cwd);
+    if (!location) return null;
+    const { root, subdir } = location;
     const gitArgs = [`--git-dir=${join(root, ".git")}`, `--work-tree=${root}`];
     const head = [...gitArgs, "rev-parse", "--verify", "HEAD^{commit}"];
     const [repoId, headOutput] = await Promise.all([repositoryIdentity(root), gitWorkerRepository(root, head)]);
@@ -425,8 +416,5 @@ export async function workerRepositoryHead(cwd: string): Promise<(Pick<WorkerGit
     const [stableHead, stableRepo] = await Promise.all([gitWorkerRepository(root, head), repositoryIdentity(root)]);
     if (stableHead !== headOutput || stableRepo !== repoId) return null;
     return { root, repoId, revision, subdir };
-  } catch (error) {
-    if (unavailablePath(error)) return null;
-    throw error;
-  }
+  } catch (error) { return unavailablePath(error, null); }
 }

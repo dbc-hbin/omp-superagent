@@ -1,10 +1,10 @@
 import { lstatSync, mkdirSync, unlinkSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
-import { hasFsCode, isEexist } from "@oh-my-pi/pi-utils/fs-error";
+import { isEexist } from "@oh-my-pi/pi-utils/fs-error";
 import { fitsUnixSocket } from "../contracts";
 import { Value } from "@sinclair/typebox/value";
 import { HostConnection } from "../omp/host";
-import { readExitRecord } from "../omp/exit-record";
+import { permissionDenied, pidMayBeAlive, readExitRecord } from "../omp/exit-record";
 import { NativeJournalFormatError, readNativeSessionId } from "../omp/native-journal";
 import { assertWorkerDirectoryCheckout, matchesWorkerCheckoutDirectory, matchesWorkerCheckoutProof, ownsCheckout, privateWorkerDirectory, syncDirectory,
   type WorkerCheckoutPin } from "./worker-checkout";
@@ -75,19 +75,6 @@ function sameFile(expected: Pick<Stats, "dev" | "ino">, observed: Stats | undefi
   return observed !== undefined && expected.dev === observed.dev && expected.ino === observed.ino;
 }
 
-function permissionDenied(error: unknown): boolean {
-  return hasFsCode(error, "EACCES") || hasFsCode(error, "EPERM");
-}
-
-function pidAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; }
-  catch (error) {
-    if (hasFsCode(error, "ESRCH")) return false;
-    // Other errors do not prove absence.
-    return true;
-  }
-}
-
 export async function readWorkerFiles(paths: WorkerPaths, directory?: WorkerJournalDirectory) {
   privateWorkerDirectory(dirname(paths.socketPath));
   privateWorkerDirectory(dirname(dirname(paths.sessionFile)));
@@ -140,10 +127,10 @@ function retireWithoutJournal(ledger: WorkerLedger, paths: WorkerPaths, receipt:
     return receipt.phase === "launching" ? readVerifiedExit(paths, receipt, checkedFile(paths.exitPath)) : null;
   };
   const before = proof();
-  if (!before || pidAlive(before.pid) || pidAlive(before.ownerPid)) return false;
+  if (!before || pidMayBeAlive(before.pid) || pidMayBeAlive(before.ownerPid)) return false;
   return ledger.retire(receipt, { journalHeld: true, cleanup: () => {
     const current = proof();
-    if (!current || JSON.stringify(current) !== JSON.stringify(before) || pidAlive(before.pid) || pidAlive(before.ownerPid))
+    if (!current || JSON.stringify(current) !== JSON.stringify(before) || pidMayBeAlive(before.pid) || pidMayBeAlive(before.ownerPid))
       throw new WorkerRefusal("Worker process exit evidence changed before checkout retirement");
   } });
 }
@@ -185,7 +172,7 @@ export async function attestWorkerHost(paths: WorkerPaths, files: WorkerFiles, r
       typeof state.loadedSuperkitPath !== "string" || !state.loadedSuperkitPath.startsWith("/") || identity.pid === identity.ownerPid ||
       identity.sessionFile !== paths.sessionFile || identity.sessionId !== files.sessionId ||
       receipt.sessionId !== null && identity.sessionId !== receipt.sessionId || !sameFile(identity, files.socket) ||
-      !sameFile(identity, checkedSocket(paths.socketPath)) || !pidAlive(identity.pid) || !pidAlive(identity.ownerPid) ||
+      !sameFile(identity, checkedSocket(paths.socketPath)) || !pidMayBeAlive(identity.pid) || !pidMayBeAlive(identity.ownerPid) ||
       receipt.phase === "live" && (receipt.identity.pid !== identity.pid || receipt.identity.ownerPid !== identity.ownerPid
         || !sameFile(receipt.identity, files.socket)))
       throw new WorkerRefusal("Worker native Host identity or launch receipt does not match");
@@ -204,7 +191,7 @@ export async function inspectWorkerHost(ledger: WorkerLedger, paths: WorkerPaths
   if (!receipt || receipt.phase === "released") return absentWorkerHost(files, receipt);
   if (receipt.phase === "reserved") {
     const untouched = absentWorkerHost(files, receipt);
-    if (!pidAlive(receipt.launcherPid) && !untouched.uncertain && ledger.retire(receipt))
+    if (!pidMayBeAlive(receipt.launcherPid) && !untouched.uncertain && ledger.retire(receipt))
       return untouched;
     return { ...untouched, uncertain: true };
   }
@@ -212,13 +199,13 @@ export async function inspectWorkerHost(ledger: WorkerLedger, paths: WorkerPaths
   const exit = recorded && recorded.sessionId === files.sessionId ? recorded : null;
   const pid = receipt.phase === "live" ? receipt.identity.pid : exit?.pid ?? null;
   const owner = receipt.phase === "live" ? receipt.identity.ownerPid : exit?.ownerPid ?? null;
-  const nativeAlive = pid !== null && pidAlive(pid);
-  const ownerAlive = owner !== null && pidAlive(owner);
+  const nativeAlive = pid !== null && pidMayBeAlive(pid);
+  const ownerAlive = owner !== null && pidMayBeAlive(owner);
   if (exit && !nativeAlive && !ownerAlive && (!files.socket || receipt.phase === "live" && sameFile(receipt.identity, files.socket))) {
     const cleanup = () => {
       if (!files.session || !sameFile(files.session, checkedJournal(paths, receipt.journalDirectory))
         || !files.exit || !sameFile(files.exit, checkedFile(paths.exitPath))
-        || pidAlive(exit.pid) || pidAlive(exit.ownerPid)) throw new WorkerRefusal("Worker native exit evidence changed");
+        || pidMayBeAlive(exit.pid) || pidMayBeAlive(exit.ownerPid)) throw new WorkerRefusal("Worker native exit evidence changed");
       const socket = checkedSocket(paths.socketPath);
       if (!socket) return;
       if (!files.socket || !sameFile(files.socket, socket)) throw new WorkerRefusal("Worker socket changed before exit cleanup");

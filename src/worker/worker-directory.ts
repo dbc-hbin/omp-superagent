@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, normalize } from "node:path";
+import { expandTilde } from "@oh-my-pi/pi-utils/path";
 import { workerDirectoryIdentity } from "./worker-checkout";
 import { validWorkerDirectory } from "./worker-destination";
 import { attestWorkerDirectoryGit, workerDirectoryGitBinding, type WorkerDirectoryGitBinding } from "./worker-git-startup";
@@ -22,7 +23,7 @@ export type WorkerDirectoryBinding = { readonly directory: WorkerDirectory } & (
 function selectedDirectory(policy: WorkerPolicy, requested: string): WorkerDirectory {
   if (!policy.direct || !policy.pathPlacement || !validWorkerDirectory(requested))
     throw new WorkerRefusal("This worker did not authorize direct path placement");
-  const cwd = requested.startsWith("~") ? join(realpathSync(homedir()), requested.slice(1)) : requested;
+  const cwd = requested.startsWith("~") ? normalize(expandTilde(requested, realpathSync(homedir()))) : requested;
   trustedWorkerPath(cwd, [], "directory");
   const identity = workerDirectoryIdentity(cwd);
   if (!identity) throw new WorkerRefusal("Worker path must be an owned canonical directory");
@@ -66,8 +67,8 @@ export async function workerDirectoryBinding(policy: WorkerPolicy, target: Worke
   if (laneId && (repoRoot !== cwd || gitDir !== join(cwd, ".git")))
     throw new WorkerRefusal("A managed empty workspace cannot borrow another checkout's Git metadata");
   const [rootIdentity, commonIdentity] = checkoutIdentity.split("/");
-  assertSeparateStorage(policy, [selected, { path: repoRoot, identity: rootIdentity! },
-    { path: gitDir, identity: commonIdentity! }, gitMetadata], laneId !== undefined);
+  assertSeparateStorage(policy, [selected, { path: repoRoot, identity: rootIdentity },
+    { path: gitDir, identity: commonIdentity }, gitMetadata], laneId !== undefined);
   await attestWorkerDirectoryGit(cwd, git);
   if (!await workerIndexHasOrdinaryFiles(repoRoot, gitMetadata.path))
     throw new WorkerRefusal("Worker directory Git layout or physical binding changed");

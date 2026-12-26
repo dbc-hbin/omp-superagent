@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
+import { textDigest } from "../contracts";
 import {
   closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   renameSync, rmSync, unlinkSync, type Stats,
@@ -36,10 +36,6 @@ const inventory = Type.Array(Type.Object({
 }));
 const fileLimit = 1024 * 1024;
 const controls = /[\u0000-\u001f\u007f]/;
-
-export function workerHash(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
-}
 
 export function workerPublicKey(input: string): string {
   const payload = /^ssh-ed25519 ([A-Za-z0-9+/]{68})(?:[ \t]+[^\r\n\0]*)?(?![\s\S])/.exec(input)?.[1];
@@ -122,7 +118,7 @@ export function checkWorkerIdentity(path: string): void {
 }
 
 function endpointFor(stateDir: string, destination: string) {
-  return { destination, identityFile: join(stateDir, "workers", `${workerHash(destination)}.key`) };
+  return { destination, identityFile: join(stateDir, "workers", `${textDigest(destination)}.key`) };
 }
 
 function validateDescription(value: unknown): WorkerDescription {
@@ -236,6 +232,22 @@ export function matchWorkerDescription(verified: WorkerDescription, reply: unkno
   return sameEnrollment(verified, observed) ? observed : null;
 }
 
+function withWorkerInventory<T>(stateDir: string, action: (directory: string, registrations: readonly WorkerRegistration[]) => Promise<T>) {
+  trustedWorkerPath(stateDir, [], "profile");
+  privateDirectory(stateDir);
+  const directory = join(stateDir, "workers");
+  workerDirectory(directory, 0o700, true);
+  return withWorkerWriteLock(join(directory, "write.lock"), () => action(directory, listWorkers(stateDir)));
+}
+
+function assertEnrollment(registrations: readonly WorkerRegistration[], previous: WorkerRegistration | undefined,
+  description: WorkerDescription): void {
+  if (previous && !sameEnrollment(previous.description, description))
+    throw new WorkerRegistrationError("Worker description no longer matches the verified enrollment");
+  if (!previous && registrations.some(worker => worker.description.workerId === description.workerId))
+    throw new WorkerRegistrationError("Worker identity is already verified at a different SSH destination");
+}
+
 /** Begin without network I/O; a separate invocation verifies the restricted SSH endpoint. */
 export async function addWorker(
   options: { readonly stateDir: string; readonly destination: string; readonly defaultRepositoryRoot?: string;
@@ -259,12 +271,7 @@ export async function addWorker(
     ? { mode: "current", root: current.root, repoId: current.repoId, localCheckout: current.localCheckout,
       ...(localPath !== current.root && { localPath }) }
     : source ? { root: source.root, repoId: source.repoId } : null;
-  trustedWorkerPath(stateDir, [], "profile");
-  privateDirectory(stateDir);
-  const directory = join(stateDir, "workers");
-  workerDirectory(directory, 0o700, true);
-  return await withWorkerWriteLock(join(directory, "write.lock"), async () => {
-    const registrations = listWorkers(stateDir);
+  return withWorkerInventory(stateDir, async (directory, registrations) => {
     const previous = registrations.find(worker => worker.destination === destination);
     if (previous?.transport === "direct")
       throw new WorkerRegistrationError("This destination is registered as a direct worker; use worker add --direct");
@@ -285,12 +292,7 @@ export async function addWorker(
     }
     const description = validateDescription(observed);
     if (description.transport !== undefined) throw new WorkerRegistrationError("The endpoint did not answer as a restricted worker");
-    if (previous) {
-      if (!sameEnrollment(previous.description, description))
-        throw new WorkerRegistrationError("Worker description no longer matches the verified enrollment");
-    } else if (registrations.some(worker => worker.description.workerId === description.workerId)) {
-      throw new WorkerRegistrationError("Worker identity is already verified at a different SSH destination");
-    }
+    assertEnrollment(registrations, previous, description);
     if (proposed) {
       if (!description.repos.some(repo => repo.id === proposed.repoId && (!proposed.mode || repo.currentWorkspace)))
         throw new WorkerRegistrationError(proposed.mode
@@ -316,7 +318,7 @@ export async function addWorker(
     }
     const defaultRepository = proposed ?? previous?.defaultRepository;
     const registration = { ...endpoint, description, ...(defaultRepository && { default: true, defaultRepository }) };
-    if (!Bun.deepEquals(registration, previous)) writeInventory(directory, registrations, previous, registration);
+    writeInventory(directory, registrations, previous, registration);
     return { status: "verified", destination, description, default: defaultRepository !== undefined,
       ...(defaultRepository?.mode === "current" && { defaultCurrent: true }) };
   });
@@ -324,6 +326,7 @@ export async function addWorker(
 
 function writeInventory(directory: string, registrations: readonly WorkerRegistration[],
   previous: WorkerRegistration | undefined, registration: WorkerRegistration): void {
+  if (Bun.deepEquals(registration, previous)) return;
   const updated = previous ? registrations.map(worker => worker === previous ? registration : worker)
     : [...registrations, registration];
   const path = join(directory, "verified.json");
@@ -348,12 +351,7 @@ export async function addDirectWorker(
   if (!parseDirectWorkerDestination(destination))
     throw new WorkerRegistrationError("Direct worker destination must be an SSH host or config alias, optionally user@host and :port");
   if (!validRemoteCommand(remoteCommand)) throw new WorkerRegistrationError("Invalid remote omp-sa command");
-  trustedWorkerPath(stateDir, [], "profile");
-  privateDirectory(stateDir);
-  const directory = join(stateDir, "workers");
-  workerDirectory(directory, 0o700, true);
-  return await withWorkerWriteLock(join(directory, "write.lock"), async () => {
-    const registrations = listWorkers(stateDir);
+  return withWorkerInventory(stateDir, async (directory, registrations) => {
     const previous = registrations.find(worker => worker.destination === destination);
     if (previous && previous.transport !== "direct")
       throw new WorkerRegistrationError("This destination is a restricted enrollment; direct registration would not replace it");
@@ -374,12 +372,9 @@ export async function addDirectWorker(
     if (description.transport !== "direct") throw new WorkerRegistrationError("The worker did not answer as a direct worker");
     if (initialize && (!description.pathPlacement || description.repos.length !== 0 || description.capacity !== capacity))
       throw new WorkerRegistrationError("The worker did not confirm a path-only direct policy");
-    if (previous && !sameEnrollment(previous.description, description))
-      throw new WorkerRegistrationError("Worker description no longer matches the verified enrollment");
-    if (!previous && registrations.some(worker => worker.description.workerId === description.workerId))
-      throw new WorkerRegistrationError("Worker identity is already verified at a different SSH destination");
+    assertEnrollment(registrations, previous, description);
     const registration: WorkerRegistration = { ...endpoint, description };
-    if (!Bun.deepEquals(registration, previous)) writeInventory(directory, registrations, previous, registration);
+    writeInventory(directory, registrations, previous, registration);
     return { status: "verified", destination, description, default: false };
   });
 }

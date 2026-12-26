@@ -9,11 +9,11 @@ import { pathIsWithinLexical } from "@oh-my-pi/pi-utils/dirs";
 import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { stagePrivateFile } from "../config/credentials";
-import { fitsUnixSocket } from "../contracts";
+import { textDigest, fitsUnixSocket } from "../contracts";
 import { workerBridgePaths } from "./worker-bridge";
 import {
   checkWorkerFile, readWorkerFile, shellWord, withWorkerWriteLock, workerDirectory,
-  workerHash, workerPublicKey, WorkerRegistrationError,
+  workerPublicKey, WorkerRegistrationError,
 } from "./worker-registration";
 import { gitWorkerRepository, workerRepositoryIdentity } from "./worker-repository";
 import { trustedWorkerPath, workerCommandPath, workerInstallRoot } from "./worker-trust";
@@ -149,7 +149,7 @@ export async function enrollWorker(options: {
   readonly checkExecutable?: CheckExecutable;
 }): Promise<WorkerPolicy> {
   const key = workerPublicKey(options.headKey);
-  const fingerprint = workerHash(key);
+  const fingerprint = textDigest(key);
   workerDirectory(options.home, 0o755);
   const home = realpathSync(options.home);
   const root = join(home, policyRoot);

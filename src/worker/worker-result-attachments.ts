@@ -1,5 +1,6 @@
 import { dirname, resolve } from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
+import { tryParseJson } from "@oh-my-pi/pi-utils/json";
 import { copyNominatedWorkerResult, readResultAttachmentIntent, readResultAttachmentStart, ResultAttachmentError,
   type ResultAttachmentIntent } from "../messaging/result-attachment";
 import { sdkNativeProfilePaths } from "../omp/native-sessions";
@@ -70,9 +71,7 @@ export class WorkerResultAttachments {
     const match = new RegExp(`\\n\\n\`\`\`superagent-runtime-context\\n${WORKER_RESULT_MARKER}([^\\n]+)\\n\`\`\`$`).exec(text);
     const encoded = match?.[1];
     if (!encoded || encoded.length > 16_384 || !/^[A-Za-z0-9_-]+$/.test(encoded)) return;
-    let owner: unknown;
-    try { owner = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")); }
-    catch (error) { if (error instanceof SyntaxError) return; throw error; }
+    const owner = tryParseJson(Buffer.from(encoded, "base64url").toString("utf8"));
     if (!isRecord(owner) || typeof owner.token !== "string" || !tokenShape.test(owner.token)
         || typeof owner.sourceId !== "string"
         || typeof owner.path !== "string" || this.owners.has(owner.sourceId)) return;

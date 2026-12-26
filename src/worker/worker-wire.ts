@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isAbsolute, join } from "node:path";
+import { stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 import { Type, type Static, type TSchema } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { Lane } from "../contracts";
@@ -222,7 +223,7 @@ function readHeader(child: ChildProcessWithoutNullStreams): Promise<Buffer> {
 
 async function exchange<S extends TSchema>(endpoint: Endpoint, request: object, schema: S,
   mode: "request" | "attach" | { readonly initPathsCapacity: number } = "request", signal?: AbortSignal) {
-  const payload = Buffer.from(`${JSON.stringify({ version: 1, ...request })}\n`);
+  const payload = Buffer.from(`${stringifyJsonLine({ version: 1, ...request })}\n`);
   if (payload.length > WORKER_HEADER_BYTES) throw new Error("Worker request exceeds header limit");
   if (endpoint.transport !== "direct") {
     const { checkWorkerIdentity } = await import("./worker-registration");

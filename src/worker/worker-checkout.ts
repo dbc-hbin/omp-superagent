@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { pathIsWithinLexical } from "@oh-my-pi/pi-utils/dirs";
 import { isEexist } from "@oh-my-pi/pi-utils/fs-error";
 import { Type, type Static } from "@sinclair/typebox/type";
+import { isPrivateDirectory } from "../omp/private-directory";
 import { assertWorkerGitRead, assertWorkerGitStartup, attestWorkerDirectoryGit, workerDirectoryGitBinding } from "./worker-git-startup";
 import { gitWorkerRepository, workerCurrentRevision, workerIndexHasOrdinaryFiles, workerMemoryRepositoryMatches,
   workerRepositoryHead, workerRepositoryIdentity } from "./worker-repository";
@@ -47,8 +48,8 @@ export function privateWorkerDirectory(directory: string, create = false): boole
   if (create) mkdirSync(directory, { mode: 0o700, recursive: true });
   const info = lstatSync(directory, { throwIfNoEntry: false });
   if (!info) return false;
-  if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o700
-    || realpathSync(directory) !== directory) throw new WorkerRefusal("Worker storage must be canonical and private (0700)");
+  if (!isPrivateDirectory(info) || realpathSync(directory) !== directory)
+    throw new WorkerRefusal("Worker storage must be canonical and private (0700)");
   return true;
 }
 
