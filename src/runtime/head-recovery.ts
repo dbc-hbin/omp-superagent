@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
+import { jsonDigest } from "../contracts";
 import { classifyMessage, Flag, is, isUsageLimit } from "@oh-my-pi/pi-ai/error";
+import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { SESSION_ACTIVATION_CUSTOM_TYPE, SESSION_EXIT_CUSTOM_TYPE, toolExecutionStartTimes } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import { isUserRequestEntry } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
@@ -76,7 +77,7 @@ export function headRecoveryEvidence(branch: readonly SessionEntry[], owner: Rec
       if (isUserRequestEntry(entry)) return true;
       if (entry.type === "message") return entry.message.role === "assistant"
         && entry.message.stopReason === "error" && passiveAssistantOutput(object(entry.message));
-      if (entry.type === "custom_message") return entry.customType === "eval-state-context";
+      if (entry.type === "custom_message") return entry.customType === EVAL_STATE_CONTEXT_TYPE;
       if (entry.type !== "custom") return ["model_change", "thinking_level_change", "service_tier_change", "session_info", "label"].includes(entry.type);
       if (entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE) return passiveAssistantOutput(object(entry.data));
       if (entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE) return true;
@@ -99,6 +100,6 @@ export function headRecoveryEvidence(branch: readonly SessionEntry[], owner: Rec
     settledToolFreeError, toolFreeFailure, quotaFailure,
     conversationLocalFailure: toolFreeFailure && terminal.type === "custom" && terminal.customType === PROVIDER_REFUSAL_CUSTOM_TYPE,
     boundary: boundary.id,
-    fingerprint: createHash("sha256").update(JSON.stringify(scope)).digest("hex"),
+    fingerprint: jsonDigest(scope),
   };
 }

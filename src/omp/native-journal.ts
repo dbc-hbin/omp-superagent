@@ -1,7 +1,6 @@
 import { constants, type Stats } from "node:fs";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import { readSessionHeaderPrefix } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
-import { visitEntriesFromFileStream } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { isEnoent, isEnotdir, isRecord } from "@oh-my-pi/pi-utils";
 
@@ -51,6 +50,7 @@ export async function readNativeSessionId(path: string, expected?: FileIdentity)
 export async function visitNativeJournal(
   path: string, sessionId: string, visit: (entry: FileEntry) => void = () => {},
 ): Promise<boolean> {
+  const { visitEntriesFromFileStream } = await import("@oh-my-pi/pi-coding-agent/session/session-loader");
   const journal = await openJournal(path);
   if (!journal) throw new NativeJournalFormatError();
   const { file } = journal;

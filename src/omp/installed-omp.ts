@@ -1,14 +1,13 @@
 import { realpathSync } from "node:fs";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
+import { $whichAll } from "@oh-my-pi/pi-utils/which";
 
 const root = resolve(import.meta.dir, "../..");
 
 /** Resolve outside dependency shims, including PATH injected by bun run/install. */
 export function discoverInstalledOmp(path = process.env.PATH ?? ""): string {
-  for (const directory of path.split(delimiter)) {
-    if (!directory || /(?:^|[/\\])node_modules(?:[/\\]|$)/.test(directory)) continue;
-    const candidate = Bun.which("omp", { PATH: directory });
-    if (!candidate) continue;
+  for (const candidate of $whichAll("omp", { PATH: path })) {
+    if (/(?:^|[/\\])node_modules(?:[/\\]|$)/.test(candidate)) continue;
     const executable = realpathSync(candidate);
     if (executable.startsWith(join(root, "node_modules") + "/")) continue;
     // Keep the PATH launcher so package-manager updates can retarget it.

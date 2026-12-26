@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { textDigest } from "../contracts";
 import { Type, type Static } from "@sinclair/typebox/type";
 import type { StorePort } from "../contracts";
 import { hasExactJsonPropertyCount, PrReadError, parseWire, sha40 as sha } from "./pr-github-schema";
@@ -37,7 +37,6 @@ const verdictSchema = Type.Object({
   summary: Type.String({ minLength: 1, maxLength: 2048 }),
 });
 const key = (r: Scope) => `pr-intake-automation:${r.repositoryId}:${r.number}`;
-const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 
 export const prIntakeAutomationApis = {
   inspectIntakeComment, publishIntakeComment, applyIntakeFix, reconcileIntakeFix,
@@ -165,7 +164,7 @@ export async function advancePrIntakeAutomation(r: ReviewRound, d: PrIntakeAutom
   const saveEffect = (effect: Effect, entry: Receipt) => save(effect === "comment"
     ? { ...state, comments: [...state.comments.filter(item => item.head !== entry.head), entry] }
     : { ...state, [effect]: entry });
-  const answerDigest = evidence && digest(evidence.answer);
+  const answerDigest = evidence && textDigest(evidence.answer);
   const verdict = evidence && parseVerdict(evidence.answer);
   const pendingComment = state.comments.find(unresolved);
   const pending = pendingComment ? { kind: "comment", entry: pendingComment } as const
@@ -237,7 +236,7 @@ export async function advancePrIntakeAutomation(r: ReviewRound, d: PrIntakeAutom
   const target = { ...r, ...evidence.material };
   const verifyMaterial = (material: string) => {
     const parsed = readIntakeMaterialTarget(material);
-    if (digest(material) !== target.digest || parsed.baseRef !== target.baseRef
+    if (textDigest(material) !== target.digest || parsed.baseRef !== target.baseRef
       || parsed.baseSha !== target.baseSha || parsed.headRef !== target.headRef)
       throw new ReviewedMaterialChanged("The current PR material does not match the delivered review.");
   };

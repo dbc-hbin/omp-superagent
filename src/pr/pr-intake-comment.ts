@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { jsonDigest } from "../contracts";
 import { Type, type Static, type TSchema } from "@sinclair/typebox/type";
 import { parsePrRef } from "./pr-github";
 import { loginSchema, parseWire, PrReadError, sha40 as sha } from "./pr-github-schema";
@@ -119,10 +119,10 @@ async function prepare(repository: string, request: Request, signal: AbortSignal
   const row = data.repository.pullRequest;
   if (data.viewer.login.toLowerCase() !== session.owner || data.viewer.databaseId !== request.ownerId
     || !matchesPull(row, session, request, historical)) throw new PrReadError("changed");
-  const digest = createHash("sha256").update(JSON.stringify([
+  const digest = jsonDigest([
     "omp-superagent:intake-comment:v1", request.ownerId, request.repositoryId, row.id, number,
     request.baseRef, request.baseSha, request.head, request.summary,
-  ])).digest("hex");
+  ]);
   const marker = `<!-- omp-superagent:intake-comment:v1:${digest} -->`;
   const body = `Static review of commit ${request.head} (comment only)\n\n~~~text\nSummary: ${clipped}${clipped === summary ? "" : "…"}\n~~~\n\n${marker}`;
   return { session, request, pullId: row.id, repoId: row.repository.id, digest, marker, body, historical };

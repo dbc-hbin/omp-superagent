@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { jsonDigest } from "../contracts";
 import { realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
@@ -112,6 +112,6 @@ export function parseGroupRooms(raw: unknown, config: Config, base: string): rea
       throw new Error(`${path}.mode must be request, chat, or work`);
     }
     const room = { ...scope, ...policy };
-    return { ...room, revision: createHash("sha256").update(JSON.stringify(room)).digest("hex") };
+    return { ...room, revision: jsonDigest(room) };
   });
 }

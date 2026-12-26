@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { attentionItems, laneDecisionReview } from "./attention";
 import { CompletionVerifier } from "./completion";
 import type { CompletionCheck } from "../lane/completion-checks";
@@ -8,11 +7,13 @@ import { mkdir } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
+import { USAGE_REPORT_TTL_MS } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
 import { Value } from "@sinclair/typebox/value";
 import { parseCliThinkingLevel } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { readSessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
+import { ASYNC_NOTIFY_MESSAGE_TYPE, LAUNCH_COMPLETION_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { transcriptEntryMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
 import { errorMessage, hasFsCode, isEnoent, Serial, toError, tryParseJson, untilAborted } from "@oh-my-pi/pi-utils";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend";
@@ -25,7 +26,7 @@ import { codeHandledControl, headAdmissionCountsAsActivity, headHelp, matchHeadC
 import { agyUsage, contextStatus, fastModeOptions, fastModes, fastModeStatus, headModelOptions, headStatus, isEffortLevel, NativeActivity, nativeStatus, selectableEfforts, sessionUsage } from "./native-status";
 import { dashboardQuota, renderDashboard } from "./dashboard";
 import type { PresenceAction } from "../contracts";
-import { deferredRecoveryCandidate, HEAD_MODEL_CONTROL, isRetiredScopeInput, laneModelPickerRestoreKey, MODEL_PRESET_NAMES, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, routingConversation, validDiscordNameMessage, validDiscordPeerMessage, type HeadModelChange, type HeadPicker } from "../contracts";
+import { shortDigest, deferredRecoveryCandidate, HEAD_MODEL_CONTROL, isRetiredScopeInput, laneModelPickerRestoreKey, MODEL_PRESET_NAMES, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, routingConversation, validDiscordNameMessage, validDiscordPeerMessage, type HeadModelChange, type HeadPicker } from "../contracts";
 import { authorizeRoute, credentialEnvNames, DEFAULT_HEAD_IDLE_MS, type Config, hostPaths, privateDirectory } from "../config/config";
 import { DeliveryError } from "../messaging/delivery";
 import { answerModelLabel } from "../messaging/answer-model";
@@ -38,9 +39,10 @@ import { headToolDefinitions } from "../head-tools";
 import { type PreparedAttachment, prepareImages, readAttachmentBytes, stageWorkerAttachments } from "./inbound-attachments";
 import { RpcCommandError } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { assistantAnswerModel, assistantProgress, assistantText, headJobResults, nativeHttpStatus, nativePromptResult, nativeReply, nativeThinkingLevel, record,
-  successful,
+  runningJobId, successful, writtenPromptText,
   type NativeJournal, type NativePromptResult, type RuntimeHost, type RuntimeState } from "./native-frames";
 import { HostConnection, type HostOptions, PR_REVIEW_INPUT_PREFIX, startHost } from "../omp/host";
+import { pidMayBeAlive } from "../omp/exit-record";
 import { inspectLocalOrphan, quarantinedSlotFree } from "./local-host-fence";
 import { workerDispatchRefusal, type WorkerDispatchRefusal } from "../omp/host-protocol";
 import { modelJournal, nativeDefaultModelEvidence } from "./model-journal";
@@ -68,9 +70,8 @@ import { findRoutingTopics, joinedTopicProvenance, ownerRoutingProse, readPastTo
 import { parseLaneReportResult } from "../lane/lane-report";
 import { isLaneWatchNotice, LaneWatcher, type LaneWatchCommand } from "../lane/lane-watch";
 import type { LaneRecoveryScope } from "../contracts";
-import { nativeBranch, nativePromptDigest, nativeRequestScope, nativeTerminalOutcome, type NativeJournalOutcome } from "../omp/native-outcome";
+import { nativeBranch, nativeRequestScope, nativeTerminalOutcome, type NativeJournalOutcome } from "../omp/native-outcome";
 import { headRecoveryEvidence, laneQuotaExhausted, settledLaneReceipt, type HeadQuotaFailure, type RecoveryJournalOwner } from "./head-recovery";
-import { HEAD_QUOTA_CHECK_MS } from "./head-quota";
 import { isPrObservation, PrWatcher, type PrWatchCommand } from "../pr/pr-watch";
 import { CRON_RUN_PREFIX, CronJobs, type CronCreate, type CronManage } from "../cron/cron-jobs";
 import type { PrIntakeMode } from "../pr/pr-intake-mode";
@@ -96,7 +97,6 @@ import { AgyRuntime, type AgyLive, type AgyRuntimeAdapters } from "./agy";
 import { agyIdle, idleResidents, type LaneDemand } from "./lane-capacity";
 import type { AgyMemoryArguments, AgyMemoryBinding, AgyMemoryOperation } from "../gateway/coordinator-tools";
 
-const key = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 24);
 const dashboardTopic = (route: Route) => route.platform === "discord" && route.topicId?.startsWith("dashboard:");
 const dashboardId = (id: unknown) => typeof id === "string" && /^\d{1,20}$/.test(id) && BigInt(id) <= 0xffff_ffff_ffff_ffffn;
 const staleDashboardEffort = "추론 메뉴가 만료되었습니다. 추론 변경을 다시 눌러 주세요.";
@@ -451,7 +451,7 @@ interface ModelChangeIntent {
 }
 
 const laneModelControlReason = "Operator selected this model for the bound lane.";
-const laneModelControlRequestId = (id: string) => `lane-model-${key(id)}`;
+const laneModelControlRequestId = (id: string) => `lane-model-${shortDigest(id)}`;
 const laneModelControlKey = (id: string) => `lane-model:control:${id}`;
 
 function modelObservation(state?: RuntimeState) {
@@ -847,7 +847,7 @@ export class Superagent {
       this.controlReply(input, `${engine.toUpperCase()}를 준비하지 못해 기존 HEAD를 유지했습니다. 설치·인증·엔진 로그를 확인해 주세요.`, "cancelled");
       return;
     }
-    if (!this.store.submit(input.id, `head-engine-${key(input.id)}`, previous.epoch)) return;
+    if (!this.store.submit(input.id, `head-engine-${shortDigest(input.id)}`, previous.epoch)) return;
     this.store.setMeta("head:engine-request", JSON.stringify({ inputId: input.id, from: previous, engine, epoch }));
     if (previous.engine === "omp") this.store.setMeta("head:omp:sessionId", previous.sessionId);
     this.store.setMeta("main:generation", String(epoch));
@@ -2731,7 +2731,7 @@ export class Superagent {
       // OMP owns ordinary runtime selection, including retry fallback and cooldown.
       // Report verified readback without treating a journal row as permission.
       if (!sameLaneModel(lane.model, actual) && this.workRoute(lane.route)) {
-        const id = `model-native-selected:${lane.id}:${key(JSON.stringify([live.generation, live.sessionId, actual]))}`;
+        const id = `model-native-selected:${lane.id}:${shortDigest(JSON.stringify([live.generation, live.sessionId, actual]))}`;
         if (this.store.queueOutput({ id, sourceId: id, route: lane.route, text: [
           "OMP의 현재 모델 선택을 확인했습니다.",
           `레인: ${lane.id}`,
@@ -2760,7 +2760,7 @@ export class Superagent {
 
   private recordLocalExit(lane: Lane): boolean {
     if (lane.localOwner?.journalHeld) return false;
-    if (lane.pid !== null && (this.pidAlive(lane.pid) || lane.localOwner && this.pidAlive(lane.localOwner.ownerPid))
+    if (lane.pid !== null && (pidMayBeAlive(lane.pid) || lane.localOwner && pidMayBeAlive(lane.localOwner.ownerPid))
       || this.localSocketMayExist(lane.socketPath)) return false;
     // Forget the verified dead owner before releasing its budget slot. Otherwise
     // reuse of its numeric PID by an unrelated process can claim the slot again.
@@ -2895,6 +2895,9 @@ export class Superagent {
       client.onSessionEvent(event => activity.observe(event)),
       client.onSubagentLifecycle(event => activity.subagent(event)),
       client.onSubagentProgress(event => activity.subagent(event)),
+      // The SDK reader can trail the ordered approval stream. Only update
+      // display state here; request IDs and delivery stay on the frame path.
+      client.onPromptResult(result => { if (result.sessionSettled) activity.settled(); }),
       client.onSessionSettled(() => activity.settled()),
       client.onAvailableCommandsUpdate(commands => {
         if (live) live.menuCommands = extensionCommands(commands);
@@ -2930,7 +2933,7 @@ export class Superagent {
         && typeof state.instanceKey === "string" && state.instanceKey) {
         // A resumed journal or a recycled PID is not the same execution. Native
         // job IDs are meaningful only inside the verified SDK instance.
-        live.headJobBindingKey = `head:jobs:${key(JSON.stringify([generation, state.sessionId, state.sessionFile, state.hostPid, state.instanceKey]))}`;
+        live.headJobBindingKey = `head:jobs:${shortDigest(JSON.stringify([generation, state.sessionId, state.sessionFile, state.hostPid, state.instanceKey]))}`;
         const saved = this.store.getMeta(live.headJobBindingKey);
         if (saved) {
           live.headJobOwners = new Map();
@@ -3321,7 +3324,7 @@ export class Superagent {
         ? owner.requestIds as string[] : undefined;
       if (!handoff || handoff.target !== lane.id || handoff.state !== "done"
         || handoff.generation === null || handoff.generation < 1 || handoff.generation > lane.generation
-        || handoff.requestId !== `sg-${key(handoffId)}-${handoff.generation}` || !hasCompletion(handoff.requestId, requestIds)
+        || handoff.requestId !== `sg-${shortDigest(handoffId)}-${handoff.generation}` || !hasCompletion(handoff.requestId, requestIds)
         || !active || active.sessionId !== lane.sessionId || active.sessionFile !== lane.sessionFile
         || routeKey(active.route) !== routeKey(lane.route) || routeKey(handoff.route) !== routeKey(lane.route)) return null;
       const sourceId = this.store.getMeta(`handoff-source:${handoffId}`);
@@ -3689,11 +3692,7 @@ export class Superagent {
       // Resolve redelivery using its immutable original binding, not today's DM topic.
       const replay = { ...input, route: existing.route };
       this.store.receive(replay, existing.target, {}, existing.workflow);
-      if (existing.state === "pending"
-        && (this.deferredStoppedByBoundary(existing.id) && this.shouldCancelDeferredHead(existing)
-          || this.deferredLaneResumeStopped(existing))) {
-        this.store.settle(existing.id, "cancelled");
-      }
+      if (existing.state === "pending") this.cancelStoppedDeferred(existing);
       this.history.remember(replay);
       return;
     }
@@ -3956,13 +3955,9 @@ export class Superagent {
     const control = this.headCommand(admitted, parsed);
     if (admitted.target === "main" && headAdmissionCountsAsActivity(control))
       this.headCoordinationActivityAt = performance.now();
-    if (this.deferredStoppedByBoundary(admitted.id) && this.shouldCancelDeferredHead(admitted)
-      || this.deferredLaneResumeStopped(admitted)) {
-      this.store.settle(admitted.id, "cancelled");
-      this.history.remember(input);
-      return;
-    }
+    const cancelled = this.cancelStoppedDeferred(admitted);
     this.history.remember(input);
+    if (cancelled) return;
     if (this.settleTopicControl(input, bound)) {
       this.wakeOutputs(input.route);
       this.background(this.kick());
@@ -4266,7 +4261,7 @@ export class Superagent {
     };
     current();
     const task = { title: input.title, brief: input.brief ?? this.requestText(source), acceptance: input.acceptance ?? [] };
-    const fingerprint = key(JSON.stringify([input.cwd, task]));
+    const fingerprint = shortDigest(JSON.stringify([input.cwd, task]));
     const receipt = `lane-judge:${source.id}`;
     const saved = this.store.getMeta(receipt);
     if (saved === "pending") throw new Error("A previous OMP Judge call is in flight or unconfirmed. Do not repeat it.");
@@ -5791,7 +5786,7 @@ export class Superagent {
           throw new Error("Goal resume in this placement-only thread requires its original authorized conversation");
         scopedWorkOwnerId = owner.id;
       }
-      const requestId = `sg-${key(inputId)}-${live.generation}`;
+      const requestId = `sg-${shortDigest(inputId)}-${live.generation}`;
       const { discordOriginalText: _discordOriginalText, discordPeerBotId: _discordPeerBotId,
         discordNameAddressed: _discordNameAddressed, ...sourceFields } = original;
       const input = this.store.submitGoalResume({
@@ -6199,11 +6194,6 @@ export class Superagent {
     } finally { this.connecting.delete(lane.id); }
   }
 
-  private pidAlive(pid: number): boolean {
-    try { process.kill(pid, 0); return true; }
-    catch (error) { return !hasFsCode(error, "ESRCH"); }
-  }
-
   private residentHosts(): Set<string> {
     return new Set(["main", ...this.live.keys(), ...this.agy.live.keys(), ...this.connecting, ...this.store.lanes()
       .filter(lane => !quarantinedSlotFree(this.config, lane) && this.mayOwnHost(lane)).map(lane => lane.id)]);
@@ -6257,7 +6247,7 @@ export class Superagent {
         if (!current() || !this.recordRemoteExit(lane, probe)) return;
       } finally { release.probing = false; }
     } else {
-      if (this.pidAlive(lane.pid) || lane.localOwner && this.pidAlive(lane.localOwner.ownerPid)) return;
+      if (pidMayBeAlive(lane.pid) || lane.localOwner && pidMayBeAlive(lane.localOwner.ownerPid)) return;
       if (this.localSocketMayExist(lane.socketPath)) {
         if (!await this.quarantineLocalOrphan(lane, live)) return;
       } else if (!this.store.retireLocalLaneHost(lane)) return;
@@ -6502,7 +6492,7 @@ export class Superagent {
     for (const pending of before.pendingUiRequests) {
       this.assertRestartCurrent(restart);
       if (typeof pending.id !== "string") continue;
-      const id = `a-${key(`${head.id}:${head.generation}:${pending.id}`)}`;
+      const id = `a-${shortDigest(`${head.id}:${head.generation}:${pending.id}`)}`;
       const approval = this.store.approval(id);
       if (approval?.state === "answered" && approval.generation === head.generation && approval.requestId === pending.id
         && !this.store.isNativeApprovalHeld({ target: head.id, generation: head.generation, sessionId: head.sessionId }, id)) {
@@ -6732,14 +6722,14 @@ export class Superagent {
         const head = this.agy.live.get("main");
         if (this.headEngine() !== "agy" || this.store.getMeta("head:agy:sessionId") !== restart.sessionId
           || this.store.getMeta("main:sessionId") !== restart.sessionId || head && head.sessionId !== restart.sessionId
-          || head?.driver.pid !== restart.ownerPid && this.pidAlive(restart.ownerPid)) return;
+          || head?.driver.pid !== restart.ownerPid && pidMayBeAlive(restart.ownerPid)) return;
       } else {
         const live = this.live.get("main");
         if (!live) return;
         const actual = await this.state(live);
         const owner = JSON.parse(this.store.getMeta("gateway:head") ?? "null") as { pid: number; sessionId: string; sessionFile: string } | null;
         const ownsOriginal = actual.hostPid === restart.ownerPid;
-        const ownsRestored = !this.pidAlive(restart.ownerPid) && actual.hostPid === owner?.pid
+        const ownsRestored = !pidMayBeAlive(restart.ownerPid) && actual.hostPid === owner?.pid
           && owner?.sessionId === restart.sessionId && owner.sessionFile === restart.sessionFile;
         if ((!ownsOriginal && !ownsRestored) || actual.sessionId !== restart.sessionId || actual.sessionFile !== restart.sessionFile) return;
       }
@@ -6933,7 +6923,7 @@ export class Superagent {
   private reconcileAgyRestart(restart: HeadRestart, receipt: GatewayRestartRecord | null): void {
     const update = !!restart.releaseUpdate;
     if (!receipt) {
-      if ((restart.state === "checking" || restart.state === "acknowledging") && !this.pidAlive(restart.ownerPid)
+      if ((restart.state === "checking" || restart.state === "acknowledging") && !pidMayBeAlive(restart.ownerPid)
         && this.getHeadBinding()?.sessionId === restart.sessionId)
         this.refuseRestart(restart, update
           ? "The predecessor exited before accepting the update. Use /update to select the release again."
@@ -6943,7 +6933,7 @@ export class Superagent {
     if (!["handoff", "accepted", "uncertain"].includes(restart.state)) return;
     // A failed runner can still be refused by the live predecessor. Only the
     // replacement handles a failed handoff, even if ACP lacks a model readback.
-    if (this.pidAlive(restart.ownerPid) || this.pidAlive(receipt.gatewayPid)) return;
+    if (pidMayBeAlive(restart.ownerPid) || pidMayBeAlive(receipt.gatewayPid)) return;
     const head = this.agy.updateIdentity();
     if (receipt.state === "failed" || receipt.state === "started" && head && head.agySelection !== restart.checkpoint?.agySelection) {
       const output = this.restartOutput(restart, update
@@ -7003,7 +6993,7 @@ export class Superagent {
       }
       if (!receipt) {
         const live = this.live.get("main");
-        if (!live || this.pidAlive(restart.ownerPid) || !["checking", "acknowledging"].includes(restart.state)) return;
+        if (!live || pidMayBeAlive(restart.ownerPid) || !["checking", "acknowledging"].includes(restart.state)) return;
         const input = this.store.input(restart.inputId);
         if (!input) return;
         if (groupRoom(this.config, input.route)) {
@@ -7036,7 +7026,7 @@ export class Superagent {
         return;
       }
       const live = this.live.get("main");
-      if (!live || this.pidAlive(restart.ownerPid)) return;
+      if (!live || pidMayBeAlive(restart.ownerPid)) return;
       const actual = await this.state(live);
       const owner = JSON.parse(this.store.getMeta("gateway:head") ?? "null") as { pid: number; sessionId: string; sessionFile: string } | null;
       const socket = JSON.parse(this.store.getMeta("gateway:socket") ?? "null") as { pid: number } | null;
@@ -7045,7 +7035,7 @@ export class Superagent {
         && owner?.sessionId === restart.sessionId && owner.sessionFile === restart.sessionFile
         && typeof receipt.successorPid === "number" && Number.isSafeInteger(receipt.successorPid) && receipt.successorPid > 0
         && receipt.successorPid !== receipt.gatewayPid && socket?.pid === receipt.successorPid
-        && !this.pidAlive(receipt.gatewayPid);
+        && !pidMayBeAlive(receipt.gatewayPid);
       if (!replacement) return;
       if (receipt.state === "started" && this.initialization?.state === "complete" && this.initialization.sessionId === actual.sessionId) {
         if (restart.releaseUpdate && !restart.checkpoint) {
@@ -7269,7 +7259,7 @@ export class Superagent {
       const work = lane?.workState === "paused" ? "일시정지" : lane?.workState === "completed" ? "완료"
         : lane?.workState === "cancelled" ? "취소" : "";
       const model = agy ? this.agy.model(agy) : live ? this.modelChanges.has(id) || this.modelHolds.has(id) ? null : live.observedModel : lane?.model;
-      const effort = lane || !model ? undefined : agy ? this.agyConfig(agy, "thought_level")?.native.currentValue : live?.observedThinkingLevel;
+      const effort = lane || !model ? undefined : agy ? this.agy.configuration(agy, "thought_level")?.native.currentValue : live?.observedThinkingLevel;
       return { signal, state: [(lane?.engine ?? this.headEngine()).toUpperCase(), work, state, pending ? `대기열 ${pending}` : "", uncertain ? `미확인 ${uncertain}` : ""].filter(Boolean).join(" · "),
         model: model ? `${live || agy ? "" : "설정: "}${laneModelArgument(model)}${effort ? ` · 추론 ${effort}` : ""}` : "모델 미확인" };
     };
@@ -7418,10 +7408,10 @@ export class Superagent {
       "HEAD stop refused: the selected request is not the only verifiable owner of this native turn. No work was stopped. Use /stop head to explicitly stop shared HEAD work.",
       "cancelled");
     const head = this.headWork();
-    if (!head || !this.headStopCohort(head, sourceId, exact).length) { refuse(); return; }
+    const initial = head && this.headStopCohort(head, sourceId, exact);
+    if (!head || !initial?.length) { refuse(); return; }
     if ("driver" in head) {
-      const ids = this.headStopCohort(head, sourceId, exact);
-      this.admitStop(input, "main", ids);
+      this.admitStop(input, "main", initial);
       try {
         await this.agy.cancel("main");
         if (head.driver.busy || head.input) throw new Error("AGY turn cancellation is unconfirmed");
@@ -7455,6 +7445,13 @@ export class Superagent {
       this.headStopping--;
       this.observePresetRoles();
     }
+  }
+
+  private cancelStoppedDeferred(input: InputRecord): boolean {
+    const stopped = this.deferredStoppedByBoundary(input.id) && this.shouldCancelDeferredHead(input)
+      || this.deferredLaneResumeStopped(input);
+    if (stopped) this.store.settle(input.id, "cancelled");
+    return stopped;
   }
 
   private shouldCancelDeferredHead(input: InputRecord): boolean {
@@ -7512,7 +7509,7 @@ export class Superagent {
       if ((earlier.discordPeerBotId !== undefined || this.ownerChat(earlier))
         && !this.controls.has(earlier.id) && this.shouldCancelDeferredHead(earlier)) withdraw.push(earlier.id);
     }
-    if (!this.store.submitAgyHeadReset(input.id, `sg-reset-${key(input.id)}`, head.generation, withdraw)) return;
+    if (!this.store.submitAgyHeadReset(input.id, `sg-reset-${shortDigest(input.id)}`, head.generation, withdraw)) return;
     this.headStopping++;
     this.engineSwitch = this.resetAgyHead(input, head).finally(() => {
       this.engineSwitch = undefined;
@@ -7631,7 +7628,7 @@ export class Superagent {
       }
     }
     if (head?.input && cancelledInputIds.includes(head.input.id)) this.clearRun(head);
-    this.store.submit(input.id, `sg-stop-${key(input.id)}`, head?.generation ?? Number(this.store.getMeta("main:generation") ?? "0"));
+    this.store.submit(input.id, `sg-stop-${shortDigest(input.id)}`, head?.generation ?? Number(this.store.getMeta("main:generation") ?? "0"));
   }
 
   private async pauseGoalAndCancelChildren(live: Live, state: RuntimeState, failures: unknown[]): Promise<void> {
@@ -7654,7 +7651,7 @@ export class Superagent {
     if (target !== "main") {
       try {
         this.authorized(this.requireLane(target).route, "work");
-        if (!this.store.submit(input.id, `sg-stop-${key(input.id)}`, this.live.get("main")?.generation ?? 0)) return;
+        if (!this.store.submit(input.id, `sg-stop-${shortDigest(input.id)}`, this.live.get("main")?.generation ?? 0)) return;
         await this.pauseLane(target);
         this.controlReply(input, `Lane ${JSON.stringify(target)} is paused. Gateway, HEAD and unrelated lanes remain running.`, "cancelled");
       } catch {
@@ -7802,6 +7799,13 @@ export class Superagent {
     return true;
   }
 
+  private reconnectResolvedAgy(target: string): void {
+    const live = this.agy.live.get(target);
+    if (!live || this.store.hasInput(target, "uncertain")) return;
+    this.blocked.add(target);
+    this.background(this.agy.reconnect(live).then(() => { this.blocked.delete(target); return this.kick(); }));
+  }
+
   private async resolveControl(input: InputRecord, command: HeadCommand): Promise<void> {
     if (/^--lane(?:\s|$)/.test(command.argument)) {
       this.resolveLaneControl(input, command.argument);
@@ -7846,11 +7850,7 @@ export class Superagent {
       this.controlReply(input, `Uncertain HEAD input ${JSON.stringify(selected.id)} is now cancelled and no longer holds the durable queue. Native work must still settle before later work runs. This is not a retry and not a completion claim. ${hint}`, "done");
       const head = this.live.get("main");
       if (head) this.background(this.finish(head));
-      const agy = this.agy.live.get("main");
-      if (agy && !this.store.hasInput("main", "uncertain")) {
-        this.blocked.add("main");
-        this.background(this.agy.reconnect(agy).then(() => { this.blocked.delete("main"); return this.kick(); }));
-      }
+      this.reconnectResolvedAgy("main");
       this.wakeOutputs(input.route);
       this.background(this.kick().catch(this.report));
     };
@@ -7922,11 +7922,7 @@ export class Superagent {
       if (requestId) live.pausedWorkerAdmissions?.delete(requestId);
       this.background(this.finish(live));
     }
-    const agy = this.agy.live.get(lane.id);
-    if (agy && !this.store.hasInput(lane.id, "uncertain")) {
-      this.blocked.add(lane.id);
-      this.background(this.agy.reconnect(agy).then(() => { this.blocked.delete(lane.id); return this.kick(); }));
-    }
+    this.reconnectResolvedAgy(lane.id);
     this.background(this.syncLaneThreadTitle(lane));
     this.wakeOutputs(control.route);
     this.background(this.kick().catch(this.report));
@@ -8014,7 +8010,7 @@ export class Superagent {
       }
       // Persist the one attempt before invoking the CLI. Crash recovery holds
       // submitted inputs as uncertain; neither callback replay nor recovery spends again.
-      if (!this.store.submit(input.id, `sg-usage-reset-${key(input.id)}`, head.generation)) return;
+      if (!this.store.submit(input.id, `sg-usage-reset-${shortDigest(input.id)}`, head.generation)) return;
       this.headUsageResetActive = true;
       try {
         let outcome: Awaited<ReturnType<typeof redeemOmpUsageReset>>;
@@ -8078,18 +8074,10 @@ export class Superagent {
       text: `OMP 리셋권 · 현재 사용 불가\n\n${banked.join("\n")}` });
   }
 
-
-  private agyConfig(live: AgyLive, category: string) {
-    const native = live.driver.configOptions.find(option => option.category === category || option.id === category);
-    if (!native || native.type !== "select") return null;
-    const options = native.options.flatMap(option => "options" in option ? option.options : [option]);
-    return { native, options };
-  }
-
   inspectAgyModels() {
     const live = this.agy.live.get("main") ?? [...this.agy.live.values()][0];
     return { engine: "agy", current: live ? this.agy.model(live) : null,
-      candidates: live ? this.agyConfig(live, "model")?.options.map(option => ({ provider: "agy", id: option.value, name: option.name })) ?? [] : [],
+      candidates: live ? this.agy.configuration(live, "model")?.options.map(option => ({ provider: "agy", id: option.value, name: option.name })) ?? [] : [],
       guidance: "AGY owns model availability. An unopened AGY lane uses its native default; no OMP model or preset is substituted." };
   }
 
@@ -8139,7 +8127,7 @@ export class Superagent {
           : "모델 메뉴가 만료되었습니다. /model을 다시 열어 주세요.", "cancelled"); return true;
       }
     }
-    const selection = this.agyConfig(live, category);
+    const selection = this.agy.configuration(live, category);
     if (!selection) { this.controlReply(input, "AGY가 이 세션에서 해당 설정을 제공하지 않습니다.", "cancelled"); return true; }
     if (!command.argument || command.argument === "list" && !boardEffort) {
       const values = selection.options.map(option => (command.name === "model" ? "agy/" : "") + option.value);
@@ -8164,7 +8152,7 @@ export class Superagent {
       return true;
     }
     if (!this.headEngineIdle()) { this.controlReply(input, "AGY HEAD가 작업 중이어서 설정을 변경하지 않았습니다.", "cancelled"); return true; }
-    if (!this.store.submit(input.id, "agy-config-" + key(input.id), live.generation)) return true;
+    if (!this.store.submit(input.id, "agy-config-" + shortDigest(input.id), live.generation)) return true;
     try {
       await this.setAgyConfig(live, category, value, input.id);
       this.controlReply(input, boardEffort ? `AGY HEAD · 현재 추론 수준: ${value}`
@@ -8436,7 +8424,7 @@ export class Superagent {
           return;
         }
       }
-      const requestId = `sg-head-${key(input.id)}-${live.generation}`;
+      const requestId = `sg-head-${shortDigest(input.id)}-${live.generation}`;
       if (!this.store.submit(input.id, requestId, live.generation)) return;
       submitted = true;
       if (fast && beforeModel) {
@@ -8575,7 +8563,7 @@ export class Superagent {
 
   private laneModelTurn(id: string): string | undefined {
     const live = this.live.get(id);
-    return live?.input && key(JSON.stringify([live.input.id, live.input.requestId, live.ownedRuns]));
+    return live?.input && shortDigest(JSON.stringify([live.input.id, live.input.requestId, live.ownedRuns]));
   }
 
   private modelPickerLane(input: InputRecord) {
@@ -8911,7 +8899,7 @@ export class Superagent {
           const result = await this.prReviews.advance(previous, head, policy, this.stopSignal.signal, verifyRound);
           verifyRound();
           if (this.store.getMeta(slot) !== result.text && this.store.input(previous.inputId)?.state === "done") {
-            this.store.queueOutput({ id: `${previous.inputId}:pr-status:${key(result.text)}`, sourceId: previous.inputId,
+            this.store.queueOutput({ id: `${previous.inputId}:pr-status:${shortDigest(result.text)}`, sourceId: previous.inputId,
               route: lane.route, text: result.text });
             this.background(this.flushOutputs());
           }
@@ -9008,9 +8996,8 @@ export class Superagent {
     }
     if (this.nextHeadQuotaCheck !== undefined && Date.now() >= this.nextHeadQuotaCheck
       && !this.recoveryReconciliation && this.recoveryControllerIdle() && !this.headUsageResetActive) {
-      // Only a proven quota hold arms the ordinary wake. Respect OMP's
-      // five-minute usage cache rather than probing on every intake/tick.
-      this.nextHeadQuotaCheck = Date.now() + HEAD_QUOTA_CHECK_MS;
+      // Only a proven quota hold arms the wake, once per OMP usage cache interval.
+      this.nextHeadQuotaCheck = Date.now() + USAGE_REPORT_TTL_MS;
       this.background(this.reconcileHeadRecovery(true));
     }
     if (this.pumping) { this.repeat = true; return this.pumping; }
@@ -9982,7 +9969,7 @@ export class Superagent {
     const ownerFiles = attachmentData.descriptions.length > 0
       && (source.route.platform === "discord" || source.route.platform === "telegram");
     if ((directTopic || ownerFiles) && !await this.dispatchRouteReady(source.route, "bound-work")) return;
-    const requestId = `sg-${key(input.id)}-${live.generation}`;
+    const requestId = `sg-${shortDigest(input.id)}-${live.generation}`;
     let stagedTransfer: AsyncDisposable | undefined;
     if (attachmentData.workerFiles) {
       const pending = this.store.input(input.id);
@@ -10220,7 +10207,7 @@ export class Superagent {
     if (nativeOwner?.requestId) {
       const requestIds = [...live.admitted.keys(), requestId];
       metadata[nativeOwnerKey(input.id)] = JSON.stringify({
-        ...nativeOwner, requestId, nativePromptDigest: nativePromptDigest(message), requestIds,
+        ...nativeOwner, requestId, nativePromptDigest: shortDigest(message), requestIds,
       });
       for (const admitted of live.admitted.values()) {
         const key = nativeOwnerKey(admitted.input.id);
@@ -10326,15 +10313,13 @@ export class Superagent {
 
   private observeHeadFollowup(live: Live, owner: InputRecord, message: Record<string, unknown>): void {
     if (live.id !== "main" || live.admitted.size < 2 || !live.running) return;
-    if (message.role === "user" && !message.synthetic) {
-      const first = Array.isArray(message.content)
-        ? record(message.content.find(part => record(part).type === "text")).text : message.content;
-      if (typeof first !== "string") return;
+    const first = writtenPromptText(message);
+    if (first !== undefined) {
       const header = /^`{3,}superagent-runtime-context\nRequest ID: ([^\r\n]+)\n\nOriginal source ID: ([^\r\n]+)\n\nOriginal authorized conversation: ([^\r\n]+)\n\n/u.exec(first);
       if (!header) return;
       const sourceId = header[1];
       if (!sourceId || sourceId !== header[2] || sourceId === owner.id || header[3] !== routeKey(owner.route)) return;
-      const admitted = live.admitted.get(`sg-${key(sourceId)}-${live.generation}`);
+      const admitted = live.admitted.get(`sg-${shortDigest(sourceId)}-${live.generation}`);
       if (admitted?.input.id === sourceId && admitted.input.messageId
         && routeKey(admitted.input.route) === routeKey(owner.route)) {
         // After a yield, the new loop can start with this follow-up rather than the opening prompt.
@@ -10384,10 +10369,9 @@ export class Superagent {
     if (!live.headJobLoop && !(message.role === "custom" && message.customType === ASYNC_RESULT_MESSAGE_TYPE
       && live.headJobOwners?.size)) return;
     const input = live.input;
-    if (message.role === "user" && !message.synthetic && input) {
-      let first = Array.isArray(message.content)
-        ? record(message.content.find(part => record(part).type === "text")).text : message.content;
-      if (typeof first === "string" && this.headSuperstack(input)?.kind === "task") {
+    let first = writtenPromptText(message);
+    if (first !== undefined && input) {
+      if (this.headSuperstack(input)?.kind === "task") {
         const text = first.replaceAll("\r\n", "\n");
         first = text.startsWith(headSuperstackTaskPrefix) ? text.slice(headSuperstackTaskPrefix.length) : undefined;
       }
@@ -10411,12 +10395,12 @@ export class Superagent {
     }
     if (message.role === "toolResult" && (live.headJobPromptSeen || live.headJobContinuation)
       && live.running && message.isError !== true) {
-      const job = record(record(message.details).async);
-      if (job.state === "running" && typeof job.jobId === "string" && job.type === message.toolName
+      const jobId = runningJobId(message.details, message.toolName);
+      if (jobId !== undefined
         && typeof message.toolCallId === "string" && message.toolCallId
-        && (job.type === "bash" || job.type === "eval" || job.type === "task")) {
-        if (live.headJobPromptSeen) (live.headJobStarts ??= new Map()).set(job.jobId, message.toolCallId);
-        else (live.headContinuationJobIds ??= new Set()).add(job.jobId);
+        && (message.toolName === "bash" || message.toolName === "eval" || message.toolName === "task")) {
+        if (live.headJobPromptSeen) (live.headJobStarts ??= new Map()).set(jobId, message.toolCallId);
+        else (live.headContinuationJobIds ??= new Set()).add(jobId);
       }
     }
     if (message.role !== "custom") return;
@@ -10430,14 +10414,14 @@ export class Superagent {
         return owner ? owner.id === input.id || live.admitted.get(owner.requestId ?? "")?.input.id === owner.id
           : live.headJobStarts?.has(id) || live.headContinuationJobIds?.has(id);
       };
-      if (message.customType === "async-notify") {
+      if (message.customType === ASYNC_NOTIFY_MESSAGE_TYPE) {
         const reports = record(message.details).reports;
         // A service name belongs to a different namespace than an async job ID.
         if (!Array.isArray(reports) || !reports.length || reports.some(item => {
           const report = record(item);
           return report.type !== "bash" || !ownsJob(report.id);
         })) live.nonCohortJobSeen = true;
-      } else if (message.customType === "launch-completion") {
+      } else if (message.customType === LAUNCH_COMPLETION_MESSAGE_TYPE) {
         // No supervised-service launch is bound to a request by this path.
         live.nonCohortJobSeen = true;
       } else if (items) {
@@ -10481,11 +10465,11 @@ export class Superagent {
         if (entry?.type !== "message" && entry?.type !== "custom_message") continue;
         const message = transcriptEntryMessage(entry);
         if (message?.role === "toolResult" && message.isError !== true) {
-          const job = record(record(message.details).async);
-          if (job.state === "running" && job.type === message.toolName && typeof job.jobId === "string") {
-            const bound = live.headJobOwners.get(job.jobId);
-            if (bound?.input.id === sourceId && bound.callId === message.toolCallId) launched.add(job.jobId);
-            else launched.delete(job.jobId);
+          const jobId = runningJobId(message.details, message.toolName);
+          if (jobId !== undefined) {
+            const bound = live.headJobOwners.get(jobId);
+            if (bound?.input.id === sourceId && bound.callId === message.toolCallId) launched.add(jobId);
+            else launched.delete(jobId);
           }
         }
         if (message?.role !== "custom" || message.customType !== ASYNC_RESULT_MESSAGE_TYPE) continue;
@@ -10514,7 +10498,7 @@ export class Superagent {
     }
     for (const { input, jobs } of owners.values()) {
       jobs.sort();
-      const id = `${input.id}:job-result:${key(JSON.stringify([live.sessionId, jobs]))}`;
+      const id = `${input.id}:job-result:${shortDigest(JSON.stringify([live.sessionId, jobs]))}`;
       const nativeAnswer = !live.input && !unknown && owners.size === 1 && answer;
       const text = nativeAnswer ? answer : jobs.map(job => batch.get(job)).join("\n\n");
       if (text && !this.store.output(id)) outputs.push({ id, sourceId: input.id, route: input.route, text,
@@ -10663,7 +10647,7 @@ export class Superagent {
         && !this.stopped && !this.restartFence()
         && (live.id !== "main" || this.headStopping === 0)) {
         if (live.id === "main" && live.headJobMixed) return;
-        const eventId = key(JSON.stringify([live.sessionId, live.generation, progress.identity]));
+        const eventId = shortDigest(JSON.stringify([live.sessionId, live.generation, progress.identity]));
         try {
           if (this.store.progress(live.input.id, live.generation, live.sessionId, eventId, progress.text, this.editProgressInPlace(live.input.route),
             live.id === "main" ? assistantAnswerModel(message, live.observedThinkingLevel) : undefined)) {
@@ -11106,7 +11090,7 @@ export class Superagent {
     for (const frame of frames) {
       // Present only newly observed, supported dialogs.
       if (frame.secret !== true && dialogs.has(String(frame.method)) && typeof frame.id === "string"
-        && !this.store.approval(`a-${key(`${live.id}:${live.generation}:${frame.id}`)}`))
+        && !this.store.approval(`a-${shortDigest(`${live.id}:${live.generation}:${frame.id}`)}`))
         this.background(this.frame(live, frame, observation));
     }
   }
@@ -11140,7 +11124,7 @@ export class Superagent {
     }
     if (!dialogs.has(String(frame.method)) || typeof frame.id !== "string") return;
     const requestId = frame.id;
-    const id = `a-${key(`${live.id}:${live.generation}:${requestId}`)}`;
+    const id = `a-${shortDigest(`${live.id}:${live.generation}:${requestId}`)}`;
     const owner = { target: live.id, generation: live.generation, sessionId: live.sessionId };
     if (this.store.isNativeApprovalHeld(owner, id)) {
       const input = live.input;
@@ -11323,7 +11307,7 @@ export class Superagent {
       if (cancellation && isDeepStrictEqual(JSON.parse(cancellation), {
         requestId: approval.requestId, generation: approval.generation, target: approval.target,
       })) return "rejected";
-      if (id !== `a-${key(`${approval.target}:${approval.generation}:${approval.requestId}`)}`) return "rejected";
+      if (id !== `a-${shortDigest(`${approval.target}:${approval.generation}:${approval.requestId}`)}`) return "rejected";
       const generation = approval.target === "main" ? Number(this.store.getMeta("main:generation") ?? "0")
         : this.store.lane(approval.target)?.generation;
       if (generation !== approval.generation) return "rejected";

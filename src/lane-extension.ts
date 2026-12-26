@@ -1,10 +1,12 @@
-import { createHash } from "node:crypto";
+import { jsonDigest } from "./contracts";
 import { readFileSync } from "node:fs";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { fileEvidence } from "./lane/file-evidence";
 import { fileURLToPath } from "node:url";
 import type { ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { collectPendingToolCalls } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { type LaneEvidence, type LaneReportEvent, parseLaneReportResult } from "./lane/lane-report";
@@ -37,21 +39,19 @@ const parameters = Type.Object({
 // Resumed native journals can still contain retired board tools. They were never work evidence.
 const coordinationTool = (name: string) =>
   name === "lane_report" || name === RESULT_ATTACH_TOOL || name === "decision_ask" || name.startsWith("board_");
-function toolRecords(ctx: ExtensionContext, ids: ReadonlySet<string>) {
+function toolRecords(branch: readonly SessionEntry[], ids: ReadonlySet<string>) {
   const calls = new Map<string, ToolCall>();
   const results = new Map<string, ToolResultMessage>();
-  if (ids.size > 0) {
-    // Branch order preserves the first call and the last result for each ID.
-    for (const entry of ctx.sessionManager.getBranch()) {
-      if (entry.type !== "message") continue;
-      const message = entry.message;
-      if (message.role === "assistant") {
-        for (const block of message.content) {
-          if (block.type === "toolCall" && ids.has(block.id) && !calls.has(block.id)) calls.set(block.id, block);
-        }
-      } else if (message.role === "toolResult" && ids.has(message.toolCallId)) {
-        results.set(message.toolCallId, message);
+  // Branch order preserves the first call and the last result for each ID.
+  for (const entry of branch) {
+    if (entry.type !== "message") continue;
+    const message = entry.message;
+    if (message.role === "assistant") {
+      for (const block of message.content) {
+        if (block.type === "toolCall" && ids.has(block.id) && !calls.has(block.id)) calls.set(block.id, block);
       }
+    } else if (message.role === "toolResult" && ids.has(message.toolCallId)) {
+      results.set(message.toolCallId, message);
     }
   }
   return { calls, results };
@@ -68,7 +68,7 @@ function toolEvidence(id: string, records: ReturnType<typeof toolRecords>): Lane
   }
   // Native identity/time envelopes are not evidence of changed work.
   const resultRecord = { toolName: result.toolName, content: result.content, details: result.details, isError: result.isError };
-  return { kind: "tool", ref: id, fingerprint: createHash("sha256").update(JSON.stringify(resultRecord)).digest("hex") };
+  return { kind: "tool", ref: id, fingerprint: jsonDigest(resultRecord) };
 }
 
 function transportedCoordination(call: ToolCall, result: ToolResultMessage): boolean {
@@ -90,18 +90,13 @@ export default function laneExtension(pi: ExtensionAPI): void {
   const superkitPath = process.env[MANAGED_SUPERKIT_ENV];
   registerDecisionAsk(pi);
   registerResultAttach(pi);
-  let approvalSessionId: string | undefined;
-  const pendingApprovals = new Set<string>();
-  const approvals = (ctx: ExtensionContext) => {
+  let observed: { sessionId: string; approvals: Set<string>; ended: Set<string> } | undefined;
+  const observations = (ctx: ExtensionContext) => {
     const sessionId = ctx.sessionManager.getSessionId();
-    if (approvalSessionId !== sessionId) {
-      pendingApprovals.clear();
-      approvalSessionId = sessionId;
-    }
-    return pendingApprovals;
+    if (observed?.sessionId !== sessionId) observed = { sessionId, approvals: new Set(), ended: new Set() };
+    return observed;
   };
   pi.on("session_start", async (_event, ctx) => {
-    approvals(ctx);
     if (ctx.agent.kind !== "main") {
       // Subtract only our tool; never re-enable an operator-excluded native tool.
       const active = pi.getActiveTools();
@@ -119,14 +114,23 @@ export default function laneExtension(pi: ExtensionAPI): void {
   });
   pi.on("tool_approval_requested", (event, ctx) => {
     if (ctx.agent.kind === "main" && event.sessionId === ctx.sessionManager.getSessionId()) {
-      approvals(ctx).add(event.toolCallId);
+      observations(ctx).approvals.add(event.toolCallId);
     }
   });
   pi.on("tool_approval_resolved", (event, ctx) => {
-    if (event.sessionId !== ctx.sessionManager.getSessionId()) return;
-    approvals(ctx).delete(event.toolCallId);
+    if (event.sessionId === ctx.sessionManager.getSessionId() && observed?.sessionId === event.sessionId)
+      observed.approvals.delete(event.toolCallId);
   });
-  pi.on("session_shutdown", () => { pendingApprovals.clear(); });
+  pi.on("turn_start", (_event, ctx) => {
+    if (ctx.agent.kind === "main") observations(ctx).ended.clear();
+  });
+  // Parallel calls finish independently; the journal appends their results in call order.
+  pi.on("tool_execution_end", (event, ctx) => {
+    if (ctx.agent.kind === "main") observations(ctx).ended.add(event.toolCallId);
+  });
+  pi.on("session_shutdown", (_event, ctx) => {
+    if (ctx.agent.kind === "main" && observed?.sessionId === ctx.sessionManager.getSessionId()) observed = undefined;
+  });
   pi.on("before_agent_start", async (event, ctx) => {
     if (ctx.agent.kind !== "main") return;
     return { systemPrompt: [
@@ -154,7 +158,7 @@ export default function laneExtension(pi: ExtensionAPI): void {
         throw new Error("Invalid lane report parameters");
       }
       const target = params.status === "waiting" ? params.waiting : undefined;
-      if (target?.kind === "approval" && !approvals(ctx).has(target.id)) {
+      if (target?.kind === "approval" && !observations(ctx).approvals.has(target.id)) {
         throw new Error("Lane approval wait requires an observed pending native tool approval");
       }
       if (target?.kind === "job" && !ctx.getAsyncJobSnapshot()?.running.some(job => job.id === target.id)) {
@@ -164,10 +168,12 @@ export default function laneExtension(pi: ExtensionAPI): void {
       const ids = new Set<string>();
       if (target?.kind === "tool") ids.add(target.id);
       for (const item of references) if (item.kind === "tool") ids.add(item.toolCallId);
-      const records = toolRecords(ctx, ids);
+      const branch = ids.size ? ctx.sessionManager.getBranch() : [];
+      const records = toolRecords(branch, ids);
       if (target?.kind === "tool") {
         const call = records.calls.get(target.id);
-        if (!call || records.results.has(target.id) || target.id === id || call.name === "lane_report") {
+        if (!call || observations(ctx).ended.has(target.id) || records.results.has(target.id) || target.id === id || call.name === "lane_report" ||
+            !collectPendingToolCalls(branch).some(item => item.toolCallId === target.id && item.toolName === call.name)) {
           throw new Error("Lane tool wait requires an actual pending native tool call");
         }
       }

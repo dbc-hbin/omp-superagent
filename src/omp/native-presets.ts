@@ -6,7 +6,8 @@ import { getProjectAgentDir, MAIN_CONFIG_FILENAMES, normalizePathForComparison }
 import { errorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import { IsStandardObject as isRecord } from "@sinclair/typebox/value";
 import { acquireModelRoleMutation, getModelPreset, getModelPresetNames, isValidModelPresetName, saveModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
-import { formatModelStringWithRouting, pickDefaultAvailableModel, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { formatModelStringWithRouting, pickDefaultAvailableModel, resolveModelRoleValue, type ResolvedModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { formatModelSelectorValue } from "@oh-my-pi/pi-coding-agent/config/model-selector";
 import type { Settings, SettingsMirrorState } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { MODEL_PRESET_NAMES, type LaneModel, type LanePresetSnapshot, type ResolvedLanePreset, type StorePort } from "../contracts";
@@ -17,6 +18,7 @@ export type NativeModel = Awaited<ReturnType<ExtensionContext["models"]["list"]>
 export type BootstrapName = (typeof MODEL_PRESET_NAMES)[number];
 export type PresetSyncOutcome = "applied" | "deferred";
 type PresetSource = "runtime" | "overlay" | "project" | "global";
+
 export type NativePresetChoices = Partial<Record<BootstrapName, { model: LaneModel; reason: string }>>;
 const followingRoles = { high: "slow", middle: "default", low: "smol" } as const;
 const followedPresets = "head:role-following-presets";
@@ -54,6 +56,13 @@ function disabledSource(state: SettingsMirrorState, name: string): PresetSource 
     }
   }
   return undefined;
+}
+
+/** Stock's selector formatter omits inherit; an explicit preset pin must retain it. */
+function pinnedSelector(model: NativeModel, resolution: ResolvedModelRoleValue): string {
+  const selector = formatModelStringWithRouting(model);
+  const effort = resolution.explicitThinkingLevel ? resolution.thinkingLevel : undefined;
+  return effort === "inherit" ? `${selector}:inherit` : formatModelSelectorValue(selector, effort);
 }
 
 /** Native settings are the sole registry. No active role is changed to inspect or resolve a preset. */
@@ -95,6 +104,14 @@ export class NativePresetManager {
     await this.requireMigrated();
   }
 
+  private async mutate<T>(edit: () => Promise<T>): Promise<T> {
+    const release = await acquireModelRoleMutation();
+    try {
+      await this.reload();
+      return await edit();
+    } finally { release(); }
+  }
+
   private async requireMigrated(): Promise<void> {
     if (await hasUnresolvedNativeLegacy(this.settings.getAgentDir())) {
       throw new Error("Native global settings require legacy migration");
@@ -117,21 +134,15 @@ export class NativePresetManager {
     // allow-list intact through resolution, including any upstream route pins.
     if (this.scopeModels) models = this.scopeModels(models, preview);
     const selector = preview.getModelRole("default");
-    const resolved = selector ? resolveModelRoleValue(selector, models, {
-      settings: this.settings, roleLookup: preview,
-    }) : undefined;
-    const model = selector ? resolved?.model : pickDefaultAvailableModel(models, this.hasConcreteAuth);
+    const resolved = resolveModelRoleValue(selector, models, { settings: this.settings, roleLookup: preview });
+    const model = selector ? resolved.model : pickDefaultAvailableModel(models, this.hasConcreteAuth);
     if (!model) throw new Error(selector
       ? `Default model selector for native preset "${name}" is not available in the authorized coding-model pool`
       : `No authorized coding model is available for native preset "${name}"`);
-    // Keep the preset's thinking policy intact. An explicit selector effort wins
-    // over that policy in native OMP, so retain its resolved equivalent as a suffix.
-    const suffix = resolved?.explicitThinkingLevel && resolved.thinkingLevel !== undefined
-      ? `:${resolved.thinkingLevel}` : "";
     const snapshot: LanePresetSnapshot = {
       // Freeze the complete effective roles, including inherited roles and
       // removed null roles, for the Host's whole-role replacement/readback.
-      modelRoles: { ...preview.getModelRoles(), default: `${formatModelStringWithRouting(model)}${suffix}` },
+      modelRoles: { ...preview.getModelRoles(), default: pinnedSelector(model, resolved) },
       defaultThinkingLevel: cfgDefaultThinkingLevel.get(preview),
     };
     return { preset: name, model: { provider: model.provider, id: model.id }, snapshot };
@@ -205,9 +216,7 @@ export class NativePresetManager {
   /** Follow persistent native roles without changing the active native session. */
   async syncRoles(store: Pick<StorePort, "getMeta" | "setMeta">, canWrite: () => boolean,
     reloadCatalog?: () => Promise<void>): Promise<PresetSyncOutcome> {
-    const release = await acquireModelRoleMutation();
-    try {
-      await this.reload();
+    return this.mutate(async () => {
       if (!canWrite()) return "deferred";
       const settings = this.settings;
       const base = this.capture();
@@ -215,10 +224,9 @@ export class NativePresetManager {
       const ownership: PresetOwnership = before === null ? {} : JSON.parse(before);
       const resolveRoles = (models: NativeModel[]) => MODEL_PRESET_NAMES.map(name => {
         const selector = base.modelRoles[followingRoles[name]];
-        const resolution = selector ? resolveModelRoleValue(selector, models, { settings }) : undefined;
-        const model = resolution?.model;
-        const defaultSelector = model ? `${formatModelStringWithRouting(model)}${
-          resolution?.explicitThinkingLevel && resolution.thinkingLevel !== undefined ? `:${resolution.thinkingLevel}` : ""}` : null;
+        const resolution = resolveModelRoleValue(selector ?? undefined, models, { settings });
+        const { model } = resolution;
+        const defaultSelector = model ? pinnedSelector(model, resolution) : null;
         return { name, selector, model, defaultSelector };
       });
       let models = (await this.availableModels()).filter(isChatModel);
@@ -280,7 +288,7 @@ export class NativePresetManager {
       const saved = JSON.stringify(ownership);
       if (saved !== (before ?? "{}")) store.setMeta(followedPresets, saved);
       return deferred ? "deferred" : "applied";
-    } finally { release(); }
+    });
   }
 
   async resolve(name: string, thinkingContext?: Pick<LanePresetSnapshot, "defaultThinkingLevel">): Promise<ResolvedLanePreset> {
@@ -293,9 +301,7 @@ export class NativePresetManager {
 
   async persistDefaultModel(model: LaneModel): Promise<void> {
     const selector = laneModelArgument(model);
-    const release = await acquireModelRoleMutation();
-    try {
-      await this.reload();
+    return this.mutate(async () => {
       const models = (await this.availableModels()).filter(isChatModel);
       const resolved = resolveModelRoleValue(selector, models, { settings: this.settings });
       if (!sameLaneModel(resolved.model, model)) {
@@ -307,7 +313,7 @@ export class NativePresetManager {
       if (!saved || !isRecord(roles) || roles.default !== selector) {
         throw new RangeError("Global default model does not match the applied HEAD model after native readback");
       }
-    } finally { release(); }
+    });
   }
 
   /**
@@ -323,9 +329,7 @@ export class NativePresetManager {
       ...(selection.snapshot.defaultThinkingLevel !== undefined
         ? { defaultThinkingLevel: selection.snapshot.defaultThinkingLevel } : {}),
     };
-    const release = await acquireModelRoleMutation();
-    try {
-      await this.reload();
+    return this.mutate(async () => {
       const validation = getModelPreset(this.settings.overlay({ modelPresets: { selection: expected } }), "selection");
       if (validation.kind !== "found") throw new Error("Invalid native model selection snapshot");
       // Replace only the global record, not any project/overlay/runtime assignment.
@@ -344,7 +348,7 @@ export class NativePresetManager {
         throw new Error("Global model defaults do not match the applied preset after native readback");
       }
       return persisted as LanePresetSnapshot;
-    } finally { release(); }
+    });
   }
 
   /**
@@ -366,9 +370,7 @@ export class NativePresetManager {
         throw new Error("Each native bootstrap choice requires high/middle/low, an exact model identity, and a reason");
       }
     }
-    const release = await acquireModelRoleMutation();
-    try {
-      await this.reload();
+    return this.mutate(async () => {
       // Validate every supplied candidate before any writes, including choices
       // whose existing preset will be preserved rather than replaced.
       const models = (await this.availableModels()).filter(isChatModel);
@@ -424,6 +426,6 @@ export class NativePresetManager {
         store.setMeta(followedPresets, JSON.stringify(ownership));
       }
       return { created, preserved, conflicts, inspection: this.inspectLoaded(models) };
-    } finally { release(); }
+    });
   }
 }

@@ -1,11 +1,11 @@
+import { USAGE_REPORT_TTL_MS } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
+import { oauthAccountKey } from "@oh-my-pi/pi-ai/auth/types";
+import { isCurrentUsageLimit } from "@oh-my-pi/pi-ai/auth/usage-report";
 import { isWithinUsageReserve } from "@oh-my-pi/pi-ai/usage";
+import { codexRankingStrategy } from "@oh-my-pi/pi-ai/usage/openai-codex";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent";
 import { cfgRetryUsageReservePct } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { quotaTierFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import type { HeadQuotaFailure } from "./head-recovery";
-
-/** Match stock OMP's usage-report cache horizon, not a presumed provider reset time. */
-export const HEAD_QUOTA_CHECK_MS = 5 * 60_000;
 
 type QuotaSession = Pick<AgentSession, "modelRegistry" | "sessionId" | "settings"> & {
   readonly model: Pick<NonNullable<AgentSession["model"]>, "provider" | "id" | "baseUrl" | "accountAccess"> | undefined;
@@ -39,24 +39,22 @@ export async function readHeadQuota(
   // Request auth looks up the current discovery roster, which can change
   // without replacing the session's model object.
   const accountAccess = session.modelRegistry.find(provider, id)?.accountAccess ?? model.accountAccess;
-  const spark = quotaTierFor(provider, id) === "spark";
-  const windowPrefix = spark ? `${provider}:spark:` : `${provider}:`;
+  const scope = codexRankingStrategy.blockScope?.({ modelId: id });
+  if (scope !== "chat" && scope !== "spark") return false;
+  const meters = scope === "spark"
+    ? ["openai-codex:spark:primary", "openai-codex:spark:secondary"]
+    : ["openai-codex:primary", "openai-codex:secondary", "openai-codex:spend-cap"];
   return reports?.some(report => {
     const { fetchedAt, metadata } = report;
     if (report.provider !== provider || !Number.isFinite(fetchedAt) || fetchedAt <= failure.failedAt
-      || fetchedAt > now || now - fetchedAt > HEAD_QUOTA_CHECK_MS || !metadata
+      || fetchedAt > now || now - fetchedAt > USAGE_REPORT_TTL_MS || !metadata
       || metadata.source === "ratelimit-headers" || metadata.headersUpdatedAt !== undefined) return false;
-    const meters = metadata.meterStates;
-    const meter: unknown = spark
-      ? meters && typeof meters === "object" && "spark" in meters ? meters.spark : null
-      : metadata;
-    if (!meter || typeof meter !== "object" || !("allowed" in meter) || meter.allowed !== true
-      || !("limitReached" in meter) || meter.limitReached !== false) return false;
-    // The verdict can include credit-funded overage. Check actual headroom in
-    // this report, not just the potentially older snapshot used by model health.
-    const windows = report.limits.filter(limit =>
-      limit.id === `${windowPrefix}primary` || limit.id === `${windowPrefix}secondary`);
-    const limits = windows.length || spark ? windows : report.limits.filter(limit => limit.id === `${provider}:spend-cap`);
+    const meter = codexRankingStrategy.healableBlockScopes?.(report).find(item => item.blockScope === scope);
+    if (meter?.healthy !== true) return false;
+    // A reset can age out evidence of headroom, but cannot turn a spent or
+    // reserve-bound measurement into proof of recovery on the same report.
+    const limits = meter.limits.filter(limit => meters.includes(limit.id));
+    if (!limits.some(limit => isCurrentUsageLimit(report, limit, now))) return false;
     // Local reports carry the credential row. A broker may carry only the
     // Codex account ID; accept it only if it maps to exactly one native row.
     const accountId = metadata.accountId;
@@ -66,12 +64,11 @@ export async function readHeadQuota(
     const account = accounts.find(candidate => candidate.credentialId === credentialId);
     if (!account || !eligible.some(candidate => candidate.credentialId === account.credentialId)
       || !sessions.permits(provider, sessionId, account.credentialId)) return false;
-    // Use the identity precedence ModelRegistry uses for its discovered account roster.
-    const accountKey = account.accountId ?? account.email ?? account.projectId;
+    const accountKey = oauthAccountKey(account);
     if (accountAccess && (!accountKey || !Object.hasOwn(accountAccess, accountKey))) return false;
     const reservePct = oauth.policy(provider, account)?.reservePct ?? cfgRetryUsageReservePct.get(session.settings);
     const reserveFraction = Math.max(0, Math.min(100, reservePct)) / 100;
-    return Number.isFinite(reserveFraction) && limits.length > 0 && limits.every(limit => {
+    return Number.isFinite(reserveFraction) && limits.every(limit => {
       const used = limit.amount.usedFraction;
       return limit.status !== "exhausted" && typeof used === "number" && used >= 0
         && !isWithinUsageReserve(1 - used, reserveFraction);

@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { hasFsCode, isEexist, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 import { errorMessage, isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { agyProfileName, buildAgyProfile } from "./agy-profile";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -443,7 +444,6 @@ type ManagedSuperkitLaunchOptions = Omit<ManagedSuperkitLaunchInput, "managedSup
   managedSuperkitPath?: string;
   env: Record<string, string | undefined>;
   bunCommand: string[];
-  discoveryTimeoutMs?: number;
 };
 export type ManagedSuperkitLaunchComposition = {
   extensionPaths: string[];
@@ -474,31 +474,21 @@ async function launchPhase<T>(deadline: number, message: string, run: (assertAct
   } finally { finished = true; }
 }
 
-/** Snapshot native discovery in the exact environment the installed CLI will use. */
-export async function managedSuperkitLaunchExtensions(options: ManagedSuperkitLaunchOptions & { managedSuperkitPath: string }): Promise<ManagedSuperkitLaunchComposition> {
-  return (await managedSuperkitLaunch(options)).composition;
-}
-
-/**
- * Run native launch discovery in the Host SDK helper. With `prepare`, the same
- * helper process then prepares the native session from the manifest the caller
- * builds after seeing the composition, so one launch costs one helper spawn.
- * The helper prepares nothing until that manifest arrives on its stdin.
- */
-export async function managedSuperkitLaunch(options: ManagedSuperkitLaunchOptions, prepare?: {
+/** Discover the native composition and prepare its manifest in the same Host SDK helper. */
+export async function managedSuperkitLaunch(options: ManagedSuperkitLaunchOptions, prepare: {
   /** Native stderr destination; preparation output may contain session data. */
   stderr: number;
   timeoutMs: number;
-  beforeManifest?: () => void;
+  beforeManifest: () => void;
   manifest: (composition: ManagedSuperkitLaunchComposition) => unknown;
-}): Promise<{ composition: ManagedSuperkitLaunchComposition; prepared?: string; deadline?: number }> {
+}): Promise<{ composition: ManagedSuperkitLaunchComposition; prepared: string; deadline: number }> {
   if (!options.bunCommand.length) throw new Error("Managed Superkit discovery requires the launcher's Bun command");
-  const { env, bunCommand, discoveryTimeoutMs = LAUNCH_DISCOVERY_TIMEOUT_MS, ...input } = options;
+  const { env, bunCommand, ...input } = options;
   const helper = join(import.meta.dir, "../host-sdk-helper.ts");
   const child = Bun.spawn([...bunCommand, ...(input.worker ? ["--no-install"] : []), helper, "launch"], {
     cwd: input.worker ? dirname(options.configPath) : options.cwd,
     env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
-    stdin: "pipe", stdout: "pipe", stderr: prepare?.stderr ?? "ignore",
+    stdin: "pipe", stdout: "pipe", stderr: prepare.stderr,
   });
   const reader = child.stdout.getReader();
   const decoder = new TextDecoder();
@@ -513,9 +503,9 @@ export async function managedSuperkitLaunch(options: ManagedSuperkitLaunchOption
     return true;
   };
   try {
-    const discoveryDeadline = performance.now() + Math.max(1, discoveryTimeoutMs);
+    const discoveryDeadline = performance.now() + LAUNCH_DISCOVERY_TIMEOUT_MS;
     const composition = await launchPhase(discoveryDeadline, "Stock OMP discovery timed out", async () => {
-      child.stdin.write(JSON.stringify(input.managedSuperkitPath === undefined ? null : input) + "\n");
+      child.stdin.write(stringifyJsonLine(input.managedSuperkitPath === undefined ? null : input) + "\n");
       child.stdin.flush();
       let scan = 0;
       for (;;) {
@@ -529,18 +519,9 @@ export async function managedSuperkitLaunch(options: ManagedSuperkitLaunchOption
         output = output.slice(newline + 1);
         scan = 0;
         if (line.startsWith(LAUNCH_ERROR_MARKER)) throw new Error(JSON.parse(line.slice(LAUNCH_ERROR_MARKER.length)));
-        if (line.startsWith(LAUNCH_MARKER)) {
-          const result: ManagedSuperkitLaunchComposition = JSON.parse(line.slice(LAUNCH_MARKER.length));
-          if (!prepare) {
-            child.stdin.end();
-            // Discovery-only mode has no further output to consume.
-            if (await child.exited !== 0) throw new Error("Stock OMP discovery failed");
-          }
-          return result;
-        }
+        if (line.startsWith(LAUNCH_MARKER)) return JSON.parse(line.slice(LAUNCH_MARKER.length)) as ManagedSuperkitLaunchComposition;
       }
     });
-    if (!prepare) return { composition };
 
     const deadline = performance.now() + Math.max(1, prepare.timeoutMs);
     const timeout = "Native session preparation timed out";
@@ -549,7 +530,7 @@ export async function managedSuperkitLaunch(options: ManagedSuperkitLaunchOption
       const payload = JSON.stringify(await prepare.manifest(composition));
       // A timed-out manifest builder must never cross the worker launch fence.
       assertActive();
-      prepare.beforeManifest?.();
+      prepare.beforeManifest();
       child.stdin.write(payload);
       child.stdin.end();
       while (await read()) {}

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { shortDigest } from "../contracts";
 import type { Approval, ApprovalResolution, DialogResponse, StorePort } from "../contracts";
 import { parseDialog, type Question } from "../messaging/dialog";
 import { DeliveryError } from "../messaging/delivery";
@@ -32,7 +32,7 @@ export interface DecisionView {
 }
 
 export function decisionId(sessionId: string, toolCallId: string): string {
-  return `d-${createHash("sha256").update(JSON.stringify([sessionId, toolCallId])).digest("hex").slice(0, 24)}`;
+  return `d-${shortDigest(JSON.stringify([sessionId, toolCallId]))}`;
 }
 
 /** Only the managed decision tool's structured questions enter this ledger. */

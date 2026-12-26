@@ -14,6 +14,11 @@ import {
 } from "@agentclientprotocol/sdk";
 import { version as bundledVersion } from "../../package.json" with { type: "json" };
 
+export function agySelectOption(options: readonly SessionConfigOption[], category: string) {
+  const option = options.find(item => item.category === category || item.id === category);
+  return option?.type === "select" ? option : undefined;
+}
+
 export type AgyInput = { sourceId: string; text: string } | { sourceId: string; content: ContentBlock[] };
 export interface AgyPermission {
   sessionId: string;
@@ -149,14 +154,8 @@ export class AgySession {
     finally { clearTimeout(deadline); }
   }
   get busy(): boolean { return this.#turn !== undefined; }
-  get model(): string | null {
-    const option = this.#configOptions.find(option => option.id === "model" || option.category === "model");
-    return option?.type === "select" ? option.currentValue : null;
-  }
-  get thoughtLevel(): string | null {
-    const option = this.#configOptions.find(option => option.id === "thought_level" || option.category === "thought_level");
-    return option?.type === "select" ? option.currentValue : null;
-  }
+  get model(): string | null { return agySelectOption(this.#configOptions, "model")?.currentValue ?? null; }
+  get thoughtLevel(): string | null { return agySelectOption(this.#configOptions, "thought_level")?.currentValue ?? null; }
 
   async #open(): Promise<void> {
     const agent = this.#connection.agent;

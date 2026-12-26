@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { textDigest } from "../contracts";
 import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -165,7 +165,7 @@ async function checkout(input: Input, state: string, sandbox: string, signal: Ab
     stdin: blobs.map(file => `${file.hash}\n`).join(""),
     bytes: totalBytes + blobs.length * 100,
   })).reverse();
-  const claim = join(state, `work-${createHash("sha256").update(input.id).digest("hex")}`);
+  const claim = join(state, `work-${textDigest(input.id)}`);
   // The exclusive claim means an interrupted submission is never silently replayed over its checkout.
   await mkdir(claim, { mode: 0o700 });
   const worktree = join(claim, "checkout");

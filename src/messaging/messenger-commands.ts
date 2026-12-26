@@ -2,7 +2,7 @@ import catalog from "./messenger-command-catalog.json" with { type: "json" };
 import type { Inbound } from "../contracts";
 
 /** Owner controls and platform-specific registration metadata shared with the native Gateway. */
-export const MESSENGER_COMMAND_CATALOG: readonly {
+const MESSENGER_COMMAND_CATALOG: readonly {
   readonly name: string;
   readonly description: string;
   readonly text?: string;
@@ -13,8 +13,7 @@ export const MESSENGER_COMMAND_CATALOG: readonly {
   };
 }[] = catalog;
 
-export const MESSENGER_COMMANDS = MESSENGER_COMMAND_CATALOG.filter(command => !command.platforms || command.platforms.includes("telegram"));
-export const SLACK_COMMANDS = MESSENGER_COMMAND_CATALOG.filter(command => !command.platforms || command.platforms.includes("slack"));
+const SLACK_COMMANDS = MESSENGER_COMMAND_CATALOG.filter(command => !command.platforms || command.platforms.includes("slack"));
 
 /** Never promote a slash token exposed by Telegram's routing-only redaction. */
 export function telegramCommandBlocked(input: Inbound): boolean {

@@ -1,5 +1,16 @@
 import { closeSync, constants, fstatSync, openSync, readSync, type Stats } from "node:fs";
 import { hasFsCode } from "@oh-my-pi/pi-utils/fs-error";
+import { tryParseJson } from "@oh-my-pi/pi-utils/json";
+
+/** Only ESRCH proves absence; invalid or inaccessible PIDs cannot release a host. */
+export function pidMayBeAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return !hasFsCode(error, "ESRCH"); }
+}
+
+export function permissionDenied(error: unknown): boolean {
+  return hasFsCode(error, "EACCES") || hasFsCode(error, "EPERM");
+}
 
 /** Read only the bounded private regular file inspected by the caller. */
 export function readExitRecord(path: string, expected: Stats | undefined): unknown {
@@ -8,7 +19,7 @@ export function readExitRecord(path: string, expected: Stats | undefined): unkno
   let fd: number;
   try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch (error) {
-    if (hasFsCode(error, "EACCES") || hasFsCode(error, "EPERM")) return null;
+    if (permissionDenied(error)) return null;
     throw error;
   }
   try {
@@ -19,10 +30,6 @@ export function readExitRecord(path: string, expected: Stats | undefined): unkno
     if (readSync(fd, bytes) !== bytes.length) return null;
     const after = fstatSync(fd);
     if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) return null;
-    try { return JSON.parse(bytes.toString("utf8")); }
-    catch (error) {
-      if (error instanceof SyntaxError) return null;
-      throw error;
-    }
+    return tryParseJson(bytes.toString("utf8"));
   } finally { closeSync(fd); }
 }

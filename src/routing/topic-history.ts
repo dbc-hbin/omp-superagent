@@ -1,13 +1,15 @@
-import { createHash } from "node:crypto";
+import { shortDigest, textDigest } from "../contracts";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize } from "node:path";
+import { truncate } from "@oh-my-pi/pi-utils/format";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { isUserWrittenPrompt } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { parseSessionContent, type SessionLoadResult } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { Inbound, Lane } from "../contracts";
 import { parseLaneReportResult } from "../lane/lane-report";
-import { nativeBranch, nativePromptDigest, nativeRequestScope, nativeTerminalOutcome } from "../omp/native-outcome";
+import { nativeBranch, nativeRequestScope, nativeTerminalOutcome } from "../omp/native-outcome";
 
 export interface TopicMatch {
   readonly laneId: string;
@@ -170,7 +172,7 @@ export function routingSubject(text: string): string | null {
 
 /** An exact, same-conversation owner source need not pass a search relevance threshold. */
 export function routingExcerpt(text: string): string {
-  return ownerRoutingProse(text).slice(0, EXCERPT);
+  return truncate(ownerRoutingProse(text), EXCERPT, "");
 }
 
 type RecallItem = { readonly content: string; readonly id?: string; readonly source?: string };
@@ -228,7 +230,7 @@ function journalRequest(raw: string, lane: Lane) {
   if (!manager && !topicReply) return false;
   const fencedManager = manager && leading && closeBeforeText < 0 && !body.slice(0, end).includes(header[1]);
   const joinedTopic = manager && scope[laneIndex + 2] === joinedTopicProvenance && scope[laneIndex + 3]?.startsWith("Brief: ");
-  return { inputId, digest: nativePromptDigest(inputId), manager, fencedManager, topicReply, joinedTopic };
+  return { inputId, digest: shortDigest(inputId), manager, fencedManager, topicReply, joinedTopic };
 }
 
 function journalBranch({ entries, invalidHeader, malformedRecords }: SessionLoadResult,
@@ -302,7 +304,7 @@ async function* matchJournal(entries: readonly SessionEntry[], lane: Lane, recei
     const user = entry.type === "message" && isRecord(entry.message) && entry.message.role === "user" ? entry.message : null;
     if (!user || !eligible(at) || !nativeId.test(entry.id)) continue;
     if ("entryId" in selection && entry.id !== selection.entryId) continue;
-    if (user.synthetic === true || user.parentIrc || user.attribution === "agent") continue;
+    if (user.parentIrc || !isUserWrittenPrompt(user)) continue;
     const raw = promptText(user.content);
     const request = journalRequest(raw, lane);
     if (request === false) continue;
@@ -399,7 +401,7 @@ export async function readPastTopic(text: string, lane: Lane, receivedAt: number
   const entries = await readJournal(lane, { remaining: MAX_SEARCH });
   if (entries === null) return null;
   for await (const match of matchJournal(entries, lane, receivedAt, { entryId }, ownerOpening)) {
-    if (createHash("sha256").update(match.evidence).digest("hex") === evidenceHash) return match;
+    if (textDigest(match.evidence) === evidenceHash) return match;
   }
   return null;
 }

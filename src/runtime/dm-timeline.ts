@@ -1,5 +1,4 @@
-import { createHash } from "node:crypto";
-import { physicalRoute, physicalRouteKey, type Inbound, type Route, type StorePort } from "../contracts";
+import { shortDigest, physicalRoute, physicalRouteKey, type Inbound, type Route, type StorePort } from "../contracts";
 import { compareMessageIds } from "../routing/message-order";
 
 interface DmBoundary {
@@ -17,7 +16,7 @@ interface DmCommandBoundary {
 }
 
 export function newLogicalTopicId(sourceId: string): string {
-  return `topic-${createHash("sha256").update(sourceId).digest("hex").slice(0, 24)}`;
+  return `topic-${shortDigest(sourceId)}`;
 }
 
 export function eventOrderId(input: Inbound): string | null {

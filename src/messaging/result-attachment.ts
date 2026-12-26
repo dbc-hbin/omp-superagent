@@ -2,6 +2,7 @@ import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { asRecord } from "@oh-my-pi/pi-utils/type-guards";
+import { tryParseJson } from "@oh-my-pi/pi-utils/json";
 import { Type } from "@sinclair/typebox/type";
 import type { Inbound } from "../contracts";
 import { hasWrittenDirectivePrefix, isOriginalMessage, readWorkerPlacementDirective, workerPlacementDirectiveKind, writtenDirectiveText } from "./written-directives";
@@ -238,8 +239,7 @@ export function readResultAttachmentStart(frame: Record<string, unknown>): Attac
   const args = asRecord(frame.args);
   if (args?.path !== `xd://${RESULT_ATTACH_TOOL}` ||
     typeof args.content !== "string" || args.content.length > 8192) return null;
-  try { return attachmentArgs(JSON.parse(args.content)); }
-  catch (error) { if (!(error instanceof SyntaxError)) throw error; return null; }
+  return attachmentArgs(tryParseJson(args.content));
 }
 
 /** Parse only a live successful native tool execution result, never prose. */

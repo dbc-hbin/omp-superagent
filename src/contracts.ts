@@ -1,11 +1,16 @@
 import type { Store } from "./storage/store";
 import type { DeferredRoutingQueue } from "./storage/deferred-routing";
 import type { ModelPreset as NativeModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-settings";
-import type { LaneEvidence, LaneReport, LaneWaitTarget } from "./lane/lane-report";
+import type { LaneEvidence, LaneWaitTarget } from "./lane/lane-report";
 import type { GroupReply, GroupRequest } from "./group/group-policy";
 import type { StagedResultAttachment } from "./messaging/result-attachment";
 import type { RemotePlacement } from "./worker/worker-wire";
 import type { OmpResetAccount } from "./omp/omp-usage";
+
+/** Persisted identities: hash UTF-8 bytes with the original JSON key order and ID width. */
+export const textDigest = (text: string) => Bun.CryptoHasher.hash("sha256", text, "hex");
+export const jsonDigest = (value: unknown) => textDigest(JSON.stringify(value));
+export const shortDigest = (text: string) => textDigest(text).slice(0, 24);
 
 /** Portable sockaddr_un budget shared by local and remote Hosts. */
 export const fitsUnixSocket = (path: string) => Buffer.byteLength(path) <= 100;

@@ -1,11 +1,13 @@
-import { createHash } from "node:crypto";
+import { shortDigest } from "../contracts";
 import {
-  accessSync, closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
+  closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
   realpathSync, renameSync, unlinkSync, type Stats,
 } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { isExecutable } from "@oh-my-pi/pi-utils/executable";
 import { isEexist, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { escapeXmlAttribute } from "@oh-my-pi/pi-utils/sanitize-text";
 import { credentialEnvNames, type Config } from "../config/config";
 import { readCredentialFile, stagePrivateFile, validateCredential } from "../config/credentials";
 
@@ -72,7 +74,7 @@ function searchPath(...directories: string[]): string {
 }
 function definition(config: Registration, adapters: AutostartAdapters): Definition {
   const stateDir = canonical(resolve(config.stateDir));
-  const label = `app.omp-superagent.${createHash("sha256").update(stateDir).digest("hex").slice(0, 24)}`;
+  const label = `app.omp-superagent.${shortDigest(stateDir)}`;
   const executable = realpathSync(adapters.executable);
   const home = adapters.home;
   if (!isAbsolute(home) || !isAbsolute(executable)) throw new Error("Autostart requires absolute OS home and Bun paths");
@@ -86,8 +88,8 @@ function definition(config: Registration, adapters: AutostartAdapters): Definiti
 function xml(value: string): string {
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value) || Buffer.from(value).toString("utf8") !== value)
     throw new Error("Autostart paths must be valid XML UTF-8 strings");
-  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;").replaceAll("'", "&apos;");
+  // Ownership compares plist bytes, including the historical apostrophe escape.
+  return escapeXmlAttribute(value).replaceAll("'", "&apos;");
 }
 function unxml(encoded: string): string {
   return encoded.replace(/&amp;|&lt;|&gt;|&quot;|&apos;/g, entity => {
@@ -244,8 +246,7 @@ async function mutate(change: RegistrationChange, adapters: AutostartAdapters): 
     const omp = change.config.command[0];
     if (!omp || !isAbsolute(omp))
       throw new Error("Autostart requires an absolute executable config.command[0]; shell PATH is not preserved");
-    try { accessSync(omp, constants.X_OK); }
-    catch { throw new Error("Autostart config.command[0] must be an existing executable"); }
+    if (!isExecutable(omp)) throw new Error("Autostart config.command[0] must be an existing executable");
     const credentials = readCredentialFile(config.path);
     for (const name of credentialEnvNames(change.config)) {
       if (name === "HOME" || name === "PATH") throw new Error("Autostart credentials must use variable names other than HOME/PATH");

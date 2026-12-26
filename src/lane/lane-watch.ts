@@ -1,15 +1,14 @@
 // allow: SIZE_OK — the cursor, notice, and redacted readback use one versioned watch ledger.
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { Type, type Static } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { authorizeRoute, type Config } from "../config/config";
-import { routeKey, type InputRecord, type Lane, type OutputRecord, type Route, type StorePort } from "../contracts";
+import { jsonDigest, routeKey, type InputRecord, type Lane, type OutputRecord, type Route, type StorePort } from "../contracts";
 
 const stateKey = "lane-watch:v1";
 const noticePrefix = "lane-watch-notice:";
 const outputSuffix = ":notice";
 const stopKey = "head:stop-boundary";
-const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const laneIdSchema = Type.String({ pattern: "^[a-zA-Z0-9_-]{1,128}$" });
 export const laneWatchSchema = Type.Object({
   action: Type.Union([Type.Literal("track"), Type.Literal("status"), Type.Literal("untrack")]),
@@ -276,20 +275,20 @@ export class LaneWatcher {
     if (Value.Check(failureSchema, failure)) {
       const failed = this.store.input(failure.id);
       if (failed?.target === lane.id && failed.requestId === failure.requestId && failed.generation === failure.generation
-        && (failed.state === "uncertain" || failed.state === "cancelled")) failureKey = digest(failure);
+        && (failed.state === "uncertain" || failed.state === "cancelled")) failureKey = jsonDigest(failure);
     }
     const uncertain = lane.workState === "open" ? this.store.inputs(lane.id, "uncertain")[0] : undefined;
     const kickoff = lane.workState === "open" ? this.store.kickoffHold(lane.id) : null;
     let block: Snapshot["block"] = null;
-    if (uncertain) block = { kind: "execution-uncertain", key: digest(["execution-uncertain", uncertain.id]) };
+    if (uncertain) block = { kind: "execution-uncertain", key: jsonDigest(["execution-uncertain", uncertain.id]) };
     else if (lane.workState === "open" && lane.runtimeState === "interrupted")
-      block = { kind: "runtime-interrupted", key: digest(["runtime-interrupted", lane.generation]) };
+      block = { kind: "runtime-interrupted", key: jsonDigest(["runtime-interrupted", lane.generation]) };
     else if (kickoff && (kickoff.state === "failed" || kickoff.state === "uncertain" || kickoff.state === "missing"))
-      block = { kind: "kickoff-held", key: digest(["kickoff-held", kickoff.outputId, kickoff.state]) };
+      block = { kind: "kickoff-held", key: jsonDigest(["kickoff-held", kickoff.outputId, kickoff.state]) };
     return {
       workState: lane.workState, runtimeState: lane.runtimeState, block,
-      evidence: evidence ? digest([observed?.requestId, evidence.at, evidence.kind, evidence.fingerprint]) : null,
-      waiting: waiting ? digest([observed?.requestId, waiting.since, waiting.target]) : null,
+      evidence: evidence ? jsonDigest([observed?.requestId, evidence.at, evidence.kind, evidence.fingerprint]) : null,
+      waiting: waiting ? jsonDigest([observed?.requestId, waiting.since, waiting.target]) : null,
       failure: failureKey,
     };
   }

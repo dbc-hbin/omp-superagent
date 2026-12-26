@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
-import { physicalRouteKey, routeKey, type InputRecord, type Lane, type OutputRecord, type StorePort } from "../contracts";
+import { truncate } from "@oh-my-pi/pi-utils/format";
+import { jsonDigest, physicalRouteKey, routeKey, type InputRecord, type Lane, type OutputRecord, type StorePort } from "../contracts";
 import { evidenceKey, finalAnswer, progressReport, promiseAnswer, reportSource, reviewDecision, statusText, validateCommitment, type CommitmentRequest } from "../runtime/commitments";
 
 export type { CommitmentRequest };
@@ -78,7 +78,7 @@ export class Commitments {
     validateCommitment(request);
     const { sourceId, trigger, dueAt, laneId, checkId } = request;
     const promise = request.promise.trim();
-    const id = createHash("sha256").update(JSON.stringify([sourceId, trigger, dueAt, laneId, checkId])).digest("hex");
+    const id = jsonDigest([sourceId, trigger, dueAt, laneId, checkId]);
     return this.db.transaction(() => {
       const scope = this.scope(sourceId);
       const prior = this.row(id);
@@ -440,7 +440,7 @@ export class Commitments {
       if (canReview?.()) {
         const delivered = this.deliveredResults(row, source);
         this.store.receive({ id, route: source.route, messageId: source.messageId, receivedAt: now, attachments: [],
-          text: JSON.stringify({ request: source.text.slice(0, 1200), promise: row.promise, dueAt: row.due_at,
+          text: JSON.stringify({ request: truncate(source.text, 1200, ""), promise: row.promise, dueAt: row.due_at,
             language: request.language, status, delivered }) }, "main");
         return 0;
       }
@@ -474,7 +474,7 @@ export class Commitments {
     for (const candidate of candidates.iterate(physicalRouteKey(source.route), row.cursor, row.source_id, `queue-turn:${row.source_id}`)) {
       const output = this.deliveredResult(row, candidate.id);
       if (!output) continue;
-      results.push({ id: output.id, text: output.text.slice(0, 1200) });
+      results.push({ id: output.id, text: truncate(output.text, 1200, "") });
       if (results.length === 4) break;
     }
     return results;

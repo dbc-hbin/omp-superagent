@@ -1,6 +1,6 @@
 import { addAbortListener } from "node:events";
 import { join } from "node:path";
-import { tryParseJson } from "@oh-my-pi/pi-utils/json";
+import { stringifyJsonLine, tryParseJson } from "@oh-my-pi/pi-utils/json";
 import { requireGateway } from "../gateway/gateway-native";
 import { readCredentialFile, validateCredential } from "../config/credentials";
 
@@ -34,7 +34,7 @@ export async function invokeOperator<T>(argv: string[], request: unknown, creden
   let frame: string;
   try {
     if (signal?.aborted) throw new OperatorStartError();
-    frame = `${JSON.stringify(request)}\n`;
+    frame = `${stringifyJsonLine(request)}\n`;
     if (signal?.aborted) throw new OperatorStartError();
     child = Bun.spawn(argv, {
       env: { OMP_SA_OPERATOR_PARENT: String(process.pid), OMP_SA_OPERATOR_BOT: credentials.bot,

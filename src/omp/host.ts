@@ -8,6 +8,7 @@ import { Readable, type Writable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
+import { isPrivateDirectory } from "./private-directory";
 import { RPC_GOAL_CONTINUATION_MODE } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
 import { HostChannel, PR_REVIEW_GITHUB_ENV, PR_REVIEW_SYSTEM_PROMPT, type HostResponse, type HostState } from "./host-protocol";
 import { requireHostOwner } from "./host-owner-path";
@@ -98,8 +99,7 @@ function assertSocketPath(socketPath: string): void {
 
 async function privateDirectory(directory: string): Promise<void> {
   const stat = await fs.lstat(directory);
-  if (!stat.isDirectory() || stat.isSymbolicLink() ||
-      stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) {
+  if (!isPrivateDirectory(stat)) {
     throw new Error(`RPC socket directory must be owned by this user with mode 0700 (no symlink): ${directory}`);
   }
 }
@@ -490,7 +490,6 @@ async function launchHost(options: HostOptions, lifecycle: { ownerMayExist: bool
       },
     });
     requirePinnedDirectory();
-    if (deadline === undefined || prepared === undefined) throw new Error("Native session preparation did not confirm tool selection");
     if (performance.now() >= deadline) throw new Error("Native session preparation timed out");
     const flags = JSON.parse(prepared);
     if (typeof flags?.toolsExplicitlySelected !== "boolean" || typeof flags.noTools !== "boolean")

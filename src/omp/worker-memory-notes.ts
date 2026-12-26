@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { jsonDigest } from "../contracts";
 import { tryParseJson } from "@oh-my-pi/pi-utils/json";
 import { asRecord, errorMessage, isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
@@ -66,7 +67,7 @@ export function createWorkerMemorySync(store: Pick<StorePort, "getMeta" | "setMe
       for (const fact of new Set(data.facts.map(factText).filter(Boolean))) {
         if (!ownsHead()) return unavailable("Native HEAD or worker ownership changed before memory transfer");
         // Content identity survives new source entries and HEAD forget. A prior attempt is never replayed.
-        const key = `worker-memory-note:${createHash("sha256").update(JSON.stringify([owner, project, fact])).digest("hex")}`;
+        const key = `worker-memory-note:${jsonDigest([owner, project, fact])}`;
         const previous = store.getMeta(key);
         if (previous !== null) {
           const receipt = asRecord(tryParseJson(previous));

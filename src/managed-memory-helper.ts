@@ -1,4 +1,5 @@
 // Configuration only. Never import the SDK entry point, account storage, or a backend.
+import { stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 import { canEnableGlobalMemory, effectiveManagedMemory, ensureManagedMemory, parseMemoryConsent, type ManagedMemoryReport } from "./omp/managed-memory";
 import { parseNativeLaunch } from "./omp/native-launch-profile";
 
@@ -22,4 +23,4 @@ const report = await check().catch(() => unavailable);
 const output = operation === "preflight" || operation === "enabled"
   ? report.memory.status === "enabled" || (operation === "preflight" && canEnableGlobalMemory(report.memory))
   : report;
-process.stdout.write(`MANAGED_MEMORY ${JSON.stringify(output)}\n`);
+process.stdout.write(`MANAGED_MEMORY ${stringifyJsonLine(output)}\n`);

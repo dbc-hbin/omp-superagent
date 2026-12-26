@@ -4,8 +4,6 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { hasFsCode, isEexist, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { getAgentDbPath, getAgentDir, getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
-import { readSessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 
 export const NATIVE_PROFILE_ENV = "OMP_SUPERAGENT_NATIVE_PROFILE";
 
@@ -94,6 +92,10 @@ export async function bindNativeProfile(
 export async function publishNativeSession(
   sessionFile: string, cwd: string, expectedId?: string, profile = resolveNativeProfile(sdkNativeProfilePaths()),
 ): Promise<string | undefined> {
+  const [{ readSessionInfo }, { sessionDirForCwd }] = await Promise.all([
+    import("@oh-my-pi/pi-coding-agent/session/session-listing"),
+    import("@oh-my-pi/pi-coding-agent/session/session-paths"),
+  ]);
   const info = await readSessionInfo(sessionFile);
   if (!info) return;
   if (expectedId !== undefined && (info.id !== expectedId || info.cwd !== cwd))

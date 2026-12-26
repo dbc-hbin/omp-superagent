@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { tryParseJson } from "@oh-my-pi/pi-utils/json";
 // Data schemas must share the real TypeBox representation with Value.Check.
@@ -8,7 +8,7 @@ import { Value } from "@sinclair/typebox/value";
 import type { Config } from "../config/config";
 import { authorizeRoute } from "../config/config";
 import type { InputRecord, OutputRecord, StorePort } from "../contracts";
-import { routeKey } from "../contracts";
+import { jsonDigest, routeKey } from "../contracts";
 import { parsePrRef, prKey, readPrSnapshot, type PrSnapshot } from "./pr-github";
 import { ciOutcomeSchema, PrReadError } from "./pr-github-schema";
 
@@ -251,7 +251,7 @@ export class PrWatcher {
         error, nextCheckAt: now + watch.intervalSeconds * 1000 };
       const serialized = JSON.stringify({ ...current, watches: current.watches.map(item => item.epoch === watch.epoch ? next : item) });
       if (!lines.length) { this.store.setMeta(STATE_KEY, serialized); continue; }
-      const fingerprint = createHash("sha256").update(JSON.stringify([watch.epoch, next.events])).digest("hex");
+      const fingerprint = jsonDigest([watch.epoch, next.events]);
       const id = `${OBSERVATION_PREFIX}${fingerprint}`;
       // Admission and the cursor are one existing Store transaction, not print-then-ACK.
       const queued = this.store.receive({

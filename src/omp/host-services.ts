@@ -1,4 +1,4 @@
-import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
+import { projectScope, type UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { loadLegacyPiModule } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 
@@ -13,7 +13,7 @@ export async function listServiceUnits(projectDir?: string, key?: string): Promi
   )) as typeof import("@oh-my-pi/pi-coding-agent/daemon/client");
   const client = await untilAborted(signal, () => daemonClient());
   const { units } = await client.request({ op: "list", kind: "proc",
-    ...(projectDir === undefined ? {} : { scope: { kind: "project", dir: projectDir } as const }) }, signal);
+    ...(projectDir === undefined ? {} : { scope: projectScope(projectDir) }) }, signal);
   return units.filter(unit => unit.kind === "proc" && (key === undefined || unit.key === key)
     && (projectDir === undefined || unit.scope.kind === "project" && unit.scope.dir === projectDir));
 }

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { shortDigest } from "../contracts";
 import { join, resolve } from "node:path";
 import { asRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { Config } from "../config/config";
@@ -85,7 +85,7 @@ export async function createCoordinatorNative(config: Config, store: Pick<StoreP
   };
   try {
     const registry = new ModelRegistry(auth, join(launch.launchAgentDir, "models.yml"), { settings });
-    const memorySession = "superagent-memory-" + createHash("sha256").update(config.stateDir).digest("hex").slice(0, 24);
+    const memorySession = "superagent-memory-" + shortDigest(config.stateDir);
     const agyMemory = createAgyMemory(settings, launch.launchAgentDir, () => registry.hasConcreteAuth("openrouter")
       ? registry.resolver("openrouter", { sessionId: memorySession }) : undefined);
     const refreshModels = async () => {

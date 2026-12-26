@@ -1,5 +1,4 @@
-import { createHash } from "node:crypto";
-import { physicalRoute, routeKey, type Inbound, type InputRecord, type Lane, type Route, type StorePort } from "../contracts";
+import { jsonDigest, textDigest, physicalRoute, routeKey, type Inbound, type InputRecord, type Lane, type Route, type StorePort } from "../contracts";
 import type { CronJobs, CronPrJob } from "../cron/cron-jobs";
 import type { CronPrCandidate, CronPrIntake } from "../cron/cron-pr-intake";
 import { hasIntakeReplyRoute, intakeThreadKey, intakeStatusKey, intakeWorkId, intakeWorkPrefix, prCronCommand } from "./pr-intake-work";
@@ -37,7 +36,6 @@ interface Effect {
 }
 export const prReviewApis = { readIntakeMaterial, applyIntakeFix, reconcileIntakeFix, inspectIntakeMerge, mergeIntakePull,
   inspectIntakeComment, publishIntakeComment };
-const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 const scopeKey = (job: string, number: number) => `pr-review:${job}:${number}`;
 const pointer = (laneId: string) => `pr-review-lane:${laneId}`;
 export function isPrReviewLane(store: StorePort, laneId: string): boolean {
@@ -133,7 +131,7 @@ export class PrReviews {
     this.assertActive(r);
     const material = await this.api.readIntakeMaterial(r.repository, r.number, r.head, signal, r);
     this.assertActive(r);
-    this.store.setMeta(materialKey(r), JSON.stringify({ digest: digest(material), ...readIntakeMaterialTarget(material) }));
+    this.store.setMeta(materialKey(r), JSON.stringify({ digest: textDigest(material), ...readIntakeMaterialTarget(material) }));
     return material;
   }
 
@@ -213,7 +211,7 @@ export class PrReviews {
     // A Gateway catch-up may admit an earlier physical owner message only
     // after the answer has been sent. It is not a later confirmation.
     if (!sentOrder || !afterPrMessage(event.platform, event.timestamp, sentOrder)) return null;
-    return digest(JSON.stringify([r.inputId, r.epoch, input?.requestId, input?.generation, sentOrder, answer]));
+    return jsonDigest([r.inputId, r.epoch, input?.requestId, input?.generation, sentOrder, answer]);
   }
 
   private next(r: ReviewRound, command: string): string {
@@ -374,7 +372,7 @@ export class PrReviews {
             if (!fix || intakeFixDigest(job.repository, number, head, fix) !== hash)
               throw new PrControlError("소유자가 지정한 해시가 해당 SHA의 수정 제안과 일치하지 않습니다.");
             result = await this.api.applyIntakeFix(job.repository, number, head, fix, options.signal, confirmed => {
-              if (digest(confirmed) !== evidence?.digest) throw new PrControlError("수정 직전 검토 자료가 바뀌었습니다.");
+              if (textDigest(confirmed) !== evidence?.digest) throw new PrControlError("수정 직전 검토 자료가 바뀌었습니다.");
               beforeWrite();
             }, previous);
             break;
@@ -382,7 +380,7 @@ export class PrReviews {
           case "pr-merge": {
             if (!approved(answer)) throw new PrControlError("이 SHA에 대한 레인 검토의 병합 승인이 없습니다.");
             const material = await this.api.readIntakeMaterial(job.repository, number, head, options.signal, previous);
-            if (digest(material) !== evidence?.digest) throw new PrControlError("검토 이후 PR 기준 브랜치 또는 내용이 바뀌었습니다. 같은 스레드에서 다시 검토하세요.");
+            if (textDigest(material) !== evidence?.digest) throw new PrControlError("검토 이후 PR 기준 브랜치 또는 내용이 바뀌었습니다. 같은 스레드에서 다시 검토하세요.");
             result = await this.api.mergeIntakePull(job.repository, number, head, options.signal, beforeWrite,
               { ...previous, ...readIntakeMaterialTarget(material) });
             break;

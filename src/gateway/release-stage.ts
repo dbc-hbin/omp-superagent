@@ -1,8 +1,9 @@
 import { constants } from "node:fs";
-import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 
 
@@ -155,15 +156,16 @@ async function verifyPayload(root: string): Promise<void> {
   for (const relative of [`gateway/bin/omp-gateway-${platform}`, `host-owner/bin/omp-host-owner-${platform}`]) {
     const { path } = await regularFile(root, relative);
     await access(path, constants.X_OK);
-    const header = Buffer.alloc(20);
-    await using file = await open(path, "r");
-    const { bytesRead } = await file.read(header, 0, header.length, 0);
-    const kind = os === "darwin" ? header.readUInt32LE(12) : header.readUInt16LE(16);
-    const valid = os === "darwin"
-      ? header.readUInt32LE(0) === 0xfeedfacf && header.readUInt32LE(4) === (arch === "arm64" ? 0x0100000c : 0x01000007) && kind === 2
-      : header.readUInt32LE(0) === 0x464c457f && header[4] === 2 && header[5] === 1 &&
-        header.readUInt16LE(18) === (arch === "arm64" ? 183 : 62) && (kind === 3 || kind === 2);
-    if (bytesRead !== header.length || !valid) throw new Error(`Invalid native release payload for ${platform}: ${relative}`);
+    const valid = await peekFile(path, 20, bytes => {
+      if (bytes.length !== 20) return false;
+      const header = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length);
+      const kind = os === "darwin" ? header.readUInt32LE(12) : header.readUInt16LE(16);
+      return os === "darwin"
+        ? header.readUInt32LE(0) === 0xfeedfacf && header.readUInt32LE(4) === (arch === "arm64" ? 0x0100000c : 0x01000007) && kind === 2
+        : header.readUInt32LE(0) === 0x464c457f && header[4] === 2 && header[5] === 1 &&
+          header.readUInt16LE(18) === (arch === "arm64" ? 183 : 62) && (kind === 3 || kind === 2);
+    });
+    if (!valid) throw new Error(`Invalid native release payload for ${platform}: ${relative}`);
   }
 }
 

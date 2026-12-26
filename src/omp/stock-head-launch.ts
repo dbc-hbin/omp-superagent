@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { jsonDigest } from "../contracts";
 import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
 
 export function stockReplayRefusal(parsed: Args | null, sessionFile: string): string | undefined {
@@ -20,7 +20,7 @@ export function stockReplayRefusal(parsed: Args | null, sessionFile: string): st
 }
 
 export function launchArgvHash(argv: readonly string[]): string {
-  return createHash("sha256").update(JSON.stringify(argv)).digest("hex");
+  return jsonDigest(argv);
 }
 
 /** The helper has parsed these exact arguments before spawn. A wrapper may

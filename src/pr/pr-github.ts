@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { shortDigest } from "../contracts";
 import { Type, type Static, type TSchema } from "@sinclair/typebox/type";
 import {
   PrReadError, checkPageSchema, type ciOutcomeSchema, commentSchema, comparePageSchema, loginSchema, metadataSchema,
@@ -68,7 +68,7 @@ function api<T extends TSchema>(endpoint: string, schema: T, signal: AbortSignal
 export { api as readGitHubApi };
 
 function fingerprint(value: unknown): string {
-  return createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 24);
+  return shortDigest(JSON.stringify(value));
 }
 
 function unique<T extends { readonly key: string }>(rows: readonly T[]): T[] {

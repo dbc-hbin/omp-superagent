@@ -1,3 +1,4 @@
+import { sanitizeText } from "@oh-my-pi/pi-utils/sanitize-text";
 import type { CronJobs } from "../cron/cron-jobs";
 import { describeCronSchedule } from "../cron/cron-schedule";
 import type { AttentionItem } from "./attention";
@@ -12,7 +13,9 @@ const jobStates: Record<Job["state"], string> = {
 
 // Stored titles are display data, not Markdown or a second card specification.
 function label(value: string, maximum: number): string {
-  const text = value.replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").replace(/[\\`*_~|\[\]<>]/g, "").trim();
+  // Strip terminal sequences before treating remaining controls as word separators.
+  const plain = Bun.stripANSI(value).replace(/[\s\p{Cc}\p{Cf}]+/gu, " ");
+  const text = sanitizeText(plain).replace(/[\\`*_~|\[\]<>]/g, "").trim();
   return shorten(text, maximum);
 }
 

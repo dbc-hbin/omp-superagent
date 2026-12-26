@@ -1,9 +1,10 @@
 // allow: SIZE_OK — prompt and PR intake jobs share one atomic schedule/control ledger.
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { tryParseJson } from "@oh-my-pi/pi-utils/json";
 import { compareMessageIds } from "../routing/message-order";
 import { authorizeRoute, type Config } from "../config/config";
-import { routeKey, type Inbound, type InputRecord, type LaneModel, type Route, type StorePort } from "../contracts";
+import { jsonDigest, textDigest, routeKey, type Inbound, type InputRecord, type LaneModel, type Route, type StorePort } from "../contracts";
 import { cronLaneId } from "../lane/lane-id";
 import { acceptsRestrictedModelSelector, isLaneModel, laneModelArgument } from "../lane/lane-models";
 import { existingWorkspace } from "../routing/topic-request";
@@ -164,7 +165,6 @@ function prModeReceipt(job: CronPrJob, mode: PrIntakeMode): string {
   return JSON.stringify([job.id, job.repository, mode]);
 }
 
-function registrationKey(sourceId: string): string { return createHash("sha256").update(sourceId).digest("hex"); }
 function pendingKey(ownerId: string): string { return `cron:head-control:${ownerId}`; }
 function latestKey(ownerId: string): string { return `cron:latest-steer:${ownerId}`; }
 
@@ -184,7 +184,7 @@ function pendingControl(store: StorePort, ownerId: string): PendingControl | nul
 
 function headModeReceipt(input: InputRecord, job: CronPrJob, mode: PrIntakeMode): string {
   return JSON.stringify({ sourceId: input.id, requestId: input.requestId, generation: input.generation,
-    route: routeKey(input.route), messageId: input.messageId, digest: createHash("sha256").update(input.text).digest("hex"),
+    route: routeKey(input.route), messageId: input.messageId, digest: textDigest(input.text),
     // The pending status pins the epoch. A confirmed policy survives pause/resume.
     jobId: job.id, repository: job.repository, mode });
 }
@@ -322,12 +322,7 @@ export class CronJobs {
   }
 
   private stopOrder(boundary: string): PrPhysicalEvent | null {
-    let receipt: unknown;
-    try { receipt = JSON.parse(boundary); }
-    catch (error) {
-      if (error instanceof SyntaxError) return null;
-      throw error;
-    }
+    const receipt = tryParseJson(boundary);
     if (!receipt || typeof receipt !== "object" || !("inputId" in receipt) || typeof receipt.inputId !== "string") return null;
     const input = this.store.input(receipt.inputId);
     return readPrStopOrder(receipt, input && authorizeRoute(this.config, input.route) ? this.sourceOrder(input) : null);
@@ -515,11 +510,11 @@ export class CronJobs {
     const scheduleText = request.schedule.trim();
     const prompt = request.prompt.trim();
     const state = this.state();
-    const sourceKey = registrationKey(input.id);
+    const sourceKey = textDigest(input.id);
     // Keep old optionless receipts replayable, independent of later default or filesystem changes.
     const identity = request.cwd === undefined && request.model === undefined ? [scheduleText, prompt]
       : [scheduleText, prompt, request.cwd, request.model?.provider, request.model?.id];
-    const fingerprint = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+    const fingerprint = jsonDigest(identity);
     const prior = state.registrations[sourceKey];
     if (prior) {
       if (prior.fingerprint !== fingerprint) throw new Error("This request already registered a different job. Ask to edit it in a new message.");
@@ -616,8 +611,8 @@ export class CronJobs {
     const mode = selected ?? "review";
     const { repository, schedule: scheduleText } = request;
     const state = this.state();
-    const sourceKey = registrationKey(input.id);
-    const fingerprint = createHash("sha256").update(JSON.stringify(["pr-intake", scheduleText, repository])).digest("hex");
+    const sourceKey = textDigest(input.id);
+    const fingerprint = jsonDigest(["pr-intake", scheduleText, repository]);
     const prior = state.registrations[sourceKey];
     const enrollment = state.jobs.find(job => job.kind === "pr-intake" && job.repository === repository);
     if (prior) {
@@ -789,7 +784,7 @@ export class CronJobs {
       return "This control requires an active owner request.";
     if ((this.store.getMeta(latestKey(ownerId)) ?? ownerId) !== source.id)
       return "Use the latest owner correction. An earlier choice cannot override it.";
-    if (this.state().registrations[registrationKey(source.id)]) return "This message already registered a job. Use a new owner message to change it.";
+    if (this.state().registrations[textDigest(source.id)]) return "This message already registered a job. Use a new owner message to change it.";
     const previous = pendingControl(this.store, ownerId);
     const proposal: PendingControl = { request, resource, expected: this.controlSnapshot(job), ownerRequestId: owner.requestId,
       requestId: source.requestId, generation: source.generation, messageId: source.messageId };

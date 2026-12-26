@@ -3,10 +3,13 @@ import { request, type IncomingMessage } from "node:http";
 import { existsSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { Readable } from "node:stream";
+import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { Config } from "../config/config";
 import { fitsUnixSocket, type InboundAttachmentBatch, type InboundAttachmentReceipt } from "../contracts";
 import { DeliveryError } from "../messaging/delivery";
+import { isPrivateDirectory } from "../omp/private-directory";
 import type { GatewayStatus } from "./gateway-wire";
 
 export const MAX_GATEWAY_FRAME = 16 * 1024 * 1024;
@@ -41,8 +44,7 @@ export async function gatewayStatus(config: Config): Promise<GatewayStatus | nul
 export async function trustedGatewaySocket(socketPath: string): Promise<GatewaySocketIdentity> {
   const directory = await lstat(dirname(socketPath));
   const stat = await lstat(socketPath);
-  if (!directory.isDirectory() || directory.isSymbolicLink() || directory.uid !== process.getuid?.() ||
-      (directory.mode & 0o777) !== 0o700 || !stat.isSocket() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)
+  if (!isPrivateDirectory(directory) || !stat.isSocket() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)
     throw new DeliveryError("Gateway endpoint is not a private owned Unix socket", "rejected");
   return { dev: stat.dev, ino: stat.ino };
 }
@@ -59,15 +61,10 @@ async function verifyResponseSocket(socketPath: string, expected: GatewaySocketI
 }
 
 export async function readGatewayJson(stream: IncomingMessage): Promise<unknown> {
-  let bytes = 0;
-  const chunks: Buffer[] = [];
-  for await (const chunk of stream) {
-    const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    bytes += data.length;
-    if (bytes > MAX_GATEWAY_FRAME) throw new DeliveryError("Gateway frame exceeds size limit", "rejected");
-    chunks.push(data);
-  }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const body = await readBoundedBody(new Response(Readable.toWeb(stream)), MAX_GATEWAY_FRAME);
+  if (body?.truncated) throw new DeliveryError("Gateway frame exceeds size limit", "rejected");
+  // Preserve Buffer.toString's UTF-8 handling, including a leading BOM.
+  return JSON.parse(new TextDecoder("utf-8", { ignoreBOM: true }).decode(body?.bytes));
 }
 
 /** One attempt only. A lost response is never converted to a known rejection. */
@@ -155,7 +152,7 @@ export async function parseInboundAttachmentReceipt(
   const digest = createHash("sha256").update(createHash("sha256").update(batch.inputId).digest());
   let total = 0;
   const files: InboundAttachmentReceipt["files"][number][] = [];
-  for (const [index, attachment] of batch.attachments.entries()) {
+  for (const index of batch.attachments.keys()) {
     const file: unknown = value.files[index];
     if (!isRecord(file) || file.path !== join(directory, String(index)) || typeof file.size !== "number"
       || !Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_GATEWAY_ATTACHMENT

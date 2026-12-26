@@ -6,14 +6,15 @@ import { hasFsCode } from "@oh-my-pi/pi-utils/fs-error";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { hostPaths, type Config } from "../config/config";
 import type { Lane, LocalHostIdentity } from "../contracts";
-import { readExitRecord } from "../omp/exit-record";
+import { pidMayBeAlive, readExitRecord } from "../omp/exit-record";
+import { isPrivateDirectory } from "../omp/private-directory";
 
 function endpoint(config: Config, lane: Lane): Stats | undefined {
   const paths = hostPaths(config, lane.id);
   if (lane.remote || paths.socketPath !== lane.socketPath || paths.sessionFile !== lane.sessionFile)
     throw new Error("Not the recorded local Host path");
   const dir = lstatSync(dirname(paths.socketPath));
-  if (!dir.isDirectory() || dir.uid !== process.getuid?.() || (dir.mode & 0o777) !== 0o700)
+  if (!isPrivateDirectory(dir))
     throw new Error("Not a private Host socket directory");
   const socket = lstatSync(paths.socketPath, { throwIfNoEntry: false });
   if (socket && (!socket.isSocket() || socket.uid !== dir.uid || (socket.mode & 0o777) !== 0o600
@@ -39,14 +40,9 @@ function validPid(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 0x7fffffff;
 }
 
-function exited(pid: number): boolean {
-  try { process.kill(pid, 0); return false; }
-  catch (error) { return hasFsCode(error, "ESRCH"); }
-}
-
 function deadOwner(config: Config, lane: Lane): LocalHostIdentity | undefined {
   const { pid, sessionId, sessionFile, localOwner } = lane;
-  if (lane.remote || !sessionId || !validPid(pid) || !exited(pid)) return;
+  if (lane.remote || !sessionId || !validPid(pid) || pidMayBeAlive(pid)) return;
   const socket = endpoint(config, lane);
   if (!socket) return;
   let ownerPid: unknown;
@@ -66,7 +62,7 @@ function deadOwner(config: Config, lane: Lane): LocalHostIdentity | undefined {
       || typeof receipt.observationsFlushed !== "boolean" || typeof receipt.persisted !== "boolean") return;
     ownerPid = receipt.ownerPid;
   }
-  if (!validPid(ownerPid) || ownerPid === pid || !exited(ownerPid)) return;
+  if (!validPid(ownerPid) || ownerPid === pid || pidMayBeAlive(ownerPid)) return;
   return { pid, ownerPid, sessionFile, sessionId, dev: socket.dev, ino: socket.ino, ctimeMs: socket.ctimeMs };
 }
 
@@ -81,5 +77,9 @@ export async function inspectLocalOrphan(config: Config, lane: Lane): Promise<Lo
       socket.once("error", error => resolve(hasFsCode(error, "ECONNREFUSED")));
     });
     if (refused && isDeepStrictEqual(before, deadOwner(config, lane))) return before;
-  } catch { /* Unavailable or changing ownership is not proof. */ }
+  } catch (error) {
+    // Unavailable or changing ownership is not proof of an orphan.
+    if (error instanceof Error) return undefined;
+    throw error;
+  }
 }

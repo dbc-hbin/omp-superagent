@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { isRetryableStatus } from "@oh-my-pi/pi-utils/fetch-retry";
 import { type Static, Type, type TSchema } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import type { Lane } from "../contracts";
@@ -66,10 +67,13 @@ async function workspace(check: WorkspaceCheck, context: CompletionContext, sign
   const { lane, privatePaths, stateDir } = context;
   if (check.kind === "git_remote_contains" && context.acceptedOrigin)
     return remoteContains(context.acceptedOrigin, check.branch, check.sha, signal);
-  if (lane.remote && !lane.sessionId) return unknown("No verified worker session");
-  const proof = lane.remote
-    ? await workerVerify(await lookupWorker(stateDir, lane.remote), workerRef(lane), lane.sessionId!, check, signal)
-    : await proveWorkspace(check, lane.cwd, [stateDir, ...privatePaths]);
+  let proof;
+  if (lane.remote) {
+    if (!lane.sessionId) return unknown("No verified worker session");
+    proof = await workerVerify(await lookupWorker(stateDir, lane.remote), workerRef(lane), lane.sessionId, check, signal);
+  } else {
+    proof = await proveWorkspace(check, lane.cwd, [stateDir, ...privatePaths]);
+  }
   if (check.kind === "git_remote_contains") return proof.status === "origin"
     ? remoteContains(proof.repo, check.branch, check.sha, signal) : unknown("Unverified GitHub origin");
   switch (proof.status) {
@@ -134,9 +138,10 @@ async function npmPublished(name: string, version: string, signal: AbortSignal):
   if (response.status !== 200 || !response.body) {
     await response.body?.cancel();
     if (response.status === 404) return pending("Exact npm version not visible");
-    if (response.status === 408 || response.status === 429 || response.status >= 500) return unavailable("npm registry unavailable");
+    if (isRetryableStatus(response.status)) return unavailable("npm registry unavailable");
     return unknown("npm registry unavailable");
   }
+  // Iterator close must surface a concurrent transport error so the observation stays retryable.
   const chunks: Uint8Array[] = [];
   let bytes = 0;
   for await (const chunk of response.body) {

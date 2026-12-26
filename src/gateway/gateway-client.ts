@@ -3,9 +3,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Serial } from "@oh-my-pi/pi-utils/async";
 import { isFsError } from "@oh-my-pi/pi-utils/fs-error";
 import type { Config } from "../config/config";
-import { createHash } from "node:crypto";
 import type { AgentEngine, Approval, DiscordContext, DiscordPurposeNote, DiscordPurposeRequest, GatewayRestartRecord, GatewayRestartRequest, Inbound, InboundAttachmentBatch, InboundAttachmentReceipt, MessageActivity, MessageReference, Messenger, OutputRecord, Route, ThreadInfo, ThreadUpdate } from "../contracts";
-import { validDiscordNameMessage, validDiscordPeerMessage } from "../contracts";
+import { jsonDigest, validDiscordNameMessage, validDiscordPeerMessage } from "../contracts";
 import { DeliveryError } from "../messaging/delivery";
 import {
   gatewayCall, gatewayPaths, GatewaySocketChangedError, MAX_GATEWAY_FRAME, openGatewayEvents, parseInboundAttachmentReceipt,
@@ -38,7 +37,7 @@ function retryableReconnect(error: unknown): boolean {
 }
 
 function stableEffectId(parts: readonly string[]): string {
-  const hash = createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+  const hash = jsonDigest(parts);
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-${hash.slice(12, 16)}-${hash.slice(16, 20)}-${hash.slice(20, 32)}`;
 }
 

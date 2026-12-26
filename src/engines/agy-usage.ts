@@ -1,3 +1,4 @@
+import { parseIsoTimestamp } from "@oh-my-pi/pi-ai/usage/shared";
 import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { dashboardQuota, type QuotaLine } from "../runtime/dashboard";
@@ -42,8 +43,8 @@ export async function readAgyUsage(cwd: string, env: Record<string, string>, com
       const period = windows.get(item.window ?? "") ?? `항목 ${position + 1}`;
       const fraction = item.remaining_fraction;
       const percent = fraction > 0 && fraction < 0.001 ? "<0.1" : String(Math.round(fraction * 1000) / 10);
-      const at = item.reset_time ? Date.parse(item.reset_time) : NaN;
-      const reset = !Number.isFinite(at) ? "" : compact
+      const at = parseIsoTimestamp(item.reset_time);
+      const reset = at === undefined ? "" : compact
         ? `${compact === "dashboard" ? "\n" : " / "}<t:${Math.floor(at / 1000)}:R> 초기화` : ` · ${resetTime.format(at)} 초기화`;
       return { text: `${label} ${period} ${percent}% 남음${reset}`, percent: fraction * 100 };
     });

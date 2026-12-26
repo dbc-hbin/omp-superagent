@@ -107,6 +107,10 @@ function integer(value: unknown, name: string, minimum: number): number {
   if (!Number.isSafeInteger(value) || (value as number) < minimum) throw new Error(`${name} must be an integer >= ${minimum}`);
   return value as number;
 }
+function optionalBoolean(value: unknown, name: string): boolean | undefined {
+  if (value === undefined || typeof value === "boolean") return value;
+  throw new Error(`${name} must be a boolean`);
+}
 function ids(value: unknown, name: string, pattern = /^\d+$/): string[] {
   if (!Array.isArray(value) || !value.every(v => typeof v === "string" && pattern.test(v)))
     throw new Error(`${name} must be an array of valid platform IDs`);
@@ -272,18 +276,10 @@ export function parseConfig(value: unknown, path: string): Config {
   const maxHosts = integer(raw.maxHosts, "maxHosts", 2);
   const maxSubagents = integer(raw.maxSubagents, "maxSubagents", maxHosts);
   const discordChannels = discord ? ids(discord.allowedChannelIds, "discord.allowedChannelIds") : [];
-  const requireAddressing = discord?.requireAddressing;
-  if (requireAddressing !== undefined && typeof requireAddressing !== "boolean")
-    throw new Error("discord.requireAddressing must be a boolean");
-  const releaseUpdates = discord?.releaseUpdates;
-  if (releaseUpdates !== undefined && typeof releaseUpdates !== "boolean")
-    throw new Error("discord.releaseUpdates must be a boolean");
-  const editProgressInPlace = discord?.editProgressInPlace;
-  if (editProgressInPlace !== undefined && typeof editProgressInPlace !== "boolean")
-    throw new Error("discord.editProgressInPlace must be a boolean");
-  const allowCrossChannelThreads = discord?.allowCrossChannelThreads;
-  if (allowCrossChannelThreads !== undefined && typeof allowCrossChannelThreads !== "boolean")
-    throw new Error("discord.allowCrossChannelThreads must be a boolean");
+  const requireAddressing = optionalBoolean(discord?.requireAddressing, "discord.requireAddressing");
+  const releaseUpdates = optionalBoolean(discord?.releaseUpdates, "discord.releaseUpdates");
+  const editProgressInPlace = optionalBoolean(discord?.editProgressInPlace, "discord.editProgressInPlace");
+  const allowCrossChannelThreads = optionalBoolean(discord?.allowCrossChannelThreads, "discord.allowCrossChannelThreads");
   const crossChannelThreadScope = discord?.crossChannelThreadScope;
   if (crossChannelThreadScope !== undefined && crossChannelThreadScope !== "allowlist" && crossChannelThreadScope !== "guild")
     throw new Error("discord.crossChannelThreadScope must be allowlist or guild");
@@ -295,17 +291,10 @@ export function parseConfig(value: unknown, path: string): Config {
     : ids(discord.openChannelIds, "discord.openChannelIds");
   if (openChannelIds?.some(channel => !discordChannels.includes(channel)))
     throw new Error("discord.openChannelIds must list only channels in discord.allowedChannelIds");
-  const slackAddressing = slack?.requireAddressing;
-  if (slackAddressing !== undefined && typeof slackAddressing !== "boolean")
-    throw new Error("slack.requireAddressing must be a boolean");
-  const slackCrossChannel = slack?.allowCrossChannelThreads;
-  if (slackCrossChannel !== undefined && typeof slackCrossChannel !== "boolean")
-    throw new Error("slack.allowCrossChannelThreads must be a boolean");
-  const slackProgress = slack?.editProgressInPlace;
-  if (slackProgress !== undefined && typeof slackProgress !== "boolean")
-    throw new Error("slack.editProgressInPlace must be a boolean");
-  if (raw.remoteMemorySync !== undefined && typeof raw.remoteMemorySync !== "boolean")
-    throw new Error("remoteMemorySync must be a boolean");
+  const slackAddressing = optionalBoolean(slack?.requireAddressing, "slack.requireAddressing");
+  const slackCrossChannel = optionalBoolean(slack?.allowCrossChannelThreads, "slack.allowCrossChannelThreads");
+  const slackProgress = optionalBoolean(slack?.editProgressInPlace, "slack.editProgressInPlace");
+  const remoteMemorySync = optionalBoolean(raw.remoteMemorySync, "remoteMemorySync");
   const voice = discord?.voice === undefined ? undefined : record(discord.voice, "discord.voice");
   let voiceConfig: DiscordVoiceConfig | undefined;
   if (voice) {
@@ -350,7 +339,7 @@ export function parseConfig(value: unknown, path: string): Config {
     maxSubagents,
     idleMs: integer(raw.idleMs, "idleMs", 0),
     headIdleMs: raw.headIdleMs === undefined ? DEFAULT_HEAD_IDLE_MS : integer(raw.headIdleMs, "headIdleMs", 0),
-    ...(raw.remoteMemorySync === true && { remoteMemorySync: true }),
+    ...(remoteMemorySync === true && { remoteMemorySync: true }),
     ...(raw.model === undefined ? {} : { model: text(raw.model, "model") }),
     ...(discord ? { discord: {
       tokenEnv: tokenEnv(discord.tokenEnv, "discord.tokenEnv"),

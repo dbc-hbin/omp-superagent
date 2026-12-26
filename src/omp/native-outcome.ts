@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { shortDigest } from "../contracts";
 import { SessionEntryIndex } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { collectPendingToolCalls, hasRestorableTurn } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
@@ -6,9 +6,6 @@ import { isUserRequestEntry, transcriptEntryMessage, userTurnDraft, type Transcr
 import { isUserWrittenPrompt } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import { asRecord } from "@oh-my-pi/pi-utils/type-guards";
-
-export const nativePromptDigest = (text: string): string =>
-  createHash("sha256").update(text).digest("hex").slice(0, 24);
 
 function isJournalEntry(value: unknown): value is SessionEntry {
   const entry = asRecord(value);
@@ -54,7 +51,7 @@ export function nativeRequestDigest(entry: SessionEntry): string | undefined {
   const body = raw.slice(header.index + header[0].length);
   const close = "\n" + header[1];
   if (!body.includes(close + "\n") && !body.endsWith(close)) return;
-  return nativePromptDigest(header[2]);
+  return shortDigest(header[2]);
 }
 
 export interface NativeRequestOwner {
@@ -74,7 +71,7 @@ export function nativeRequestScope(branch: readonly SessionEntry[], owner: Nativ
   const matches = (entry: SessionEntry) => writtenRequest(entry)
     && (digest !== undefined && nativeRequestDigest(entry) === digest
       || owner.nativePromptDigest !== undefined
-        && nativePromptDigest(userTurnDraft(entry as TranscriptEntryLike) ?? "") === owner.nativePromptDigest);
+        && shortDigest(userTurnDraft(entry as TranscriptEntryLike) ?? "") === owner.nativePromptDigest);
   const start = suffix.findIndex(matches);
   if (start < 0 || start !== suffix.findLastIndex(matches)) return null;
   const cohort = new Set((owner.requestIds ?? [owner.requestId]).map(id => /^sg-([a-f0-9]{24})-/.exec(id)?.[1]).filter(Boolean));

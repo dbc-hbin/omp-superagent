@@ -15,6 +15,7 @@ import { DeliveryError } from "../messaging/delivery";
 import { resultAttachToolDefinition, RESULT_ATTACH_TOOL } from "../messaging/result-attachment";
 import type { Superagent } from "../runtime/controller";
 import { gatewayCall, readGatewayJson, trustedGatewaySocket } from "./gateway-protocol";
+import { isPrivateDirectory } from "../omp/private-directory";
 
 export interface HeadBinding {
   readonly engine: "omp" | "agy";
@@ -121,7 +122,7 @@ export async function startCoordinatorTools(config: Pick<Config, "stateDir">, ow
   if (!token) throw new Error("The coordinator was not launched by its Gateway");
   await mkdir(dirname(socketPath), { recursive: true, mode: 0o700 });
   const directory = await lstat(dirname(socketPath));
-  if (!directory.isDirectory() || directory.isSymbolicLink() || directory.uid !== process.getuid?.() || (directory.mode & 0o777) !== 0o700)
+  if (!isPrivateDirectory(directory))
     throw new Error("Coordinator directory must be private and owned by this user");
   await removeStaleSocket(socketPath);
   const agyTokens = new Map<string, { target: string; generation: number }>();

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { jsonDigest } from "../contracts";
 import { Type, type Static } from "@sinclair/typebox/type";
 import { hasExactJsonPropertyCount, parseWire, PrReadError, sha40 as oid } from "./pr-github-schema";
 import { openIntakeGitHubSession, queryIntakeGitHub, type IntakeRepositoryIdentity } from "./pr-intake-github";
@@ -97,9 +97,9 @@ export function parseIntakeFix(text: string): IntakeFixProposal | null {
 }
 
 export function intakeFixDigest(repository: string, number: number, head: string, proposal: IntakeFixProposal): string {
-  return createHash("sha256").update(JSON.stringify([
+  return jsonDigest([
     "omp-superagent:intake-fix:v1", repository.toLowerCase(), number, head, proposal.path, proposal.old, proposal.replacement,
-  ])).digest("hex");
+  ]);
 }
 
 type Pull = Awaited<ReturnType<typeof readIntakePullIdentity>>;

@@ -3,11 +3,13 @@ import { realpathSync } from "node:fs";
 import * as net from "node:net";
 import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { errorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import { Value } from "@sinclair/typebox/value";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import type { UnitScope, UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
+import { DAEMON_DIR_ENV, projectScope, type UnitScope, type UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
+import { isToolCallEventType } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { cfgDefaultThinkingLevel, cfgTiers } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { busySessionState } from "./omp/host-busy-state";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -17,13 +19,15 @@ import { applyModelPreset, getModelPreset } from "@oh-my-pi/pi-coding-agent/conf
 import { writeFileAtomically } from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
+import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SESSION_ACTIVATION_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { isSessionSettled } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import { readCompletionProof } from "./omp/head-completion-index";
 import { listServiceUnits } from "./omp/host-services";
 import { HostChannel, LANE_MODEL_PROMOTION_RECEIPT, PR_REVIEW_GITHUB_ENV, PR_REVIEW_SYSTEM_PROMPT, indexServiceCompletions, serviceGenerationKey, terminalService, type FastModeState, type Frame } from "./omp/host-protocol";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { isUserWrittenPrompt, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { MAX_RPC_REASSEMBLED_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { fitAbortAndRestoreQueueResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import type { RpcAbortAndRestoreQueueResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
@@ -71,10 +75,10 @@ export default function hostExtension(pi: ExtensionAPI): void {
   const configPath = process.env.OMP_SUPERAGENT_HOST_CONFIG;
   if (!socketPath || !configPath) return;
   // Honor stock OMP's explicit daemon setting; otherwise share its prepared SDK default.
-  if (!process.env.OMP_DAEMON_DIR) {
+  if (!process.env[DAEMON_DIR_ENV]) {
     const directory = process.env.OMP_SUPERAGENT_DEFAULT_DAEMON_DIR;
     if (!directory) throw new Error("Native daemon directory was not prepared");
-    process.env.OMP_DAEMON_DIR = directory;
+    process.env[DAEMON_DIR_ENV] = directory;
   }
   const goalEnabled = lookupSetting("goal.enabled");
   if (!goalEnabled) throw new Error("Installed OMP lacks the public goal.enabled setting");
@@ -725,13 +729,13 @@ export default function hostExtension(pi: ExtensionAPI): void {
       if (!file || before.ref !== ref || before.session !== session || before.id !== id || before.file !== file
         || !localIdle()) throw new Error("session_busy");
       const prior = session.model;
-      const promoting = prior?.provider === model.provider && prior.id === model.id;
+      const promoting = modelsAreEqual(prior, model);
       mutationHeld = true;
       await session.setModel(model);
       const after = exact();
       const actual = session.model;
       if (after.ref !== ref || after.session !== session || after.id !== id || after.file !== file
-        || actual?.provider !== model.provider || actual.id !== model.id)
+        || !actual || !modelsAreEqual(actual, model))
         throw new Error("Lane model selection could not be confirmed");
       flushLaneModel(session, previousLeaf, promoting);
       mutationHeld = false;
@@ -755,9 +759,9 @@ export default function hostExtension(pi: ExtensionAPI): void {
       mutationHeld = true;
       await session.setModel(model);
       review.inspect(session, reviewCwd);
-      if (exact().ref !== ref || session.model?.provider !== model.provider || session.model?.id !== model.id)
+      if (exact().ref !== ref || !modelsAreEqual(session.model, model))
         throw new ReviewIsolationError("The static PR review model selection could not be confirmed");
-      flushLaneModel(session, previousLeaf, previous.provider === model.provider && previous.id === model.id);
+      flushLaneModel(session, previousLeaf, modelsAreEqual(previous, model));
       mutationHeld = false;
       return { provider: model.provider, id: model.id };
     }
@@ -806,8 +810,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
       const effectiveLevel = expectedLevel === "auto" || expectedLevel === "off" ? expectedLevel
         : expectedLevel === "inherit" ? undefined : clampThinkingLevelForModel(model, expectedLevel);
       if (exact().ref !== ownership.identity.ref || !isDeepStrictEqual(snapshot(), preset)
-        || !command.preserveActiveModel && (session.model?.provider !== model.provider
-          || session.model?.id !== model.id
+        || !command.preserveActiveModel && (!modelsAreEqual(session.model, model)
           || expectedLevel !== undefined && session.configuredThinkingLevel() !== effectiveLevel))
         throw new Error("Native model/effort readback differs; mutation remains held");
       await session.sessionManager.flush();
@@ -846,42 +849,33 @@ export default function hostExtension(pi: ExtensionAPI): void {
     }
     throw new Error("Unsupported private native control");
   };
+  const rootWorkerResults = (ctx: ExtensionContext) =>
+    ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID && ctx.sessionManager === context?.sessionManager
+      ? workerResults : undefined;
   pi.on("agent_start", (_event, ctx) => {
     if (context?.agent.kind === "main") runOrdinal++;
-    if (ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID && ctx.sessionManager === context?.sessionManager)
-      workerResults?.setActive(true);
+    rootWorkerResults(ctx)?.setActive(true);
   });
   pi.on("message_start", (event, ctx) => {
-    if (!workerResults || ctx.agent.kind !== "main" || ctx.agent.id !== pi.pi.MAIN_AGENT_ID ||
-        ctx.sessionManager !== context?.sessionManager || event.message.role !== "user" ||
-        event.message.attribution === "agent" || event.message.synthetic) return;
+    const results = rootWorkerResults(ctx);
+    if (!results || event.message.role !== "user" || event.message.parentIrc || !isUserWrittenPrompt(event.message)) return;
     const content = event.message.content;
     const text = typeof content === "string" ? content : content.find(part => part.type === "text")?.text;
-    if (text) workerResults.observeOwnerInput(text);
+    if (text) results.observeOwnerInput(text);
   });
-  pi.on("tool_execution_start", (event, ctx) => {
-    if (ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID && ctx.sessionManager === context?.sessionManager)
-      workerResults?.observe({ ...event });
-  });
-  pi.on("tool_execution_end", (event, ctx) => {
-    if (ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID && ctx.sessionManager === context?.sessionManager)
-      workerResults?.observe({ ...event });
-  });
-  pi.on("agent_end", (_event, ctx) => {
-    if (ctx.agent.kind === "main" && ctx.agent.id === pi.pi.MAIN_AGENT_ID && ctx.sessionManager === context?.sessionManager)
-      workerResults?.finishRun();
-  });
+  pi.on("tool_execution_start", (event, ctx) => rootWorkerResults(ctx)?.observe({ ...event }));
+  pi.on("tool_execution_end", (event, ctx) => rootWorkerResults(ctx)?.observe({ ...event }));
+  pi.on("agent_end", (_event, ctx) => rootWorkerResults(ctx)?.finishRun());
   pi.on("tool_call", async (event, ctx) => {
     if (reviewCwd) return { block: true, reason: "Static PR review does not execute tools" };
-    const input = event.input as Frame;
-    if (event.toolName !== "bash") return;
-    const name = serviceName(input.name);
+    if (!isToolCallEventType("bash", event)) return;
+    const name = serviceName(event.input.name);
     if (!name) return;
     const owner = serviceOwner(ctx);
     let dir: string;
     try { dir = realpathSync(ctx.cwd); }
     catch { return { block: true, reason: "The named service's project scope could not be established" }; }
-    const scope = { kind: "project", dir } as const;
+    const scope = projectScope(dir);
     const reservation = JSON.stringify([socketPath, dir, name]);
     const key = JSON.stringify([owner, event.toolCallId]);
     if (serviceReservations.has(reservation) || serviceStarts.has(key))
@@ -922,8 +916,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
   pi.on("message_end", (event, ctx) => {
     const message = event.message;
     if (message.role !== "toolResult" || message.toolName !== "bash") return;
-    const details = message.details as Frame | undefined;
-    const notDispatched = message.isError && details?.__synthetic === true && details.executed === false;
+    const notDispatched = message.isError && isSyntheticToolResultMessage(message) && message.details?.executed === false;
     finishWithoutServiceResult(JSON.stringify([serviceOwner(ctx), message.toolCallId]),
       notDispatched ? "not_dispatched" : undefined);
   });
@@ -937,7 +930,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
     // without that PID, but still needs its exact durable launch completion.
     try {
       const unit = details?.service?.name === start.name
-        ? (await observeServices(start.scope, start.name)).find(unit => unit.supervised && unit.key === start.name
+        ? (await observeServices(start.scope, start.name)).find(unit => unit.supervised
           && unit.owner === start.owner && unit.restartCount === 0 && !start.previousIds.has(unit.id)
           && (terminalService(unit.state) || unit.pids[0] !== undefined && unit.pids[0] === details.service?.pid))
         : undefined;
@@ -990,7 +983,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
     if (!journal.some(entry => entry.type === "custom" && entry.customType === "superagent_service_tracking")) {
       identity.session.sessionManager.appendCustomEntry("superagent_service_tracking", {
         rootSessionId: identity.id, known: !journal.some(entry =>
-          entry.type === "custom_message" && entry.customType === "launch-completion"
+          entry.type === "custom_message" && entry.customType === LAUNCH_COMPLETION_MESSAGE_TYPE
           || entry.type === "message" && entry.message.role === "assistant" && Array.isArray(entry.message.content)
             && entry.message.content.some(part => part.type === "toolCall" && part.name === "bash"
               && serviceName((part.arguments as Frame).name) !== undefined)),

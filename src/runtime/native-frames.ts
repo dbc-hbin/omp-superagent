@@ -1,11 +1,14 @@
 import type { DialogResponse, LaneModel, LocalHostIdentity } from "../contracts";
 import type { HostState } from "../omp/host-protocol";
 import type { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
+import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { parseTextSignature } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { isUserWrittenPrompt } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import { textContent } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
+import { asyncJobState } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
 import { asRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { answerModelLabel } from "../messaging/answer-model";
 import { writtenRequest } from "../omp/native-outcome";
@@ -38,6 +41,7 @@ export interface RuntimeHost {
   client: Pick<RpcClient, "getModelPicker" | "getAvailableCommands" | "onAvailableCommandsUpdate" | "getEntries"
     | "setSubagentSubscription" | "onSubagentProgress" | "onSubagentLifecycle" | "onSessionEvent" | "onSessionSettled" | "setModel"> & {
     goal(op: "pause"): Promise<unknown>;
+    onPromptResult(listener: (result: Pick<RpcPromptResultFrame, "sessionSettled">) => void): () => void;
     getSessionStats(): Promise<Pick<SessionStats, "sessionId" | "tokens" | "toolCalls" | "cost" | "tokensMissingCalls">>;
     getAvailableModels(): Promise<unknown[]>;
     getState(): Promise<RuntimeState>;
@@ -80,6 +84,16 @@ export function nativePromptResult(frame: Record<string, unknown>): NativePrompt
   return { ...result, ...(laneQuotaExhausted(error) ? { quota: true } : {}),
     ...nativeHttpStatus(error.httpStatus),
     ...(typeof error.retryable === "boolean" ? { retryable: error.retryable } : {}) };
+}
+
+/** Only the first text block of an operator's native user message can carry the routing envelope. */
+export function writtenPromptText(message: Record<string, unknown>): string | undefined {
+  const { role, content, synthetic, attribution, timestamp, parentIrc } = message;
+  if (role !== "user" || parentIrc || typeof timestamp !== "number"
+      || synthetic !== undefined && typeof synthetic !== "boolean"
+      || attribution !== undefined && attribution !== "user" && attribution !== "agent") return;
+  const text = Array.isArray(content) ? record(content.find(part => record(part).type === "text")).text : content;
+  if (typeof text === "string" && isUserWrittenPrompt({ role, content: text, timestamp, synthetic, attribution })) return text;
 }
 
 function textSignature(part: unknown): Partial<NonNullable<ReturnType<typeof parseTextSignature>>> {
@@ -142,6 +156,12 @@ export function assistantProgress(value: unknown): { text: string; identity: str
   if (!text.trim()) return null;
   const ids = parts.map(part => textSignature(part).id).filter((id): id is string => id !== undefined);
   return { text, identity: typeof message.id === "string" ? message.id : ids.length ? JSON.stringify(ids) : text };
+}
+
+export function runningJobId(details: unknown, toolName: unknown): string | undefined {
+  if (asyncJobState(details) !== "running") return;
+  const job = record(record(details).async);
+  if (job.type === toolName && typeof job.jobId === "string") return job.jobId;
 }
 
 export function headJobResults(message: { details?: unknown; content?: unknown }): Map<string, string> {

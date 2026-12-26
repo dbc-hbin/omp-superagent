@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { chmod, lstat } from "node:fs/promises";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 import { errorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import type { RpcAbortAndRestoreQueueResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { HostOptions } from "./omp/host";
@@ -192,12 +193,12 @@ async function launch() {
     try { composition = await managedSuperkitLaunchComposition(input); }
     catch (error) {
       // Discovery refusals name the launch argument or package the operator must change.
-      process.stdout.write(`\nMANAGED_SUPERKIT_LAUNCH_ERROR ${JSON.stringify(errorMessage(error))}\n`);
+      process.stdout.write(`\nMANAGED_SUPERKIT_LAUNCH_ERROR ${stringifyJsonLine(errorMessage(error))}\n`);
       process.exitCode = 1;
       return;
     }
   }
-  process.stdout.write(`\nMANAGED_SUPERKIT_LAUNCH ${JSON.stringify(composition)}\n`);
+  process.stdout.write(`\nMANAGED_SUPERKIT_LAUNCH ${stringifyJsonLine(composition)}\n`);
   for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) rest += decoder.decode(chunk.value, { stream: true });
   rest += decoder.decode();
   if (!rest) return;
@@ -232,7 +233,7 @@ try {
   else if (operation === "head-resume-command") {
     const { headResumeCommand } = await import("./omp/head-resume");
     const result = await headResumeCommand(await Bun.stdin.json());
-    process.stdout.write(`\nMANAGED_HEAD_RESUME ${JSON.stringify(result)}\n`);
+    process.stdout.write(`\nMANAGED_HEAD_RESUME ${stringifyJsonLine(result)}\n`);
   }
   else if (operation === "prepare") throw new Error("Session preparation follows launch discovery");
   else if (operation === "fit") {

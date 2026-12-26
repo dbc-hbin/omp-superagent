@@ -23,6 +23,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { parseJsonStringArray } from "@oh-my-pi/pi-utils/json";
 import {
   HEAD_MODEL_CONTROL, WORKFLOW_NAMES, isRetiredScopeInput, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, validDiscordNameMessage, validDiscordPeerMessage, type Approval, type Inbound, type InputRecord, type Lane, type LaneModel, type ModelPreset, type LanePresetSnapshot,
   type ActiveInputState, type KickoffHold, type OutputRecord, type Route, type SettlementOutput, type WorkflowActivation,
@@ -1250,8 +1251,7 @@ export class Store {
         observation.waiting = null;
         changed = true;
       }
-      this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?")
-        .run(laneData({ ...lane, observation }), lane.id, generation);
+      this.updateLaneData(lane.id, generation, { ...lane, observation });
       this.setMeta(seen, serialized);
       if (changed) this.progress(id, generation, sessionId, `structured:${eventId}`, [
         `Structured lane observation: ${JSON.stringify(observation)}`,
@@ -1272,8 +1272,7 @@ export class Store {
         || observation.sessionId !== sessionId || observation.generation !== generation
         || !waiting || waiting.target.kind !== kind || waiting.target.id !== nativeId) return false;
       const resolved = { ...observation, waiting: null };
-      this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?")
-        .run(laneData({ ...lane, observation: resolved }), lane.id, generation);
+      this.updateLaneData(lane.id, generation, { ...lane, observation: resolved });
       // Completion/cancellation of a wait is not evidence of successful work.
       this.progress(id, generation, sessionId, `resolved:${JSON.stringify([kind, nativeId, waiting.since])}`, [
         `Native waiting target finished or was cancelled: ${JSON.stringify(waiting.target)}.`,
@@ -1685,7 +1684,7 @@ export class Store {
     this.db.transaction(() => {
       for (const output of outputs) this.queueOutput(output);
       if (owners.length) this.setMeta(bindingKey, JSON.stringify(owners));
-      else this.db.query("DELETE FROM metadata WHERE key = ?").run(bindingKey);
+      else this.deleteMeta(bindingKey);
     }).immediate();
   }
 
@@ -1884,7 +1883,7 @@ export class Store {
         .run(state, state === "pending" ? null : remoteId ?? output.remoteId, error ?? null, id);
       this.commitments.receipt(id);
       if (state !== "pending" && output.route.platform === "slack" && output.replyTo?.joinedAnswerId)
-        this.db.query("DELETE FROM metadata WHERE key = ?").run(`${SLACK_JOINED_RETRY}${id}`);
+        this.deleteMeta(`${SLACK_JOINED_RETRY}${id}`);
       if (state === "sent" && remoteId && (output.route.platform === "discord" || output.route.platform === "slack")) {
         this.queueHeadFollowupLinks(output, remoteId);
       }
@@ -1897,7 +1896,7 @@ export class Store {
         // owner deleted the message) releases it so the next update posts anew.
         if (state === "sent" && !output.editOf && !anchor) this.setMeta(anchorKey, id);
         if (state === "failed" && output.editOf && anchor && this.output(anchor)?.remoteId === output.editOf.messageId) {
-          this.db.query("DELETE FROM metadata WHERE key = ?").run(anchorKey);
+          this.deleteMeta(anchorKey);
         }
       }
       if (state === "sent") this.startTopicChoiceDeadline({ ...output, state, remoteId: remoteId ?? output.remoteId });
@@ -1925,7 +1924,10 @@ export class Store {
     const { platform } = output.route;
     const key = `${platform}-head-followups:${output.id}`;
     const saved = this.getMeta(key);
-    if (!saved) return;
+    if (saved === null) return;
+    // A confirmed send stands on its own. Retain malformed metadata without issuing notices.
+    const ids = parseJsonStringArray(saved);
+    if (!ids) return;
     const owner = this.input(output.sourceId);
     const target = output.replyTo;
     const guild = output.route.guildId;
@@ -1939,12 +1941,12 @@ export class Store {
       || !slack && (!snowflake.test(channel) || guild !== null && !snowflake.test(guild))) return;
     if (!messageId.test(remoteId)) {
       // A file receipt confirms publication, not an exact Slack message.
-      if (slack && remoteId.startsWith("file:")) this.db.query("DELETE FROM metadata WHERE key = ?").run(key);
+      if (slack && remoteId.startsWith("file:")) this.deleteMeta(key);
       return;
     }
     const url = slack ? null : `https://discord.com/channels/${guild ?? "@me"}/${channel}/${remoteId}`;
     const physical = new Set(owner.messageId === null ? [] : [owner.messageId]);
-    for (const id of JSON.parse(saved) as string[]) {
+    for (const id of ids) {
       const source = this.input(id);
       if (source?.target !== "main" || source.state !== "done" || source.generation !== owner.generation
         || !source.messageId || !messageId.test(source.messageId) || physical.has(source.messageId)
@@ -1957,7 +1959,7 @@ export class Store {
         text: url ? `이 메시지는 [이 답변](<${url}>)에 함께 반영했습니다.` : "" });
     }
     // Commit the canonical send receipt and its dependent notices together.
-    this.db.query("DELETE FROM metadata WHERE key = ?").run(key);
+    this.deleteMeta(key);
   }
 
   createLane(lane: Lane, sourceId: string, checks?: CompletionCheck[]): Lane {
@@ -2021,6 +2023,11 @@ export class Store {
     }).immediate();
   }
 
+  private updateLaneData(id: string, generation: number, lane: Lane): boolean {
+    return this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?")
+      .run(laneData(lane), id, generation).changes === 1;
+  }
+
   lane(id: string): Lane | null {
     const row = this.db.query<LaneRow, [string]>("SELECT data, remote FROM lanes WHERE id = ?").get(id);
     return row ? toLane(row) : null;
@@ -2032,8 +2039,7 @@ export class Store {
       const lane = this.lane(id);
       if (!lane || lane.engine !== "agy" || lane.generation !== generation
         || lane.sessionId !== null && lane.sessionId !== sessionId) return false;
-      return this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?")
-        .run(laneData({ ...lane, sessionId, model, modelLabel: modelLabel ?? null }), id, generation).changes === 1;
+      return this.updateLaneData(id, generation, { ...lane, sessionId, model, modelLabel: modelLabel ?? null });
     }).immediate();
   }
 
@@ -2059,8 +2065,7 @@ export class Store {
       for (const key of ["workState", "runtimeState", "sessionId", "pid", "lastActivityAt", "result", "localOwner", "modelLabel"] as const) {
         if (patch[key] !== undefined) Object.assign(lane, { [key]: patch[key] });
       }
-      return this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?")
-        .run(laneData(lane), id, generation).changes === 1;
+      return this.updateLaneData(id, generation, lane);
     }).immediate();
   }
 
@@ -2076,8 +2081,7 @@ export class Store {
       } else delete lane.localOwner;
       lane.pid = null;
       if (orphan || lane.runtimeState !== "unloaded") lane.runtimeState = "interrupted";
-      return this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?")
-        .run(laneData(lane), lane.id, lane.generation).changes === 1;
+      return this.updateLaneData(lane.id, lane.generation, lane);
     }).immediate();
   }
 
@@ -2160,8 +2164,7 @@ export class Store {
       lane.model = { provider: model.provider, id: model.id };
       lane.modelReason = reason;
       lane.modelLabel = null;
-      return this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?")
-        .run(laneData(lane), id, generation).changes === 1;
+      return this.updateLaneData(id, generation, lane);
     }).immediate();
   }
 
@@ -2196,7 +2199,7 @@ export class Store {
       lane.modelPreset = preset;
       lane.modelLabel = null;
       lane.modelPresetSnapshot = snapshot === null ? null : structuredClone(snapshot);
-      this.db.query("UPDATE lanes SET data = ? WHERE id = ? AND generation = ?").run(laneData(lane), id, generation);
+      this.updateLaneData(id, generation, lane);
       for (const [key, value] of Object.entries(metadata)) this.setMeta(key, value);
       return true;
     }).immediate();

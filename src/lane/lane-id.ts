@@ -1,11 +1,11 @@
-import { createHash } from "node:crypto";
+import { shortDigest } from "../contracts";
 
 export function laneIdForInput(inputId: string): string {
-  return `lane-${createHash("sha256").update(inputId).digest("hex").slice(0, 24)}`;
+  return `lane-${shortDigest(inputId)}`;
 }
 
 export function cronLaneId(jobId: string): string {
-  return `cron-${createHash("sha256").update(jobId).digest("hex").slice(0, 24)}`;
+  return `cron-${shortDigest(jobId)}`;
 }
 
 export function isCronLane(id: string): boolean {

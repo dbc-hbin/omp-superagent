@@ -1,4 +1,4 @@
-import { tryParseJson } from "@oh-my-pi/pi-utils/json";
+import { parseJsonStringArray, tryParseJson } from "@oh-my-pi/pi-utils/json";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { routeKey, type InputRecord, type Lane, type OutputRecord, type StorePort } from "../contracts";
 import { hasExactJsonPropertyCount } from "../pr/pr-github-schema";
@@ -20,7 +20,7 @@ export function validateCommitment(request: CommitmentRequest): void {
     throw new Error("Provide the exact sentence HEAD will send (1–1000 characters)");
   if (request.language !== undefined && request.language !== "ko" && request.language !== "en")
     throw new Error("Report language must be ko or en");
-  if (trigger === "at" ? !Number.isSafeInteger(dueAt) || dueAt! <= 0 || dueAt! > 8640000000000000 : dueAt !== undefined)
+  if (trigger === "at" ? dueAt === undefined || !Number.isSafeInteger(dueAt) || dueAt <= 0 || dueAt > 8640000000000000 : dueAt !== undefined)
     throw new Error("Only an at commitment takes a dueAt timestamp in epoch milliseconds");
   if (laneId !== undefined && (typeof laneId !== "string" || !laneId.trim())
     || (trigger === "lane_finished" || trigger === "check_passed") && !laneId)
@@ -57,7 +57,10 @@ export function promiseAnswer(store: StorePort, source: InputRecord, output: Out
   if (!finalAnswer(output) || store.getMeta(`steering-owner:${source.id}`) !== owner
     || store.input(owner)?.generation !== source.generation) return false;
   const joined = store.getMeta(`${output.route.platform}-head-followups:${output.id}`);
-  return !!joined && (JSON.parse(joined) as string[]).includes(source.id);
+  if (joined === null) return false;
+  const ids = parseJsonStringArray(joined);
+  if (!ids) throw new Error("Invalid stored HEAD follow-up IDs");
+  return ids.includes(source.id);
 }
 
 function ownTurn(store: StorePort, request: CommitmentRequest, input: InputRecord): boolean {

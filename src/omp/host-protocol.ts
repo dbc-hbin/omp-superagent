@@ -5,6 +5,7 @@ import { stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 import { RpcFrameDecoder, RpcFrameEncoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { readRpcInputFrames } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
 import { RpcOutputWriter } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-output";
+import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import type { RpcAgentProcess } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import type { RpcResponse, RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
@@ -97,7 +98,7 @@ const isFrame = (value: unknown): value is Frame => value !== null && typeof val
 export const terminalService = (state: unknown): state is "exited" | "failed" => state === "exited" || state === "failed";
 
 function launchCompletions(value: unknown): readonly unknown[] | undefined {
-  if (!isFrame(value) || value.type !== "custom_message" || value.customType !== "launch-completion") return;
+  if (!isFrame(value) || value.type !== "custom_message" || value.customType !== LAUNCH_COMPLETION_MESSAGE_TYPE) return;
   return isFrame(value.details) && Array.isArray(value.details.daemons) ? value.details.daemons : undefined;
 }
 

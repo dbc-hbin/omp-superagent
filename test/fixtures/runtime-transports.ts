@@ -49,6 +49,10 @@ export class HostTransport implements RuntimeHost {
     onSessionEvent: (listener: RpcSessionEventListener) => this.onFrame(frame => {
       if (typeof frame.type === "string") listener(frame as Parameters<RpcSessionEventListener>[0]);
     }),
+    onPromptResult: (listener: (result: { sessionSettled: boolean }) => void) => this.onFrame(frame => {
+      if (frame.type === "prompt_result" && typeof frame.sessionSettled === "boolean")
+        listener({ sessionSettled: frame.sessionSettled });
+    }),
     onSessionSettled: (listener: () => void) => this.onFrame(frame => {
       if (frame.type === "session_settled") listener();
     }),
