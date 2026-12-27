@@ -17,6 +17,9 @@ use crate::wire;
 
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const LONG_TIMEOUT: Duration = Duration::from_secs(30);
+// Native startup on a saturated machine. Matches the Gateway's
+// HOST_READY_TIMEOUT; a native exit still ends the wait at once.
+const READY_TIMEOUT: Duration = Duration::from_secs(120);
 
 const QUEUE_FRAMES: usize = 1024;
 const REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -300,8 +303,8 @@ impl Channel {
         let mut status = self.0.status.subscribe();
         let ready = timeout(
             // Startup (including extracting native modules) is not an ordinary
-            // RPC request. The launcher's outer deadline includes preparation.
-            LONG_TIMEOUT,
+            // RPC request. The launcher's outer deadline still applies.
+            READY_TIMEOUT,
             status.wait_for(|value| value.ready || value.closed),
         )
         .await

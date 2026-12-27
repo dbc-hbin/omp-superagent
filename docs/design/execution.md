@@ -395,7 +395,9 @@ profile. One short-lived [SDK helper](../../src/host-sdk-helper.ts) per launch
 reports native discovery before the launcher supplies its manifest. Only then
 does the helper prepare the session. A worker records its launch fence before
 sending the manifest. Discovery and preparation have separate deadlines, which
-inherited output pipes cannot extend.
+inherited output pipes cannot extend. A spawned HEAD then gets its own two-minute
+readiness budget, so preparation on a busy machine does not shorten it. A Host
+that exits still fails startup at once.
 
 Configuration inspection uses `Settings.loadReadOnly`. Authorized mutations use
 [SDK Settings persistence](../../src/omp/native-settings.ts), including normal

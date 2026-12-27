@@ -13,7 +13,7 @@ use super::{
     LifecycleConfig,
     config::{GATEWAY_START_CONFIG_ENV, RUNNER_CONFIG_ENV},
     fs::{EXIT_TIMEOUT, Endpoint, WAIT_SLICE, alive, log, metadata, socket_stat},
-    host_launch::ensure_launchable_memory,
+    host_launch::{HOST_READY_TIMEOUT, ensure_launchable_memory},
     managed_super::{FIXTURE_ROOT, Superkit},
     process::{ChildKind, detached},
     restart_record::{
@@ -38,7 +38,8 @@ pub(super) fn preparation_timeout(record: &Record) -> Duration {
     }
 }
 const PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(90);
-const GATEWAY_TIMEOUT: Duration = Duration::from_secs(45);
+// Startup probes and session preparation, then the native Host's own budget.
+const GATEWAY_TIMEOUT: Duration = Duration::from_secs(45).saturating_add(HOST_READY_TIMEOUT);
 const STATUS_POLL: Duration = Duration::from_millis(50);
 const FAILURE: &str = "One-shot restart handoff failed or timed out; no retry or forced kill was attempted. Inspect the exact durable request before recovery.";
 
