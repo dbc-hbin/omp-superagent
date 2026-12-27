@@ -35,15 +35,17 @@ impl Status {
         }
     }
 
-    async fn closed_error(mut watch: watch::Receiver<Self>) -> anyhow::Error {
-        loop {
-            if let Self::Closed(reason) = &*watch.borrow_and_update() {
-                return anyhow!("{reason}");
-            }
-            if watch.changed().await.is_err() {
-                return anyhow!("Codex voice media status stopped");
-            }
-        }
+    async fn wait(status: &watch::Sender<Self>, reached: fn(&Self) -> bool) -> Result<()> {
+        let mut updates = status.subscribe();
+        let state = updates
+            .wait_for(reached)
+            .await
+            .context("Codex voice media status stopped")?;
+        state.running()
+    }
+
+    fn closed(&self) -> bool {
+        matches!(self, Self::Closed(_))
     }
 }
 
@@ -67,17 +69,6 @@ impl MediaPeer {
     }
 
     async fn offer_with(settings: SettingEngine) -> Result<(Self, String)> {
-        let (peer, offer) = Self::start(settings);
-        match offer.await {
-            Ok(sdp) => Ok((peer, sdp)),
-            Err(_) => {
-                peer.status.borrow().running()?;
-                bail!("Codex voice media offer stopped");
-            }
-        }
-    }
-
-    fn start(settings: SettingEngine) -> (Self, oneshot::Receiver<String>) {
         let (offer_tx, offer_rx) = oneshot::channel();
         let (answer_tx, answer_rx) = oneshot::channel();
         let (output_tx, output_rx) = mpsc::channel(PCM_QUEUE_FRAMES);
@@ -92,17 +83,19 @@ impl MediaPeer {
             input: input.clone(),
             output: output_tx,
         };
-        (
-            Self {
-                stop,
-                driver: Some(tokio::spawn(driver.run(settings))),
-                answer: Some(answer_tx),
-                status,
-                input,
-                output: output_rx,
-            },
-            offer_rx,
-        )
+        let peer = Self {
+            stop,
+            driver: Some(tokio::spawn(driver.run(settings))),
+            answer: Some(answer_tx),
+            status,
+            input,
+            output: output_rx,
+        };
+        let Ok(sdp) = offer_rx.await else {
+            peer.status.borrow().running()?;
+            bail!("Codex voice media offer stopped");
+        };
+        Ok((peer, sdp))
     }
 
     pub(super) async fn apply_answer(&mut self, sdp: String) -> Result<()> {
@@ -112,25 +105,18 @@ impl MediaPeer {
             .context("Codex voice media answer already supplied")?
             .send(sdp)
             .map_err(|_| anyhow!("Codex voice media stopped before the answer"))?;
-        let mut status = self.status.subscribe();
-        let state = status
-            .wait_for(|state| !matches!(state, Status::Opening))
-            .await
-            .context("Codex voice media status stopped")?;
-        state.running()
+        Status::wait(&self.status, |s| !matches!(s, Status::Opening)).await
     }
 
     pub(super) async fn ready(&mut self) -> Result<()> {
-        let mut status = self.status.subscribe();
-        let state = status
-            .wait_for(|state| !matches!(state, Status::Opening | Status::Answered))
-            .await
-            .context("Codex voice media status stopped")?;
-        state.running()
+        Status::wait(&self.status, |s| {
+            !matches!(s, Status::Opening | Status::Answered)
+        })
+        .await
     }
 
     pub(super) async fn closed(&self) -> Result<()> {
-        Err(Status::closed_error(self.status.subscribe()).await)
+        Status::wait(&self.status, Status::closed).await
     }
 
     pub(super) fn activate(&mut self) -> Result<()> {
@@ -159,15 +145,13 @@ impl MediaPeer {
     }
 
     pub(super) async fn recv(&mut self) -> Result<Vec<u8>> {
-        let status = self.status.subscribe();
-        tokio::select! {
+        let output = tokio::select! {
             biased;
-            error = Status::closed_error(status) => Err(error),
-            output = self.output.recv() => {
-                self.status.borrow().running()?;
-                output.context("Codex voice audio stopped")
-            }
-        }
+            end = Status::wait(&self.status, Status::closed) => end.map(|()| None)?,
+            output = self.output.recv() => output,
+        };
+        self.status.borrow().running()?;
+        output.context("Codex voice audio stopped")
     }
 
     pub(super) async fn close(&mut self) {

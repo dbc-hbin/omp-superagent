@@ -90,17 +90,7 @@ pub(super) fn validated_voice(voice: &str) -> bool {
 
 impl Control {
     pub(super) async fn open(offer: &str, voice: &str, login: &Login) -> Result<(Self, String)> {
-        Self::connect(
-            offer,
-            voice,
-            login,
-            Endpoints {
-                call: CALL_URL,
-                sideband: CONTROL_URL,
-                https_only: true,
-            },
-        )
-        .await
+        Self::connect(offer, voice, login, None).await
     }
 
     #[cfg(test)]
@@ -109,38 +99,33 @@ impl Control {
         login: &Login,
         endpoints: (&str, &str),
     ) -> Result<(Self, String)> {
-        Self::connect(
-            offer,
-            "cove",
-            login,
-            Endpoints {
-                call: endpoints.0,
-                sideband: endpoints.1,
-                https_only: false,
-            },
-        )
-        .await
+        Self::connect(offer, "cove", login, Some(endpoints)).await
     }
 
     async fn connect(
         offer: &str,
         voice: &str,
         login: &Login,
-        endpoints: Endpoints<'_>,
+        fixture: Option<(&str, &str)>,
     ) -> Result<(Self, String)> {
         ensure!(
             validated_voice(voice) && valid_sdp(offer),
             "Invalid Codex subscription voice offer"
         );
+        ensure!(
+            fixture.is_none() || cfg!(test),
+            "Codex voice endpoints are fixed"
+        );
+        let (call, sideband) = fixture.unwrap_or((CALL_URL, CONTROL_URL));
         let token = login.token();
         let account = login.account_id();
         let headers = request_headers(token, account)?;
         let client = offer_client()
-            .https_only(endpoints.https_only)
+            .https_only(fixture.is_none())
             .build()
             .map_err(|_| anyhow::anyhow!("Could not initialize Codex voice HTTP client"))?;
         let request = client
-            .post(endpoints.call)
+            .post(call)
             .headers(headers.clone())
             .header(ACCEPT_ENCODING, "identity")
             .json(&json!({
@@ -158,7 +143,7 @@ impl Control {
             "Invalid Codex subscription voice answer"
         );
         // Location is metadata only. The connection uses the fixed sideband origin, never Location.
-        let url = format!("{}/{identifier}", endpoints.sideband);
+        let url = format!("{sideband}/{identifier}");
         let mut request = url
             .as_str()
             .into_client_request()
@@ -368,12 +353,6 @@ impl Control {
     }
 }
 
-struct Endpoints<'a> {
-    call: &'a str,
-    sideband: &'a str,
-    https_only: bool,
-}
-
 fn request_headers(token: &str, account: &str) -> Result<HeaderMap> {
     let mut bearer = HeaderValue::from_str(&Zeroizing::new(format!("Bearer {token}")))
         .map_err(|_| anyhow::anyhow!("Invalid Codex voice authorization header"))?;
@@ -469,6 +448,28 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn location_id(location: &str) -> Option<&str> {
+    if location.is_empty()
+        || location.len() > 512
+        || location
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || location.contains(['?', '#', '\\', ','])
+    {
+        return None;
+    }
+    let path = if let Some(authority) = location
+        .strip_prefix("https://")
+        .or_else(|| location.strip_prefix("//"))
+    {
+        let (host, path) = authority.split_once('/')?;
+        matches!(host, "chatgpt.com" | "api.openai.com").then_some(path)?
+    } else {
+        (!location.split('/').next()?.contains(':')).then_some(location)?
+    };
+    path.trim_end_matches('/').rsplit('/').next()
+}
+
 fn call_id(headers: &HeaderMap) -> Result<String> {
     let read_header = |name: &str| -> Result<Option<&str>> {
         let values = headers.get_all(name);
@@ -479,48 +480,13 @@ fn call_id(headers: &HeaderMap) -> Result<String> {
             "Duplicate Codex voice call identifier header"
         );
         first
-            .map(|value| {
-                value
-                    .to_str()
-                    .map_err(|_| anyhow::anyhow!("Invalid Codex voice call identifier header"))
-            })
+            .map(HeaderValue::to_str)
             .transpose()
+            .map_err(|_| anyhow::anyhow!("Invalid Codex voice call identifier header"))
     };
     let header = read_header("openai-session-id")?;
     let id = if let Some(location) = read_header(LOCATION.as_str())? {
-        ensure!(
-            !location.is_empty()
-                && location.len() <= 512
-                && !location
-                    .bytes()
-                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-                && !location.contains(['?', '#', '\\', ',']),
-            "Invalid Codex voice call location"
-        );
-        let path = if let Some(authority) = location
-            .strip_prefix("https://")
-            .or_else(|| location.strip_prefix("//"))
-        {
-            let (host, path) = authority
-                .split_once('/')
-                .context("Invalid Codex voice call location")?;
-            ensure!(
-                matches!(host, "chatgpt.com" | "api.openai.com"),
-                "Invalid Codex voice call location"
-            );
-            path
-        } else {
-            ensure!(
-                !location
-                    .split('/')
-                    .next()
-                    .is_some_and(|segment| segment.contains(':')),
-                "Invalid Codex voice call location"
-            );
-            location
-        };
-        let path = path.trim_end_matches('/');
-        let id = path.rsplit_once('/').map_or(path, |(_, id)| id);
+        let id = location_id(location).context("Invalid Codex voice call location")?;
         ensure!(
             header.is_none_or(|candidate| candidate == id),
             "Conflicting Codex voice call identifiers"
@@ -590,13 +556,6 @@ fn empty_content() -> Value {
     Value::Array(Vec::new())
 }
 
-#[derive(Deserialize)]
-struct ContentPart {
-    #[serde(rename = "type")]
-    kind: String,
-    text: Option<String>,
-}
-
 enum DraftText {
     Empty,
     Malformed,
@@ -605,9 +564,8 @@ enum DraftText {
 }
 
 fn draft_text(content: Value) -> Result<DraftText> {
-    let parts = match content {
-        Value::Array(parts) => parts,
-        _ => return Ok(DraftText::Malformed),
+    let Value::Array(parts) = content else {
+        return Ok(DraftText::Malformed);
     };
     ensure!(
         parts.len() <= MAX_PARTS,
@@ -615,16 +573,19 @@ fn draft_text(content: Value) -> Result<DraftText> {
     );
     let mut text = String::new();
     for part in parts {
-        let Ok(Named(part)) = serde_json::from_value::<Named<ContentPart>>(part) else {
+        let Some(kind) = part["type"].as_str() else {
             return Ok(DraftText::Malformed);
         };
-        if let Some(fragment) = part.text {
-            if fragment.chars().count() > MAX_TEXT {
-                return Ok(DraftText::TooLong);
-            }
-            if part.kind == "input_text" {
-                text.push_str(&fragment);
-            }
+        let fragment = match &part["text"] {
+            Value::Null => continue,
+            Value::String(fragment) => fragment,
+            _ => return Ok(DraftText::Malformed),
+        };
+        if fragment.chars().count() > MAX_TEXT {
+            return Ok(DraftText::TooLong);
+        }
+        if kind == "input_text" {
+            text.push_str(fragment);
         }
     }
     let trimmed = text.trim();

@@ -1,21 +1,9 @@
 use super::*;
-use crate::store::GatewayReceipt;
 use rusqlite::Connection;
-
-fn requests(fixture: &Fixture, method: &str) -> Vec<Value> {
-    fixture.remote.requests.lock().unwrap().iter()
-        .filter(|(name, _)| name == method).map(|(_, body)| body.clone()).collect()
-}
 
 fn update(id: u64, message: u64) -> Value {
     json!({"update_id":id,"message":{"message_id":message,"date":100,"chat":group(),
         "message_thread_id":7,"from":{"id":42,"is_bot":false},"text":format!("message {message}")}})
-}
-
-fn take_event(fixture: &Fixture) -> Result<Value> {
-    let event = fixture.store.next(None)?.context("expected durable event")?;
-    fixture.store.receipt(event.sequence, GatewayReceipt::Accepted)?;
-    Ok(event.event)
 }
 
 #[tokio::test]
@@ -38,8 +26,8 @@ async fn sdk_stop_during_uncommitted_batch_does_not_ack_or_remove_a_webhook() ->
     // Leave admission unresolved, as after an aborted native transaction.
     timeout(WAIT, sdk.call("stop", Value::Null)).await?
         .map_err(|_| anyhow::anyhow!("SDK stop did not cancel pending admission"))?;
-    assert_eq!(requests(&fixture, "getUpdates").len(), 1);
-    assert!(requests(&fixture, "deleteWebhook").is_empty());
+    assert_eq!(fixture.request_count("getUpdates"), 1);
+    assert!(fixture.requests("deleteWebhook").is_empty());
     assert!(fixture.store.get_meta("telegram:900:offset")?.is_none());
     assert_eq!(fixture.store.pending()?, 0);
     sdk.close().await;
@@ -61,21 +49,21 @@ async fn sdk_child_exit_resumes_the_committed_cursor_and_admits_new_input_once()
     answer.send(json!([update(8, 10)])).expect("first SDK poll");
     let (committed, pending) = fixture.poll().await?;
     assert_eq!(committed["offset"], 9);
-    assert_eq!(take_event(&fixture)?["input"]["messageId"], "10");
-    let authentications = requests(&fixture, "getMe").len();
+    assert_eq!(fixture.take_event("expected durable event")?["input"]["messageId"], "10");
+    let authentications = fixture.request_count("getMe");
     fixture.remote.auth_failure.store(true, Ordering::Relaxed);
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(original.pid() as i32), nix::sys::signal::Signal::SIGKILL)?;
     drop(pending);
     let (resumed, answer) = fixture.poll().await?;
-    assert_eq!(requests(&fixture, "getMe").len(), authentications + 2, "native Bot.init retries the temporary authentication outage");
+    assert_eq!(fixture.request_count("getMe"), authentications + 2, "native Bot.init retries the temporary authentication outage");
     assert!(!fixture.remote.auth_failure.load(Ordering::Relaxed));
     assert_eq!(resumed["offset"], 9);
     assert_ne!(core.api.sdk().await.map_err(|_| anyhow::anyhow!("replacement SDK"))?.pid(), original.pid());
     answer.send(json!([update(9, 11), update(10, 11)])).expect("replacement SDK poll");
     let (acknowledged, _pending) = fixture.poll().await?;
     assert_eq!(acknowledged["offset"], 11);
-    assert_eq!(take_event(&fixture)?, json!({"kind":"reconnect"}));
-    assert_eq!(take_event(&fixture)?["input"]["messageId"], "11");
+    assert_eq!(fixture.take_event("expected durable event")?, json!({"kind":"reconnect"}));
+    assert_eq!(fixture.take_event("expected durable event")?["input"]["messageId"], "11");
     assert_eq!(fixture.store.pending()?, 0);
     assert_eq!(fixture.remote.card_writes.load(Ordering::Relaxed), 0);
     fixture.hub.stop().await?;
@@ -98,8 +86,8 @@ async fn poll_and_admission_failures_replay_the_same_cursor_once_after_restart()
     reply.send(json!([update(8, 10)])).expect("poll receiver");
     let (next, reply) = fixture.poll().await?;
     assert_eq!(next["offset"], 9);
-    assert_eq!(take_event(&fixture)?, json!({"kind":"reconnect"}));
-    assert_eq!(take_event(&fixture)?["input"]["messageId"], "10");
+    assert_eq!(fixture.take_event("expected durable event")?, json!({"kind":"reconnect"}));
+    assert_eq!(fixture.take_event("expected durable event")?["input"]["messageId"], "10");
     assert_eq!(fixture.store.pending()?, 0);
 
     let database = Connection::open(fixture._scratch.0.join("coordination.sqlite"))?;
@@ -119,14 +107,14 @@ async fn poll_and_admission_failures_replay_the_same_cursor_once_after_restart()
     reply.send(json!([update(9, 11), update(10, 11)])).expect("poll receiver");
     let (acked, _pending) = fixture.poll().await?;
     assert_eq!(acked["offset"], 11);
-    let event = take_event(&fixture)?;
+    let event = fixture.take_event("expected durable event")?;
     assert_eq!(event["kind"], "message");
     assert_eq!(event["input"]["messageId"], "11");
     assert_eq!(event["input"]["route"], route());
     assert_eq!(fixture.store.pending()?, 0);
-    assert_eq!(requests(&fixture, "getUpdates").iter().map(|body| body["offset"].clone()).collect::<Vec<_>>(),
+    assert_eq!(fixture.requests("getUpdates").iter().map(|body| body["offset"].clone()).collect::<Vec<_>>(),
         vec![json!(8), json!(8), json!(9), json!(9), json!(9), json!(11)]);
-    assert!(requests(&fixture, "deleteWebhook").is_empty());
+    assert!(fixture.requests("deleteWebhook").is_empty());
     fixture.hub.stop().await
 }
 
@@ -152,7 +140,7 @@ async fn a_live_poll_expires_its_cursor_and_deduplicates_the_lower_update_sequen
     assert_eq!(acked["offset"], 9);
     assert_eq!(fixture.store.get_meta("telegram:900:offset")?.as_deref(), Some("9"));
     assert!(fixture.store.get_meta("telegram:900:observed-at")?.context("fresh observation")?.parse::<i64>()? >= observed);
-    assert_eq!([take_event(&fixture)?["input"]["messageId"].clone(), take_event(&fixture)?["input"]["messageId"].clone()],
+    assert_eq!([fixture.take_event("expected durable event")?["input"]["messageId"].clone(), fixture.take_event("expected durable event")?["input"]["messageId"].clone()],
         [json!("10"), json!("11")]);
     assert_eq!(fixture.store.pending()?, 0);
     fixture.hub.stop().await

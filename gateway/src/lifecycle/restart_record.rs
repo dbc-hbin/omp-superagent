@@ -36,20 +36,12 @@ impl Stage {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Request {
     pub request_id: String,
     pub input_id: String,
     pub ack_output_id: String,
-}
-
-impl Request {
-    pub fn same(&self, other: &Self) -> bool {
-        self.request_id == other.request_id
-            && self.input_id == other.input_id
-            && self.ack_output_id == other.ack_output_id
-    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,11 +307,13 @@ pub(super) struct Fence {
 }
 
 impl Fence {
+    pub fn identifies(&self, record: &Record) -> bool {
+        self.request == record.request && self.engine == record.engine
+            && self.owner_pid == record.head_pid && self.session_id == record.session_id
+    }
+
     pub fn matches(&self, record: &Record, head: &RestartHead) -> bool {
-        self.request.same(&record.request)
-            && self.engine == record.engine
-            && self.owner_pid == record.head_pid
-            && self.session_id == record.session_id
+        self.identifies(record)
             && match head {
                 RestartHead::Omp(head) => same_path(&self.session_file, &head.session_file),
                 RestartHead::Agy(head) => self.session_file.as_os_str().is_empty()

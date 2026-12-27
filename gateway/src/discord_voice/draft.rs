@@ -7,14 +7,13 @@ use tokio::{sync::oneshot, time::Instant};
 use twilight_model::{channel::message::MessageFlags, id::Id as DiscordId};
 use uuid::Uuid;
 
-use crate::discord::{CONFIRMED_VOICE_DRAFT_PREFIX, rest::no_mentions};
+use crate::discord::{CONFIRMED_VOICE_DRAFT_PREFIX, VOICE_DRAFT_HEADER, model::timestamp, rest::no_mentions};
 
 use super::Rest;
-use super::policy::{Id, Message, Route, User, timestamp};
+use super::policy::{Id, Message, Route, User};
 
 const TTL: Duration = Duration::from_secs(300);
 const LIMIT: usize = 2_000;
-const HEADER: &str = "Proposed work from the live voice session (not yet submitted).\n";
 
 #[derive(Default)]
 pub(super) struct Drafts(Option<Slot>);
@@ -198,7 +197,7 @@ fn render(text: &str) -> Result<String> {
     );
     let work = text.trim();
     ensure!(!work.is_empty(), "Voice work proposal is empty");
-    let mut card = format!("{HEADER}```\n");
+    let mut card = format!("{VOICE_DRAFT_HEADER}```\n");
     for c in work.chars() {
         if c != '\n' && (c == '\\' || c == '`' || c.is_control() || invisible(c)) {
             write!(card, "\\u{{{:x}}}", u32::from(c))?;

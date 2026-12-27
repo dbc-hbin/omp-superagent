@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    fmt, io,
+    fmt,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -19,7 +19,6 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const LONG_TIMEOUT: Duration = Duration::from_secs(30);
 
 const QUEUE_FRAMES: usize = 1024;
-const REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const BACKLOG_BYTES: usize = wire::MAX_REASSEMBLED_BYTES * 2;
 
 #[derive(Clone, Copy, Debug)]
@@ -66,29 +65,12 @@ pub(crate) struct Packet {
 
 impl Packet {
     pub(crate) fn new(frame: Value) -> Result<Self> {
-        struct Size(usize);
-        impl io::Write for Size {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0 = self.0.saturating_add(bytes.len());
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut size = Size(1); // JSONL delimiter
-        serde_json::to_writer(&mut size, &frame)
+        let bytes = wire::jsonl_bytes(&frame)
             .map_err(|_| Error::Unavailable("Host frame could not be encoded"))?;
         Ok(Self {
             frame: Arc::new(frame),
-            bytes: size.0,
+            bytes,
         })
-    }
-
-    /// Serialized JSONL size of the unchanged frame, including its newline.
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes
     }
 }
 
@@ -147,21 +129,17 @@ impl Channel {
         (channel, Pump { outgoing })
     }
 
-    pub(crate) fn start<R, W, F, G, Event, Response>(
+    pub(crate) fn start<R, W>(
         &self,
         pump: Pump,
         input: R,
         output: W,
-        on_frame: F,
-        on_response: G,
+        on_frame: impl Fn(Value, &Channel) + Send + 'static,
+        on_response: impl Fn(&Value) + Send + 'static,
     ) -> tokio::task::JoinHandle<bool>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
-        F: Fn(Value, &Channel) -> Event + Send + Sync + 'static,
-        G: Fn(Value) -> Response + Send + Sync + 'static,
-        Event: Future<Output = ()> + Send,
-        Response: Future<Output = Value> + Send,
     {
         let reader = self.clone();
         let writer = self.clone();
@@ -181,7 +159,7 @@ impl Channel {
         });
         tokio::spawn(async move {
             let mut closed = reader.0.status.subscribe();
-            let read = reader.read(input, &on_frame, &on_response);
+            let read = reader.read(input, on_frame, on_response);
             let drained = tokio::select! {
                 () = Channel::wait_closed(&mut closed) => false,
                 result = read => result.is_ok(),
@@ -191,19 +169,12 @@ impl Channel {
         })
     }
 
-    async fn read<R, F, G, Event, Response>(
+    async fn read(
         &self,
-        input: R,
-        on_frame: &F,
-        on_response: &G,
-    ) -> anyhow::Result<()>
-    where
-        R: AsyncRead + Unpin,
-        F: Fn(Value, &Self) -> Event,
-        G: Fn(Value) -> Response,
-        Event: Future<Output = ()>,
-        Response: Future<Output = Value>,
-    {
+        input: impl AsyncRead + Unpin,
+        on_frame: impl Fn(Value, &Self),
+        on_response: impl Fn(&Value),
+    ) -> anyhow::Result<()> {
         let mut input = BufReader::new(input);
         let mut decoder = match self.0.link {
             Link::Peer => wire::Decoder::for_commands(),
@@ -213,7 +184,7 @@ impl Channel {
         // Native observation backpressure never suspends the control reader.
         while let Some(frame) = wire::read_frame(&mut input, &mut decoder).await? {
             if matches!(self.0.link, Link::Peer) {
-                on_frame(frame, self).await;
+                on_frame(frame, self);
                 continue;
             }
             match frame["type"].as_str() {
@@ -224,13 +195,13 @@ impl Channel {
                         .and_then(|id| self.0.book.lock().ok()?.pending.remove(id));
                     // The owner must account for a response before its command
                     // continuation can run (including late responses).
-                    let frame = on_response(frame).await;
+                    on_response(&frame);
                     if let Some(pending) = pending {
                         // Dropping an undeliverable response does not replay it.
                         let _expired_request = pending.send(frame).err();
                     }
                 }
-                _ => on_frame(frame, self).await,
+                _ => on_frame(frame, self),
             }
         }
         Ok(())
@@ -250,23 +221,20 @@ impl Channel {
                     packet,
                     version,
                     _bytes,
-                } => {
-                    let jsonl_bytes = Some(packet.bytes());
-                    match self.0.link {
-                        Link::Stdio => {
-                            wire::write_command(&mut output, &packet.frame, jsonl_bytes).await?
-                        }
-                        Link::Control | Link::Peer => {
-                            wire::write_untracked_frame(
-                                &mut output,
-                                &packet.frame,
-                                version,
-                                jsonl_bytes,
-                            )
-                            .await?
-                        }
+                } => match self.0.link {
+                    Link::Stdio => {
+                        wire::write_command(&mut output, &packet.frame, packet.bytes).await?
                     }
-                }
+                    Link::Control | Link::Peer => {
+                        wire::write_untracked_frame(
+                            &mut output,
+                            &packet.frame,
+                            version,
+                            packet.bytes,
+                        )
+                        .await?
+                    }
+                },
                 Outgoing::EndInput => break,
             }
         }
@@ -410,7 +378,7 @@ impl Channel {
     ) -> Result<Request<'a>> {
         frame["id"] = Value::String(id.to_owned());
         let packet = Packet::new(frame)?;
-        if packet.bytes > REQUEST_BYTES.saturating_add(1) {
+        if packet.bytes > wire::MAX_COMMAND_BYTES + 1 {
             self.close();
             return Err(Error::Disconnected);
         }
@@ -487,11 +455,8 @@ mod tests {
                 pump,
                 owner_stdout,
                 owner_stdin,
-                move |frame, _| {
-                    frames.try_send(frame).unwrap();
-                    std::future::ready(())
-                },
-                std::future::ready,
+                move |frame, _| frames.try_send(frame).unwrap(),
+                |_| {},
             );
             channel.end_input().await.unwrap();
             timeout(REQUEST_TIMEOUT, channel.0.outbound.closed())

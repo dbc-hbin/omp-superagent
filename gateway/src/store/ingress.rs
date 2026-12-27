@@ -1,7 +1,7 @@
 use std::{borrow::Cow, fmt, sync::TryLockError, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -13,7 +13,7 @@ use crate::{
     group::Request as GroupRequest,
 };
 
-use super::{PHYSICAL_ROUTE_FIELDS, Store, json_equal, now, string};
+use super::{Store, has_table, json_equal, now, query_json, same_physical_route, set_meta, string};
 
 mod discord_release;
 mod history;
@@ -46,40 +46,21 @@ pub(crate) enum DiscordSourceReceipt {
     Admitted(Value),
 }
 
-struct EventRow {
-    sequence: i64,
-    data: String,
-    attempted_at: Option<i64>,
-}
+type EventRow = (i64, String, Option<i64>);
 
-impl EventRow {
-    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            sequence: row.get(0)?,
-            data: row.get(1)?,
-            attempted_at: row.get(2)?,
-        })
-    }
-
-    fn decode(self) -> Result<QueuedEvent> {
-        let event: Value = serde_json::from_str(&self.data)?;
-        let reconciliation =
-            (event["kind"] == "answer" && self.attempted_at.is_some()).then_some(true);
-        Ok(QueuedEvent {
-            sequence: self.sequence,
-            event,
-            reconciliation,
-        })
-    }
+fn decode_event((sequence, data, attempted_at): EventRow) -> Result<QueuedEvent> {
+    let event: Value = serde_json::from_str(&data)?;
+    let reconciliation = (event["kind"] == "answer" && attempted_at.is_some()).then_some(true);
+    Ok(QueuedEvent {
+        sequence,
+        event,
+        reconciliation,
+    })
 }
 
 pub(in crate::store) fn record_history_sequence(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute(
-        "INSERT INTO metadata(key,value) VALUES ('gateway:history-sequence',?)
-         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [tx.last_insert_rowid().to_string()],
-    )?;
-    Ok(())
+    let sequence = tx.last_insert_rowid().to_string();
+    set_meta(tx, "gateway:history-sequence", &sequence)
 }
 
 enum Admission<'a> {
@@ -380,13 +361,8 @@ impl Store {
     ) -> Result<bool> {
         let input = &event["input"];
         let id = string(input, "id")?;
-        let saved = self.db()?.query_row(
-            "SELECT data FROM gateway_events WHERE identity=?",
-            [format!("message:{id}")],
-            |row| row.get::<_, String>(0),
-        ).optional()?;
+        let saved = recorded_event(&*self.db()?, &format!("message:{id}"))?;
         let Some(saved) = saved else { return Ok(false) };
-        let saved: Value = serde_json::from_str(&saved)?;
         if saved["kind"] != "message" || saved["input"]["receivedAt"] != input["receivedAt"] {
             bail!("Gateway ingress identity conflict");
         }
@@ -457,7 +433,7 @@ impl Store {
             [format!("message:{edits}")],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
         ).optional()?;
-        if has_head_inputs(&db)? && let Some(head) = db.query_row(
+        if has_table(&db, "inputs")? && let Some(head) = db.query_row(
             "SELECT inputs.id, json_extract(inputs.data,'$.receivedAt') FROM inputs
              JOIN metadata ON metadata.key='user-source:'||inputs.id AND metadata.value='true'
              WHERE inputs.id GLOB ? ORDER BY 2 DESC, inputs.sequence DESC LIMIT 1",
@@ -475,13 +451,7 @@ impl Store {
     pub(crate) fn discord_admitted_input(&self, input: &Value, confirmation: bool) -> Result<DiscordSourceReceipt> {
         let id = string(input, "id")?;
         let db = self.db()?;
-        let gateway = db.query_row(
-            "SELECT data FROM gateway_events WHERE identity=?",
-            [format!("message:{id}")],
-            |row| row.get::<_, String>(0),
-        ).optional()?;
-        let mut saved = if let Some(data) = gateway {
-            let mut event: Value = serde_json::from_str(&data)?;
+        let mut saved = if let Some(mut event) = recorded_event(&db, &format!("message:{id}"))? {
             if event["kind"] != message_event_kind(&event["input"])
                 || (event["kind"] == "discord-peer-message") != input["discordPeerBotId"].is_string() {
                 bail!("Invalid recorded Discord Gateway message");
@@ -533,17 +503,15 @@ impl Store {
     }
 
     pub(crate) fn group_request(&self, id: &str) -> Result<Option<GroupRequest>> {
-        let data = self.db()?.query_row(
+        let event = query_json(
+            &*self.db()?,
             "SELECT data FROM gateway_events WHERE identity=? AND delivery_error IS NOT 'rejected'",
             [format!("group:{id}")],
-            |row| row.get::<_, String>(0),
-        ).optional()?;
-        let Some(data) = data else { return Ok(None) };
-        let event: Value = serde_json::from_str(&data)?;
-        if event["kind"] != "group" || event["request"]["id"] != id {
-            return Ok(None);
-        }
-        Ok(Some(GroupRequest::deserialize(&event["request"])?))
+        )?;
+        Ok(event
+            .filter(|event| event["kind"] == "group" && event["request"]["id"] == id)
+            .map(|event| GroupRequest::deserialize(&event["request"]))
+            .transpose()?)
     }
 
     pub fn next(&self, sequence: Option<i64>) -> Result<Option<QueuedEvent>> {
@@ -553,7 +521,7 @@ impl Store {
                 "SELECT sequence,data,attempted_at FROM gateway_events
                  WHERE sequence=? AND delivered_at IS NULL",
                 [sequence],
-                EventRow::read,
+                |row| row.try_into(),
             )
             .optional()?
         } else {
@@ -569,18 +537,19 @@ impl Store {
             recovery::next(&db)?
         };
         let Some(row) = row else { return Ok(None) };
-        let mut frame = row.decode()?;
+        let mut frame = decode_event(row)?;
         restore_slack_clock(&db, &mut frame.event)?;
         Ok(Some(frame))
     }
 
     pub(crate) fn reconciliation_event(&self, barrier: &str) -> Result<QueuedEvent> {
-        self.db()?.query_row(
+        let row = self.db()?.query_row(
             "SELECT sequence,data,attempted_at FROM gateway_events WHERE delivered_at IS NULL
              AND identity LIKE 'reconnect:%' AND json_extract(data,'$.barrier')=?",
             [barrier],
-            EventRow::read,
-        )?.decode()
+            |row| row.try_into(),
+        )?;
+        decode_event(row)
     }
 
     pub fn attempt(&self, sequence: i64) -> Result<()> {
@@ -629,26 +598,20 @@ impl Store {
         route: &Value,
         pending_only: bool,
     ) -> Result<Option<Value>> {
-        let data = self.db()?.query_row(
+        let event = query_json(
+            &*self.db()?,
             "SELECT data FROM gateway_events WHERE identity=?1 AND (?2=0 OR delivered_at IS NULL)",
             params![format!("answer:{id}"), pending_only],
-            |row| row.get::<_, String>(0),
-        ).optional()?;
-        let Some(data) = data else { return Ok(None) };
-        let event: Value = serde_json::from_str(&data)?;
-        let event_route = &event["route"];
-        if event["kind"] != "answer"
-            || event["approvalId"] != id
-            || !event_route.is_object()
-            || !route.is_object()
-            || PHYSICAL_ROUTE_FIELDS
-                .iter()
-                .any(|field| event_route.get(*field) != route.get(*field))
-            || event_route.get("topicId") != route.get("topicId")
-        {
-            return Ok(None);
-        }
-        Ok(Some(event))
+        )?;
+        Ok(event.filter(|event| {
+            let saved = &event["route"];
+            event["kind"] == "answer"
+                && event["approvalId"] == id
+                && saved.is_object()
+                && route.is_object()
+                && same_physical_route(saved, route)
+                && saved.get("topicId") == route.get("topicId")
+        }))
     }
 
     pub fn pending(&self) -> Result<u64> {
@@ -718,38 +681,28 @@ pub(crate) fn discord_attachment_identity_url(raw: &str) -> Cow<'_, str> {
 }
 
 pub(super) fn recorded_event(db: &Connection, key: &str) -> Result<Option<Value>> {
-    let data = db.query_row(
+    query_json(
+        db,
         "SELECT data FROM gateway_events WHERE identity=?",
         [key],
-        |row| row.get::<_, String>(0),
-    ).optional()?;
-    Ok(data.map(|data| serde_json::from_str(&data)).transpose()?)
-}
-
-fn has_head_inputs(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='inputs' AND type='table')",
-        [],
-        |row| row.get(0),
-    )?)
+    )
 }
 
 fn recorded_owner_input(db: &Connection, id: &str) -> Result<Option<Value>> {
-    if !has_head_inputs(db)? {
+    if !has_table(db, "inputs")? {
         return Ok(None);
     }
-    let data = db.query_row(
+    let input = query_json(
+        db,
         "SELECT inputs.data FROM inputs
          JOIN metadata ON metadata.key='user-source:'||inputs.id AND metadata.value='true'
          WHERE inputs.id=?",
         [id],
-        |row| row.get::<_, String>(0),
-    ).optional()?;
-    data.as_deref().map(physical_head_input).transpose()
+    )?;
+    input.map(physical_head_input).transpose()
 }
 
-fn physical_head_input(data: &str) -> Result<Value> {
-    let mut input: Value = serde_json::from_str(data)?;
+fn physical_head_input(mut input: Value) -> Result<Value> {
     input.as_object_mut().context("Invalid recorded head input")?.remove("workflow");
     // HEAD adds a logical topic. All physical route fields must still match.
     input["route"].as_object_mut().context("Invalid recorded head route")?.remove("topicId");

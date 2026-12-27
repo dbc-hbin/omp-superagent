@@ -420,7 +420,7 @@ impl Hub {
         }
     }
 
-    async fn verify_repair_route(&self, route: &Value) -> Result<()> {
+    pub(super) async fn verify_repair_route(&self, route: &Value) -> Result<()> {
         timeout(Duration::from_secs(10), self.adapters.effect("assertRoute", std::slice::from_ref(route))).await??;
         Ok(())
     }
@@ -446,17 +446,16 @@ impl Hub {
             return self.send_repair_receipt(&input, text).await.map(|()| None);
         }
         if !crate::commands::fresh_repair(sent) { return Ok(None); }
-        if matches!(action, Command::Open) && active.is_none() {
-            self.verify_repair_route(&input["route"]).await?;
-            if !crate::commands::fresh_repair(sent) { return Ok(None); }
-            return Ok(Some(Opening { input, sent }));
-        }
         let cmd = prefix(&input);
         let text = if matches!(action, Command::Unsupported) {
             format!("복구 세션은 별도 작업 요청을 받지 않습니다. 진단을 시작하려면 `{cmd}`만 보내세요.")
         } else if matches!(action, Command::Open) {
             match active {
-                None => unreachable!("a fresh open on an idle reader must return an opening request"),
+                None => {
+                    self.verify_repair_route(&input["route"]).await?;
+                    if !crate::commands::fresh_repair(sent) { return Ok(None); }
+                    return Ok(Some(Opening { input, sent }));
+                }
                 Some(current) if current.source["route"] == input["route"] && current.closing =>
                     format!("이전 OMP 세션의 종료를 확인하지 못했습니다. `{cmd} close`로 종료를 확인하세요."),
                 Some(current) if current.source["route"] == input["route"] =>

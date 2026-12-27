@@ -5,7 +5,7 @@ use reqwest::{Response, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::adapter::EffectError;
+use crate::adapter::{Activity, EffectError};
 
 use super::Inner;
 use super::api::secure_url;
@@ -24,20 +24,7 @@ pub(super) enum ReceiptProof {
     ExactThread,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct MessageRef {
-    route: Route,
-    message_id: Ts,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Activity {
-    Received,
-    Thinking,
-    Idle,
-}
+pub(super) type MessageRef = crate::adapter::MessageRef<Route, Ts>;
 
 #[derive(Deserialize)]
 struct Posted {

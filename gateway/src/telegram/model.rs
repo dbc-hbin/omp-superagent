@@ -79,22 +79,6 @@ impl Route {
         .to_string()
     }
 
-    pub fn key(&self) -> String {
-        let Some(topic) = &self.topic_id else {
-            return self.physical_key();
-        };
-        json!([
-            self.platform,
-            self.account_id,
-            self.authority_id,
-            self.guild_id,
-            self.channel_id,
-            self.thread_id,
-            topic
-        ])
-        .to_string()
-    }
-
     pub fn same_physical(&self, other: &Self) -> bool {
         self.platform == other.platform
             && self.account_id == other.account_id

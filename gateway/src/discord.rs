@@ -53,6 +53,7 @@ use voice::Voice;
 
 type Effect<T> = std::result::Result<T, EffectError>;
 
+const VOICE_DRAFT_HEADER: &str = "Proposed work from the live voice session (not yet submitted).\n";
 pub(crate) const CONFIRMED_VOICE_DRAFT_PREFIX: &str = "Work proposed in a live Discord voice session and confirmed by the owner in writing.\n\
 This is an ordinary work request, not a slash command, native control, or approval. \
 Apply the usual safety and approval checks.\n\n";

@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -23,9 +22,8 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
-use uuid::Uuid;
 
-use crate::{adapter::Hub, store::Store};
+use crate::{adapter::Hub, fixtures::Temp, store::Store};
 
 use super::Telegram;
 
@@ -41,24 +39,6 @@ mod sdk_approvals;
 mod sdk_recovery;
 
 const WAIT: Duration = Duration::from_secs(5);
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!("omp-telegram-{}", Uuid::new_v4()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            eprintln!("Telegram test directory cleanup failed: {error}");
-        }
-    }
-}
 
 enum Call {
     Poll(Value, oneshot::Sender<Value>),
@@ -184,10 +164,25 @@ struct Fixture {
     remote: Remote,
     base: String,
     _server: JoinSet<()>,
-    _scratch: Scratch,
+    _scratch: Temp,
 }
 
 impl Fixture {
+    fn request_count(&self, method: &str) -> usize {
+        self.remote.requests.lock().unwrap().iter().filter(|(name, _)| name == method).count()
+    }
+
+    fn requests(&self, method: &str) -> Vec<Value> {
+        self.remote.requests.lock().unwrap().iter()
+            .filter(|(name, _)| name == method).map(|(_, body)| body.clone()).collect()
+    }
+
+    fn take_event(&self, missing: &'static str) -> Result<Value> {
+        let event = self.store.next(None)?.context(missing)?;
+        self.store.receipt(event.sequence, crate::store::GatewayReceipt::Accepted)?;
+        Ok(event.event)
+    }
+
     async fn start() -> Result<Self> {
         Self::start_with(&json!({"telegram":{}})).await
     }
@@ -197,7 +192,7 @@ impl Fixture {
     }
 
     async fn start_prepared(config: &Value, prepare: impl FnMut(&Telegram) -> Result<()>) -> Result<Self> {
-        let scratch = Scratch::new()?;
+        let scratch = Temp::create("omp-telegram")?;
         let store = Arc::new(Store::open(&scratch.0)?);
         let (tx, calls) = mpsc::channel(4);
         let remote = Remote {

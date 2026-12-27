@@ -7,10 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::Mutex;
 
-use crate::adapter::{EffectError, approval_token};
+use crate::adapter::EffectError;
 use crate::native_dialog::Answer;
 
 use self::dialog::{Dialog, Response};
@@ -19,31 +19,18 @@ use super::wire::{Route, Ts};
 
 const UNSUPPORTED: &str = "Request cancelled: this dialog cannot be represented safely in Slack. Use the local OMP interface; secret input is never collected here.";
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Approval {
-    id: String,
-    target: String,
-    generation: u64,
-    request_id: String,
-    route: Route,
-    request: Value,
-    state: ApprovalState,
-    remote_id: Option<Ts>,
-    decision: Option<Decision>,
-    owner_context: Option<String>,
-}
+pub(super) type Approval = crate::adapter::Approval<Route, Option<Ts>, ApprovalState, Decision>;
 
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum ApprovalState {
+pub(super) enum ApprovalState {
     Pending,
     Answered,
     Cancelled,
 }
 
 #[derive(Deserialize)]
-struct Decision {
+pub(super) struct Decision {
     id: String,
 }
 
@@ -69,18 +56,6 @@ impl Decision {
                 .enumerate()
                 .all(|(index, question)| question.id == format!("{}{mode}:{index}", self.id))
         })
-    }
-}
-
-impl Approval {
-    fn token(&self) -> String {
-        approval_token(
-            &self.id,
-            self.generation,
-            &self.target,
-            &self.request_id,
-            &self.route.key(),
-        )
     }
 }
 

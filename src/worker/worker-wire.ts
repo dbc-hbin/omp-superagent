@@ -9,11 +9,7 @@ import type { HostOptions } from "../omp/host";
 import { parseDirectWorkerDestination, parseWorkerDestination, validRemoteCommand } from "./worker-destination";
 
 /** Only the enrollment CLI chooses destinations/keys. Lane prompts never supply SSH argv. */
-export interface WorkerRepo {
-  readonly id: string; readonly cwd: string;
-  readonly currentWorkspace?: true;
-  readonly trustedCheckout?: true;
-}
+export interface WorkerRepo extends Readonly<Static<typeof WorkerDescriptionSchema>["repos"][number]> {}
 /** `direct` workers run over the operator's ordinary SSH login instead of a forced-command key. */
 export type WorkerTransport = "direct";
 export interface WorkerDescription {
@@ -49,9 +45,7 @@ export interface WorkerGitWorkspace {
   /** Explicit worker-owned checkout; its contents are not a copy of the head's workspace. */
   readonly workerCheckout?: string;
 }
-export interface WorkerDirectory {
-  readonly requested: string; readonly cwd: string; readonly identity: string;
-}
+export interface WorkerDirectory extends Readonly<Static<typeof workerDirectorySchema>> {}
 export interface WorkerDirectoryWorkspace { readonly directory: WorkerDirectory }
 export type WorkerWorkspace = WorkerGitWorkspace | WorkerDirectoryWorkspace;
 export type RemotePlacement = { readonly workerId: string; readonly stateDir: string } & WorkerWorkspace;
@@ -61,21 +55,8 @@ export interface WorkerSelector {
   readonly workerDirectory?: string;
 }
 export type WorkerLaneRef = { readonly laneId: string; readonly generation: number } & WorkerWorkspace;
-export interface WorkerProbe {
-  readonly socket: boolean; readonly sessionFile: boolean; readonly pidAlive: boolean; readonly ownerAlive: boolean;
-  readonly uncertain: boolean; readonly pid: number | null; readonly sessionId: string | null;
-  /** Exact absent generation that the worker will no longer admit. */
-  readonly sealedGeneration?: number;
-  /** Exact generation whose persisted native exit the worker verified. */
-  readonly exitGeneration?: number;
-  /** An exact exited session can reopen in its original checkout; reported occupancy is read-only. */
-  readonly reopenActive?: number;
-  /** The wire accepts opt-in on a fresh, absent, unsealed worker lane. */
-  readonly memoryLaunchVersion?: 1;
-  /** Verified project for a fresh explicit directory lane, never a Git URL. */
+export interface WorkerProbe extends Readonly<Static<typeof probe>> {
   readonly memoryProject?: WorkerMemoryProject;
-  /** Private storage was prepared for this attempt; readiness can be checked after native init. */
-  readonly memoryPreparedVersion?: 1;
 }
 export type WorkerLaunch = Pick<HostOptions, "model" | "modelPreset" | "subagentConcurrency"> & {
   readonly memorySync?: true;
@@ -129,8 +110,13 @@ export type WorkerMemoryProject = Readonly<Static<typeof workerMemoryProjectSche
 const probe = Type.Object({
   socket: Type.Boolean(), sessionFile: Type.Boolean(), pidAlive: Type.Boolean(), ownerAlive: Type.Boolean(),
   uncertain: Type.Boolean(), pid: Type.Union([positive, Type.Null()]), sessionId: Type.Union([text, Type.Null()]),
-  sealedGeneration: Type.Optional(positive), exitGeneration: Type.Optional(positive), reopenActive: Type.Optional(natural),
+  /** Sealing prevents future admission; only a verified persisted native exit proves exit. */
+  sealedGeneration: Type.Optional(positive), exitGeneration: Type.Optional(positive),
+  /** Occupancy when an exact exited session can reopen in its original checkout. */
+  reopenActive: Type.Optional(natural),
+  /** Fresh, absent, unsealed lane accepts opt-in; private storage preparation precedes native readiness. */
   memoryLaunchVersion: Type.Optional(Type.Literal(1)), memoryPreparedVersion: Type.Optional(Type.Literal(1)),
+  /** Verified project for a fresh explicit directory lane, never a Git URL. */
   memoryProject: Type.Optional(workerMemoryProjectSchema),
 });
 const opened = Type.Object({ pid: positive });
@@ -148,40 +134,28 @@ function decode<S extends TSchema>(line: Buffer, schema: S): Static<S> {
   return result.value;
 }
 
-/** The operator's ordinary SSH login (ssh config aliases, agent, Tailscale SSH) runs the worker CLI. */
-function startDirectSSH(endpoint: Endpoint, initPathsCapacity?: number) {
-  const destination = parseDirectWorkerDestination(endpoint.destination);
-  const command = endpoint.remoteCommand;
-  if (endpoint.transport !== "direct" || !destination || !command || !validRemoteCommand(command))
-    throw new Error("Invalid registered SSH endpoint");
-  const operation = initPathsCapacity === undefined ? "serve --direct"
-    : `init --direct --allow-paths --capacity ${initPathsCapacity} --serve`;
-  const child = spawn("ssh", ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "NoHostAuthenticationForLocalhost=no",
-    "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
-    "-o", "ForwardX11=no", "-o", "ConnectTimeout=8", ...(destination.port ? ["-p", destination.port] : []),
-    "--", destination.login, `${command} worker ${operation}`], { stdio: "pipe" });
-  child.stderr.resume();
-  return child;
-}
-
-function startSSH(endpoint: Endpoint, initPathsCapacity?: number) {
-  if (initPathsCapacity !== undefined || endpoint.transport === "direct") return startDirectSSH(endpoint, initPathsCapacity);
-  const destination = parseWorkerDestination(endpoint.destination);
-  if (!destination || !endpoint.identityFile || !isAbsolute(endpoint.identityFile)) {
-    throw new Error("Invalid registered SSH endpoint");
+function workerSSHArgs(endpoint: Endpoint, initPathsCapacity?: number): string[] {
+  const direct = endpoint.transport === "direct";
+  const destination = direct ? parseDirectWorkerDestination(endpoint.destination) : parseWorkerDestination(endpoint.destination);
+  if (!destination) throw new Error("Invalid registered SSH endpoint");
+  const common = ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"];
+  const noForwarding = ["-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no"];
+  const port = destination.port ? ["-p", destination.port] : [];
+  if (direct) {
+    const command = endpoint.remoteCommand;
+    if (!command || !validRemoteCommand(command)) throw new Error("Invalid registered SSH endpoint");
+    const operation = initPathsCapacity === undefined ? "serve --direct"
+      : `init --direct --allow-paths --capacity ${initPathsCapacity} --serve`;
+    return [...common, "-o", "NoHostAuthenticationForLocalhost=no", "-o", "ControlPath=none",
+      ...noForwarding, "-o", "ConnectTimeout=8", ...port, "--", destination.login, `${command} worker ${operation}`];
   }
-  // Never borrow a multiplexed connection authenticated with another key, or
-  // forward the operator's agent, ports or terminal into the worker account.
-  const child = spawn("ssh", ["-F", "/dev/null", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-    "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
-    "-o", "ControlPath=none", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
-    "-o", "PreferredAuthentications=publickey", "-o", "ConnectTimeout=8",
-    ...(destination.tailnet ? ["-o", "ProxyCommand=tailscale nc %h %p"] : []),
-    ...(destination.port ? ["-p", destination.port] : []),
-    "-i", endpoint.identityFile, "--", destination.login, "omp-sa-worker-v1"], { stdio: "pipe" });
-  // Drain diagnostics without collecting or relaying possibly sensitive peer output.
-  child.stderr.resume();
-  return child;
+  if (initPathsCapacity !== undefined || !endpoint.identityFile || !isAbsolute(endpoint.identityFile))
+    throw new Error("Invalid registered SSH endpoint");
+  // A restricted worker must use its dedicated key, never the operator's config, agent or multiplexed connection.
+  return ["-F", "/dev/null", ...common, ...noForwarding, "-o", "ControlPath=none", "-o", "IdentitiesOnly=yes",
+    "-o", "IdentityAgent=none", "-o", "PreferredAuthentications=publickey", "-o", "ConnectTimeout=8",
+    ...(destination.tailnet ? ["-o", "ProxyCommand=tailscale nc %h %p"] : []), ...port,
+    "-i", endpoint.identityFile, "--", destination.login, "omp-sa-worker-v1"];
 }
 
 /** Stop exactly at the newline; an attach response and the native ready frame
@@ -230,7 +204,10 @@ async function exchange<S extends TSchema>(endpoint: Endpoint, request: object, 
     checkWorkerIdentity(endpoint.identityFile ?? "");
   }
   signal?.throwIfAborted();
-  const child = startSSH(endpoint, typeof mode === "object" ? mode.initPathsCapacity : undefined);
+  const args = workerSSHArgs(endpoint, typeof mode === "object" ? mode.initPathsCapacity : undefined);
+  const child = spawn("ssh", args, { stdio: "pipe" });
+  // Drain diagnostics without collecting or relaying possibly sensitive peer output.
+  child.stderr.resume();
   const exited = new Promise<number | null>((resolve, reject) => {
     child.once("error", reject);
     child.once("close", resolve);
@@ -238,8 +215,8 @@ async function exchange<S extends TSchema>(endpoint: Endpoint, request: object, 
   // On attach, the child can exit after this call returns. Its stdout closure
   // then signals detach to the stock RPC client, never native Host death.
   void exited.catch(() => {});
-  const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
   const cancel = () => { child.kill("SIGKILL"); };
+  const timer = setTimeout(cancel, 60_000);
   signal?.addEventListener("abort", cancel, { once: true });
   try {
     const response = readHeader(child);

@@ -1,10 +1,15 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{Effect, EffectError};
 
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+
+pub(super) fn timestamp(stamp: &str) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(stamp, &Rfc3339).ok()
+}
 
 pub(super) fn read<'de, T: Deserialize<'de>>(value: &'de Value) -> Effect<T> {
     T::deserialize(value).map_err(|_| EffectError::rejected("Invalid Discord effect arguments"))
@@ -70,18 +75,7 @@ impl Route {
     }
 
     pub fn key(&self) -> String {
-        let mut fields = vec![
-            json!(self.platform),
-            json!(self.account_id),
-            json!(self.authority_id),
-            json!(self.guild_id),
-            json!(self.channel_id),
-            json!(self.thread_id),
-        ];
-        if let Some(topic) = &self.topic_id {
-            fields.push(json!(topic));
-        }
-        Value::Array(fields).to_string()
+        crate::adapter::route_key(self)
     }
 }
 

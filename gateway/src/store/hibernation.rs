@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::{HEAD_ROTATION, HEAD_SESSION_FILE, Store, get_meta, set_meta, string};
+use super::{HEAD_ROTATION, HEAD_SESSION_FILE, Store, get_meta, json_meta, set_meta, string};
 use crate::adapter::EffectError;
 
 pub(super) fn require_awake(db: &Connection) -> Result<()> {
@@ -81,9 +81,8 @@ impl Store {
             "Durable HEAD hibernation session identity changed");
         let before = string(&prior, "stage")?;
         let after = string(&plan, "stage")?;
-        let head: Value = serde_json::from_str(
-            &get_meta(&tx, "gateway:head")?.context("Missing durable HEAD ownership")?,
-        )?;
+        let head =
+            json_meta::<Value>(&tx, "gateway:head")?.context("Missing durable HEAD ownership")?;
         if !matches!(&change, HibernationChange::OperatorStopped | HibernationChange::ReserveOperatorStart
             | HibernationChange::ReleaseUnspawnedWake)
         {
@@ -108,12 +107,7 @@ impl Store {
                 ensure!(after == "sleeping" && ((before == "stopping" && head == prior["original"])
                     || (before == "launching" && head.is_null() && prior["wakeStop"].is_object())),
                     "HEAD hibernation exit proof is not current");
-                let key = format!("head:model-settings:{session}");
-                let cleared_roles = get_meta(&tx, &key)?
-                    .map(|saved| serde_json::from_str::<Value>(&saved)).transpose()?
-                    .and_then(|saved| saved.get("clearedRoles").cloned()).unwrap_or_else(|| json!([]));
-                let settings = &plan["attestation"]["selection"]["modelSettings"];
-                set_meta(&tx, &key, &json!({ "settings": settings, "clearedRoles": cleared_roles }).to_string())?;
+                super::preserve_head_settings(&tx, session, session, &plan)?;
                 set_meta(&tx, "gateway:head", "null")?;
             }
             HibernationChange::ReserveWake => {

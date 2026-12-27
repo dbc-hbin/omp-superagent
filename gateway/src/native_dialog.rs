@@ -106,7 +106,9 @@ impl<const SLACK: bool> Select<SLACK> {
             && markable <= self.options.len()
             && checked.iter().all(|&index| index < markable)
             && distinct(checked.iter())
-            && self.initial_index.is_none_or(|index| index < self.options.len())
+            && self
+                .initial_index
+                .is_none_or(|index| index < self.options.len())
     }
 }
 
@@ -133,8 +135,31 @@ pub(crate) struct Choice<const SLACK: bool> {
 }
 
 impl<const SLACK: bool> Question<SLACK> {
+    pub(crate) fn matches_answer(&self, answer: &Answer) -> bool {
+        let custom = answer.custom_input.as_deref().is_some_and(|text| {
+            let trimmed = if SLACK {
+                text.trim()
+            } else {
+                crate::store::js_trim(text)
+            };
+            !trimmed.is_empty()
+        });
+        self.id == answer.id
+            && distinct(answer.selected_options.iter())
+            && answer
+                .selected_options
+                .iter()
+                .all(|label| self.options.iter().any(|choice| &choice.label == label))
+            && (self.multi
+                || matches!(
+                    (answer.selected_options.len(), custom),
+                    (1, false) | (0, true)
+                ))
+    }
+
     pub(crate) fn valid_choices(&self) -> bool {
-        self.recommended.is_none_or(|index| index < self.options.len())
+        self.recommended
+            .is_none_or(|index| index < self.options.len())
             && valid_labels(self.options.iter().map(|option| option.label.as_str()))
     }
 }

@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { truncate } from "@oh-my-pi/pi-utils/format";
-import { jsonDigest, physicalRouteKey, routeKey, type InputRecord, type Lane, type OutputRecord, type StorePort } from "../contracts";
+import { cancelledOrUncertain, jsonDigest, physicalRouteKey, routeKey, type InputRecord, type Lane, type OutputRecord, type StorePort } from "../contracts";
 import { evidenceKey, finalAnswer, progressReport, promiseAnswer, reportSource, reviewDecision, statusText, validateCommitment, type CommitmentRequest } from "../runtime/commitments";
 
 export type { CommitmentRequest };
@@ -57,8 +57,7 @@ export class Commitments {
 
   private source(id: string): InputRecord | null {
     const source = this.store.ownerSource(id);
-    return source?.id === id && source.target === "main" && !source.discordPeerBotId
-      && source.state !== "cancelled" && source.state !== "uncertain" ? source : null;
+    return source?.id === id && source.target === "main" && !source.discordPeerBotId && !cancelledOrUncertain(source) ? source : null;
   }
 
   private scope(id: string): string {
@@ -226,12 +225,12 @@ export class Commitments {
 
   private checkState(laneId: string, sourceId: string, baseline: string | null): "pending" | "current" | "superseded" {
     const handoff = baseline?.startsWith("handoff:") ? this.store.input(baseline) : null;
-    if (handoff && (handoff.target !== laneId || handoff.state === "cancelled" || handoff.state === "uncertain"
+    if (handoff && (handoff.target !== laneId || cancelledOrUncertain(handoff)
       || this.store.getMeta(`dispatch-failed:${handoff.id}`))) return "superseded";
     if (handoff?.state === "pending") return "pending";
     const revision = this.store.completion.row(laneId);
     const run = this.store.latestLaneRun(laneId);
-    if (!revision || !run || run.id !== revision.run_id || run.state === "cancelled" || run.state === "uncertain"
+    if (!revision || !run || run.id !== revision.run_id || cancelledOrUncertain(run)
       || run.generation !== this.store.lane(laneId)?.generation || this.store.getMeta(`dispatch-failed:${run.id}`)) return "superseded";
     if (handoff) {
       if ((this.store.getMeta(`steering-owner:${handoff.id}`) ?? handoff.id) !== run.id

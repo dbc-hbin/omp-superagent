@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { Type, type Static } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { authorizeRoute, type Config } from "../config/config";
-import { jsonDigest, routeKey, type InputRecord, type Lane, type OutputRecord, type Route, type StorePort } from "../contracts";
+import { cancelledOrUncertain, hasUserSource, sourceMessageIds, jsonDigest, routeKey, type InputRecord, type Lane, type OutputRecord, type Route, type StorePort } from "../contracts";
 
 const stateKey = "lane-watch:v1";
 const noticePrefix = "lane-watch-notice:";
@@ -91,11 +91,11 @@ function readNotice(store: Pick<StorePort, "getMeta">, id: string) {
 export function laneWatchReplySource(store: Pick<StorePort, "input" | "getMeta">,
   input: InputRecord | null, outputId: string): InputRecord | null {
   if (!input || !isLaneWatchNotice(input.id) || input.target !== "main" || outputId !== `${input.id}${outputSuffix}`
-    || store.getMeta(`user-source:${input.id}`) === "true") return null;
+    || hasUserSource(store, input.id)) return null;
   const notice = readNotice(store, input.id);
   const original = notice && store.input(notice.sourceId);
-  if (!original || isLaneWatchNotice(original.id) || store.getMeta(`user-source:${original.id}`) !== "true"
-    || original.state === "cancelled" || original.state === "uncertain" || routeKey(original.route) !== routeKey(input.route)
+  if (!original || isLaneWatchNotice(original.id) || !hasUserSource(store, original.id)
+    || cancelledOrUncertain(original) || routeKey(original.route) !== routeKey(input.route)
     || original.messageId !== input.messageId || original.interactionId !== input.interactionId
     || original.invocationId !== input.invocationId) return null;
   return original;
@@ -214,9 +214,7 @@ export class LaneWatcher {
     if (!events.length) { this.save(updated); return false; }
     const id = `${noticePrefix}${watch.epoch}:${next.events}`;
     // Advance the baseline in the same transaction as durable HEAD intake.
-    return this.store.receive({ id, route: source.route, messageId: source.messageId, attachments: [], receivedAt: now,
-      ...(source.interactionId !== undefined ? { interactionId: source.interactionId } : {}),
-      ...(source.invocationId !== undefined ? { invocationId: source.invocationId } : {}),
+    return this.store.receive({ id, route: source.route, ...sourceMessageIds(source), attachments: [], receivedAt: now,
       text: this.noticeText(watch, events) }, "main", {
       [id]: JSON.stringify({ epoch, sourceId: source.id, events }), [stateKey]: JSON.stringify(updated),
     });
@@ -248,7 +246,7 @@ export class LaneWatcher {
   }
 
   private notice(input: InputRecord) {
-    if (!isLaneWatchNotice(input.id) || input.target !== "main" || this.store.getMeta(`user-source:${input.id}`) === "true") return null;
+    if (!isLaneWatchNotice(input.id) || input.target !== "main" || hasUserSource(this.store, input.id)) return null;
     const notice = readNotice(this.store, input.id);
     if (!notice) return null;
     const watch = this.state().watches.find(item => item.epoch === notice.epoch);
@@ -275,7 +273,7 @@ export class LaneWatcher {
     if (Value.Check(failureSchema, failure)) {
       const failed = this.store.input(failure.id);
       if (failed?.target === lane.id && failed.requestId === failure.requestId && failed.generation === failure.generation
-        && (failed.state === "uncertain" || failed.state === "cancelled")) failureKey = jsonDigest(failure);
+        && cancelledOrUncertain(failed)) failureKey = jsonDigest(failure);
     }
     const uncertain = lane.workState === "open" ? this.store.inputs(lane.id, "uncertain")[0] : undefined;
     const kickoff = lane.workState === "open" ? this.store.kickoffHold(lane.id) : null;
@@ -295,8 +293,8 @@ export class LaneWatcher {
 
   private source(id: string): InputRecord | null {
     const source = this.store.input(id);
-    return source && !isLaneWatchNotice(id) && source.state !== "cancelled" && source.state !== "uncertain"
-      && this.store.getMeta(`user-source:${id}`) === "true" && authorizeRoute(this.config, source.route) ? source : null;
+    return source && !isLaneWatchNotice(id) && !cancelledOrUncertain(source)
+      && hasUserSource(this.store, id) && authorizeRoute(this.config, source.route) ? source : null;
   }
 
   private targetAllowed(source: Route, target: Route): boolean {

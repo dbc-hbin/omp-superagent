@@ -1,8 +1,8 @@
-import { linkSync, mkdirSync, realpathSync, unlinkSync } from "node:fs";
+import { mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { isEexist } from "@oh-my-pi/pi-utils/fs-error";
-import { stagePrivateFile } from "../config/credentials";
+import { createPrivateFile } from "../config/credentials";
 import { privateWorkerDirectory, syncDirectory, workerDirectoryIdentity } from "./worker-checkout";
 import { workerDirectoryGitBinding } from "./worker-git-startup";
 import { workerPathsOverlap } from "./worker-mount-boundary";
@@ -66,9 +66,7 @@ export function allocateWorkerScratch(policy: WorkerPolicy, laneId: string): Wor
   if (!identity) throw new WorkerRefusal("New empty workspace is not a private physical directory");
   syncDirectory(root);
   syncDirectory(dirname(root));
-  const temporary = stagePrivateFile(receipt, `${identity}\n`);
-  try { linkSync(temporary, receipt); }
-  finally { unlinkSync(temporary); }
+  createPrivateFile(receipt, `${identity}\n`);
   syncDirectory(policy.stateDir);
   return { requested: workerScratchRequest(laneId), cwd, identity };
 }

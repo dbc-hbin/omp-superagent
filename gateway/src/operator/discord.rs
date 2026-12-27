@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use twilight_http::{Client, request::RequestBuilder, routing::Route};
 
 use super::{Api, redact};
-use crate::commands::discord_catalog as catalog;
+use crate::commands::DISCORD;
 
 const INSPECTION: &str = "Discord command inspection failed: identity, permissions, or response could not be verified. No mutation was attempted; raw SDK details suppressed.";
 const WRITE: &str = "Discord global command overwrite is unresolved: the request failed and may have reached Discord. No uncertain mutation was replayed; raw SDK details suppressed. Inspect with discord-commands (without --apply) before deciding any further mutation.";
@@ -70,22 +70,24 @@ fn parse_registrations(
 }
 
 fn supported(row: &Registration) -> bool {
-    row.kind == 1 && catalog().iter().any(|command| command.name == row.name)
+    row.kind == 1 && DISCORD.iter().any(|command| command.name == row.name)
 }
 
 fn summary(row: &Registration, token: &str) -> Value {
     json!({ "id": row.id, "type": row.kind, "name": redact(&row.name, &[token], false) })
 }
 
-fn command_option(description: &str, engine: bool) -> Value {
-    let mut option = json!({ "type": 3, "name": if engine { "engine" } else { "text" },
-        "description": description, "required": engine });
-    if engine { option["choices"] = json!([{ "name": "OMP", "value": "omp" }, { "name": "AGY", "value": "agy" }]); }
+fn command_option(description: &str, engine: bool) -> Map<String, Value> {
+    let mut option = Map::from_iter([
+        ("type".into(), json!(3)), ("name".into(), json!(if engine { "engine" } else { "text" })),
+        ("description".into(), json!(description)), ("required".into(), json!(engine)),
+    ]);
+    if engine { option.insert("choices".into(), json!([{ "name": "OMP", "value": "omp" }, { "name": "AGY", "value": "agy" }])); }
     option
 }
 
 pub(crate) fn definitions() -> Vec<Value> {
-    catalog()
+    DISCORD
         .iter()
         .map(|command| {
             let mut row = json!({
@@ -104,43 +106,38 @@ fn empty_localizations(value: &Value) -> bool {
     value.is_null() || value.as_object().is_some_and(Map::is_empty)
 }
 
-fn exact_engine_choices(value: &Value) -> bool {
-    value.as_array().is_some_and(|choices| choices.len() == 2
-        && choices.iter().zip([("OMP", "omp"), ("AGY", "agy")]).all(|(choice, (name, engine))| {
-            choice.as_object().is_some_and(|row| row.get("name").and_then(Value::as_str) == Some(name)
-                && row.get("value").and_then(Value::as_str) == Some(engine)
-                && row.iter().all(|(key, value)| match key.as_str() {
-                    "name" | "value" => true,
-                    "name_localizations" => empty_localizations(value),
-                    _ => false,
-                }))
-        }))
-}
-
 fn exact_command_option(value: &Value, description: &str, engine: bool) -> bool {
-    let Some(row) = value.as_object() else {
-        return false;
-    };
-    row.get("type").and_then(Value::as_u64) == Some(3)
-        && row.get("name").and_then(Value::as_str) == Some(if engine { "engine" } else { "text" })
-        && row.get("description").and_then(Value::as_str) == Some(description)
-        && row.get("required").map_or(!engine, |value| value.as_bool() == Some(engine))
-        && row.get("choices").map_or(!engine, |value| if engine { exact_engine_choices(value) }
-            else { value.as_array().is_some_and(Vec::is_empty) })
-        && row.iter().all(|(key, value)| match key.as_str() {
-            "type" | "name" | "description" | "required" | "choices" => true,
-            "autocomplete" => value.as_bool() == Some(false),
-            "name_localizations" | "description_localizations" => empty_localizations(value),
-            "options" | "channel_types" => value.as_array().is_some_and(Vec::is_empty),
+    let Some(row) = value.as_object() else { return false };
+    let mut expected = command_option(description, engine);
+    // Permit only the empty/default fields Discord can add to the submitted definition.
+    if !engine && !row.contains_key("required") {
+        expected.remove("required");
+    }
+    for (key, field) in row {
+        let default = match key.as_str() {
+            "autocomplete" => field.as_bool() == Some(false),
+            "name_localizations" | "description_localizations" => empty_localizations(field),
+            "options" | "channel_types" => field.as_array().is_some_and(Vec::is_empty),
+            "choices" if !engine => field.as_array().is_some_and(Vec::is_empty),
             _ => false,
-        })
+        };
+        if default { expected.insert(key.clone(), field.clone()); }
+    }
+    if let (Some(Value::Array(choices)), Some(actual)) = (expected.get_mut("choices"), value["choices"].as_array()) {
+        for (choice, item) in choices.iter_mut().zip(actual) {
+            if let Some(empty) = item.get("name_localizations").filter(|v| empty_localizations(v)) {
+                choice["name_localizations"] = empty.clone();
+            }
+        }
+    }
+    row == &expected
 }
 
 fn exact_definitions(rows: &[Registration]) -> bool {
     // Inspection already established uniqueness by (type, name).
-    rows.len() == catalog().len()
+    rows.len() == DISCORD.len()
         && rows.iter().all(|row| {
-            let Some(command) = catalog().iter().find(|command| command.name == row.name) else {
+            let Some(command) = DISCORD.iter().find(|command| command.name == row.name) else {
                 return false;
             };
             let fields = &row.fields;
@@ -204,7 +201,7 @@ fn bot_id(value: &Value) -> Option<&str> {
     value["id"].as_str().filter(|id| snowflake(id).is_some())
 }
 
-async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
+pub(super) async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
     let request = CommandRequest::deserialize(req).map_err(|_| INSPECTION)?;
     if request.allowed_guild_ids.iter().any(|id| snowflake(id).is_none()) {
         return Err(INSPECTION);
@@ -254,7 +251,7 @@ where
     }
     let planned = definitions();
     // Names alone cannot tell an operator why Discord offers no argument field.
-    let text_option_drift: Vec<_> = catalog().iter().filter_map(|command| {
+    let text_option_drift: Vec<_> = DISCORD.iter().filter_map(|command| {
         let description = command.text?;
         let options = current.iter().find(|row| row.kind == 1 && row.name == command.name)
             .and_then(|row| row.fields.get("options")?.as_array());
@@ -289,7 +286,7 @@ where
     }))
 }
 
-async fn avatar(req: &Value, api: &Api) -> Result<Value, &'static str> {
+pub(super) async fn avatar(req: &Value, api: &Api) -> Result<Value, &'static str> {
     let owner = req["ownerId"].as_str().ok_or(PROFILE_INSPECTION)?;
     let discord = Discord::new(api);
     let bot = discord.current_user().await.ok_or(PROFILE_INSPECTION)?;
@@ -310,12 +307,4 @@ async fn avatar(req: &Value, api: &Api) -> Result<Value, &'static str> {
         "platform": "discord", "status": "applied",
         "message": "Mascot profile picture applied and verified by Discord profile readback.",
     }))
-}
-
-pub(super) async fn run(op: &str, req: &Value, api: &Api) -> Result<Value, &'static str> {
-    match op {
-        "discord-commands" => commands(req, api).await,
-        "discord-avatar" => avatar(req, api).await,
-        _ => Err("Unsupported Discord operator operation"),
-    }
 }

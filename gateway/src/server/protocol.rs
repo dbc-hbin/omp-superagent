@@ -166,8 +166,7 @@ async fn dispatch(hub: &Arc<Hub>, finish: OnFinish, request: Request) -> WireRes
                 .filter(|engine| data.len() == 1 && matches!(*engine, "omp" | "agy"))
                 .ok_or_else(|| rejected("Invalid HEAD engine selection"))?.to_owned();
             let service = Arc::clone(&hub.service);
-            let (send, selected) = oneshot::channel();
-            drop(hub.effects.spawn(async move { drop(send.send(service.head_engine(&engine).await)); }));
+            let selected = hub.effects.spawn(async move { service.head_engine(&engine).await });
             let value = selected.await.map_err(anyhow::Error::from)??;
             return Ok(Json(json!({"ok": true, "value": value})).into_response());
         }
@@ -259,15 +258,11 @@ async fn read_json(body: Body) -> WireResult<Value> {
     let bytes = to_bytes(body, MAX_FRAME).await.map_err(|error| {
         // The body limiter reports its concrete error through the chain; a
         // broken Unix peer remains uncertain rather than a known rejection.
-        let mut cause: &dyn std::error::Error = &error;
-        loop {
-            if cause.to_string() == "length limit exceeded" {
-                break rejected("Gateway frame exceeds size limit");
-            }
-            match cause.source() {
-                Some(source) => cause = source,
-                None => break EffectError::from(anyhow::Error::new(error)),
-            }
+        let error = anyhow::Error::new(error);
+        if error.chain().any(|cause| cause.to_string() == "length limit exceeded") {
+            rejected("Gateway frame exceeds size limit")
+        } else {
+            EffectError::from(error)
         }
     })?;
     // Node decodes socket bytes via Buffer.toString("utf8") before JSON.parse.

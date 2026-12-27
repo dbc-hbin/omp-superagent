@@ -15,17 +15,21 @@ export class PrReadError extends Error {
   }
 }
 
-const id = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
+export const id = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
+export const nodeId = Type.String({ pattern: "^[A-Za-z0-9_+/=-]{1,256}$" });
+export const graphErrors = Type.Optional(Type.Array(Type.Unknown(), { maxItems: 0 }));
 export const sha = Type.String({ pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" });
 // PR intake accepts SHA-1 only; general GitHub reads also accept SHA-256.
 export const sha40 = Type.String({ pattern: "^[0-9a-f]{40}$" });
 const nullableText = Type.Union([Type.String(), Type.Null()]);
-const user = Type.Union([Type.Object({
-  login: Type.String({ pattern: "^[a-zA-Z0-9][a-zA-Z0-9-]*(\\[bot\\])?$", maxLength: 100 }),
-}), Type.Null()]);
+export const pullAuthor = Type.Object({
+  id, login: Type.String({ pattern: "^[a-zA-Z0-9][a-zA-Z0-9-]*(\\[bot\\])?$", maxLength: 100 }),
+});
+const user = Type.Union([Type.Object({ login: pullAuthor.properties.login }), Type.Null()]);
 export const loginSchema = Type.Object({
   login: Type.String({ pattern: "^[a-zA-Z0-9][a-zA-Z0-9-]*$", maxLength: 39 }),
 });
+export const humanActor = Type.Object({ id, login: loginSchema.properties.login, type: Type.Literal("User") });
 export const metadataSchema = Type.Object({
   head: Type.Object({ sha }),
   state: Type.Union([Type.Literal("open"), Type.Literal("closed")]),

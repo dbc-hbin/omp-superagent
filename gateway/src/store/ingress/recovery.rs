@@ -33,6 +33,6 @@ pub(super) fn next(db: &Connection) -> rusqlite::Result<Option<EventRow>> {
     // Resolve the head and any quarantine exception in one snapshot. Only
     // the chosen row is fetched: barriers first, then controls, then the head.
     db.prepare_cached(&NEXT)?
-        .query_row([], EventRow::read)
+        .query_row([], |row| row.try_into())
         .optional()
 }

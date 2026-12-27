@@ -1,5 +1,4 @@
 use std::{
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -14,27 +13,10 @@ use axum::{
 };
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
-use uuid::Uuid;
 
-use crate::{adapter::Hub, store::Store};
+use crate::{adapter::Hub, fixtures::Temp, store::Store};
 
 use super::{CHUNK_CHARS, InboxItem, Kakao, Policy, loopback_url};
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!("omp-kakao-{}", Uuid::new_v4()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 #[derive(Clone, Default)]
 struct Bridge {
@@ -100,12 +82,12 @@ struct Fixture {
     hub: Arc<Hub>,
     bridge: Bridge,
     _server: JoinSet<()>,
-    _scratch: Scratch,
+    _scratch: Temp,
 }
 
 impl Fixture {
     async fn start() -> Result<Self> {
-        let scratch = Scratch::new()?;
+        let scratch = Temp::create("omp-kakao")?;
         let store = Arc::new(Store::open(&scratch.0)?);
         let bridge = Bridge::default();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -240,7 +222,7 @@ async fn reference_bridge_round_trip() -> Result<()> {
         .spawn()?;
     let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
     let base = timeout(Duration::from_secs(10), lines.next_line()).await??.expect("bridge URL");
-    let scratch = Scratch::new()?;
+    let scratch = Temp::create("omp-kakao")?;
     let store = Arc::new(Store::open(&scratch.0)?);
     let url = base.clone();
     let hub = Hub::with_factory(&json!({"kakao":{}}), store.clone(), move |_, _, ctx| {

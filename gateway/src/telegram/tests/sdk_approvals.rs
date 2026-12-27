@@ -1,10 +1,8 @@
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use axum::http::StatusCode;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
-
-use crate::store::GatewayReceipt;
 
 use super::{CardFault, Fixture, group, route, test_hub};
 
@@ -47,16 +45,6 @@ async fn deliver(fixture: &mut Fixture, poll: Poll, id: u64, mut update: Value, 
     Ok(poll)
 }
 
-fn take_event(fixture: &Fixture) -> Result<Value> {
-    let event = fixture.store.next(None)?.context("durable event")?;
-    fixture.store.receipt(event.sequence, GatewayReceipt::Accepted)?;
-    Ok(event.event)
-}
-
-fn calls(fixture: &Fixture, method: &str) -> usize {
-    fixture.remote.requests.lock().unwrap().iter().filter(|(name, _)| name == method).count()
-}
-
 #[tokio::test]
 async fn exact_input_and_editor_replies_preserve_values_and_closed_receipts_across_restart() -> Result<()> {
     for method in ["input", "editor"] {
@@ -76,12 +64,12 @@ async fn exact_input_and_editor_replies_preserve_values_and_closed_receipts_acro
         fixture.hub.ready.send_replace(true);
         let (_, poll) = fixture.poll().await?;
         let poll = deliver(&mut fixture, poll, 1, private(10, "/new different topic", None), false).await?;
-        assert_eq!(take_event(&fixture)?["input"]["text"], "/new different topic");
+        assert_eq!(fixture.take_event("durable event")?["input"]["text"], "/new different topic");
         assert_eq!(fixture.store.pending()?, 0);
         let mut exact = private(11, "  exact\nvalue  ", Some(card(&fixture)));
         exact["message"]["quote"] = json!({"text":"Enter response","position":0});
         let poll = deliver(&mut fixture, poll, 2, exact, false).await?;
-        assert_eq!(take_event(&fixture)?, json!({"kind":"answer","approvalId":method,
+        assert_eq!(fixture.take_event("durable event")?, json!({"kind":"answer","approvalId":method,
             "response":{"value":"  exact\nvalue  "},"route":original_route}));
         let closed = card(&fixture);
         assert_eq!(closed["reply_markup"]["inline_keyboard"], json!([]));
@@ -98,11 +86,11 @@ async fn exact_input_and_editor_replies_preserve_values_and_closed_receipts_acro
         other["message"]["reply_to_message"]["chat"] = group();
         other["message"]["reply_to_message"]["message_thread_id"] = json!(7);
         let poll = deliver(&mut fixture, poll, 5, other, false).await?;
-        assert_eq!(take_event(&fixture)?["input"]["text"], "different physical thread");
+        assert_eq!(fixture.take_event("durable event")?["input"]["text"], "different physical thread");
         fixture.hub.effect("showApproval", &[approval("cancel", json!({"method":method,"title":"Cancel me"}))]).await?;
         let cancel = callback(&fixture, "cancel", "cancel-input");
         let _poll = deliver(&mut fixture, poll, 6, cancel, false).await?;
-        assert_eq!(take_event(&fixture)?["response"], json!({"cancelled":true}));
+        assert_eq!(fixture.take_event("durable event")?["response"], json!({"cancelled":true}));
         fixture.hub.stop().await?;
     }
     Ok(())
@@ -137,7 +125,7 @@ async fn final_ask_failures_never_replay_answers_or_replace_closed_cards() -> Re
         if failure == "admission" {
             assert_eq!(fixture.store.pending()?, 0);
         } else {
-            assert_eq!(take_event(&fixture)?["response"], json!({"answers":[{"id":"scope","selectedOptions":["Local"]}]}));
+            assert_eq!(fixture.take_event("durable event")?["response"], json!({"answers":[{"id":"scope","selectedOptions":["Local"]}]}));
         }
         fixture.hub.stop().await?;
         drop(poll);
@@ -157,9 +145,9 @@ async fn final_ask_failures_never_replay_answers_or_replace_closed_cards() -> Re
         closed.as_object_mut().unwrap().remove("reply_markup");
         let _poll = deliver(&mut fixture, poll, 4, message(20, "late answer", Some(closed)), false).await?;
         assert_eq!(fixture.store.pending()?, 0);
-        assert_eq!(calls(&fixture, "sendMessage"), 1);
-        assert_eq!(calls(&fixture, "editMessageText"), 1);
-        assert_eq!(calls(&fixture, "editMessageReplyMarkup"), 1);
+        assert_eq!(fixture.request_count("sendMessage"), 1);
+        assert_eq!(fixture.request_count("editMessageText"), 1);
+        assert_eq!(fixture.request_count("editMessageReplyMarkup"), 1);
         assert_eq!(fixture.remote.requests.lock().unwrap().iter().filter(|(method, payload)|
             method == "answerCallbackQuery" && payload["callback_query_id"] == "final-fault").count(), usize::from(failure != "admission"));
         fixture.hub.stop().await?;
@@ -175,7 +163,7 @@ async fn uncertain_restart_edit_and_missing_receipt_cannot_publish_replacements(
     fixture.remote.responses.lock().unwrap().insert("editMessageText".into(),
         json!({"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}));
     fixture.hub.effect("showApproval", &[missing]).await.expect_err("cannot recreate a missing receipt");
-    assert_eq!(calls(&fixture, "sendMessage"), 0);
+    assert_eq!(fixture.request_count("sendMessage"), 0);
     fixture.remote.responses.lock().unwrap().clear();
     let mut original = approval("original", json!({"method":"confirm","title":"Original","message":"Proceed?"}));
     original["remoteId"] = fixture.hub.effect("showApproval", &[original.clone()]).await?;
@@ -185,7 +173,7 @@ async fn uncertain_restart_edit_and_missing_receipt_cannot_publish_replacements(
     for _ in 0..2 {
         assert_eq!(fixture.hub.effect("showApproval", &[original.clone()]).await.expect_err("unresolved edit").certainty, "uncertain");
     }
-    assert_eq!(calls(&fixture, "sendMessage"), 1);
-    assert_eq!(calls(&fixture, "editMessageText"), 2);
+    assert_eq!(fixture.request_count("sendMessage"), 1);
+    assert_eq!(fixture.request_count("editMessageText"), 2);
     fixture.hub.stop().await
 }

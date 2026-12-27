@@ -8,7 +8,7 @@ use super::{
     Lifecycle, Phase, State,
     fs::{alive, remove_dead_socket},
     host_launch::PreparedHost,
-    host_rpc::{Head, PROBE_TIMEOUT, Probe, ShutdownRefused, confirmed_exit},
+    host_rpc::{Head, PROBE_TIMEOUT, Probe, confirmed_exit},
     restart_record::{self, ACTIVE, FENCE, Fence, HEAD, Plan, Record, RestartHead, STOP, Stage},
     rotation::{self, Mode, Rotation, Stage as RotationStage},
 };
@@ -20,7 +20,7 @@ impl Lifecycle {
         Probe::open(&config.head_socket, &session_file, PROBE_TIMEOUT).await
     }
 
-    pub(super) async fn authorize(&self, pid: u32, ready_stream: Option<u64>) -> Result<()> {
+    pub(super) async fn authorize(&self, pid: u32, revision: u64) -> Result<()> {
         let supervision = if self.rotation()?.is_some_and(|plan|
             plan.stage == RotationStage::Launching || plan.stopped_hibernation())
         {
@@ -46,13 +46,10 @@ impl Lifecycle {
                 && plan.config_hash == self.0.config.source_hash
                 && self.0.store.get_meta(STOP)? == plan.stop_boundary,
                 EffectError::rejected("HEAD wake is not owned by this Gateway"));
-            if let Some(revision) = ready_stream {
-                self.ensure_wake_publishable(&state, plan)?;
-                let hub = self.0.controller.get().and_then(std::sync::Weak::upgrade)
-                    .context("Wake controller is unavailable")?;
-                hub.with_ready_stream(revision, pid, || self.publish_launch(&mut state, plan, actual))?;
-            }
-            return Ok(());
+            self.ensure_wake_publishable(&state, plan)?;
+            let hub = self.0.controller.get().and_then(std::sync::Weak::upgrade)
+                .context("Wake controller is unavailable")?;
+            return hub.with_ready_stream(revision, pid, || self.publish_launch(&mut state, plan, actual));
         }
         let rotating = rotation.as_ref().is_some_and(|plan| plan.stage == RotationStage::Launching);
         ensure!(!rotation.as_ref().is_some_and(|plan| plan.mode == Mode::Hibernate
@@ -207,13 +204,8 @@ impl Lifecycle {
             .context("Gateway lifecycle has not been prepared")?;
         let mut launch_plan = rotation.as_mut().filter(|plan|
             matches!(plan.stage, RotationStage::Starting | RotationStage::Sleeping) || plan.stopped_hibernation());
-        let (replacement, stopped) = if stopped_hibernation {
-            (None, launch_plan.as_deref())
-        } else {
-            (launch_plan.as_deref(), None)
-        };
         let prepared = PreparedHost::prepare(
-            config, &self.0.store, superkit, replacement, stopped,
+            config, &self.0.store, superkit, launch_plan.as_deref(),
         ).await?;
         let session_file = rotation::session_file(config, &self.0.store)?;
         let mut owner = {
@@ -236,7 +228,7 @@ impl Lifecycle {
                     self.validate_hibernation_wake(plan)?;
                 }
                 plan.stage = RotationStage::Launching;
-                plan.replacement_session_id = Some(prepared.expected_session_id().context("Prepared HEAD session ID missing")?.to_owned());
+                plan.replacement_session_id = Some(prepared.session_id.clone().context("Prepared HEAD session ID missing")?);
                 if plan.mode == Mode::Hibernate {
                     Some(self.reserve_hibernation_wake(plan, start_fence.as_deref())?)
                 } else {
@@ -428,33 +420,20 @@ impl Lifecycle {
                 RotationStage::Stopping => {
                     // Do not send another shutdown after an ambiguous
                     // automatic request, even on an operator stop.
-                    confirmed_exit(&self.0.config.head_socket, &rotation.original).await?;
-                    remove_dead_socket(
-                        &self.0.config.head_socket,
-                        Some(rotation.original.endpoint()),
-                        Some(rotation.original.owner_pid),
-                    ).await?;
+                    self.retire_exited_head(&rotation.original).await?;
                     self.refuse_rotation(&mut rotation)?;
                     return self.clear_head();
                 }
                 RotationStage::Launching if head.is_none() => {
-                    let actual = self.probe().await.context("Replacement HEAD ownership is unresolved; no stop was sent")?;
+                    let mut actual = self.probe().await.context("Replacement HEAD ownership is unresolved; no stop was sent")?;
                     // Authorize stopping the exact launch even if the
                     // selection readback failed. Explicit stop does not
                     // promote the replacement to a ready HEAD.
                     ensure!(rotation.replacement_owner_pid == Some(actual.head.owner_pid)
                         && rotation.replacement_session_id.as_deref() == Some(actual.head.session_id.as_str()),
                         "Replacement HEAD ownership is unresolved; no stop was sent");
-                    let mut probe = actual;
-                    if let Err(error) = probe.shutdown().await {
-                        if let Some(refusal) = error.downcast_ref::<ShutdownRefused>() {
-                            return Err(EffectError::rejected(&refusal.0).into());
-                        }
-                        return Err(error);
-                    }
-                    let identity = probe.head;
-                    confirmed_exit(&self.0.config.head_socket, &identity).await?;
-                    remove_dead_socket(&self.0.config.head_socket, Some(identity.endpoint()), Some(identity.owner_pid)).await?;
+                    actual.shutdown().await?;
+                    self.retire_exited_head(&actual.head).await?;
                     // The unpublished replacement never received ingress.
                     // Only a subsequent explicit start can relaunch it.
                     rotation.stage = RotationStage::Starting;
@@ -473,9 +452,7 @@ impl Lifecycle {
             ensure!(
                 matches!(&expected.head, RestartHead::Omp(expected)
                     if head.as_ref().is_some_and(|head| head.same(expected))),
-                EffectError::rejected(
-                    "Native HEAD ownership changed; restart was refused without a shutdown"
-                )
+                EffectError::rejected(super::restart_service::OWNERSHIP_CHANGED)
             );
         }
         if let Some(head) = head {
@@ -497,14 +474,8 @@ impl Lifecycle {
                 }
                 self.begin_shutdown_attempt()?;
                 let received = async {
-                    if let Err(error) = probe.shutdown().await {
-                        if let Some(refused) = error.downcast_ref::<ShutdownRefused>() {
-                            return Err(EffectError::rejected(&refused.0).into());
-                        }
-                        // A lost shutdown response is not permission to kill, retry
-                        // or resume supervision. The Gateway remains held.
-                        return Err(error);
-                    }
+                    // A lost response leaves supervision held; do not retry or kill.
+                    probe.shutdown().await?;
                     drop(probe);
                     confirmed_exit(socket, &head).await?;
                     self.clear_head()
@@ -522,6 +493,12 @@ impl Lifecycle {
             }
         }
         self.clear_head()
+    }
+
+    pub(super) async fn retire_exited_head(&self, head: &Head) -> Result<()> {
+        let socket = &self.0.config.head_socket;
+        confirmed_exit(socket, head).await?;
+        remove_dead_socket(socket, Some(head.endpoint()), Some(head.owner_pid)).await
     }
 
     fn clear_head(&self) -> Result<()> {

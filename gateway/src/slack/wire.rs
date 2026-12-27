@@ -4,26 +4,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::adapter::EffectError;
 
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Route {
-    pub(super) platform: String,
-    pub(super) account_id: String,
-    pub(super) authority_id: String,
-    // These nullable route fields must still be present on the wire.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub(super) guild_id: Option<String>,
-    pub(super) channel_id: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub(super) thread_id: Option<Ts>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) topic_id: Option<String>,
-}
+pub(super) type Route = crate::adapter::Route<Ts>;
 
 impl Route {
     pub(super) fn physical(&self) -> Self {
@@ -34,19 +20,7 @@ impl Route {
     }
 
     pub(super) fn key(&self) -> String {
-        // JSON array with an optional seventh value, matching the durable TS key.
-        let mut key = vec![
-            json!(self.platform),
-            json!(self.account_id),
-            json!(self.authority_id),
-            json!(self.guild_id),
-            json!(self.channel_id),
-            json!(self.thread_id),
-        ];
-        if let Some(topic) = &self.topic_id {
-            key.push(json!(topic));
-        }
-        Value::Array(key).to_string()
+        crate::adapter::route_key(self)
     }
 }
 

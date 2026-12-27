@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::rpc_chunk::{CHUNK_BYTES, Chunk, valid_encoded_length};
 pub(crate) use crate::rpc_chunk::{MAX_FRAME_BYTES, MAX_REASSEMBLED_BYTES};
 
-const MAX_COMMAND_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_COMMAND_BYTES: usize = 16 * 1024 * 1024;
 
 fn extend_buffer(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) {
     let needed = buffer.len() + bytes.len();
@@ -201,75 +201,51 @@ pub async fn read_frame(
     result
 }
 
-struct BoundedJson {
-    bytes: Vec<u8>,
-    limit: usize,
-    exceeded: bool,
-}
-
-impl io::Write for BoundedJson {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit - self.bytes.len() {
-            self.exceeded = true;
-            return Err(io::Error::other("RPC JSON size limit"));
+/// Count the immutable frame once, including its JSONL delimiter, before queueing.
+pub(crate) fn jsonl_bytes(frame: &Value) -> serde_json::Result<usize> {
+    struct Size(usize);
+    impl io::Write for Size {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
         }
-        extend_buffer(&mut self.bytes, bytes, self.limit);
-        Ok(bytes.len())
-    }
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
+    let mut size = Size(1);
+    serde_json::to_writer(&mut size, frame)?;
+    Ok(size.0)
 }
 
-fn bounded_json(value: &impl Serialize, limit: usize) -> Result<Option<Vec<u8>>> {
-    let mut output = BoundedJson {
-        bytes: Vec::new(),
-        limit,
-        exceeded: false,
-    };
-    match serde_json::to_writer(&mut output, value) {
-        Ok(()) => Ok(Some(output.bytes)),
-        Err(_) if output.exceeded => Ok(None),
-        Err(error) => Err(error).context("Encoding RPC JSON"),
-    }
-}
-
-fn frame_json(frame: &Value, limit: usize, jsonl_bytes: Option<usize>) -> Result<Option<Vec<u8>>> {
-    let Some(jsonl_bytes) = jsonl_bytes else {
-        return bounded_json(frame, limit);
-    };
-    // The packet measures the same immutable JSON, plus its line delimiter.
-    if jsonl_bytes > limit + 1 {
-        return Ok(None);
-    }
+fn frame_json(frame: &Value, jsonl_bytes: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(jsonl_bytes);
     serde_json::to_writer(&mut bytes, frame).context("Encoding RPC JSON")?;
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 async fn write_line(writer: &mut (impl AsyncWrite + Unpin), bytes: &mut Vec<u8>) -> Result<()> {
-    let json_len = bytes.len();
     bytes.reserve_exact(1);
     bytes.push(b'\n');
-    let result = writer
+    writer
         .write_all(bytes)
         .await
-        .context("Writing RPC JSON line");
-    bytes.truncate(json_len);
-    result
+        .context("Writing RPC JSON line")
 }
 
 /// Stock CLI stdin is raw JSONL: negotiation changes only the CLI's output encoding.
 pub(crate) async fn write_command(
     writer: &mut (impl AsyncWrite + Unpin),
     frame: &Value,
-    jsonl_bytes: Option<usize>,
+    jsonl_bytes: usize,
 ) -> Result<()> {
     ensure!(frame.is_object(), "RPC frame must be an object");
-    let mut bytes = frame_json(frame, MAX_COMMAND_BYTES, jsonl_bytes)?
-        .context("RPC command exceeded the transport limit")?;
-    write_line(writer, &mut bytes).await?;
+    ensure!(
+        jsonl_bytes <= MAX_COMMAND_BYTES + 1,
+        "RPC command exceeded the transport limit"
+    );
+    write_line(writer, &mut frame_json(frame, jsonl_bytes)?).await?;
     writer.flush().await.context("Flushing RPC command")
 }
 
@@ -294,11 +270,6 @@ fn overflow(frame: &Value) -> Value {
     }
 }
 
-enum Encoded {
-    Line(Vec<u8>),
-    Chunks(Vec<u8>),
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OutgoingChunk<'a> {
@@ -319,68 +290,46 @@ fn base64_field<S: Serializer>(
     serializer.collect_str(&Base64Display::new(bytes, &STANDARD))
 }
 
-impl Encoded {
-    async fn write(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
-        match self {
-            Self::Line(bytes) => write_line(writer, bytes).await?,
-            Self::Chunks(bytes) => {
-                let chunk_id = Uuid::new_v4().to_string();
-                let count = bytes.len().div_ceil(CHUNK_BYTES);
-                let mut line = Vec::with_capacity(CHUNK_BYTES.div_ceil(3) * 4);
-                for (index, chunk) in bytes.chunks(CHUNK_BYTES).enumerate() {
-                    line.clear();
-                    serde_json::to_writer(
-                        &mut line,
-                        &OutgoingChunk {
-                            kind: "rpc_chunk",
-                            chunk_id: &chunk_id,
-                            index,
-                            count,
-                            byte_length: bytes.len(),
-                            data: chunk,
-                        },
-                    )?;
-                    write_line(writer, &mut line).await?;
-                }
-            }
-        }
-        writer.flush().await.context("Flushing RPC frame")
-    }
-}
-
-// The SDK producer owns message projection. Reframing must not shorten content
-// or manufacture a successful terminal event when a peer cannot receive it.
-fn encode(frame: &Value, version: u8, jsonl_bytes: Option<usize>) -> Result<Encoded> {
-    ensure!(
-        matches!(version, 1 | 2),
-        "Unsupported RPC protocol version: {version}"
-    );
-    ensure!(frame.is_object(), "RPC frame must be an object");
-    let single = MAX_FRAME_BYTES - 1;
-    let limit = if version == 2 {
-        MAX_REASSEMBLED_BYTES
-    } else {
-        single
-    };
-    let Some(bytes) = frame_json(frame, limit, jsonl_bytes)? else {
-        return Ok(Encoded::Line(serde_json::to_vec(&overflow(frame))?));
-    };
-    Ok(if bytes.len() <= single {
-        Encoded::Line(bytes)
-    } else {
-        Encoded::Chunks(bytes)
-    })
-}
-
 /// Reframe an unchanged SDK event or adapter response for one peer.
 /// A failed or cancelled write may have written part of the frame; close that writer.
 pub(crate) async fn write_untracked_frame(
     writer: &mut (impl AsyncWrite + Unpin),
     frame: &Value,
     version: u8,
-    jsonl_bytes: Option<usize>,
+    jsonl_bytes: usize,
 ) -> Result<()> {
-    encode(frame, version, jsonl_bytes)?.write(writer).await
+    ensure!(
+        matches!(version, 1 | 2),
+        "Unsupported RPC protocol version: {version}"
+    );
+    ensure!(frame.is_object(), "RPC frame must be an object");
+    if jsonl_bytes <= MAX_FRAME_BYTES {
+        write_line(writer, &mut frame_json(frame, jsonl_bytes)?).await?;
+    } else if version == 2 && jsonl_bytes <= MAX_REASSEMBLED_BYTES + 1 {
+        let bytes = frame_json(frame, jsonl_bytes)?;
+        let chunk_id = Uuid::new_v4().to_string();
+        let count = bytes.len().div_ceil(CHUNK_BYTES);
+        let mut line = Vec::with_capacity(CHUNK_BYTES.div_ceil(3) * 4);
+        for (index, chunk) in bytes.chunks(CHUNK_BYTES).enumerate() {
+            line.clear();
+            serde_json::to_writer(
+                &mut line,
+                &OutgoingChunk {
+                    kind: "rpc_chunk",
+                    chunk_id: &chunk_id,
+                    index,
+                    count,
+                    byte_length: bytes.len(),
+                    data: chunk,
+                },
+            )?;
+            write_line(writer, &mut line).await?;
+        }
+    } else {
+        // Never shorten content or manufacture a successful terminal event.
+        write_line(writer, &mut serde_json::to_vec(&overflow(frame))?).await?;
+    }
+    writer.flush().await.context("Flushing RPC frame")
 }
 
 #[cfg(test)]
@@ -389,7 +338,7 @@ pub async fn write_frame(
     frame: &Value,
     version: u8,
 ) -> Result<()> {
-    write_untracked_frame(writer, frame, version, None).await
+    write_untracked_frame(writer, frame, version, jsonl_bytes(frame)?).await
 }
 
 #[cfg(test)]
@@ -466,7 +415,9 @@ mod tests {
         payload.clear();
 
         let command = json!({"type":"prompt", "message":"é".repeat(MAX_FRAME_BYTES / 2)});
-        write_command(&mut payload, &command, None).await.unwrap();
+        write_command(&mut payload, &command, jsonl_bytes(&command).unwrap())
+            .await
+            .unwrap();
         assert_eq!(payload.iter().filter(|&&b| b == b'\n').count(), 1);
         assert_eq!(
             read_frame(&mut payload.as_slice(), &mut Decoder::for_commands())

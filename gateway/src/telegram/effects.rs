@@ -3,7 +3,7 @@ mod output;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{adapter::EffectError, group::Output as GroupOutput, store::js_trim};
+use crate::{adapter::{Activity, EffectError, MessageRef}, group::Output as GroupOutput, store::js_trim};
 
 use super::{
     Core,
@@ -12,21 +12,6 @@ use super::{
 };
 
 pub(super) const TEXT_LIMIT: usize = 4096;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Reference {
-    route: Route,
-    message_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Activity {
-    Received,
-    Thinking,
-    Idle,
-}
 
 pub(super) fn message_id(value: &str) -> Result<u64, EffectError> {
     positive_id(value).ok_or_else(|| EffectError::rejected("Invalid Telegram message ID"))
@@ -160,7 +145,7 @@ impl Core {
     async fn set_activity(
         &self,
         me: &Identity,
-        source: Reference,
+        source: MessageRef<Route, String>,
         activity: Activity,
     ) -> Result<(), EffectError> {
         self.policy.authorize(me, &source.route)?;

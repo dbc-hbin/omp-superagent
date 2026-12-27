@@ -4,7 +4,8 @@ import { isDeepStrictEqual } from "node:util";
 import { tryParseJson } from "@oh-my-pi/pi-utils/json";
 import { compareMessageIds } from "../routing/message-order";
 import { authorizeRoute, type Config } from "../config/config";
-import { jsonDigest, textDigest, routeKey, type Inbound, type InputRecord, type LaneModel, type Route, type StorePort } from "../contracts";
+import { hasUserSource, sourceMessageIds, jsonDigest, textDigest, routeKey, type Inbound, type InputRecord, type LaneModel, type Route, type StorePort } from "../contracts";
+import type { HeadInput } from "../head-tools";
 import { cronLaneId } from "../lane/lane-id";
 import { acceptsRestrictedModelSelector, isLaneModel, laneModelArgument } from "../lane/lane-models";
 import { existingWorkspace } from "../routing/topic-request";
@@ -44,10 +45,7 @@ interface JobTiming {
   readonly lastRunId: string | null;
 }
 
-interface CronPlacement {
-  readonly cwd?: string;
-  readonly model?: LaneModel;
-}
+type CronPlacement = Pick<CronCreate, "cwd" | "model">;
 
 interface PromptJob extends JobTiming, CronPlacement {
   readonly kind?: "prompt"; // Older prompt jobs have no discriminant.
@@ -79,14 +77,7 @@ interface HeadPrModeResult {
   readonly reason?: string;
 }
 
-export interface CronManage {
-  readonly sourceId: string;
-  readonly action: "list" | "show" | "edit" | "pause" | "resume" | "run" | "remove" | "pr-add";
-  readonly target?: string;
-  readonly schedule?: string;
-  readonly prompt?: string;
-  readonly mode?: PrIntakeMode;
-}
+export interface CronManage extends Readonly<HeadInput<"cron_manage">> {}
 
 type HeadSelection = CronManage | { readonly action: "pr-mode"; readonly implicit: boolean; readonly sourceId: string; readonly target: string; readonly mode: PrIntakeMode };
 
@@ -113,11 +104,7 @@ interface CronState {
   readonly registrations: Readonly<Record<string, { readonly fingerprint: string; readonly jobId: string }>>;
 }
 
-export interface CronCreate extends CronPlacement {
-  readonly sourceId: string;
-  readonly schedule: string;
-  readonly prompt: string;
-}
+export interface CronCreate extends Readonly<HeadInput<"cron_create">> {}
 
 export interface CronUpdate {
   readonly text: string;
@@ -211,7 +198,7 @@ export function settleHeadCron(store: StorePort, owner: InputRecord, cron?: Cron
   if (!cron || store.getMeta("head:restart-fence") || owner.requestId !== pending.ownerRequestId
     || source?.state !== "done" || source.requestId !== pending.requestId || source.generation !== pending.generation
     || source.generation !== owner.generation || source.messageId !== pending.messageId || routeKey(source.route) !== routeKey(owner.route)
-    || store.getMeta(`steering-owner:${source.id}`) !== owner.id || store.getMeta(`user-source:${source.id}`) !== "true")
+    || store.getMeta(`steering-owner:${source.id}`) !== owner.id || !hasUserSource(store, source.id))
     return reject("예약 변경을 적용하지 않았습니다. 원래 요청의 정상 완료를 확인하지 못했습니다.");
   if ((latest ?? owner.id) !== source.id)
     return reject("후속 메시지가 있어 이전 예약 변경은 적용하지 않았습니다. 원하는 설정을 알려 주세요.");
@@ -234,11 +221,14 @@ function runMetadata(job: CronJob, run: Inbound): Readonly<Record<string, string
   return job.kind === "pr-intake" ? { [prRunKey(run.id)]: prRunIdentity(job) } : {};
 }
 
+function sameOrigin(left: Inbound, right: Inbound): boolean {
+  return routeKey(left.route) === routeKey(right.route) && left.messageId === right.messageId
+    && left.interactionId === right.interactionId && left.invocationId === right.invocationId;
+}
+
 function cronRun(job: CronJob, source: InputRecord, trigger: string, now: number): Inbound {
   return {
-    id: `${CRON_RUN_PREFIX}${job.id}:${trigger}`, route: source.route, messageId: source.messageId,
-    ...(source.interactionId === undefined ? {} : { interactionId: source.interactionId }),
-    ...(source.invocationId === undefined ? {} : { invocationId: source.invocationId }),
+    id: `${CRON_RUN_PREFIX}${job.id}:${trigger}`, route: source.route, ...sourceMessageIds(source),
     receivedAt: now, attachments: [],
     text: job.kind === "pr-intake" ? `Repository PR intake scan for scheduled job ${job.id}.`
       : `Scheduled job ${job.id}. Execute only the stored owner prompt below. No interactive follow-up, delegation authority, standing approval or new schedule is implied.\n\n${job.prompt}`,
@@ -298,7 +288,7 @@ export class CronJobs {
     if (job.kind === "pr-intake") {
       return source && source.route.threadId === null && this.originalPrSource(source) ? source : null;
     }
-    return source && this.store.getMeta(`user-source:${source.id}`) === "true"
+    return source && hasUserSource(this.store, source.id)
       && authorizeRoute(this.config, source.route) ? source : null;
   }
 
@@ -308,7 +298,7 @@ export class CronJobs {
   }
 
   private sourceOrder(input: InputRecord): PrPhysicalEvent | null {
-    return this.store.getMeta(`user-source:${input.id}`) === "true" && this.originalMessage(input)
+    return hasUserSource(this.store, input.id) && this.originalMessage(input)
       ? prPhysicalEvent(input) : null;
   }
 
@@ -339,9 +329,7 @@ export class CronJobs {
     // A voice confirmation can have projected draft text in `text`. It is
     // not a physical owner instruction to open a lane or publish to GitHub.
     return stored !== null && (submitted ? stored.state === "submitted" : stored.state === "pending" || stored.state === "done")
-      && routeKey(stored.route) === routeKey(route) && stored.messageId === input.messageId
-      && stored.interactionId === input.interactionId && stored.invocationId === input.invocationId
-      && route.guildId !== null && route.topicId === undefined
+      && sameOrigin(stored, input) && route.guildId !== null && route.topicId === undefined
       && authorizeRoute(this.config, route) && this.sourceOrder(stored) !== null;
   }
 
@@ -457,14 +445,13 @@ export class CronJobs {
   }
 
   pendingPrRun(input: InputRecord): PrEnrollment | null {
-    if (!this.isPrIntakeRun(input) || this.store.getMeta(`user-source:${input.id}`) === "true") return null;
+    if (!this.isPrIntakeRun(input) || hasUserSource(this.store, input.id)) return null;
     const [jobId] = input.id.slice(CRON_RUN_PREFIX.length).split(":", 1);
     const live = this.store.input(input.id);
     const active = jobId ? this.activePrEnrollment(jobId) : null;
     return active && live?.state === "pending" && live.target === "main" && active.job.lastRunId === live.id
       && this.store.getMeta(prRunKey(live.id)) === prRunIdentity(active.job)
-      && routeKey(live.route) === routeKey(active.source.route) && live.messageId === active.source.messageId
-      && live.interactionId === active.source.interactionId && live.invocationId === active.source.invocationId ? active : null;
+      && sameOrigin(live, active.source) ? active : null;
   }
 
   private assignment(job: PromptJob) {
@@ -485,7 +472,7 @@ export class CronJobs {
 
   laneForRun(input: InputRecord): { id: string; cwd: string; model?: LaneModel; jobId: string } | null {
     if (!input.id.startsWith(CRON_RUN_PREFIX) || this.isDisabledShellRun(input.id)
-      || this.store.getMeta(prRunKey(input.id)) !== null || this.store.getMeta(`user-source:${input.id}`) === "true") return null;
+      || this.store.getMeta(prRunKey(input.id)) !== null || hasUserSource(this.store, input.id)) return null;
     const [jobId, trigger] = input.id.slice(CRON_RUN_PREFIX.length).split(":", 2);
     if (!jobId || !trigger) return null;
     const job = this.state().jobs.find(job => job.id === jobId);
@@ -497,10 +484,7 @@ export class CronJobs {
     // Pause cancels queued receipts atomically. An explicit run while paused is still valid.
     if (!source || !this.originalMessage(source) || live?.state !== "pending" || input.state !== "pending"
       || live.target !== "main" && live.target !== id || live.target !== input.target
-      || routeKey(input.route) !== routeKey(live.route) || input.text !== live.text || input.messageId !== live.messageId
-      || input.interactionId !== live.interactionId || input.invocationId !== live.invocationId
-      || routeKey(live.route) !== routeKey(source.route) || live.messageId !== source.messageId
-      || live.interactionId !== source.interactionId || live.invocationId !== source.invocationId) return null;
+      || input.text !== live.text || !sameOrigin(input, live) || !sameOrigin(live, source)) return null;
     return { id, jobId: job.id, cwd: job.cwd ?? this.store.lane(id)?.cwd ?? this.config.headCwd,
       ...(job.model && { model: job.model }) };
   }
@@ -592,19 +576,6 @@ export class CronJobs {
     return `PR intake mode: ${mode}${held ? " (inactive)" : ""}; ${prModeEffects[mode]}. ${approvalFallback}`;
   }
 
-  private addPrJob(input: InputRecord, tail: string, now: number): CronUpdate {
-    const source = this.prControlSource(input.id, true);
-    if (source?.state !== "pending" || routeKey(source.route) !== routeKey(input.route)) {
-      return reject(input.route.platform === "slack" && input.messageId === null
-        ? slackPrOriginal : "PR intake requires a new authenticated owner request in its parent channel.");
-    }
-    const request = prAddRequest(tail);
-    const written = originalPrAdd(messengerCommandText(source));
-    if (!request || !written || written.repository !== request.repository || written.schedule !== request.schedule)
-      return reject("Name the repository and recurring interval, or use /cron pr-add with a quoted schedule and OWNER/REPO.");
-    return this.enroll(source, request, now);
-  }
-
   private enroll(input: InputRecord, request: { repository: string; schedule: string }, now: number, selected?: PrIntakeMode): CronUpdate {
     const schedule = parseCronSchedule(request.schedule, now);
     if (!schedule || schedule.kind === "once") return reject("PR intake requires a recurring schedule.");
@@ -658,15 +629,21 @@ export class CronJobs {
       metadata: { ...jobMetadata(next, job), [prModeKey(input.id)]: selected ? headModeReceipt(input, job, mode) : prModeReceipt(job, mode), [prOrderKey(job.id)]: JSON.stringify(orderReceipt) } };
   }
 
-  private setPrMode(input: InputRecord, argument: string): CronUpdate {
+  private prShortcut(input: InputRecord, action: "pr-add" | "pr-mode", argument: string, tail: string, now: number): CronUpdate {
     const source = this.prControlSource(input.id, true);
     if (source?.state !== "pending" || routeKey(source.route) !== routeKey(input.route)) {
-      return reject(input.route.platform === "slack" && input.messageId === null
-        ? slackPrOriginal : "Ask to change PR automation in the original parent channel using a fresh owner message.");
+      if (input.route.platform === "slack" && input.messageId === null) return reject(slackPrOriginal);
+      return reject(action === "pr-add" ? "PR intake requires a new authenticated owner request in its parent channel."
+        : "Ask to change PR automation in the original parent channel using a fresh owner message.");
+    }
+    if (action === "pr-add") {
+      const request = prAddRequest(tail);
+      if (!request || !isDeepStrictEqual(request, originalPrAdd(messengerCommandText(source))))
+        return reject("Name the repository and recurring interval, or use /cron pr-add with a quoted schedule and OWNER/REPO.");
+      return this.enroll(source, request, now);
     }
     const command = parsePrModeControl(argument);
-    const written = originalPrMode(source);
-    if (!command || !written || command.mode !== written.mode || command.target !== written.target) {
+    if (!command || !isDeepStrictEqual(command, originalPrMode(source))) {
       return reject("Tell HEAD which repository and automation level you want, or use /cron pr-mode JOB_OR_OWNER/REPO review|fix|merge.");
     }
     const event = prPhysicalEvent(source);
@@ -843,7 +820,7 @@ export class CronJobs {
     if (action === "pr-add") {
       if (!normalizeIntakeRepository(selector) || !schedule || mode !== undefined && !Object.hasOwn(prModeEffects, mode))
         return rejected("Specify the PR repository, recurring schedule and an optional automation level.");
-    } else if (!job || job.kind === "pr-intake" && job.removed && action !== "show" || !this.inScope(job, source)) {
+    } else if (!job || job.kind === "pr-intake" && job.removed && action !== "show" || !this.scopedSource(job, source)) {
       return rejected("No matching job in this conversation.");
     }
     if (action === "show" && job) {
@@ -861,11 +838,11 @@ export class CronJobs {
     return reason ? rejected(reason) : { status: "pending", action, target: resource };
   }
 
-  private inScope(job: CronJob, input: InputRecord): boolean {
+  private scopedSource(job: CronJob, input: InputRecord, allowSlackReply = true): InputRecord | null {
     const origin = this.source(job);
-    return !!origin && (routeKey(origin.route) === routeKey(input.route) || job.kind === "pr-intake"
+    return origin && (routeKey(origin.route) === routeKey(input.route) || allowSlackReply && job.kind === "pr-intake"
       && input.route.platform === "slack" && routeKey(origin.route) === routeKey({ ...input.route, threadId: null })
-      && this.repliesToPrStatus(input, job));
+      && this.repliesToPrStatus(input, job)) ? origin : null;
   }
 
   private managementUpdate(input: InputRecord, request: CronManage, state: CronState, job?: CronJob): CronUpdate {
@@ -874,19 +851,20 @@ export class CronJobs {
     if (!this.originalMessage(input) || this.store.getMeta("head:restart-fence")) return reject("Owner control is no longer available.");
     if ((action === "pr-add" || job?.kind === "pr-intake") && !this.prControlSource(input.id, true, input.state === "submitted"))
       return reject("PR automation needs an original written owner message in its enrolled parent.");
-    if (action === "show" && job?.kind === "pr-intake" && this.inScope(job, input)) {
-      return { text: `${this.status(job)}\n이 상태 메시지에 원하는 변경을 직접 답장해 주세요.`,
-        metadata: { [prStatusKey(input.id)]: prStatusReceipt(this.store, job, this.store.getMeta("head:stop-boundary")) } };
-    }
     if (action === "pr-add" && target && schedule) {
       return this.enroll(input, { repository: target, schedule: schedule.trim() }, now, request.mode ?? "review");
     }
-    if (!job || !this.inScope(job, input) || job.kind === "pr-intake" && job.removed)
+    const source = job && this.scopedSource(job, input);
+    if (action === "show" && job?.kind === "pr-intake" && source) {
+      return { text: `${this.status(job)}\n이 상태 메시지에 원하는 변경을 직접 답장해 주세요.`,
+        metadata: { [prStatusKey(input.id)]: prStatusReceipt(this.store, job, this.store.getMeta("head:stop-boundary")) } };
+    }
+    if (!job || !source || job.kind === "pr-intake" && job.removed)
       return reject("The job is no longer available in this conversation.");
     if (action === "edit" && job.kind !== "pr-intake") return this.editPrompt(state, job, schedule, prompt, now);
     if (action === "edit" && (!schedule || prompt !== undefined)) return reject("PR jobs accept only a recurring schedule edit.");
     if (!["edit", "pause", "resume", "run", "remove"].includes(action)) return reject("Invalid control.");
-    return this.changeJob(input, state, job, this.source(job)!, action, now, true, schedule);
+    return this.changeJob(input, state, job, source, action, now, true, schedule);
   }
 
   private editPrompt(state: CronState, job: PromptJob, timing: string | undefined, task: string | undefined, now: number): CronUpdate {
@@ -916,12 +894,9 @@ export class CronJobs {
     const state = this.state();
     const slackRecovery = input.route.platform === "slack" && input.route.threadId !== null
       && ["pause", "resume", "remove", "delete"].includes(action);
-    const parent = routeKey({ ...input.route, threadId: null });
     const scoped = state.jobs.flatMap(job => {
-      const source = this.source(job);
-      return source && (routeKey(source.route) === routeKey(input.route)
-        || slackRecovery && job.kind === "pr-intake" && routeKey(source.route) === parent && this.repliesToPrStatus(input, job))
-        ? [{ job, source }] : [];
+      const source = this.scopedSource(job, input, slackRecovery);
+      return source ? [{ job, source }] : [];
     });
     if (action === "list" && !tail) {
       const current = scoped.filter(({ job }) => job.kind !== "pr-intake" || !job.removed);
@@ -956,8 +931,7 @@ export class CronJobs {
     if (!this.originalMessage(input)) {
       return reject("Send a new owner message to change a cron job; edits do not authorize changes.");
     }
-    if (action === "pr-add") return this.addPrJob(input, tail, now);
-    if (action === "pr-mode") return this.setPrMode(input, argument);
+    if (action === "pr-add" || action === "pr-mode") return this.prShortcut(input, action, argument, tail, now);
     const boundary = this.store.getMeta("head:stop-boundary");
     if (action === "add" || action === "create" || action === "edit") {
       if (action === "edit" && !found) return reject("No cron job with that ID in this conversation.");

@@ -1,6 +1,6 @@
 import { Type, type Static } from "@sinclair/typebox/type";
 import { parsePrRef } from "./pr-github";
-import { loginSchema, parseWire, PrReadError, sha40 as sha } from "./pr-github-schema";
+import { humanActor as actor, id, loginSchema, parseWire, PrReadError, pullAuthor, sha40 as sha } from "./pr-github-schema";
 import { openIntakeGitHubSession, type IntakeRepositoryIdentity } from "./pr-intake-github";
 import { openIntakeTree, readIntakeBlob } from "./pr-intake-tree";
 
@@ -10,15 +10,13 @@ const maxMaterialBytes = 64 * 1024;
 const maxReviewBlobBytes = 96 * 1024;
 export const intakeEvidenceDeadlineMs = 90_000;
 const count = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
-const id = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
 const login = loginSchema.properties.login;
-const actor = Type.Object({ id, login, type: Type.Literal("User") });
 const repo = Type.Object({ id, full_name: Type.String({ minLength: 3, maxLength: 140 }), owner: Type.Object({ id, login }) });
 const ref = Type.Object({ ref: Type.String({ minLength: 1, maxLength: 255, pattern: "^[^\\x00-\\x20\\x7f]+$" }), sha });
 const pullSchema = Type.Object({
   number: id, state: Type.Literal("open"), merged: Type.Literal(false), draft: Type.Boolean(),
   title: Type.String({ maxLength: 1024 }),
-  user: Type.Object({ id, login: Type.String({ pattern: "^[a-zA-Z0-9][a-zA-Z0-9-]*(\\[bot\\])?$", maxLength: 100 }) }),
+  user: pullAuthor,
   changed_files: count, additions: count, deletions: count,
   base: Type.Composite([ref, Type.Object({ repo })]),
   head: Type.Composite([ref, Type.Object({ repo })]),
@@ -87,70 +85,52 @@ function normalizePull(pull: Pull) {
 /** Prove the patch describes the entire change between the immutable Git blobs. */
 function completePatch(row: ReviewedFile, before: string, after: string): boolean {
   const patch = row.patch.replace(/\n$/, "").split("\n");
-  let added = 0, removed = 0, oldLines = 0, newLines = 0;
-  let oldPosition = 0, newPosition = 0;
-  let oldIndex = 0, newIndex = 0;
-  let hasHunk = false, previousWasLine = false;
+  let added = 0, removed = 0;
+  const cursor = (text: string) => ({ text, index: 0, position: 0, remaining: 0 });
+  const old = cursor(before), next = cursor(after);
+  function consume(side: typeof old, payload: string, terminal: boolean) {
+    if (--side.remaining < 0 || !side.text.startsWith(payload, side.index)) return false;
+    side.index += payload.length;
+    side.position++;
+    return !terminal || payload.length > 0 && side.index === side.text.length;
+  }
   for (let index = 0; index < patch.length; index++) {
     const line = patch[index]!;
     const sign = line[0];
     const header = sign === "@" ? /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/.exec(line) : null;
     if (header) {
-      if (oldLines !== 0 || newLines !== 0) return false;
-      oldLines = Number(header[2] ?? 1);
-      newLines = Number(header[4] ?? 1);
-      const oldOffset = Number(header[1]) - Number(oldLines > 0);
-      const newOffset = Number(header[3]) - Number(newLines > 0);
-      const skip = oldOffset - oldPosition;
-      if (skip < 0 || skip !== newOffset - newPosition || skip + oldLines > before.length - oldIndex
-        || skip + newLines > after.length - newIndex || (oldLines === 0 && newLines === 0)) return false;
-      // Equal whole-line spans have the same line count. Scan only one side;
-      // if its last line lacks LF, the corresponding line must reach EOF too.
-      let spanEnd = oldIndex;
+      if (old.remaining || next.remaining) return false;
+      old.remaining = Number(header[2] ?? 1);
+      next.remaining = Number(header[4] ?? 1);
+      const skip = Number(header[1]) - Number(old.remaining > 0) - old.position;
+      if (skip < 0 || skip !== Number(header[3]) - Number(next.remaining > 0) - next.position
+        || skip + old.remaining > before.length - old.index || skip + next.remaining > after.length - next.index
+        || (!old.remaining && !next.remaining)) return false;
+      // A nonempty hunk must follow the skipped lines, so each must end in LF on both sides.
+      const start = old.index;
       for (let i = 0; i < skip; i++) {
-        if (spanEnd === before.length) return false;
-        const lf = before.indexOf("\n", spanEnd);
-        if (lf === -1) {
-          if (i + 1 !== skip || before.length - oldIndex !== after.length - newIndex) return false;
-          spanEnd = before.length;
-        } else spanEnd = lf + 1;
+        const lf = before.indexOf("\n", old.index);
+        if (lf === -1) return false;
+        old.index = lf + 1;
       }
-      const newEnd = newIndex + spanEnd - oldIndex;
-      if (before.slice(oldIndex, spanEnd) !== after.slice(newIndex, newEnd)) return false;
-      oldIndex = spanEnd;
-      newIndex = newEnd;
-      oldPosition = oldOffset;
-      newPosition = newOffset;
-      hasHunk = true;
-      previousWasLine = false;
+      if (!after.startsWith(before.slice(start, old.index), next.index)) return false;
+      next.index += old.index - start;
+      old.position += skip;
+      next.position += skip;
       continue;
     }
-    if (line === "\\ No newline at end of file" && previousWasLine) {
-      previousWasLine = false;
-      continue;
-    }
-    if (!hasHunk || (sign !== " " && sign !== "+" && sign !== "-")) return false;
+    if (sign !== " " && sign !== "+" && sign !== "-") return false;
     const terminal = patch[index + 1] === "\\ No newline at end of file";
+    if (terminal) index++;
     const payload = line.slice(1) + (terminal ? "" : "\n");
-    if (sign !== "+") {
-      if (--oldLines < 0 || !before.startsWith(payload, oldIndex)
-        || (terminal && (!payload.length || oldIndex + payload.length !== before.length))) return false;
-      oldIndex += payload.length;
-      oldPosition++;
-    }
-    if (sign !== "-") {
-      if (--newLines < 0 || !after.startsWith(payload, newIndex)
-        || (terminal && (!payload.length || newIndex + payload.length !== after.length))) return false;
-      newIndex += payload.length;
-      newPosition++;
-    }
+    if (sign !== "+" && !consume(old, payload, terminal)) return false;
+    if (sign !== "-" && !consume(next, payload, terminal)) return false;
     if (sign === "+") added++;
     if (sign === "-") removed++;
-    previousWasLine = true;
   }
-  return oldLines === 0 && newLines === 0 && added + removed > 0
+  return old.remaining === 0 && next.remaining === 0 && added + removed > 0
     && added === row.additions && removed === row.deletions && added + removed === row.changes
-    && before.slice(oldIndex) === after.slice(newIndex);
+    && before.slice(old.index) === after.slice(next.index);
 }
 
 function parseFiles(rows: readonly FileRow[], pull: Pull): readonly ReviewedFile[] {

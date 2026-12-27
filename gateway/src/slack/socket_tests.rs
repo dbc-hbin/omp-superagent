@@ -1,6 +1,5 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -22,6 +21,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::adapter::Hub;
+use crate::fixtures::Temp;
 use crate::store::Store;
 
 use crate::slack::{Config, Slack, api::Api};
@@ -200,7 +200,7 @@ async fn api(
 
 struct Fixture {
     api: Api,
-    root: PathBuf,
+    root: Temp,
     store: Arc<Store>,
     hub: Arc<Hub>,
     websocket: TcpListener,
@@ -215,9 +215,8 @@ impl Fixture {
     }
 
     async fn with_config(config: Value) -> Self {
-        let root = std::env::temp_dir().join(format!("omp-slack-rust-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).expect("fixture state directory");
-        let store = Arc::new(Store::open(&root).expect("fixture durable store"));
+        let root = Temp::create("omp-slack-rust").expect("fixture state directory");
+        let store = Arc::new(Store::open(&root.0).expect("fixture durable store"));
         let websocket = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("fixture WebSocket port");
@@ -319,9 +318,6 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.server.abort();
-        if let Err(error) = std::fs::remove_dir_all(&self.root) {
-            eprintln!("Could not remove Slack fixture directory: {error}");
-        }
     }
 }
 
@@ -394,7 +390,7 @@ async fn sdk_child_exit_restores_intake_without_replaying_an_uncertain_post() {
     assert_eq!(ack(&mut restored).await["envelope_id"], "after-crash");
     send(&mut restored, message("redelivered", "CALLOWED", "fresh request")).await;
     assert_eq!(ack(&mut restored).await["envelope_id"], "redelivered");
-    let db = Connection::open(fixture.root.join("coordination.sqlite")).unwrap();
+    let db = Connection::open(fixture.root.0.join("coordination.sqlite")).unwrap();
     let count: i64 = db.query_row(
         "SELECT COUNT(*) FROM gateway_events WHERE json_extract(data,'$.kind')='message'",
         [], |row| row.get(0)).unwrap();
@@ -427,7 +423,7 @@ async fn real_socket_waits_for_ready_and_sqlite_then_acks_exact_delivery() {
     );
     fixture.hub.ready.send(true).expect("open native readiness");
     fixture.called("conversations.info").await;
-    let mut writer = Connection::open(fixture.root.join("coordination.sqlite"))
+    let mut writer = Connection::open(fixture.root.0.join("coordination.sqlite"))
         .expect("independent SQLite writer");
     let transaction = writer
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)

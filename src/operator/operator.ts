@@ -1,4 +1,3 @@
-import { addAbortListener } from "node:events";
 import { join } from "node:path";
 import { stringifyJsonLine, tryParseJson } from "@oh-my-pi/pi-utils/json";
 import { requireGateway } from "../gateway/gateway-native";
@@ -40,17 +39,12 @@ export async function invokeOperator<T>(argv: string[], request: unknown, creden
       env: { OMP_SA_OPERATOR_PARENT: String(process.pid), OMP_SA_OPERATOR_BOT: credentials.bot,
         OMP_SUPERAGENT_ROOT: join(import.meta.dir, "../../"), OMP_SUPERAGENT_BUN: process.execPath,
         ...(credentials.manifest !== undefined && { OMP_SA_OPERATOR_MANIFEST: credentials.manifest }) },
-      stdin: "pipe", stdout: "pipe", stderr: "ignore",
+      stdin: "pipe", stdout: "pipe", stderr: "ignore", signal, killSignal: "SIGKILL",
     });
   } catch {
     throw new OperatorStartError();
   }
   const uncertain = "No authoritative operator receipt. A requested change may have reached the platform; inspect before retrying.";
-  const stop = () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-  };
-  using abortListener = signal && addAbortListener(signal, stop);
-  if (signal?.aborted) stop();
   const send = async () => {
     // Keep the writer open after this frame. EOF is a parent-lifetime fence,
     // including when a supervisor kills only the CLI and no JS handlers run.
@@ -66,7 +60,7 @@ export async function invokeOperator<T>(argv: string[], request: unknown, creden
     if (code !== 0 || reply?.ok !== true || reply.value === undefined) throw new Error(uncertain);
     return reply.value;
   } finally {
-    stop();
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await child.exited.catch(() => undefined);
   }
 }

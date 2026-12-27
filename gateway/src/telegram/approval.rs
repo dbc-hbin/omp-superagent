@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::adapter::{EffectError, approval_token};
+use crate::adapter::EffectError;
 use crate::native_dialog::{Answer, Dialog};
 
 use super::{
@@ -17,39 +17,19 @@ use super::{
 
 pub(super) type Cards = HashMap<String, Pending>;
 
+// Telegram requires remoteId to be present even when it is null.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Approval {
-    pub id: String,
-    target: String,
-    generation: u64,
-    request_id: String,
-    pub route: Route,
-    pub request: Value,
-    pub state: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub remote_id: Option<String>,
-    pub decision: Option<Value>,
-    pub owner_context: Option<String>,
-}
+pub(super) struct RequiredReceipt(pub Option<String>);
+
+pub(super) type Approval = crate::adapter::Approval<Route, RequiredReceipt>;
 
 impl Approval {
-    pub fn token(&self) -> String {
-        approval_token(
-            &self.id,
-            self.generation,
-            &self.target,
-            &self.request_id,
-            &self.route.key(),
-        )
-    }
-
     pub fn request_hash(&self) -> String {
         hash(&self.request.to_string())
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Progress {
     pub message_id: Option<String>,
@@ -80,28 +60,14 @@ const fn is_false(value: &bool) -> bool {
     !*value
 }
 
-impl Default for Progress {
-    fn default() -> Self {
+impl Progress {
+    pub fn initial() -> Self {
         Self {
-            message_id: None,
-            attempted: false,
             active: true,
-            question: 0,
-            answers: Vec::new(),
-            selected: Vec::new(),
-            custom_input: None,
-            last_update: None,
-            answer_request: None,
-            binding: None,
-            answer_admitted: false,
-            ack_attempted: false,
-            notice: false,
-            presenting: false,
+            ..Self::default()
         }
     }
-}
 
-impl Progress {
     pub fn close(&mut self) {
         self.active = false;
         self.question = 0;
@@ -160,7 +126,21 @@ impl Pending {
         }
     }
 
-    pub fn matches_controls(&self, message: &Message) -> bool {
+    pub fn matches_card(&self, core: &Core, me: &Identity, message: &Message) -> bool {
+        message.date != 0
+            && core
+                .receipt(me, &self.approval.route, message)
+                .is_ok_and(|id| self.progress.message_id.as_ref() == Some(&id))
+            && self.renderer().matches_controls(message)
+    }
+
+    pub fn save(&self, core: &Core) -> Result<(), EffectError> {
+        core.save_progress(&self.approval.route.account_id, &self.token, &self.progress)
+    }
+}
+
+impl Renderer<'_> {
+    fn matches_controls(&self, message: &Message) -> bool {
         message.reply_markup.as_ref().is_some_and(|markup| {
             let prefix = format!("omp:{}:", self.token);
             let mut buttons = markup.inline_keyboard.iter().flatten().peekable();
@@ -180,18 +160,6 @@ impl Pending {
             .as_deref()
             .is_some_and(|text| text.ends_with(&format!("\n\nOMP card {}", self.stamp)))
             && self.matches_controls(message)
-    }
-
-    pub fn matches_card(&self, core: &Core, me: &Identity, message: &Message) -> bool {
-        message.date != 0
-            && core
-                .receipt(me, &self.approval.route, message)
-                .is_ok_and(|id| self.progress.message_id.as_ref() == Some(&id))
-            && self.matches_controls(message)
-    }
-
-    pub fn save(&self, core: &Core) -> Result<(), EffectError> {
-        core.save_progress(&self.approval.route.account_id, &self.token, &self.progress)
     }
 }
 

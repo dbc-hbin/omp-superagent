@@ -40,7 +40,9 @@ impl Core {
         }
 
         let bot = &approval.route.account_id;
-        let mut progress = self.progress(bot, &token)?.unwrap_or_default();
+        let mut progress = self
+            .progress(bot, &token)?
+            .unwrap_or_else(Progress::initial);
         check_receipt(&approval, &progress)?;
         if progress.presenting {
             return Err(EffectError::uncertain(
@@ -87,7 +89,7 @@ impl Core {
                 "Telegram approval has already been answered or has an unresolved outcome",
             ));
         }
-        progress.message_id = approval.remote_id.clone().or(progress.message_id);
+        progress.message_id = approval.remote_id.0.clone().or(progress.message_id);
         let id = progress.message_id.as_deref().map(message_id).transpose()?;
         if let Some(receipt) = &progress.message_id
             && self.get(&card_key(&approval.route, receipt))?.as_deref() == Some("closed")
@@ -116,108 +118,82 @@ impl Core {
                     "Telegram approval progress does not match the original dialog",
                 ));
             }
-            Some(dialog) if renderer.future_questions_fit(&dialog, &progress) => {
-                renderer.draw(&dialog, &progress).map(|view| (dialog, view))
-            }
+            Some(dialog) if renderer.future_questions_fit(&dialog, &progress) => renderer
+                .draw(&dialog, &progress)
+                .map(|view| (Some(dialog), view)),
             Some(_) | None => None,
         };
-        let Some((dialog, view)) = rendered else {
-            return self.show_notice(me, &approval, &token, progress).await;
-        };
         self.destination(me, &approval.route).await?;
-        let mut pending = Pending {
-            approval,
-            token,
-            dialog,
-            stamp,
-            progress,
-        };
-        pending.progress.attempted = true;
-        pending.progress.presenting = true;
-        pending.save(self)?;
-
-        let message = match self.write_card(&pending.approval.route, id, &view).await {
-            Ok(message) => message,
-            Err(error) => {
-                pending.progress.presenting = false;
-                if id.is_none() && error.is_rejected() {
-                    pending.progress.attempted = false;
-                } else {
-                    pending.progress.close();
-                }
-                pending.save(self)?;
-                return Err(error.into());
-            }
-        };
-        let receipt = self.receipt(me, &pending.approval.route, &message)?;
-        if !pending.matches_presentation(&message)
-            || pending
-                .progress
-                .message_id
-                .as_ref()
-                .is_some_and(|id| id != &receipt)
-        {
-            return Err(EffectError::uncertain(
-                "Telegram card response has unexpected controls or receipt",
-            ));
-        }
-        self.set(&card_key(&pending.approval.route, &receipt), "card")?;
-        pending.progress.message_id = Some(receipt.clone());
-        pending.progress.presenting = false;
-        pending.save(self)?;
-        cards.insert(pending.token.clone(), pending);
-        Ok(receipt)
-    }
-
-    async fn show_notice(
-        &self,
-        me: &Identity,
-        approval: &Approval,
-        token: &str,
-        mut progress: Progress,
-    ) -> Result<String, EffectError> {
-        self.destination(me, &approval.route).await?;
-        let id = progress.message_id.as_deref().map(message_id).transpose()?;
+        let (dialog, view) = rendered.unwrap_or_else(|| {
+            progress.notice = true;
+            progress.answer_request = Some(approval.request_hash());
+            let notice = View {
+                text: UNSUPPORTED.to_owned(),
+                keyboard: Keyboard::default(),
+            };
+            (None, notice)
+        });
+        let save = |progress: &Progress| self.save_progress(bot, &token, progress);
         progress.attempted = true;
         progress.presenting = true;
-        progress.notice = true;
-        progress.answer_request = Some(approval.request_hash());
-        self.save_progress(&approval.route.account_id, token, &progress)?;
-        let view = View {
-            text: UNSUPPORTED.to_owned(),
-            keyboard: Keyboard::default(),
-        };
+        save(&progress)?;
         let message = match self.write_card(&approval.route, id, &view).await {
             Ok(message) => message,
             Err(error) => {
-                if id.is_none() && error.is_rejected() {
-                    let reset = Progress::default();
-                    self.save_progress(&approval.route.account_id, token, &reset)?;
+                let rejected_send = id.is_none() && error.is_rejected();
+                if dialog.is_some() {
+                    progress.presenting = false;
+                    if rejected_send {
+                        progress.attempted = false;
+                    } else {
+                        progress.close();
+                    }
+                    save(&progress)?;
+                } else if rejected_send {
+                    // An uncertain notice keeps its unresolved presentation marker.
+                    save(&Progress::initial())?;
                 }
                 return Err(error.into());
             }
         };
         let receipt = self.receipt(me, &approval.route, &message)?;
-        if message.text.as_deref() != Some(UNSUPPORTED)
-            || progress
-                .message_id
-                .as_ref()
-                .is_some_and(|id| id != &receipt)
-            || message
-                .reply_markup
-                .as_ref()
-                .is_some_and(|markup| !markup.inline_keyboard.is_empty())
-        {
-            return Err(EffectError::uncertain(
-                "Telegram returned an unexpected unsupported-dialog notice",
-            ));
-        }
-        self.set(&card_key(&approval.route, &receipt), "closed")?;
-        progress.close();
+        let changed = matches!(&progress.message_id, Some(id) if id != &receipt);
+        let key = card_key(&approval.route, &receipt);
         progress.message_id = Some(receipt.clone());
         progress.presenting = false;
-        self.save_progress(&approval.route.account_id, token, &progress)?;
-        self.complete_notice(approval, token, &mut progress)?;
+        if let Some(dialog) = dialog {
+            if changed || !renderer.matches_presentation(&message) {
+                return Err(EffectError::uncertain(
+                    "Telegram card response has unexpected controls or receipt",
+                ));
+            }
+            self.set(&key, "card")?;
+            save(&progress)?;
+            let pending = Pending {
+                approval,
+                token,
+                dialog,
+                stamp,
+                progress,
+            };
+            cards.insert(pending.token.clone(), pending);
+        } else {
+            if changed
+                || message.text.as_deref() != Some(UNSUPPORTED)
+                || message
+                    .reply_markup
+                    .as_ref()
+                    .is_some_and(|markup| !markup.inline_keyboard.is_empty())
+            {
+                return Err(EffectError::uncertain(
+                    "Telegram returned an unexpected unsupported-dialog notice",
+                ));
+            }
+            self.set(&key, "closed")?;
+            progress.close();
+            save(&progress)?;
+            self.complete_notice(&approval, &token, &mut progress)?;
+        }
         Ok(receipt)
     }
 
@@ -243,31 +219,24 @@ impl Core {
         let token = approval.token();
         let bot = &approval.route.account_id;
         let mut cards = self.cards.lock().await;
-        let mut progress = self.progress(bot, &token)?;
+        let progress = self.progress(bot, &token)?;
         if let Some(progress) = &progress {
             check_receipt(&approval, progress)?;
         }
         let receipt = approval
             .remote_id
+            .0
             .or_else(|| progress.as_ref().and_then(|state| state.message_id.clone()));
         if let Some(receipt) = &receipt {
             message_id(receipt)?;
         }
-        if let Some(progress) = &mut progress {
-            progress.close();
-            self.save_progress(bot, &token, progress)?;
-        } else {
-            self.save_progress(
-                bot,
-                &token,
-                &Progress {
-                    message_id: receipt.clone(),
-                    attempted: true,
-                    active: false,
-                    ..Progress::default()
-                },
-            )?;
-        }
+        let mut progress = progress.unwrap_or_else(|| Progress {
+            message_id: receipt.clone(),
+            attempted: true,
+            ..Progress::default()
+        });
+        progress.close();
+        self.save_progress(bot, &token, &progress)?;
         if let Some(receipt) = &receipt {
             self.set(&card_key(&approval.route, receipt), "closed")?;
         }
@@ -282,6 +251,7 @@ impl Core {
 fn check_receipt(approval: &Approval, progress: &Progress) -> Result<(), EffectError> {
     if approval
         .remote_id
+        .0
         .as_ref()
         .zip(progress.message_id.as_ref())
         .is_some_and(|(new, saved)| new != saved)

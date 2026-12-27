@@ -1,18 +1,13 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{adapter::EffectError, commands::slack_accepts_text as accepts_text};
+use crate::{adapter::EffectError, commands::{SLACK, accepts_text}, store::js_whitespace};
 
 use super::super::wire::{Inbound, digest, now_ms, same_optional, slack_id};
 use super::{Ack, Identity, Inner};
 
 const REFUSED: &str = "Superagent refused this command: use a configured command as the authorized owner in this app's workspace and an allowed channel or owner DM. Slash commands cannot target threads.";
 const ADMITTED: &str = "Superagent command admitted. The result will appear in this conversation.";
-
-fn js_whitespace(char: char) -> bool {
-    matches!(char, '\u{9}'..='\u{d}' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
-        | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
-}
 
 fn command_name(text: &str, prefix: char) -> Option<&str> {
     text.strip_prefix(prefix)?.split(js_whitespace).next()
@@ -27,7 +22,7 @@ pub(super) fn written_choice(text: &str) -> bool {
 }
 
 pub(super) fn bare_workspace_path(text: &str) -> bool {
-    command_name(text, '/').is_some_and(|name| accepts_text(name).is_none())
+    command_name(text, '/').is_some_and(|name| accepts_text(SLACK, name).is_none())
         && !text.trim_end_matches(js_whitespace).contains(['\r', '\n', '\u{2028}', '\u{2029}'])
 }
 
@@ -37,7 +32,7 @@ pub(super) fn control_text(text: &str, verified_reset: bool) -> Option<String> {
     if name == "repair" || name == "reset" && !verified_reset {
         return None;
     }
-    accepts_text(name)?;
+    accepts_text(SLACK, name)?;
     Some(format!("/{}", &text[1..]))
 }
 
@@ -51,7 +46,7 @@ pub(crate) fn slash_text(name: &str, text: &str) -> Result<String, SlashTextErro
     let name = name
         .strip_prefix("/superagent-")
         .ok_or(SlashTextError::Unregistered)?;
-    let accepts_argument = accepts_text(name).ok_or(SlashTextError::Unregistered)?;
+    let accepts_argument = accepts_text(SLACK, name).ok_or(SlashTextError::Unregistered)?;
     if name == "repair" && accepts_argument {
         return Ok(crate::commands::repair_invocation(text));
     }

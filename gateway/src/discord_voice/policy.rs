@@ -6,7 +6,9 @@ use std::{
     fmt,
     num::NonZeroU64,
 };
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::OffsetDateTime;
+
+use crate::discord::model::timestamp;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Id(NonZeroU64);
@@ -223,10 +225,6 @@ pub(super) struct Reference {
     pub(super) guild_id: Option<Id>,
     #[serde(rename = "type", default)]
     pub(super) kind: u8,
-}
-
-pub(super) fn timestamp(raw: &str) -> Option<OffsetDateTime> {
-    OffsetDateTime::parse(raw, &Rfc3339).ok()
 }
 
 #[derive(Deserialize)]

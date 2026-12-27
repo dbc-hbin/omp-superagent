@@ -3,7 +3,7 @@ import type { Database } from "bun:sqlite";
 import { dispatchSchema } from "./dispatch-policy";
 import { commitmentSchema } from "./commitments";
 import { completionSchema } from "./completion-checks";
-import { WORKFLOW_NAMES, isRetiredScopeInput, physicalRouteKey, routeKey, type Approval, type OutputRecord, type Route } from "../contracts";
+import { hasUserSource, WORKFLOW_NAMES, isRetiredScopeInput, physicalRouteKey, routeKey, type Approval, type OutputRecord, type Route } from "../contracts";
 import type { Store } from "./store";
 
 export const ACTIVE_INPUTS = "state IN ('pending','submitted','uncertain')";
@@ -179,7 +179,7 @@ function hasLaterHeadDecisionOwner(store: Store, db: Database, approval: Approva
   // This source is embedded in a tracked decision, unlike a generic
   // confirmation. An original owner source admitted after every possible
   // legacy review cannot be that review's original source.
-  if (!decision?.sourceId || store.getMeta(`user-source:${decision.sourceId}`) !== "true") return false;
+  if (!decision?.sourceId || !hasUserSource(store, decision.sourceId)) return false;
   const row = db.query<{ id: string }, [string, number, number, string]>(`SELECT inputs.id
     FROM inputs JOIN metadata AS native ON native.key = 'head-native-owner:' || inputs.id
       AND json_valid(native.value)
@@ -228,7 +228,7 @@ export function isSettledLegacyScopeAnswer(store: Store, db: Database, output: O
   const handoff = store.input(review.handoff_id);
   const reviewed = store.input(review.id);
   if (!source?.messageId || source.target !== null || source.state !== "done"
-    || isRetiredScopeInput(source.id) || store.getMeta(`user-source:${source.id}`) !== "true"
+    || isRetiredScopeInput(source.id) || !hasUserSource(store, source.id)
     || store.getMeta(`topic-owner:${source.id}`) !== review.lane_id
     || handoff?.target !== review.lane_id || handoff.state !== "done"
     || !handoff.requestId || handoff.requestId !== review.request_id || handoff.generation !== review.generation

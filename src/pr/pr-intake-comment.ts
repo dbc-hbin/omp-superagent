@@ -1,12 +1,10 @@
 import { jsonDigest } from "../contracts";
 import { Type, type Static, type TSchema } from "@sinclair/typebox/type";
 import { parsePrRef } from "./pr-github";
-import { loginSchema, parseWire, PrReadError, sha40 as sha } from "./pr-github-schema";
+import { graphErrors, id as databaseId, loginSchema, nodeId as id, parseWire, PrReadError, sha40 as sha } from "./pr-github-schema";
 import { openIntakeGitHubSession, queryIntakeGitHub, type IntakeMergeIdentity } from "./pr-intake-github";
 import { intakeEvidenceDeadlineMs } from "./pr-intake-material";
 
-const id = Type.String({ pattern: "^[A-Za-z0-9_+/=-]{1,256}$" });
-const databaseId = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
 const user = Type.Object({ login: loginSchema.properties.login, databaseId });
 const actor = Type.Object({ login: Type.String(), databaseId: Type.Optional(Type.Union([databaseId, Type.Null()])) });
 const actorFields = "login ... on User { databaseId }";
@@ -29,7 +27,7 @@ const review = Type.Object({
 });
 const reviewFields = `id body state submittedAt commit { oid } author { ${actorFields} }`;
 const graph = <T extends TSchema>(data: T) => Type.Object({
-  data, errors: Type.Optional(Type.Array(Type.Unknown(), { maxItems: 0 })),
+  data, errors: graphErrors,
 });
 const targetSchema = graph(Type.Object({ viewer: user, repository: Type.Object({ pullRequest: pull }) }));
 const targetQuery = `query IntakeCommentTarget($owner: String!, $repo: String!, $number: Int!) {

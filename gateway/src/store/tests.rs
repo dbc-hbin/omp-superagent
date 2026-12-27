@@ -1,35 +1,15 @@
-use std::{fs, path::PathBuf};
-
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 use serde_json::json;
-use uuid::Uuid;
 
+use crate::fixtures::Temp;
 use super::{GatewayReceipt, HEAD_ROTATION, HEAD_SESSION_FILE, HibernationChange, Store, answer_digest};
 
 mod recovery;
 
-struct StateDir(PathBuf);
-
-impl StateDir {
-    fn new() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!("gateway-store-{}", Uuid::new_v4()));
-        fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for StateDir {
-    fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
-            eprintln!("Could not remove Gateway store test directory: {error}");
-        }
-    }
-}
-
 #[tokio::test]
 async fn repair_claims_only_the_current_boot_without_promoting_diagnostic_receipts() -> Result<()> {
-    let root = StateDir::new()?;
+    let root = Temp::create("gateway-store")?;
     let route = json!({"platform":"discord","accountId":"71","authorityId":"42",
         "guildId":null,"channelId":"99","threadId":null});
     let repair = json!({"kind":"message","input":{
@@ -95,7 +75,7 @@ async fn repair_claims_only_the_current_boot_without_promoting_diagnostic_receip
 
 #[test]
 fn rotation_keeps_later_input_durable_without_redelivering_preceding_input() -> Result<()> {
-    let root = StateDir::new()?;
+    let root = Temp::create("gateway-store")?;
     let route = json!({"platform":"telegram","accountId":"bot","authorityId":"owner",
         "guildId":null,"channelId":"chat","threadId":null,"topicId":"original"});
     let answer = |id| json!({"kind":"answer","approvalId":id,"route":route,"response":{"confirmed":true}});
@@ -129,7 +109,7 @@ fn rotation_keeps_later_input_durable_without_redelivering_preceding_input() -> 
 
 #[test]
 fn hibernation_preserves_same_session_and_holds_later_ingress_in_order_across_reopen() -> Result<()> {
-    let root = StateDir::new()?;
+    let root = Temp::create("gateway-store")?;
     let journal = "/saved/sessions/main/rotated/current/session.jsonl";
     let original = json!({"sessionId":"same","sessionFile":journal,"pid":101,"ownerPid":102,"dev":1,"ino":1});
     let settings = json!({"modelRoles":{"default":"provider/model"},"defaultThinkingLevel":"high"});
@@ -211,7 +191,7 @@ fn hibernation_preserves_same_session_and_holds_later_ingress_in_order_across_re
 
 #[test]
 fn callback_admission_proof_survives_head_receipt_without_proving_foreign_answers() -> Result<()> {
-    let root = StateDir::new()?;
+    let root = Temp::create("gateway-store")?;
     let route = json!({"platform":"telegram","accountId":"bot","authorityId":"owner",
         "guildId":null,"channelId":"chat","threadId":null,"topicId":"original"});
     let response =
@@ -248,7 +228,7 @@ fn callback_admission_proof_survives_head_receipt_without_proving_foreign_answer
 
 #[test]
 fn restart_authority_retains_exact_source_route_and_historical_receipt() -> Result<()> {
-    let root = StateDir::new()?;
+    let root = Temp::create("gateway-store")?;
     let store = Store::open(&root.0)?;
     let head = Connection::open(root.0.join("coordination.sqlite"))?;
     head.execute_batch(

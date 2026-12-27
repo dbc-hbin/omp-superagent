@@ -9,7 +9,7 @@ import { isExecutable } from "@oh-my-pi/pi-utils/executable";
 import { isEexist, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { escapeXmlAttribute } from "@oh-my-pi/pi-utils/sanitize-text";
 import { credentialEnvNames, type Config } from "../config/config";
-import { readCredentialFile, stagePrivateFile, validateCredential } from "../config/credentials";
+import { lockPublication, readCredentialFile, stagePrivateFile, validateCredential } from "../config/credentials";
 
 interface CommandResult { code: number; stdout: string; stderr: string }
 /** Only OS identity and launchctl transport are injectable; never a production environment switch. */
@@ -265,11 +265,7 @@ async function mutate(change: RegistrationChange, adapters: AutostartAdapters): 
     loadedOwner(d, undefined, observed);
     return autostartStatus(config, adapters);
   }
-  const lockPath = `${d.plistPath}.lock`;
-  let lock: number;
-  try { lock = openSync(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
-  catch { throw new Error("Autostart registration is locked; no definition was changed"); }
-  const lockStat = fstatSync(lock);
+  const lock = lockPublication(`${d.plistPath}.lock`, "Autostart registration is locked; no definition was changed");
   let temporary: string | undefined;
   try {
     const previous = snapshot(d, adapters.uid);
@@ -298,11 +294,7 @@ async function mutate(change: RegistrationChange, adapters: AutostartAdapters): 
     }
   } finally {
     if (temporary) { try { unlinkSync(temporary); } catch (error) { if (!isEnoent(error)) throw error; } }
-    closeSync(lock);
-    try {
-      const stat = lstatSync(lockPath);
-      if (stat.dev === lockStat.dev && stat.ino === lockStat.ino) unlinkSync(lockPath);
-    } catch (error) { if (!isEnoent(error)) throw error; }
+    lock.release();
   }
   const report = await autostartStatus(config, adapters);
   if (report.error || install && (!report.installed || report.disabled !== false) || !install && report.installed)

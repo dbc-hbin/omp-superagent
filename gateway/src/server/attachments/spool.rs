@@ -71,26 +71,17 @@ impl Spool {
     }
 
     pub(super) fn create_file(&mut self) -> io::Result<fs::File> {
-        let name = self.staging.files.len().to_string();
+        let index = self.staging.files.len();
+        let name = index.to_string();
         let fd = openat(
             &self.staging.directory,
             name.as_str(),
             SAFE_FILE | OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
             PRIVATE_FILE_MODE,
         )?;
-        let writer = File::from(fd);
-        let pinned = writer.try_clone().inspect_err(|_| {
-            if unlinkat(
-                &self.staging.directory,
-                name.as_str(),
-                UnlinkatFlags::NoRemoveDir,
-            )
-            .is_err()
-            {
-                eprintln!("Could not clean up an unpinned attachment file");
-            }
-        })?;
-        self.staging.files.push(pinned);
+        // Pin before cloning so Drop checks identity even if the clone fails.
+        self.staging.files.push(File::from(fd));
+        let writer = self.staging.files[index].try_clone()?;
         // Set exact private permissions by FD, independently of process umask.
         nix::sys::stat::fchmod(&writer, PRIVATE_FILE_MODE)?;
         Ok(fs::File::from_std(writer))

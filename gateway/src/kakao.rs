@@ -81,20 +81,7 @@ pub(crate) fn loopback_url(url: &Url) -> bool {
         && url.fragment().is_none()
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Route {
-    pub platform: String,
-    pub account_id: String,
-    pub authority_id: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub guild_id: Option<String>,
-    pub channel_id: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub thread_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topic_id: Option<String>,
-}
+pub(crate) type Route = crate::adapter::Route<String>;
 
 #[derive(Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

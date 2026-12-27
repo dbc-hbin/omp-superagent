@@ -1,28 +1,20 @@
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde_json::{Number, Value, json};
 
 use crate::slack::valid_timestamp;
 
-use super::{identity, json_equal, physical_head_input, recorded_owner_input, string};
+use super::{
+    has_table, identity, json_equal, physical_head_input, query_json, recorded_owner_input, string,
+};
 
 pub(super) fn recorded_slack_head_input(db: &Connection, id: &str) -> Result<Option<Value>> {
-    let has_deferred: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='deferred_routing' AND type='table')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_deferred {
+    if has_table(db, "deferred_routing")? {
         // HEAD reconciles this queue before it looks for a completed input.
         // A deferred row was already authenticated but has no user-source
         // metadata until HEAD finishes routing it.
-        let data = db
-            .query_row("SELECT data FROM deferred_routing WHERE id=?", [id], |row| {
-                row.get::<_, String>(0)
-            })
-            .optional()?;
-        if let Some(data) = data {
-            return physical_head_input(&data).map(Some);
+        if let Some(input) = query_json(db, "SELECT data FROM deferred_routing WHERE id=?", [id])? {
+            return physical_head_input(input).map(Some);
         }
     }
     recorded_owner_input(db, id)

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use super::{GatewayReceipt, StateDir, Store};
+use super::{GatewayReceipt, Store, Temp};
 
 fn route() -> Value {
     json!({"platform":"telegram","accountId":"bot","authorityId":"owner",
@@ -15,7 +15,7 @@ fn message(id: &str, text: &str) -> Value {
 
 #[test]
 fn overlapping_history_gaps_keep_distinct_durable_recovery_positions() -> Result<()> {
-    let root = StateDir::new()?;
+    let root = Temp::create("gateway-store")?;
     let store = Store::open(&root.0)?;
     let first_gap = json!({"kind":"reconnect","historyRecovery":true,
         "historyPlatform":"slack","historyBeforeUs":1_750_000_000_000_102_i64});
@@ -55,7 +55,7 @@ fn overlapping_history_gaps_keep_distinct_durable_recovery_positions() -> Result
 
 #[test]
 fn quarantine_prioritizes_barriers_then_exact_whitespace_recovery_controls() -> Result<()> {
-    let root = StateDir::new()?;
+    let root = Temp::create("gateway-store")?;
     let store = Store::open(&root.0)?;
     let held_message = message("held", "unresolved ordinary input");
     assert!(store.admit(&held_message)?);

@@ -1,13 +1,10 @@
 import { execFile } from "node:child_process";
 import { Type, type Static, type TSchema } from "@sinclair/typebox/type";
 import { parsePrRef, readGitHubApi } from "./pr-github";
-import { PrReadError, checkPageSchema, loginSchema, pages, parseWire, sha40 as sha, statusSchema } from "./pr-github-schema";
+import { PrReadError, checkPageSchema, graphErrors, humanActor as actor, id, nodeId, pages, parseWire, pullAuthor, sha40 as sha, statusSchema } from "./pr-github-schema";
 
 // allow: SIZE_OK — One wire adapter; preflight and the single mutation share the authenticated session.
-const id = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
-const nodeId = Type.String({ pattern: "^[A-Za-z0-9_+/=-]{1,256}$" });
 const utcTimestamp = Type.String({ pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3})?Z$" });
-const actor = Type.Object({ id, login: loginSchema.properties.login, type: Type.Literal("User") });
 const repoIdentity = Type.Object({ id, full_name: Type.String(), owner: actor });
 const repositorySchema = Type.Composite([repoIdentity, Type.Object({
   archived: Type.Boolean(), disabled: Type.Boolean(), allow_merge_commit: Type.Optional(Type.Boolean()),
@@ -16,9 +13,7 @@ const repositorySchema = Type.Composite([repoIdentity, Type.Object({
 const pullIdentity = Type.Object({
   number: id, head: Type.Object({ sha }),
   base: Type.Object({ repo: repoIdentity, ref: Type.String({ minLength: 1 }), sha }),
-  user: Type.Union([Type.Object({
-    id, login: Type.String({ pattern: "^[a-zA-Z0-9][a-zA-Z0-9-]*(\\[bot\\])?$", maxLength: 100 }),
-  }), Type.Null()]),
+  user: Type.Union([pullAuthor, Type.Null()]),
 });
 const pullSchema = Type.Composite([pullIdentity, Type.Object({
   state: Type.Union([Type.Literal("open"), Type.Literal("closed")]), created_at: utcTimestamp,
@@ -80,7 +75,7 @@ const statusesSchema = Type.Object({
   statuses: Type.Array(statusSchema),
 });
 const receiptSchema = Type.Object({
-  errors: Type.Optional(Type.Array(Type.Unknown(), { maxItems: 0 })),
+  errors: graphErrors,
   data: Type.Object({ mergePullRequest: Type.Object({ pullRequest: Type.Object({
     id: nodeId, headRefOid: sha, baseRefName: Type.String(), merged: Type.Literal(true), state: Type.Literal("MERGED"),
     headRefName: Type.Optional(Type.String()),

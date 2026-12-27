@@ -51,8 +51,7 @@ impl Lifecycle {
         let Some(record) = restart_record::record(store, Some(id))? else { return Ok(false) };
         if record.successor_pid != Some(std::process::id())
             || !matches!(record.state, Stage::HeadStopped | Stage::Started | Stage::Failed)
-            || !fence.request.same(&record.request) || record.engine != fence.engine
-            || record.head_pid != fence.owner_pid || record.session_id != fence.session_id
+            || !fence.identifies(&record)
             || record.session_file != fence.session_file || record.release_update != fence.release_update
         {
             return Ok(false);

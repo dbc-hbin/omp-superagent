@@ -82,21 +82,14 @@ export class NativePresetManager {
   }
 
   watchedPaths(): string[] {
-    const agentDir = this.settings.getAgentDir();
-    const paths = [
-      ...MAIN_CONFIG_FILENAMES.map(filename => join(agentDir, filename)),
-      join(agentDir, "settings.json"),
-    ];
+    const directories = [this.settings.getAgentDir()];
     const cwd = resolve(this.settings.getCwd());
     if (normalizePathForComparison(cwd) !== normalizePathForComparison(homedir())) {
-      const projectDir = getProjectAgentDir(cwd);
-      paths.push(
-        ...MAIN_CONFIG_FILENAMES.map(filename => join(projectDir, filename)),
-        join(projectDir, "settings.json"),
-      );
+      directories.push(getProjectAgentDir(cwd));
     }
-    paths.push(...this.settings.getConfigFiles());
-    return [...new Set(paths)];
+    const filenames = [...MAIN_CONFIG_FILENAMES, "settings.json"];
+    const paths = directories.flatMap(dir => filenames.map(filename => join(dir, filename)));
+    return [...new Set([...paths, ...this.settings.getConfigFiles()])];
   }
 
   private async reload(): Promise<void> {
@@ -176,10 +169,9 @@ export class NativePresetManager {
       if (lookup.kind === "invalid") {
         return { name, status: "invalid", source, globalEntry, available: false, reason: lookup.reason };
       }
-      return { name, status: "valid", source, globalEntry,
-        modelRoles: { ...lookup.preset.modelRoles }, ...inspectDefault(name, lookup.preset),
-        ...(lookup.preset.defaultThinkingLevel !== undefined
-          ? { defaultThinkingLevel: lookup.preset.defaultThinkingLevel } : {}) };
+      const { modelRoles, defaultThinkingLevel } = lookup.preset;
+      return { name, status: "valid", source, globalEntry, modelRoles, ...inspectDefault(name, lookup.preset),
+        ...(defaultThinkingLevel !== undefined && { defaultThinkingLevel }) };
     });
     const settings = this.capture();
     return {
@@ -374,58 +366,47 @@ export class NativePresetManager {
       // Validate every supplied candidate before any writes, including choices
       // whose existing preset will be preserved rather than replaced.
       const models = (await this.availableModels()).filter(isChatModel);
-      for (const name of MODEL_PRESET_NAMES) {
+      const requested = MODEL_PRESET_NAMES.flatMap(name => {
         const choice = choices[name];
-        if (!choice) continue;
+        if (!choice) return [];
         if (!models.some(model => sameLaneModel(model, choice.model))) {
           throw new Error("Native bootstrap choice is not an available authorized coding model");
         }
-      }
-      const before = this.inspectLoaded(models);
-      const expected = new Map<BootstrapName, LanePresetSnapshot>();
+        return [{ name, model: choice.model }];
+      });
+      const { bootstrap, settings } = this.inspectLoaded(models);
       const preserved: BootstrapName[] = [];
-      const conflicts: BootstrapName[] = [];
-      const configured = before.settings;
-      for (const name of MODEL_PRESET_NAMES) {
-        const choice = choices[name];
-        if (!choice) continue;
-        if (!before.bootstrap.missing.includes(name)) {
-          preserved.push(name);
-          if (before.bootstrap.blocked.includes(name)) conflicts.push(name);
-          continue;
-        }
-        expected.set(name, { ...configured, modelRoles: { ...configured.modelRoles,
-          default: laneModelArgument(choice.model) } });
+      const staged = new Map<BootstrapName, LanePresetSnapshot>();
+      for (const { name, model } of requested) {
+        if (bootstrap.missing.includes(name)) {
+          staged.set(name, { ...settings, modelRoles: { ...settings.modelRoles, default: laneModelArgument(model) } });
+        } else preserved.push(name);
       }
-      const staged = new Set<BootstrapName>();
-      for (const [name, snapshot] of expected) {
+      const conflicts = preserved.filter(name => bootstrap.blocked.includes(name));
+      const conflict = (name: BootstrapName) => {
+        staged.delete(name);
+        conflicts.push(name);
+      };
+      const attempted = staged.size > 0;
+      for (const [name, snapshot] of staged) {
         const [created] = await editNativeGlobalConfig(this.settings, [
           { path: `modelPresets.${name}`, value: snapshot, ifMissing: true },
         ]);
-        if (created) staged.add(name);
-        else conflicts.push(name);
+        if (!created) conflict(name);
       }
-      if (expected.size > 0) {
-        await this.reload();
-      }
-      const created: BootstrapName[] = [];
-      for (const [name, snapshot] of expected) {
-        if (!staged.has(name)) continue;
+      if (attempted) await this.reload();
+      const global = this.settings.getGlobalSettings().modelPresets;
+      for (const [name, snapshot] of staged) {
         const lookup = getModelPreset(this.settings, name);
-        const global = this.settings.getGlobalSettings().modelPresets;
-        if (lookup.kind === "found" && this.settings.getOwnedModelPreset(name)?.source === "global" &&
-            isRecord(global) && Bun.deepEquals(global[name], snapshot)) created.push(name);
-        else conflicts.push(name);
+        if (lookup.kind !== "found" || this.settings.getOwnedModelPreset(name)?.source !== "global" ||
+            !isRecord(global) || !Bun.deepEquals(global[name], snapshot)) conflict(name);
       }
-      if (store && created.length) {
+      if (store && staged.size) {
         const ownership: PresetOwnership = JSON.parse(store.getMeta(followedPresets) ?? "{}");
-        for (const name of created) {
-          const preset = expected.get(name);
-          if (preset) ownership[name] = { preset };
-        }
+        for (const [name, preset] of staged) ownership[name] = { preset };
         store.setMeta(followedPresets, JSON.stringify(ownership));
       }
-      return { created, preserved, conflicts, inspection: this.inspectLoaded(models) };
+      return { created: [...staged.keys()], preserved, conflicts, inspection: this.inspectLoaded(models) };
     });
   }
 }

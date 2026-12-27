@@ -208,6 +208,11 @@ export interface Inbound {
   discordContext?: DiscordContext;
 }
 
+/** Forward only the transport identifiers, never the source's routing or authority. */
+export function sourceMessageIds({ messageId, interactionId, invocationId }: Inbound) {
+  return { messageId, ...(interactionId !== undefined && { interactionId }), ...(invocationId !== undefined && { invocationId }) };
+}
+
 function discordSnowflake(id: unknown): id is string {
   return typeof id === "string" && /^[1-9]\d{0,19}$/u.test(id) && BigInt(id) <= (1n << 64n) - 1n;
 }
@@ -339,6 +344,7 @@ export interface Lane {
 
 export type InputState = "pending" | "submitted" | "done" | "uncertain" | "cancelled";
 export type ActiveInputState = Extract<InputState, "pending" | "submitted" | "uncertain">;
+export const cancelledOrUncertain = (input: InputRecord) => input.state === "cancelled" || input.state === "uncertain";
 /** Current Superkit command and native default keyword. */
 export const SUPERKIT_WORKFLOWS = [
   ["super-plan", "ultrathink"],
@@ -478,6 +484,9 @@ export type DeferredRoutingPort = Omit<DeferredRoutingQueue, "choices">;
 export type StorePort = Omit<Store, "deferredRouting"> & {
   readonly deferredRouting: DeferredRoutingPort;
 };
+
+/** Provenance only. The caller must still authorize the route and any live or uncancelled turn. */
+export const hasUserSource = (store: Pick<StorePort, "getMeta">, id: string) => store.getMeta(`user-source:${id}`) === "true";
 
 export interface DialogResponse {
   value?: string;

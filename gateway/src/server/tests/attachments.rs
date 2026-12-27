@@ -22,14 +22,22 @@ const DEADLINE: Duration = Duration::from_secs(3);
 const UPSTREAM_HEADERS: &[u8] =
     b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
 
-fn batch(sizes: &[Option<u64>]) -> Value {
-    json!({
+async fn staged_request(
+    client: &GatewayClient,
+    spool: &Path,
+    boundary: &str,
+) -> Result<(PathBuf, impl Future<Output = Result<Value>>)> {
+    let request = json!({
         "inputId":"original-input",
         "route":{"platform":"telegram","accountId":"bot","authorityId":"owner","guildId":null,"channelId":"chat","threadId":null},
-        "attachments": sizes.iter().enumerate().map(|(index, size)| json!({
-            "id":format!("path-like/../../{index}"),"url":"fixture","name":"../private-name.txt","size":size
-        })).collect::<Vec<_>>()
-    })
+        "attachments":[{"id":"path-like/../../0","url":"fixture","name":"../private-name.txt","size":5}]
+    });
+    let mut pending = Box::pin(async move { client.call("/attachment", &request).await });
+    let staged = tokio::select! {
+        path = wait_for_staged_bytes(spool) => path,
+        response = &mut pending => anyhow::bail!("Receipt arrived before {boundary}: {:?}", response?),
+    };
+    Ok((staged, pending))
 }
 
 #[tokio::test]
@@ -38,12 +46,7 @@ async fn attachment_ipc_streams_only_to_staging_until_eof_and_receipts_a_private
     let root = SocketDir::new()?;
     let spool = root.0.join("attachments");
     let fixture = GatewayClient::connect(&root, local_url).await?;
-    let request = batch(&[Some(5)]);
-    let mut pending = Box::pin(fixture.call("/attachment", &request));
-    tokio::select! {
-        _ = wait_for_staged_bytes(&spool) => {}
-        response = &mut pending => anyhow::bail!("Receipt arrived before EOF: {:?}", response?),
-    }
+    let (_, pending) = staged_request(&fixture, &spool, "EOF").await?;
     assert!(entries(&spool)?.iter().all(|path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'))));
     release.send(b"2\r\nde\r\n0\r\n\r\n").map_err(|_| anyhow::anyhow!("Upstream closed before EOF"))?;
     let response = pending.await?;
@@ -72,12 +75,7 @@ async fn attachment_ipc_never_publishes_a_truncated_declared_size() -> Result<()
     let root = SocketDir::new()?;
     let spool = root.0.join("attachments");
     let fixture = GatewayClient::connect(&root, local_url).await?;
-    let request = batch(&[Some(5)]);
-    let mut pending = Box::pin(fixture.call("/attachment", &request));
-    tokio::select! {
-        _ = wait_for_staged_bytes(&spool) => {}
-        response = &mut pending => anyhow::bail!("Receipt arrived before EOF: {:?}", response?),
-    }
+    let (_, pending) = staged_request(&fixture, &spool, "EOF").await?;
     release.send(b"0\r\n\r\n").map_err(|_| anyhow::anyhow!("Upstream closed before EOF"))?;
     let response = pending.await?;
     assert_eq!(response["certainty"], "rejected");
@@ -93,14 +91,7 @@ async fn cancelling_the_unix_request_cancels_upstream_and_removes_partial_files(
     let root = SocketDir::new()?;
     let spool = root.0.join("attachments");
     let fixture = GatewayClient::connect(&root, local_url).await?;
-    {
-        let request = batch(&[Some(5)]);
-        let mut pending = Box::pin(fixture.call("/attachment", &request));
-        tokio::select! {
-            _ = wait_for_staged_bytes(&spool) => {}
-            response = &mut pending => anyhow::bail!("Receipt arrived before cancellation: {:?}", response?),
-        }
-    }
+    drop(staged_request(&fixture, &spool, "cancellation").await?);
     assert!(!timeout(DEADLINE, served).await???, "Gateway did not cancel the upstream transfer");
     assert!(entries(&spool)?.is_empty());
     fixture.server.close().await
@@ -115,12 +106,7 @@ async fn replacing_a_staged_file_with_a_symlink_cannot_publish_or_modify_its_tar
     fs::write(&outside, b"leave this alone")?;
     let spool = root.0.join("attachments");
     let fixture = GatewayClient::connect(&root, local_url).await?;
-    let request = batch(&[Some(5)]);
-    let mut pending = Box::pin(fixture.call("/attachment", &request));
-    let staged = tokio::select! {
-        path = wait_for_staged_bytes(&spool) => path,
-        response = &mut pending => anyhow::bail!("Receipt arrived before EOF: {:?}", response?),
-    };
+    let (staged, pending) = staged_request(&fixture, &spool, "EOF").await?;
     let file = staged.join("0");
     fs::remove_file(&file)?;
     symlink(&outside, &file)?;

@@ -122,20 +122,38 @@ export function stagePrivateFile(path: string, contents: string): string {
   return temporary;
 }
 
+export function createPrivateFile(path: string, contents: string): void {
+  const temporary = stagePrivateFile(path, contents);
+  try { linkSync(temporary, path); }
+  finally { unlinkSync(temporary); }
+}
+
+/** Never steal a stale lock or remove a successor's publication lock. */
+export function lockPublication(path: string, unavailable: string) {
+  let fd: number;
+  try { fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
+  catch { throw new Error(unavailable); }
+  const owner = fstatSync(fd);
+  return { fd, release() {
+    closeSync(fd);
+    try {
+      const current = lstatSync(path);
+      if (current.dev === owner.dev && current.ino === owner.ino) unlinkSync(path);
+    } catch (error) { if (!isEnoent(error)) throw error; }
+  } };
+}
+
 export function writeCredentials(configPath: string, values: Record<string, string>, previous: CredentialFile | undefined): void {
   const path = `${configPath}.env`;
   // Serialize cooperating publishers, then recheck the caller's original snapshot.
   // Never steal an existing lock: after an interrupted writer the operator must
   // first ensure it is no longer running before explicitly removing this file.
   const lockPath = `${path}.lock`;
-  let lock: number;
-  try { lock = openSync(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
-  catch { throw new Error(`Credential write lock unavailable: ${lockPath}; no files were overwritten`); }
-  const lockStat = fstatSync(lock);
+  const lock = lockPublication(lockPath, `Credential write lock unavailable: ${lockPath}; no files were overwritten`);
   let temporary: string | undefined;
   try {
-    fchmodSync(lock, 0o600);
-    writeFileSync(lock, `${process.pid}\n`, "utf8");
+    fchmodSync(lock.fd, 0o600);
+    writeFileSync(lock.fd, `${process.pid}\n`, "utf8");
     temporary = stagePrivateFile(path, serializeCredentials(values));
     assertCredentialsUnchanged(configPath, previous);
     if (previous) renameSync(temporary, path);
@@ -144,16 +162,8 @@ export function writeCredentials(configPath: string, values: Record<string, stri
     else linkSync(temporary, path);
   } finally {
     try {
-      if (temporary) {
-        try { unlinkSync(temporary); } catch (error) { if (!isEnoent(error)) throw error; }
-      }
-    } finally {
-      closeSync(lock);
-      try {
-        const current = lstatSync(lockPath);
-        if (current.dev === lockStat.dev && current.ino === lockStat.ino) unlinkSync(lockPath);
-      } catch (error) { if (!isEnoent(error)) throw error; }
-    }
+      if (temporary) try { unlinkSync(temporary); } catch (error) { if (!isEnoent(error)) throw error; }
+    } finally { lock.release(); }
   }
 }
 

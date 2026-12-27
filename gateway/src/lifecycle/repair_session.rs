@@ -73,7 +73,7 @@ pub(crate) struct RepairSession {
     target: Value,
     action: Option<RepairAction>,
     staging: Option<RepairRoot>,
-    private_profile: Option<PrivateRepairProfile>,
+    private_profile: PrivateRepairProfile,
     phase: RepairPhase,
 }
 
@@ -162,7 +162,7 @@ pub(crate) async fn open(config: &LifecycleConfig, root: Option<&RepairRoot>) ->
         "repairAction":action.as_ref().map(RepairAction::binding),
     });
     staging.recheck().and_then(|_| root.recheck()).map_err(|_| anyhow!(UNAVAILABLE))?;
-    let (mut session, state) = RepairSession::start_owned(command, directory, secrets, target, Some(profile)).await?;
+    let (mut session, state) = RepairSession::start_owned(command, directory, secrets, target, profile).await?;
     if staging.recheck().is_err() || root.recheck().is_err() || !inspection_armed(&gate, &private, &state) {
         return Err(session.fail_start(anyhow!("Stock OMP did not arm the repair inspection guard")).await);
     }
@@ -230,16 +230,12 @@ impl RepairSession {
 
     #[cfg(test)]
     pub(crate) async fn start_fixture(command: Command, directory: &Path) -> Result<Self> {
-        Self::start(command, directory, Vec::new(), Value::Null).await.map(|(session, _)| session)
-    }
-
-    #[cfg(test)]
-    async fn start(command: Command, directory: &Path, secrets: Vec<String>, target: Value) -> Result<(Self, Value)> {
-        Self::start_owned(command, directory, secrets, target, None).await
+        Self::start_owned(command, directory, Vec::new(), Value::Null, PrivateRepairProfile::default())
+            .await.map(|(session, _)| session)
     }
 
     async fn start_owned(mut command: Command, directory: &Path, secrets: Vec<String>, target: Value,
-        private_profile: Option<PrivateRepairProfile>) -> Result<(Self, Value)> {
+        private_profile: PrivateRepairProfile) -> Result<(Self, Value)> {
         // An explicit empty, private session directory bypasses stock auto-resume.
         // Never pass a supplied session ID or --session/--resume path.
         command.args(["--mode", "acp", "--session-dir"]).arg(directory)
@@ -396,14 +392,12 @@ impl RepairSession {
         if let Err(error) = self.close_group().await {
             // Retain process authority for a later exact close, but do not
             // retain copied owner settings while that ownership is held.
-            if let Some(profile) = &self.private_profile
-                && profile.erase_settings().is_err()
-            {
+            if self.private_profile.erase_settings().is_err() {
                 eprintln!("Could not remove the private OMP repair settings snapshot");
             }
             return Err(error);
         }
-        self.close_private_profile().await
+        self.private_profile.close().await
     }
 
     async fn close_group(&mut self) -> Result<()> {
@@ -438,14 +432,6 @@ impl RepairSession {
             }
             Err(error) => Err(error).context(DISCONNECTED),
         }
-    }
-
-    async fn close_private_profile(&mut self) -> Result<()> {
-        if let Some(profile) = &mut self.private_profile {
-            profile.close().await?;
-            self.private_profile.take();
-        }
-        Ok(())
     }
 
     async fn send(&mut self, frame: Value) -> Result<()> {
@@ -677,7 +663,7 @@ mod tests {
             "#);
             let mut command = shell(&script, &directory, &root.path().join("wire"));
             command.arg(fifo).arg(mode);
-            let (mut session, _) = RepairSession::start(command, &directory, Vec::new(), Value::Null).await?;
+            let mut session = RepairSession::start_fixture(command, &directory).await?;
             session.prompt("Use the fixture connection").await?;
             timeout(Duration::from_secs(2), async {
                 while !matches!(fifo_input.read(&mut [0]), Ok(1)) {
@@ -704,7 +690,7 @@ mod tests {
             ("\"isSettled\":true", "\"isSettled\":false"), ("01234567-89ab-4cde-8fab-0123456789ab", "not-a-native-id")] {
             let script = format!("{} /bin/cat >/dev/null", READY.replace(before, after));
             let command = shell(&script, &directory, &root.path().join("wire"));
-            assert!(RepairSession::start(command, &directory, Vec::new(), Value::Null).await.is_err(),
+            assert!(RepairSession::start_fixture(command, &directory).await.is_err(),
                 "admitted native startup state with {after}");
         }
         Ok(())

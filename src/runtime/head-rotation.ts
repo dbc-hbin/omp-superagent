@@ -60,14 +60,10 @@ export interface RotationResident {
   readonly entryId?: string;
 }
 
-export interface RotationAttestation {
+export interface RotationAttestation extends Pick<RotationNative, "nativeRun" | "contextPercent" | "selection" | "hibernation"> {
   readonly generation: number;
-  readonly nativeRun: number;
   readonly idleMs: number;
-  readonly contextPercent: number | null;
-  readonly selection: RotationSelection;
   readonly residents: readonly RotationResident[];
-  readonly hibernation?: NativeProfile;
 }
 
 export interface HeadRotation {
@@ -92,10 +88,8 @@ export interface RotationProbeEvent {
   readonly respond: (attestation: Promise<RotationAttestation | null>) => void;
 }
 
-export interface RotationGuardEvent {
+export interface RotationGuardEvent extends Pick<RotationProbeEvent, "mode" | "state"> {
   readonly id: string;
-  readonly mode: HeadLifecycleMode | undefined;
-  readonly state: RotationNative;
   readonly respond: (allowed: boolean | Promise<boolean>) => void;
 }
 

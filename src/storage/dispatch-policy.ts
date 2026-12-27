@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { routeKey, type InputRecord, type Lane, type StorePort } from "../contracts";
+import { hasUserSource, routeKey, type InputRecord, type Lane, type StorePort } from "../contracts";
 import { hasWrittenDirectivePrefix, isOriginalMessage } from "../messaging/written-directives";
 
 export const dispatchSchema = `
@@ -40,7 +40,7 @@ export class DispatchPolicy {
   private owner(input: InputRecord): boolean {
     return input.target === "main" && !input.workflow && !input.discordPeerBotId && !input.releaseUpdate && !input.pickerSelection
       && isOriginalMessage(input) && !/^\s*[/!]/u.test(input.text)
-      && this.store.getMeta(`user-source:${input.id}`) === "true"
+      && hasUserSource(this.store, input.id)
       && this.store.getMeta(`dm:control-edit:${input.id}`) === null
       && this.store.getMeta(`head-superstack:${input.id}`) === null
       && this.store.getMeta(`topic-confirm:${input.id}`) === null

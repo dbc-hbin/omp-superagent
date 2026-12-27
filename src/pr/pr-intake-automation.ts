@@ -1,9 +1,9 @@
 import { textDigest } from "../contracts";
 import { Type, type Static } from "@sinclair/typebox/type";
 import type { StorePort } from "../contracts";
-import { hasExactJsonPropertyCount, PrReadError, parseWire, sha40 as sha } from "./pr-github-schema";
+import { id as githubId, PrReadError, parseWire, sha40 as sha } from "./pr-github-schema";
 import { inspectIntakeComment, publishIntakeComment } from "./pr-intake-comment";
-import { applyIntakeFix, parseIntakeFix, reconcileIntakeFix } from "./pr-intake-fix";
+import { applyIntakeFix, parseIntakeVerdict, reconcileIntakeFix } from "./pr-intake-fix";
 import { inspectIntakeMerge, mergeIntakePull } from "./pr-intake-github";
 import { IntakeMaterialError, readIntakeMaterial, readIntakeMaterialTarget } from "./pr-intake-material";
 import type { PrIntakeMode } from "./pr-intake-mode";
@@ -25,16 +25,12 @@ const receipt = Type.Union([
   Type.Object({ ...proof, state: Type.Literal("confirmed"), id: nonempty }),
 ]);
 const ledger = Type.Object({
-  ownerId: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+  ownerId: githubId,
   lineage: Type.Object({ revision: nonempty, heads: Type.Array(sha, { maxItems: maxHeads, uniqueItems: true }) }),
   nextHead: Type.Optional(sha),
   comments: Type.Array(receipt),
   fix: Type.Optional(receipt),
   merge: Type.Optional(receipt),
-});
-const verdictSchema = Type.Object({
-  verdict: Type.Union([Type.Literal("approve"), Type.Literal("blocked"), Type.Literal("fix")]),
-  summary: Type.String({ minLength: 1, maxLength: 2048 }),
 });
 const key = (r: Scope) => `pr-intake-automation:${r.repositoryId}:${r.number}`;
 
@@ -116,26 +112,6 @@ export function prIntakeManualHold(
   return null;
 }
 
-function parseVerdict(answer: string) {
-  if (Buffer.byteLength(answer) > 64 * 1024) return null;
-  try {
-    const value = parseWire(verdictSchema, answer);
-    if (!value.summary.trim()) return null;
-    if (value.verdict === "fix") {
-      const proposal = parseIntakeFix(answer);
-      if (!proposal) return null;
-      // A model may echo the proposed source inside its prose, not just in the fix fields.
-      const snippets = [proposal.old, proposal.replacement].sort((a, b) => b.length - a.length);
-      const summary = snippets.reduce((text, snippet) => snippet ? text.replaceAll(snippet, "[source omitted]") : text, value.summary);
-      return { verdict: "fix" as const, summary, proposal };
-    }
-    return hasExactJsonPropertyCount(answer, 2) && Object.keys(value).length === 2 ? { ...value, verdict: value.verdict } : null;
-  } catch (error) {
-    if (error instanceof PrReadError) return null;
-    throw error;
-  }
-}
-
 const waiting = (message: string): PrIntakeAutomationProgress => ({ status: "waiting", message });
 const held = (message: string): PrIntakeAutomationProgress => ({ status: "held", message });
 
@@ -165,7 +141,7 @@ export async function advancePrIntakeAutomation(r: ReviewRound, d: PrIntakeAutom
     ? { ...state, comments: [...state.comments.filter(item => item.head !== entry.head), entry] }
     : { ...state, [effect]: entry });
   const answerDigest = evidence && textDigest(evidence.answer);
-  const verdict = evidence && parseVerdict(evidence.answer);
+  const verdict = evidence && parseIntakeVerdict(evidence.answer);
   const pendingComment = state.comments.find(unresolved);
   const pending = pendingComment ? { kind: "comment", entry: pendingComment } as const
     : unresolved(state.fix) ? { kind: "fix", entry: state.fix } as const

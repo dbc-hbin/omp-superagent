@@ -13,6 +13,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use crate::adapter::EffectError;
+
 use super::{
     config::same_path,
     fs::{self, EXIT_TIMEOUT, Endpoint, WAIT_SLICE, alive, socket_stat},
@@ -71,17 +73,6 @@ pub(super) struct Probe {
     pub head: Head,
     pub state: Value,
 }
-
-#[derive(Debug)]
-pub(super) struct ShutdownRefused(pub String);
-
-impl std::fmt::Display for ShutdownRefused {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ShutdownRefused {}
 
 impl Probe {
     pub async fn open(path: &Path, session: &Path, limit: Duration) -> Result<Self> {
@@ -220,13 +211,10 @@ impl Probe {
         if response["success"] == false {
             ensure!(!strict || response["code"] == "session_busy" || response["error"] == "session_busy",
                 "Owned shutdown request outcome is unresolved");
-            return Err(ShutdownRefused(
-                response["error"]
-                    .as_str()
-                    .unwrap_or("Native head refused busy shutdown")
-                    .to_owned(),
-            )
-            .into());
+            // request() validates the error string. Only an explicit refusal
+            // can release a shutdown hold; transport and receipt errors cannot.
+            let message = response["error"].as_str().context("Invalid owned Host response envelope")?;
+            return Err(EffectError::rejected(message).into());
         }
         if strict {
             let receipt = &response["data"];

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::adapter::EffectError;
-use crate::native_dialog::{Answer, Question, Request, distinct};
+use crate::native_dialog::{Answer, Request, distinct};
 
 use super::super::wire::js_len;
 
@@ -76,32 +76,6 @@ fn native_label(value: Option<&str>) -> bool {
     value.is_none_or(|label| js_len(label) <= 75)
 }
 
-impl Question<true> {
-    pub(super) fn validate_answer(&self, answer: &Answer) -> Result<(), EffectError> {
-        let text = answer
-            .custom_input
-            .as_deref()
-            .is_some_and(|text| !text.trim().is_empty());
-        if answer.id != self.id
-            || !distinct(answer.selected_options.iter())
-            || answer
-                .selected_options
-                .iter()
-                .any(|label| !self.options.iter().any(|option| &option.label == label))
-            || (!self.multi
-                && !matches!(
-                    (answer.selected_options.len(), text),
-                    (0, true) | (1, false)
-                ))
-        {
-            return Err(EffectError::rejected(
-                "Decision response does not match its original question and choices",
-            ));
-        }
-        Ok(())
-    }
-}
-
 pub(super) fn modal_input(view: &Value) -> Result<String, EffectError> {
     let input = &view["state"]["values"]["response"]["value"];
     if input["type"] == "plain_text_input" {
@@ -114,10 +88,10 @@ pub(super) fn modal_input(view: &Value) -> Result<String, EffectError> {
     Err(EffectError::rejected("Malformed Slack modal input"))
 }
 
-pub(super) fn selection(
+pub(super) fn selection<'a>(
     value: &Value,
-    options: Vec<&str>,
     multi: bool,
+    option_label: impl Fn(usize) -> Option<&'a String>,
 ) -> Result<Vec<String>, EffectError> {
     let invalid = || EffectError::rejected("Invalid Slack selection");
     let selected = if multi {
@@ -135,17 +109,15 @@ pub(super) fn selection(
     let mut labels = Vec::<String>::new();
     for option in selected {
         let numeric = option["value"].as_str().ok_or_else(invalid)?;
-        if (numeric.len() > 1 && numeric.starts_with('0'))
-            || !numeric.bytes().all(|byte| byte.is_ascii_digit())
-        {
+        if numeric != "0" && numeric.starts_with(['+', '0']) {
             return Err(invalid());
         }
         let index = numeric.parse::<usize>().map_err(|_| invalid())?;
-        let label = options.get(index).ok_or_else(invalid)?;
-        if labels.iter().any(|chosen| chosen.as_str() == *label) {
+        let label = option_label(index).ok_or_else(invalid)?;
+        if labels.contains(label) {
             return Err(EffectError::rejected("Duplicate Slack selected options"));
         }
-        labels.push((*label).to_owned());
+        labels.push(label.clone());
     }
     Ok(labels)
 }

@@ -17,12 +17,7 @@ import type { Superagent } from "../runtime/controller";
 import { gatewayCall, readGatewayJson, trustedGatewaySocket } from "./gateway-protocol";
 import { isPrivateDirectory } from "../omp/private-directory";
 
-export interface HeadBinding {
-  readonly engine: "omp" | "agy";
-  readonly sessionId: string;
-  readonly epoch: number;
-  readonly pid?: number;
-}
+export interface HeadBinding extends Readonly<NonNullable<ReturnType<Superagent["getHeadBinding"]>>> {}
 export interface AgyMemoryBinding {
   readonly target: string;
   readonly generation: number;
@@ -202,14 +197,12 @@ export async function startCoordinatorTools(config: Pick<Config, "stateDir">, ow
       const params = body.params;
       switch (operation) {
         case "authorize":
-          if (typeof body.name !== "string") throw new DeliveryError("A tool name is required", "rejected");
-          await owner.authorize(body.name, params, binding.sessionId, typeof body.actorKind === "string" ? body.actorKind : "main");
-          exact(binding);
-          return true;
         case "tool": {
           if (typeof body.name !== "string") throw new DeliveryError("A tool name is required", "rejected");
-          await owner.authorize(body.name, params, binding.sessionId);
+          if (operation === "authorize") await owner.authorize(body.name, params, binding.sessionId, typeof body.actorKind === "string" ? body.actorKind : "main");
+          else await owner.authorize(body.name, params, binding.sessionId);
           exact(binding);
+          if (operation === "authorize") return true;
           if (binding.engine === "agy" && body.name === RESULT_ATTACH_TOOL) {
             if (!Value.Check(resultAttachToolDefinition.parameters, params) || typeof body.callId !== "string" || !body.callId)
               throw new DeliveryError("Invalid native result attachment call", "rejected");

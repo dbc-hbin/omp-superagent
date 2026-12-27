@@ -3,7 +3,7 @@
 use std::{
     env,
     fs::Metadata,
-    future::{Future, pending, ready},
+    future::{Future, pending},
     os::unix::{fs::{MetadataExt, PermissionsExt}, process::ExitStatusExt},
     path::{Path, PathBuf},
     pin::pin,
@@ -278,12 +278,12 @@ pub(crate) async fn run(path: PathBuf) -> anyhow::Result<Termination> {
     let shutdown_settled = {
         let mut state = owner.state()?;
         state.child_exited = true;
-        state.shutdown_settled
+        state.shutdown_checkpoint.is_some()
     };
     let settled_session_id = owner
         .identity
         .get()
-        .filter(|_| shutdown_settled)
+        .filter(|identity| shutdown_settled && identity.worker_attempt.is_some())
         .map(|identity| identity.session_id.as_str());
     let result = match publish_reaped(settled_session_id).await {
         Ok(()) => tokio::select! {
@@ -381,9 +381,8 @@ async fn initialize(owner: &Arc<Owner>, manifest: &Manifest) -> anyhow::Result<(
             if for_control.control_request(frame, control).is_err() {
                 control.close();
             }
-            ready(())
         },
-        ready,
+        |_| {},
     );
     control
         .ready()
@@ -581,74 +580,47 @@ pub(super) async fn exit(
 }
 
 fn signal(status: ExitStatus) -> Option<&'static str> {
-    let signal = status.signal()?;
-    Some(match signal {
+    let platform = |macos, other| {
+        if cfg!(target_os = "macos") {
+            macos
+        } else {
+            other
+        }
+    };
+    Some(match status.signal()? {
         1 => "SIGHUP",
         2 => "SIGINT",
         3 => "SIGQUIT",
         4 => "SIGILL",
         5 => "SIGTRAP",
         6 => "SIGABRT",
+        7 => platform("SIGEMT", "SIGBUS"),
         8 => "SIGFPE",
         9 => "SIGKILL",
+        10 => platform("SIGBUS", "SIGUSR1"),
         11 => "SIGSEGV",
+        12 => platform("SIGSYS", "SIGUSR2"),
         13 => "SIGPIPE",
         14 => "SIGALRM",
         15 => "SIGTERM",
-        other => platform_signal(other),
+        16 => platform("SIGURG", "SIGSTKFLT"),
+        17 => platform("SIGSTOP", "SIGCHLD"),
+        18 => platform("SIGTSTP", "SIGCONT"),
+        19 => platform("SIGCONT", "SIGSTOP"),
+        20 => platform("SIGCHLD", "SIGTSTP"),
+        21 => "SIGTTIN",
+        22 => "SIGTTOU",
+        23 => platform("SIGIO", "SIGURG"),
+        24 => "SIGXCPU",
+        25 => "SIGXFSZ",
+        26 => "SIGVTALRM",
+        27 => "SIGPROF",
+        28 => "SIGWINCH",
+        29 => platform("SIGINFO", "SIGIO"),
+        30 => platform("SIGUSR1", "SIGPWR"),
+        31 => platform("SIGUSR2", "SIGSYS"),
+        _ => "SIGUNKNOWN",
     })
-}
-
-#[cfg(target_os = "macos")]
-const fn platform_signal(signal: i32) -> &'static str {
-    match signal {
-        7 => "SIGEMT",
-        10 => "SIGBUS",
-        12 => "SIGSYS",
-        16 => "SIGURG",
-        17 => "SIGSTOP",
-        18 => "SIGTSTP",
-        19 => "SIGCONT",
-        20 => "SIGCHLD",
-        21 => "SIGTTIN",
-        22 => "SIGTTOU",
-        23 => "SIGIO",
-        24 => "SIGXCPU",
-        25 => "SIGXFSZ",
-        26 => "SIGVTALRM",
-        27 => "SIGPROF",
-        28 => "SIGWINCH",
-        29 => "SIGINFO",
-        30 => "SIGUSR1",
-        31 => "SIGUSR2",
-        _ => "SIGUNKNOWN",
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-const fn platform_signal(signal: i32) -> &'static str {
-    match signal {
-        7 => "SIGBUS",
-        10 => "SIGUSR1",
-        12 => "SIGUSR2",
-        16 => "SIGSTKFLT",
-        17 => "SIGCHLD",
-        18 => "SIGCONT",
-        19 => "SIGSTOP",
-        20 => "SIGTSTP",
-        21 => "SIGTTIN",
-        22 => "SIGTTOU",
-        23 => "SIGURG",
-        24 => "SIGXCPU",
-        25 => "SIGXFSZ",
-        26 => "SIGVTALRM",
-        27 => "SIGPROF",
-        28 => "SIGWINCH",
-        29 => "SIGIO",
-        30 => "SIGPWR",
-        31 => "SIGSYS",
-        _ => "SIGUNKNOWN",
-    }
 }
 
 struct BoundSocket<'a> {

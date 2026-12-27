@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 
 use crate::discord::peer_admission;
 
-use super::{GATEWAY_REPAIR, INTERACTIVE_REPAIR, PHYSICAL_ROUTE_FIELDS, Store, message_event_kind, now, string};
+use super::{
+    GATEWAY_REPAIR, INTERACTIVE_REPAIR, Store, message_event_kind, now, same_physical_route, string,
+};
 
 pub(crate) fn history_gap(platform: &str) -> Result<Value> {
     let before = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros())?;
@@ -70,8 +72,10 @@ impl Store {
             )?;
             let physical = route.to_string();
             for input in history {
-                ensure!(PHYSICAL_ROUTE_FIELDS.iter().all(|field|
-                    input["route"].get(*field) == route.get(*field)), "History crossed physical routes");
+                ensure!(
+                    same_physical_route(&input["route"], route),
+                    "History crossed physical routes"
+                );
                 if message_event_kind(&input) == "discord-peer-message" && !peer_admission(&tx, &input)? {
                     continue;
                 }

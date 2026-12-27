@@ -4,7 +4,10 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
-use super::{Store, get_meta, json_equal, purpose_request::related_route, set_meta, string};
+use super::{
+    PHYSICAL_ROUTE_FIELDS, Store, get_meta, json_equal, json_meta, purpose_request::related_route,
+    query_json, set_meta, string,
+};
 use crate::release::{self, ACTIVE_RELEASE};
 
 #[derive(Debug)]
@@ -30,17 +33,14 @@ pub(super) fn original_owner_context_source(
     source_id: &str,
     denied: AuthorityError,
 ) -> Result<Value> {
-    let data: Option<String> = db
-        .query_row(
-            "SELECT inputs.data FROM inputs
-             JOIN metadata ON metadata.key='user-source:'||inputs.id AND metadata.value='true'
-             WHERE inputs.id=? AND inputs.state<>'cancelled'",
-            [source_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let data = data.ok_or(denied)?;
-    Ok(serde_json::from_str(&data)?)
+    query_json(
+        db,
+        "SELECT inputs.data FROM inputs
+         JOIN metadata ON metadata.key='user-source:'||inputs.id AND metadata.value='true'
+         WHERE inputs.id=? AND inputs.state<>'cancelled'",
+        [source_id],
+    )?
+    .ok_or_else(|| denied.into())
 }
 
 impl Store {
@@ -149,15 +149,13 @@ impl Store {
             return Ok(());
         }
         let fence: Value = serde_json::from_str(&raw)?;
-        let ready: Value = match get_meta(&tx, &format!("head:release-ready:{id}"))? {
-            Some(raw) => serde_json::from_str(&raw)?,
-            None => return Ok(()),
+        let Some(ready) = json_meta::<Value>(&tx, &format!("head:release-ready:{id}"))? else {
+            return Ok(());
         };
         let initialized = if let Some(selection) = agy_selection {
             let input = validate_restart(&tx, record)?;
-            let socket: Value = match get_meta(&tx, "gateway:socket")? {
-                Some(raw) => serde_json::from_str(&raw)?,
-                None => return Ok(()),
+            let Some(socket) = json_meta::<Value>(&tx, "gateway:socket")? else {
+                return Ok(());
             };
             record["engine"] == "agy" && fence["engine"] == "agy"
                 && record["sessionFile"] == "" && record["sessionId"].as_str().is_some_and(|s| !s.trim().is_empty())
@@ -172,9 +170,8 @@ impl Store {
                 && get_meta(&tx, "head:agy:sessionId")?.as_deref() == record["sessionId"].as_str()
                 && get_meta(&tx, "main:sessionId")?.as_deref() == record["sessionId"].as_str()
         } else {
-            let bootstrap: Value = match get_meta(&tx, "head:preset-bootstrap")? {
-                Some(raw) => serde_json::from_str(&raw)?,
-                None => return Ok(()),
+            let Some(bootstrap) = json_meta::<Value>(&tx, "head:preset-bootstrap")? else {
+                return Ok(());
             };
             record["engine"].as_str().unwrap_or("omp") == "omp"
                 && fence["engine"].as_str().unwrap_or("omp") == "omp"
@@ -203,10 +200,7 @@ fn get_restart(db: &Connection, request_id: Option<&str>) -> Result<Option<Value
         Some(id) => format!("gateway:restart:{id}"),
         None => "gateway:restart".to_owned(),
     };
-    match get_meta(db, &key)? {
-        Some(value) => Ok(serde_json::from_str(&value)?),
-        None => Ok(None),
-    }
+    json_meta(db, &key)
 }
 
 fn validate_restart(db: &Connection, request: &Value) -> Result<Value> {
@@ -215,22 +209,14 @@ fn validate_restart(db: &Connection, request: &Value) -> Result<Value> {
     if get_meta(db, &format!("user-source:{input_id}"))?.as_deref() != Some("true") {
         return Err(RESTART_SOURCE.into());
     }
-    let source = db
+    let (data, target, state): (String, Option<String>, String) = db
         .query_row(
             "SELECT data,target,state FROM inputs WHERE id=?",
             [input_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
+            |row| row.try_into(),
         )
-        .optional()?;
-    let Some((data, target, state)) = source else {
-        return Err(RESTART_SOURCE.into());
-    };
+        .optional()?
+        .ok_or(RESTART_SOURCE)?;
     if target.as_deref() != Some("main") || state != "done" {
         return Err(RESTART_SOURCE.into());
     }
@@ -250,8 +236,7 @@ fn validate_restart(db: &Connection, request: &Value) -> Result<Value> {
             || !input["interactionId"].is_string() || original["interactionId"] != input["interactionId"]
             || original["text"] != release::COMMAND
             || !json_equal(&original["releaseUpdate"], &input["releaseUpdate"], false)
-            || ["platform", "accountId", "authorityId", "guildId", "channelId", "threadId"]
-                .iter().any(|key| original["route"][key] != route[key])
+            || PHYSICAL_ROUTE_FIELDS.iter().any(|key| original["route"][key] != route[key])
         {
             return Err(RESTART_SOURCE.into());
         }
@@ -272,23 +257,14 @@ fn validate_restart(db: &Connection, request: &Value) -> Result<Value> {
             return Err(RESTART_SOURCE.into());
         }
     }
-    let ack = db
+    let (source_id, route, state, remote_id): (String, String, String, Option<String>) = db
         .query_row(
             "SELECT source_id,route,state,remote_id FROM outputs WHERE id=?",
             [ack_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            },
+            |row| row.try_into(),
         )
-        .optional()?;
-    let Some((source_id, route, state, remote_id)) = ack else {
-        return Err(RESTART_SOURCE.into());
-    };
+        .optional()?
+        .ok_or(RESTART_SOURCE)?;
     if source_id != input_id
         || state != "sent"
         || remote_id.as_deref().map(js_trim).is_none_or(str::is_empty)

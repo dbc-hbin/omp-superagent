@@ -60,7 +60,6 @@ struct Owner {
     supervision: AsyncMutex<()>,
     /// A distinct stop operation must wait for the preceding shutdown outcome.
     shutdown_head: AsyncMutex<()>,
-    config_hash: OnceLock<String>,
     superkit: OnceLock<Superkit>,
     maintenance: Mutex<Maintenance>,
     closing: watch::Sender<bool>,
@@ -136,7 +135,6 @@ impl Lifecycle {
             state: Mutex::new(state),
             supervision: AsyncMutex::new(()),
             shutdown_head: AsyncMutex::new(()),
-            config_hash: OnceLock::new(),
             superkit: OnceLock::new(),
             maintenance: Mutex::default(),
             closing: watch::channel(false).0,
@@ -158,6 +156,12 @@ impl Lifecycle {
         self.0.notify.get_or_init(|| notifier);
     }
 
+    fn notify_events(&self) {
+        if let Some(changed) = self.0.notify.get() {
+            changed.notify_one();
+        }
+    }
+
     pub(crate) fn set_controller(&self, controller: Weak<Hub>) {
         self.0.controller.get_or_init(|| controller);
     }
@@ -167,6 +171,10 @@ impl Lifecycle {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("Gateway lifecycle state is unavailable"))
+    }
+
+    fn maintenance_status(&self) -> Result<MutexGuard<'_, Maintenance>> {
+        self.0.maintenance.lock().map_err(|_| anyhow::anyhow!("Superkit status is unavailable"))
     }
 
     pub fn set_transports_ready(&self, ready: bool) {
@@ -210,15 +218,10 @@ impl Lifecycle {
             "Gateway configuration changed during startup"
         );
         ensure!(
-            self.0.superkit.set(superkit).is_ok()
-                && self.0.config_hash.set(config.source_hash.clone()).is_ok(),
+            self.0.superkit.set(superkit).is_ok(),
             "Gateway lifecycle was already prepared"
         );
-        self.0
-            .maintenance
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Superkit status is unavailable"))?
-            .status = Some(status);
+        self.maintenance_status()?.status = Some(status);
         let old: Option<Endpoint> = restart_record::meta(store.get_meta(SOCKET)?)?;
         remove_dead_socket(&config.gateway_socket, old, None).await?;
         if request.is_some() {
@@ -346,13 +349,11 @@ impl Lifecycle {
         }
         Ok(())
     }
+}
 
-    fn status_value(
-        &self,
-        connected: bool,
-        head_ready: bool,
-        admission_ready: bool,
-    ) -> Result<Value> {
+#[async_trait]
+impl Service for Lifecycle {
+    fn status(&self, connected: bool, head_ready: bool, admission_ready: bool) -> Result<Value> {
         let state = self.state()?;
         let engine = self.head_engine()?;
         let coordinator = self.coordinator_status()?;
@@ -402,34 +403,19 @@ impl Lifecycle {
             "headEngineTransition": restart_record::meta::<Value>(self.0.store.get_meta(coordinator::TRANSITION)?)?,
         });
         drop(state);
-        let maintenance = self
-            .0
-            .maintenance
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Superkit status is unavailable"))?;
+        let maintenance = self.maintenance_status()?;
         if let Some(superkit) = &maintenance.status {
             status["superkit"] = superkit.clone();
         }
         Ok(status)
     }
-}
 
-fn rotation_status(plan: &rotation::Rotation) -> Value {
-    json!({"id": plan.id, "stage": plan.stage, "previousSessionId": plan.original.session_id,
-        "replacementSessionId": plan.replacement_session_id})
-}
-
-#[async_trait]
-impl Service for Lifecycle {
-    fn status(&self, connected: bool, head_ready: bool, admission_ready: bool) -> Result<Value> {
-        self.status_value(connected, head_ready, admission_ready)
-    }
     async fn authorize_head(&self, pid: u32) -> Result<()> {
         self.authorize_coordinator(pid)
     }
     async fn controller_ready(&self, pid: u32, revision: u64) -> Result<()> {
         self.authorize_coordinator(pid)?;
-        if self.head_engine()? == "omp" { self.authorize(pid, Some(revision)).await?; }
+        if self.head_engine()? == "omp" { self.authorize(pid, revision).await?; }
         Ok(())
     }
     async fn head_engine(&self, engine: &str) -> std::result::Result<Value, EffectError> {
@@ -453,4 +439,9 @@ impl Service for Lifecycle {
     fn run_restart(&self, request: &str) -> Result<()> {
         self.schedule_restart(request)
     }
+}
+
+fn rotation_status(plan: &rotation::Rotation) -> Value {
+    json!({"id": plan.id, "stage": plan.stage, "previousSessionId": plan.original.session_id,
+        "replacementSessionId": plan.replacement_session_id})
 }

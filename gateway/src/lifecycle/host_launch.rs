@@ -46,7 +46,7 @@ pub(super) struct PreparedHost<'a> {
     store: &'a Store,
     log: File,
     deadline: Instant,
-    session_id: Option<String>,
+    pub(super) session_id: Option<String>,
 }
 
 pub(super) struct LaunchedHost {
@@ -109,14 +109,10 @@ struct LaunchHelper {
 }
 
 impl LaunchHelper {
-    async fn start(
-        command: Command,
-        input: &Value,
-        phase1_timeout: Duration,
-    ) -> Result<Self> {
+    async fn start(command: Command, input: &Value) -> Result<Self> {
         let mut process = HelperProcess::spawn(command, true)
             .context("Could not start Host SDK launch helper")?;
-        let phase1_deadline = Instant::now() + phase1_timeout;
+        let phase1_deadline = Instant::now() + START_TIMEOUT;
         let mut discovery_line = serde_json::to_vec(input)?;
         discovery_line.push(b'\n');
 
@@ -157,8 +153,8 @@ impl LaunchHelper {
         Ok(self.discovery)
     }
 
-    async fn prepare(self, payload: &[u8], phase2_timeout: Duration) -> Result<(Instant, Preparation)> {
-        let deadline = Instant::now() + phase2_timeout;
+    async fn prepare(self, payload: &[u8]) -> Result<(Instant, Preparation)> {
+        let deadline = Instant::now() + START_TIMEOUT;
         let output = self.process.finish(Some(payload), deadline, OUTPUT_LIMIT,
             "Native session preparation timed out").await?;
         let flags = serde_json::from_slice(&output)
@@ -217,11 +213,7 @@ impl HeadLaunch {
         }
         let mut launch = bun(config, &self.environment);
         launch.arg(config.root.join("src/host-sdk-helper.ts")).arg("launch");
-        LaunchHelper::start(launch, &input, START_TIMEOUT).await
-    }
-
-    async fn discover(&self, config: &LifecycleConfig, files: (Option<&Path>, &Path)) -> Result<Discovery> {
-        self.start_launch(config, &config.command, files, None).await?.finish_discovery().await
+        LaunchHelper::start(launch, &input).await
     }
 }
 
@@ -229,7 +221,9 @@ impl HeadLaunch {
 /// real HEAD launch. Its generated overlay carries model/task/goal settings only.
 pub(super) async fn ensure_launchable_memory(config: &LifecycleConfig, superkit: &Superkit) -> Result<()> {
     if !config.memory_enabled().await? {
-        HeadLaunch::new(config, superkit)?.discover(config, (None, &config.head_session)).await?;
+        HeadLaunch::new(config, superkit)?
+            .start_launch(config, &config.command, (None, &config.head_session), None).await?
+            .finish_discovery().await?;
     }
     Ok(())
 }
@@ -297,8 +291,7 @@ impl<'a> PreparedHost<'a> {
         config: &LifecycleConfig,
         store: &'a Store,
         superkit: &Superkit,
-        rotation: Option<&Rotation>,
-        stopped: Option<&Rotation>,
+        launch_plan: Option<&Rotation>,
     ) -> Result<Self> {
         let launch = HeadLaunch::new(config, superkit)?;
         let source = config.root.join("src");
@@ -310,8 +303,8 @@ impl<'a> PreparedHost<'a> {
             owned::private_directory(&config.state_dir.join("sessions/main/rotated"))?;
         }
         owned::private_directory(session_file.parent().context("HEAD session directory missing")?)?;
-        let wake = rotation.filter(|plan| plan.mode == Mode::Hibernate);
-        let sleep_resume = wake.or(stopped);
+        let rotation = launch_plan.filter(|plan| !plan.stopped_hibernation());
+        let sleep_resume = launch_plan.filter(|plan| plan.mode == Mode::Hibernate);
         let expected_profile = sleep_resume.map(Rotation::hibernation_profile).transpose()
             .map_err(|_| WakeRefusal::Checkpoint(
                 "Cannot restore hibernated HEAD without an attested original native OMP profile",
@@ -343,7 +336,7 @@ impl<'a> PreparedHost<'a> {
                 .transpose()?,
             None => None,
         };
-        if let Some(plan) = rotation.or(stopped) {
+        if let Some(plan) = launch_plan {
             settings = Some(SavedSettings {
                 settings: plan.attestation.selection.model_settings.clone(),
                 cleared_roles: settings.map_or_else(Vec::new, |previous| previous.cleared_roles),
@@ -361,7 +354,7 @@ impl<'a> PreparedHost<'a> {
             // The parked plan already proved this pinned command against the
             // live journal. Manual start can supply new arguments; prove those
             // against the journal before even requesting session preparation.
-            let check = if stopped.is_some() { ResumeSelection::CheckJournal } else { ResumeSelection::VerifiedSleep };
+            let check = if plan.stopped_hibernation() { ResumeSelection::CheckJournal } else { ResumeSelection::VerifiedSleep };
             command = resume_command(config, &command, plan, check).await?;
         }
         let run_dir = config
@@ -415,7 +408,7 @@ impl<'a> PreparedHost<'a> {
             .filter(|profile| profile.is_bound()).context("Native discovery did not confirm a HEAD profile")?;
         let discovered_profile = serde_json::to_value(discovered_profile)?;
         let payload = serde_json::to_vec(&manifest)?;
-        let (deadline, flags) = launch_helper.prepare(&payload, START_TIMEOUT).await?;
+        let (deadline, flags) = launch_helper.prepare(&payload).await?;
         ensure!(flags.default_daemon_dir.is_absolute() && flags.daemon_client_module.is_absolute(),
             "Native preparation did not resolve its daemon SDK paths");
         manifest["defaultDaemonDir"] = json!(flags.default_daemon_dir);
@@ -442,10 +435,6 @@ impl<'a> PreparedHost<'a> {
             deadline,
             session_id: expected_id,
         })
-    }
-
-    pub fn expected_session_id(&self) -> Option<&str> {
-        self.session_id.as_deref()
     }
 
     /// An error proves that no pipe owner was started. In particular, install

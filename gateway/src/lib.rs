@@ -2,6 +2,8 @@ pub mod adapter;
 mod commands;
 pub mod daemon;
 mod discord;
+#[cfg(test)]
+mod fixtures;
 mod group;
 mod kakao;
 pub mod lifecycle;

@@ -226,14 +226,11 @@ export default function hostExtension(pi: ExtensionAPI): void {
     pi.on("before_agent_start", () => ({ systemPrompt: [PR_REVIEW_SYSTEM_PROMPT] }));
   }
 
-  // The view is live: callers only inspect it synchronously, before appending or yielding.
-  const entries = (manager: NativeSession["sessionManager"]) =>
-    manager.getEntriesView();
-  const assertSameRoot = (identity: ReturnType<typeof exact>) => {
+  const assertSameRoot = (identity: ReturnType<typeof exact>, message = "Native root changed during ownership observation") => {
     const current = exact();
     if (current.ref !== identity.ref || current.session !== identity.session
       || current.id !== identity.id || current.file !== identity.file)
-      throw new Error("Native root changed during ownership observation");
+      throw new Error(message);
   };
   const observeOwned = async (identity: ReturnType<typeof exact>, drain: boolean) => {
     const registry = pi.pi.AgentRegistry.global();
@@ -255,7 +252,8 @@ export default function hostExtension(pi: ExtensionAPI): void {
     const trackedOwners = new Set<string>();
     let trackingSeen = false;
     let journalUnknown = false;
-    for (const entry of entries(identity.session.sessionManager)) {
+    // Inspect the live SDK view synchronously, before appending or yielding.
+    for (const entry of identity.session.sessionManager.getEntriesView()) {
       if (entry.type !== "custom") continue;
       const data = entry.data as Frame | undefined;
       if (data?.rootSessionId !== identity.id) continue;
@@ -289,34 +287,24 @@ export default function hostExtension(pi: ExtensionAPI): void {
     const agents = new Set([pi.pi.MAIN_AGENT_ID]);
     // Sets visit entries added during iteration, so each reachable agent is expanded once.
     for (const id of agents) for (const child of children.get(id) ?? []) agents.add(child);
-    const owners = new Set<string>([identity.id]);
-    const ownerFiles = new Map<string, string>();
-    if (identity.file) ownerFiles.set(identity.id, identity.file);
+    // An owner without a known transcript still counts for live service checks.
+    const owners = new Map<string, string | undefined>();
+    const recordOwner = (id: string, file: unknown) => owners.set(id, typeof file === "string" ? file : owners.get(id));
+    recordOwner(identity.id, identity.file);
     for (const ref of refs) if (agents.has(ref.id) && ref.session) {
-      const id = ref.session.sessionManager.getSessionId();
-      owners.add(id);
-      const file = ref.session.sessionManager.getSessionFile();
-      if (file) ownerFiles.set(id, file);
+      const manager = ref.session.sessionManager;
+      recordOwner(manager.getSessionId(), manager.getSessionFile() || undefined);
     }
-    for (const row of lineage) if (agents.has(row.agentId)) {
-      owners.add(row.sessionId);
-      if (typeof row.sessionFile === "string") ownerFiles.set(row.sessionId, row.sessionFile);
-    }
+    for (const row of lineage) if (agents.has(row.agentId)) recordOwner(row.sessionId, row.sessionFile);
     for (const ref of refs) if (agents.has(ref.id) && !ref.session
       && !recordedAgents.has(ref.id)) {
       if (!ref.sessionFile) throw new Error("Detached descendant service ownership cannot be established");
       const id = await readSessionHeaderId(ref.sessionFile);
       if (!id) throw new Error("Detached descendant session identity is unavailable");
-      owners.add(id);
-      ownerFiles.set(id, ref.sessionFile);
+      recordOwner(id, ref.sessionFile);
     }
     // Native advisor tools use the same transcript but an owner derived from its session ID.
-    for (const id of [...owners]) {
-      const advisor = `${id}-advisor`;
-      owners.add(advisor);
-      const file = ownerFiles.get(id);
-      if (file) ownerFiles.set(advisor, file);
-    }
+    for (const id of [...owners.keys()]) recordOwner(`${id}-advisor`, owners.get(id) || undefined);
     const scopedServices = async () => (await observeServices()).filter(unit => unit.owner && owners.has(unit.owner));
     const services = await scopedServices();
     assertSameRoot(identity);
@@ -364,7 +352,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
       readonly owners: string[]; readonly flush: Set<NativeSession>;
     }>();
     for (const owner of serviceOwners) {
-      const file = ownerFiles.get(owner);
+      const file = owners.get(owner);
       if (!file) continue;
       const live = liveByOwner.get(owner);
       const source = !drain && live ? live : file;
@@ -384,7 +372,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
         live.sessionManager.flushSync();
       }
       const proof = typeof source === "string"
-        ? await readCompletionProof(source) : indexServiceCompletions(entries(source.sessionManager));
+        ? await readCompletionProof(source) : indexServiceCompletions(source.sessionManager.getEntriesView());
       for (const owner of use.owners) byOwner.set(owner, proof);
     }
     let serviceDeliveryUnknown = !trackingSeen || journalUnknown
@@ -715,7 +703,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
         throw new Error("An ordinary managed lane Host is required");
       if (!localIdle()) throw new Error("session_busy");
       const ownership = await owned(true);
-      const { session, ref, id, file } = ownership.identity;
+      const { session, file } = ownership.identity;
       if (ownership.unknown || ownership.busy) throw new Error("session_busy");
       // Use the current native catalogue and configured credential source,
       // without resolving a key, refreshing discovery, or probing inference.
@@ -724,19 +712,17 @@ export default function hostExtension(pi: ExtensionAPI): void {
       if (!model)
         throw new Error("An available exact chat model with configured auth is required");
       const previousLeaf = session.sessionManager.getLeafId();
-      const before = exact();
       // No await after the final native guard until the stock setter starts.
-      if (!file || before.ref !== ref || before.session !== session || before.id !== id || before.file !== file
-        || !localIdle()) throw new Error("session_busy");
+      assertSameRoot(ownership.identity, "session_busy");
+      if (!file || !localIdle()) throw new Error("session_busy");
       const prior = session.model;
       const promoting = modelsAreEqual(prior, model);
       mutationHeld = true;
       await session.setModel(model);
-      const after = exact();
+      const unconfirmed = "Lane model selection could not be confirmed";
+      assertSameRoot(ownership.identity, unconfirmed);
       const actual = session.model;
-      if (after.ref !== ref || after.session !== session || after.id !== id || after.file !== file
-        || !actual || !modelsAreEqual(actual, model))
-        throw new Error("Lane model selection could not be confirmed");
+      if (!actual || !modelsAreEqual(actual, model)) throw new Error(unconfirmed);
       flushLaneModel(session, previousLeaf, promoting);
       mutationHeld = false;
       return { provider: actual.provider, id: actual.id };
@@ -979,7 +965,7 @@ export default function hostExtension(pi: ExtensionAPI): void {
     await ctx.sessionManager.ensureOnDisk();
     if (exact().ref !== identity.ref) throw new Error("Native session changed during materialization");
     identity.session.sessionManager.flushSync();
-    const journal = entries(identity.session.sessionManager);
+    const journal = identity.session.sessionManager.getEntriesView();
     if (!journal.some(entry => entry.type === "custom" && entry.customType === "superagent_service_tracking")) {
       identity.session.sessionManager.appendCustomEntry("superagent_service_tracking", {
         rootSessionId: identity.id, known: !journal.some(entry =>

@@ -7,11 +7,6 @@ fn input(patch: Value) -> Value {
     value
 }
 
-fn calls(remote: &Remote, method: &str) -> Vec<Value> {
-    remote.requests.lock().unwrap().iter()
-        .filter(|(name, _)| name == method).map(|(_, value)| value.clone()).collect()
-}
-
 fn response(remote: &Remote, method: &str, value: Value) {
     remote.responses.lock().unwrap().insert(method.to_owned(), value);
 }
@@ -31,29 +26,29 @@ async fn sdk_sends_revalidate_each_destination_and_keep_output_and_forum_contrac
         sends.spawn(async move { sent(hub, destination, text).await });
     }
     timeout(WAIT, async {
-        while calls(&fixture.remote, "getChat").len() != 3 { tokio::task::yield_now().await; }
+        while fixture.request_count("getChat") != 3 { tokio::task::yield_now().await; }
     }).await?;
     fixture.remote.chat_open.send_replace(true);
     let mut receipts = std::collections::HashSet::new();
     while let Some(result) = sends.join_next().await { receipts.insert(result??.to_string()); }
     assert_eq!(receipts.len(), 3);
-    assert_eq!(calls(&fixture.remote, "getChat").len(), 3);
+    assert_eq!(fixture.request_count("getChat"), 3);
     response(&fixture.remote, "getChat", json!({"ok":false,"error_code":429,"parameters":{"retry_after":2}}));
     let limited = fixture.hub.effect("send",
         &[json!({"id":"limited","route":parent,"text":"limited"})]).await.unwrap_err();
     assert_eq!(limited.certainty, "rejected");
     assert_eq!(limited.retry_after_ms, Some(2_000));
-    assert_eq!(calls(&fixture.remote, "getChat").len(), 4);
-    assert_eq!(calls(&fixture.remote, "sendMessage").len(), 3);
+    assert_eq!(fixture.request_count("getChat"), 4);
+    assert_eq!(fixture.request_count("sendMessage"), 3);
     response(&fixture.remote, "getChat", json!({"ok":false,"error_code":403}));
     assert!(sent(fixture.hub.clone(), parent.clone(), "revoked").await.is_err());
-    assert_eq!(calls(&fixture.remote, "sendMessage").len(), 3);
+    assert_eq!(fixture.request_count("sendMessage"), 3);
     fixture.remote.responses.lock().unwrap().clear();
     sent(fixture.hub.clone(), parent.clone(), "restored").await?;
-    assert_eq!(calls(&fixture.remote, "getChat").len(), 6);
+    assert_eq!(fixture.request_count("getChat"), 6);
 
     sent(fixture.hub.clone(), route(), "**literal** https://example.invalid").await?;
-    let payload = calls(&fixture.remote, "sendMessage").pop().unwrap();
+    let payload = fixture.requests("sendMessage").pop().unwrap();
     assert!(payload.get("parse_mode").is_none());
     assert_eq!(payload["link_preview_options"], json!({"is_disabled":true}));
     assert_eq!(payload["allow_paid_broadcast"], false);
@@ -79,7 +74,7 @@ async fn sdk_sends_revalidate_each_destination_and_keep_output_and_forum_contrac
     assert!(fixture.hub.effect("createThread", &[dm, json!("Disabled")]).await.is_err());
     response(&fixture.remote, "getChat", json!({"ok":true,"result":{"id":-100,"type":"group"}}));
     assert!(fixture.hub.effect("createThread", &[parent, json!("Not forum")]).await.is_err());
-    assert_eq!(calls(&fixture.remote, "createForumTopic").len(), 2);
+    assert_eq!(fixture.request_count("createForumTopic"), 2);
     fixture.hub.stop().await?;
     Ok(())
 }
@@ -135,19 +130,19 @@ async fn sdk_downloads_keep_admitted_resource_identity_and_safe_metadata() -> Re
 #[tokio::test]
 async fn sdk_startup_preserves_webhook_and_poll_ownership() -> Result<()> {
     let fixture = Fixture::start().await?;
-    assert!(calls(&fixture.remote, "getUpdates").is_empty());
+    assert!(fixture.requests("getUpdates").is_empty());
     fixture.hub.stop().await?;
     response(&fixture.remote, "getWebhookInfo", json!({"ok":true,"result":{"url":"https://existing.invalid/hook"}}));
     assert!(test_hub(&fixture.store, &fixture.base).await.is_err());
-    assert!(calls(&fixture.remote, "getUpdates").is_empty());
-    assert!(calls(&fixture.remote, "deleteWebhook").is_empty());
+    assert!(fixture.requests("getUpdates").is_empty());
+    assert!(fixture.requests("deleteWebhook").is_empty());
     fixture.remote.responses.lock().unwrap().clear();
     response(&fixture.remote, "getUpdates", json!({"ok":false,"error_code":409}));
     let hub = test_hub(&fixture.store, &fixture.base).await?;
     hub.ready.send_replace(true);
-    timeout(WAIT, async { while calls(&fixture.remote, "getUpdates").is_empty() { tokio::task::yield_now().await; } }).await?;
+    timeout(WAIT, async { while fixture.requests("getUpdates").is_empty() { tokio::task::yield_now().await; } }).await?;
     hub.stop().await?;
-    assert_eq!(calls(&fixture.remote, "getUpdates").len(), 1);
+    assert_eq!(fixture.request_count("getUpdates"), 1);
     assert!(fixture.store.get_meta("telegram:900:offset")?.is_none());
     Ok(())
 }

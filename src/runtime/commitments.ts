@@ -1,18 +1,11 @@
 import { parseJsonStringArray, tryParseJson } from "@oh-my-pi/pi-utils/json";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
-import { routeKey, type InputRecord, type Lane, type OutputRecord, type StorePort } from "../contracts";
+import { cancelledOrUncertain, routeKey, type InputRecord, type Lane, type OutputRecord, type StorePort } from "../contracts";
 import { hasExactJsonPropertyCount } from "../pr/pr-github-schema";
+import type { HeadInput } from "../head-tools";
 
-export interface CommitmentRequest {
-  sourceId: string;
-  /** Exact visible promise, not a prompt to execute later. */
-  promise: string;
-  language?: "ko" | "en";
-  trigger: "at" | "lane_finished" | "check_passed" | "next_progress";
-  dueAt?: number;
-  laneId?: string;
-  checkId?: string;
-}
+/** The promise is the exact visible sentence, not a prompt to execute later. */
+export interface CommitmentRequest extends HeadInput<"commitment_create"> {}
 
 export function validateCommitment(request: CommitmentRequest): void {
   const { promise, trigger, dueAt, laneId, checkId } = request;
@@ -77,7 +70,7 @@ export function reportSource(store: StorePort, request: CommitmentRequest, input
     || store.getMeta(`dispatch-failed:${run.id}`) || store.latestLaneRun(run.target)?.id !== run.id
     || store.lane(run.target)?.generation !== run.generation) return false;
   const owner = store.ownerSource(run.id);
-  return !!owner && !owner.discordPeerBotId && owner.state !== "cancelled" && owner.state !== "uncertain"
+  return !!owner && !owner.discordPeerBotId && !cancelledOrUncertain(owner)
     && store.ownerSource(input.id)?.id === owner.id
     && (request.laneId ? run.target === request.laneId : owner.id === request.sourceId);
 }

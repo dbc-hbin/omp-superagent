@@ -1,12 +1,11 @@
 use serde::Deserialize;
 use serde_json::Value;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use twilight_http::routing::Route as HttpRoute;
 use twilight_model::id::marker::{ChannelMarker, MessageMarker};
 
 use crate::discord::{
     Effect, EffectError, State,
-    model::{Channel, Message, Route, snowflake, snowflake_before},
+    model::{Channel, Message, Route, snowflake, snowflake_before, timestamp},
     rest::{broken, discord_id},
 };
 
@@ -89,7 +88,7 @@ impl State {
                 if (message.author.bot && !include_extended_discord) || (repair && !message.author.bot)
                     || id <= lower || before_us.is_some_and(|before| {
                     message.edited_timestamp.as_deref()
-                        .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok())
+                        .and_then(timestamp)
                         .is_some_and(|stamp| stamp.unix_timestamp_nanos() >= i128::from(before) * 1_000)
                 }) {
                     continue;

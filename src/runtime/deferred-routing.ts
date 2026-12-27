@@ -38,6 +38,7 @@ export class DeferredRoutingDrain {
     return this.retry.has(conversation) || head !== null && this.awaitingReceipt(head);
   }
 
+  /** Admit queued inputs of each conversation in order; resumes after restart and after a failed admission's backoff. */
   resume(): void {
     if (!this.pending.size || this.held()) return;
     for (const conversation of this.pending) this.drain(conversation);

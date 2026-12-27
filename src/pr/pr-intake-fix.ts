@@ -1,6 +1,6 @@
 import { jsonDigest } from "../contracts";
 import { Type, type Static } from "@sinclair/typebox/type";
-import { hasExactJsonPropertyCount, parseWire, PrReadError, sha40 as oid } from "./pr-github-schema";
+import { graphErrors, hasExactJsonPropertyCount, parseWire, PrReadError, sha40 as oid } from "./pr-github-schema";
 import { openIntakeGitHubSession, queryIntakeGitHub, type IntakeRepositoryIdentity } from "./pr-intake-github";
 import {
   intakeEvidenceDeadlineMs, IntakeMaterialError, readIntakeDiff, readIntakePullIdentity, serializeIntakeDiff,
@@ -16,9 +16,11 @@ const fix = Type.Object({
   old: Type.String({ minLength: 1, maxLength: maxSnippet }),
   replacement: Type.String({ maxLength: maxSnippet }),
 });
-const verdict = Type.Object({
-  ...fix.properties, verdict: Type.Literal("fix"), summary: Type.String({ minLength: 1, maxLength: 2048 }),
-}, { additionalProperties: false });
+const summary = Type.String({ minLength: 1, maxLength: 2048 });
+const verdict = Type.Union([
+  Type.Object({ verdict: Type.Union([Type.Literal("approve"), Type.Literal("blocked")]), summary }, { additionalProperties: false }),
+  Type.Object({ ...fix.properties, verdict: Type.Literal("fix"), summary }, { additionalProperties: false }),
+]);
 const branchSchema = Type.Object({ name: Type.String(), protected: Type.Boolean(), commit: Type.Object({ sha: oid }) });
 const branchRead = Type.Object({ data: Type.Object({
   viewer: Type.Object({ login: Type.String(), databaseId: Type.Integer() }),
@@ -31,7 +33,7 @@ const branchRead = Type.Object({ data: Type.Object({
       headRefName: Type.String(), headRefOid: oid, headRepository: Type.Object({ id }),
     }),
   }),
-}), errors: Type.Optional(Type.Array(Type.Unknown(), { maxItems: 0 })) });
+}), errors: graphErrors });
 const branchQuery = `query IntakeFixBranch($owner: String!, $repo: String!, $ref: String!, $number: Int!) {
   viewer { login databaseId }
   repository(owner: $owner, name: $repo) {
@@ -54,7 +56,7 @@ const receipt = Type.Object({ data: Type.Object({
       totalCount: Type.Literal(1), nodes: Type.Tuple([Type.Object({ oid })]),
     }) }),
   }),
-}), errors: Type.Optional(Type.Array(Type.Unknown(), { maxItems: 0 })) });
+}), errors: graphErrors });
 const commitSchema = Type.Object({
   sha: oid, parents: Type.Tuple([Type.Object({ sha: oid })]),
   commit: Type.Object({ message: Type.String() }),
@@ -83,17 +85,28 @@ function safeProposal({ path, old, replacement }: IntakeFixProposal): boolean {
     && safeSnippet(old) && safeSnippet(replacement);
 }
 
-export function parseIntakeFix(text: string): IntakeFixProposal | null {
+export function parseIntakeVerdict(text: string) {
   if (Buffer.byteLength(text) > 64 * 1024) return null;
   try {
-    const { path, old, replacement, summary } = parseWire(verdict, text);
-    if (!hasExactJsonPropertyCount(text, Object.keys(verdict.properties).length)) return null;
+    const value = parseWire(verdict, text);
+    if (!value.summary.trim() || !hasExactJsonPropertyCount(text, Object.keys(value).length)) return null;
+    if (value.verdict !== "fix") return value;
+    const { path, old, replacement } = value;
     const proposal = { path, old, replacement };
-    return summary.trim() && safeProposal(proposal) ? proposal : null;
+    if (!safeProposal(proposal)) return null;
+    // A model may echo the proposed source inside its prose, not just in the fix fields.
+    const snippets = [old, replacement].sort((a, b) => b.length - a.length);
+    const summary = snippets.reduce((text, snippet) => snippet ? text.replaceAll(snippet, "[source omitted]") : text, value.summary);
+    return { verdict: value.verdict, summary, proposal } as const;
   } catch (error) {
     if (error instanceof PrReadError) return null;
     throw error;
   }
+}
+
+export function parseIntakeFix(text: string): IntakeFixProposal | null {
+  const result = parseIntakeVerdict(text);
+  return result?.verdict === "fix" ? result.proposal : null;
 }
 
 export function intakeFixDigest(repository: string, number: number, head: string, proposal: IntakeFixProposal): string {

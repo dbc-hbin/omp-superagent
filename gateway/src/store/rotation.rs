@@ -2,7 +2,7 @@ use anyhow::Result;
 use rusqlite::TransactionBehavior;
 use serde_json::{Value, json};
 
-use super::{Store, get_meta, set_meta};
+use super::{Store, get_meta, json_meta, set_meta};
 
 pub(crate) const HEAD_ROTATION: &str = "gateway:head-rotation";
 pub(crate) const HEAD_SESSION_FILE: &str = "main:sessionFile";
@@ -37,8 +37,7 @@ impl Store {
             return Ok(false);
         }
         if sleep {
-            let current = get_meta(&tx, "gateway:head")?
-                .map(|encoded| serde_json::from_str::<Value>(&encoded)).transpose()?;
+            let current = json_meta::<Value>(&tx, "gateway:head")?;
             let generation = get_meta(&tx, "main:generation")?.as_deref().unwrap_or("0").parse::<u64>()?;
             if current.as_ref() != Some(&proposed["original"])
                 || get_meta(&tx, "main:sessionId")?.as_deref() != proposed["original"]["sessionId"].as_str()
@@ -78,12 +77,7 @@ impl Store {
         let record: Value = serde_json::from_str(plan)?;
         let original_id = super::string(&record["original"], "sessionId")?;
         let new_id = super::string(head, "sessionId")?;
-        let cleared_roles = get_meta(&tx, &format!("head:model-settings:{original_id}"))?
-            .map(|saved| serde_json::from_str::<Value>(&saved)).transpose()?
-            .and_then(|saved| saved.get("clearedRoles").cloned()).unwrap_or_else(|| json!([]));
-        let settings = &record["attestation"]["selection"]["modelSettings"];
-        set_meta(&tx, &format!("head:model-settings:{new_id}"),
-            &json!({ "settings": settings, "clearedRoles": cleared_roles }).to_string())?;
+        super::preserve_head_settings(&tx, original_id, new_id, &record)?;
         set_meta(&tx, &format!("head:rotation-residents:{new_id}"), &json!({
             "generation": get_meta(&tx, "main:generation")?,
             "sessionFile": get_meta(&tx, HEAD_SESSION_FILE)?,

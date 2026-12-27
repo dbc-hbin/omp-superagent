@@ -166,7 +166,7 @@ async fn native_slack_answer_failures_never_readmit_or_repeat_the_remote_mutatio
         assert_eq!(fixture.hub.effect("showApproval", &[approval.clone()]).await.unwrap(), receipt);
         let card = fixture.state.card.lock().await.clone();
         let mut final_action = decision_action(&card, "next-0", "final");
-        let db = Connection::open(fixture.root.join("coordination.sqlite")).unwrap();
+        let db = Connection::open(fixture.root.0.join("coordination.sqlite")).unwrap();
         if failure == "admission" {
             db.execute_batch("CREATE TRIGGER fail_answer BEFORE INSERT ON gateway_events
                 BEGIN SELECT RAISE(ABORT, 'fixture admission failure'); END;").unwrap();

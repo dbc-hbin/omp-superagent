@@ -1,26 +1,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::native_dialog::{Answer, Dialog, Question, distinct};
-use crate::store::js_trim;
-
-pub(super) fn matches_answer(question: &Question, answer: &Answer) -> bool {
-    let has_custom = answer
-        .custom_input
-        .as_deref()
-        .is_some_and(|value| !js_trim(value).is_empty());
-    question.id == answer.id
-        && distinct(answer.selected_options.iter().map(String::as_str))
-        && answer
-            .selected_options
-            .iter()
-            .all(|label| question.options.iter().any(|choice| &choice.label == label))
-        && (question.multi
-            || matches!(
-                (answer.selected_options.len(), has_custom),
-                (1, false) | (0, true)
-            ))
-}
+use crate::native_dialog::{Dialog, Question, distinct};
 
 pub(super) fn parse(request: &Value) -> Option<Dialog> {
     if request.get("secret").and_then(Value::as_bool) == Some(true) {

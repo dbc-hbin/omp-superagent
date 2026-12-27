@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::OffsetDateTime;
 
 use crate::store::discord_attachment_identity_url;
 
@@ -9,13 +9,9 @@ use super::{
     Effect, State,
     addressing::{Addressing, has_inline_mention, mentioned_text},
     ingress::reply_id,
-    model::{Channel, Message, Reference, RemoteAttachment, Route},
+    model::{Channel, Message, Reference, RemoteAttachment, Route, timestamp},
     rest::{broken, discord_id},
 };
-
-fn timestamp(stamp: &str) -> Option<OffsetDateTime> {
-    OffsetDateTime::parse(stamp, &Rfc3339).ok()
-}
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Revision {

@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{adapter::EffectError, store::GatewayReceipt};
 
-const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 impl Hub {
     pub(super) async fn attach(&self, id: String, data: &Map<String, Value>) -> WireResult<bool> {
@@ -175,13 +175,8 @@ impl Hub {
         };
         let barrier = frame
             .as_ref()
-            .and_then(|frame| frame.event.get("barrier"))
-            .and_then(Value::as_str)
-            .filter(|_| {
-                frame
-                    .as_ref()
-                    .is_some_and(|frame| frame.event["kind"] == "reconnect")
-            });
+            .filter(|frame| frame.event["kind"] == "reconnect")
+            .and_then(|frame| frame.event["barrier"].as_str());
         let outcome = data
             .get("outcome")
             .filter(|outcome| outcome.is_string())
@@ -306,17 +301,6 @@ impl Drop for StreamGuard {
 pub(super) fn safe_integer(value: &Value) -> Option<i64> {
     // Normal JS clients send canonical integer numerals. JSON HTTP callers may
     // also send exponent/decimal spellings of an integral safe Number.
-    if let Some(integer) = value.as_i64() {
-        return (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER)
-            .contains(&integer)
-            .then_some(integer);
-    }
     let number = value.as_f64()?;
-    if number.fract().to_bits() << 1 != 0 {
-        return None;
-    }
-    let integer: i64 = format!("{number:.0}").parse().ok()?;
-    (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER)
-        .contains(&integer)
-        .then_some(integer)
+    (number.fract() == 0.0 && number.abs() <= MAX_SAFE_INTEGER).then_some(number as i64)
 }

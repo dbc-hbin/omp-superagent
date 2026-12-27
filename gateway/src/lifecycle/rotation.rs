@@ -10,7 +10,7 @@ use crate::store::{HEAD_ROTATION, HibernationChange};
 use super::{
     Lifecycle, Phase,
     fs::{self, EXIT_TIMEOUT, WAIT_SLICE, alive},
-    host_rpc::{Head, Probe, ShutdownRefused, confirmed_exit},
+    host_rpc::{Head, Probe, confirmed_exit},
     restart_record::{HEAD, STOP, meta},
     rotation_plan::rotated_file,
 };
@@ -128,7 +128,7 @@ impl Lifecycle {
             let generation = store.get_meta("main:generation")?.as_deref().unwrap_or("0").parse::<u64>()?;
             if state.phase != Phase::Running || *self.0.closing.borrow()
                 || generation != plan.attestation.generation
-                || self.0.config_hash.get() != Some(&plan.config_hash)
+                || self.0.superkit.get().is_none() || self.0.config.source_hash != plan.config_hash
                 || !store.begin_rotation(recorded.as_deref(), plan.stop_boundary.as_deref(), &plan.recorded)?
             {
                 return Ok(());
@@ -136,7 +136,7 @@ impl Lifecycle {
             state.phase = if mode == Mode::Hibernate { Phase::Hibernating } else { Phase::Rotating };
         }
         if let Err(error) = probe.shutdown_rotation(&plan.id, mode).await {
-            if error.downcast_ref::<ShutdownRefused>().is_some() {
+            if super::supervision::is_refusal(&error) {
                 self.refuse_rotation(&mut plan)?;
                 return Ok(());
             }
@@ -192,9 +192,7 @@ impl Lifecycle {
             state.phase = Phase::Running;
         }
         state.head_error = None;
-        if let Some(changed) = self.0.notify.get() {
-            changed.notify_one();
-        }
+        self.notify_events();
         Ok(())
     }
 
@@ -222,9 +220,7 @@ impl Lifecycle {
         } else {
             self.0.store.finish_rotation(&json!(head), &serde_json::to_string(plan)?)?;
         }
-        if let Some(changed) = self.0.notify.get() {
-            changed.notify_one();
-        }
+        self.notify_events();
         Ok(())
     }
 }

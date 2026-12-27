@@ -3,14 +3,15 @@ import { Value } from "@sinclair/typebox/value";
 import { routeKey, type InputRecord, type OutputRecord, type Route, type StorePort } from "../contracts";
 import type { CronJobs, CronPrJob } from "./cron-jobs";
 import { parsePrRef } from "../pr/pr-github";
-import { PrReadError } from "../pr/pr-github-schema";
+import { id, PrReadError } from "../pr/pr-github-schema";
+import type { readIntakePulls } from "../pr/pr-intake-github";
 import { intakeStatusKey, prCronCommand } from "../pr/pr-intake-work";
 
 const offerPrefix = "cron-pr:offer:";
-const githubId = Type.Readonly(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
+const githubId = Type.Readonly(id);
 const identitySchema = Type.Object({ repositoryId: githubId, ownerId: githubId });
 const pullSchema = Type.Object({
-  number: Type.Readonly(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
+  number: githubId,
   head: Type.Readonly(Type.String({ pattern: "^[0-9a-fA-F]{40}$" })),
   author: Type.Readonly(Type.String({ minLength: 1 })),
   createdAt: Type.Readonly(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
@@ -39,10 +40,7 @@ export interface IntakeScan {
   readonly job: CronPrJob;
   readonly entries: readonly { candidate: CronPrCandidate; head: string | null }[];
 }
-export type ReadIntakePulls = (repository: string, signal: AbortSignal) => Promise<RepositoryIdentity & {
-  readonly self: string;
-  readonly pulls: readonly Static<typeof pullSchema>[];
-}>;
+export type ReadIntakePulls = typeof readIntakePulls;
 
 class CronPrIntakeError extends Error {}
 

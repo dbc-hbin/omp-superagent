@@ -445,7 +445,7 @@ async fn worker_ui_receipts_only_settle_the_exact_outstanding_native_question() 
 async fn journal_reads_and_real_results_do_not_require_a_second_writer() {
     let mut fixture = Fixture::with_identity(worker_identity()).await;
     let terminal = json!({"type": "prompt_result", "id": "turn", "status": "completed"});
-    fixture.owner.native_event(terminal.clone()).await.unwrap();
+    fixture.owner.native_event(terminal.clone()).unwrap();
     assert_eq!(fixture.peer.frame().await, terminal);
     fixture.admit(json!({"type": "get_entries", "id": "query"}));
     let request = fixture.native.frame().await;

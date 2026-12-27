@@ -2,31 +2,12 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { runIsolatedProfile } from "./fixtures/isolated-profile";
 
 const root = process.env.OMP_NATIVE_PRESET_TEST_ROOT;
 if (!root) {
-  test("native preset persistence changes only the selected profile", async () => {
-    const isolated = await fs.mkdtemp(path.join(await fs.realpath("/tmp"), "native-presets-"));
-    const home = path.join(isolated, "home");
-    await fs.mkdir(home);
-    const child = Bun.spawn([process.execPath, "--no-env-file", "test", import.meta.path], {
-      cwd: isolated, env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home,
-        XDG_CONFIG_HOME: path.join(home, "config"), XDG_DATA_HOME: path.join(home, "data"),
-        XDG_STATE_HOME: path.join(home, "state"), XDG_CACHE_HOME: path.join(home, "cache"),
-        PI_CODING_AGENT_DIR: path.join(home, "agent"), OMP_NATIVE_PRESET_TEST_ROOT: isolated },
-      stdout: "pipe", stderr: "pipe",
-    });
-    try {
-      const [stdout, stderr, code] = await Promise.all([
-        new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
-      ]);
-      expect({ code, output: code === 0 ? "" : stdout + stderr }).toEqual({ code: 0, output: "" });
-    } finally {
-      if (child.exitCode === null) child.kill("SIGKILL");
-      await child.exited;
-      await fs.rm(isolated, { recursive: true, force: true });
-    }
-  }, 30_000);
+  test("native preset persistence changes only the selected profile", () =>
+    runIsolatedProfile(import.meta.path, "native-presets-", "OMP_NATIVE_PRESET_TEST_ROOT"), 30_000);
 } else {
   test("read-only lookup and SDK preset save preserve unrelated profile settings", async () => {
     const { NativePresetManager } = await import("../src/omp/native-presets");

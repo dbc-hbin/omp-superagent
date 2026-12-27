@@ -25,7 +25,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseJsonStringArray } from "@oh-my-pi/pi-utils/json";
 import {
-  HEAD_MODEL_CONTROL, WORKFLOW_NAMES, isRetiredScopeInput, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, validDiscordNameMessage, validDiscordPeerMessage, type Approval, type Inbound, type InputRecord, type Lane, type LaneModel, type ModelPreset, type LanePresetSnapshot,
+  HEAD_MODEL_CONTROL, WORKFLOW_NAMES, cancelledOrUncertain, hasUserSource, sourceMessageIds, isRetiredScopeInput, laneModelPickerRestoreKey, physicalRoute, physicalRouteKey, resolvePickerOption, routeKey, validDiscordNameMessage, validDiscordPeerMessage, type Approval, type Inbound, type InputRecord, type Lane, type LaneModel, type ModelPreset, type LanePresetSnapshot,
   type ActiveInputState, type KickoffHold, type OutputRecord, type Route, type SettlementOutput, type WorkflowActivation,
   type HeadModelChange, type LaneRecoveryScope, type LocalHostIdentity,
 } from "../contracts.ts";
@@ -51,7 +51,7 @@ import { CRON_RUN_PREFIX, recordCronSteer, settleHeadCron, type CronJobs, type C
 import { unattendedSource, hasIntakeReplyRoute, intakeThreadKey, intakeWorkId } from "../pr/pr-intake-work";
 import { isPrReviewLane, type ReviewRound } from "../pr/pr-intake-review";
 import { matchesWorkerPlacementIntent } from "../worker/worker-placement-intent";
-import { DeferredRoutingQueue, type DeferredChoiceRow } from "./deferred-routing";
+import { choiceColumns, DeferredRoutingQueue, type DeferredChoiceRow } from "./deferred-routing";
 import { inboundData, reconcileInboundRedelivery } from "./inbound";
 import { ACTIVE_INPUTS, hasTable, initializeDatabase, isSettledLegacyScopeAnswer, migrateStoredWork, retiredScopeId } from "./migrations";
 
@@ -99,39 +99,27 @@ function gatewaySendRejection(result: unknown): { readonly retryAfterMs?: number
   // not turn definitive non-delivery into an uncertain remote effect.
   return retryAfterMs <= BigInt(Number.MAX_SAFE_INTEGER) ? { retryAfterMs: Number(retryAfterMs) } : {};
 }
+
+// Match physicalRouteKey order. Logical topic restrictions belong to individual queries.
+const routeBindings = (route: Route) =>
+  [route.platform, route.accountId, route.authorityId, route.guildId, route.channelId, route.threadId] as const;
+type RouteBindings = [...ReturnType<typeof routeBindings>];
+function physicalScope(table: "inputs" | "prior" | "gateway_events") {
+  const gateway = table === "gateway_events";
+  const field = (key: keyof Route) => `json_extract(${table}.data, '$.${gateway ? "input." : ""}route.${key}')`;
+  return `${field("platform")} = ? AND ${field("accountId")} = ? AND ${field("authorityId")} = ?
+    AND ${field("guildId")} IS ? AND ${field("channelId")} = ? AND ${field("threadId")} ${gateway ? "=" : "IS"} ?`;
+}
 const ADMITTED_MESSAGE_SCOPE = `FROM inputs
   JOIN metadata ON metadata.key = 'user-source:' || inputs.id AND metadata.value = 'true'
-  WHERE json_type(inputs.data, '$.messageId') = 'text'
-    AND json_extract(inputs.data, '$.route.platform') = ?
-    AND json_extract(inputs.data, '$.route.channelId') = ?
-    AND json_extract(inputs.data, '$.route.accountId') = ?
-    AND json_extract(inputs.data, '$.route.authorityId') = ?
-    AND json_extract(inputs.data, '$.route.guildId') IS ?
-    AND json_extract(inputs.data, '$.route.threadId') IS ?`;
+  WHERE json_type(inputs.data, '$.messageId') = 'text' AND ${physicalScope("inputs")}`;
+const ADMITTED_REVISIONS = `SELECT inputs.* ${ADMITTED_MESSAGE_SCOPE}
+  AND json_extract(inputs.data, '$.messageId') = ? ORDER BY inputs.sequence`;
 
-interface InputRow {
-  data: string;
-  target: string | null;
-  state: InputRecord["state"];
-  request_id: string | null;
-  generation: number | null;
-}
-interface OutputRow {
-  id: string;
-  source_id: string;
-  route: string;
-  reply_to: string | null;
-  picker: string | null;
-  result_attachment: string | null;
-  answer_model: string | null;
-  lane_model: string | null;
-  edit_of: string | null;
-  status: number;
-  text: string;
-  state: OutputRecord["state"];
-  remote_id: string | null;
-  error: string | null;
-}
+type InputRow = Pick<InputRecord, "target" | "state" | "generation"> & { data: string; request_id: string | null };
+type OutputRow = Pick<OutputRecord, "id" | "text" | "state" | "error">
+  & { source_id: string; route: string; status: number }
+  & Record<"reply_to" | "picker" | "result_attachment" | "answer_model" | "lane_model" | "edit_of" | "remote_id", string | null>;
 interface ApprovalRow { data: string; state: Approval["state"]; remote_id: string | null }
 
 const toInput = (row: InputRow): InputRecord => {
@@ -276,7 +264,7 @@ export class Store {
           }
         } else if (workflow.provenance === "head") {
           const source = this.requireInput(workflow.sourceId);
-          if (source.state === "cancelled" || this.getMeta(`user-source:${source.id}`) !== "true"
+          if (source.state === "cancelled" || !hasUserSource(this, source.id)
             || metadata[`handoff-source:${input.id}`] !== source.id) {
             throw new Error("Head workflow requires an uncancelled original user source and exact handoff");
           }
@@ -299,7 +287,7 @@ export class Store {
   /** Bounded visible exchanges for an original HEAD request, never new execution authority. */
   recentHeadConversation(sourceId: string) {
     const source = this.input(sourceId);
-    if (!source || source.target !== "main" || this.getMeta(`user-source:${sourceId}`) !== "true") return [];
+    if (!source || source.target !== "main" || !hasUserSource(this, sourceId)) return [];
     const route = source.route;
     return this.db.query<{ sourceId: string; engine: "omp" | "agy"; owner: string; head: string }, (string | null)[]>(`
       SELECT prior.id AS sourceId, CASE WHEN agy.key IS NULL THEN 'omp' ELSE 'agy' END AS engine,
@@ -312,18 +300,13 @@ export class Store {
         AND prior.sequence < (SELECT sequence FROM inputs WHERE id = ?)
         AND prior.sequence > COALESCE((SELECT sequence FROM inputs WHERE id =
           (SELECT value FROM metadata WHERE key = 'head:conversation-boundary')), 0)
-        AND json_extract(prior.data, '$.route.platform') = ?
-        AND json_extract(prior.data, '$.route.accountId') = ?
-        AND json_extract(prior.data, '$.route.authorityId') = ?
-        AND json_extract(prior.data, '$.route.guildId') IS ?
-        AND json_extract(prior.data, '$.route.channelId') = ?
-        AND json_extract(prior.data, '$.route.threadId') IS ?
+        AND ${physicalScope("prior")}
         AND json_extract(prior.data, '$.route.topicId') IS ?
         AND answer.physical_route = ? AND json_extract(answer.route, '$.topicId') IS ?
         AND answer.state = 'sent' AND answer.remote_id IS NOT NULL AND trim(answer.text) <> ''
         AND answer.status = 0 AND answer.picker IS NULL AND answer.result_attachment IS NULL
-      ORDER BY prior.sequence DESC LIMIT 6`).all(sourceId, route.platform, route.accountId, route.authorityId,
-      route.guildId, route.channelId, route.threadId, route.topicId ?? null, physicalRouteKey(route), route.topicId ?? null).reverse();
+      ORDER BY prior.sequence DESC LIMIT 6`).all(sourceId, ...routeBindings(route),
+      route.topicId ?? null, physicalRouteKey(route), route.topicId ?? null).reverse();
   }
 
   /** Existing AGY receipts are the backlog; memory never owns or replays execution. */
@@ -375,10 +358,14 @@ export class Store {
   }
 
   ownerSource(id: string): InputRecord | null {
-    let source = this.input(id);
+    return this.followOwner(this.input(id), "handoff-or-activity");
+  }
+
+  private followOwner(source: InputRecord | null, scope: "handoff-or-activity" | "handoff"): InputRecord | null {
     while (source && !isRetiredScopeInput(source.id)) {
-      if (this.getMeta(`user-source:${source.id}`) === "true") return source;
-      const linked = this.getMeta(`handoff-source:${source.id}`) ?? this.getMeta(`activity-source:${source.id}`);
+      if (hasUserSource(this, source.id)) return source;
+      const linked: string | null = this.getMeta(`handoff-source:${source.id}`)
+        ?? (scope === "handoff-or-activity" ? this.getMeta(`activity-source:${source.id}`) : null);
       source = linked ? this.input(linked) : null;
     }
     return null;
@@ -397,7 +384,7 @@ export class Store {
     const original = this.ownerSource(reportId);
     if (!lane || lane.workState !== "open" || !failed?.requestId || failed.target !== target || failed.generation !== lane.generation
       || failed.state !== this.getMeta(`lane-recovery-state:${reportId}`) || this.getMeta(`lane-quota:${failedId}`) === "true"
-      || original?.id !== sourceId || original.state === "cancelled" || original.state === "uncertain"
+      || original?.id !== sourceId || cancelledOrUncertain(original)
       || this.ownerSource(failedId)?.id !== sourceId || revision !== this.laneOperatorRevision(target)) return null;
     return { lane, failed, original };
   }
@@ -433,15 +420,8 @@ export class Store {
 
   private topicOwner(input: InputRecord): InputRecord | null {
     if (!input.target || input.target === "main") return null;
-    let source: InputRecord | null = input;
-    while (source && !isRetiredScopeInput(source.id)) {
-      if (this.getMeta(`user-source:${source.id}`) === "true") {
-        return this.getMeta(`topic-owner:${source.id}`) === input.target ? source : null;
-      }
-      const linked: string | null = this.getMeta(`handoff-source:${source.id}`);
-      source = linked ? this.input(linked) : null;
-    }
-    return null;
+    const owner = this.followOwner(input, "handoff");
+    return owner && this.getMeta(`topic-owner:${owner.id}`) === input.target ? owner : null;
   }
 
   /** Exact original owner and authorized delivery route for a topic-owned lane input. */
@@ -489,8 +469,7 @@ export class Store {
     const source = topic?.source ?? (linked === null ? null : this.input(linked));
     if (!input || !source || !lane) return null;
     const placement = workerPlacementDirectiveKind(source.text);
-    if (this.getMeta(`user-source:${source.id}`) !== "true" || !isOriginalAttachmentMessage(source)
-      || source.state === "cancelled" || source.state === "uncertain") return null;
+    if (!hasUserSource(this, source.id) || !isOriginalAttachmentMessage(source) || cancelledOrUncertain(source)) return null;
 
     const destination = topic?.route ?? lane.route;
     const sourceKey = routeKey(source.route);
@@ -530,7 +509,7 @@ export class Store {
 
   /** A timely owner choice or stop on the original route is durably admitted by Gateway and still awaiting its head receipt. */
   hasPendingTopicChoice(input: InputRecord, deadline: number): boolean {
-    const { platform, accountId, authorityId, guildId, channelId, threadId } = input.route;
+    const { platform, accountId, guildId, channelId, threadId } = input.route;
     if (threadId === null || platform !== "slack" && (platform !== "discord" || guildId === null)) return false;
     // An input already ACKed to Gateway but still awaiting deferred topic routing
     // has no head receipt yet either; it fences the choice like a pending ledger row.
@@ -543,17 +522,8 @@ export class Store {
     // The Gateway pending index skips delivered history, including terminal rejections.
     // Unresolved rows stay pending. The durable insert, not its wall-clock timestamp,
     // fences a timely-authored choice even when transport-delayed.
-    const rows = ledger ? this.db.query<DeferredChoiceRow, [number, number, string, string, string, string, string | null, string, string]>(`
-      SELECT json_extract(data, '$.input.id') AS id,
-             json_extract(data, '$.input.text') AS text,
-             json_extract(data, '$.input.routingText') AS routingText,
-             json_type(data, '$.input.slackVerifiedRoutingBody') IS 'true' AS verifiedSlackBody,
-             json_extract(data, '$.input.messageId') AS messageId,
-             json_extract(data, '$.input.reply.messageId') AS replyId,
-             json_extract(data, '$.input.receivedAt') AS authoredAt,
-             coalesce(json_extract(data, '$.input.unresolvedReply'), 0)
-               OR json_type(data, '$.input.attachments') IS NOT 'array'
-               OR json_array_length(data, '$.input.attachments') > 0 AS attached
+    const rows = ledger ? this.db.query<DeferredChoiceRow, [number, number, string, ...RouteBindings]>(`
+      SELECT ${choiceColumns("gateway_events")}
       FROM gateway_events INDEXED BY gateway_events_pending WHERE delivered_at IS NULL
         AND json_extract(data, '$.kind') = 'message'
         AND json_type(data, '$.input.pickerSelection') IS NULL
@@ -563,14 +533,9 @@ export class Store {
           OR json_extract(data, '$.input.route.platform') = 'slack' AND json_type(data, '$.input.receivedAt') = 'real')
         AND json_extract(data, '$.input.receivedAt') BETWEEN ? AND ?
         AND json_extract(data, '$.input.id') <> ?
-        AND json_extract(data, '$.input.route.platform') = ?
-        AND json_extract(data, '$.input.route.accountId') = ?
-        AND json_extract(data, '$.input.route.authorityId') = ?
-        AND json_extract(data, '$.input.route.guildId') IS ?
-        AND json_extract(data, '$.input.route.channelId') = ?
-        AND json_extract(data, '$.input.route.threadId') = ?
+        AND ${physicalScope("gateway_events")}
     `) : null;
-    const pending = rows?.iterate(input.receivedAt, deadline, input.id, platform, accountId, authorityId, guildId, channelId, threadId) ?? [];
+    const pending = rows?.iterate(input.receivedAt, deadline, input.id, ...routeBindings(input.route)) ?? [];
     for (const candidates of [deferred, pending]) {
       for (const row of candidates) {
         const scope = platform === "slack" ? `${accountId}:${channelId}` : accountId;
@@ -740,18 +705,14 @@ export class Store {
 
   /** The first authorized revision on the physical route, even after settlement. */
   firstAdmittedMessage(route: Route, messageId: string): InputRecord | null {
-    const row = this.db.query<InputRow, [string, string, string, string, string | null, string | null, string]>(
-      `SELECT inputs.* ${ADMITTED_MESSAGE_SCOPE}
-        AND json_extract(inputs.data, '$.messageId') = ?
-        ORDER BY inputs.sequence LIMIT 1`,
-    ).get(route.platform, route.channelId, route.accountId, route.authorityId, route.guildId, route.threadId, messageId);
+    const row = this.db.query<InputRow, [...RouteBindings, string]>(`${ADMITTED_REVISIONS} LIMIT 1`)
+      .get(...routeBindings(route), messageId);
     return row ? toInput(row) : null;
   }
 
   private admittedMessageRevisions(route: Route, messageId: string): InputRecord[] {
-    return this.db.query<InputRow, [string, string, string, string, string | null, string | null, string]>(
-      `SELECT inputs.* ${ADMITTED_MESSAGE_SCOPE} AND json_extract(inputs.data, '$.messageId') = ? ORDER BY inputs.sequence`,
-    ).all(route.platform, route.channelId, route.accountId, route.authorityId, route.guildId, route.threadId, messageId).map(toInput);
+    return this.db.query<InputRow, [...RouteBindings, string]>(ADMITTED_REVISIONS)
+      .all(...routeBindings(route), messageId).map(toInput);
   }
 
   matchesReplyAttachmentRoute(original: InputRecord, route: Route): boolean {
@@ -786,11 +747,11 @@ export class Store {
     // not proof: it may belong to another logical topic or a later admission.
     const cursor = this.getMeta(`cursor:${physicalRouteKey(route)}`);
     if (cursor === messageId && this.getMeta(`topic-revision:${source.id}`) === null) return false;
-    const rows = this.db.query<{ messageId: string }, [string, string, string, string, string | null, string | null, string | null, string]>(
+    const rows = this.db.query<{ messageId: string }, [...RouteBindings, string | null, string]>(
       `SELECT json_extract(inputs.data, '$.messageId') AS messageId ${ADMITTED_MESSAGE_SCOPE}
         AND json_extract(inputs.data, '$.route.topicId') IS ? AND inputs.sequence < (SELECT sequence FROM inputs WHERE id = ?)
         ORDER BY inputs.sequence DESC`,
-    ).iterate(route.platform, route.channelId, route.accountId, route.authorityId, route.guildId, route.threadId, route.topicId ?? null, source.id);
+    ).iterate(...routeBindings(route), route.topicId ?? null, source.id);
     for (const earlier of rows) {
       const order = compareMessageIds(route.platform, earlier.messageId, messageId);
       if (order === 1 || order === 0) return true;
@@ -942,7 +903,7 @@ export class Store {
     const handoff = this.input(`handoff:${sourceId}:lane`);
     if (!handoff && this.getMeta(`handoff-intent:${sourceId}`) === null) return null;
     const lane = handoff?.target ? this.lane(handoff.target) : null;
-    if (!lane || !handoff || this.getMeta(`user-source:${origin.id}`) !== "true" || !this.confirmedOpening(origin, handoff, lane)
+    if (!lane || !handoff || !hasUserSource(this, origin.id) || !this.confirmedOpening(origin, handoff, lane)
       || (lane.route.topicId ? physicalRouteKey(origin.route) !== physicalRouteKey(lane.route)
         : physicalRouteKey({ ...origin.route, threadId: null }) !== physicalRouteKey({ ...lane.route, threadId: null }))) return "unverified";
     return lane;
@@ -964,10 +925,10 @@ export class Store {
   }
 
   *admittedMessageIds(route: Route): Iterable<string> {
-    const rows = this.db.query<{ messageId: string }, [string, string, string, string, string | null, string | null]>(
+    const rows = this.db.query<{ messageId: string }, RouteBindings>(
       `SELECT json_extract(inputs.data, '$.messageId') AS messageId ${ADMITTED_MESSAGE_SCOPE}
         ORDER BY inputs.sequence`,
-    ).iterate(route.platform, route.channelId, route.accountId, route.authorityId, route.guildId, route.threadId);
+    ).iterate(...routeBindings(route));
     for (const { messageId } of rows) yield messageId;
   }
 
@@ -1001,7 +962,7 @@ export class Store {
       if (lane && (lane.generation !== generation || lane.workState !== "open")) return false;
       if (!this.db.query(`UPDATE inputs SET state = 'submitted', request_id = ?, generation = ?
         WHERE id = ? AND state = 'pending'`).run(requestId, generation, id).changes) return false;
-      if (input.target === "main" && steeringOwner && steeringOwner !== id && this.getMeta(`user-source:${id}`) === "true")
+      if (input.target === "main" && steeringOwner && steeringOwner !== id && hasUserSource(this, id))
         recordCronSteer(this, steeringOwner, input);
       // Recovery must see the native owner and its submitted request together.
       for (const [key, value] of Object.entries(metadata)) this.setMeta(key, value);
@@ -1046,7 +1007,7 @@ export class Store {
       if (scheduled) {
         const source = this.input(sourceId);
         this.checkTarget(target, input.route);
-        if (source?.state !== "submitted" || source.target !== "main" || this.getMeta(`user-source:${sourceId}`) !== "true"
+        if (source?.state !== "submitted" || source.target !== "main" || !hasUserSource(this, sourceId)
           || routeKey(source.route) !== routeKey(input.route) || input.id !== `resume:${sourceId}:${target}`
           || !owner.goalId || this.requireLane(target).sessionFile !== owner.sessionFile)
           throw new Error("Scheduled goal resume requires the original owner and native session");
@@ -1072,7 +1033,7 @@ export class Store {
       || isRetiredScopeInput(input.id) || this.laneRecoveryObsolete(input.id)) return null;
     const sourceId = this.getMeta(`handoff-source:${input.id}`);
     const source = sourceId ? this.input(sourceId) : input;
-    if (!source || isRetiredScopeInput(source.id) || source.state === "cancelled" || source.state === "uncertain") return null;
+    if (!source || isRetiredScopeInput(source.id) || cancelledOrUncertain(source)) return null;
     if (input.target === "main") {
       const parent = this.getMeta(`progress-source:${input.id}`);
       return (!parent || this.progressOwner(JSON.parse(parent)))
@@ -1160,7 +1121,7 @@ export class Store {
       const { input, lane } = owner;
       if (unattendedSource(this, input)) return false; // Static review has one final answer, not a HEAD progress prompt.
       const opening = agyOpening && !lane && input.route.platform === "discord"
-        && input.discordPeerBotId === undefined && this.getMeta(`user-source:${id}`) === "true" && this.getMeta(`agy:request:${id}`) !== null;
+        && input.discordPeerBotId === undefined && hasUserSource(this, id) && this.getMeta(`agy:request:${id}`) !== null;
       const receiptId = `progress:${id}:${opening ? "agy-opening" : eventId}`;
       const seen = `progress-seen:${receiptId}`;
       if (this.getMeta(seen)) return false;
@@ -1179,15 +1140,13 @@ export class Store {
       }
       const topic = this.topicDelivery(id);
       const source = topic?.source ?? owner.source;
-      if (source.state === "cancelled" || source.state === "uncertain") return false;
+      if (cancelledOrUncertain(source)) return false;
       const pendingKey = `progress-pending:${id}`;
       const previous = this.getMeta(pendingKey);
       if (previous) this.db.query("UPDATE inputs SET state = 'cancelled' WHERE id = ? AND state = 'pending'").run(previous);
       this.receive({
-        id: receiptId, route: topic?.route ?? this.laneReplyRoute(input, source), messageId: source.messageId,
+        id: receiptId, route: topic?.route ?? this.laneReplyRoute(input, source), ...sourceMessageIds(source),
         receivedAt: source.receivedAt, attachments: [],
-        ...(source.interactionId === undefined ? {} : { interactionId: source.interactionId }),
-        ...(source.invocationId === undefined ? {} : { invocationId: source.invocationId }),
         text: [
           `Internal lane progress (nonterminal): ${lane.id}; sourceId: ${source.id}; laneInputId: ${id}.`,
           `Native session reference: ${JSON.stringify({ sessionId, sessionFile: lane.sessionFile, generation, requestId: input.requestId })}`,
@@ -1332,9 +1291,9 @@ export class Store {
         const topic = this.topicDelivery(id);
         const linked = topic ? null : this.getMeta(`handoff-source:${id}`);
         const source = topic?.source ?? (linked ? this.requireInput(linked) : input);
-        const replyOpen = source.id === id || source.state !== "cancelled" && source.state !== "uncertain";
+        const replyOpen = source.id === id || !cancelledOrUncertain(source);
         const owner = laneFailure === "recover" && input.requestId ? this.ownerSource(source.id) : null;
-        const recoveryOwner = owner && owner.id !== id && owner.state !== "cancelled" && owner.state !== "uncertain" ? owner : null;
+        const recoveryOwner = owner && owner.id !== id && !cancelledOrUncertain(owner) ? owner : null;
         if (newQuota) {
           this.setMeta(quotaKey, "true");
           this.setMeta(`lane-quota-hold:${lane.id}`, id);
@@ -1349,14 +1308,12 @@ export class Store {
             this.queueOutput({ id: output.id, text: output.text, sourceId, route });
           }
         } else if (laneFailure === undefined && replyOpen || laneFailure === "recover" && replyOpen && !quotaRecorded
-          && (!owner || owner.state !== "cancelled" && owner.state !== "uncertain")) {
+          && (!owner || !cancelledOrUncertain(owner))) {
           const receiptId = input.state === "uncertain" ? `${reportId}:${state}` : reportId;
           this.receive({
             id: receiptId,
             route: topic?.route ?? this.laneReplyRoute(input, source),
-            messageId: source.messageId, receivedAt: source.receivedAt, attachments: [],
-            ...(source.interactionId === undefined ? {} : { interactionId: source.interactionId }),
-            ...(source.invocationId === undefined ? {} : { invocationId: source.invocationId }),
+            ...sourceMessageIds(source), receivedAt: source.receivedAt, attachments: [],
             text: [
               `Internal lane report: ${lane.id}; sourceId: ${source.id}; laneInputId: ${id}; native outcome: ${state}.`,
               `Native session reference: ${JSON.stringify({ sessionId: lane.sessionId, sessionFile: lane.sessionFile, generation: input.generation, requestId: input.requestId })}`,
@@ -1401,7 +1358,7 @@ export class Store {
         }
       }
       this.db.query("UPDATE inputs SET state = ? WHERE id = ?").run(state, id);
-      if (state === "cancelled" && input.target === "main" && this.getMeta(`user-source:${id}`) === "true") {
+      if (state === "cancelled" && input.target === "main" && hasUserSource(this, id)) {
         const turn = this.input(`queue-turn:${id}`);
         if (turn?.state === "pending" && this.disposition.deferredSource(turn)?.id === id) this.settle(turn.id, "cancelled");
       }
@@ -1420,15 +1377,13 @@ export class Store {
       if (advanced) this.setMeta("agy:memory:latest", id);
       if (headModel && state === "done" && input.state === "submitted" && input.target === "main") {
         const source = this.requireInput(headModel.sourceId);
-        if (source.state !== "done" || this.getMeta(`user-source:${source.id}`) !== "true"
+        if (source.state !== "done" || !hasUserSource(this, source.id)
           || this.getMeta(`steering-owner:${source.id}`) !== input.id) {
           throw new Error("Deferred HEAD model change lacks a completed original request");
         }
         const controlId = `head-model:${source.id}`;
         this.receive({
-          id: controlId, route: source.route, messageId: source.messageId, receivedAt: source.receivedAt, attachments: [],
-          ...(source.interactionId === undefined ? {} : { interactionId: source.interactionId }),
-          ...(source.invocationId === undefined ? {} : { invocationId: source.invocationId }),
+          id: controlId, route: source.route, ...sourceMessageIds(source), receivedAt: source.receivedAt, attachments: [],
           text: laneModelArgument(headModel.model),
         }, "main", { [HEAD_MODEL_CONTROL]: controlId, [`activity-source:${controlId}`]: source.id });
       }
@@ -1456,7 +1411,7 @@ export class Store {
       const input = this.input(inputId);
       if (!sessionId || sessionId === previous.sessionId || input?.target !== "main" || input.state !== "submitted"
         || !input.requestId?.startsWith("sg-reset-") || input.generation !== previous.generation
-        || this.getMeta(`user-source:${inputId}`) !== "true" || this.getMeta("gateway:operator-stop") !== operatorStop
+        || !hasUserSource(this, inputId) || this.getMeta("gateway:operator-stop") !== operatorStop
         || this.getMeta("head:engine") !== "agy" || this.getMeta("main:sessionId") !== previous.sessionId
         || this.getMeta("head:agy:sessionId") !== previous.sessionId || Number(this.getMeta("main:generation") ?? "0") !== previous.generation
         || this.getMeta("head:restart-fence") || this.getMeta("agy:config-hold:main") || this.hasInput("main", "uncertain")
@@ -1478,7 +1433,7 @@ export class Store {
   settleCronControl(inputId: string, update: CronUpdate): boolean {
     return this.db.transaction(() => {
       const control = this.input(inputId);
-      if (control?.state !== "pending" || control.target !== "main" || this.getMeta(`user-source:${inputId}`) !== "true") return false;
+      if (control?.state !== "pending" || control.target !== "main" || !hasUserSource(this, inputId)) return false;
       this.applyCronUpdate(update);
       return this.settle(inputId, update.state ?? "done", { id: `${inputId}:head-control`, text: update.text });
     }).immediate();
@@ -1564,7 +1519,7 @@ export class Store {
     if (handoffReply === null && !opening) return null;
     const { route } = input;
     const fromExactParent = input.target && source.target === "main" && !source.pickerSelection
-      && this.getMeta(`handoff-source:${input.id}`) === source.id && this.getMeta(`user-source:${source.id}`) === "true"
+      && this.getMeta(`handoff-source:${input.id}`) === source.id && hasUserSource(this, source.id)
       && (route.platform === "discord" && route.guildId || route.platform === "slack") && route.threadId && route.topicId === undefined
       && routeKey({ ...route, threadId: null }) === routeKey(source.route) && this.laneForRoute(route)?.id === input.target;
     if (handoffReply !== null) {
@@ -1714,14 +1669,9 @@ export class Store {
       const marker = `head:hold-notice:${blockerId}`;
       if (this.getMeta(marker)) return false;
       const existing = this.output(output.id);
-      if (existing) {
-        if (existing.sourceId !== output.sourceId || routeKey(existing.route) !== routeKey(output.route)) {
-          throw new Error(`Output identity conflict: ${output.id}`);
-        }
-        this.setMeta(marker, output.sourceId);
-        return existing.state === "pending";
-      }
-      const queued = this.queueOutput(output);
+      if (existing && (existing.sourceId !== output.sourceId || routeKey(existing.route) !== routeKey(output.route)))
+        throw new Error(`Output identity conflict: ${output.id}`);
+      const queued = existing ? existing.state === "pending" : this.queueOutput(output);
       this.setMeta(marker, output.sourceId);
       return queued;
     }).immediate();
@@ -1982,7 +1932,7 @@ export class Store {
       if (scheduled) {
         const [jobId] = sourceId.slice(CRON_RUN_PREFIX.length).split(":", 1);
         if (agy || lane.remote || !sourceId.startsWith(CRON_RUN_PREFIX) || !jobId
-          || cronLaneId(jobId) !== lane.id || this.getMeta(`user-source:${sourceId}`) === "true") {
+          || cronLaneId(jobId) !== lane.id || hasUserSource(this, sourceId)) {
           throw new Error("Invalid cron lane ownership");
         }
       }
@@ -2110,7 +2060,7 @@ export class Store {
         const source = this.input(pickerRestoreSourceId);
         const selected = source && this.sentLaneModelPicker(source);
         if (!source || !selected || source.target !== "main" || source.state !== "submitted"
-          || this.getMeta(`user-source:${source.id}`) !== "true" || this.getMeta(restoreKey) !== null
+          || !hasUserSource(this, source.id) || this.getMeta(restoreKey) !== null
           || !lane.sessionId || selected.chosen.sessionId !== lane.sessionId
           || selected.chosen.id !== id || selected.chosen.generation !== lane.generation) {
           throw new Error("Model picker restore requires the original submitted card and its exact lane session");
@@ -2180,7 +2130,7 @@ export class Store {
       if (operatorSourceId !== undefined) {
         const source = this.input(operatorSourceId);
         if (!source || source.target !== "main" || source.state !== "submitted"
-          || this.getMeta(`user-source:${source.id}`) !== "true") {
+          || !hasUserSource(this, source.id)) {
           throw new Error("Operator lane model selection requires a submitted owner command receipt");
         }
         if (source.pickerSelection) {
@@ -2469,7 +2419,7 @@ export class Store {
 
   private isScopedSlackPlainPost(output: OutputRecord, source: InputRecord): boolean {
     if (output.id === `${source.id}:workspace`) {
-      return source.state === "pending" && source.target === null && this.getMeta(`user-source:${source.id}`) === "true";
+      return source.state === "pending" && source.target === null && hasUserSource(this, source.id);
     }
     if (output.id !== `${source.id}:restart-ack`) {
       return source.state === "pending" && this.getMeta(`kickoff-output:${source.id}`) === output.id
@@ -2477,7 +2427,7 @@ export class Store {
           WHERE source_id = ? AND lane_id = ? AND lanes.route_key = ?`).get(source.id, source.target, routeKey(source.route)) !== null;
     }
     if (source.state !== "done" || source.target !== "main" || source.pickerSelection
-      || this.getMeta(`user-source:${source.id}`) !== "true" || this.getMeta(`handoff-source:${source.id}`) !== null) return false;
+      || !hasUserSource(this, source.id) || this.getMeta(`handoff-source:${source.id}`) !== null) return false;
     // This proof only confirms the original acknowledgement. The restart
     // coordinator still owns checkpoint, native ownership and handoff checks.
     const saved = this.db.query<{ value: string }, [string]>(`SELECT value FROM metadata

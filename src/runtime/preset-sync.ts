@@ -58,8 +58,6 @@ export class PresetRoleSync {
     await this.presetSync;
   }
 
-  tick(): void { this.observe(); }
-
   stop(): void {
     this.stopped = true;
     this.clearPresetSyncRetry();

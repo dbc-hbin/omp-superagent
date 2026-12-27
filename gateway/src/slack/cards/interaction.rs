@@ -25,28 +25,23 @@ enum Step {
 }
 
 impl<'a> Callback<'a> {
-    fn parse(body: &'a Value) -> Option<Self> {
+    fn parse(body: &'a Value) -> Option<(Self, &'a str)> {
         match body["type"].as_str()? {
             "block_actions" => {
                 let [action] = body["actions"].as_array()?.as_slice() else {
                     return None;
                 };
-                action.is_object().then_some(Self::Block(action))
+                Some((Self::Block(action), action["action_id"].as_str()?))
             }
-            "view_submission" => body["view"]
-                .is_object()
-                .then_some(Self::Submit(&body["view"])),
-            "view_closed" => body["view"]
-                .is_object()
-                .then_some(Self::Close(&body["view"])),
+            "view_submission" => {
+                let view = &body["view"];
+                Some((Self::Submit(view), view["callback_id"].as_str()?))
+            }
+            "view_closed" => {
+                let view = &body["view"];
+                Some((Self::Close(view), view["callback_id"].as_str()?))
+            }
             _ => None,
-        }
-    }
-
-    fn control(&self) -> Option<&'a str> {
-        match self {
-            Self::Block(action) => action["action_id"].as_str(),
-            Self::Submit(view) | Self::Close(view) => view["callback_id"].as_str(),
         }
     }
 
@@ -67,8 +62,7 @@ impl<'a> Callback<'a> {
 
 impl Inner {
     pub(in crate::slack) async fn interaction_key(&self, body: &Value) -> Option<String> {
-        let callback = Callback::parse(body)?;
-        let control = callback.control()?;
+        let (callback, control) = Callback::parse(body)?;
         if matches!(callback, Callback::Block(_)) && control.starts_with(PREFIX) {
             return picker_key(body);
         }
@@ -87,16 +81,13 @@ impl Inner {
             || !same_optional(&body["user"], "team_id", &self.team)
             || !same_optional(body, "api_app_id", &identity.app_id)
             || !same_optional(body, "app_id", &identity.app_id)
-            || body["channel"]["id"].as_str().is_some_and(|channel| {
-                self.ctx.group_room(Some(&self.team), channel).is_some()
-            })
+            || body["channel"]["id"]
+                .as_str()
+                .is_some_and(|channel| self.ctx.group_room(Some(&self.team), channel).is_some())
         {
             return ack.send(None).await;
         }
-        let Some(callback) = Callback::parse(body) else {
-            return ack.send(None).await;
-        };
-        let Some(control) = callback.control() else {
+        let Some((callback, control)) = Callback::parse(body) else {
             return ack.send(None).await;
         };
         if let Callback::Block(action) = callback
@@ -118,7 +109,11 @@ impl Inner {
             return ack.send(None).await;
         };
         let route = &pending.approval.route;
-        if self.ctx.group_room(route.guild_id.as_deref(), &route.channel_id).is_some() {
+        if self
+            .ctx
+            .group_room(route.guild_id.as_deref(), &route.channel_id)
+            .is_some()
+        {
             return ack.send(None).await;
         }
         let identity = callback.identity(control, &ack.id);
@@ -154,13 +149,10 @@ impl Inner {
                 Ok(())
             }
             Step::Finish(response) => {
-                let result = self.finish_card(pending, identity, response).await;
-                if result.is_ok() {
-                    self.cards.unregister(token).await;
-                    *pending_slot = None;
-                    ack.send(None).await?;
-                }
-                result
+                self.finish_card(pending, identity, response).await?;
+                self.cards.unregister(token).await;
+                *pending_slot = None;
+                ack.send(None).await
             }
         }
     }
@@ -269,19 +261,11 @@ impl Pending {
                 }))
             }
             (Dialog::Select(select), Callback::Block(value), "select") => {
-                let options = selection(
-                    value,
-                    select.options.iter().map(String::as_str).collect(),
-                    false,
-                )?;
-                let [value] = options.as_slice() else {
-                    return Err(EffectError::rejected(
-                        "Slack select requires one original option",
-                    ));
-                };
-                Ok(Step::Finish(Response::Value {
-                    value: value.clone(),
-                }))
+                let options = selection(value, false, |index| select.options.get(index))?;
+                let [value]: [String; 1] = options.try_into().map_err(|_| {
+                    EffectError::rejected("Slack select requires one original option")
+                })?;
+                Ok(Step::Finish(Response::Value { value }))
             }
             (Dialog::Input(_) | Dialog::Editor(_), Callback::Block(_), "open") => {
                 Ok(Step::OpenModal("value".into()))
@@ -320,15 +304,9 @@ impl Pending {
                 return Ok(Step::OpenModal(format!("custom-{}", self.question)));
             }
             (Callback::Block(value), "choose") => {
-                self.selected = selection(
-                    value,
-                    question
-                        .options
-                        .iter()
-                        .map(|choice| choice.label.as_str())
-                        .collect(),
-                    question.multi,
-                )?;
+                self.selected = selection(value, question.multi, |index| {
+                    question.options.get(index).map(|choice| &choice.label)
+                })?;
                 if !question.multi && !self.selected.is_empty() {
                     self.custom_input = None;
                 }
@@ -347,8 +325,10 @@ impl Pending {
                     selected_options: self.selected.clone(),
                     custom_input: self.custom_input.clone(),
                 };
-                if self.approval.decision.is_some() {
-                    question.validate_answer(&answer)?;
+                if self.approval.decision.is_some() && !question.matches_answer(&answer) {
+                    return Err(EffectError::rejected(
+                        "Decision response does not match its original question and choices",
+                    ));
                 }
                 self.answers.push(answer);
                 if self.question + 1 == questions.len() {

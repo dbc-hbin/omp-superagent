@@ -22,22 +22,77 @@ use crate::{
     picker::{Pickers, Selection},
     slack::Slack,
     store::{
-        DiscordIntake, DiscordSourceReceipt, Store,
+        DiscordIntake, DiscordSourceReceipt, PHYSICAL_ROUTE_FIELDS, Store,
         discord_presence::{OPERATION as PRESENCE, PresenceStore},
     },
     telegram::Telegram,
 };
 
-/// Retains the token on existing cards by encoding the route key as a JSON string.
-pub(crate) fn approval_token(
-    id: &str,
+/// Slack and Kakao require both nullable fields to be present on the wire.
+#[derive(Clone, Debug, serde::Deserialize, Eq, Hash, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase", bound(deserialize = "Thread: serde::Deserialize<'de>"))]
+pub(crate) struct Route<Thread> {
+    pub platform: String,
+    pub account_id: String,
+    pub authority_id: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub guild_id: Option<String>,
+    pub channel_id: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub thread_id: Option<Thread>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MessageRef<R, Id> {
+    pub route: R,
+    pub message_id: Id,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Activity {
+    Received,
+    Thinking,
+    Idle,
+}
+
+/// The route and its nullable receipt are decoded by the original messenger.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Approval<R, Receipt = Option<String>, State = String, Decision = Value> {
+    pub id: String,
+    target: String,
     generation: u64,
-    target: &str,
-    request_id: &str,
-    route_key: &str,
-) -> String {
-    let identity = json!([id, generation, target, request_id, route_key]).to_string();
-    format!("{:.24x}", Sha256::digest(identity.as_bytes()))
+    request_id: String,
+    pub route: R,
+    pub request: Value,
+    pub state: State,
+    pub remote_id: Receipt,
+    pub decision: Option<Decision>,
+    pub owner_context: Option<String>,
+}
+
+/// Match the durable TypeScript key: six physical fields and an optional topic.
+pub(crate) fn route_key(route: &impl serde::Serialize) -> String {
+    let mut route = json!(route);
+    let mut fields = Vec::from(PHYSICAL_ROUTE_FIELDS.map(|name| route[name].take()));
+    if let Some(topic) = route.get_mut("topicId") {
+        fields.push(topic.take());
+    }
+    Value::Array(fields).to_string()
+}
+
+impl<R: serde::Serialize, M, S, D> Approval<R, M, S, D> {
+    pub(crate) fn token(&self) -> String {
+        // Existing cards encode the route key as a JSON string, not a nested array.
+        let identity = json!([
+            self.id, self.generation, self.target, self.request_id, route_key(&self.route)
+        ]);
+        format!("{:.24x}", Sha256::digest(identity.to_string().as_bytes()))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -238,13 +293,15 @@ impl Context {
     pub(crate) fn discord_presence(&self) -> PresenceStore<'_> {
         PresenceStore(&self.store)
     }
-    pub(crate) fn discord_admitted_input(&self, input: &Value, confirmation: bool) -> Result<DiscordSourceReceipt> {
+    fn check_source_route(&self, input: &Value, platform: &str, label: &str) -> Result<()> {
         let route = &input["route"];
-        ensure!(
-            self.platform == "discord" && route["platform"] == self.platform,
-            "Discord source crossed platform boundary"
-        );
+        ensure!(self.platform == platform && route["platform"] == self.platform,
+            "{label} source crossed platform boundary");
         self.rooms.owner_route(route)?;
+        Ok(())
+    }
+    pub(crate) fn discord_admitted_input(&self, input: &Value, confirmation: bool) -> Result<DiscordSourceReceipt> {
+        self.check_source_route(input, "discord", "Discord")?;
         self.store.discord_admitted_input(input, confirmation)
     }
     pub(crate) fn telegram_admitted_input(
@@ -253,12 +310,7 @@ impl Context {
         addressed_elsewhere: bool,
         legacy: Option<(&str, &str)>,
     ) -> Result<bool> {
-        let route = &event["input"]["route"];
-        ensure!(
-            self.platform == "telegram" && route["platform"] == self.platform,
-            "Telegram source crossed platform boundary"
-        );
-        self.rooms.owner_route(route)?;
+        self.check_source_route(&event["input"], "telegram", "Telegram")?;
         self.store.telegram_admitted_input(event, addressed_elsewhere, legacy)
     }
     pub(crate) fn insert_meta_if_absent<'a>(
@@ -330,12 +382,7 @@ impl Context {
     }
 
     pub(crate) fn slack_admitted_input(&self, input: &Value, legacy: Option<&Value>) -> Result<Option<Value>> {
-        let route = &input["route"];
-        ensure!(
-            self.platform == "slack" && route["platform"] == self.platform,
-            "Slack source crossed platform boundary"
-        );
-        self.rooms.owner_route(route)?;
+        self.check_source_route(input, "slack", "Slack")?;
         self.store.slack_admitted_input(input, legacy)
     }
 

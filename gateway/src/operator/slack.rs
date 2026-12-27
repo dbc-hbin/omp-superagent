@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use self::api::{CommandsGrant, Slack, commands_grant};
 use self::manifest::Manifest;
 use super::{Api, redact};
-use crate::commands::slack_catalog as catalog;
+use crate::commands::SLACK;
 
 const INSPECTION: &str = "Slack command inspection failed: configured workspace, bot/app identity, Socket Mode, or manifest export could not be verified. No mutation was attempted; raw API details suppressed. No automatic retry was attempted.";
 const VALIDATION: &str = "Slack manifest validation failed. No mutation was attempted; raw API details suppressed. The explicit configuration credential needs app_configurations:write. No automatic retry was attempted.";
@@ -49,10 +49,7 @@ fn redact_report(value: &mut Value, secrets: &[&str]) {
     }
 }
 
-pub(super) async fn run(op: &str, req: &Value, api: &Api) -> Result<Value, &'static str> {
-    if op != "slack-commands" {
-        return Err("Unsupported Slack operator operation");
-    }
+pub(super) async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
     let Request { team_id, apply } =
         Request::deserialize(req).map_err(|_| "Invalid Slack command registration request")?;
     let team =
@@ -91,7 +88,7 @@ pub(super) async fn run(op: &str, req: &Value, api: &Api) -> Result<Value, &'sta
         .or_else(|| commands_grant(&details))
         .unwrap_or(CommandsGrant::Unknown);
     let current = slack.export(app).await.map_err(|()| INSPECTION)?;
-    let planned_commands: Vec<Value> = catalog()
+    let planned_commands: Vec<Value> = SLACK
         .iter()
         .map(|command| {
             let mut value = json!({

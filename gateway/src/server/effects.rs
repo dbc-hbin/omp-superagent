@@ -1,11 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use anyhow::{Context, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::oneshot;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use super::{
@@ -32,18 +31,14 @@ impl Hub {
         self: &Arc<Self>,
         mut data: Map<String, Value>,
     ) -> WireResult<Value> {
-        let (id, operation, mut args) = match (
-            data.remove("id"),
-            data.remove("operation"),
-            data.remove("args"),
-        ) {
-            (Some(Value::String(id)), Some(Value::String(operation)), Some(Value::Array(args)))
-                if effect_id(&id) =>
-            {
-                (id, operation, args)
-            }
-            _ => return Err(rejected("Invalid Gateway effect")),
+        let (Some(Value::String(id)), Some(Value::String(operation)), Some(Value::Array(mut args))) =
+            (data.remove("id"), data.remove("operation"), data.remove("args"))
+        else {
+            return Err(rejected("Invalid Gateway effect"));
         };
+        if !effect_id(&id) {
+            return Err(rejected("Invalid Gateway effect"));
+        }
         let allowed = match operation.as_str() {
             "send"
             | "sendGroup"
@@ -95,21 +90,18 @@ impl Hub {
         {
             return Ok(result);
         }
-        let (send, result) = oneshot::channel();
         let hub = Arc::clone(self);
         // An HTTP cancellation is not permission to cancel a remote mutation
         // after its attempt has been journaled. Shutdown drains this task too.
-        drop(self.effects.spawn(async move {
-            let dispatched = match group_output {
-                Some(output) => hub.adapters.send_group(output).await,
-                None if presence => hub
-                    .adapters
-                    .messenger_presence(&id, &args[0])
-                    .await,
-                None => match attachment {
-                    Some(attempt) => hub.dispatch_result_attachment(&args[0], attempt.payload).await,
-                    None => hub.dispatch_effect(&operation, &args).await,
-                },
+        let result = self.effects.spawn(async move {
+            let dispatched = if let Some(output) = group_output {
+                hub.adapters.send_group(output).await
+            } else if presence {
+                hub.adapters.messenger_presence(&id, &args[0]).await
+            } else if let Some(attempt) = attachment {
+                hub.dispatch_result_attachment(&args[0], attempt.payload).await
+            } else {
+                hub.dispatch_effect(&operation, &args).await
             };
             let result = match dispatched {
                 Ok(value)
@@ -121,13 +113,11 @@ impl Hub {
                 Ok(value) => json!({"ok": true, "value": value}),
                 Err(fault) => fault.into_json(),
             };
-            let receipt = if presence {
-                Ok(result)
-            } else {
-                hub.store.finish_effect(&id, &result).map(|()| result)
-            };
-            drop(send.send(receipt));
-        }));
+            if !presence {
+                hub.store.finish_effect(&id, &result)?;
+            }
+            anyhow::Ok(result)
+        });
         Ok(result.await.map_err(anyhow::Error::from)??)
     }
 
@@ -136,7 +126,7 @@ impl Hub {
     pub(super) async fn send_repair_receipt(self: &Arc<Self>, input: &Value, text: &str) -> anyhow::Result<()> {
         let deadline = Instant::now() + DELIVERY_LIMIT;
         let route = &input["route"];
-        timeout(Duration::from_secs(10), self.adapters.effect("assertRoute", std::slice::from_ref(route))).await??;
+        self.verify_repair_route(route).await?;
         let id = Uuid::new_v4().to_string();
         let mut output = json!({"id":format!("repair:{id}"),"sourceId":input["id"],"route":route,"text":text});
         if route["platform"] == "discord" && input["messageId"].is_string() {
@@ -144,11 +134,10 @@ impl Hub {
         }
         validate_reply(&output).map_err(|_| anyhow::anyhow!("Invalid repair receipt destination"))?;
         self.store.begin_repair_effect(&id, input, &output)?;
-        let (send, receipt) = oneshot::channel();
         let hub = Arc::clone(self);
         // A timed-out workflow cannot authorize recovery. Still finish the
         // recorded attempt once; never post it a second time to obtain proof.
-        drop(self.effects.spawn(async move {
+        let receipt = self.effects.spawn(async move {
             let delivered = if Instant::now() >= deadline {
                 Err(EffectError::rejected("Repair receipt deadline expired before sending"))
             } else {
@@ -164,8 +153,8 @@ impl Hub {
                 Ok(value) => json!({"ok":true,"value":value}),
                 Err(error) => error.into_json(),
             };
-            drop(send.send(hub.store.finish_effect(&id, &result).map(|()| result)));
-        }));
+            hub.store.finish_effect(&id, &result).map(|()| result)
+        });
         let receipt = timeout_at(deadline, receipt).await
             .context("Repair session delivery did not arrive before its deadline")?
             .context("Repair session delivery was not confirmed")??;

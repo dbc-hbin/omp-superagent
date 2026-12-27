@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::Duration;
 
@@ -22,6 +21,7 @@ use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 use super::*;
 use crate::{
     adapter::Hub,
+    fixtures::Temp,
     store::{GatewayReceipt, QueuedEvent, Store},
 };
 
@@ -46,19 +46,9 @@ mod model_picker_tests;
 #[path = "tests/thread_contracts.rs"]
 mod thread_contracts;
 
-struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("omp-discord-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&path).expect("create isolated Gateway state");
-        Self(path)
-    }
-}
-impl Drop for Temp {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            eprintln!("Could not remove Discord test state: {error}");
-        }
+        Self::create("omp-discord-test").expect("create isolated Gateway state")
     }
 }
 

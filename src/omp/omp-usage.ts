@@ -7,23 +7,12 @@ import { extractProfileFlags } from "@oh-my-pi/pi-coding-agent/cli/profile-boots
 import { describeRedeemOutcome, oneLine, parseResetUsageTarget, resolveResetUsageTarget, toResetSelectorAccounts } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/reset-usage";
 import { bindExhaustedUsageWindows, collapseSharedUsageReports, formatUsageResetWindow } from "@oh-my-pi/pi-coding-agent/session/usage-display";
 import { formatKwh, isUsedOnlyAbsoluteAmount } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-amounts";
-import { Type, type Static } from "@sinclair/typebox/type";
+import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
 import { credentialEnvNames, type Config } from "../config/config";
 import { dashboardQuota, type QuotaLine } from "../runtime/dashboard";
 
-const scopeIdentityFields = {
-  accountId: Type.Optional(Type.Unknown()),
-  projectId: Type.Optional(Type.Unknown()),
-  orgId: Type.Optional(Type.Unknown()),
-};
-const identityFields = {
-  ...scopeIdentityFields,
-  email: Type.Optional(Type.Unknown()),
-  orgName: Type.Optional(Type.Unknown()),
-};
-const identitySchema = Type.Object(identityFields);
-const accountSchema = Type.Object({ provider: Type.String(), ...identityFields });
+const accountSchema = Type.Object({ provider: Type.String() });
 const responseSchema = Type.Object({
   generatedAt: Type.Optional(Type.Number()),
   reports: Type.Array(Type.Unknown()),
@@ -115,14 +104,14 @@ async function runUsageCli(
 }
 
 function usageAccountLabel(
-  identity: Static<typeof identitySchema> | undefined,
+  identity: UsageReport["metadata"],
   limits: readonly UsageLimit[] = [],
 ): string {
   // Accept only short OMP redaction masks, not raw emails, markup or provider diagnostics.
   const mask = (value: unknown) => typeof value === "string"
     && /^[\p{L}\p{M}\p{N} ._+-]{1,12}\*(?:[\p{L}\p{M}\p{N} ._+-]{1,12}\*)?$/u.test(value)
     ? value.replaceAll("*", "…") : undefined;
-  const scopeMask = (key: keyof typeof scopeIdentityFields) => {
+  const scopeMask = (key: "accountId" | "projectId" | "orgId") => {
     const scoped = new Set(limits.map(limit => limit.scope?.[key]).filter(value => value != null));
     return scoped.size === 1 ? mask(scoped.values().next().value) : undefined;
   };

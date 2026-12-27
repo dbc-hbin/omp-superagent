@@ -3,7 +3,6 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
-    future::ready,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
@@ -116,16 +115,15 @@ pub(crate) struct State {
     stock_thinking_levels: bool,
     stock_loop: Option<Value>,
     pub(crate) reply_voice_control: Option<u64>,
-    pub(crate) serial: Option<Barrier>,
-    pub(crate) dispatch: Option<Barrier>,
-    pub(crate) interrupts: Option<Barrier>,
+    pub(crate) serial: Option<watch::Receiver<()>>,
+    pub(crate) dispatch: Option<watch::Receiver<()>>,
+    pub(crate) interrupts: Option<watch::Receiver<()>>,
     pub(crate) maintenance_active: bool,
     worker_checkout_admitted: bool,
     pub(crate) worker_result_copy: bool,
     pub(crate) worker_result_version: bool,
     worker_result_prompts: HashMap<String, WorkerResultPrompt>,
     pub(crate) unresolved_effect: bool,
-    shutdown_settled: bool,
     shutdown_checkpoint: Option<NativeCheckpoint>,
     child_exited: bool,
     native_failed: bool,
@@ -191,21 +189,6 @@ impl State {
         } else {
             self.worker_result_prompts.remove(id);
         }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct Barrier(pub(crate) watch::Receiver<()>);
-
-impl Barrier {
-    pub(crate) fn slot() -> (watch::Sender<()>, Self) {
-        let (done, wait) = watch::channel(());
-        (done, Self(wait))
-    }
-
-    pub(crate) async fn wait(mut self) {
-        // The ticket's sender never writes; dropping it marks completion.
-        while self.0.changed().await.is_ok() {}
     }
 }
 
@@ -308,7 +291,6 @@ impl Owner {
                 && reply["journalCheckpoint"].get("leafId").is_some()
                 && checkpoint.leaf_id.as_ref().is_none_or(|id| !id.is_empty())
         }));
-        state.shutdown_settled = self.is_worker() && state.shutdown_checkpoint.is_some();
         Ok(())
     }
 
@@ -384,7 +366,7 @@ impl Owner {
         Ok(())
     }
 
-    async fn native_event(&self, mut frame: Value) -> Result<()> {
+    fn native_event(&self, mut frame: Value) -> Result<()> {
         if frame["type"] == "extension_ui_request" && frame["method"] == "form" {
             // Managed Hosts have no safe HTML renderer. Answer stock RPC
             // before translating IDs or queuing anything for a socket peer.
@@ -479,20 +461,13 @@ impl Owner {
             stdout,
             stdin,
             move |frame, _| {
-                let owner = Arc::clone(&events);
-                async move {
-                    if owner.native_event(frame).await.is_err() {
-                        owner.native_failure();
-                    }
+                if events.native_event(frame).is_err() {
+                    events.native_failure();
                 }
             },
             move |frame| {
-                let owner = Arc::clone(&responses);
-                async move {
-                    if owner.native_response(&frame).is_err() {
-                        owner.native_failure();
-                    }
-                    frame
+                if responses.native_response(frame).is_err() {
+                    responses.native_failure();
                 }
             },
         )
@@ -752,9 +727,8 @@ impl Owner {
                 if commands::admit(&owner, frame, peer, &admission_peer_id).is_err() {
                     peer.close();
                 }
-                ready(())
             },
-            ready,
+            |_| {},
         );
         let mut ready_frame = json!({
             "type": "ready", "protocolVersion": 1, "supportedProtocolVersions": [1, 2],

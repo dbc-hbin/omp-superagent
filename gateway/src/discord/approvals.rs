@@ -1,12 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock};
 use twilight_model::id::{Id, marker::MessageMarker};
 
-use crate::adapter::approval_token;
 use crate::native_dialog::Dialog;
 
 use super::model::{RemoteMessage, Route};
@@ -30,32 +28,7 @@ impl Cards {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Approval {
-    pub id: String,
-    target: String,
-    generation: u64,
-    request_id: String,
-    pub route: Route,
-    request: Value,
-    state: String,
-    remote_id: Option<String>,
-    pub decision: Option<Value>,
-    pub owner_context: Option<String>,
-}
-
-impl Approval {
-    fn token(&self) -> String {
-        approval_token(
-            &self.id,
-            self.generation,
-            &self.target,
-            &self.request_id,
-            &self.route.key(),
-        )
-    }
-}
+pub(super) type Approval = crate::adapter::Approval<Route>;
 
 #[derive(Default)]
 pub(super) struct Draft {

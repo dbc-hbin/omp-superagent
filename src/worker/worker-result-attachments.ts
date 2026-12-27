@@ -10,15 +10,14 @@ import { WORKER_RESULT_CHUNK, WORKER_RESULT_GRACE_MS, WORKER_RESULT_LIMIT, WORKE
 
 const unavailable = () => new ResultAttachmentError("No matching live worker result attachment nomination");
 const tokenShape = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
-type Owner = WorkerResultSource & { readonly token: string };
-type Nomination = { readonly intent: ResultAttachmentIntent; readonly owner: Owner };
+type Owner = WorkerResultSource & { readonly token: string; used: boolean };
+type Nomination = { readonly intent: ResultAttachmentIntent; readonly token: string };
 type Start = { readonly owner: Owner; readonly toolName: unknown };
 type Scope = {
   readonly cwd: string; readonly sessionId: string; readonly sessionFile: string; readonly agentDir: string; readonly configPath: string;
 };
-type Transfer = {
+type Transfer = Nomination & {
   readonly toolCallId: string;
-  readonly nomination: Nomination;
   readonly snapshot: ReturnType<typeof copyNominatedWorkerResult>;
   readonly expiresAt: number;
   offset: number;
@@ -31,7 +30,6 @@ export class WorkerResultAttachments {
   private readonly owners = new Map<string, Owner>();
   private readonly starts = new Map<string, Start>();
   private readonly completed = new Map<string, Nomination>();
-  private readonly used = new Set<string>();
   private readonly reservations = new Map<string, number>();
   private readonly observing = new Map<string, () => void>();
   private transfer?: Transfer;
@@ -44,7 +42,6 @@ export class WorkerResultAttachments {
     this.owners.clear();
     this.starts.clear();
     this.completed.clear();
-    this.used.clear();
     this.reservations.clear();
     for (const wake of this.observing.values()) wake();
     this.observing.clear();
@@ -75,7 +72,7 @@ export class WorkerResultAttachments {
     if (!isRecord(owner) || typeof owner.token !== "string" || !tokenShape.test(owner.token)
         || typeof owner.sourceId !== "string"
         || typeof owner.path !== "string" || this.owners.has(owner.sourceId)) return;
-    this.owners.set(owner.sourceId, { token: owner.token, sourceId: owner.sourceId, path: owner.path });
+    this.owners.set(owner.sourceId, { token: owner.token, sourceId: owner.sourceId, path: owner.path, used: false });
   }
 
   observe(frame: Frame): void {
@@ -85,7 +82,7 @@ export class WorkerResultAttachments {
       const args = readResultAttachmentStart(frame);
       const owner = args && this.owners.get(args.sourceId);
       if (owner && owner.path === args?.path && this.starts.size + this.completed.size < WORKER_RESULT_LIMIT
-          && !this.used.has(owner.sourceId) && !this.starts.has(id) && !this.completed.has(id))
+          && !owner.used && !this.starts.has(id) && !this.completed.has(id))
         this.starts.set(id, { owner, toolName: frame.toolName });
       return;
     }
@@ -93,9 +90,9 @@ export class WorkerResultAttachments {
     this.starts.delete(id);
     if (start && start.toolName === frame.toolName) {
       const intent = readResultAttachmentIntent(frame);
-      if (intent?.path === start.owner.path && intent.sourceId === start.owner.sourceId && !this.used.has(intent.sourceId)) {
-        this.used.add(intent.sourceId);
-        this.completed.set(id, { intent, owner: start.owner });
+      if (intent?.path === start.owner.path && intent.sourceId === start.owner.sourceId && !start.owner.used) {
+        start.owner.used = true;
+        this.completed.set(id, { intent, token: start.owner.token });
       }
     }
     this.observing.get(id)?.();
@@ -128,9 +125,9 @@ export class WorkerResultAttachments {
     const now = this.now();
     if (this.transfer && this.transfer.expiresAt <= now) this.transfer = undefined;
     const current = this.transfer?.toolCallId === toolCallId ? this.transfer : undefined;
-    const nomination = op === "read" ? current?.nomination
-      : this.completed.get(toolCallId) ?? (op === "discard" ? current?.nomination : undefined);
-    if (!nomination || nomination.owner.token !== requestToken || nomination.intent.sourceId !== sourceId ||
+    const nomination = op === "read" ? current
+      : this.completed.get(toolCallId) ?? (op === "discard" ? current : undefined);
+    if (!nomination || nomination.token !== requestToken || nomination.intent.sourceId !== sourceId ||
         nomination.intent.sessionId !== scope.sessionId || nomination.intent.sessionFile !== scope.sessionFile) throw unavailable();
     if (op === "reserve") {
       if ((!this.active && now >= this.completedUntil) || this.reservations.has(toolCallId)) throw unavailable();
@@ -147,7 +144,7 @@ export class WorkerResultAttachments {
       return {};
     }
     if (op === "discard") {
-      if (this.transfer?.toolCallId === toolCallId) this.transfer = undefined;
+      if (current) this.transfer = undefined;
       this.completed.delete(toolCallId);
       this.reservations.delete(toolCallId);
       return {};
@@ -160,7 +157,7 @@ export class WorkerResultAttachments {
       // this nomination or allow another execution for the same source.
       this.completed.delete(toolCallId);
       const snapshot = this.snapshot(nomination.intent.path, scope);
-      this.transfer = { toolCallId, nomination, snapshot, offset: 0, expiresAt: this.now() + WORKER_RESULT_TRANSFER_MS };
+      this.transfer = { ...nomination, toolCallId, snapshot, offset: 0, expiresAt: this.now() + WORKER_RESULT_TRANSFER_MS };
     } else if (op !== "read") throw unavailable();
     const transfer = this.transfer;
     const offset = op === "begin" ? 0 : command.offset;

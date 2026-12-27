@@ -10,19 +10,17 @@ use super::{
     protocol::{WireResult, rejected, uncertain},
     transport::OnFinish,
 };
-use crate::store::js_trim;
+use crate::{adapter::EffectError, store::{AuthorityError, js_trim}};
 
 pub(super) struct RestartCall {
     input_id: String,
     ack_id: String,
-    result: watch::Receiver<Option<AttemptResult>>,
+    result: watch::Receiver<Option<WireResult<Value>>>,
 }
 
-#[derive(Clone)]
-enum AttemptResult {
-    Finished(Value),
-    Rejected,
-    Uncertain,
+fn restart_failure(known_rejection: bool) -> EffectError {
+    const MESSAGE: &str = "Gateway restart request failed";
+    if known_rejection { rejected(MESSAGE) } else { uncertain(MESSAGE) }
 }
 
 struct RestartRequest<'a> {
@@ -110,16 +108,8 @@ impl Hub {
                 pending.result.clone()
             } else {
                 let value = json!({"requestId": request.id, "inputId": request.input_id, "ackOutputId": request.ack_id});
-                let input = self.store.validate_restart(&value).map_err(|error| {
-                    if error
-                        .downcast_ref::<crate::store::AuthorityError>()
-                        .is_some()
-                    {
-                        rejected("Gateway restart request failed")
-                    } else {
-                        uncertain("Gateway restart request failed")
-                    }
-                })?;
+                let input = self.store.validate_restart(&value)
+                    .map_err(|error| restart_failure(error.is::<AuthorityError>()))?;
                 self.adapters.rooms.owner_route(&input["route"])?;
                 let (send, result) = watch::channel(None);
                 restarts.pending.insert(
@@ -133,11 +123,8 @@ impl Hub {
                 let hub = self.clone();
                 let id = request.id.to_owned();
                 drop(self.effects.spawn(async move {
-                    let outcome = match hub.service.restart(value).await {
-                        Ok(result) => AttemptResult::Finished(result),
-                        Err(error) if error.certainty == "rejected" => AttemptResult::Rejected,
-                        Err(_) => AttemptResult::Uncertain,
-                    };
+                    let outcome = hub.service.restart(value).await
+                        .map_err(|error| restart_failure(error.is_rejected()));
                     // The operation outlives an aborted requester, but only a
                     // receipt successfully written to a socket can run it.
                     if let Ok(mut restarts) = hub.restarts.lock() {
@@ -148,16 +135,9 @@ impl Hub {
                 result
             }
         };
-        let result = result
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| uncertain("Gateway restart request failed"))?;
-        match result.as_ref() {
-            Some(AttemptResult::Finished(result)) => Ok(result.clone()),
-            Some(AttemptResult::Rejected) => Err(rejected("Gateway restart request failed")),
-            Some(AttemptResult::Uncertain) | None => {
-                Err(uncertain("Gateway restart request failed"))
-            }
+        match result.wait_for(Option::is_some).await.as_deref() {
+            Ok(Some(outcome)) => outcome.clone(),
+            Ok(None) | Err(_) => Err(restart_failure(false)),
         }
     }
 

@@ -3,7 +3,7 @@ use std::ops::Range;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::{commands::accepts_text, store::js_trim};
+use crate::{commands::{TELEGRAM, accepts_text}, store::js_trim};
 
 #[derive(Deserialize)]
 pub(super) struct Entity {
@@ -118,7 +118,7 @@ pub(super) fn command_suffix(
         Some(command) if !command.addressed_to(bot) => None,
         // Repair is intercepted from the exact original by Gateway intake.
         // Preserve the recorded projection of this formerly unknown suffix.
-        Some(command) if command.name != "repair" && accepts_text(command.name).is_some() => Some(command.suffix()),
+        Some(command) if command.name != "repair" && accepts_text(TELEGRAM, command.name).is_some() => Some(command.suffix()),
         Some(_) | None => Some(0..0),
     }
 }

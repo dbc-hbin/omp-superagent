@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -30,9 +30,7 @@ struct Call {
 
 struct Continuation {
     delegation: Option<String>,
-    call_id: String,
-    valid_request: bool,
-    result_sent: bool,
+    pending: Option<(String, bool)>,
 }
 
 impl Responses {
@@ -57,10 +55,8 @@ impl Responses {
             "OpenAI Live delegation budget reached"
         );
         self.known.insert(id.to_owned(), value.to_owned());
-        if let Some(turn) = active
-            && turn.delegation.is_none()
-        {
-            turn.delegation = Some(value.to_owned());
+        if let Some(turn) = active {
+            turn.delegation.get_or_insert_with(|| value.to_owned());
         }
         Ok(())
     }
@@ -88,7 +84,7 @@ impl Responses {
                 let previous = self.continuation.take();
                 let expected = previous.as_ref().and_then(|old| old.delegation.as_deref());
                 ensure!(
-                    previous.as_ref().is_none_or(|old| old.result_sent)
+                    previous.as_ref().is_none_or(|old| old.pending.is_none())
                         && compatible(delegation, expected),
                     "Uncorrelated OpenAI Live continuation"
                 );
@@ -131,36 +127,23 @@ impl Responses {
                 });
             }
             Some("response.completed" | "response.cancelled") => {
-                if !self
-                    .active
-                    .as_ref()
-                    .is_some_and(|turn| Some(turn.id.as_str()) == id)
-                {
-                    return Ok(Event::None);
-                }
-                let Some(turn) = self.active.take() else {
+                let Some(turn) = self.active.take_if(|turn| Some(turn.id.as_str()) == id) else {
                     return Ok(Event::None);
                 };
                 ensure!(
                     compatible(delegation, turn.delegation.as_deref()),
                     "Conflicting Live response delegation"
                 );
+                let call = turn.call.filter(|_| event["type"] == "response.completed");
+                // A completed call also reserves the response to its result.
                 ensure!(
-                    self.count < MAX_RESPONSES,
+                    self.count + usize::from(call.is_some()) < MAX_RESPONSES,
                     "OpenAI Live response budget reached"
                 );
-                if event["type"] == "response.completed"
-                    && let Some(call) = turn.call
-                {
-                    ensure!(
-                        self.count + 1 < MAX_RESPONSES,
-                        "OpenAI Live response budget reached"
-                    );
+                if let Some(call) = call {
                     self.continuation = Some(Continuation {
                         delegation: turn.delegation.or_else(|| delegation.map(str::to_owned)),
-                        call_id: call.id.clone(),
-                        valid_request: call.text.is_some(),
-                        result_sent: false,
+                        pending: Some((call.id.clone(), call.text.is_some())),
                     });
                     return Ok(Event::Draft {
                         id: call.id,
@@ -178,13 +161,11 @@ impl Responses {
     }
 
     pub(super) fn result(&mut self, id: &str) -> Result<bool> {
-        let continuation = self
-            .continuation
+        self.continuation
             .as_mut()
-            .filter(|old| old.call_id == id && !old.result_sent)
-            .ok_or_else(|| anyhow::anyhow!("Unexpected OpenAI Live draft result"))?;
-        continuation.result_sent = true;
-        Ok(continuation.valid_request)
+            .and_then(|old| old.pending.take_if(|(call_id, _)| call_id == id))
+            .map(|(_, valid_request)| valid_request)
+            .context("Unexpected OpenAI Live draft result")
     }
 }
 
@@ -202,7 +183,7 @@ fn required_id(value: &Value) -> Result<&str> {
     value
         .as_str()
         .filter(|id| valid_id(id))
-        .ok_or_else(|| anyhow::anyhow!("Invalid Live response identifier"))
+        .context("Invalid Live response identifier")
 }
 
 fn request(item: &Value) -> Option<String> {

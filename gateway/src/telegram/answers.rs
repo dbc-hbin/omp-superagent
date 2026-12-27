@@ -5,7 +5,6 @@ use super::{
     Core,
     answer_commit::{AnswerEvent, AnswerResponse, ClosedAnswer, answer_key},
     approval::{Pending, Progress, card_key},
-    dialog::matches_answer,
     effects::message_id,
     ingress::{Callback, Inbound, Message},
     model::Identity,
@@ -107,7 +106,7 @@ fn step(pending: &Pending, action: Action) -> Step {
                 selected_options: progress.selected.clone(),
                 custom_input: progress.custom_input.clone(),
             };
-            if pending.approval.decision.is_some() && !matches_answer(question, &answer) {
+            if pending.approval.decision.is_some() && !question.matches_answer(&answer) {
                 return Step::MissingChoice;
             }
             let mut next = progress.clone();
@@ -323,7 +322,7 @@ impl Core {
         match self.write_card(route, id, &view).await {
             Ok(message)
                 if pending.matches_card(self, me, &message)
-                    && pending.matches_presentation(&message) =>
+                    && pending.renderer().matches_presentation(&message) =>
             {
                 Ok(())
             }

@@ -9,7 +9,6 @@ use crate::{
 use super::{
     Core,
     approval::{AnswerBinding, Pending, card_key},
-    dialog::matches_answer,
     model::Route,
 };
 
@@ -43,7 +42,7 @@ impl AnswerResponse {
                         && answers
                             .iter()
                             .zip(questions)
-                            .all(|(answer, question)| matches_answer(question, answer)) => {}
+                            .all(|(answer, question)| question.matches_answer(answer)) => {}
                 _ => return Err(invalid()),
             }
         }

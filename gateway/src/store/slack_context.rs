@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    AuthorityError, PHYSICAL_ROUTE_FIELDS, Store, get_meta, json_equal,
+    AuthorityError, PHYSICAL_ROUTE_FIELDS, Store, get_meta, json_equal, json_meta,
     purpose_request::{Action, ContextRequest, related_route},
     restart::original_owner_context_source, set_meta,
 };
@@ -93,8 +93,7 @@ impl Store {
         let receipt_key = format!(
             "slack:purpose-receipt:{}", json!([request.source_id, route_key(request.route)])
         );
-        if let Some(saved) = get_meta(&tx, &receipt_key)? {
-            let saved: Receipt = serde_json::from_str(&saved)?;
+        if let Some(saved) = json_meta::<Receipt>(&tx, &receipt_key)? {
             if !json_equal(&saved.request, request.raw, false) {
                 return Err(CONFLICT.into());
             }

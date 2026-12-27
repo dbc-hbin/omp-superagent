@@ -1,30 +1,12 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
+import { runIsolatedProfile } from "./fixtures/isolated-profile";
 
 const root = process.env.OMP_AGY_MEMORY_TEST_ROOT;
 if (!root) {
-  test("AGY uses native scoped Mnemopi storage without a native HEAD", async () => {
-    await using isolated = await fs.mkdtempDisposable(join(await fs.realpath("/tmp"), "agy-memory-"));
-    const home = join(isolated.path, "home");
-    await fs.mkdir(home);
-    const child = Bun.spawn([process.execPath, "--no-env-file", "test", import.meta.path], {
-      cwd: isolated.path, env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home,
-        XDG_CONFIG_HOME: join(home, "config"), XDG_DATA_HOME: join(home, "data"),
-        XDG_STATE_HOME: join(home, "state"), XDG_CACHE_HOME: join(home, "cache"),
-        PI_CODING_AGENT_DIR: join(home, "agent"), OMP_AGY_MEMORY_TEST_ROOT: isolated.path },
-      stdout: "pipe", stderr: "pipe",
-    });
-    try {
-      const [stdout, stderr, code] = await Promise.all([
-        new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
-      ]);
-      expect({ code, output: code === 0 ? "" : stdout + stderr }).toEqual({ code: 0, output: "" });
-    } finally {
-      if (child.exitCode === null) child.kill("SIGKILL");
-      await child.exited;
-    }
-  }, 30_000);
+  test("AGY uses native scoped Mnemopi storage without a native HEAD", () =>
+    runIsolatedProfile(import.meta.path, "agy-memory-", "OMP_AGY_MEMORY_TEST_ROOT"), 30_000);
 } else {
   test("native reads, writes, reopen, privacy and bank boundaries share the configured store", async () => {
     const { Settings } = await import("@oh-my-pi/pi-coding-agent/config/settings");

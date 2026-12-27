@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::commands::discord_accepts_text;
+use crate::commands::{DISCORD, accepts_text};
 
 use super::{
     Channel, Effect, Route, State,
@@ -40,7 +40,7 @@ pub(crate) fn command(data: &Value) -> Option<String> {
             _ => None,
         };
     }
-    let accepts_argument = discord_accepts_text(&command.name)?;
+    let accepts_argument = accepts_text(DISCORD, &command.name)?;
     match command.options.as_slice() {
         [] => Some(format!("/{}", command.name)),
         [option] if command.name == "repair" && accepts_argument && option.kind == 3 && option.name == "text" => {

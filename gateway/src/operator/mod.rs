@@ -16,8 +16,6 @@ use tokio::{
     net::{UnixStream, unix::pipe},
 };
 
-use crate::commands::catalog;
-
 struct Api {
     parent: Pid,
     discord: String,
@@ -75,9 +73,11 @@ async fn run(op: &str, loopback_port: Option<u16>, request: Value, parent: Pid) 
         api.slack = format!("{}/api", api.telegram);
     }
     match op {
-        "discord-commands" | "discord-avatar" => discord::run(op, &request, &api).await,
-        "telegram-commands" | "telegram-avatar" => telegram::run(op, &request, &api).await,
-        "slack-commands" => slack::run(op, &request, &api).await,
+        "discord-commands" => discord::commands(&request, &api).await,
+        "discord-avatar" => discord::avatar(&request, &api).await,
+        "telegram-commands" => telegram::commands(&request, &api).await,
+        "telegram-avatar" => telegram::avatar(&request, &api).await,
+        "slack-commands" => slack::commands(&request, &api).await,
         _ => Err("Unknown operator action"),
     }
 }

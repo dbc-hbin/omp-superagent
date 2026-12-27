@@ -54,6 +54,7 @@ pub(super) struct PrivateProfileLaunch {
     pub(super) overlays: Vec<PathBuf>,
 }
 
+#[cfg_attr(test, derive(Default))]
 pub(super) struct PrivateRepairProfile(Option<PrivateRepairRoot>);
 
 struct PrivateRepairRoot {

@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, ensure};
 
-use crate::{adapter::EffectError, store::HibernationChange};
+use crate::store::HibernationChange;
 
 use super::{
     Lifecycle, Phase, State,
-    fs::{self, remove_dead_socket},
-    host_rpc::{Head, ShutdownRefused, confirmed_exit},
+    fs,
+    host_rpc::Head,
     restart_record::STOP,
     rotation::{self, Mode, Rotation, Stage},
     wake_retry::WakeRefusal,
@@ -66,9 +66,7 @@ impl Lifecycle {
 
     pub(super) async fn park_head(&self, plan: &mut Rotation) -> Result<()> {
         let identity = plan.wake_stop.as_ref().unwrap_or(&plan.original);
-        let socket = &self.0.config.head_socket;
-        confirmed_exit(socket, identity).await?;
-        remove_dead_socket(socket, Some(identity.endpoint()), Some(identity.owner_pid)).await?;
+        self.retire_exited_head(identity).await?;
         if let Some(hub) = self.0.controller.get().and_then(std::sync::Weak::upgrade) {
             hub.retire_head(identity.pid)?;
         }
@@ -141,15 +139,12 @@ impl Lifecycle {
             "HEAD wake ownership is unresolved; no stop was sent");
         plan.wake_stop = Some(probe.head.clone());
         self.save_hibernation(plan, HibernationChange::StopWake)?;
-        if let Err(error) = probe.shutdown_unpublished_wake().await {
-            if let Some(refusal) = error.downcast_ref::<ShutdownRefused>() {
-                plan.wake_stop = None;
-                self.save_hibernation(plan, HibernationChange::StopWake)?;
-                return Err(EffectError::rejected(&refusal.0).into());
-            }
-            return Err(error);
+        let result = probe.shutdown_unpublished_wake().await;
+        if result.as_ref().is_err_and(super::supervision::is_refusal) {
+            plan.wake_stop = None;
+            self.save_hibernation(plan, HibernationChange::StopWake)?;
         }
-        Ok(())
+        result
     }
 }
 

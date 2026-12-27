@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, watch};
 
 use crate::{
-    owner::{Barrier, GoalResume, Operation, Owner, ReplyVoice, data},
+    owner::{GoalResume, Operation, Owner, ReplyVoice, data},
     transport::{Channel, Error, LONG_TIMEOUT, Result, new_id},
     worker_attachments, worker_rpc,
 };
@@ -382,43 +382,23 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel, peer_id: &
             generation,
         });
     }
-    let predecessor = state.serial.clone();
-    let previous_interrupt = state.interrupts.clone();
-    let (previous_dispatch, dispatch_done) =
-        if !command.interrupt() && !command.background() && !command.priority_query() {
-            let (done, next) = Barrier::slot();
-            (state.dispatch.replace(next), Some(done))
-        } else {
-            (None, None)
-        };
-    let serial_done = if command.interrupt()
-        || (!command.input() && !command.background() && !command.priority_query())
-    {
-        let (done, next) = Barrier::slot();
-        state.serial = Some(next);
-        if command.interrupt() {
-            // An interrupt can run beside the serial tail, but its place in
-            // that tail cannot release later input before both have settled.
-            let (interrupt_serial_done, interrupt_serial) = Barrier::slot();
-            let earlier = predecessor.clone();
-            tokio::spawn(async move {
-                let _done = done;
-                wait(earlier).await;
-                interrupt_serial.wait().await;
-            });
-            Some(interrupt_serial_done)
-        } else {
-            Some(done)
-        }
-    } else {
+    // Interrupts run beside the serial tail but in order with one another.
+    // Later ordinary work waits for both tails as captured at admission.
+    let mut predecessors = [None, None, None];
+    let mut dispatch_done = None;
+    let done = if command.interrupt() {
+        predecessors[0] = state.interrupts.clone();
+        Some(advance(&mut state.interrupts))
+    } else if command.background() || command.priority_query() {
         None
-    };
-    let interrupt_done = if command.interrupt() {
-        let (done, next) = Barrier::slot();
-        state.interrupts = Some(next);
-        Some(done)
     } else {
-        None
+        predecessors = [
+            state.dispatch.clone(),
+            state.serial.clone(),
+            state.interrupts.clone(),
+        ];
+        dispatch_done = Some(advance(&mut state.dispatch));
+        (!command.input()).then(|| advance(&mut state.serial))
     };
     drop(state);
     let admitted = Admitted {
@@ -426,20 +406,20 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel, peer_id: &
         read_only,
         resume_token,
         _capacity: capacity,
-        _serial_done: serial_done,
-        _interrupt_done: interrupt_done,
+        _done: done,
     };
     let order = Dispatch {
         generation,
-        predecessor,
-        previous_interrupt,
         dispatch_done,
         worker_result_peer: command.frame.get("workerResult").is_some().then(|| peer_id.to_owned()),
     };
     let peer = peer.clone();
     let attachment_peer = (command.frame["workerAttachments"] == true).then(|| peer_id.to_owned());
     tokio::spawn(async move {
-        wait(previous_dispatch).await;
+        for mut predecessor in predecessors.into_iter().flatten() {
+            // The ticket's sender never writes; dropping it marks completion.
+            while predecessor.changed().await.is_ok() {}
+        }
         let result = execute(&admitted, &mut command, &peer, order, attachment_peer.as_deref()).await;
         let response = match result {
             Ok(value) => value,
@@ -499,14 +479,11 @@ struct Admitted {
     read_only: bool,
     resume_token: Option<String>,
     _capacity: OwnedSemaphorePermit,
-    _serial_done: Option<watch::Sender<()>>,
-    _interrupt_done: Option<watch::Sender<()>>,
+    _done: Option<watch::Sender<()>>,
 }
 
 struct Dispatch {
     generation: u64,
-    predecessor: Option<Barrier>,
-    previous_interrupt: Option<Barrier>,
     dispatch_done: Option<watch::Sender<()>>,
     worker_result_peer: Option<String>,
 }
@@ -524,10 +501,10 @@ impl Drop for Admitted {
     }
 }
 
-async fn wait(barrier: Option<Barrier>) {
-    if let Some(barrier) = barrier {
-        barrier.wait().await;
-    }
+fn advance(tail: &mut Option<watch::Receiver<()>>) -> watch::Sender<()> {
+    let (done, next) = watch::channel(());
+    *tail = Some(next);
+    done
 }
 
 fn busy(error: &str) -> Value {
@@ -644,11 +621,6 @@ async fn execute(
 ) -> Result<Value> {
     let owner = &admitted.owner;
     let worker_work = command.worker_work(owner.is_worker());
-    if command.interrupt() {
-        wait(order.previous_interrupt).await;
-    } else if !command.background() && !command.priority_query() {
-        wait(order.predecessor).await;
-    }
     if (command.input() || admitted.resume_token.is_some()) && !command.interrupt() {
         let state = owner.state()?;
         if state.generation != order.generation || state.fenced() {

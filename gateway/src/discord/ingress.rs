@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use twilight_model::id::marker::{ChannelMarker, MessageMarker};
@@ -16,16 +15,14 @@ use super::outputs::{attachment_url, nonce};
 use super::rest::{broken, discord_id, no_mentions};
 use super::voice::{Command, Voice};
 use super::{
-    Effect, State,
+    Effect, State, VOICE_DRAFT_HEADER,
     model::{
         Channel, Message, Reference, ReferencedMessage, RemoteMessage, Route, User, actual_guild,
-        hash, snowflake, snowflake_time,
+        hash, snowflake, snowflake_time, timestamp,
     },
 };
 
 mod history;
-
-const VOICE_DRAFT_HEADER: &str = "Proposed work from the live voice session (not yet submitted).\n";
 
 pub(super) enum CandidateKind {
     Owner(Option<Route>),
@@ -35,13 +32,6 @@ pub(super) enum CandidateKind {
 pub(super) struct LiveWire {
     pub data: Value,
     pub group: bool,
-}
-
-fn edit_time(text: &str) -> Option<i64> {
-    let epoch = OffsetDateTime::parse(text, &Rfc3339)
-        .ok()?
-        .unix_timestamp_nanos();
-    i64::try_from(epoch / 1_000_000).ok()
 }
 
 fn attachment_values(message: &Message) -> Vec<Value> {
@@ -105,14 +95,14 @@ fn message_input(message: &Message, route: &Route) -> Option<Value> {
     let (received_at, revision) = match &message.edited_timestamp {
         None => (json!(snowflake_time(&message.id)?), "original".to_owned()),
         Some(stamp) => {
-            let timestamp = edit_time(stamp)?;
+            let edited_ms = i64::try_from(timestamp(stamp)?.unix_timestamp_nanos() / 1_000_000).ok()?;
             let mut metadata: Vec<_> = attachments
                 .iter()
                 .map(|file| json!([file["id"], file["name"], file["size"], file["contentType"]]))
                 .collect();
             metadata.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
             let digest = hash(&json!([message.content, metadata]));
-            (json!(timestamp), format!("edit:{timestamp}:{digest}"))
+            (json!(edited_ms), format!("edit:{edited_ms}:{digest}"))
         }
     };
     Some(json!({

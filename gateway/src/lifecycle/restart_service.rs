@@ -19,6 +19,8 @@ use super::{
 
 const OWNERSHIP_PROBE: &str =
     "Native idle or ownership probe was unavailable; no shutdown was requested.";
+pub(super) const OWNERSHIP_CHANGED: &str =
+    "Native HEAD ownership changed; restart was refused without a shutdown";
 const STOP_SUPERSEDED: &str = "An explicit operator stop superseded this original restart intent; no successor is authorized.";
 const CONFIG_INVALID: &str =
     "The current Gateway configuration could not be validated; no process was stopped.";
@@ -133,7 +135,7 @@ impl Lifecycle {
             if let Some(existing) =
                 restart::record(store, Some(&request.request_id)).map_err(wire_error)?
             {
-                if !existing.request.same(&request) || existing.release_update != update {
+                if existing.request != request || existing.release_update != update {
                     return Err(EffectError::rejected("Restart request identity conflict"));
                 }
                 return serde_json::to_value(existing)
@@ -212,13 +214,9 @@ impl Lifecycle {
         let _supervising = self.0.supervision.lock().await;
         let config = &self.0.config;
         let store = &self.0.store;
-        let fence: Fence = restart::meta(store.get_meta(FENCE)?)?.context(Refusal(
-            "HEAD restart fence does not match the owned request; no process was stopped.",
-        ))?;
-        ensure!(
-            fence.matches(record, head),
-            Refusal("HEAD restart fence does not match the owned request; no process was stopped.")
-        );
+        let fence = restart::meta::<Fence>(store.get_meta(FENCE)?)?
+            .filter(|fence| fence.matches(record, head))
+            .context(Refusal("HEAD restart fence does not match the owned request; no process was stopped."))?;
         ensure!(
             store.get_meta(STOP)? == fence.stop_boundary,
             Refusal(STOP_SUPERSEDED)
@@ -236,14 +234,10 @@ impl Lifecycle {
                 )
             );
         }
-        let socket: Endpoint = restart::meta(store.get_meta(SOCKET)?)?.context(Refusal(
-            "Gateway endpoint ownership could not be verified; no process was stopped.",
-        ))?;
+        const UNOWNED: Refusal = Refusal("Gateway endpoint ownership could not be verified; no process was stopped.");
+        let socket: Endpoint = restart::meta(store.get_meta(SOCKET)?)?.context(UNOWNED)?;
         let stat = socket_stat(&config.gateway_socket, false)?;
-        ensure!(
-            socket.pid == process::id() && socket.dev == stat.dev() && socket.ino == stat.ino(),
-            Refusal("Gateway endpoint ownership could not be verified; no process was stopped.")
-        );
+        ensure!(socket.pid == process::id() && socket.dev == stat.dev() && socket.ino == stat.ino(), UNOWNED);
         let (_, candidate) = LifecycleConfig::load(&config.path)
             .await
             .map_err(|_| Refusal(CONFIG_INVALID))?;
@@ -282,9 +276,7 @@ impl Lifecycle {
             &json!({"kind": "restart", "requestId": record.request.request_id,
             "outcome": stage, "reason": reason}),
         )?;
-        if let Some(notify) = self.0.notify.get() {
-            notify.notify_one();
-        }
+        self.notify_events();
         Ok(value)
     }
 
@@ -322,23 +314,13 @@ impl Lifecycle {
         let config = &self.0.config;
         let store = &self.0.store;
         let id = &record.request.request_id;
-        let Some(mut plan) = restart::plan(store, id)? else {
-            return Err(EffectError::rejected(
-                "Native HEAD ownership changed; restart was refused without a shutdown",
-            )
-            .into());
-        };
+        let mut plan = restart::plan(store, id)?.ok_or_else(|| EffectError::rejected(OWNERSHIP_CHANGED))?;
         let owns_head = match &plan.head {
             RestartHead::Omp(head) => self.probe().await?.head.same(head),
             RestartHead::Agy(head) => self.refresh_coordinator().await
                 .and_then(|health| self.agy_identity(&health)).is_ok_and(|actual| actual == *head),
         };
-        ensure!(
-            owns_head,
-            EffectError::rejected(
-                "Native HEAD ownership changed; restart was refused without a shutdown"
-            )
-        );
+        ensure!(owns_head, EffectError::rejected(OWNERSHIP_CHANGED));
         let mut runner = {
             let state = self.state()?;
             if state.phase != Phase::Accepted || !self.is_accepted(id)? {

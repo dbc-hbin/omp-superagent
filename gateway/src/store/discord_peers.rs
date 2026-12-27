@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
-use super::{Store, get_meta, set_meta};
+use super::{Store, get_meta, json_meta, set_meta};
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) struct PeerRequest {
@@ -27,9 +27,7 @@ pub(crate) enum Decision {
 pub(crate) struct DiscordPeers<'a>(pub &'a Store);
 
 pub(crate) fn allowed_at(db: &Connection, scope: &str, bot: &str, created_at: u64) -> Result<bool> {
-    let grant = get_meta(db, &format!("discord:peer:{scope}:{bot}"))?
-        .map(|saved| serde_json::from_str::<Grant>(&saved))
-        .transpose()?;
+    let grant = json_meta::<Grant>(db, &format!("discord:peer:{scope}:{bot}"))?;
     Ok(grant.and_then(|grant| grant.since).is_some_and(|since| created_at > since))
 }
 
@@ -46,8 +44,7 @@ impl DiscordPeers<'_> {
     }
 
     pub(crate) fn request(&self, id: u64) -> Result<Option<PeerRequest>> {
-        Ok(self.0.get_meta(&format!("discord:peer-request:{id}"))?
-            .map(|saved| serde_json::from_str(&saved)).transpose()?)
+        json_meta(&*self.0.db()?, &format!("discord:peer-request:{id}"))
     }
 
     pub(crate) fn decide(&self, id: u64, request: &PeerRequest, confirmed_at: Option<u64>) -> Result<Decision> {
@@ -61,8 +58,7 @@ impl DiscordPeers<'_> {
         ensure!(saved.as_deref() == Some(serde_json::to_string(request)?.as_str()), "Discord peer request changed");
         let result = if let Some(at) = confirmed_at {
             let key = format!("discord:peer:{}:{}", request.scope, request.bot);
-            let prior = get_meta(&tx, &key)?
-                .map(|saved| serde_json::from_str::<Grant>(&saved)).transpose()?;
+            let prior = json_meta::<Grant>(&tx, &key)?;
             if prior.as_ref().is_some_and(|previous| previous.request >= id) {
                 return Ok(Decision::Stale);
             }

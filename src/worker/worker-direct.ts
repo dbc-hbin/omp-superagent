@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { linkSync, realpathSync, unlinkSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { join } from "node:path";
-import { stagePrivateFile } from "../config/credentials";
+import { createPrivateFile } from "../config/credentials";
 import { privateWorkerDirectory } from "./worker-checkout";
 import { fitsWorkerSocket, probeEnrolledWorkerExecutable, targetRepositories } from "./worker-enrollment";
 import { readWorkerFile, withWorkerWriteLock, workerDirectory, WorkerRegistrationError } from "./worker-registration";
@@ -70,9 +70,7 @@ export async function initDirectWorker(home: string, options: {
     }
     if (options.checkExecutable)
       await probeEnrolledWorkerExecutable(executable, realpathSync(home), repos, options.checkExecutable);
-    const temporary = stagePrivateFile(path, `${JSON.stringify(parseWorkerPolicy(policy), null, 2)}\n`);
-    try { linkSync(temporary, path); }
-    finally { unlinkSync(temporary); }
+    createPrivateFile(path, `${JSON.stringify(parseWorkerPolicy(policy), null, 2)}\n`);
     return policy;
   });
 }

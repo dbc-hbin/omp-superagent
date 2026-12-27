@@ -11,7 +11,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Service,
+    Service, State,
     draft::Drafts,
     link::{Join, Link},
     policy::{Auth, Id, Permission, Route, VoiceServer, VoiceUpdate},
@@ -50,7 +50,6 @@ pub(super) struct Active {
 }
 
 impl Active {
-
     pub(super) fn new(
         call: &Call,
         permission: Permission,
@@ -139,6 +138,28 @@ impl Active {
     }
 }
 
+impl State {
+    fn joining_call(&mut self, call: &Call, channel: Id, joined: bool) -> Result<&mut Active> {
+        if joined {
+            ensure!(
+                self.connected_to(&call.outbound)
+                    && self.room.private_after_join(call.route, channel),
+                "Discord voice room changed during join"
+            );
+        } else {
+            ensure!(
+                self.connected_to(&call.outbound)
+                    && self.room.private_before_join(call.route, channel),
+                "Discord voice room changed before joining"
+            );
+        }
+        self.call
+            .as_mut()
+            .filter(|active| active.generation == call.generation && !active.cancel.is_cancelled())
+            .context("Discord voice join was cancelled")
+    }
+}
+
 impl Service {
     pub(super) async fn run_call(
         &self,
@@ -212,70 +233,35 @@ impl Service {
             .context("Discord gateway disconnect during voice join")?;
         {
             let mut state = self.state.lock().await;
-            ensure!(
-                state.connected_to(&call.outbound)
-                    && state.room.private_before_join(call.route, channel),
-                "Discord voice room changed before joining"
-            );
-            let active = state
-                .call
-                .as_mut()
-                .filter(|active| {
-                    active.generation == call.generation && !active.cancel.is_cancelled()
-                })
-                .context("Discord voice join was cancelled")?;
-            active.join_sent = true;
+            state.joining_call(call, channel, false)?.join_sent = true;
             send.send(voice_state(call.route, Some(channel)));
         }
-        let mut session_id = None;
-        let mut server = None;
-        let join = loop {
-            match joining
+        let mut pending = None;
+        let (session_id, server) = loop {
+            let next = joining
                 .recv()
                 .await
-                .context("Discord voice Gateway updates ended")?
-            {
-                JoinEvent::State(value) => {
-                    session_id = Some(value);
+                .context("Discord voice Gateway updates ended")?;
+            match (pending, next) {
+                (Some(JoinEvent::State(id)), JoinEvent::Server(server))
+                | (Some(JoinEvent::Server(server)), JoinEvent::State(id)) => break (id, server),
+                (Some(JoinEvent::Server(_)), JoinEvent::Server(_)) => {
+                    anyhow::bail!("Discord voice changed servers during handshake")
                 }
-                JoinEvent::Server(value) => {
-                    ensure!(
-                        server.is_none(),
-                        "Discord voice changed servers during handshake"
-                    );
-                    server = Some(value);
-                }
+                (_, event) => pending = Some(event),
             }
-            if session_id.is_some()
-                && let Some(VoiceServer {
-                    endpoint, token, ..
-                }) = server.take()
-            {
-                ensure!(!token.is_empty(), "Discord voice token unavailable");
-                break Join {
-                    endpoint: endpoint.context("Discord voice server unavailable")?,
-                    token,
-                    session_id: session_id
-                        .take()
-                        .context("Discord voice session unavailable")?,
-                };
-            }
+        };
+        ensure!(!server.token.is_empty(), "Discord voice token unavailable");
+        let join = Join {
+            endpoint: server
+                .endpoint
+                .context("Discord voice server unavailable")?,
+            token: server.token,
+            session_id,
         };
         {
             let mut state = self.state.lock().await;
-            ensure!(
-                state.connected_to(&call.outbound)
-                    && state.room.private_after_join(call.route, channel),
-                "Discord voice room changed during join"
-            );
-            let active = state
-                .call
-                .as_mut()
-                .filter(|active| {
-                    active.generation == call.generation && !active.cancel.is_cancelled()
-                })
-                .context("Discord voice join was cancelled")?;
-            active.joining = None;
+            state.joining_call(call, channel, true)?.joining = None;
             ensure!(
                 joining.is_empty(),
                 "Discord voice has an unexpected queued state change"
@@ -298,18 +284,7 @@ impl Service {
 
     async fn mark_ready(&self, call: &Call) -> bool {
         let mut state = self.state.lock().await;
-        if !state.connected_to(&call.outbound)
-            || !state
-                .room
-                .private_after_join(call.route, self.config.voice.channel_id)
-        {
-            return false;
-        }
-        let Some(active) = state
-            .call
-            .as_mut()
-            .filter(|active| active.generation == call.generation && !active.cancel.is_cancelled())
-        else {
+        let Ok(active) = state.joining_call(call, self.config.voice.channel_id, true) else {
             return false;
         };
         active.ready = true;

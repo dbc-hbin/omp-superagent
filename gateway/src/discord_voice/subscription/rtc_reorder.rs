@@ -6,15 +6,13 @@ const GAP_WAIT: Duration = Duration::from_millis(40);
 const HALF_SEQUENCE_SPACE: u16 = 1 << 15;
 const _: () = assert!(WINDOW.is_power_of_two());
 
-struct Entry<T> {
-    sequence: u16,
-    arrived: Instant,
-    value: T,
+fn slot(sequence: u16) -> usize {
+    usize::from(sequence) % WINDOW
 }
 
 pub(super) struct RtpOrder<T> {
     next: Option<u16>,
-    slots: [Option<Entry<T>>; WINDOW],
+    slots: [Option<(Instant, T)>; WINDOW],
 }
 
 impl<T> Default for RtpOrder<T> {
@@ -39,33 +37,24 @@ impl<T> RtpOrder<T> {
             self.slots.fill_with(|| None);
             *next = sequence;
         }
-        self.slots[usize::from(sequence) % WINDOW].get_or_insert(Entry {
-            sequence,
-            arrived,
-            value,
-        });
+        self.slots[slot(sequence)].get_or_insert((arrived, value));
     }
 
     pub(super) fn pop_ready(&mut self, now: Instant) -> Option<T> {
-        let next = self.next?;
-        let next_slot = usize::from(next) % WINDOW;
-        let entry = if let Some(entry) = self.slots[next_slot].take() {
-            entry
-        } else {
-            if now < self.deadline()? {
-                return None;
+        let mut sequence = self.next?;
+        if self.slots[slot(sequence)].is_none() && now < self.deadline()? {
+            return None;
+        }
+        // Every buffered sequence is within one window of next. Walk the
+        // ring in playout order, including across the u16 wrap.
+        for _ in 0..WINDOW {
+            if let Some((_, value)) = self.slots[slot(sequence)].take() {
+                self.next = Some(sequence.wrapping_add(1));
+                return Some(value);
             }
-            // Skip only to the nearest buffered sequence, even across wrap.
-            let (index, _) = self
-                .slots
-                .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| entry.as_ref().map(|entry| (index, entry)))
-                .min_by_key(|(_, entry)| entry.sequence.wrapping_sub(next))?;
-            self.slots[index].take()?
-        };
-        self.next = Some(entry.sequence.wrapping_add(1));
-        Some(entry.value)
+            sequence = sequence.wrapping_add(1);
+        }
+        None
     }
 
     pub(super) async fn wait_for_gap(&self) {
@@ -80,7 +69,7 @@ impl<T> RtpOrder<T> {
         self.slots
             .iter()
             .flatten()
-            .map(|entry| entry.arrived)
+            .map(|(arrived, _)| *arrived)
             .min()
             .map(|arrived| arrived + GAP_WAIT)
     }

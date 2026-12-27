@@ -65,6 +65,10 @@ export class AgyUncertainError extends Error {
   }
 }
 
+function rejectedByAgent(error: unknown): boolean {
+  return error instanceof RequestError && [-32601, -32602, -32000, -32002].includes(error.code);
+}
+
 interface Turn {
   id: string;
   sourceId: string;
@@ -175,21 +179,23 @@ export class AgySession {
     let response: { configOptions?: SessionConfigOption[] | null };
     if (this.options.sessionId) {
       this.#sessionId = this.options.sessionId;
-      if (this.#capabilities.sessionCapabilities?.resume) {
-        response = await agent.request(methods.agent.session.resume, { ...request, sessionId: this.#sessionId });
-      } else if (this.#capabilities.loadSession) {
-        response = await agent.request(methods.agent.session.load, { ...request, sessionId: this.#sessionId });
-      } else {
-        throw new Error("AGY cannot reopen the recorded native session");
-      }
+      const reopen = this.#capabilities.sessionCapabilities?.resume ? methods.agent.session.resume
+        : this.#capabilities.loadSession && methods.agent.session.load;
+      if (!reopen) throw new Error("AGY cannot reopen the recorded native session");
+      response = await agent.request(reopen, { ...request, sessionId: this.#sessionId });
     } else {
       const created = await agent.request(methods.agent.session.new, request);
       this.#sessionId = created.sessionId;
       response = created;
     }
-    this.#configOptions = response.configOptions ?? this.#configOptions;
+    const options = response.configOptions ?? this.#configOptions;
     this.#opening = false;
-    this.options.onEvent?.({ type: "config", sessionId: this.sessionId, configOptions: this.configOptions });
+    this.#configure(options);
+  }
+
+  #configure(options: SessionConfigOption[]): void {
+    this.#configOptions = options;
+    if (!this.#opening) this.options.onEvent?.({ type: "config", sessionId: this.sessionId, configOptions: this.configOptions });
   }
 
   #ready(): void {
@@ -252,27 +258,20 @@ export class AgySession {
     if (this.#turn !== turn) return;
     this.#turn = undefined;
     turn.abort.abort();
-    if (turn.error !== undefined) {
-      const rejection = turn.error instanceof RequestError
-        && [-32601, -32602, -32000, -32002].includes(turn.error.code)
+    // Steering responses can arrive out of order; the last non-end stop in submission order wins.
+    const responses = turn.sources.map(source => turn.responses.get(source));
+    if (turn.error !== undefined || !responses.every((response): response is PromptResponse => !!response)) {
+      const rejection = rejectedByAgent(turn.error)
         && turn.sources.length === 1 && !turn.text && !turn.emittedProgress && !turn.tools.size;
       turn.done.reject(rejection ? turn.error : this.#uncertain(turn, "AGY submission has no complete native settlement", turn.error));
       return;
     }
-    let stopReason: StopReason = "end_turn";
-    for (const source of turn.sources) {
-      const response = turn.responses.get(source);
-      if (!response) {
-        turn.done.reject(this.#uncertain(turn, "AGY submission has no complete native settlement"));
-        return;
-      }
-      if (response.stopReason !== "end_turn") stopReason = response.stopReason;
-    }
+    const stop = responses.findLast(response => response.stopReason !== "end_turn");
     const text = turn.awaitingReply ? "" : turn.text.trim();
     turn.done.resolve({
       sessionId: this.sessionId, turnId: turn.id, sourceId: turn.sourceId,
       acceptedSourceIds: [...turn.sources],
-      stopReason,
+      stopReason: stop ? stop.stopReason : "end_turn",
       text, ...(text && turn.textModel), ...(text && turn.includesOpening && { includesOpening: true as const }),
     });
   }
@@ -303,12 +302,11 @@ export class AgySession {
     const response = await bounded(this.#connection.agent.request(methods.agent.session.setConfigOption, {
       sessionId: this.sessionId, configId: id, ...selection,
     }), 10_000, "AGY configuration change was not confirmed").catch(error => {
-      if (error instanceof RequestError && [-32601, -32602, -32000, -32002].includes(error.code)) throw error;
+      if (rejectedByAgent(error)) throw error;
       throw this.#fault ??= new AgyUncertainError(this.sessionId, this.#turn?.sources ?? [],
         [...this.#turn?.responses.keys() ?? []], "AGY configuration change is unconfirmed", { cause: error });
     });
-    this.#configOptions = response.configOptions;
-    this.options.onEvent?.({ type: "config", sessionId: this.sessionId, configOptions: this.configOptions });
+    this.#configure(response.configOptions);
     if (this.#configOptions.find(option => option.id === id)?.currentValue !== value)
       throw new Error("AGY did not confirm the selected configuration value");
     return this.configOptions;
@@ -354,30 +352,20 @@ export class AgySession {
       ...turn.textModel, opening });
   }
 
-  #activity(turn: Turn, text: string): void {
-    if (!text || text === turn.lastActivity) return;
-    turn.lastActivity = text;
-    this.options.onEvent?.({ type: "activity", sessionId: this.sessionId, sourceId: turn.sourceId, turnId: turn.id, text });
-  }
-
-  #update(notification: SessionNotification): void {
-    const update = notification.update;
+  #update({ sessionId, update }: SessionNotification): void {
     // session/new can publish session data before returning its ID.
-    if (notification.sessionId !== this.sessionId && !(this.#opening && !this.sessionId)) return;
+    if (sessionId !== this.sessionId && !(this.#opening && !this.sessionId)) return;
     if (update.sessionUpdate === "usage_update") {
-      this.#usage = { sessionId: notification.sessionId, value: update };
+      this.#usage = { sessionId, value: update };
       return;
     }
     if (update.sessionUpdate === "available_commands_update") {
-      this.#commands = { sessionId: notification.sessionId, available: update.availableCommands };
-      if (notification.sessionId === this.sessionId) this.#firstCommands.resolve();
+      this.#commands = { sessionId, available: update.availableCommands };
+      if (sessionId === this.sessionId) this.#firstCommands.resolve();
       return;
     }
-    if (notification.sessionId !== this.sessionId) return;
-    if (update.sessionUpdate === "config_option_update") {
-      this.#configOptions = update.configOptions;
-      if (!this.#opening) this.options.onEvent?.({ type: "config", sessionId: this.sessionId, configOptions: this.configOptions });
-    }
+    if (sessionId !== this.sessionId) return;
+    if (update.sessionUpdate === "config_option_update") return this.#configure(update.configOptions);
     const turn = this.#turn;
     if (this.#opening || !turn) return;
     switch (update.sessionUpdate) {
@@ -398,21 +386,24 @@ export class AgySession {
           turn.textModel ??= { model: this.model, thoughtLevel: this.thoughtLevel };
         }
         turn.text += update.content.text;
-        break;
+        return;
       }
-      case "tool_call": case "tool_call_update": {
-        this.#progress(turn, update.sessionUpdate === "tool_call");
-        const prior = turn.tools.get(update.toolCallId);
-        const tool = { title: update.title ?? prior?.title ?? "Tool", status: update.status ?? prior?.status };
-        turn.tools.set(update.toolCallId, tool);
-        this.#activity(turn, tool.status ? `${tool.title}: ${tool.status}` : tool.title);
-        break;
-      }
-      case "plan":
-        this.#progress(turn, true);
-        this.#activity(turn, update.entries.filter(entry => entry.status === "in_progress").map(entry => entry.content).join("; "));
-        break;
+      case "tool_call": case "tool_call_update": case "plan": break;
+      default: return;
     }
+    this.#progress(turn, update.sessionUpdate !== "tool_call_update");
+    let text: string;
+    if (update.sessionUpdate === "plan") {
+      text = update.entries.filter(entry => entry.status === "in_progress").map(entry => entry.content).join("; ");
+    } else {
+      const prior = turn.tools.get(update.toolCallId);
+      const tool = { title: update.title ?? prior?.title ?? "Tool", status: update.status ?? prior?.status };
+      turn.tools.set(update.toolCallId, tool);
+      text = tool.status ? `${tool.title}: ${tool.status}` : tool.title;
+    }
+    if (!text || text === turn.lastActivity) return;
+    turn.lastActivity = text;
+    this.options.onEvent?.({ type: "activity", sessionId, sourceId: turn.sourceId, turnId: turn.id, text });
   }
 
   close(gracefulOnly = false): Promise<void> {

@@ -44,6 +44,18 @@ export interface DeferredChoiceRow {
   readonly attached: 0 | 1;
 }
 
+export function choiceColumns(table: "deferred_routing" | "gateway_events") {
+  const queued = table === "deferred_routing";
+  const path = queued ? "$" : "$.input";
+  const field = (name: string) => `json_extract(data, '${path}.${name}')`;
+  return `${queued ? "id" : field("id")} AS id, ${field("text")} AS text, ${field("routingText")} AS routingText,
+    json_type(data, '${path}.slackVerifiedRoutingBody') IS 'true' AS verifiedSlackBody,
+    ${queued ? "message_id" : field("messageId")} AS messageId, ${field("reply.messageId")} AS replyId,
+    ${queued ? "choice_at" : field("receivedAt")} AS authoredAt, coalesce(${field("unresolvedReply")}, 0)
+      OR json_type(data, '${path}.attachments') IS NOT 'array'
+      OR json_array_length(data, '${path}.attachments') > 0 AS attached`;
+}
+
 export class DeferredRoutingQueue {
   constructor(private readonly db: Database) {
     this.db.transaction(() => {
@@ -154,12 +166,7 @@ export class DeferredRoutingQueue {
 
   choices(input: Pick<Inbound, "id" | "route" | "receivedAt">, deadline: number): Iterable<DeferredChoiceRow> {
     return this.db.query<DeferredChoiceRow, [string, number, number, string]>(`
-      SELECT id, json_extract(data, '$.text') AS text, json_extract(data, '$.routingText') AS routingText,
-        json_type(data, '$.slackVerifiedRoutingBody') IS 'true' AS verifiedSlackBody, message_id AS messageId,
-        json_extract(data, '$.reply.messageId') AS replyId, choice_at AS authoredAt,
-        coalesce(json_extract(data, '$.unresolvedReply'), 0)
-          OR json_type(data, '$.attachments') IS NOT 'array'
-          OR json_array_length(data, '$.attachments') > 0 AS attached
+      SELECT ${choiceColumns("deferred_routing")}
       FROM deferred_routing INDEXED BY deferred_routing_choice
       WHERE physical_route = ? AND choice_at BETWEEN ? AND ? AND id <> ?
     `).iterate(physicalRouteKey(input.route), input.receivedAt, deadline, input.id);

@@ -186,29 +186,22 @@ function printJson(value: unknown): void {
   console.log(JSON.stringify(value, null, 2));
 }
 
-function commandFlags(args: string[], usage: string, toggles: string | readonly string[], valueFlags: string[], marker?: string) {
-  const values = new Map<string, string>();
-  const allowed = typeof toggles === "string" ? [toggles] : toggles;
-  let toggle: string | undefined;
-  let marked = false;
+function commandFlags(args: string[], usage: string, switches: string[], singles: string[], repeated: string[] = []) {
+  const flags = new Map<string, string[]>();
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
-    if (marker !== undefined && flag === marker) {
-      if (marked) throw new Error(usage);
-      marked = true;
-      continue;
+    const many = repeated.includes(flag);
+    if (flags.has(flag) && !many) throw new Error(usage);
+    const values = flags.get(flag) ?? [];
+    if (!switches.includes(flag)) {
+      const value = args[++i];
+      if ((!many && !singles.includes(flag)) || !value || value.startsWith("-")) throw new Error(usage);
+      values.push(value);
     }
-    if (allowed.includes(flag)) {
-      if (toggle) throw new Error(usage);
-      toggle = flag;
-      continue;
-    }
-    const value = args[++i];
-    if (!valueFlags.includes(flag) || values.has(flag) || !value || value.startsWith("-")) throw new Error(usage);
-    values.set(flag, value);
+    flags.set(flag, values);
   }
-  if (marker !== undefined && !marked) throw new Error(usage);
-  return { enabled: toggle !== undefined, toggle, values };
+  const all = (flag: string) => flags.get(flag) ?? [];
+  return { all, get: (flag: string) => all(flag)[0], has: (flag: string) => flags.has(flag) };
 }
 
 async function workerCommand(args: string[]): Promise<void> {
@@ -224,8 +217,8 @@ async function workerCommand(args: string[]): Promise<void> {
       if (!destination || destination.startsWith("-")) throw new Error(usage);
       if (flags.includes("--direct")) {
         const directUsage = "Usage: omp-sa worker add HOST --direct [--init-paths [--capacity N]] [--remote-command CMD] [--config FILE]";
-        const { enabled: initPaths, values } = commandFlags(flags, directUsage, "--init-paths",
-          ["--config", "--remote-command", "--capacity"], "--direct");
+        const values = commandFlags(flags, directUsage, ["--direct", "--init-paths"], ["--config", "--remote-command", "--capacity"]);
+        const initPaths = values.has("--init-paths");
         const capacity = values.get("--capacity");
         if (capacity !== undefined && (!initPaths || !/^[1-9][0-9]*$/.test(capacity) || Number(capacity) > 128))
           throw new Error(directUsage);
@@ -237,15 +230,16 @@ async function workerCommand(args: string[]): Promise<void> {
           ...(values.has("--remote-command") ? { remoteCommand: values.get("--remote-command") } : {}) }, workerDescribe));
         return;
       }
-      const { toggle, values } = commandFlags(flags, usage, ["--default", "--default-current"], ["--config", "--local-repo"]);
+      const values = commandFlags(flags, usage, ["--default", "--default-current"], ["--config", "--local-repo"]);
       const localRepo = values.get("--local-repo");
-      if (localRepo && !toggle) throw new Error(usage);
+      const useDefault = values.has("--default"), useCurrent = values.has("--default-current");
+      if ((useDefault && useCurrent) || (localRepo && !useDefault && !useCurrent)) throw new Error(usage);
       const config = await loadConfig(values.get("--config") ?? "config.local.json");
       const { addWorker } = await import("./worker/worker-registration");
       const { workerDescribe } = await import("./worker/worker-wire");
       const result = await addWorker({ destination, stateDir: config.stateDir,
-        ...(toggle === "--default" && { defaultRepositoryRoot: localRepo ?? config.headCwd }),
-        ...(toggle === "--default-current" && { defaultCurrentRepositoryRoot: localRepo ?? config.headCwdSource ?? config.headCwd }),
+        ...(useDefault && { defaultRepositoryRoot: localRepo ?? config.headCwd }),
+        ...(useCurrent && { defaultCurrentRepositoryRoot: localRepo ?? config.headCwdSource ?? config.headCwd }),
       }, workerDescribe);
       printJson(result);
       if (result.status === "pending" && result.verificationError) process.exitCode = 1;
@@ -258,9 +252,7 @@ async function workerCommand(args: string[]): Promise<void> {
       const destination = doctor ? operands[0] : undefined;
       if (doctor && (!destination || destination.startsWith("-"))) throw new Error(usage);
       const flags = doctor ? operands.slice(1) : operands;
-      const [flag, file] = flags;
-      if (flags.length !== 0 && (flags.length !== 2 || flag !== "--config" || !file || file.startsWith("-")))
-        throw new Error(usage);
+      const file = commandFlags(flags, usage, [], ["--config"]).get("--config");
       const stateDir = await loadStateDirectory(file ?? "config.local.json");
       const { workerInventory, workerDoctor } = await import("./worker/worker-doctor");
       if (destination) {
@@ -277,34 +269,18 @@ async function workerCommand(args: string[]): Promise<void> {
       const serve = direct && operands.at(-1) === "--serve";
       const usage = direct ? "Usage: omp-sa worker init --direct [--allow-paths] [--native-profile] [--repo PATH ...] [--capacity N]"
         : "Usage: omp-sa worker init --head-key PUBLIC_KEY [--capacity N] [--repo PATH | --current-repo PATH | --trusted-repo PATH]...";
-      let headKey: string | undefined;
-      let slots: number | undefined;
-      let pathPlacement: true | undefined;
-      let nativeProfile: true | undefined;
-      const repositories: string[] = [];
-      const currentRepositories: string[] = [];
-      const trustedRepositories: string[] = [];
-      for (let index = direct ? 1 : 0; index < operands.length - Number(serve);) {
-        if (direct && operands[index] === "--allow-paths" && !pathPlacement) {
-          pathPlacement = true;
-          index++;
-          continue;
-        }
-        if (direct && operands[index] === "--native-profile" && !nativeProfile) {
-          nativeProfile = true;
-          index++;
-          continue;
-        }
-        const [flag, value] = [operands[index], operands[index + 1]];
-        index += 2;
-        if (!value || value.startsWith("-")) throw new Error(usage);
-        if (!direct && flag === "--head-key" && headKey === undefined) headKey = value;
-        else if (flag === "--capacity" && slots === undefined && /^[1-9][0-9]*$/.test(value)) slots = Number(value);
-        else if (flag === "--repo") repositories.push(value);
-        else if (!direct && flag === "--current-repo") currentRepositories.push(value);
-        else if (!direct && flag === "--trusted-repo") trustedRepositories.push(value);
-        else throw new Error(usage);
-      }
+      const flags = commandFlags(operands.slice(Number(direct), operands.length - Number(serve)), usage,
+        direct ? ["--allow-paths", "--native-profile"] : [], direct ? ["--capacity"] : ["--capacity", "--head-key"],
+        direct ? ["--repo"] : ["--repo", "--current-repo", "--trusted-repo"]);
+      const headKey = flags.get("--head-key");
+      const capacityText = flags.get("--capacity");
+      if (capacityText !== undefined && !/^[1-9][0-9]*$/.test(capacityText)) throw new Error(usage);
+      const slots = capacityText === undefined ? undefined : Number(capacityText);
+      const pathPlacement = flags.has("--allow-paths") || undefined;
+      const nativeProfile = flags.has("--native-profile") || undefined;
+      const repositories = flags.all("--repo");
+      const currentRepositories = flags.all("--current-repo");
+      const trustedRepositories = flags.all("--trusted-repo");
       if ((!direct && !headKey) || (!pathPlacement && !(repositories.length + currentRepositories.length + trustedRepositories.length)))
         throw new Error(usage);
       if (nativeProfile && !pathPlacement) throw new Error(usage);
@@ -415,7 +391,8 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
       extra = " --manifest-token-env NAME";
     }
     const usage = `Usage: ${command} --config FILE${extra} [--apply]`;
-    const { enabled: apply, values } = commandFlags(args.slice(1), usage, "--apply", valueFlags);
+    const values = commandFlags(args.slice(1), usage, ["--apply"], valueFlags);
+    const apply = values.has("--apply");
     const required = (flag: string) => {
       const value = values.get(flag);
       if (!value) throw new Error(usage);

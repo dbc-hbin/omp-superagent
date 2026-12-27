@@ -713,7 +713,7 @@ test("a journal hold cannot override a live PID or a replacement endpoint", asyn
 });
 
 test("resume controls are settled without being sent as native prompts", async () => {
-  const { runtime, store, config, hosts, messenger, lane } = laneFixture("one", route("11"));
+  const { runtime, store, hosts, messenger, lane } = laneFixture("one", route("11"));
   store.updateLane(lane.id, 0, { workState: "paused" });
   await runtime.start();
   await admit(runtime, message("135", lane.route, "/resume"));
@@ -803,6 +803,15 @@ test("an absent memory adapter remains explicit without blocking native lane rep
   expect(host.commands.some(command => command.type === "get_worker_memory")).toBe(false);
 });
 
+async function startNoteLane(f: ReturnType<typeof remoteFixture>, id: string) {
+  await f.runtime.start();
+  const source = headMessage(id, route(id));
+  const lane = await startRemoteLane(f, source, { title: "Native notes", kickoff: "Complete the task.", model: executionModel });
+  const host = f.workerHost();
+  host.entries = [workerMemoryNote];
+  return { source, lane, host };
+}
+
 test("worker memory notes do not delay a second remote reply or controller stop", async () => {
   const entered = Promise.withResolvers<void>();
   const acknowledge = Promise.withResolvers<void>();
@@ -823,11 +832,7 @@ test("worker memory notes do not delay a second remote reply or controller stop"
     return { status: "synced", imported: 1, skipped: 0, uncertain: 0 };
   } });
   Object.assign(f.config, { remoteMemorySync: true });
-  await f.runtime.start();
-  const source = headMessage("memory-minimal", route("memory-minimal"));
-  const lane = await startRemoteLane(f, source, { title: "Native notes", kickoff: "Complete the task.", model: executionModel });
-  const host = f.workerHost();
-  host.entries = [workerMemoryNote];
+  const { source, lane, host } = await startNoteLane(f, "memory-minimal");
   f.main.complete("");
   host.complete("Native lane work completed.");
   try {
@@ -873,11 +878,7 @@ test("worker memory notes on an idle reattached lane synchronize without replayi
     imported.resolve();
     return { status: "synced", imported: 1, skipped: 0, uncertain: 0 };
   } });
-  await f.runtime.start();
-  const source = headMessage("memory-reattach", route("memory-reattach"));
-  const lane = await startRemoteLane(f, source, { title: "Native notes", kickoff: "Complete the task.", model: executionModel });
-  const host = f.workerHost();
-  host.entries = [workerMemoryNote];
+  const { source, lane, host } = await startNoteLane(f, "memory-reattach");
   f.main.complete("");
   host.complete("Work finished before memory synchronization.");
   await f.main.whenPrompts(2);
@@ -909,11 +910,7 @@ test("worker memory notes retry a failed idle snapshot read without replaying se
     imported.resolve();
     return { status: "synced", imported: 1, skipped: 0, uncertain: 0 };
   } });
-  await f.runtime.start();
-  const source = headMessage("memory-read-retry", route("memory-read-retry"));
-  const lane = await startRemoteLane(f, source, { title: "Native notes", kickoff: "Complete the task.", model: executionModel });
-  const host = f.workerHost();
-  host.entries = [workerMemoryNote];
+  const { source, lane, host } = await startNoteLane(f, "memory-read-retry");
   f.main.complete("");
   host.complete("The original work is complete.");
   await f.main.whenPrompts(2);
@@ -955,11 +952,7 @@ test("worker memory notes discard a snapshot when the native epoch changes durin
     imported.resolve();
     return { status: "synced", imported: 1, skipped: 0, uncertain: 0 };
   } });
-  await f.runtime.start();
-  const source = headMessage("memory-epoch", route("memory-epoch"));
-  const lane = await startRemoteLane(f, source, { title: "Native notes", kickoff: "Complete the task.", model: executionModel });
-  const host = f.workerHost();
-  host.entries = [workerMemoryNote];
+  const { lane, host } = await startNoteLane(f, "memory-epoch");
   f.main.complete("");
   host.complete("First work completed.");
   await f.main.whenPrompts(2);

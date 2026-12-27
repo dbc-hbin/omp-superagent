@@ -76,48 +76,46 @@ function unique<T extends { readonly key: string }>(rows: readonly T[]): T[] {
     .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 }
 
-type Run = Static<typeof checkPageSchema>["check_runs"][number];
-type Status = Static<typeof statusSchema>;
-type FailureDetails = readonly [name: string, url: string | null];
-type CheckEvidence = readonly [
-  id: number, status: Run["status"], started: string | null, completed: string | null,
-  conclusion: Run["conclusion"], failure: FailureDetails | null,
-];
-type StatusEvidence = readonly [id: number, state: Status["state"], failure: FailureDetails | null];
+type Run = Omit<Static<typeof checkPageSchema>["check_runs"][number], "head_sha">;
+type Status = Omit<Static<typeof statusSchema>, "created_at">;
 
-function readCheckRuns(root: string, head: string, signal: AbortSignal): Promise<CheckEvidence[]> {
+function readCheckRuns(root: string, head: string, signal: AbortSignal): Promise<Run[]> {
   return request(`${root}/commits/${head}/check-runs?per_page=100&filter=latest`, raw => {
     const checks = parseWire(pages(checkPageSchema), raw);
     const runs = checks.flatMap(page => page.check_runs);
-    const checkCount = checks[0]?.total_count;
-    if (checks.some(page => page.total_count !== checkCount) || runs.length !== checkCount
-      || new Set(runs.map(run => run.id)).size !== checkCount
+    if (checks.some(page => page.total_count !== runs.length)
+      || new Set(runs.map(run => run.id)).size !== runs.length
       || runs.some(run => run.head_sha !== head)) throw new PrReadError("response");
-    return runs.sort((left, right) => left.id - right.id).map(run =>
-      [run.id, run.status, run.started_at, run.completed_at, run.conclusion, [run.name, run.html_url]]);
+    // Keep only the observed evidence across subsequent API reads, not arbitrary API payloads.
+    return runs.sort((left, right) => left.id - right.id)
+      .map(({ id, status, started_at, completed_at, conclusion, name, html_url }) =>
+        ({ id, status, started_at, completed_at, conclusion, name, html_url }));
   }, signal);
 }
 
-function readStatuses(root: string, head: string, signal: AbortSignal): Promise<StatusEvidence[]> {
+function readStatuses(root: string, head: string, signal: AbortSignal): Promise<Status[]> {
   return request(`${root}/commits/${head}/statuses?per_page=100`, raw => {
     const pagesOfStatuses = parseWire(pages(Type.Array(statusSchema)), raw);
     // Status history includes old failures superseded by a pending/success rerun.
     const latest = new Map<string, Status>();
     for (const page of pagesOfStatuses) for (const status of page) {
       const previous = latest.get(status.context);
-      if (!previous || status.id > previous.id) latest.set(status.context, status);
+      if (!previous || status.id > previous.id) {
+        const { id, state, context, target_url } = status;
+        latest.set(context, { id, state, context, target_url });
+      }
     }
-    return Array.from(latest.values(), status => [status.id, status.state, [status.context, status.target_url]]);
+    return [...latest.values()];
   }, signal);
 }
 
-function checkAttempt([id, , started, completed, conclusion]: CheckEvidence): string {
+function checkAttempt({ id, started_at: started, completed_at: completed, conclusion }: Run): string {
   return `check:${id}:${fingerprint([started, completed, conclusion])}`;
 }
 
-function sameAttempt(left: CheckEvidence, right: CheckEvidence): boolean {
-  if (left[0] !== right[0] || left[1] !== right[1]) return false;
-  return (left[2] === right[2] && left[3] === right[3] && left[4] === right[4])
+function sameAttempt(left: Run, right: Run): boolean {
+  if (left.id !== right.id || left.status !== right.status) return false;
+  return (left.started_at === right.started_at && left.completed_at === right.completed_at && left.conclusion === right.conclusion)
     || checkAttempt(left) === checkAttempt(right);
 }
 
@@ -128,14 +126,13 @@ export async function readPrSnapshot(
   const root = `repos/${parsed.owner}/${parsed.repo}`;
   const endpoint = `${root}/pulls/${parsed.number}`;
   const { signal } = options;
-  const metadataPages = await api(endpoint, pages(metadataSchema), signal);
-  const start = metadataPages[0];
-  if (!start || metadataPages.length !== 1 || (start.merged && (start.state !== "closed" || start.merge_commit_sha === null)))
+  const metadata = Type.Tuple([metadataSchema]);
+  const [start] = await api(endpoint, metadata, signal);
+  if (start.merged && (start.state !== "closed" || start.merge_commit_sha === null))
     throw new PrReadError("response");
   const head = start.head.sha;
-  const users = await api("user", pages(loginSchema), signal);
-  if (users.length !== 1 || !users[0]) throw new PrReadError("response");
-  const self = users[0].login.toLowerCase();
+  const [user] = await api("user", Type.Tuple([loginSchema]), signal);
+  const self = user.login.toLowerCase();
   const comments = (await api(`${root}/issues/${parsed.number}/comments?per_page=100`, pages(Type.Array(commentSchema)), signal)).flat();
   const reviewComments = (await api(`${endpoint}/comments?per_page=100`, pages(Type.Array(commentSchema)), signal)).flat();
   const reviews = (await api(`${endpoint}/reviews?per_page=100`, pages(Type.Array(reviewSchema)), signal)).flat();
@@ -173,25 +170,25 @@ export async function readPrSnapshot(
   const skips: string[] = [];
   let ciPending = false;
   for (const run of runs) {
-    const [, status, , completed, conclusion, details] = run;
-    if (status !== "completed" || conclusion === null) { ciPending = true; continue; }
+    const { conclusion } = run;
+    if (run.status !== "completed" || conclusion === null) { ciPending = true; continue; }
     switch (conclusion) {
       case "success":
-        if (completed) successes.push(checkAttempt(run));
+        if (run.completed_at) successes.push(checkAttempt(run));
         else ciPending = true;
         break;
       case "neutral": case "skipped": skips.push(checkAttempt(run)); break;
       default:
-        failures.push({ key: checkAttempt(run), name: safeText(details![0], 256), url: safeUrl(details![1]), conclusion });
+        failures.push({ key: checkAttempt(run), name: safeText(run.name, 256), url: safeUrl(run.html_url), conclusion });
         break;
     }
   }
-  for (const [id, state, details] of statuses) {
+  for (const { id, state, context, target_url } of statuses) {
     switch (state) {
       case "success": successes.push(`status:${id}`); break;
       case "pending": ciPending = true; break;
       case "error": case "failure":
-        failures.push({ key: `status:${id}`, name: safeText(details![0], 256), url: safeUrl(details![1]), conclusion: state });
+        failures.push({ key: `status:${id}`, name: safeText(context, 256), url: safeUrl(target_url), conclusion: state });
         break;
     }
   }
@@ -237,9 +234,7 @@ export async function readPrSnapshot(
       if (!(error instanceof PrReadError) || error.reason !== "request") throw error;
     }
   }
-  const finalPages = await api(endpoint, pages(metadataSchema), signal);
-  const end = finalPages[0];
-  if (!end || finalPages.length !== 1) throw new PrReadError("response");
+  const [end] = await api(endpoint, metadata, signal);
   if (end.head.sha !== head || end.state !== start.state || end.merged !== start.merged
     || end.merge_commit_sha !== start.merge_commit_sha) throw new PrReadError("changed");
   return {

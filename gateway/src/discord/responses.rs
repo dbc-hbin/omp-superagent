@@ -1,10 +1,9 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::native_dialog::{Dialog, Question};
+use crate::native_dialog::{Dialog, Question, distinct};
 use crate::picker::PREFIX;
 
 use super::dialogs::PAGE;
@@ -40,10 +39,8 @@ fn invalid() -> EffectError {
 }
 
 fn index(value: &str) -> Option<usize> {
-    if value.is_empty()
-        || (value.len() > 1 && value.starts_with('0'))
-        || !value.bytes().all(|byte| byte.is_ascii_digit())
-    {
+    // usize parsing accepts a leading plus or zero padding, unlike control IDs.
+    if value != "0" && value.starts_with(['+', '0']) {
         return None;
     }
     value.parse().ok()
@@ -68,9 +65,7 @@ impl Callback {
 }
 
 fn selected_labels(question: &Question, values: &[String]) -> Effect<Vec<String>> {
-    if (!question.multi && values.len() > 1)
-        || values.iter().collect::<HashSet<_>>().len() != values.len()
-    {
+    if (!question.multi && values.len() > 1) || !distinct(values.iter()) {
         return Err(invalid());
     }
     values
@@ -128,13 +123,14 @@ fn requested(pending: &Pending, action: &str, callback: &Callback, kind: u8) -> 
             {
                 return Ok(Action::Page(page));
             }
-            if menu && (action == "select" || action.starts_with("select-")) {
-                let Some(page) = (if action == "select" {
-                    Some(0)
+            if menu {
+                let page = if action == "select" {
+                    0
                 } else {
-                    action.strip_prefix("select-").and_then(index)
-                }) else {
-                    return Err(invalid());
+                    action
+                        .strip_prefix("select-")
+                        .and_then(index)
+                        .ok_or_else(invalid)?
                 };
                 let [value] = callback.values.as_slice() else {
                     return Err(invalid());
@@ -183,7 +179,12 @@ fn requested(pending: &Pending, action: &str, callback: &Callback, kind: u8) -> 
 }
 
 impl State {
-    pub(super) async fn interaction(self: &Arc<Self>, raw: Value, ready: bool, fresh: bool) -> Effect<()> {
+    pub(super) async fn interaction(
+        self: &Arc<Self>,
+        raw: Value,
+        ready: bool,
+        fresh: bool,
+    ) -> Effect<()> {
         if let Some(id) = raw["data"]["custom_id"].as_str()
             && let Some(action) = id.strip_prefix(super::dashboard::PREFIX)
         {
@@ -192,31 +193,38 @@ impl State {
         let Ok(interaction) = serde_json::from_value::<Interaction>(raw) else {
             return Ok(());
         };
-        if let Some(data) = interaction.data.as_ref()
-            && data["custom_id"].as_str().is_some_and(|id| id.starts_with(super::releases::PREFIX))
+        let data = interaction.data.as_ref();
+        if let Some(data) = data
+            && data["custom_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(super::releases::PREFIX))
         {
-            return self.release_interaction(&interaction, data, ready, fresh).await;
+            return self
+                .release_interaction(&interaction, data, ready, fresh)
+                .await;
         }
         let guild = interaction.guild_id.as_deref();
         if self.ctx.has_group_guild(guild) {
-            let Some(channel_id) = interaction.channel_id() else { return Ok(()) };
+            let Some(channel_id) = interaction.channel_id() else {
+                return Ok(());
+            };
             if self.ctx.group_room(guild, channel_id).is_some() {
                 return Ok(());
             }
             // A control's channel may be a thread whose policy belongs to its parent.
-            let Ok(channel) = self.channel_by_id(channel_id, false).await else { return Ok(()) };
+            let Ok(channel) = self.channel_by_id(channel_id, false).await else {
+                return Ok(());
+            };
             if channel.guild_id.as_deref() != guild
-                || self.route_for(&channel).is_ok_and(|route| self.group_route(&route))
+                || self
+                    .route_for(&channel)
+                    .is_ok_and(|route| self.group_route(&route))
             {
                 return Ok(());
             }
         }
         if interaction.kind == 2 {
-            if interaction
-                .data
-                .as_ref()
-                .is_some_and(|data| data["type"] == 1)
-            {
+            if data.is_some_and(|data| data["type"] == 1) {
                 return self.command_interaction(&interaction, ready, fresh).await;
             }
             return Ok(());
@@ -229,14 +237,16 @@ impl State {
         {
             return Ok(());
         }
-        let Some(data) = interaction.data.as_ref() else {
+        let Some(data) = data else {
             return Ok(());
         };
         let Ok(callback) = serde_json::from_value::<Callback>(data.clone()) else {
             return Ok(());
         };
         if callback.custom_id.starts_with(PREFIX) {
-            return self.picker_interaction(&interaction, &callback, ready, fresh).await;
+            return self
+                .picker_interaction(&interaction, &callback, ready, fresh)
+                .await;
         }
         if callback.custom_id.starts_with(super::collaboration::PREFIX) {
             return self.peer_interaction(&interaction, &callback).await;
@@ -244,17 +254,12 @@ impl State {
         let Some((token, action)) = cards::split_control(&callback.custom_id) else {
             return Ok(());
         };
+        let deny = |message| self.rest.ephemeral(&interaction, message);
         if interaction
             .user()
             .is_none_or(|user| user.id != self.config.owner_id || user.bot)
         {
-            return self
-                .rest
-                .ephemeral(
-                    &interaction,
-                    "Only the configured owner can answer this request.",
-                )
-                .await;
+            return deny("Only the configured owner can answer this request.").await;
         }
         // Restore the exact original card before considering owner responses.
         if !ready {
@@ -264,32 +269,12 @@ impl State {
                 .map_err(|_| broken("Discord approval startup gate remains closed"))?;
         }
         let card = self.cards.pending.read().await.get(token).cloned();
-        let Some(card) = card else {
-            return self
-                .rest
-                .ephemeral(
-                    &interaction,
-                    "This request is expired or already being handled.",
-                )
-                .await;
-        };
-        let Ok(mut pending) = card.try_lock() else {
-            return self
-                .rest
-                .ephemeral(
-                    &interaction,
-                    "This request is expired or already being handled.",
-                )
-                .await;
+        let expired = "This request is expired or already being handled.";
+        let Some(mut pending) = card.as_ref().and_then(|card| card.try_lock().ok()) else {
+            return deny(expired).await;
         };
         if !pending.active {
-            return self
-                .rest
-                .ephemeral(
-                    &interaction,
-                    "This request is expired or already being handled.",
-                )
-                .await;
+            return deny(expired).await;
         }
         let route = &pending.approval.route;
         if self.group_route(route) {
@@ -302,26 +287,13 @@ impl State {
                 .as_ref()
                 .is_some_and(|source| valid_card(source, route, &pending.message_id, token))
         {
-            return self
-                .rest
-                .ephemeral(
-                    &interaction,
-                    "This control does not belong to this destination or request.",
-                )
-                .await;
+            return deny("This control does not belong to this destination or request.").await;
         }
         self.destination(route).await?;
-        let response =
-            match requested(&pending, action, &callback, interaction.kind) {
-                Ok(response) => response,
-                Err(_) => return self
-                    .rest
-                    .ephemeral(
-                        &interaction,
-                        "This action does not match the current question; nothing was submitted.",
-                    )
-                    .await,
-            };
+        let Ok(response) = requested(&pending, action, &callback, interaction.kind) else {
+            return deny("This action does not match the current question; nothing was submitted.")
+                .await;
+        };
         match response {
             Action::Reply(response) => {
                 // Freeze only after the answer (or its deduped receipt) is durable.

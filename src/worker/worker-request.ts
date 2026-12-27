@@ -13,20 +13,15 @@ const end = "(?![\\s\\S])";
 const text = Type.String({ minLength: 1, maxLength: 4096, pattern: `^[^\\u0000-\\u001f\\u007f]+${end}` });
 const absolute = Type.String({ maxLength: 4096, pattern: `^/[^\\u0000-\\u001f\\u007f]*${end}` });
 const id = Type.String({ minLength: 1, maxLength: 128, pattern: `^[a-zA-Z0-9][a-zA-Z0-9_-]*${end}` });
-const repoId = Type.String({ pattern: `^[0-9a-f]{64}${end}` });
+const { repoId, subdir } = workerMemoryProjectSchema.properties;
 const generation = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
-const subdir = Type.String({ maxLength: 2048, pattern: `^[^\\\\\\u0000-\\u001f\\u007f]*${end}` });
-const workspaceFields = {
-  repoId,
-  revision: workerRevisionSchema,
-  subdir,
-  workerCheckout: Type.Optional(workerCheckoutSchema),
-};
-const workspace = Type.Object(workspaceFields, strict);
+const workspace = Type.Object({
+  repoId, revision: workerRevisionSchema, subdir, workerCheckout: Type.Optional(workerCheckoutSchema),
+}, strict);
 const currentWorkspace = Type.Object({ repoId, subdir, current: Type.Literal(true) }, strict);
 const laneFields = { generation, laneId: workerLaneIdSchema };
 const directoryFields = { directory: workerDirectorySchema };
-const laneRefSchema = Type.Union([Type.Object({ ...workspaceFields, ...laneFields }, strict),
+const laneRefSchema = Type.Union([Type.Object({ ...workspace.properties, ...laneFields }, strict),
   Type.Object({ ...directoryFields, ...laneFields }, strict)]);
 const role = Type.String({ pattern: `^[a-zA-Z][a-zA-Z0-9_-]{0,127}${end}` });
 type NativeLevel = NonNullable<LanePresetSnapshot["defaultThinkingLevel"]>;

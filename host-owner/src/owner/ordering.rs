@@ -1,4 +1,4 @@
-use std::{future::ready, time::Duration};
+use std::time::Duration;
 
 use super::*;
 use tokio::io::{BufReader, ReadHalf, WriteHalf, split};
@@ -103,7 +103,7 @@ impl Fixture {
         });
         let (lifecycle, fake_control) = UnixStream::pair().unwrap();
         let (input, output) = lifecycle.into_split();
-        let _control_reader = control.start(control_pump, input, output, |_, _| ready(()), ready);
+        let _control_reader = control.start(control_pump, input, output, |_, _| {}, |_| {});
         (owner, pump, Wire::new(fake_control))
     }
 

@@ -4,7 +4,8 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::{Api, catalog, redact};
+use super::{Api, redact};
+use crate::commands::TELEGRAM;
 
 const INSPECTION: &str = "Telegram command inspection failed: bot identity, owner DM, allowed-group membership, or menu response could not be verified. No mutation was attempted; raw API details suppressed. No automatic retry was attempted.";
 const WRITE: &str = "Telegram command menu update is unresolved: the request failed and may have reached Telegram; earlier scopes may already have changed. No automatic retry was attempted; raw API details suppressed. Inspect with telegram-commands without --apply before deciding any further mutation.";
@@ -152,7 +153,7 @@ async fn owner_scopes<'a>(
     Some(targets)
 }
 
-async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
+pub(super) async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
     let request = CommandRequest::deserialize(req).map_err(|_| INSPECTION)?;
     let owner = safe_id(request.owner_id).filter(|&id| id > 0).ok_or(IDS)?;
     if request.allowed_chat_ids.iter().any(|id| !safe_id(id).is_some_and(|id| id < 0)) {
@@ -168,7 +169,7 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
     let bot = BotApi::new(api).await.ok_or(INSPECTION)?;
     let bot_id = bot.bot_id(request.owner_id).await.ok_or(INSPECTION)?;
     let scopes = owner_scopes(&bot, &request, owner).await.ok_or(INSPECTION)?;
-    let planned: Vec<MenuCommand> = catalog().iter().map(|command| MenuCommand {
+    let planned: Vec<MenuCommand> = TELEGRAM.iter().map(|command| MenuCommand {
         command: command.name.to_owned(),
         description: command.description.to_owned(),
     }).collect();
@@ -212,7 +213,7 @@ async fn commands(req: &Value, api: &Api) -> Result<Value, &'static str> {
     }))
 }
 
-async fn avatar(req: &Value, api: &Api) -> Result<Value, &'static str> {
+pub(super) async fn avatar(req: &Value, api: &Api) -> Result<Value, &'static str> {
     let owner = req["ownerId"].as_str().ok_or(PROFILE_INSPECTION)?;
     let bot = BotApi::new(api).await.ok_or(PROFILE_INSPECTION)?;
     let id = bot.bot_id(owner).await.ok_or(PROFILE_INSPECTION)?;
@@ -236,12 +237,4 @@ async fn avatar(req: &Value, api: &Api) -> Result<Value, &'static str> {
         "platform": "telegram", "status": "applied",
         "message": "Mascot upload accepted by Telegram; current profile photo confirmed by getUserProfilePhotos.",
     }))
-}
-
-pub(super) async fn run(op: &str, req: &Value, api: &Api) -> Result<Value, &'static str> {
-    match op {
-        "telegram-commands" => commands(req, api).await,
-        "telegram-avatar" => avatar(req, api).await,
-        _ => Err("Unsupported Telegram operator operation"),
-    }
 }

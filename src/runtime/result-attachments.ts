@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { getAgentDir, Serial } from "@oh-my-pi/pi-utils";
 import { getAgentDbPath } from "@oh-my-pi/pi-utils/dirs";
 import { authorizeRoute, type Config } from "../config/config";
-import { routeKey, type InputRecord, type Route, type StorePort } from "../contracts";
+import { cancelledOrUncertain, hasUserSource, routeKey, type InputRecord, type Route, type StorePort } from "../contracts";
 import { workerPlacementDirectiveKind } from "../messaging/written-directives";
 import { discordWorkThreadSource } from "../messaging/discord-work-thread";
 import { discardResultAttachment, importWorkerResult, isOriginalAttachmentMessage, pruneResultAttachments, readResultAttachmentDirective,
@@ -84,10 +84,10 @@ export class ResultAttachments {
 
   workerSource(inputId: string): WorkerResultSource | undefined {
     const binding = this.store.resultAttachmentDelivery(inputId);
-    if (!binding || this.store.getMeta(`user-source:${binding.source.id}`) !== "true") return;
+    if (!binding || !hasUserSource(this.store, binding.source.id)) return;
     const { source, route } = binding;
     const directive = readResultAttachmentDirective(source, "worker");
-    if (!directive || source.state === "cancelled" || source.state === "uncertain") return;
+    if (!directive || cancelledOrUncertain(source)) return;
     try {
       this.authorizeOwner(source.route);
       this.authorizeOwner(route);
@@ -118,8 +118,7 @@ export class ResultAttachments {
   }
 
   private authorizeSource(target: string, path: string, { source, route }: AttachmentBinding, destination: "local" | "worker"): void {
-    if (source.state === "cancelled" || source.state === "uncertain"
-      || this.store.getMeta(`user-source:${source.id}`) !== "true" || !isOriginalAttachmentMessage(source))
+    if (cancelledOrUncertain(source) || !hasUserSource(this.store, source.id) || !isOriginalAttachmentMessage(source))
       throw new ResultAttachmentError("Result attachments require the original owner message");
     this.authorizeOwner(source.route);
     this.authorizeOwner(route);

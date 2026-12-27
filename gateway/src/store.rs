@@ -198,17 +198,11 @@ impl Store {
     ) -> Result<EffectStart> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let previous = tx
+        let previous: Option<(String, String, Option<String>)> = tx
             .query_row(
                 "SELECT operation,arguments,result FROM gateway_effects WHERE id=?",
                 [id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
+                |row| row.try_into(),
             )
             .optional()?;
         let start = if let Some((saved_operation, saved_args, result)) = previous {
@@ -301,12 +295,37 @@ pub enum EffectStart {
     Previous(Value),
 }
 
+fn has_table(db: &Connection, name: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=? AND type='table')",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
+fn query_json(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Option<Value>> {
+    let data: Option<String> = db.query_row(sql, params, |row| row.get(0)).optional()?;
+    Ok(data.as_deref().map(serde_json::from_str).transpose()?)
+}
+
 fn get_meta(db: &Connection, key: &str) -> Result<Option<String>> {
     Ok(db
         .query_row("SELECT value FROM metadata WHERE key=?", [key], |row| {
             row.get(0)
         })
         .optional()?)
+}
+
+fn json_meta<T: serde::de::DeserializeOwned>(db: &Connection, key: &str) -> Result<Option<T>> {
+    let data = get_meta(db, key)?;
+    Ok(data.as_deref().map(serde_json::from_str).transpose()?)
+}
+
+fn preserve_head_settings(tx: &rusqlite::Transaction<'_>, from: &str, to: &str, plan: &Value) -> Result<()> {
+    let cleared_roles = json_meta::<Value>(tx, &format!("head:model-settings:{from}"))?
+        .and_then(|saved| saved.get("clearedRoles").cloned()).unwrap_or_else(|| json!([]));
+    let settings = &plan["attestation"]["selection"]["modelSettings"];
+    set_meta(tx, &format!("head:model-settings:{to}"), &json!({ "settings": settings, "clearedRoles": cleared_roles }).to_string())
 }
 
 fn set_meta(db: &Connection, key: &str, value: &str) -> Result<()> {
@@ -339,6 +358,12 @@ pub(crate) const PHYSICAL_ROUTE_FIELDS: [&str; 6] = [
     "threadId",
 ];
 
+fn same_physical_route(a: &Value, b: &Value) -> bool {
+    PHYSICAL_ROUTE_FIELDS
+        .iter()
+        .all(|key| a.get(*key) == b.get(*key))
+}
+
 // JS stores JSON.stringify(args) as effect identity (object property order is
 // significant), but uses deep equality for ingress and authorization records.
 fn json_equal(left: &Value, right: &Value, ordered: bool) -> bool {
@@ -355,21 +380,12 @@ fn json_equal(left: &Value, right: &Value, ordered: bool) -> bool {
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(x, y)| json_equal(x, y, ordered))
         }
-        (Value::Object(a), Value::Object(b)) if ordered => {
-            if a.len() != b.len() {
-                return false;
-            }
-            let [left_keys, right_keys] = [a, b].map(|map| {
-                let mut keys: Vec<_> = map.keys().map(String::as_str).collect();
-                keys.sort_by_key(|key| js_array_index(key));
-                keys
-            });
-            left_keys == right_keys
-                && a.iter()
-                    .all(|(key, x)| b.get(key).is_some_and(|y| json_equal(x, y, ordered)))
-        }
         (Value::Object(a), Value::Object(b)) => {
+            // Equal key sets already imply equal JS array-index order. Only
+            // ordinary properties also depend on their insertion order.
+            let ordinary = |key: &&String| !js_array_index(key);
             a.len() == b.len()
+                && (!ordered || a.keys().filter(ordinary).eq(b.keys().filter(ordinary)))
                 && a.iter()
                     .all(|(key, x)| b.get(key).is_some_and(|y| json_equal(x, y, ordered)))
         }
@@ -377,16 +393,8 @@ fn json_equal(left: &Value, right: &Value, ordered: bool) -> bool {
     }
 }
 
-fn js_array_index(key: &str) -> u32 {
-    // ECMAScript visits canonical array indices before ordinary properties,
-    // which otherwise remain in original insertion order.
-    match key.parse::<u32>() {
-        Ok(index)
-            if key.bytes().all(|byte| byte.is_ascii_digit())
-                && (key == "0" || !key.starts_with('0')) =>
-        {
-            index
-        }
-        _ => u32::MAX,
-    }
+fn js_array_index(key: &str) -> bool {
+    (key == "0" || !key.starts_with('0'))
+        && key.bytes().all(|byte| byte.is_ascii_digit())
+        && key.parse::<u32>().is_ok_and(|index| index != u32::MAX)
 }

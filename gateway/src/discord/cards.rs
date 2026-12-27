@@ -68,14 +68,7 @@ fn select_marker(select: &Select, index: usize) -> Option<&'static str> {
         .filter(|_| index < select.markable_count())?
     {
         Marker::Radio => Some("⚪"),
-        Marker::Checkbox
-            if select
-                .checked_indices
-                .as_ref()
-                .is_some_and(|indices| indices.contains(&index)) =>
-        {
-            Some("☑️")
-        }
+        Marker::Checkbox if select.checked_indices().contains(&index) => Some("☑️"),
         Marker::Checkbox => Some("⬜"),
     }
 }

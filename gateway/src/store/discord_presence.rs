@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{AuthorityError, PHYSICAL_ROUTE_FIELDS, Store, json_equal};
+use super::{AuthorityError, Store, has_table, json_equal, query_json, same_physical_route};
 
 pub(crate) const OPERATION: &str = "messengerPresence";
 
@@ -151,13 +151,11 @@ impl PresenceStore<'_> {
         let mut desired = previous.map(|(_, intent)| intent);
         let mut replayed = known_effect.is_some();
         if let Some(intent) = requested {
-            let saved: Option<String> = tx.query_row(
+            if let Some(saved) = query_json(
+                &tx,
                 "SELECT arguments FROM discord_presence_requests WHERE source_id=?",
                 [attempt.source_id],
-                |row| row.get(0),
-            ).optional()?;
-            if let Some(saved) = saved {
-                let saved: Value = serde_json::from_str(&saved)?;
+            )? {
                 if !json_equal(&saved, attempt.request, false) {
                     return Err(CONFLICT.into());
                 }
@@ -211,22 +209,17 @@ fn current(db: &Connection, account_id: &str) -> Result<Option<(Snowflake, Inten
 }
 
 fn source_origin(db: &Connection, id: &str, route: &Value) -> Result<Origin> {
-    let has_inputs: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='inputs' AND type='table')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_inputs {
+    if !has_table(db, "inputs")? {
         return Err(SOURCE.into());
     }
-    let source: Option<String> = db.query_row(
+    let input = query_json(
+        db,
         "SELECT inputs.data FROM inputs
          JOIN metadata ON metadata.key='user-source:'||inputs.id AND metadata.value='true'
          WHERE inputs.id=? AND inputs.state NOT IN ('cancelled','uncertain')",
         [id],
-        |row| row.get(0),
-    ).optional()?;
-    let input: Value = serde_json::from_str(&source.ok_or(SOURCE)?)?;
+    )?
+    .ok_or(SOURCE)?;
     if input["id"] != id || !json_equal(&input["route"], route, false) {
         return Err(ROUTE.into());
     }
@@ -242,9 +235,7 @@ fn source_origin(db: &Connection, id: &str, route: &Value) -> Result<Origin> {
         let event: Value = serde_json::from_str(&data)?;
         if event["kind"] != "message" || event["input"]["id"] != id
             || outcome.as_deref() == Some("rejected")
-            || PHYSICAL_ROUTE_FIELDS
-                .iter()
-                .any(|field| event["input"]["route"].get(*field) != route.get(*field))
+            || !same_physical_route(&event["input"]["route"], route)
         {
             return Err(ROUTE.into());
         }

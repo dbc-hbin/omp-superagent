@@ -1,14 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, realpathSync,
-  unlinkSync, writeFileSync,
+  closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { pathIsWithinLexical } from "@oh-my-pi/pi-utils/dirs";
 import { Type } from "@sinclair/typebox/type";
 import { Value } from "@sinclair/typebox/value";
-import { stagePrivateFile } from "../config/credentials";
+import { createPrivateFile } from "../config/credentials";
 import { textDigest, fitsUnixSocket } from "../contracts";
 import { workerBridgePaths } from "./worker-bridge";
 import {
@@ -183,11 +182,7 @@ export async function enrollWorker(options: {
     const auth = join(ssh, "authorized_keys");
     const snapshot = authorizationSnapshot(auth, key, line, previous !== undefined);
     const policy: WorkerPolicy = { workerId: previous?.workerId ?? `worker-${randomUUID()}`, stateDir, repos, capacity, command };
-    if (!previous) {
-      const temporary = stagePrivateFile(path, `${JSON.stringify({ fingerprint, ...policy }, null, 2)}\n`);
-      try { linkSync(temporary, path); }
-      finally { unlinkSync(temporary); }
-    }
+    if (!previous) createPrivateFile(path, `${JSON.stringify({ fingerprint, ...policy }, null, 2)}\n`);
     if (snapshot) appendAuthorization(auth, line, snapshot.baseline);
     return policy;
   });
