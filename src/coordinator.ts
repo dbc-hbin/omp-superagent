@@ -57,7 +57,7 @@ try {
     throw new Error("Gateway configuration changed before coordinator startup");
   shutdown.signal.throwIfAborted();
   await parseNativeLaunch([...config.command.slice(1), "--cwd", config.headCwd]);
-  const [{ Store }, { createCoordinatorNative }, { createGatewayMessenger }, { startCoordinatorTools },
+  const [{ Store }, { createCoordinatorNative }, { createGatewayMessenger, HEAD_START_TIMEOUT_MS }, { startCoordinatorTools },
     { Superagent }, { HostConnection }, { DeliveryError }] = await Promise.all([
     import("./storage/store"), import("./gateway/coordinator-native"), import("./gateway/gateway-client"),
     import("./gateway/coordinator-tools"), import("./runtime/controller"), import("./omp/host"), import("./messaging/delivery"),
@@ -113,7 +113,7 @@ try {
   const coordinator: Coordinator = new Superagent(config, store, messenger, fileURLToPath(new URL("./lane-extension.ts", import.meta.url)), report, {
     connect: async path => {
       const initialHead = initialAttachment && path === hostPaths(config, "main").socketPath;
-      const deadline = Date.now() + 30_000;
+      const deadline = Date.now() + HEAD_START_TIMEOUT_MS;
       for (;;) {
         shutdown.signal.throwIfAborted();
         try {

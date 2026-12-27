@@ -17,6 +17,9 @@ use crate::wire;
 
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const LONG_TIMEOUT: Duration = Duration::from_secs(30);
+// Native startup on a saturated machine. Matches the Gateway's
+// HOST_READY_TIMEOUT; a native exit still ends the wait at once.
+const READY_TIMEOUT: Duration = Duration::from_secs(120);
 
 const QUEUE_FRAMES: usize = 1024;
 const BACKLOG_BYTES: usize = wire::MAX_REASSEMBLED_BYTES * 2;
@@ -46,7 +49,15 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-pub(crate) type Result<T> = std::result::Result<T, Error>;
+pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug)]
+pub(crate) struct DrainFailure {
+    pub(crate) cause: anyhow::Error,
+    pub(crate) eof: bool,
+}
+
+pub(crate) type Drain = Result<(), DrainFailure>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Link {
@@ -132,11 +143,11 @@ impl Channel {
     pub(crate) fn start<R, W>(
         &self,
         pump: Pump,
-        input: R,
+        mut input: R,
         output: W,
         on_frame: impl Fn(Value, &Channel) + Send + 'static,
         on_response: impl Fn(&Value) + Send + 'static,
-    ) -> tokio::task::JoinHandle<bool>
+    ) -> tokio::task::JoinHandle<Drain>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -159,13 +170,19 @@ impl Channel {
         });
         tokio::spawn(async move {
             let mut closed = reader.0.status.subscribe();
-            let read = reader.read(input, on_frame, on_response);
+            let read = reader.read(&mut input, on_frame, on_response);
             let drained = tokio::select! {
-                () = Channel::wait_closed(&mut closed) => false,
-                result = read => result.is_ok(),
+                () = Channel::wait_closed(&mut closed) => Err(anyhow::anyhow!("RPC channel was closed before EOF")),
+                result = read => result,
             };
             reader.close();
-            drained
+            if let Err(cause) = drained {
+                // Stop dispatch immediately. Only EOF proves no descendant still holds stdout.
+                let eof = matches!(reader.0.link, Link::Stdio)
+                    && tokio::io::copy(&mut input, &mut tokio::io::sink()).await.is_ok();
+                return Err(DrainFailure { cause, eof });
+            }
+            Ok(())
         })
     }
 
@@ -178,7 +195,8 @@ impl Channel {
         let mut input = BufReader::new(input);
         let mut decoder = match self.0.link {
             Link::Peer => wire::Decoder::for_commands(),
-            Link::Stdio | Link::Control => wire::Decoder::default(),
+            Link::Stdio => wire::Decoder::for_native_output(),
+            Link::Control => wire::Decoder::default(),
         };
         // Complete handling of each frame before decoding the next one.
         // Native observation backpressure never suspends the control reader.
@@ -268,8 +286,8 @@ impl Channel {
         let mut status = self.0.status.subscribe();
         let ready = timeout(
             // Startup (including extracting native modules) is not an ordinary
-            // RPC request. The launcher's outer deadline includes preparation.
-            LONG_TIMEOUT,
+            // RPC request. The launcher's outer deadline still applies.
+            READY_TIMEOUT,
             status.wait_for(|value| value.ready || value.closed),
         )
         .await
@@ -474,7 +492,7 @@ mod tests {
             child_stdout.write_all(bytes).await.unwrap();
             child_stdout.shutdown().await.unwrap();
             assert_eq!(
-                timeout(REQUEST_TIMEOUT, drain).await.unwrap().unwrap(),
+                timeout(REQUEST_TIMEOUT, drain).await.unwrap().unwrap().is_ok(),
                 complete
             );
             if complete {

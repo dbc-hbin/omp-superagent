@@ -14,7 +14,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
     net::UnixStream,
     process::Command,
-    sync::watch,
+    sync::{oneshot, watch},
     task::JoinHandle,
     time::timeout,
 };
@@ -126,6 +126,8 @@ pub(crate) struct State {
     pub(crate) unresolved_effect: bool,
     shutdown_checkpoint: Option<NativeCheckpoint>,
     child_exited: bool,
+    /// Armed only while a reaped local Host is held for its unread events alone.
+    reaped_release: Option<oneshot::Sender<()>>,
     native_failed: bool,
     pub(crate) run_ordinal: u64,
 }
@@ -294,6 +296,16 @@ impl Owner {
         Ok(())
     }
 
+    /// Take the hold on a reaped Host for an operator stop that names it exactly.
+    pub(crate) fn take_reaped_release(&self, state: &mut State, frame: &Value) -> Option<oneshot::Sender<()>> {
+        let identity = self.identity.get()?;
+        state.reaped_release.take_if(|_| {
+            frame["reapedPid"].as_u64() == Some(u64::from(self.native_pid))
+                && frame["ownerPid"].as_u64() == Some(u64::from(std::process::id()))
+                && frame["sessionId"].as_str() == Some(&identity.session_id)
+        })
+    }
+
     pub(crate) fn is_worker(&self) -> bool {
         self.identity
             .get()
@@ -449,7 +461,7 @@ impl Owner {
         Ok(())
     }
 
-    fn start_native<R, W>(self: &Arc<Self>, pump: Pump, stdout: R, stdin: W) -> JoinHandle<bool>
+    fn start_native<R, W>(self: &Arc<Self>, pump: Pump, stdout: R, stdin: W) -> JoinHandle<crate::transport::Drain>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,

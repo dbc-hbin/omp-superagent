@@ -1,7 +1,7 @@
 use super::*;
 use super::super::lifecycle::exit;
 use crate::worker_checkout::{DirectoryGitProof, GitCheckoutProof};
-use std::{os::unix::process::ExitStatusExt, process::{ExitCode, ExitStatus}};
+use std::{os::unix::{fs::PermissionsExt, process::ExitStatusExt}, process::{ExitCode, ExitStatus}};
 use tokio::fs;
 
 fn worker_identity() -> OnceLock<Identity> {
@@ -82,6 +82,71 @@ async fn reaped_worker_disconnects_without_promoting_unverified_persistence() {
         assert_eq!(receipt["sessionId"], start.session_id);
         assert_eq!(receipt["workerAttempt"], "worker-attempt");
         assert_eq!(fs::read_to_string(journal).await.unwrap(), transcript);
+        fs::remove_dir_all(directory).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reaped_head_with_lost_events_stays_held_until_its_exact_operator_release() {
+    for (persisted, releasable) in [(true, true), (false, false)] {
+        let directory = std::env::temp_dir().join(format!("omp-owner-held-{}", new_id()));
+        fs::create_dir(&directory).await.unwrap();
+        let socket_path = directory.join("main.sock");
+        let verifier = directory.join("verifier");
+        fs::write(&verifier, format!(
+            "#!/bin/sh\ncat >/dev/null\necho '{{\"persisted\":{persisted},\"observationsFlushed\":false}}'\n",
+        )).await.unwrap();
+        fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o700)).await.unwrap();
+        let mut fixture = Fixture::with_helper(ordinary_identity(false), Some(Helper {
+            bun: verifier.clone().into_os_string(),
+            script: verifier,
+            manifest: directory.join("unused-manifest"),
+            cwd: directory.clone(),
+        })).await;
+        fixture.native.output.write_all(b"{\"type\":\"private event\n").await.unwrap();
+        fixture.native.output.shutdown().await.unwrap();
+        let drain = std::mem::replace(&mut fixture.native_drain, tokio::spawn(async { Ok(()) }));
+        let owner = Arc::clone(&fixture.owner);
+        owner.state().unwrap().child_exited = true;
+        let receipt_path = directory.join("main.sock.exit.json");
+        let exited = tokio::spawn(async move {
+            exit(&owner, ExitStatus::from_raw(0), drain, &socket_path).await.unwrap()
+        });
+        timeout(Duration::from_secs(20), async {
+            while fs::metadata(&receipt_path).await.is_err()
+                || releasable && fixture.owner.state().unwrap().reaped_release.is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("the reaped Host did not publish its exit receipt");
+        let receipt: Value = serde_json::from_slice(&fs::read(&receipt_path).await.unwrap()).unwrap();
+        assert_eq!(receipt["persisted"], persisted);
+        assert_eq!(receipt["observationsFlushed"], false);
+
+        let exact = json!({"type": "shutdown_host", "reapedPid": 1,
+            "ownerPid": std::process::id(), "sessionId": "worker-session"});
+        for (field, value) in [("reapedPid", json!(2)), ("ownerPid", json!(1)), ("sessionId", json!("other"))] {
+            let mut other = exact.clone();
+            other["id"] = json!(field);
+            other[field] = value;
+            fixture.peer.send(other).await;
+            assert_eq!(fixture.peer.frame().await["success"], false);
+        }
+        fixture.peer.send(json!({"type": "prompt", "id": "work", "message": "test"})).await;
+        assert_eq!(fixture.peer.frame().await["error"], "Host admission is fenced");
+        assert!(!exited.is_finished());
+
+        let mut exact = exact;
+        exact["id"] = json!("release");
+        fixture.peer.send(exact).await;
+        if releasable {
+            let code = timeout(Duration::from_secs(5), exited).await.expect("released Host stayed held").unwrap();
+            assert_eq!(code, Termination::Return(ExitCode::FAILURE));
+        } else {
+            assert_eq!(fixture.peer.frame().await["success"], false);
+            assert!(!exited.is_finished());
+            exited.abort();
+        }
         fs::remove_dir_all(directory).await.unwrap();
     }
 }

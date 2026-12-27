@@ -14,6 +14,9 @@ import type { GatewayReceipt, QueuedEvent } from "./gateway-wire";
 import type { GroupReply } from "../group/group-policy";
 import type { DiscordPresenceStatus, MessengerPresenceRequest, SlackContext, SlackContextRequest, SlackPurposeNote, SlackPurposeRequest } from "../contracts";
 
+// Mirror the Gateway launcher's 150s preparation and 120s native readiness budgets.
+export const HEAD_START_TIMEOUT_MS = 270_000;
+
 export type GatewayHeadEngineSelection =
   | { engine: "omp"; pid: number; sessionId: string; sessionFile: string; socketPath: string }
   | { engine: "agy" };
@@ -64,9 +67,9 @@ class GatewayMessenger implements GatewayHeadMessenger {
   }
 
   private options() { return { token: this.token, clientId: this.clientId }; }
-  private call<T>(endpoint: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  private call<T>(endpoint: string, body: unknown, signal?: AbortSignal, timeoutMs?: number): Promise<T> {
     if (this.stopped) return Promise.reject(new DeliveryError("Gateway client is stopped", "rejected"));
-    return gatewayCall<T>(this.socketPath, endpoint, body, { ...this.options(), signal });
+    return gatewayCall<T>(this.socketPath, endpoint, body, { ...this.options(), signal, timeoutMs });
   }
 
   private markReady(expectedSocket: GatewaySocketIdentity): Promise<void> {
@@ -252,7 +255,9 @@ class GatewayMessenger implements GatewayHeadMessenger {
     return this.effect("sendGroup", [reply], stableEffectId(["group-reply", reply.sourceId, reply.outcome]));
   }
   requestRestart(request: GatewayRestartRequest): Promise<GatewayRestartRecord> { return this.call("/restart", request); }
-  switchHeadEngine(engine: AgentEngine): Promise<GatewayHeadEngineSelection> { return this.call("/head/engine", { engine }); }
+  switchHeadEngine(engine: AgentEngine): Promise<GatewayHeadEngineSelection> {
+    return this.call("/head/engine", { engine }, undefined, engine === "omp" ? HEAD_START_TIMEOUT_MS : undefined);
+  }
   send(output: OutputRecord): Promise<string> {
     const { resultAttachment } = output;
     if (!resultAttachment) return this.effect("send", [output]);

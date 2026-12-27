@@ -2434,7 +2434,11 @@ control connection to the same Host.
 not immediately restart HEAD. These commands do not force a shutdown or delete
 history, and existing busy-Host protection still applies. This is not a bulk stop
 for all lanes; check them individually. If native OMP refuses a Gateway shutdown
-request because it is busy, the service remains up. On a successful explicit stop,
+request because it is busy, the service remains up. If HEAD has already exited but
+its adapter still holds the socket because native events were lost, `stop main` or
+SIGTERM to the Gateway retires that adapter. When uncertain work then blocks the
+stop, the Gateway restores HEAD on the same journal without replaying the work;
+settle it and stop again. On a successful explicit stop,
 the supervisor’s restart behavior is suppressed before native shutdown so the
 intentional exit is not mistaken for a crash.
 A shutdown ACK is not process exit or slot release. Ownership and Host budget are

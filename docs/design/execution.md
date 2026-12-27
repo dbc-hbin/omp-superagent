@@ -395,7 +395,9 @@ profile. One short-lived [SDK helper](../../src/host-sdk-helper.ts) per launch
 reports native discovery before the launcher supplies its manifest. Only then
 does the helper prepare the session. A worker records its launch fence before
 sending the manifest. Discovery and preparation have separate deadlines, which
-inherited output pipes cannot extend.
+inherited output pipes cannot extend. A spawned HEAD then gets its own two-minute
+readiness budget, so preparation on a busy machine does not shorten it. A Host
+that exits still fails startup at once.
 
 Configuration inspection uses `Settings.loadReadOnly`. Authorized mutations use
 [SDK Settings persistence](../../src/omp/native-settings.ts), including normal
@@ -419,7 +421,11 @@ The Rust owner verifies that exact checkpoint in the native journal after its
 event channel has drained and the native child has been reaped. Only this proves
 the affirmative graceful-flush receipt. An abrupt exit can release an ordinary
 pipe owner when the latest activation in the stable same-session SDK journal
-matches its captured activation and the event channel has drained. Gateway replacement
+matches its captured activation and the event channel has drained. If only the
+drain is missing after stdout has closed, the owner keeps holding its socket. An
+explicit operator stop that names the exact reaped PID, owner PID and session can
+retire it; an unverified journal or a stdout that is still open cannot be released,
+and no automatic path sends that request. Gateway replacement
 retains its exact child, owner and socket identity fences; original request completion and
 uncertain external effects are reconciled separately without replay. Remote worker
 result admission still requires the guarded checkpoint. There is no custom

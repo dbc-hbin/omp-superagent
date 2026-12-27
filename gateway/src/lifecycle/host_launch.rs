@@ -35,9 +35,13 @@ use super::{
     stock_ops::{HelperProcess, OUTPUT_LIMIT, bun, capture, inspect_omp, session_id, tagged_output, verify_session_journal},
     wake_retry::WakeRefusal,
 };
-use crate::store::Store;
+use crate::{step::AtStep as _, store::Store};
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+// A spawned Host loads its native modules and extensions before it binds its
+// socket. That can outlast a helper phase on a saturated machine; an exited
+// Host still fails at once.
+pub(super) const HOST_READY_TIMEOUT: Duration = Duration::from_secs(120);
 const START_POLL: Duration = Duration::from_millis(50);
 
 pub(super) struct PreparedHost<'a> {
@@ -476,7 +480,7 @@ impl<'a> PreparedHost<'a> {
             child,
             exits,
             pid,
-            deadline: self.deadline,
+            deadline: Instant::now() + HOST_READY_TIMEOUT,
             session_id: self.session_id,
         })
     }
@@ -532,7 +536,7 @@ impl LaunchedHost {
             }
             sleep(START_POLL).await;
         }
-        anyhow::bail!("OMP host startup timed out; inspect private log")
+        Err(anyhow::anyhow!("OMP host startup timed out; inspect private log")).at_step("HEAD readiness timeout")
     }
 
     async fn wait(&mut self) -> Result<()> {
@@ -687,6 +691,27 @@ mod tests {
             }
             assert!(!directory.exists(), "{name} retained an unowned manifest");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_readiness_does_not_inherit_a_nearly_spent_preparation_deadline() -> Result<()> {
+        let root = tempdir()?;
+        owned::private_directory(&root.path().join("run"))?;
+        let store = Store::open(root.path())?;
+        let prepared = PreparedHost {
+            environment: BTreeMap::new(),
+            files: LaunchFiles::create(&store)?,
+            store: &store,
+            log: File::create(root.path().join("launch.log"))?,
+            deadline: Instant::now() + Duration::from_secs(5),
+            session_id: None,
+        };
+        let mut owner = prepared.spawn(root.path(), None)?;
+        let ready_in = owner.deadline.saturating_duration_since(Instant::now());
+        timeout(Duration::from_secs(20), owner.wait()).await??;
+        owner.files.cleanup();
+        assert!(ready_in > START_TIMEOUT, "a slow native start got only {ready_in:?}");
         Ok(())
     }
 

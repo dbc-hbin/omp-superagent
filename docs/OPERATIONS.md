@@ -1984,7 +1984,10 @@ bun --no-env-file src/cli.ts stop main --config config.local.json
 `stop LANE_ID`는 해당 Host의 안전한 종료 요청이며 바쁜 Host는 거부한다. `stop main`은 감독 대상
 head와 Gateway의 명시적 종료이며 Gateway가 head를 즉시 재기동하지 않는다. 강제 종료나 기록
 삭제가 아니고 기존 busy-host 보호를 유지한다. 전체 레인 일괄 중지는 아니므로 레인은 각각 확인한다.
-Gateway가 native 종료 요청을 바쁨으로 거부받으면 서비스를 유지한다. 성공적인 명시적 중지에서는
+Gateway가 native 종료 요청을 바쁨으로 거부받으면 서비스를 유지한다. head는 이미 종료됐지만 native
+이벤트가 유실되어 어댑터가 socket을 계속 잡고 있으면 `stop main` 또는 Gateway에 보낸 SIGTERM이
+그 어댑터를 종료한다. 이때 불확실한 작업 때문에 중지가 거부되면 Gateway는 작업을 재실행하지 않고
+같은 journal로 head를 복구하므로, 해당 작업을 정리한 뒤 다시 중지한다. 성공적인 명시적 중지에서는
 native shutdown 전에 supervisor의 재기동을 억제해 의도한 종료를 crash로 오인하지 않는다.
 shutdown ACK는 프로세스 종료나 슬롯 반환이 아니다. native 프로세스의 실제 종료를 확인한 뒤에만
 소유권·Host 예산을 해제한다. RPC disconnect·기존 PID 종료·socket 부재를 대조하며 하나라도

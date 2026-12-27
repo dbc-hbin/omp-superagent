@@ -36,7 +36,7 @@ use std::{
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::Instant;
 
-use crate::{adapter::EffectError, server::{Hub, Service}, store::{LAST_HEAD_ROTATION, Store}};
+use crate::{adapter::EffectError, server::{Hub, Service}, step::AtStep as _, store::{LAST_HEAD_ROTATION, Store}};
 
 use self::{
     fs::{Endpoint, alive, remove_dead_socket},
@@ -298,7 +298,7 @@ impl Lifecycle {
 
     pub(crate) async fn monitor(&self, controller_ready: bool, admission_ready: bool) -> Result<()> {
         self.schedule_maintenance()?;
-        self.ensure_coordinator()?;
+        self.ensure_coordinator().at_step("coordinator startup")?;
         let health = self.refresh_coordinator().await;
         if self.state()?.phase == Phase::Held { return Ok(()); }
         let agy_health = if self.head_engine()? == "agy" {
@@ -333,8 +333,8 @@ impl Lifecycle {
 
     async fn reconcile_head(&self, controller_ready: bool, startup: bool) -> Result<()> {
         let result = async {
-            self.monitor_rotation(controller_ready).await?;
-            self.attempt_head(startup).await
+            self.monitor_rotation(controller_ready).await.at_step("HEAD rotation")?;
+            self.attempt_head(startup).await.at_step("HEAD recovery")
         }.await;
         self.record_reconciliation(result)
     }

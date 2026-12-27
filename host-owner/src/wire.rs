@@ -22,6 +22,45 @@ fn extend_buffer(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) {
     buffer.extend_from_slice(bytes);
 }
 
+/// `JSON.stringify` escapes a lone UTF-16 surrogate, for example when a tool
+/// result cuts an emoji in half. `JSON.parse` accepts that escape but
+/// `serde_json` cannot store it. Replace only the unpaired escapes with U+FFFD,
+/// as UTF-8 encoding would, instead of failing the whole native stream.
+fn parse_json(bytes: &[u8], native_output: bool) -> serde_json::Result<Value> {
+    serde_json::from_slice(bytes).or_else(|error| {
+        if native_output && let Some(bytes) = replace_lone_surrogates(bytes) {
+            let frame: Value = serde_json::from_slice(&bytes)?;
+            // Never rewrite a chunk identifier to make two different sequences match.
+            if frame["type"] != "rpc_chunk" { return Ok(frame); }
+        }
+        Err(error)
+    })
+}
+
+fn replace_lone_surrogates(bytes: &[u8]) -> Option<Vec<u8>> {
+    let unit = |at: usize| {
+        let digits = bytes.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        digits.iter().try_fold(0, |unit, &digit| Some(unit * 16 + char::from(digit).to_digit(16)?))
+    };
+    let mut replaced = None;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'\\' {
+            at += 1;
+            continue;
+        }
+        at += match unit(at) {
+            Some(0xD800..=0xDBFF) if matches!(unit(at + 6), Some(0xDC00..=0xDFFF)) => 12,
+            Some(0xD800..=0xDFFF) => {
+                replaced.get_or_insert_with(|| bytes.to_vec())[at + 2..at + 6].copy_from_slice(b"fffd");
+                6
+            }
+            _ => 2, // Any other escape, including an escaped backslash.
+        };
+    }
+    replaced
+}
+
 struct Pending {
     chunk_id: String,
     count: usize,
@@ -32,6 +71,7 @@ struct Pending {
 
 /// One decoder per input stream. A framing failure makes that stream unusable.
 pub struct Decoder {
+    native_output: bool,
     line_limit: usize,
     line: Vec<u8>,
     pending: Option<Pending>,
@@ -41,6 +81,7 @@ pub struct Decoder {
 impl Default for Decoder {
     fn default() -> Self {
         Self {
+            native_output: false,
             line_limit: MAX_FRAME_BYTES,
             line: Vec::new(),
             pending: None,
@@ -50,6 +91,10 @@ impl Default for Decoder {
 }
 
 impl Decoder {
+    pub fn for_native_output() -> Self {
+        Self { native_output: true, ..Self::default() }
+    }
+
     /// Stock clients send commands as unchunked JSONL even after negotiating v2.
     pub fn for_commands() -> Self {
         Self {
@@ -119,7 +164,7 @@ impl Decoder {
 
         let completed = self.pending.take().context("RPC chunk buffer missing")?;
         let frame: Value =
-            serde_json::from_slice(&completed.bytes).context("Invalid reassembled RPC JSON")?;
+            parse_json(&completed.bytes, self.native_output).context("Invalid reassembled RPC JSON")?;
         ensure!(frame.is_object(), "RPC frame must be an object");
         Ok(Some(frame))
     }
@@ -163,7 +208,7 @@ impl Decoder {
                     let frame = if line.iter().all(|&b| matches!(b, b' ' | b'\t' | b'\r')) {
                         None
                     } else {
-                        Some(serde_json::from_slice(line).context("Invalid RPC JSON line")?)
+                        Some(parse_json(line, self.native_output).context("Invalid RPC JSON line")?)
                     };
                     reader.consume(end + 1);
                     if self.line.capacity() > 64 * 1024 {
@@ -290,6 +335,28 @@ fn base64_field<S: Serializer>(
     serializer.collect_str(&Base64Display::new(bytes, &STANDARD))
 }
 
+async fn write_chunks(writer: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()> {
+    let chunk_id = Uuid::new_v4().to_string();
+    let count = bytes.len().div_ceil(CHUNK_BYTES);
+    let mut line = Vec::with_capacity(CHUNK_BYTES.div_ceil(3) * 4);
+    for (index, chunk) in bytes.chunks(CHUNK_BYTES).enumerate() {
+        line.clear();
+        serde_json::to_writer(
+            &mut line,
+            &OutgoingChunk {
+                kind: "rpc_chunk",
+                chunk_id: &chunk_id,
+                index,
+                count,
+                byte_length: bytes.len(),
+                data: chunk,
+            },
+        )?;
+        write_line(writer, &mut line).await?;
+    }
+    Ok(())
+}
+
 /// Reframe an unchanged SDK event or adapter response for one peer.
 /// A failed or cancelled write may have written part of the frame; close that writer.
 pub(crate) async fn write_untracked_frame(
@@ -307,24 +374,7 @@ pub(crate) async fn write_untracked_frame(
         write_line(writer, &mut frame_json(frame, jsonl_bytes)?).await?;
     } else if version == 2 && jsonl_bytes <= MAX_REASSEMBLED_BYTES + 1 {
         let bytes = frame_json(frame, jsonl_bytes)?;
-        let chunk_id = Uuid::new_v4().to_string();
-        let count = bytes.len().div_ceil(CHUNK_BYTES);
-        let mut line = Vec::with_capacity(CHUNK_BYTES.div_ceil(3) * 4);
-        for (index, chunk) in bytes.chunks(CHUNK_BYTES).enumerate() {
-            line.clear();
-            serde_json::to_writer(
-                &mut line,
-                &OutgoingChunk {
-                    kind: "rpc_chunk",
-                    chunk_id: &chunk_id,
-                    index,
-                    count,
-                    byte_length: bytes.len(),
-                    data: chunk,
-                },
-            )?;
-            write_line(writer, &mut line).await?;
-        }
+        write_chunks(writer, &bytes).await?;
     } else {
         // Never shorten content or manufacture a successful terminal event.
         write_line(writer, &mut serde_json::to_vec(&overflow(frame))?).await?;
@@ -425,6 +475,40 @@ mod tests {
                 .unwrap(),
             Some(command)
         );
+    }
+
+    #[tokio::test]
+    async fn lone_surrogates_from_stock_json_do_not_end_the_stream() {
+        // Stock v2 sends this logical frame both as one line and as chunks.
+        let padding = "x".repeat(MAX_FRAME_BYTES);
+        for padding in ["", padding.as_str()] {
+            let logical = [
+                r#"{"type":"tool_execution_end","cut":"a\ud83d","tail":"\uDE00b","swapped":"\ude00\ud83d","#,
+                r#""emoji":"\ud83d\ude00","literal":"\\ud83d","padding":""#, padding, "\"}",
+            ].concat();
+            let mut input = Vec::new();
+            if padding.is_empty() {
+                input.extend_from_slice(logical.as_bytes());
+                input.push(b'\n');
+            } else {
+                write_chunks(&mut input, logical.as_bytes()).await.unwrap();
+            }
+            input.extend_from_slice(b"{\"type\":\"agent_end\"}\n");
+            let mut input = input.as_slice();
+            let mut decoder = Decoder::for_native_output();
+            let frame = read_frame(&mut input, &mut decoder).await.unwrap().unwrap();
+            assert_eq!(frame["cut"], "a\u{fffd}");
+            assert_eq!(frame["tail"], "\u{fffd}b");
+            assert_eq!(frame["swapped"], "\u{fffd}\u{fffd}");
+            assert_eq!(frame["emoji"], "😀");
+            assert_eq!(frame["literal"], "\\ud83d");
+            assert_eq!(
+                read_frame(&mut input, &mut decoder).await.unwrap(),
+                Some(json!({"type":"agent_end"}))
+            );
+        }
+        let malformed = b"{\"cut\":\"\\ud83d\"\n";
+        assert!(read_frame(&mut malformed.as_slice(), &mut Decoder::for_native_output()).await.is_err());
     }
 
     #[tokio::test]

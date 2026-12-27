@@ -63,6 +63,8 @@ struct Receipt {
 pub(crate) enum ExitProof {
     Verified,
     Reaped,
+    /// The journal is verified, but native events were lost before EOF.
+    Undrained,
     Unconfirmed(&'static str),
     TimedOut(&'static str),
 }
@@ -80,14 +82,14 @@ impl ExitVerification {
         let verification: Verification = serde_json::from_value(
             result.context("journal could not be read or verified")?,
         ).context("journal verification did not return its result")?;
-        let proof = if verification.persisted && self.native_drain_complete {
-            if verification.observations_flushed {
-                ExitProof::Verified
-            } else {
-                ExitProof::Reaped
-            }
+        let proof = if !verification.persisted {
+            ExitProof::Unconfirmed("native activation unconfirmed")
+        } else if !self.native_drain_complete {
+            ExitProof::Undrained
+        } else if verification.observations_flushed {
+            ExitProof::Verified
         } else {
-            ExitProof::Unconfirmed("native activation or channel drain unconfirmed")
+            ExitProof::Reaped
         };
         let receipt = Receipt { host: self.host, verification };
         let socket_path = socket_path.to_owned();
