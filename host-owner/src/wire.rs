@@ -22,6 +22,40 @@ fn extend_buffer(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) {
     buffer.extend_from_slice(bytes);
 }
 
+/// `JSON.stringify` escapes a lone UTF-16 surrogate, for example when a tool
+/// result cuts an emoji in half. `JSON.parse` accepts that escape but
+/// `serde_json` cannot store it. Replace only the unpaired escapes with U+FFFD,
+/// as UTF-8 encoding would, instead of failing the whole native stream.
+fn parse_json(bytes: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice(bytes).or_else(|error| {
+        replace_lone_surrogates(bytes).map_or(Err(error), |bytes| serde_json::from_slice(&bytes))
+    })
+}
+
+fn replace_lone_surrogates(bytes: &[u8]) -> Option<Vec<u8>> {
+    let unit = |at: usize| {
+        let digits = bytes.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        digits.iter().try_fold(0, |unit, &digit| Some(unit * 16 + char::from(digit).to_digit(16)?))
+    };
+    let mut replaced = None;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'\\' {
+            at += 1;
+            continue;
+        }
+        at += match unit(at) {
+            Some(0xD800..=0xDBFF) if matches!(unit(at + 6), Some(0xDC00..=0xDFFF)) => 12,
+            Some(0xD800..=0xDFFF) => {
+                replaced.get_or_insert_with(|| bytes.to_vec())[at + 2..at + 6].copy_from_slice(b"fffd");
+                6
+            }
+            _ => 2, // Any other escape, including an escaped backslash.
+        };
+    }
+    replaced
+}
+
 struct Pending {
     chunk_id: String,
     count: usize,
@@ -119,7 +153,7 @@ impl Decoder {
 
         let completed = self.pending.take().context("RPC chunk buffer missing")?;
         let frame: Value =
-            serde_json::from_slice(&completed.bytes).context("Invalid reassembled RPC JSON")?;
+            parse_json(&completed.bytes).context("Invalid reassembled RPC JSON")?;
         ensure!(frame.is_object(), "RPC frame must be an object");
         Ok(Some(frame))
     }
@@ -163,7 +197,7 @@ impl Decoder {
                     let frame = if line.iter().all(|&b| matches!(b, b' ' | b'\t' | b'\r')) {
                         None
                     } else {
-                        Some(serde_json::from_slice(line).context("Invalid RPC JSON line")?)
+                        Some(parse_json(line).context("Invalid RPC JSON line")?)
                     };
                     reader.consume(end + 1);
                     if self.line.capacity() > 64 * 1024 {
@@ -474,6 +508,40 @@ mod tests {
                 .unwrap(),
             Some(command)
         );
+    }
+
+    #[tokio::test]
+    async fn lone_surrogates_from_stock_json_do_not_end_the_stream() {
+        // Stock v2 sends this logical frame both as one line and as chunks.
+        let padding = "x".repeat(MAX_FRAME_BYTES);
+        for padding in ["", padding.as_str()] {
+            let logical = [
+                r#"{"type":"tool_execution_end","cut":"a\ud83d","tail":"\uDE00b","swapped":"\ude00\ud83d","#,
+                r#""emoji":"\ud83d\ude00","literal":"\\ud83d","padding":""#, padding, "\"}",
+            ].concat();
+            let mut input = Vec::new();
+            if padding.is_empty() {
+                input.extend_from_slice(logical.as_bytes());
+                input.push(b'\n');
+            } else {
+                Encoded::Chunks(logical.into_bytes()).write(&mut input).await.unwrap();
+            }
+            input.extend_from_slice(b"{\"type\":\"agent_end\"}\n");
+            let mut input = input.as_slice();
+            let mut decoder = Decoder::default();
+            let frame = read_frame(&mut input, &mut decoder).await.unwrap().unwrap();
+            assert_eq!(frame["cut"], "a\u{fffd}");
+            assert_eq!(frame["tail"], "\u{fffd}b");
+            assert_eq!(frame["swapped"], "\u{fffd}\u{fffd}");
+            assert_eq!(frame["emoji"], "😀");
+            assert_eq!(frame["literal"], "\\ud83d");
+            assert_eq!(
+                read_frame(&mut input, &mut decoder).await.unwrap(),
+                Some(json!({"type":"agent_end"}))
+            );
+        }
+        let malformed = b"{\"cut\":\"\\ud83d\"\n";
+        assert!(read_frame(&mut malformed.as_slice(), &mut Decoder::default()).await.is_err());
     }
 
     #[tokio::test]
