@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "bun:test";
 import type { GatewayRestartRecord } from "../src/contracts";
@@ -57,4 +58,61 @@ nativeTest("native Gateway refuses a busy stop and restarts the original session
     assert.deepEqual((await sendReceipts(fixture)).map(receipt => receipt.output.sourceId), ["201", "207", "211", "211", "212"]);
     assert.deepEqual(await fixture.detached(), detached);
     await verifyTranscript(fixture, [first.head, successor.head], ["201", "207", "212"]);
+  }), 180_000);
+
+// Stock OMP keeps its PID and stdin. Only its stdout passes through awk, which
+// forwards every frame and inserts one line whenever the test publishes it.
+const injectingOmp = (native: string, line: string) => `#!/bin/bash
+omp=${JSON.stringify(native)}
+[[ " $* " == *" rpc-ui "* ]] || exec "$omp" "$@"
+exec "$omp" "$@" > >(exec awk -v line=${JSON.stringify(line)} '
+  { print; fflush() }
+  (getline extra < line) > 0 { close(line); system("rm -f " line); print extra; fflush(); next }
+  { close(line) }')
+`;
+
+nativeTest("a lone surrogate keeps HEAD alive and an operator stop recovers a HEAD with a broken channel", () =>
+  withNativeRustGateway(async fixture => {
+    const line = join(fixture.root, "inject-line");
+    const inject = async (text: string) => {
+      await writeFile(`${line}.staged`, `${text}\n`, { mode: 0o600 });
+      await rename(`${line}.staged`, line);
+    };
+    const config = JSON.parse(await readFile(fixture.config, "utf8"));
+    const wrapper = join(fixture.root, "injecting-omp");
+    await writeFile(wrapper, injectingOmp(config.command[0], line), { mode: 0o700 });
+    config.command[0] = wrapper;
+    await writeFile(fixture.config, JSON.stringify(config), { mode: 0o600 });
+
+    const first = await fixture.start();
+    await inject(String.raw`{"type":"notice","message":"half an emoji \ud83d"}`);
+    await fixture.deliver(headInput("201"));
+    assert.equal(await verifyDelivery(fixture, "201"), "HEAD:201");
+    assert(!existsSync(line), "The surrogate frame was not sent");
+    assert.deepEqual(await fixture.snapshot("settled"), first.head);
+
+    await fixture.deliver(headInput("207"));
+    await until(() => existsSync(join(fixture.root, "entered-207")) || undefined, "the held native turn");
+    await inject("not an RPC frame");
+    await fixture.releaseBusy();
+    const log = join(fixture.root, "logs", "main.log");
+    await until(async () => (await readFile(log, "utf8")).includes("adapter remains fenced") || undefined, "the held adapter");
+    assert.match(await readFile(log, "utf8"), /channel drain unconfirmed: Invalid RPC JSON line/);
+    await waitForFixtureProcessExit([first.head.pid]);
+    process.kill(first.head.ownerPid, 0);
+
+    process.kill(first.gatewayPid, "SIGTERM");
+    await waitForFixtureProcessExit([first.head.ownerPid]);
+    const receipt = JSON.parse(await readFile(join(fixture.root, "run", "main.sock.exit.json"), "utf8"));
+    assert.equal(receipt.pid, first.head.pid);
+    assert.equal(receipt.persisted, true);
+    assert.equal(receipt.observationsFlushed, false);
+
+    // The interrupted request refuses the stop itself, so HEAD returns on the
+    // same journal. Whether or not its turn finished first, it never runs twice.
+    const recovered = await fixture.ready(first.gatewayPid);
+    assert.notEqual(recovered.head.pid, first.head.pid);
+    assert.equal(recovered.head.sessionId, first.head.sessionId);
+    assert.deepEqual(JSON.parse((await fixture.sdk("transcript")).stdout).requests, ["201", "207"]);
+    assert((await sendReceipts(fixture)).filter(receipt => receipt.output.text === "HEAD:207").length <= 1);
   }), 180_000);

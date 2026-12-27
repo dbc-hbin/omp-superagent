@@ -239,6 +239,23 @@ impl Probe {
     }
 }
 
+/// Ask an adapter to retire after it reaped `head` but could not confirm its
+/// event drain. The adapter checks that identity and its own evidence. Its
+/// reply is not exit proof: the caller still waits for the exact owner to exit.
+pub(super) async fn release_reaped(path: &Path, head: &Head) -> Result<bool> {
+    timeout(PROBE_TIMEOUT, async {
+        ensure!(head.endpoint().matches(&socket_stat(path, true)?),
+            "Reaped HEAD socket changed; no release was sent");
+        let mut stream = BufReader::new(UnixStream::connect(path).await?);
+        let response = request(&mut stream, "shutdown_host", json!({
+            "reapedPid": head.pid, "ownerPid": head.owner_pid, "sessionId": head.session_id,
+        })).await?;
+        Ok(response["success"] == true)
+    })
+    .await
+    .context("Reaped HEAD release timed out")?
+}
+
 async fn request(
     stream: &mut BufReader<UnixStream>,
     command: &str,
@@ -312,6 +329,37 @@ pub(super) async fn confirmed_exit(path: &Path, head: &Head) -> Result<()> {
 mod tests {
     use super::*;
     use tokio::io::AsyncBufReadExt;
+
+    #[tokio::test]
+    async fn operator_release_names_the_exact_reaped_head_and_skips_a_replaced_socket() -> Result<()> {
+        let root = crate::server::tests::SocketDir::new()?;
+        let path = root.0.join("main.sock");
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        let stat = socket_stat(&path, true)?;
+        let mut head = Head {
+            pid: 100, owner_pid: 101, session_id: "head".into(), session_file: "/fixture/session.jsonl".into(),
+            dev: stat.dev(), ino: stat.ino(), loaded_superkit_path: None,
+        };
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            stream.write_all(b"{\"type\":\"ready\"}\n").await.unwrap();
+            let request = frame(&mut stream).await.unwrap();
+            let response = json!({"type": "response", "command": "shutdown_host", "id": request["id"], "success": true});
+            stream.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+            (listener, request)
+        });
+        assert!(release_reaped(&path, &head).await?);
+        let (listener, request) = peer.await?;
+        assert_eq!((&request["type"], &request["reapedPid"], &request["ownerPid"], &request["sessionId"]),
+            (&json!("shutdown_host"), &json!(100), &json!(101), &json!("head")));
+
+        head.ino += 1;
+        assert!(release_reaped(&path, &head).await.is_err());
+        assert!(timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn only_hibernation_proof_matching_the_owned_profile_can_send_sleep_shutdown() {

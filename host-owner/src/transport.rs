@@ -154,7 +154,7 @@ impl Channel {
         output: W,
         on_frame: F,
         on_response: G,
-    ) -> tokio::task::JoinHandle<bool>
+    ) -> tokio::task::JoinHandle<anyhow::Result<()>>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -183,8 +183,8 @@ impl Channel {
             let mut closed = reader.0.status.subscribe();
             let read = reader.read(input, &on_frame, &on_response);
             let drained = tokio::select! {
-                () = Channel::wait_closed(&mut closed) => false,
-                result = read => result.is_ok(),
+                () = Channel::wait_closed(&mut closed) => Err(anyhow::anyhow!("RPC channel was closed before EOF")),
+                result = read => result,
             };
             reader.close();
             drained
@@ -509,7 +509,7 @@ mod tests {
             child_stdout.write_all(bytes).await.unwrap();
             child_stdout.shutdown().await.unwrap();
             assert_eq!(
-                timeout(REQUEST_TIMEOUT, drain).await.unwrap().unwrap(),
+                timeout(REQUEST_TIMEOUT, drain).await.unwrap().unwrap().is_ok(),
                 complete
             );
             if complete {

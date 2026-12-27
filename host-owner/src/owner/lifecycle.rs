@@ -18,6 +18,7 @@ use tokio::{
     fs,
     net::{UnixListener, UnixStream},
     process::Command,
+    sync::oneshot,
     task::JoinHandle,
     time::timeout,
 };
@@ -512,12 +513,21 @@ async fn accept(owner: &Arc<Owner>, listener: &UnixListener) -> anyhow::Result<T
 pub(super) async fn exit(
     owner: &Owner,
     status: ExitStatus,
-    drain: JoinHandle<bool>,
+    drain: JoinHandle<anyhow::Result<()>>,
     socket_path: &Path,
 ) -> anyhow::Result<Termination> {
     // Reap and drain the real native process before verifying its SDK checkpoint.
-    let native_drain_complete = matches!(timeout(REQUEST_TIMEOUT, drain).await, Ok(Ok(true)))
-        && !owner.state()?.native_failed;
+    // Every reader error has a fixed top-level context without frame contents.
+    let drained = timeout(REQUEST_TIMEOUT, drain).await;
+    let stdout_open = drained.is_err();
+    let drain_failure = match drained {
+        Ok(Ok(Ok(()))) if !owner.state()?.native_failed => None,
+        Ok(Ok(Ok(()))) => Some("native event handling failed".to_owned()),
+        Ok(Ok(Err(error))) => Some(error.to_string()),
+        Ok(Err(_)) => Some("native reader stopped".to_owned()),
+        Err(_) => Some("native stdout is still open".to_owned()),
+    };
+    let native_drain_complete = drain_failure.is_none();
     if !native_drain_complete {
         owner.native.close();
     }
@@ -541,20 +551,36 @@ pub(super) async fn exit(
         journal_checkpoint: owner.state()?.shutdown_checkpoint.take(),
         native_drain_complete,
     };
+    let mut releasable = false;
     let (failure, timed_out) = match verification.verify_and_publish(socket_path, |input| async move {
         owner.helper.call(Operation::Exit, &input).await.map_err(Into::into)
     }).await {
         Ok(ExitProof::Verified) => (None, false),
         Ok(ExitProof::Reaped) if !owner.is_worker() => (None, false),
         Ok(ExitProof::Reaped) => (Some("native journal checkpoint unconfirmed".into()), false),
+        Ok(ExitProof::Undrained) => {
+            // A process that still holds stdout may outlive the native session.
+            releasable = !stdout_open;
+            (Some(format!("native channel drain unconfirmed: {}", drain_failure.unwrap_or_default())), false)
+        }
         Ok(ExitProof::Unconfirmed(reason)) => (Some(reason.into()), false),
         Ok(ExitProof::TimedOut(reason)) => (Some(reason.into()), true),
         // Display only the fixed stage context, not the underlying I/O error.
         Err(error) => (Some(error.to_string()), false),
     };
-    if failure.is_some() && !owner.is_worker() {
-        eprintln!("Native exit persistence is unconfirmed; adapter remains fenced");
-        return pending().await;
+    if let Some(reason) = &failure && !owner.is_worker() {
+        eprintln!("Native exit persistence is unconfirmed ({reason}); adapter remains fenced");
+        if !releasable {
+            return pending().await;
+        }
+        // Lost events cannot arrive any more. Keep holding until an operator
+        // stop retires this exact adapter; never release it automatically.
+        let (release, released) = oneshot::channel();
+        owner.state()?.reaped_release = Some(release);
+        if released.await.is_err() {
+            return pending().await;
+        }
+        eprintln!("Operator stop released the adapter of the reaped native Host");
     }
     for peer in owner.state()?.peers.values() {
         peer.close();
@@ -566,6 +592,7 @@ pub(super) async fn exit(
     // A failed receipt is never permission to restore the session. Report
     // ordinary remote failures only through the bounded stderr writer.
     if let Some(reason) = &failure
+        && owner.is_worker()
         && let Err(timed_out) = report_worker_failure(format!(
             "Native exit persistence is unconfirmed ({reason}); remote adapter is exiting without verified persistence"
         ))

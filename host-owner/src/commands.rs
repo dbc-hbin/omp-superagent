@@ -262,6 +262,20 @@ pub(crate) fn admit(owner: &Arc<Owner>, frame: Value, peer: &Channel, peer_id: &
             });
             return command.respond(peer, json!({"success": true, "data": data}));
         }
+        // An ordinary shutdown needs a live native session. This one only
+        // retires the adapter of a Host whose exit was already reaped.
+        "shutdown_host" if command.frame.get("reapedPid").is_some() => {
+            let release = owner.take_reaped_release(&mut state, &command.frame);
+            let response = if release.is_some() {
+                json!({"success": true, "data": {"released": true}})
+            } else {
+                json!({"success": false, "error": "Host exit is not releasable"})
+            };
+            let sent = command.respond(peer, response);
+            // The operator verifies the owner's exit, not this response.
+            let _exiting = release.map(|release| release.send(()));
+            return sent;
+        }
         _ => {}
     }
     if state.fenced()

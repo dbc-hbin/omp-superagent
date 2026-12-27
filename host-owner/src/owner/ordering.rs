@@ -55,7 +55,7 @@ pub(super) struct Fixture {
     native: Wire,
     control: Wire,
     peer: Wire,
-    native_drain: JoinHandle<bool>,
+    native_drain: JoinHandle<anyhow::Result<()>>,
 }
 
 impl Fixture {

@@ -419,7 +419,11 @@ The Rust owner verifies that exact checkpoint in the native journal after its
 event channel has drained and the native child has been reaped. Only this proves
 the affirmative graceful-flush receipt. An abrupt exit can release an ordinary
 pipe owner when the latest activation in the stable same-session SDK journal
-matches its captured activation and the event channel has drained. Gateway replacement
+matches its captured activation and the event channel has drained. If only the
+drain is missing after stdout has closed, the owner keeps holding its socket. An
+explicit operator stop that names the exact reaped PID, owner PID and session can
+retire it; an unverified journal or a stdout that is still open cannot be released,
+and no automatic path sends that request. Gateway replacement
 retains its exact child, owner and socket identity fences; original request completion and
 uncertain external effects are reconciled separately without replay. Remote worker
 result admission still requires the guarded checkpoint. There is no custom

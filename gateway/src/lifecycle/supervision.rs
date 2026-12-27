@@ -8,7 +8,7 @@ use super::{
     Lifecycle, Phase, State,
     fs::{alive, remove_dead_socket},
     host_launch::PreparedHost,
-    host_rpc::{Head, PROBE_TIMEOUT, Probe, ShutdownRefused, confirmed_exit},
+    host_rpc::{Head, PROBE_TIMEOUT, Probe, ShutdownRefused, confirmed_exit, release_reaped},
     restart_record::{self, ACTIVE, FENCE, Fence, HEAD, Plan, Record, RestartHead, STOP, Stage},
     rotation::{self, Mode, Rotation, Stage as RotationStage},
 };
@@ -345,6 +345,7 @@ impl Lifecycle {
         };
         let result = async {
             if self.head_engine()? == "omp" {
+                self.release_reaped_head().await?;
                 self.shutdown_coordinator(None).await?;
             }
             self.shutdown_owned_head_since(None, shutdown).await?;
@@ -365,6 +366,22 @@ impl Lifecycle {
             }
         }
         result
+    }
+
+    /// The adapter of a dead HEAD can hold its socket because native events
+    /// were lost. Nothing else retires it, so an operator stop asks it to exit,
+    /// even if the coordinator then refuses the stop over uncertain work.
+    async fn release_reaped_head(&self) -> Result<()> {
+        let Some(head) = self.state()?.head.clone() else { return Ok(()) };
+        if alive(head.pid)? || !alive(head.owner_pid)?
+            || self.rotation()?.is_some_and(|plan| plan.stage.active())
+        {
+            return Ok(());
+        }
+        if !release_reaped(&self.0.config.head_socket, &head).await.unwrap_or(false) {
+            eprintln!("Exited HEAD adapter did not confirm its release");
+        }
+        Ok(())
     }
 
     pub(super) async fn shutdown_owned_head(
