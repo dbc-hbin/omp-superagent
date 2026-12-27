@@ -15,5 +15,6 @@ mod rpc_chunk;
 pub mod server;
 mod sdk;
 mod slack;
+pub mod step;
 pub mod store;
 mod telegram;

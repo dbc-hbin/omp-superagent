@@ -35,7 +35,7 @@ use super::{
     stock_ops::{HelperProcess, OUTPUT_LIMIT, bun, capture, inspect_omp, session_id, tagged_output, verify_session_journal},
     wake_retry::WakeRefusal,
 };
-use crate::store::Store;
+use crate::{step::AtStep as _, store::Store};
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 // A spawned Host loads its native modules and extensions before it binds its
@@ -547,7 +547,7 @@ impl LaunchedHost {
             }
             sleep(START_POLL).await;
         }
-        anyhow::bail!("OMP host startup timed out; inspect private log")
+        Err(anyhow::anyhow!("OMP host startup timed out; inspect private log")).at_step("HEAD readiness timeout")
     }
 
     async fn wait(&mut self) -> Result<()> {

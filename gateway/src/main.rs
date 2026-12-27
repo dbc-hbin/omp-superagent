@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use omp_gateway::{
     adapter, daemon,
     lifecycle::{self, LifecycleConfig},
+    step::failed_step,
 };
 
 const USAGE: &str = "omp-gateway (managed by omp-sa)\n\
@@ -172,9 +173,9 @@ fn main() -> std::process::ExitCode {
         }
         Some(cmd) => parse(cmd, args).and_then(execute),
     };
-    if result.is_err() {
+    if let Err(error) = result {
         // Foreign transport errors can contain private request URLs or secrets.
-        eprintln!("Gateway operation failed; no uncertain operation was retried");
+        eprintln!("Gateway operation failed; no uncertain operation was retried (step: {})", failed_step(&error));
         std::process::ExitCode::FAILURE
     } else {
         std::process::ExitCode::SUCCESS

@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use std::process;
 use uuid::Uuid;
 
-use crate::{adapter::EffectError, store::{HEAD_ROTATION, HibernationChange}};
+use crate::{adapter::EffectError, step::AtStep as _, store::{HEAD_ROTATION, HibernationChange}};
 
 use super::{
     Lifecycle, Phase, State,
@@ -173,7 +173,7 @@ impl Lifecycle {
                     state.head = Some(head);
                     return Ok(());
                 }
-                Err(error) if alive(known.pid)? => return Err(error),
+                Err(error) if alive(known.pid)? => return Err(error).at_step("live HEAD identity"),
                 Err(_) => {}
             }
         }
@@ -189,7 +189,8 @@ impl Lifecycle {
             head.as_ref().map(Head::endpoint),
             head.as_ref().map(|head| head.owner_pid),
         )
-        .await?;
+        .await
+        .at_step("previous HEAD adapter exit")?;
         {
             let mut state = self.state()?;
             if !waking && !stopped_hibernation {
@@ -214,7 +215,7 @@ impl Lifecycle {
         };
         let prepared = PreparedHost::prepare(
             config, &self.0.store, superkit, replacement, stopped,
-        ).await?;
+        ).await.at_step("HEAD launch preparation")?;
         let session_file = rotation::session_file(config, &self.0.store)?;
         let mut owner = {
             let mut state = self.state()?;
@@ -283,7 +284,7 @@ impl Lifecycle {
                 return Err(error);
             }
         }
-        let result = owner.identify(config, &session_file).await;
+        let result = owner.identify(config, &session_file).await.at_step("HEAD readiness");
         match result {
             Ok(probe) => {
                 // Start the pipe-owner wait before the store commit so even a
@@ -346,9 +347,9 @@ impl Lifecycle {
         let result = async {
             if self.head_engine()? == "omp" {
                 self.release_reaped_head().await?;
-                self.shutdown_coordinator(None).await?;
+                self.shutdown_coordinator(None).await.at_step("coordinator shutdown")?;
             }
-            self.shutdown_owned_head_since(None, shutdown).await?;
+            self.shutdown_owned_head_since(None, shutdown).await.at_step("HEAD shutdown")?;
             self.0.store.set_meta(super::coordinator::TRANSITION, "null")
         }.await;
         if result.as_ref().is_err_and(is_refusal) {
