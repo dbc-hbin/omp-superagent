@@ -150,6 +150,7 @@ export class HostChannel extends EventEmitter {
   readonly ready = Promise.withResolvers<void>();
   readonly encoder = new RpcFrameEncoder();
   readonly #writer: RpcOutputWriter;
+  #client?: ReadableStreamDefaultController<Uint8Array>;
   #closed = false;
   #error = "";
   constructor(readonly input: Readable, readonly output: Writable, readonly framed = false, readonly disconnect?: () => void) {
@@ -162,6 +163,8 @@ export class HostChannel extends EventEmitter {
     const finish = () => {
       if (this.#closed) return;
       this.#closed = true;
+      this.#client?.close();
+      this.#client = undefined;
       const error = new Error("Host disconnected; request outcome may be unknown");
       this.ready.reject(error);
       for (const item of this.pending.values()) { clearTimeout(item.timer); item.reject(error); }
@@ -184,6 +187,10 @@ export class HostChannel extends EventEmitter {
     }));
     void readRpcInputFrames(records, value => {
       const decoded = decoder.push(value);
+      // RpcClient's streaming JSONL parser can reject a split escape or accept
+      // a corrupt prefix. Forward only validated physical records, including
+      // v2 chunk envelopes, so both consumers share one receipt boundary.
+      this.#client?.enqueue(Buffer.from(`${stringifyJsonLine(value)}\n`));
       if (!decoded) return;
       const frame = decoded as Frame;
       if (frame.type === "ready") this.ready.resolve();
@@ -199,6 +206,12 @@ export class HostChannel extends EventEmitter {
     }, message => { throw new Error(message); }).then(finish, error => {
       this.destroy(toError(error));
       finish();
+    });
+  }
+  clientOutput(): ReadableStream<Uint8Array> {
+    return new ReadableStream({
+      start: controller => { this.#client = controller; },
+      cancel: () => { this.#client = undefined; },
     });
   }
   send(frame: Frame): void {

@@ -1,5 +1,9 @@
 import catalog from "./messenger-command-catalog.json" with { type: "json" };
-import type { Inbound } from "../contracts";
+import type { Inbound, Route } from "../contracts";
+
+export function commandPrefix(platform: Route["platform"]): "!" | "/" {
+  return platform === "slack" ? "!" : "/";
+}
 
 /** Owner controls and platform-specific registration metadata shared with the native Gateway. */
 const MESSENGER_COMMAND_CATALOG: readonly {

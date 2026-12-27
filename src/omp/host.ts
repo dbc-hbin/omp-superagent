@@ -4,7 +4,7 @@ import { constants, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as path from "node:path";
-import { Readable, type Writable } from "node:stream";
+import type { Readable, Writable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
@@ -133,7 +133,7 @@ export class HostConnection {
     this.exited = transport.exited.then(() => {});
     this.#channel = transport;
     this.#channel.on("frame", frame => this.#emit(frame));
-    const stdout: ReadableStream<Uint8Array> = Readable.toWeb(transport.input);
+    const stdout = transport.clientOutput();
     this.client = new AdapterClient({ spawn: () => ({
       stdin: transport.stdin, stdout, exited: transport.exited,
       peekStderr: () => transport.peekStderr(), kill: () => transport.kill(),

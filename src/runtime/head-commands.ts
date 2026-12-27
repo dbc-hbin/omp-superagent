@@ -1,4 +1,5 @@
 import type { Route } from "../contracts";
+import { commandPrefix } from "../messaging/messenger-commands";
 import { prAction } from "../pr/pr-intake-review";
 
 export interface HeadArgs {
@@ -99,6 +100,7 @@ export function headAdmissionCountsAsActivity(command: HeadCommand | null): bool
 }
 
 export function headHelp(platform: Route["platform"], engine: "omp" | "agy", commands?: readonly string[]): string {
+  const prefix = commandPrefix(platform);
   return [
     "Supported owner commands (Slack uses ! instead of /, e.g. !status):",
     `Native ${engine.toUpperCase()} workflows: ${commands ? commands.map(name => `/${name}`).join(", ") || "none advertised" : "unavailable"}.`,
@@ -111,7 +113,7 @@ export function headHelp(platform: Route["platform"], engine: "omp" | "agy", com
       "/model and /effort — select ACP-advertised settings for this AGY session.",
       "/reset — start a fresh AGY conversation. Keep the old conversation, Gateway and lanes.",
     ] : [
-      ...(["discord", "slack"].includes(platform) ? [`${platform === "slack" ? "!" : "/"}model — choose HEAD or the current lane, then choose a provider and model.`] : []),
+      ...(["discord", "slack"].includes(platform) ? [`${prefix}model — choose HEAD or the current lane, then choose a provider and model.`] : []),
       "/model and /effort open selection menus. HEAD text commands: /model list [OMP search or @role]; /model <exact provider/id> [--session|--global]; /model preset; /model preset list; /model preset <exact-name> [--session|--global]; /effort <advertised-level> (case-insensitive; unambiguous abbreviations accepted). HEAD changes require idle, unambiguous state.",
       `${platform === "slack" ? "!fast or /superagent-fast" : "/fast"} — show the current HEAD fast tier and open the menu. Select off, on or ultra, then press Confirm. Changes require idle HEAD; faster tiers may cost more.`,
       "OMP HEAD saves /model text and menu selections as global defaults after session verification. Direct selections change only the default model. A named preset saves its roles and thinking level. Append --session to skip saving or --global to request the default explicitly. A failed or unconfirmed save does not undo the session change or trigger a retry.",
@@ -123,9 +125,9 @@ export function headHelp(platform: Route["platform"], engine: "omp" | "agy", com
     "In an allowed Discord or Slack parent channel, ask “Check OWNER/REPO for new PRs every five minutes.” Default: review and GitHub comment. Manage the schedule or change the level (review, fix, merge) there. A pending change is not confirmation or approval of a PR.",
     "/stop [head|lane-id] — pause the bound lane or reply to the original request or placement question. Ambiguous targets are not stopped. Use /stop head for the global HEAD stop, or /stop <lane-id> for one managed lane.",
     "/restart — fence intake and confirm the original-route ACK before replacing Gateway and HEAD. Busy OMP HEAD can checkpoint and interrupt work and cancel its approval cards. AGY HEAD must be idle and resumable. Restore the same session/model/effort without prompt replay. Only eligible OMP goals resume. Independent OMP lanes stay running. Uncertain effects or unresolved resources remain held; no forced kill. Acceptance is not completion; explicit stop wins.",
-    "/resolve <input-id> — check a submitted HEAD request in its original conversation. Recover a verified terminal receipt or offer to interrupt only that request. For an already-uncertain input, /resolve [input-id] closes it as cancelled without replay; name the exact one if several are held.",
-    "/resolve --lane <input-id> — close one exact uncertain input in this conversation's bound lane. Does not replay it, resume a paused lane, or bypass native readiness.",
-    "/resume — resume this conversation's bound lane only (no head resume mode).",
+    `${prefix}resolve <input-id> — check a submitted HEAD request in its original conversation. Recover a verified terminal receipt or offer to interrupt only that request. For an already-uncertain input, ${prefix}resolve [input-id] closes it as cancelled without replay; name the exact one if several are held.`,
+    `${prefix}resolve --lane <input-id> — close one exact uncertain input in this conversation's bound lane. Does not replay it, resume a paused lane, or bypass native readiness.`,
+    `${prefix}resume — resume this conversation's bound lane only (no head resume mode).`,
     "/head omp; /head agy — switch only the HEAD engine at a verified idle boundary; lanes keep their engine. Send requests as ordinary messages, including in lane threads.",
     "Ask to split work into a new thread or use an AGY lane in your own words. /new [request] and /main also select DM topics. Use cwd: /absolute/path for an exact workspace.",
   ].join("\n");

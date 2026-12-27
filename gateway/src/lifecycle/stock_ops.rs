@@ -15,7 +15,9 @@ use tokio::{
 
 use super::LifecycleConfig;
 
-const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const INSPECT_TIMEOUT: Duration = VERSION_TIMEOUT.saturating_add(OPERATION_TIMEOUT.saturating_mul(2));
 pub(super) const OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
 
 impl LifecycleConfig {
@@ -81,7 +83,7 @@ pub(super) async fn inspect_omp(
             .find(|path| path.is_file() && access(path, AccessFlags::X_OK).is_ok())
             .context("Cannot find configured stock OMP executable on PATH")?
     };
-    let version = omp_probe(&path, environment, &["--version"], Duration::from_secs(10)).await?;
+    let version = omp_probe(&path, environment, &["--version"], VERSION_TIMEOUT).await?;
     let identification = version
         .trim()
         .strip_prefix("omp/")

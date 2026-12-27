@@ -261,6 +261,12 @@ impl Lifecycle {
     fn record_started(&self, id: &str, agy_health: Option<&Value>) -> Result<()> {
         let store = &self.0.store;
         let state = self.state()?;
+        // This receipt belongs to the launch that opened this Gateway. A local
+        // stop supersedes it even if a busy refusal already restored Running.
+        // Leave the identified HEAD under supervision for the guarded stop.
+        if state.stop_generation != 0 {
+            return Ok(());
+        }
         let mut record = restart_record::record(store, Some(id))?.context("Missing replacement receipt")?;
         let plan = restart_record::plan(store, id)?.context("Missing replacement plan")?;
         restart_record::validate_config(&self.0.config, &plan)?;

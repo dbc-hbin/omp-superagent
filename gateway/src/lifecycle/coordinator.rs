@@ -118,9 +118,19 @@ impl Lifecycle {
     ) -> Result<Value> {
         let pid = self.0.coordinator.lock().map_err(|_| anyhow::anyhow!("Coordinator ownership is unavailable"))?
             .as_ref().map(|owner| owner.child.id()).context(EffectError::rejected("Gateway coordinator is unavailable"))?;
-        self.authorize_coordinator(pid)?;
         let socket = self.0.config.state_dir.join("run/coordinator.sock");
-        fs::socket_stat(&socket, true).context(EffectError::rejected("Coordinator socket is unavailable"))?;
+        // A stop can arrive between child spawn and listen/chmod. Wait only
+        // for endpoint publication, never replay a health or shutdown request.
+        let deadline = Instant::now() + super::host_rpc::PROBE_TIMEOUT;
+        loop {
+            self.authorize_coordinator(pid)?;
+            let endpoint = fs::socket_stat(&socket, true);
+            if endpoint.is_ok() || method != reqwest::Method::POST || release.is_some() || Instant::now() >= deadline {
+                endpoint.context(EffectError::rejected("Coordinator socket is unavailable"))?;
+                break;
+            }
+            sleep(fs::WAIT_SLICE).await;
+        }
         let client = reqwest::Client::builder().unix_socket(socket).no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30)).build()?;

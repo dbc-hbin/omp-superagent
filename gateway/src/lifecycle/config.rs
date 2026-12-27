@@ -220,6 +220,16 @@ impl LifecycleConfig {
         self.restart_context == candidate.restart_context
     }
 
+    // Adapter startup is serial. Count only the configured SDK handshakes
+    // (90s per call) and Discord discovery plus the initial connection.
+    pub(super) fn adapter_start_timeout(&self) -> Duration {
+        [("telegram", 2 * 90), ("slack", 4 * 90), ("discord", 15 + 45)]
+            .into_iter()
+            .filter(|(name, _)| self.restart_context[*name].is_object())
+            .map(|(_, seconds)| Duration::from_secs(seconds))
+            .sum()
+    }
+
     /// Reject a detached child's changed config before running any helper with inherited credentials.
     pub(super) fn validate_spawned_config(&self) -> Result<()> {
         if let Some(expected) = env::var_os(GATEWAY_START_CONFIG_ENV) {

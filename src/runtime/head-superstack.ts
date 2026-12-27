@@ -1,7 +1,7 @@
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionEntryIndex } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Inbound } from "../contracts";
-import { matchesWrittenCommand, messengerCommandText } from "../messaging/messenger-commands";
+import { commandPrefix, matchesWrittenCommand, messengerCommandText } from "../messaging/messenger-commands";
 import { record, type NativeJournal } from "./native-frames";
 
 // Native command and branch journal contract from omp-superkit v0.6.3.
@@ -65,9 +65,9 @@ export function superstackBranchEnabled({ entries, leafId }: NativeJournal): boo
   return typeof state.data === "boolean" ? state.data : undefined;
 }
 
-export function superstackControlOutcome(id: string, wanted: boolean, enabled: boolean | undefined) {
+export function superstackControlOutcome(input: Pick<Inbound, "id" | "route">, wanted: boolean, enabled: boolean | undefined) {
   if (enabled === undefined) return { state: "uncertain",
-    text: `Superstack 설정을 확인하지 못했습니다. 명령을 다시 보내지 않았고 다음 HEAD 요청을 보류했습니다. 원래 세션을 확인하거나 /resolve ${id} 로 보류를 종료하세요.` } as const;
+    text: `Superstack 설정을 확인하지 못했습니다. 명령을 다시 보내지 않았고 다음 HEAD 요청을 보류했습니다. 원래 세션을 확인하거나 ${commandPrefix(input.route.platform)}resolve ${input.id} 로 보류를 종료하세요.` } as const;
   if (enabled !== wanted) return { state: "cancelled",
     text: "HEAD 브랜치에 요청한 Superstack 설정이 적용되지 않았습니다. 모델 작업은 시작하지 않았습니다." } as const;
   return { state: "done", text: `현재 HEAD 세션 브랜치의 Superstack 설정은 ${enabled ? "켜져" : "꺼져"} 있습니다.` } as const;

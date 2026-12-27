@@ -48,7 +48,7 @@ import { workerDispatchRefusal, type WorkerDispatchRefusal } from "../omp/host-p
 import { modelJournal, nativeDefaultModelEvidence } from "./model-journal";
 import { DmTimeline, eventOrderId, newLogicalTopicId } from "./dm-timeline";
 import { compareMessageIds, slackWorkspaceQuestionTimestamp } from "../routing/message-order";
-import { matchesWrittenCommand, messengerCommandText, writtenOwnerControlBlocked } from "../messaging/messenger-commands";
+import { commandPrefix, matchesWrittenCommand, messengerCommandText, writtenOwnerControlBlocked } from "../messaging/messenger-commands";
 import { hasWrittenDirectivePrefix, readWorkerPlacementDirective, workerPlacementDirectiveKind, writtenDirectiveText } from "../messaging/written-directives";
 import { matchesWorkerPlacementIntent, type WorkerPlacementIntent } from "../worker/worker-placement-intent";
 import { workerScratchRequest } from "../worker/worker-scratch-path";
@@ -125,12 +125,12 @@ const HEAD_STALL_CHECK_INTERVAL_MS = 60_000;
 const dialogs = new Set(["select", "confirm", "input", "editor", "ask"]);
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 40 * 1024 * 1024;
-const remoteReconnectIntervalMs = 10_000;
+const laneReconnectIntervalMs = 10_000;
 const TRANSITION_RECHECK_MS = 50;
 const agyCommands = new Set<string>([...managedCommands, "moonshot", "code-mode"]);
 
-function nextRemoteProbe(previous: RemoteRetry) {
-  const delay = Math.min((previous.delay ?? 500) * 2, remoteReconnectIntervalMs);
+function nextLaneProbe(previous: LaneRetry) {
+  const delay = Math.min((previous.delay ?? 500) * 2, laneReconnectIntervalMs);
   return { ...previous, delay, after: Date.now() + delay };
 }
 
@@ -327,7 +327,7 @@ interface Live {
   headJobContinuation?: boolean;
   headContinuationJobIds?: Set<string>;
   joinedAnswer?: { text: string; observedAt: number };
-  releasing?: { exit?: RemoteRetry; probing?: boolean };
+  releasing?: { exit?: LaneRetry; probing?: boolean };
   workerAttachmentReceipt?: { readonly inputId: string; readonly attachments: InputRecord["attachments"]; readonly data: AttachmentData };
   recovery?: RotationResident;
   goalId?: string;
@@ -344,7 +344,8 @@ interface RemoteInspection {
   readonly probe: WorkerProbe;
 }
 
-interface RemoteRetry {
+interface LaneRetry {
+  readonly local?: Pick<Lane, "generation" | "pid" | "sessionId" | "localOwner">;
   readonly after: number;
   readonly delay?: number;
   readonly preflight?: "inspect" | "capacity";
@@ -490,7 +491,7 @@ function laneFailureNotice(store: StorePort, input: InputRecord, failure: {
   if (quota) {
     if (unattendedSource(store, input))
       return `무인 PR 검토 중 레인 ${input.target}의 모델 쿼터가 소진됐습니다. 모델을 변경하거나 실패한 검토를 재실행하지 않았습니다.`;
-    const prefix = input.route.platform === "slack" ? "!" : "/";
+    const prefix = commandPrefix(input.route.platform);
     const resolve = toolFree ? "" : `원래 작업을 확인한 뒤 ${prefix}resolve --lane ${input.id} 로 보류를 닫으세요. `;
     if (input.target && isCronLane(input.target)) {
       const job = input.id.startsWith(CRON_RUN_PREFIX) ? input.id.split(":")[1] : "<예약 ID>";
@@ -510,7 +511,7 @@ function laneFailureNotice(store: StorePort, input: InputRecord, failure: {
 
 function headFailureNotice(input: InputRecord, quota: boolean, httpStatus?: number): string {
   const reason = quota ? "모델 사용 한도에 도달했습니다." : "실행이 실패했습니다.";
-  const resolve = input.route.platform === "slack" ? "!resolve" : "/resolve";
+  const resolve = `${commandPrefix(input.route.platform)}resolve`;
   return `${reason}${httpStatus ? ` (HTTP ${httpStatus})` : ""} 요청을 보류했습니다. 완료로 처리하거나 다시 실행하지 않았습니다. 원래 세션과 외부 작업을 확인한 뒤 ${resolve} ${input.id} 로 이 요청을 닫을 수 있습니다.`;
 }
 
@@ -594,7 +595,7 @@ export class Superagent {
   private readonly prReviews: PrReviews;
   private readonly discoveryReads = new Set<string>();
   private readonly laneReceiptChecks = new Map<string, {
-    owner: Live; version: number; forwarding?: number; reading: boolean; unavailable: boolean;
+    owner: Live; version: number; forwarding?: number; reading: boolean; unavailable: boolean; recheckAt: number;
   }>();
   private prControlActive = false;
   private readonly activePrs = new Set<string>();
@@ -604,8 +605,8 @@ export class Superagent {
   private prObservation?: Promise<void>;
   private readonly presetRoles: PresetRoleSync;
   private readonly resultAttachments: ResultAttachments;
-  private readonly remoteReconnect = new Map<string, RemoteRetry>();
-  private readonly remoteAttaching = new Map<string, Promise<Live>>();
+  private readonly laneReconnect = new Map<string, LaneRetry>();
+  private readonly laneAttaching = new Map<string, Promise<Live>>();
   private readonly workerInbound = new Map<string, WorkerInboundPreparation>();
   private readonly routingDrain: DeferredRoutingDrain;
 
@@ -1096,13 +1097,13 @@ export class Superagent {
         if (!this.mayOwnHost(lane)) {
           if (this.remoteOpenPending(lane)) {
             this.blocked.add(lane.id);
-            this.remoteReconnect.set(lane.id, { after: 0 });
+            this.laneReconnect.set(lane.id, { after: 0 });
           }
           continue;
         }
         if (this.live.size + this.agy.live.size >= this.config.maxHosts) {
           this.blocked.add(lane.id);
-          if (lane.remote) this.remoteReconnect.set(lane.id, { after: 0 });
+          this.scheduleLaneReconnect(lane);
           this.report(new Error(`Existing lane ${lane.id} exceeds the configured host budget; left untouched`));
           continue;
         }
@@ -1119,7 +1120,7 @@ export class Superagent {
         catch (error) {
           this.blocked.add(lane.id);
           this.store.updateLane(lane.id, lane.generation, { runtimeState: "interrupted" });
-          if (lane.remote && !this.live.has(lane.id)) this.remoteReconnect.set(lane.id, { after: 0 });
+          if (!this.live.has(lane.id)) this.scheduleLaneReconnect(lane);
           this.report(toError(error));
         }
       }
@@ -1200,7 +1201,7 @@ export class Superagent {
       for (const live of this.live.values()) if (live.input || !live.busy && live.headJobOwners?.size) await this.finish(live);
       this.timer = setInterval(() => {
         this.reattachHead();
-        this.reconnectRemoteLane();
+        this.reconnectLane();
         this.routingDrain.resume();
         // A slow route read must not turn every maintenance tick into another
         // pass of the same drain. Real intake and settlement still wake it.
@@ -1269,7 +1270,7 @@ export class Superagent {
   private sleepWorkHeld(head: Live): boolean {
     if (this.live.size !== 1 || this.blocked.size || this.modelHolds.size || this.activeLaneReviewId
       || head.headJobOwners?.size || head.headJobBatch || head.settlementReadPending
-      || this.remoteReconnect.size || this.remoteAttaching.size || this.placingWorkers.size
+      || this.laneReconnect.size || this.laneAttaching.size || this.placingWorkers.size
       || this.discoveryReads.size || this.laneWatchObservation
       || this.threadTitleRetries.size || this.nextHeadQuotaCheck !== undefined || this.presetRoles.pendingWork
       || this.store.hasHeadSleepWork() || this.groups?.hasWork
@@ -1590,7 +1591,7 @@ export class Superagent {
       if (stack?.kind === "enable" || stack?.kind === "off") {
         // Native branch settings are the postcondition of this idempotent control.
         if (!authorizeRoute(this.config, input.route)) continue;
-        const outcome = superstackControlOutcome(input.id, stack.kind === "enable", superstackBranchEnabled(journal));
+        const outcome = superstackControlOutcome(input, stack.kind === "enable", superstackBranchEnabled(journal));
         if (outcome.state === "cancelled") continue;
         if (outcome.state !== "uncertain" && this.store.settle(input.id, outcome.state, {
           id: `${input.id}:superstack-reconciled`, text: outcome.text,
@@ -1711,7 +1712,7 @@ export class Superagent {
     // The blocker is part of the notice identity: one waiting input can meet
     // blocker A, then blocker B after A is resolved, and B needs its own notice.
     if (this.store.recordHeadHoldNotice(blocker.id, { id: `${input.id}:head-held:${blocker.id}`, sourceId: input.id, route: input.route,
-      text: `앞선 HEAD 요청 ${blocker.id} 의 결과가 불확실해 이 메시지와 뒤 HEAD 요청이 대기 중입니다. 다시 실행하지 않았습니다. 원래 작업을 확인한 뒤 /resolve ${blocker.id} 로 닫으면 순서대로 처리합니다.${held.length > 1 ? ` 다른 불확실한 요청: ${held.slice(1).map(other => other.id).join(", ")}.` : ""}` })) {
+      text: `앞선 HEAD 요청 ${blocker.id} 의 결과가 불확실해 이 메시지와 뒤 HEAD 요청이 대기 중입니다. 다시 실행하지 않았습니다. 원래 작업을 확인한 뒤 ${commandPrefix(input.route.platform)}resolve ${blocker.id} 로 닫으면 순서대로 처리합니다.${held.length > 1 ? ` 다른 불확실한 요청: ${held.slice(1).map(other => other.id).join(", ")}.` : ""}` })) {
       this.wakeOutputs();
     }
   }
@@ -1755,7 +1756,7 @@ export class Superagent {
       && !live.headJobOwners?.size && this.recoveryControllerIdle()
       && this.store.input(owner.id)?.state === "submitted";
     const minutes = Math.round(HEAD_STALL_MS / 60_000);
-    const prefix = owner.route.platform === "slack" ? "!" : "/";
+    const prefix = commandPrefix(owner.route.platform);
     const waitNotice = (state: RuntimeState | null) => {
       this.presentPendingHeadDialogs(live, state?.pendingUiRequests ?? [], "stall");
       const id = `${owner.id}:stall-wait`;
@@ -2805,7 +2806,7 @@ export class Superagent {
     const current = this.requireLane(lane.id);
     const live = this.live.get(lane.id);
     if (current.generation !== lane.generation || current.pid !== null && probe.sessionId === null
-      || this.remoteAttaching.has(lane.id) || live && !live.releasing?.exit) return false;
+      || this.laneAttaching.has(lane.id) || live && !live.releasing?.exit) return false;
     const pendingOpen = this.remoteOpenPending(current);
     // An empty worker snapshot cannot exclude a late SSH open. Pending
     // launches require a durable, exact seal or an already verified exit.
@@ -2822,27 +2823,27 @@ export class Superagent {
 
   private async attachLane(lane: Lane, inspected?: RemoteInspection): Promise<Live> {
     if (lane.localOwner?.journalHeld) throw new Error(`Lane ${lane.id}: the original local Host journal is unverified`);
-    if (!lane.remote) return this.attach(lane.id, lane.generation, () => this.adapters.connect(lane.socketPath));
-    this.requireRemoteCommandPolicy();
+    if (lane.remote) this.requireRemoteCommandPolicy();
     const existing = this.live.get(lane.id);
     if (existing?.generation === lane.generation) return existing;
-    const pending = this.remoteAttaching.get(lane.id);
+    const pending = this.laneAttaching.get(lane.id);
     if (pending) {
       const live = await pending;
-      if (live.generation !== lane.generation) throw new Error(`Lane ${lane.id} remote attach generation changed`);
+      if (live.generation !== lane.generation) throw new Error(`Lane ${lane.id} attach generation changed`);
       return live;
     }
-    if (this.live.size + this.agy.live.size + this.remoteAttaching.size >= this.config.maxHosts)
+    if (lane.remote && this.live.size + this.agy.live.size + this.laneAttaching.size >= this.config.maxHosts)
       throw new Error(`Lane ${lane.id} cannot be attached within the configured host budget`);
     const operation = (async () => {
+      if (!lane.remote) return this.attach(lane.id, lane.generation, () => this.adapters.connect(lane.socketPath));
       const { registration, probe } = inspected ?? await this.inspectRemote(lane);
       if (!probe.socket) throw new Error(`Lane ${lane.id} has no verified remote socket for generation ${lane.generation}`);
       const live = await this.attach(lane.id, lane.generation, () => this.adapters.workerConnect(registration, workerRef(lane)), probe);
       return live;
     })();
-    this.remoteAttaching.set(lane.id, operation);
+    this.laneAttaching.set(lane.id, operation);
     try { return await operation; }
-    finally { this.remoteAttaching.delete(lane.id); }
+    finally { this.laneAttaching.delete(lane.id); }
   }
 
   private async attach(id: string, generation: number, connect: () => Promise<RuntimeHost>, owner?: WorkerProbe): Promise<Live> {
@@ -2883,6 +2884,12 @@ export class Superagent {
       if (this.stopped) throw new Error("Controller stopped during connection");
       this.verify({ id, generation, sessionId: "" }, state);
       const localOwner = connection.localIdentity;
+      if (id !== "main" && !owner) {
+        const retry = this.laneReconnect.get(id)?.local;
+        if (retry && (retry.generation !== generation || retry.pid !== state.hostPid || retry.sessionId !== state.sessionId
+          || retry.localOwner && !isDeepStrictEqual(retry.localOwner, localOwner)))
+          throw new Error(`Refusing changed local Host identity for ${id}`);
+      }
       if (id !== "main" && localOwner) {
         const lane = this.requireLane(id);
         if (lane.remote || localOwner.sessionFile !== lane.sessionFile || localOwner.sessionId !== state.sessionId
@@ -3023,7 +3030,7 @@ export class Superagent {
     this.workerInbound.get(live.id)?.cancel.abort();
     const lane = live.id === "main" ? null : this.requireLane(live.id);
     const lostAttachment = transportClosed && lane?.remote && !this.blocked.has(live.id)
-      && !this.connecting.has(lane.id) && !this.remoteAttaching.has(lane.id)
+      && !this.connecting.has(lane.id) && !this.laneAttaching.has(lane.id)
       && lane.generation === live.generation && lane.sessionId === live.sessionId && lane.pid !== null
       // Already-admitted prompts keep their own durable hold below. Do not
       // automatically run an older queued prompt that never belonged to this Host.
@@ -3033,6 +3040,7 @@ export class Superagent {
       ? { generation: live.generation, sessionId: live.sessionId, pauseRevision: this.pauseRevisions.get(lane.id) } : undefined;
     live.unsubscribe();
     live.pausedWorkerAdmissions?.clear();
+    const heldBeforeDisconnect = this.blocked.has(live.id) && !this.laneReconnect.has(live.id);
     this.live.delete(live.id);
     this.blocked.add(live.id);
     if (live.id === "main" && this.bootstrapActive) {
@@ -3050,19 +3058,18 @@ export class Superagent {
     }
     if (live.id !== "main") this.store.updateLane(live.id, live.generation, { runtimeState: "interrupted" });
     // Reconnect only, never launch or replay a prompt from a lost connection.
-    if (lane?.remote) {
-      this.remoteReconnect.set(live.id, { after: 0, ...(lostAttachment && { lostAttachment }) });
-      this.reconnectRemoteLane();
-      return;
+    if (!lane) { this.reattachHead(); return; }
+    if (!lane.remote && heldBeforeDisconnect) return;
+    this.scheduleLaneReconnect(lane, lostAttachment);
+    this.reconnectLane();
+  }
+
+  private scheduleLaneReconnect(lane: Lane, lostAttachment?: LaneRetry["lostAttachment"]): void {
+    if (lane.remote) this.laneReconnect.set(lane.id, { after: 0, lostAttachment });
+    else if (lane.pid !== null && lane.sessionId && !lane.localOwner?.journalHeld) {
+      const { generation, pid, sessionId, localOwner } = lane;
+      this.laneReconnect.set(lane.id, { after: 0, local: { generation, pid, sessionId, localOwner } });
     }
-    if (live.id === "main") { this.reattachHead(); return; }
-    this.background((async () => {
-      const replacement = await this.attachLane(this.requireLane(live.id));
-      await this.checkLaneModel(replacement);
-      await this.reconcileUi(replacement);
-      this.blocked.delete(live.id);
-      await this.kick();
-    })());
   }
 
   private async holdLostRemote(live: Live, error: unknown): Promise<void> {
@@ -3073,28 +3080,43 @@ export class Superagent {
     await live.connection.close().catch(this.report);
   }
 
-  private reconnectRemoteLane(released?: RemotePlacement): void {
+  private reconnectLane(released?: RemotePlacement): void {
     if (!this.ready || this.stopped || this.restartFence() || this.headRotationHeld()
       || this.live.size + this.agy.live.size >= this.config.maxHosts) return;
-    for (const [id, retry] of this.remoteReconnect) {
-      if (this.connecting.has(id) || this.remoteAttaching.has(id) || this.modelChanges.has(id)) continue;
+    for (const [id, retry] of this.laneReconnect) {
+      if (this.connecting.has(id) || this.laneAttaching.has(id) || this.modelChanges.has(id)) continue;
       if (released ? retry.preflight !== "capacity" : retry.after > Date.now()) continue;
       const lane = this.requireLane(id);
       if (released && (lane.remote?.workerId !== released.workerId || lane.remote.stateDir !== released.stateDir)) continue;
-      if (this.live.has(id) || !this.mayOwnHost(lane) && !this.remoteOpenPending(lane)
+      const { local } = retry;
+      if (this.live.has(id) || local && (lane.remote || lane.generation !== local.generation || lane.pid !== local.pid
+        || lane.sessionId !== local.sessionId || !isDeepStrictEqual(lane.localOwner, local.localOwner))
+        || !this.mayOwnHost(lane) && !this.remoteOpenPending(lane)
         && (!retry.preflight || lane.workState !== "open")) {
-        this.remoteReconnect.delete(id);
+        this.laneReconnect.delete(id);
         continue;
       }
-      const ticket = retry.lostAttachment || this.remoteShutdownPending(lane)
-        ? nextRemoteProbe(retry) : { ...retry, after: Date.now() + remoteReconnectIntervalMs };
-      this.remoteReconnect.set(id, ticket);
+      const ticket = local || retry.lostAttachment || this.remoteShutdownPending(lane)
+        ? nextLaneProbe(retry) : { ...retry, after: Date.now() + laneReconnectIntervalMs };
+      this.laneReconnect.set(id, ticket);
       this.connecting.add(id);
       this.background((async () => {
         let wake = false;
         try {
+          if (local) {
+            // Only reattach to the recorded socket. Never launch or resubmit on a transport retry.
+            const replacement = await this.attachLane(lane);
+            if (!this.current(replacement) || this.laneReconnect.get(id) !== ticket) return;
+            await this.checkLaneModel(replacement);
+            await this.reconcileUi(replacement);
+            if (!this.current(replacement) || this.laneReconnect.get(id) !== ticket) return;
+            this.laneReconnect.delete(id);
+            this.blocked.delete(id);
+            wake = true;
+            return;
+          }
           const inspection = await this.inspectRemote(lane);
-          if (this.stopped || this.restartFence() || this.live.has(id) || this.remoteReconnect.get(id) !== ticket) return;
+          if (this.stopped || this.restartFence() || this.live.has(id) || this.laneReconnect.get(id) !== ticket) return;
           if (!inspection.probe.socket) {
             const { probe } = inspection;
             const current = this.requireLane(id);
@@ -3108,13 +3130,13 @@ export class Superagent {
               if (retry.preflight) {
                 if (!await this.workerLaneReady(lane, inspection)) return;
                 if (this.stopped || this.restartFence() || this.live.has(id)
-                  || this.requireLane(id).generation !== lane.generation || this.remoteReconnect.get(id) !== ticket) return;
+                  || this.requireLane(id).generation !== lane.generation || this.laneReconnect.get(id) !== ticket) return;
                 // Only a read-only preflight failed, so it remains safe for the
                 // normal queue (not this reconciler) to authorize the first open.
                 this.modelHolds.delete(id);
                 this.blocked.delete(id);
               }
-              this.remoteReconnect.delete(id);
+              this.laneReconnect.delete(id);
               // Only the lost transport hold is discharged by this exact exit.
               // Any new input uses the ordinary queue; never relaunch or replay here.
               if (shutdownPending || releaseConnection) this.blocked.delete(id);
@@ -3123,12 +3145,13 @@ export class Superagent {
             return; // Never open a new generation during reconnect.
           }
           const replacement = await this.attachLane(lane, inspection);
-          this.remoteReconnect.delete(id);
+          this.laneReconnect.delete(id);
           try { await this.reconcileUi(replacement); }
           catch (error) { await this.holdLostRemote(replacement, toError(error)); return; }
           if (this.remoteShutdownPending(lane)) return;
           if (!this.restartFence() && this.requireLane(id).workState !== "open") await this.pauseLane(id);
           await this.checkLaneModel(replacement);
+          if (!this.current(replacement)) return;
           this.blocked.delete(id);
           wake = true;
         } finally {
@@ -4156,7 +4179,7 @@ export class Superagent {
     const command = placementText(input).trim();
     const extra = /^\/(main|resume)\s+\S/.exec(command);
     if (extra && hasUserSource(this.store, input.id))
-      return reply("control", "cancelled", `${input.route.platform === "slack" ? "!" : "/"}${extra[1]} 명령은 인자 없이 사용해 주세요. 아무 작업도 변경하지 않았습니다.`);
+      return reply("control", "cancelled", `${commandPrefix(input.route.platform)}${extra[1]} 명령은 인자 없이 사용해 주세요. 아무 작업도 변경하지 않았습니다.`);
     if (command === "/resume" && hasUserSource(this.store, input.id)
       && !(bound === undefined ? this.boundLane(input.route) : bound))
       return reply("control", "done", "이 대화에 연결된 레인이 없습니다. 재개할 레인의 대화에서 /resume을 사용해 주세요.");
@@ -4299,7 +4322,7 @@ export class Superagent {
 
   /** Recover an original terminal receipt on the attached owner, not by sending
    * another prompt. Missing proof leaves this input for HEAD to investigate. */
-  private async reconcileLostLaneReceipt(input: InputRecord, lane: Lane): Promise<void | "retry"> {
+  private async reconcileLostLaneReceipt(input: InputRecord, lane: Lane): Promise<void | "retry" | "busy"> {
     const live = this.live.get(lane.id);
     // Dispatch schedules a settlement read even when the prompt ACK was
     // lost. Let that drain release its admission before inspecting the journal.
@@ -4316,7 +4339,8 @@ export class Superagent {
     const version = live.nativeVersion;
     try {
       const state = await this.state(live);
-      if (!state.hostPid || state.hostPid !== lane.pid || !this.recoveryIdle(state, lane.id)) return;
+      if (!state.hostPid || state.hostPid !== lane.pid) return;
+      if (!this.recoveryIdle(state, lane.id)) return "busy";
       const branch = nativeBranch(await this.readJournal(live, owner.cursor), owner.cursor);
       const proof = settledLaneReceipt(branch, { sessionId: live.sessionId, sessionFile: lane.sessionFile,
         requestId: input.requestId, hostPid: state.hostPid,
@@ -4357,15 +4381,18 @@ export class Superagent {
     const last = this.laneReceiptChecks.get(report.id);
     if (last?.reading) return false;
     if (last?.owner === owner && last.version === owner.nativeVersion && !last.unavailable
+      && (report.state === "pending" || Date.now() < last.recheckAt)
       && (!head || last.forwarding === head.nativeVersion)) return true;
-    const check = { owner, version: owner.nativeVersion, forwarding: head?.nativeVersion, reading: true, unavailable: last?.unavailable ?? false };
+    const check = { owner, version: owner.nativeVersion, forwarding: head?.nativeVersion, reading: true, recheckAt: Infinity, unavailable: last?.unavailable ?? false };
     this.laneReceiptChecks.set(report.id, check);
     this.background(this.reconcileLostLaneReceipt(failed, lane).then(result => {
       check.reading = false;
+      if (result === "busy") check.recheckAt = Date.now() + laneReconnectIntervalMs;
       check.unavailable = result === "retry";
       // Only a successful read may advance this report. Retry an unavailable
       // RPC on the next normal wake, not recursively on its own completion.
-      if (!check.unavailable && !this.stopped) this.background(this.kick());
+      if (!check.unavailable && !this.stopped && this.store.input(report.id)?.state === "pending")
+        this.background(this.kick());
     }, error => {
       check.reading = false;
       check.unavailable = true;
@@ -5825,7 +5852,7 @@ export class Superagent {
         throw new Error("Lane generation changed before closure");
       if (this.remoteOpenPending(lane)) this.store.setMeta(this.remoteOpenKey(lane), "reconciled");
       if (lane.remote) {
-        this.remoteReconnect.delete(id);
+        this.laneReconnect.delete(id);
         if (!live || outcome === "cancelled") {
           // A verified stop or exit makes model/readback holds irrelevant to cancellation.
           this.blocked.delete(id);
@@ -6004,7 +6031,7 @@ export class Superagent {
       if (launched && !lane.remote) await this.reconcileUi(live);
       return live;
     };
-    let preflight: RemoteRetry["preflight"];
+    let preflight: LaneRetry["preflight"];
     try {
       const checked = this.requireLane(lane.id);
       if (this.stopped || this.restartFence() || checked.localOwner?.journalHeld || checked.generation !== lane.generation
@@ -6114,7 +6141,7 @@ export class Superagent {
       this.modelHolds.set(lane.id, error instanceof Error ? error.message : "Lane launch validation failed");
       if (!preflight) this.store.updateLane(lane.id, lane.generation, { runtimeState: "interrupted" });
       if (lane.remote && (preflight || this.mayOwnHost(this.requireLane(lane.id))) && !this.live.has(lane.id))
-        this.remoteReconnect.set(lane.id, { after: preflight ? Date.now() + remoteReconnectIntervalMs : 0, preflight });
+        this.laneReconnect.set(lane.id, { after: preflight ? Date.now() + laneReconnectIntervalMs : 0, preflight });
       this.report(error);
       return null;
     } finally { this.connecting.delete(lane.id); }
@@ -6166,7 +6193,7 @@ export class Superagent {
       if (release.probing) return;
       release.probing = true;
       const first = release.exit.delay === undefined;
-      release.exit = nextRemoteProbe(release.exit);
+      release.exit = nextLaneProbe(release.exit);
       const current = () => this.current(live) && live.releasing === release && !this.restartFence() && !this.headRotationHeld();
       try {
         const { probe } = await this.inspectRemote(lane, false, first ? current : undefined);
@@ -6182,7 +6209,7 @@ export class Superagent {
     live.unsubscribe();
     const released = lane.remote;
     // Let the current drain finish recording any preflight that saw this slot occupied.
-    if (released) this.background(this.kick().then(() => this.reconnectRemoteLane(released)));
+    if (released) this.background(this.kick().then(() => this.reconnectLane(released)));
     await live.connection.close();
     if (!lane.remote && !this.requireLane(lane.id).localOwner?.journalHeld)
       this.store.updateLane(live.id, live.generation, { runtimeState: "unloaded", pid: null });
@@ -7180,7 +7207,7 @@ export class Superagent {
   }
 
   private submittedHeadHint(input: InputRecord): string {
-    const prefix = input.route.platform === "slack" ? "!" : "/";
+    const prefix = commandPrefix(input.route.platform);
     const source = this.headWork()?.input;
     const inspect = source && routeKey(source.route) === routeKey(input.route)
       ? ` Check its original session with ${prefix}resolve ${source.id}.` : "";
@@ -7213,15 +7240,15 @@ export class Superagent {
       const current = this.requireLane(bound.id);
       const queue = this.store.queueStates(bound.id);
       const holds = this.laneQueueHolds(bound.id, undefined, queue);
-      laneStatus = `${JSON.stringify(bound.id)}; work: ${current.workState}; stored runtime: ${current.runtimeState}; ${counts(queue)}; approvals: ${this.store.approvalCount(bound.id)}; actual: ${actual}\nLane queue holds: ${JSON.stringify(holds)}${holds.uncertainInputIds.length ? " (owner: /resolve --lane <input-id> after checking the original work)" : ""}\nRecorded lane observation (not verified acceptance or live-target proof): ${JSON.stringify(current.observation ?? null)}\nObservation ownership/ages: ${JSON.stringify(this.observationState(current, native))}`;
+      laneStatus = `${JSON.stringify(bound.id)}; work: ${current.workState}; stored runtime: ${current.runtimeState}; ${counts(queue)}; approvals: ${this.store.approvalCount(bound.id)}; actual: ${actual}\nLane queue holds: ${JSON.stringify(holds)}${holds.uncertainInputIds.length ? ` (owner: ${commandPrefix(input.route.platform)}resolve --lane ${holds.uncertainInputIds[0]} after checking the original work)` : ""}\nRecorded lane observation (not verified acceptance or live-target proof): ${JSON.stringify(current.observation ?? null)}\nObservation ownership/ages: ${JSON.stringify(this.observationState(current, native))}`;
     }
     const engine = this.headEngine();
     const agy = engine === "agy" ? this.agy.live.get("main") : undefined;
     const uncertainInputs = inputs.filter(candidate => candidate.state === "uncertain");
     const uncertain = uncertainInputs.length
       ? `\nUncertain HEAD inputs held: ${uncertainInputs.map(candidate => JSON.stringify(candidate.id)).join(", ")}. ${engine === "agy"
-        ? "ACP did not confirm the original terminal outcome. Inspect the original native session, then use owner /resolve <input-id> to close uncertainty and reconnect that same session. Work is never replayed or claimed complete."
-        : "A hold fences all HEAD work unless a prompt-specific refusal and terminal delivery are verified; then only ordinary requests from other conversations may pass. A proven tool-free Codex quota refusal can close after native quota recovery; another proven tool-free settled failure closes on reconciliation. Other exact native terminal outcomes reconcile directly through the SDK journal; ambiguous results or effects remain held without replay. Inspect the original native session or use owner /resolve <input-id> to close uncertainty without claiming completion."}`
+        ? `ACP did not confirm the original terminal outcome. Inspect the original native session, then use owner ${commandPrefix(input.route.platform)}resolve <input-id> to close uncertainty and reconnect that same session. Work is never replayed or claimed complete.`
+        : `A hold fences all HEAD work unless a prompt-specific refusal and terminal delivery are verified; then only ordinary requests from other conversations may pass. A proven tool-free Codex quota refusal can close after native quota recovery; another proven tool-free settled failure closes on reconciliation. Other exact native terminal outcomes reconcile directly through the SDK journal; ambiguous results or effects remain held without replay. Inspect the original native session or use owner ${commandPrefix(input.route.platform)}resolve <input-id> to close uncertainty without claiming completion.`}`
       : "";
     const submitted = inputs.some(candidate => candidate.state === "submitted")
       ? `\n${this.submittedHeadHint(input)}${this.live.has("main") ? ` Time since HEAD attachment or last observed native event: ${Math.floor((performance.now() - this.headActivityAt) / 1000)}s. Silence does not prove failure.` : ""}`
@@ -7613,7 +7640,8 @@ export class Superagent {
       if (!head || !this.originalOwnerControl(control) || routeKey(control.route) !== routeKey(source.route)
         || !this.headStopCohort(head, source.id, true).length) return hold();
       if (confirmStop) return this.stopScopedHead(control, source.id, true);
-      return this.controlReply(control, "AGY 세션 " + head.sessionId + "에서 원래 요청이 실행 중입니다. 결과를 다시 실행하지 않았습니다. 중단하려면 원래 메시지에 /stop으로 답하거나 /resolve --stop " + source.id + "를 사용하세요.");
+      const prefix = commandPrefix(control.route.platform);
+      return this.controlReply(control, `AGY 세션 ${head.sessionId}에서 원래 요청이 실행 중입니다. 결과를 다시 실행하지 않았습니다. 중단하려면 원래 메시지에 ${prefix}stop으로 답하거나 ${prefix}resolve --stop ${source.id}를 사용하세요.`);
     }
     const head = this.live.get("main");
     const requestId = source.requestId;
@@ -7636,7 +7664,7 @@ export class Superagent {
       if (state.isStreaming && !state.isCompacting && !state.goal?.enabled && state.queuedMessageCount === 0
         && !state.pendingUiRequests.length && !this.store.hasApproval("main")) {
         admission.resolveStopVersion = version;
-        const command = control.route.platform === "slack" ? "!resolve" : "/resolve";
+        const command = `${commandPrefix(control.route.platform)}resolve`;
         return this.controlReply(control, `The original HEAD turn is still active. To interrupt only this request, confirm here with ${command} --stop ${source.id}. Nothing was stopped or replayed.`);
       }
       if (!this.recoveryIdle(state) || head.finishing || head.ownedRuns > 1) return hold();
@@ -7725,7 +7753,7 @@ export class Superagent {
     const acknowledge = (selected: InputRecord) => {
       const remaining = this.store.inputs("main", "uncertain").filter(candidate => candidate.id !== input.id);
       const next = remaining.find(candidate => routeKey(candidate.route) === routeKey(input.route));
-      const resolve = input.route.platform === "slack" ? "!resolve" : "/resolve";
+      const resolve = `${commandPrefix(input.route.platform)}resolve`;
       const hint = next ? `After checking the original work, close the next hold in this conversation with ${resolve} ${next.id}`
         : remaining.length ? "Other uncertain inputs remain held." : "No uncertain HEAD input remains.";
       this.controlReply(input, `Uncertain HEAD input ${JSON.stringify(selected.id)} is now cancelled and no longer holds the durable queue. Native work must still settle before later work runs. This is not a retry and not a completion claim. ${hint}`, "done");
@@ -7768,7 +7796,7 @@ export class Superagent {
   private resolveLaneControl(control: InputRecord, argument: string): void {
     const target = /^--lane\s+(\S+)$/.exec(argument)?.[1];
     if (!target)
-      return this.controlReply(control, "Use /resolve --lane <exact-uncertain-input-id> in the bound lane's conversation.", "cancelled");
+      return this.controlReply(control, `Use ${commandPrefix(control.route.platform)}resolve --lane <exact-uncertain-input-id> in the bound lane's conversation.`, "cancelled");
     if (this.restartFence())
       return this.controlReply(control, "Gateway AND HEAD restart is pending or held; no lane input was resolved.", "cancelled");
     const receipt = this.store.input(target);
@@ -7778,7 +7806,7 @@ export class Superagent {
       return this.controlReply(control, "No authorized lane is bound to this conversation. No lane input was resolved.", "cancelled");
     const text = `Uncertain lane input ${JSON.stringify(target)} was closed as cancelled. It was not replayed, and its outcome is not known. Later inputs still require verified native readiness and an open lane.`;
     if (!this.store.resolveLaneInput(control.id, lane.id, target, { id: `${control.id}:head-control`, text }))
-      return this.controlReply(control, `No uncertain input in this conversation's lane matches ${JSON.stringify(target)}. Use /status to find held input IDs.`, "cancelled");
+      return this.controlReply(control, `No uncertain input in this conversation's lane matches ${JSON.stringify(target)}. Use ${commandPrefix(control.route.platform)}status to find held input IDs.`, "cancelled");
     const live = this.live.get(lane.id);
     if (live) {
       const requestId = this.store.input(target)?.requestId;
@@ -7792,7 +7820,7 @@ export class Superagent {
   }
 
   private uncertainUsageReset(input: InputRecord): string {
-    const prefix = input.route.platform === "slack" ? "!" : "/";
+    const prefix = commandPrefix(input.route.platform);
     return `OMP가 리셋권 사용을 확인하지 못했습니다. 자동으로 재시도하지 않았습니다. \`${usageResetHint(input.route.platform)}\`으로 남은 리셋권을 확인한 뒤 \`${prefix}resolve ${input.id}\`로 보류를 해제할 수 있습니다.`;
   }
 
@@ -8084,7 +8112,7 @@ export class Superagent {
     }
     if (presetCommand?.error) return reply(presetCommand.error, "cancelled");
     if (direct?.error) return reply(direct.error, "cancelled");
-    const prefix = input.route.platform === "slack" ? "!" : "/";
+    const prefix = commandPrefix(input.route.platform);
     const fast = command.name === "fast" && command.picker ? fastModes.find(mode => mode === command.argument) : undefined;
     const fastCommand = input.route.platform === "slack" ? "!fast or /superagent-fast" : "/fast";
     if (command.name === "fast" && (command.picker ? !fast : command.argument && command.argument !== "status"))
@@ -8476,7 +8504,7 @@ export class Superagent {
     }
     // This is a lane-side mutation, not an unresolved native HEAD turn.
     // Preserve its pending intent for a fresh command and do not replay it.
-    const prefix = input.route.platform === "slack" ? "!" : "/";
+    const prefix = commandPrefix(input.route.platform);
     if (operator) {
       const picker = input.route.platform === "discord" ? "새 /model 메뉴에서 같은 모델을 선택하거나 " : "";
       this.controlReply(input, `레인 모델 변경의 커밋을 확인하지 못했습니다. 원래 레인에서 ${picker}${prefix}model --lane ${selector || "<provider/id>"} 로 확인하세요. 이전 요청은 재실행하지 않았습니다.`, "cancelled");
@@ -8505,7 +8533,7 @@ export class Superagent {
       return this.controlReply(input, "레인 모델 메뉴가 만료되었거나 원래 세션과 일치하지 않습니다. /model을 다시 열어 주세요. 모델을 변경하지 않았습니다.", "cancelled");
     if (!lane || !selected && !this.originalOwnerControl(input))
       return this.controlReply(input, "변경 가능한 레인의 원래 대화에서 모델을 선택하세요. 모델을 변경하지 않았습니다.", "cancelled");
-    const prefix = input.route.platform === "slack" ? "!" : "/";
+    const prefix = commandPrefix(input.route.platform);
     try {
       const identity = selected ? formatModelString(selected.model) : argument.replace(/^--lane(?:\s+|$)/, "");
       let model = selected?.model;
@@ -8636,7 +8664,7 @@ export class Superagent {
     await this.admitLane({ sourceId: source.id, cwd, destination: physicalRoute(source.route), placement: { target: "local" },
       title: prThreadTitle(round.repository, round.number), model, modelReason: "Inherit the verified HEAD model for this static PR review.",
       brief: `Static review of ${round.repository}#${round.number}; do not execute contributor code.`,
-      kickoff: `PR #${round.number} 정적 검토 전용 스레드입니다. 검토 상태와 다음 명령: ${source.route.platform === "slack" ? "!" : "/"}cron pr-status ${round.job} ${round.number}` });
+      kickoff: `PR #${round.number} 정적 검토 전용 스레드입니다. 검토 상태와 다음 명령: ${commandPrefix(source.route.platform)}cron pr-status ${round.job} ${round.number}` });
   }
 
   private async drivePrScan({ job, entries }: IntakeScan): Promise<void> {
@@ -8927,7 +8955,7 @@ export class Superagent {
     if (lane && lane.workState !== "open")
       return this.cancelDispatch(input, "closed", `레인 ${owner}은 ${lane.workState} 상태입니다. 자동 재개하지 않았습니다. /status로 확인해 주세요.`);
     if (!creation && lane && cwd && cwd !== lane.cwd && nativeWorkThread(input.route)) {
-      const prefix = input.route.platform === "slack" ? "!" : "/";
+      const prefix = commandPrefix(input.route.platform);
       return this.cancelDispatch(input, "workspace-mismatch", `지정한 작업 폴더가 이 스레드와 달라 실행하지 않았습니다. 다른 폴더에서 시작하려면 \`${prefix}new cwd: 절대경로\` 다음 줄에 작업을 적어 주세요.`);
     }
     const priorKey = `topic-previous:${input.id}`;
@@ -9028,7 +9056,7 @@ export class Superagent {
 
   private holdTopicPlacement(input: InputRecord): void {
     this.store.settle(input.id, "uncertain", { id: `${input.id}:held`,
-      text: `주제 배정을 확인하지 못해 보류했습니다. 실행을 반복하지 않았습니다. 원래 스레드와 전송 기록을 확인한 뒤 /resolve ${input.id} 로 배정 보류만 종료할 수 있습니다.` });
+      text: `주제 배정을 확인하지 못해 보류했습니다. 실행을 반복하지 않았습니다. 원래 스레드와 전송 기록을 확인한 뒤 ${commandPrefix(input.route.platform)}resolve ${input.id} 로 배정 보류만 종료할 수 있습니다.` });
   }
 
   private async pump(): Promise<void> {
@@ -9184,8 +9212,9 @@ export class Superagent {
         // This control belongs to the preceding turn, not to the time its
         // settlement appended the row. Its uncertainty must also fence later work.
         const ordered = deferred ? [deferred, ...inputs.filter(input => input !== deferred)] : inputs;
-        for (const id of this.laneReceiptChecks.keys()) {
-          if (this.store.input(id)?.state !== "pending") this.laneReceiptChecks.delete(id);
+        for (const [id, check] of this.laneReceiptChecks) {
+          if (!this.current(check.owner) || this.store.input(id.slice("report:".length))?.state !== "uncertain")
+            this.laneReceiptChecks.delete(id);
         }
         for (const input of ordered) {
           if (input.id.startsWith(intakeWorkPrefix)) continue; // Typed controller receipt; never a HEAD prompt.
@@ -9214,6 +9243,13 @@ export class Superagent {
               catch (error) { this.report(toError(error)); }
             }
             continue;
+          }
+          // HEAD may already have consumed the disconnect report before the
+          // original lane settled. Re-read its receipt, never its prompt.
+          if (input.state === "uncertain" && input.target && input.target !== "main" && !this.headStopping
+            && !this.blocked.has(input.target) && this.live.has(input.target) && !this.restartFence()) {
+            const report = this.store.input(`report:${input.id}`);
+            if (report && (report.state === "submitted" || report.state === "done")) this.laneReceiptReady(report);
           }
           if (input.target === "main" && input.state === "uncertain") headHolds.push(input);
           else if (input.target && (input.state === "submitted" || input.state === "uncertain")) heldTargets.add(input.target);
@@ -9326,6 +9362,7 @@ export class Superagent {
           // A settled Host does not resolve an earlier ambiguous submission.
           // Keep later requests behind the same target's durable uncertainty;
           // pause/resume cannot implicitly clear that original receipt.
+          let live = this.live.get(input.target);
           try {
             // Prepare advisory evidence while another conversation owns HEAD.
             // A same-route steer already has a destination and need not wait.
@@ -9336,7 +9373,7 @@ export class Superagent {
                 continue;
               }
             }
-            let live = this.live.get(input.target);
+            live = this.live.get(input.target);
             if ((input.target === "main" ? this.headEngine() : this.store.lane(input.target)?.engine) === "agy") {
               const queue = input.target !== "main" ? input.target : "chat:" + routeKey(input.route);
               if (!deferredAgy.has(queue) && !this.engineSwitch
@@ -9389,8 +9426,9 @@ export class Superagent {
             } else if (live.id !== "main" && isPrReviewLane(this.store, live.id)) {
               // Static patch verification can need several GitHub reads. Own
               // only this lane's preparation; keep the shared cron pump free.
-              if (!live.preparing && !steering) this.background(this.dispatch(live, input).catch(error => {
-                this.blocked.add(live.id);
+              const owner = live;
+              if (!owner.preparing && !steering) this.background(this.dispatch(owner, input).catch(error => {
+                if (this.current(owner)) this.blocked.add(owner.id);
                 this.report(error);
               }).finally(() => {
                 if (!this.stopped && this.store.input(input.id)?.state !== "pending") this.background(this.kick());
@@ -9401,7 +9439,10 @@ export class Superagent {
               // must not be overtaken by a later prompt or steer on this lane.
               if (live.id !== "main" && this.store.input(input.id)?.state === "pending") deferredDispatch.add(live.id);
             }
-          } catch (error) { this.blocked.add(input.target); this.report(toError(error)); }
+          } catch (error) {
+            if (!live || this.current(live)) this.blocked.add(input.target);
+            this.report(toError(error));
+          }
         }
         this.capacityHolds = demand;
         for (const { live, at } of idleResidents(this.live.values(), this.agy.live.values(), this.store).idle)
@@ -9653,8 +9694,9 @@ export class Superagent {
   private async dispatchPrepared(live: Live, input: InputRecord, { steering, owner, lifecycle, headIdle }: {
     readonly steering: boolean; readonly owner?: InputRecord; readonly lifecycle?: AbortSignal; readonly headIdle?: HeadIdleSnapshot;
   }): Promise<void> {
-    const interrupted = () => lifecycle && (lifecycle.aborted || !this.current(live) || this.restartFence()
-      || this.store.lane(live.id)?.workState !== "open" || this.store.input(input.id)?.state !== "pending");
+    const interrupted = () => !this.current(live) || this.restartFence() || lifecycle?.aborted
+      || live.id !== "main" && this.store.lane(live.id)?.workState !== "open"
+      || this.store.input(input.id)?.state !== "pending";
     if (interrupted()) return;
     if (!this.laneReviewDispatchAllowed(input)) return this.cancelDispatch(input);
     const sourceId = this.store.getMeta(`handoff-source:${input.id}`);
@@ -10018,8 +10060,8 @@ export class Superagent {
       if (admitted && !admitted.result && (!remote || this.current(live) && this.store.input(input.id)?.state === "submitted")) {
         this.activity(submitted, "idle");
         const text = live.id === "main"
-          ? "요청 접수 결과가 불확실합니다. 원래 OMP 세션의 요청과 실행 결과를 확인해 복구합니다. 결과나 외부 전송이 불명확하면 계속 보류하고 다시 실행하지 않습니다. 원래 세션을 확인하거나 /resolve <input-id>로 이 요청을 닫을 수 있습니다."
-          : "레인 요청 접수 결과가 불확실하며 자동 재시도하지 않았습니다. 원래 세션과 외부 효과를 확인한 뒤 운영자가 연결된 대화에서 /resolve --lane <input-id>로 이 불확실 상태를 종료할 수 있습니다.";
+          ? `요청 접수 결과가 불확실합니다. 원래 OMP 세션의 요청과 실행 결과를 확인해 복구합니다. 결과나 외부 전송이 불명확하면 계속 보류하고 다시 실행하지 않습니다. 원래 세션을 확인하거나 ${commandPrefix(input.route.platform)}resolve ${input.id}로 이 요청을 닫을 수 있습니다.`
+          : `레인 요청 접수 결과가 불확실하며 자동 재시도하지 않았습니다. 원래 세션과 외부 효과를 확인한 뒤 운영자가 연결된 대화에서 ${commandPrefix(input.route.platform)}resolve --lane ${input.id}로 이 불확실 상태를 종료할 수 있습니다.`;
         this.store.settle(input.id, "uncertain", { id: `${input.id}:admission`, text,
           ...(live.id === "main" ? {} : { laneFailure: "recover" as const }) });
         try { live.busy = !(await this.state(live)).isSettled; }
@@ -10638,7 +10680,7 @@ export class Superagent {
           if (!this.current(live) || live.input !== input || live.preparing || live.nativeVersion !== nativeVersion
             || this.store.input(input.id)?.state !== "submitted") return;
         }
-        stackOutcome = superstackControlOutcome(input.id, stack.kind === "enable", enabled);
+        stackOutcome = superstackControlOutcome(input, stack.kind === "enable", enabled);
       }
     }
     if (this.resultAttachments.copyPending(live)) return;

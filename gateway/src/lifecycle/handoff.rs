@@ -13,13 +13,13 @@ use super::{
     LifecycleConfig,
     config::{GATEWAY_START_CONFIG_ENV, RUNNER_CONFIG_ENV},
     fs::{EXIT_TIMEOUT, Endpoint, WAIT_SLICE, alive, log, metadata, socket_stat},
-    host_launch::{HOST_READY_TIMEOUT, ensure_launchable_memory},
+    host_launch::{ensure_launchable_memory, head_start_timeout},
     managed_super::{FIXTURE_ROOT, Superkit},
     process::{ChildKind, detached},
     restart_record::{
         self as restart, ACTIVE, Engine, FENCE, Fence, HEAD, Plan, Record, SOCKET, STOP, Stage, plan_key,
     },
-    stock_ops::{bun, capture, inspect_omp},
+    stock_ops::{INSPECT_TIMEOUT, OPERATION_TIMEOUT, bun, capture, inspect_omp},
 };
 
 // Budget for serial session, stock CLI and memory probes (130s combined),
@@ -38,8 +38,12 @@ pub(super) fn preparation_timeout(record: &Record) -> Duration {
     }
 }
 const PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(90);
-// Allow the discovery and preparation helpers to finish before the full Host readiness window.
-const GATEWAY_TIMEOUT: Duration = PREPARATION_TIMEOUT.saturating_add(HOST_READY_TIMEOUT);
+// Before /status: config/bootstrap, launch receipt, stock CLI inspection,
+// memory preflight, session validation, memory readback, then adapters.
+fn transport_start_timeout(config: &LifecycleConfig) -> Duration {
+    Duration::from_secs(20) + EXIT_TIMEOUT + INSPECT_TIMEOUT + OPERATION_TIMEOUT * 3
+        + config.adapter_start_timeout()
+}
 const STATUS_POLL: Duration = Duration::from_millis(50);
 const FAILURE: &str = "One-shot restart handoff failed or timed out; no retry or forced kill was attempted. Inspect the exact durable request before recovery.";
 
@@ -443,23 +447,37 @@ async fn wait_start(
     child: &mut Child,
     restart_id: Option<&str>,
 ) -> Result<Value> {
-    let deadline = Instant::now() + GATEWAY_TIMEOUT;
+    let mut deadline = Instant::now() + transport_start_timeout(config);
+    let mut waiting_for_transport = true;
     let pid = child.id().context("New Gateway PID is unavailable")?;
-    while Instant::now() < deadline {
+    let mut check_child = || -> Result<()> {
         ensure!(
             child.try_wait()?.is_none(),
             "Gateway exited during startup; inspect private service log"
         );
+        Ok(())
+    };
+    while Instant::now() < deadline {
+        check_child()?;
         if let Ok(Some(status)) = gateway_status(config).await
             && status["gateway"]["pid"].as_u64() == Some(u64::from(pid))
             && status["gateway"]["ready"] == true
-            && status["head"]["pid"].as_u64().is_some_and(|pid| pid > 0)
-            && restart_id.is_none_or(|id| {
-                status["restart"]["requestId"].as_str() == Some(id)
-                    && status["restart"]["state"] == "started"
-            })
         {
-            return Ok(status);
+            // activate() follows transport startup. Only the first matching
+            // observation starts this clock; polling must not renew it.
+            if waiting_for_transport {
+                deadline = Instant::now() + head_start_timeout();
+                waiting_for_transport = false;
+            }
+            if status["head"]["pid"].as_u64().is_some_and(|pid| pid > 0)
+                && restart_id.is_none_or(|id| {
+                    status["restart"]["requestId"].as_str() == Some(id)
+                        && status["restart"]["state"] == "started"
+                })
+            {
+                check_child()?;
+                return Ok(status);
+            }
         }
         sleep(STATUS_POLL).await;
     }

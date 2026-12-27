@@ -14,8 +14,9 @@ import type { GatewayReceipt, QueuedEvent } from "./gateway-wire";
 import type { GroupReply } from "../group/group-policy";
 import type { DiscordPresenceStatus, MessengerPresenceRequest, SlackContext, SlackContextRequest, SlackPurposeNote, SlackPurposeRequest } from "../contracts";
 
-// Mirror the Gateway launcher's 150s preparation and 120s native readiness budgets.
-export const HEAD_START_TIMEOUT_MS = 270_000;
+// Mirror head_start_timeout() after Gateway transport startup: previous owner,
+// journal, stock CLI, resume/discovery/preparation, Host readiness and receipt.
+export const HEAD_START_TIMEOUT_MS = (20 + 30 + 70 + 3 * 30 + 120 + 20) * 1000;
 
 export type GatewayHeadEngineSelection =
   | { engine: "omp"; pid: number; sessionId: string; sessionFile: string; socketPath: string }

@@ -11,7 +11,7 @@ import { acceptsRestrictedModelSelector, isLaneModel, laneModelArgument } from "
 import { existingWorkspace } from "../routing/topic-request";
 import { describePrIntake, normalizeIntakeRepository } from "./cron-pr-intake";
 import { describeCronSchedule, nextCronTime, parseCronSchedule, type CronSchedule } from "./cron-schedule";
-import { messengerCommandText } from "../messaging/messenger-commands";
+import { commandPrefix, messengerCommandText } from "../messaging/messenger-commands";
 import { parsePrModeControl, prModeEffects, prModeTarget, type PrIntakeMode } from "../pr/pr-intake-mode";
 import { afterPrMessage, prPhysicalEvent, prSentOrder, readPrStopOrder, samePrClock, type PrPhysicalEvent } from "../pr/pr-intake-order";
 import { prCronCommand } from "../pr/pr-intake-work";
@@ -1004,7 +1004,7 @@ export class CronJobs {
     }
     if (job.kind !== "pr-intake" && job.shell === true) return reject(shellDisabled);
     if (last?.state === "uncertain" || job.lastRunId && !last) {
-      const resolve = last?.target && last.target !== "main" ? `/resolve --lane ${last.id}` : "/resolve";
+      const resolve = `${commandPrefix(input.route.platform)}resolve` + (last?.target && last.target !== "main" ? ` --lane ${last.id}` : "");
       return reject(`The previous cron run ${job.lastRunId} is uncertain. Inspect it and use ${resolve} before running again.`);
     }
     if (action === "resume") {

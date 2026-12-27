@@ -26,13 +26,16 @@ use std::process::Stdio;
 
 use super::{
     LifecycleConfig, config::RESTART_CONFIG_ENV, fs as owned,
-    host_rpc::Probe,
+    host_rpc::{PROBE_TIMEOUT, Probe},
     launch_files::LaunchFiles,
     managed_super::Superkit,
     process::{ChildKind, detached, host_owner_executable},
     rotation::{self, Mode, Rotation},
     rotation_plan::NativeProfile,
-    stock_ops::{HelperProcess, OUTPUT_LIMIT, bun, capture, inspect_omp, session_id, tagged_output, verify_session_journal},
+    stock_ops::{
+        HelperProcess, INSPECT_TIMEOUT, OPERATION_TIMEOUT, OUTPUT_LIMIT, bun, capture, inspect_omp,
+        session_id, tagged_output, verify_session_journal,
+    },
     wake_retry::WakeRefusal,
 };
 use crate::{step::AtStep as _, store::Store};
@@ -41,8 +44,16 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 // A spawned Host loads its native modules and extensions before it binds its
 // socket. That can outlast a helper phase on a saturated machine; an exited
 // Host still fails at once.
-pub(super) const HOST_READY_TIMEOUT: Duration = Duration::from_secs(120);
+const HOST_READY_TIMEOUT: Duration = Duration::from_secs(120);
 const START_POLL: Duration = Duration::from_millis(50);
+
+// From transport readiness: reconcile a previous owner, restore the journal,
+// inspect stock OMP, check resume args, discover, prepare, then identify the
+// spawned Host. Allow 20s for local bookkeeping and publishing the receipt.
+pub(super) fn head_start_timeout() -> Duration {
+    PROBE_TIMEOUT + owned::EXIT_TIMEOUT + OPERATION_TIMEOUT + INSPECT_TIMEOUT
+        + START_TIMEOUT * 3 + HOST_READY_TIMEOUT + Duration::from_secs(20)
+}
 
 pub(super) struct PreparedHost<'a> {
     environment: BTreeMap<OsString, OsString>,
