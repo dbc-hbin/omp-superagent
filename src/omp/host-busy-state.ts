@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Mario Zechner; 2025-2026 Can Bölük; 2026 Stencil Labs, Inc.
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import type { AgentSession, Settings } from "@oh-my-pi/pi-coding-agent";
+import { modelPresetsState } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import type { RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { cfgContinueShortcuts } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -45,7 +46,10 @@ export function busySessionState(session: AgentSession, settings: Settings, thin
     dumpTools: session.agent.state.tools.map(tool => ({
       name: tool.name, description: tool.description, parameters: toolWireSchema(tool), examples: tool.examples,
     })),
-    contextUsage: session.getContextUsage(), goal: session.getGoalModeState() ?? null,
+    contextUsage: session.getContextUsage(),
+    modelPresets: modelPresetsState(settings),
+    compactionBoundaries: session.compactionBoundaries,
+    goal: session.getGoalModeState() ?? null,
     continueShortcuts: [...cfgContinueShortcuts.get(settings)],
   };
 }
