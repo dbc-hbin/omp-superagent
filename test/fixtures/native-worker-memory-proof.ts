@@ -183,9 +183,9 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
       options.betweenGenerations();
       await send(f.extendId, `In this same lane, learn the final project fact. ${f.extend}`);
       await verifyRelay(f.extendId, `handoff:${f.extendId}:${lane.id}`, f.laterReport);
-      const journal = await head!.request({ type: "get_entries" });
-      assert(journal.success && journal.command === "get_entries", "The native HEAD journal is unavailable");
-      expect(nativeJournalDispatches(journal.data.entries).filter(call => call.mode === "execute" && call.name === "lane_message")
+      const journal = await head!.client.getEntries();
+      assert(Array.isArray(journal.entries), "The native HEAD journal is unavailable");
+      expect(nativeJournalDispatches(journal.entries).filter(call => call.mode === "execute" && call.name === "lane_message")
         .map(call => ({ ok: call.ok, sourceId: call.args?.sourceId, lane: call.args?.id })))
         .toEqual([{ ok: true, sourceId: f.extendId, lane: lane.id }]);
       const resumed = laneForRoute();
@@ -240,16 +240,16 @@ export async function verifyNativeWorkerMemory(config: Config, options: {
     expect(await worker.client.getState()).toMatchObject({
       hostPid: resumed.pid, sessionId: lane.sessionId, sessionFile: lane.sessionFile,
     });
-    const journal = await worker.request({ type: "get_entries" });
-    assert(journal.success && journal.command === "get_entries", "The ordinary worker journal is unavailable after reopen");
-    expect(nativeJournalDispatches(journal.data.entries).filter(call =>
+    const journal = await worker.client.getEntries();
+    assert(Array.isArray(journal.entries), "The ordinary worker journal is unavailable after reopen");
+    expect(nativeJournalDispatches(journal.entries).filter(call =>
       call.mode === "execute" && ["retain", "learn", "eval"].includes(call.name))
       .map(({ name, ok, args }) => ({ name, ok, args }))).toEqual([
       { name: "retain", ok: true, args: { items: [{ content: f.retained }] } },
       { name: "learn", ok: true, args: { memory: f.learned } },
       { name: "eval", ok: true, args: { language: "js", code: `print(await tool.learn(${JSON.stringify({ memory: f.later })}));` } },
     ]);
-    expect(nativeBranch(journal.data.entries).filter(entry => entry.type === "custom" && entry.customType === WORKER_MEMORY_NOTE_TYPE)
+    expect(nativeBranch(journal.entries).filter(entry => entry.type === "custom" && entry.customType === WORKER_MEMORY_NOTE_TYPE)
       .map(entry => entry.type === "custom" && entry.data)).toEqual([
       { tool: "retain", toolCallId: expect.any(String), facts: [f.retained] },
       { tool: "learn", toolCallId: expect.any(String), facts: [f.learned] },

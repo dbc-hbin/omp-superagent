@@ -408,6 +408,41 @@ fn worker_control_identity() -> Value {
 }
 
 #[tokio::test]
+async fn busy_state_tracks_stock_user_pause_across_a_pending_command() {
+    let mut fixture = Fixture::with_identity(ordinary_identity(false)).await;
+    let mut owned = worker_control_identity();
+    owned.as_object_mut().unwrap().remove("workerAttempt");
+    owned["hasOwnedRunningWork"] = json!(false);
+    let session = json!({"sessionId": "worker-session", "sessionFile": "/worker-session.jsonl"});
+    for (id, paused) in [("idle", true), ("busy", true), ("resumed", false), ("paused", true)] {
+        if id == "busy" {
+            fixture.admit(json!({"type": "prompt", "id": "pending", "message": "test"}));
+            assert_eq!(fixture.native.frame().await["type"], "prompt");
+        } else if id != "idle" {
+            let event = json!({"type": "paused_changed", "paused": paused});
+            fixture.native.send(event.clone()).await;
+            assert_eq!(fixture.peer.frame().await, event);
+        }
+        fixture.admit(json!({"type": "get_state", "id": id}));
+        let mut data = session.clone();
+        let wire = if id == "idle" {
+            data["paused"] = json!(paused);
+            &mut fixture.native
+        } else {
+            &mut fixture.control
+        };
+        let request = wire.frame().await;
+        assert_eq!(request["type"], "get_state");
+        wire.reply(&request, json!({"success": true, "data": data})).await;
+        let snapshot = fixture.control.frame().await;
+        fixture.control.reply(&snapshot, json!({"success": true, "data": owned})).await;
+        let response = fixture.peer.frame().await;
+        assert_eq!(response["id"], id);
+        assert_eq!(response["data"]["paused"], paused);
+    }
+}
+
+#[tokio::test]
 async fn managed_lane_model_uses_the_private_fence_and_redacts_the_native_receipt() {
     for worker in [false, true] {
         let model_id = if worker {

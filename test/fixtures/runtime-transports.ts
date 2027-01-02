@@ -1,7 +1,8 @@
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { RpcCommandError, type RpcAvailableCommandsUpdateListener, type RpcSessionEventListener,
   type RpcSubagentLifecycleListener, type RpcSubagentProgressListener } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
-import { selectRpcEntries } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
+import { RpcEntriesCursorError, selectRpcEntries } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
+import { MAX_RPC_MESSAGE_PAGE_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { Approval, DialogResponse, LaneModel, Messenger, OutputRecord, Route } from "../../src/contracts";
 import { DeliveryError } from "../../src/messaging/delivery";
@@ -72,14 +73,21 @@ export class HostTransport implements RuntimeHost {
     },
     getEntries: async (since?: string) => {
       await this.beforeEntries?.();
-      let snapshot;
-      try { snapshot = selectRpcEntries(structuredClone(this.entries), this.entries.at(-1)?.id ?? null, since); }
-      catch (error) {
-        if (!(error instanceof Error)) throw error;
-        throw new RpcCommandError(error.message, "get_entries", "unknown_since");
+      const entries = structuredClone(this.entries);
+      const source = {
+        getEntriesView: () => entries,
+        getLeafId: () => entries.at(-1)?.id ?? null,
+      };
+      let selected;
+      try {
+        selected = selectRpcEntries(source, { since }, MAX_RPC_MESSAGE_PAGE_BYTES);
+      } catch (error) {
+        if (!(error instanceof RpcEntriesCursorError)) throw error;
+        throw new RpcCommandError(error.message, "get_entries", error.code);
       }
+      if (selected.truncated) throw new Error("Unpaged fixture journal unexpectedly truncated");
       await this.afterEntries?.();
-      return snapshot;
+      return { entries: selected.entries, leafId: selected.leafId };
     },
     setSubagentSubscription: async (level: typeof this.subscription) => this.subscription = level,
     getSessionStats: async () => ({

@@ -1,4 +1,4 @@
-// Adapted from oh-my-pi v18.22.0 and v19.8.9 rpc-mode.ts (MIT; THIRD_PARTY_NOTICES.md).
+// Adapted from oh-my-pi v18.22.0, v19.8.9 and v19.9.2 rpc-mode.ts (MIT; THIRD_PARTY_NOTICES.md).
 // Copyright (c) 2025 Mario Zechner; 2025-2026 Can Bölük; 2026 Stencil Labs, Inc.
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import type { AgentSession, Settings } from "@oh-my-pi/pi-coding-agent";
@@ -9,9 +9,9 @@ import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-se
 import { isDictationAvailable } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
 import { calculateTokensPerSecond } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
 
-// The RPC controller owns loop mode, not AgentSession. The stdio owner adds
-// its observation from the same process's get_state and loop_updated frames.
-export function busySessionState(session: AgentSession, settings: Settings, thinkingLevels: boolean): Omit<RpcSessionState, "loop"> {
+// The RPC controller owns loop mode and the pause gate, not AgentSession. The
+// stdio owner adds loop and paused from the same process's get_state, loop_updated and paused_changed frames.
+export function busySessionState(session: AgentSession, settings: Settings, thinkingLevels: boolean): Omit<RpcSessionState, "loop" | "paused"> {
   const queued = session.getQueuedMessages();
   const overview = session.getAdvisorStatusOverview();
   return {
@@ -41,7 +41,7 @@ export function busySessionState(session: AgentSession, settings: Settings, thin
     slowModeEnabled: session.isSlowModeEnabled(), slowModeScope: session.getSlowModeScope(),
     usageLimit: session.getUsageLimitState(), messageCount: session.messages.length,
     advisorEnabled: overview.configured,
-    advisors: overview.configured ? overview.advisors.map(({ name, status, model }) => ({ name, status, model })) : [],
+    advisors: overview.configured ? overview.advisors.map(({ name, status, model, reviewing }) => ({ name, status, model, reviewing })) : [],
     systemPrompt: session.systemPrompt,
     dumpTools: session.agent.state.tools.map(tool => ({
       name: tool.name, description: tool.description, parameters: toolWireSchema(tool), examples: tool.examples,

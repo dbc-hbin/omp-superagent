@@ -114,6 +114,7 @@ pub(crate) struct State {
     pub(crate) active_commands: usize,
     stock_thinking_levels: bool,
     stock_loop: Option<Value>,
+    stock_paused: Option<bool>,
     pub(crate) reply_voice_control: Option<u64>,
     pub(crate) serial: Option<watch::Receiver<()>>,
     pub(crate) dispatch: Option<watch::Receiver<()>>,
@@ -368,6 +369,7 @@ impl Owner {
             let mut state = self.state()?;
             if frame["command"] == "get_state" && frame["success"] == true {
                 state.stock_loop = frame["data"].get("loop").cloned();
+                state.stock_paused = frame["data"]["paused"].as_bool();
             }
             state.requests.remove(id);
         } else if frame["success"] == true && frame["data"]["agentInvoked"] == false {
@@ -418,6 +420,8 @@ impl Owner {
         let mut state = self.state()?;
         if frame["type"] == "loop_updated" {
             state.stock_loop = frame.get("loop").cloned();
+        } else if frame["type"] == "paused_changed" {
+            state.stock_paused = frame["paused"].as_bool();
         } else if frame["type"] == "agent_start" {
             state.worker_result_prompts.retain(|_, prompt| !prompt.settled && prompt.run.is_none());
             state.run_ordinal = state
@@ -678,10 +682,15 @@ impl Owner {
             native.insert("journalCursorVersion".to_owned(), json!(1));
         }
         let state = self.state()?;
-        // Only stock stdio observes loop mode. Preserve explicit null (off)
-        // and absence (older CLI) without overwriting an idle RPC snapshot.
-        if active && let Some(observed) = &state.stock_loop {
-            native.insert("loop".to_owned(), observed.clone());
+        // The busy bridge cannot observe the CLI's loop controller or user pause gate.
+        // Preserve absence on older CLIs and leave idle RPC snapshots intact.
+        if active {
+            if let Some(observed) = &state.stock_loop {
+                native.insert("loop".to_owned(), observed.clone());
+            }
+            if let Some(paused) = state.stock_paused {
+                native.insert("paused".to_owned(), Value::Bool(paused));
+            }
         }
         let pending_ui = state.ui.iter().map(|request| request.as_ref().clone()).collect();
         native.insert("pendingUiRequests".to_owned(), Value::Array(pending_ui));
